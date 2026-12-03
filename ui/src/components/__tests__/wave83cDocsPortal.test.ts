@@ -60,4 +60,85 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
     assert.ok(js.includes('buildSearchIndex'), 'docs-site/docs.js must include full-text search index');
     assert.ok(js.includes('copy-btn'), 'docs-site/docs.js must attach copy-code buttons');
   });
+
+  it('Wave 86A: includes searchable macOS Desktop (.dmg + xattr -cr) and Offline-First Packs (CGSPACK1 + 3-tier LOD) guides with zero CDN/title/dots', () => {
+    const html = readRepoFile('docs-site/index.html');
+    const css = readRepoFile('docs-site/styles.css');
+    const js = readRepoFile('docs-site/docs.js');
+
+    // Zero external CDN, zero middle dots/bullets, zero raw title= attributes
+    for (const [name, content] of [
+      ['index.html', html],
+      ['styles.css', css],
+      ['docs.js', js],
+    ] as const) {
+      assert.ok(!content.includes('\u00b7'), `${name} must not contain middle dot U+00B7`);
+      assert.ok(!content.includes('\u2022'), `${name} must not contain bullet U+2022`);
+      for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
+        assert.ok(!content.includes(cdn), `${name} must not reference external CDN ${cdn}`);
+      }
+    }
+    assert.ok(!/\btitle=/.test(html), 'docs-site/index.html must not contain raw HTML title= attributes');
+
+    // macOS & Desktop Installation Guide markers + TOC link
+    assert.ok(html.includes('href="#macos-desktop-install"'), 'Sidebar TOC must link to #macos-desktop-install');
+    assert.ok(html.includes('id="macos-desktop-install"'), 'index.html must contain #macos-desktop-install');
+    assert.ok(html.includes('./scripts/build-macos-dmg.sh'), 'macOS guide must document ./scripts/build-macos-dmg.sh');
+    assert.ok(html.includes('xattr -cr'), 'macOS guide must document Gatekeeper xattr -cr note');
+    assert.ok(html.includes('GitHub Releases'), 'macOS guide must mention GitHub Releases .dmg');
+
+    // Offline-First Packs (CGSPACK1) & Google-Earth Progressive LOD Guide markers + TOC links
+    assert.ok(html.includes('href="#offline-packs-lod"'), 'Sidebar TOC must link to #offline-packs-lod');
+    assert.ok(html.includes('id="offline-packs-lod"'), 'index.html must contain #offline-packs-lod');
+    assert.ok(html.includes('id="lod-tier-architecture"'), 'index.html must contain #lod-tier-architecture');
+    assert.ok(html.includes('id="cgspack1-format"'), 'index.html must contain #cgspack1-format');
+    assert.ok(html.includes('CGSPACK1'), 'Offline guide must document CGSPACK1 format');
+    assert.ok(html.includes('.cgs-pack'), 'Offline guide must document local .cgs-pack cache');
+    assert.ok(
+      html.includes('scripts/build_offline_preview_pack.py'),
+      'Offline guide must document scripts/build_offline_preview_pack.py'
+    );
+    assert.ok(
+      html.includes('cgs serve --snapshot demo-cgm'),
+      'Offline guide must document valid cgs serve --snapshot invocation'
+    );
+    assert.ok(
+      !html.includes('CGS_SNAPSHOT=demo-cgm cgs serve'),
+      'Offline guide must not document unsupported CGS_SNAPSHOT env var with cgs serve'
+    );
+    assert.ok(html.includes('&lt;1 ms'), 'Offline guide must document Tier 1 <1 ms instant prior');
+    assert.ok(html.includes('~15 MB'), 'Offline guide must document ~15 MB 64^3 preview pack');
+    assert.ok(html.includes('256&sup3;'), 'Offline guide must document Tier 2 256^3 local cache');
+    assert.ok(html.includes('Hugging Face'), 'Offline guide must document Tier 3 on-demand Hugging Face streaming');
+
+    // docs.js search engine indexes subsection data-keywords and supports searchEntries + ?q= deep links
+    assert.ok(js.includes("h3.getAttribute('data-keywords')"), 'docs.js must index subsection data-keywords');
+    assert.ok(js.includes('function searchEntries('), 'docs.js must define searchEntries helper');
+    assert.ok(js.includes('window.HaloSightDocsSearch'), 'docs.js must expose HaloSightDocsSearch');
+  });
+
+  it('Wave 86A: aligns secondary view stylesheets (2D Maps, Spectra, Analysis, Data Explorer) to Calm Graphite tokens without #000000 surfaces', () => {
+    const obs2d = readRepoFile('ui/src/styles/observatory-2d-inspector.css');
+    const spectra = readRepoFile('ui/src/styles/spectra-observatory.css');
+    const scaling = readRepoFile('ui/src/styles/scaling-explorer-modal.css');
+    const hdf5 = readRepoFile('ui/src/styles/hdf5-modal.css');
+
+    for (const [name, content] of [
+      ['observatory-2d-inspector.css', obs2d],
+      ['spectra-observatory.css', spectra],
+      ['scaling-explorer-modal.css', scaling],
+      ['hdf5-modal.css', hdf5],
+    ] as const) {
+      assert.ok(
+        !/background(?:-color)?\s*:\s*(?:#000(?:000)?\b|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\))/i.test(content),
+        `${name} must not use pure #000000 backgrounds`,
+      );
+      assert.ok(content.includes('var(--border-subtle)'), `${name} should use var(--border-subtle)`);
+    }
+
+    assert.ok(!obs2d.includes('rgba(6, 9, 15, 0.62)'), 'observatory-2d-inspector.css must replace dark navy scrim');
+    assert.ok(!spectra.includes('rgba(14, 17, 25, 0.92)'), 'spectra-observatory.css must replace dark navy subset badge');
+    assert.ok(!spectra.includes('rgba(20, 18, 13, 0.94)'), 'spectra-observatory.css must replace dark hardcoded caliper badge');
+    assert.ok(!hdf5.includes('background: rgba(0, 0, 0, 0.22)'), 'hdf5-modal.css must use var(--bg-canvas) on filter input');
+  });
 });

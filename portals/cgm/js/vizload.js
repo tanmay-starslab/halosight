@@ -150,20 +150,33 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     if (readCache) { const b = await cacheGet(url); if (b) return {blob: b, cached: true}; }
     return {blob: await netFetch(url, {...opts, stallMs}), cached: false};
   }
-  async function webpOnce(cube, U, n, kind, readCache, onBytes, prio) {
+  async function webpOnce(cube, U, n, kind, readCache, onBytes, prio, signal) {
+    if (signal?.aborted) throw Object.assign(new Error("webp: cancelled"), {cancelled: true});
     const ac = new AbortController(), t0 = performance.now();
-    const got = await Promise.all(U.webp.map(u => get(u, readCache, {onBytes, parent: ac.signal, prio}).catch(x => { ac.abort(); throw x; })));
+    const onSig = () => ac.abort();
+    signal?.addEventListener("abort", onSig, {once: true});
+    let got;
+    try {
+      got = await Promise.all(U.webp.map(u => get(u, readCache, {onBytes, parent: ac.signal, prio}).catch(x => { ac.abort(); throw x; })));
+    } finally {
+      signal?.removeEventListener("abort", onSig);
+    }
+    if (signal?.aborted) throw Object.assign(new Error("webp: cancelled"), {cancelled: true});
     const t1 = performance.now(), cached = got.some(g => g.cached);
     let r;
     try { r = await decodeOffThread(got.map(g => g.blob), n, kind); } catch (x) { throw Object.assign(x, {cached}); }
+    if (signal?.aborted) throw Object.assign(new Error("webp: cancelled"), {cancelled: true});
     if (r.sha !== cube.raw_sha256)
       throw Object.assign(new Error(`WebP decode is not byte-exact (sha256 ${r.sha.slice(0, 12)} ≠ ${cube.raw_sha256.slice(0, 12)})`), {cached, raw: r.raw});
     got.forEach((g, i) => { if (!g.cached) cachePut(U.webp[i], g.blob); });       // FE-03: cache only verified bytes
     return {data: r.raw, format: "webp", fetchMs: t1 - t0, decodeMs: performance.now() - t1, bytes: cube.webp.bytes.reduce((a, x) => a + x, 0)};
   }
-  async function gzOnce(cube, U, readCache, prio) {
-    const t0 = performance.now(), g = await get(U.gz, readCache, {prio}), name = U.gz.split("/").pop();
+  async function gzOnce(cube, U, readCache, prio, signal) {
+    if (signal?.aborted) throw Object.assign(new Error("gz: cancelled"), {cancelled: true});
+    const t0 = performance.now(), g = await get(U.gz, readCache, {prio, parent: signal}), name = U.gz.split("/").pop();
+    if (signal?.aborted) throw Object.assign(new Error(`${name}: cancelled`), {cancelled: true});
     const raw = await gunzipIfNeeded(await g.blob.arrayBuffer());
+    if (signal?.aborted) throw Object.assign(new Error(`${name}: cancelled`), {cancelled: true});
     if (raw.length !== cube.raw_bytes) throw Object.assign(new Error(`${name}: ${raw.length} bytes after decoding, expected ${cube.raw_bytes}`), {cached: g.cached});
     if (typeof cube.raw_sha256 === "string" && /^[0-9a-f]{64}$/.test(cube.raw_sha256)) {
       const h = await sha256Hex(raw);
@@ -177,15 +190,17 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     try { return await fn(useCache); }
     catch (x) { if (!x.cached) throw x; await cacheDel(urls); return await fn(false); }
   }
-  async function fromBase(cube, n, kind, b, onBytes, prio) {
+  async function fromBase(cube, n, kind, b, onBytes, prio, signal) {
+    if (signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
     const U = cubeUrls(cube, b), errs = [];
     if (U.webp.length > 0) {
-      try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio), U.webp); }     // 1-2: WebP parts, decode, verify
-      catch (x) { errs.push(x); }
+      try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio, signal), U.webp); }     // 1-2: WebP parts, decode, verify
+      catch (x) { if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true}); errs.push(x); }
     }
     if (!errs[0]?.timeout) {                                  // 3: the gzip path (or fallback when webp is absent)
-      try { const r = await verified(rc => gzOnce(cube, U, rc, prio), [U.gz]); if (errs[0]) r.webpError = errs[0].message; return r; }
+      try { const r = await verified(rc => gzOnce(cube, U, rc, prio, signal), [U.gz]); if (errs[0]) r.webpError = errs[0].message; return r; }
       catch (x) {
+        if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
         if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes)
           return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message};
         errs.push(x);
@@ -194,20 +209,25 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     e.network = errs.every(isNet); e.all404 = errs.every(x => x.http === 404); throw e;
   }
   /* opts.onBytes(n): called with each chunk's size while parts download (not for cache hits); opts.prio: network priority
-     (0 = the cube the first frame waits for, 1 = background levels) */
+     (0 = the cube the first frame waits for, 1 = background levels); opts.signal: optional AbortSignal to cancel stale fetches */
   async function load(kind, key, level, opts = {}) {
+    const signal = opts.signal || null;
+    if (signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
     const cube = cubeRef(manifest, kind, key, level), n = manifest.levels[level].n, t0 = performance.now();
     let r = null, err = null;
-    try { r = await fromBase(cube, n, kind, base, opts.onBytes, opts.prio ?? 1); r.base = base; }
+    try { r = await fromBase(cube, n, kind, base, opts.onBytes, opts.prio ?? 1, signal); r.base = base; }
     catch (x) {                                              // 4: retry once on the fallback base
+      if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
       err = x;
       if (fallbackBase && fallbackBase !== base && !fallbackDead) {
-        try { r = await fromBase(cube, n, kind, fallbackBase, undefined, opts.prio ?? 1); r.base = fallbackBase; }
-        catch (y) { if (y.all404) fallbackDead = true;
+        try { r = await fromBase(cube, n, kind, fallbackBase, undefined, opts.prio ?? 1, signal); r.base = fallbackBase; }
+        catch (y) { if (y?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
+          if (y.all404) fallbackDead = true;
           else { const m = Object.assign(new Error(x.message === y.message ? x.message : `${x.message} | fallback: ${y.message}`), {network: x.network && y.network}); err = m; } }
       }
     }
     if (!r) {
+      if (err?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
       if (!err.network) throw err;                           // FE-02: decode / hash / capability errors are not "unreachable"
       let host = "the data host"; try { host = new URL(base, globalThis.location?.href).host; } catch { /* keep */ }
       throw new HostError(err.message, host);

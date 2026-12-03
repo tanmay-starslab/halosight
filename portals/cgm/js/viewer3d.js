@@ -45,6 +45,8 @@ import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUD
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
 import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
+import {LOD_STAGE_INSTANT_PRIOR, LOD_STAGE_PREVIEW_64, LOD_STAGE_FULL_256, LOD_STAGE_OFFLINE_FALLBACK,
+  generateInstantHaloPrior, formatLodStatusDescriptor} from "../../shared/js/progressive_lod.js";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {initTips} from "./tips.js";
@@ -266,6 +268,17 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
   box-shadow:inset 0 0 0 1px var(--s-edge),var(--s-hi),0 6px 20px rgba(0,0,0,.30);backdrop-filter:var(--s-blur);-webkit-backdrop-filter:var(--s-blur)}
 .v3d-msg{left:12px;top:10px;max-width:min(560px,calc(100% - 24px));padding:4px 8px;overflow-wrap:anywhere;color:var(--s-ink)}
 .v3d-msg:empty{display:none}.v3d-msg.bad{color:var(--s-bad);background:${BG};z-index:2}.v3d-msg small{display:block;color:var(--s-ink2);font:11px var(--mono,ui-monospace,monospace)}
+.v3d-lod-hud{position:absolute;left:12px;bottom:42px;z-index:4;display:inline-flex;align-items:center;gap:7px;padding:4px 9px;border-radius:999px;background:rgba(15,19,27,.76);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.12);color:rgba(232,236,242,.88);font:500 11px/1.2 var(--sans,system-ui,sans-serif);letter-spacing:.01em;pointer-events:auto;transition:opacity 280ms ease,transform 220ms ease}
+.v3d-lod-hud[hidden]{display:none}
+.v3d-lod-hud[data-settled="true"]{opacity:.56}
+.v3d-lod-hud[data-settled="true"]:hover{opacity:.95}
+.v3d-lod-dot{width:6px;height:6px;border-radius:50%;background:#d9a441;flex-shrink:0}
+.v3d-lod-hud[data-stage="full_256"] .v3d-lod-dot{background:#4ade80}
+.v3d-lod-hud[data-stage="offline_fallback"] .v3d-lod-dot{background:#94a3b8}
+.v3d-lod-bar{width:38px;height:3px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;flex-shrink:0}
+.v3d-lod-bar>i{display:block;height:100%;width:12%;background:#d9a441;border-radius:99px;transition:width 180ms ease}
+.v3d-lod-hud[data-settled="true"] .v3d-lod-bar{display:none}
+.v3d-thumb .v3d-lod-hud{display:none}
 .v3d-tr{position:absolute;right:10px;top:10px;display:none;gap:6px;z-index:3}
 .v3d-tr button{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,0) 70%),var(--s-mat);color:var(--s-ink);border:1px solid var(--s-edge);border-radius:var(--r-s,10px);font-size:12.5px;padding:4px 10px;cursor:pointer;
   box-shadow:var(--s-hi),0 4px 14px rgba(0,0,0,.28);backdrop-filter:var(--s-blur);-webkit-backdrop-filter:var(--s-blur)}
@@ -544,12 +557,79 @@ async function create(app, opts = {}) {
   catch (x) { return stub(`Could not load three.js ${cfg.three || ""} from cdn.jsdelivr.net (${x.message}). The Spectra tab and the numeric ray form still work.`, frame); }
   /* final: the manifest fetch has a timeout (vizload fetchText); a ?viz= override host that times out or refuses is reported
      as unreachable at once, instead of falling through to the committed manifest and then stalling on every cube */
-  let manifest = opts.manifest || null, manErr = null, hostDown = null;
+  let manifest = opts.manifest || null, manErr = null, hostDown = null, offlinePriorOnly = false;
   if (viz && !manifest) {
     for (const u of [viz.manifest_override, viz.manifest_url].filter(Boolean)) {
       try { manifest = await loadManifestV2(new URL(u, location.href).href, {fetchText, timeoutMs: opts.manifestTimeoutMs ?? 10000}); manErr = null; break; }
       catch (x) { manErr ||= x.message;
         if (u === viz.manifest_override && x.network) { try { hostDown = new URL(u, location.href).host; } catch { hostDown = "the data host"; } break; } } } }
+  if (!manifest) {
+    const h0 = Math.max(40, (frame.R200c || 246.35) * 1.6);
+    offlinePriorOnly = true;
+    manifest = {
+      version: 2,
+      offline_prior: true,
+      galaxy: {
+        sim: G.sim || "HaloSight Offline Preview",
+        subhalo_id: G.subhalo_id || "preview",
+        redshift: G.redshift ?? 0,
+        R200c_kpc: frame.R200c || 246.35,
+        grid_n: 32,
+        lod_levels: 1,
+        Lhat: frame.Lhat || [0, 0, 1],
+        xhat: frame.xhat || [1, 0, 0],
+        yhat: frame.yhat || [0, 1, 0],
+      },
+      levels: {
+        L0: {n: 32, half_kpc: h0, voxel_kpc: (2 * h0) / 32, r_mask_kpc: h0},
+        S0: {n: 32, half_kpc: h0 * 0.45, voxel_kpc: (2 * h0 * 0.45) / 32, r_mask_kpc: null},
+      },
+      gas: {
+        levels: ["L0"],
+        fields: {
+          nH: {
+            label: "Gas density",
+            units: "cm^-3",
+            kind: "density",
+            vmin: -6.5,
+            vmax: -0.5,
+            cmap: "tng_dusk",
+            proj: {kind: "column", vmin: 17.5, vmax: 21.5},
+            vol_window: [-5.5, -1.5],
+            cubes: {L0: {n: 32, vmin: -6.5, vmax: -0.5, raw_bytes: 32768}},
+          },
+          T: {
+            label: "Temperature",
+            units: "K",
+            kind: "mass_weighted",
+            vmin: 4.0,
+            vmax: 7.0,
+            cmap: "magma",
+            proj: {kind: "weighted_mean", vmin: 4.5, vmax: 6.5},
+            vol_window: [4.5, 6.5],
+            cubes: {L0: {n: 32, vmin: 4.0, vmax: 7.0, raw_bytes: 32768}},
+          },
+          Z: {
+            label: "Metallicity",
+            units: "Zsun",
+            kind: "mass_weighted",
+            vmin: -2.5,
+            vmax: 0.5,
+            cmap: "viridis",
+            proj: {kind: "weighted_mean", vmin: -2.0, vmax: 0.2},
+            vol_window: [-2.0, 0.2],
+            cubes: {L0: {n: 32, vmin: -2.5, vmax: 0.5, raw_bytes: 32768}},
+          },
+        },
+      },
+      stars: {
+        levels: ["S0"],
+        bands: ["i", "r", "g"],
+        display: {mu0: 25.0, Q: 8.0, stretch: 1.0},
+        cubes: {S0: {n: 32, vmin: -4.0, vmax: 4.0, raw_bytes: 131072}},
+      },
+    };
+  }
   if (manifest?.galaxy) { for (const k of ["Lhat", "xhat", "yhat"]) if (manifest.galaxy[k]) frame[k] = manifest.galaxy[k]; if (manifest.galaxy.R200c_kpc) frame.R200c = manifest.galaxy.R200c_kpc; }
   frame.Lhat ||= [0, 0, 1]; frame.xhat ||= [1, 0, 0]; frame.yhat ||= [0, 1, 0];
   const V3 = a => new T.Vector3(a[0], a[1], a[2]);
@@ -566,6 +646,7 @@ async function create(app, opts = {}) {
   const el = document.createElement("div"); el.className = "v3d";
   el.innerHTML = `<div class="v3d-stage"><canvas tabindex="0" role="img" aria-label="3D view"></canvas>
     <div class="v3d-ov v3d-msg"></div><div class="v3d-sr" id="v3-live" role="status" aria-live="polite"></div>
+    <div class="v3d-lod-hud" id="v3-lod-hud" role="status" aria-live="polite" data-stage="idle" data-settled="false" data-tooltip="Progressive 3D volume resolution status" hidden><span class="v3d-lod-dot" aria-hidden="true"></span><span class="v3d-lod-lbl">Preview</span><span class="v3d-lod-bar" aria-hidden="true"><i></i></span></div>
     <button type="button" class="v3d-orb" id="v3-orbit" aria-pressed="false" aria-label="Orbit" data-tip="Slowly turn the galaxy: tilt it if face-on, else spin it"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/></svg><span>orbit</span></button>
     <button type="button" class="v3d-fsb v3d-svb" id="v3-save-stage" data-testid="v3-save-stage" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" aria-label="Save 3D figure" data-tip="Save 3D figure or interactive snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg></button>
     <button type="button" class="v3d-fsb" id="v3-fs-stage" data-testid="v3-fs-stage" aria-pressed="false" aria-label="Fullscreen" data-tip="Fullscreen (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
@@ -1178,8 +1259,94 @@ void main() {
   const emisKey = (k = species) => { const e = tfOn(k) && tfs[k].emis; return e && WEIGHTS.includes(e) && tfs[k].gamma > 0 ? e : null; };
 
   /* ---- textures, LOD, GPU budget ---- */
-  const loader = manifest ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
-  const TEX = new Map(), PEND = new Map(), FADE = new Map(), PROG = new Map();   // PROG: key -> {got, total} bytes (tune2)   // key "gas|nH|L1" / "stars||S1" -> {tex, bytes, used}
+  const loader = manifest && !offlinePriorOnly && viz ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
+  const TEX = new Map(), PEND = new Map(), FADE = new Map(), PROG = new Map();   // PROG: key -> {got, total} bytes (tune2)   // key "gas|nH|L1" / "stars||S1" -> {tex, bytes, used, prior?}
+  let activeFieldAbort = null, lodHudState = null;
+  const lodHudEl = q("#v3-lod-hud"), lodHudLbl = lodHudEl?.querySelector(".v3d-lod-lbl"), lodHudBar = lodHudEl?.querySelector(".v3d-lod-bar > i");
+  const hasRealTex = key => TEX.has(key) && !TEX.get(key).prior;
+  function updateLodHud(stage, opts = {}) {
+    const desc = formatLodStatusDescriptor(stage, opts);
+    lodHudState = {...desc, field: opts.field || species || wanted || "nH"};
+    if (lodHudEl) {
+      lodHudEl.hidden = false;
+      lodHudEl.dataset.stage = desc.stage;
+      lodHudEl.dataset.settled = String(Boolean(desc.settled));
+      lodHudEl.setAttribute("data-tooltip", desc.tooltip);
+      lodHudEl.dataset.tip = desc.tooltip;
+      if (lodHudLbl) lodHudLbl.textContent = desc.label;
+      if (lodHudBar) lodHudBar.style.width = `${Math.max(8, Math.round(desc.progress * 100))}%`;
+    }
+    try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
+  }
+  function seedInstantPrior(k, L) {
+    if (!manifest || !k || isVel(k) || mode === "emission") return false;
+    const gKey = keyOf("gas", k, L);
+    const needGas = !TEX.has(gKey);
+    const needWeight = Boolean(weighted(k) && k !== "nH" && fld("nH")?.cubes?.[L] && !TEX.has(keyOf("gas", "nH", L)));
+    const sL = manifest.stars?.cubes?.S0 ? "S0" : manifest.stars?.cubes?.S1 ? "S1" : null;
+    const sKey = sL ? keyOf("stars", "", sL) : null;
+    const needStars = Boolean(layer.stars && sKey && !TEX.has(sKey));
+    if (!needGas && !needWeight && !needStars) {
+      if (TEX.get(gKey)?.prior) {
+        TEX.get(gKey).used = performance.now();
+        return true;
+      }
+      return false;
+    }
+    const prior = generateInstantHaloPrior({
+      n: 32,
+      field: k,
+      scale: G.scale || cfg.scale || "CGM",
+      datasetId: G.subhalo_id || G.sim || "default",
+      includeStars: needStars,
+    });
+    if (needGas) {
+      const r = {n: prior.n, kind: "gas", data: prior.gas};
+      const tex = makeTex(r);
+      tex.userData.prior = true;
+      uploadTex3D(tex, r.data, r.n, false);
+      TEX.set(gKey, {tex, bytes: r.data.length, used: performance.now(), format: "prior", ms: prior.generatedMs, prior: true, n: prior.n});
+    }
+    if (needWeight) {
+      const wKeyNH = keyOf("gas", "nH", L);
+      const wPrior = generateInstantHaloPrior({
+        n: 32,
+        field: "nH",
+        scale: G.scale || cfg.scale || "CGM",
+        datasetId: G.subhalo_id || G.sim || "default",
+        includeStars: false,
+      });
+      const rw = {n: wPrior.n, kind: "gas", data: wPrior.gas};
+      const wtex = makeTex(rw);
+      wtex.userData.prior = true;
+      uploadTex3D(wtex, rw.data, rw.n, false);
+      TEX.set(wKeyNH, {tex: wtex, bytes: rw.data.length, used: performance.now(), format: "prior", ms: wPrior.generatedMs, prior: true, n: wPrior.n});
+    }
+    if (needStars && prior.stars && sKey) {
+      const rs = {n: prior.n, kind: "stars", data: prior.stars};
+      const stex = makeTex(rs);
+      stex.userData.prior = true;
+      uploadTex3D(stex, rs.data, rs.n, true);
+      TEX.set(sKey, {tex: stex, bytes: rs.data.length, used: performance.now(), format: "prior", ms: prior.generatedMs, prior: true, n: prior.n});
+    }
+    return true;
+  }
+  function hasPriorBound() {
+    for (const sl of [...SLOT.gas, ...SLOT.w, ...SLOT.stars]) {
+      if (U[sl]?.value?.userData?.prior) return true;
+    }
+    return false;
+  }
+  function setTexReplacePrior(key, it) {
+    const prev = TEX.get(key);
+    if (prev?.prior && prev.tex && prev.tex !== it.tex) {
+      for (const sl of [...SLOT.gas, ...SLOT.w, ...SLOT.stars, ...SLOT.vel]) {
+        if (U[sl]?.value === prev.tex) U[sl].value = it.tex;
+      }
+      try { prev.tex.dispose(); } catch { /* ignore */ }
+    }
+    TEX.set(key, it);
+  }
   let BUDGET = (lowTier ? 128 : mobile ? 192 : deviceMemory >= 8 ? 768 : 512) * 1e6;
   let hostErr = null, useMovingExact = true, calibrated = "";
   const keyOf = (kind, k, L) => `${kind}|${k || ""}|${L}`;
@@ -1283,33 +1450,34 @@ void main() {
     renderer.initTexture?.(tex);
     if (!ctxLost) tex.image.data = null;
   }
-  function getTex(key, prio = 1) {
-    if (TEX.has(key)) { TEX.get(key).used = performance.now(); return Promise.resolve(TEX.get(key)); }
+  function getTex(key, prio = 1, signal = activeFieldAbort?.signal || null) {
+    if (hasRealTex(key)) { TEX.get(key).used = performance.now(); return Promise.resolve(TEX.get(key)); }
+    if (!loader) return Promise.reject(Object.assign(new Error("offline preview only"), {offline: true}));
     if (!PEND.has(key)) { const pend = (async () => { const [kind, k, L] = key.split("|");
-      if (kind === "vel") return velTex(key, L, prio);
-      if (kind === "cloudy") return cloudyTex(key, k, L, prio);
-      if (kind === "gas" && isTemetKey(k)) return temetTex(key, k, L, prio);
+      if (kind === "vel") return velTex(key, L, prio, signal);
+      if (kind === "cloudy") return cloudyTex(key, k, L, prio, signal);
+      if (kind === "gas" && isTemetKey(k)) return temetTex(key, k, L, prio, signal);
       const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0}; PROG.set(key, pr);
-      const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
-      if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+      const r = await loader.load(kind, k || null, L, {prio, signal, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
+      if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;
         let starAlpha = null;
         if (kind === "stars") { starAlpha = new Uint8Array(q0.length >> 2); for (let i = 0, j = 3; j < q0.length; i++, j += 4) starAlpha[i] = q0[j]; }
         try {
           r.data = await smoothAsync(q0, r.n, rg.vmin, rg.vmax, np, kind === "stars" ? 4 : 1);
-          if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+          if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
           if (starAlpha) { for (let i = 0, j = 3; j < r.data.length; i++, j += 4) if (starAlpha[i] > 0 && starAlpha[i] < 255) r.data[j] = starAlpha[i]; }
           r.smoothed = np;
-        } catch (err) { if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true}); if (err?.q?.byteLength) r.data = err.q; else if (q0.byteLength) r.data = q0; else throw err; } }
-      if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+        } catch (err) { if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true}); if (err?.q?.byteLength) r.data = err.q; else if (q0.byteLength) r.data = q0; else throw err; } }
+      if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
       const tex = makeTex(r);
       uploadTex3D(tex, r.data, r.n, kind === "stars");       // upload in z-slabs, then drop the byte array
-      const it = {tex, bytes: r.data.length, used: performance.now(), format: r.format, ms: r.ms, fetchMs: r.fetchMs, decodeMs: r.decodeMs, base: r.base};
+      const it = {tex, bytes: r.data.length, used: performance.now(), format: r.format, ms: r.ms, fetchMs: r.fetchMs, decodeMs: r.decodeMs, base: r.base, n: r.n};
       /* tf3d: the TF editor's histograms come from the loaded cube (its bytes are dropped next): code counts of every level,
          and a half-resolution copy of L0 / L1 for the value x gradient histogram of the 2D editor (2 MB each) */
       if (kind === "gas") { try { it.codes = histCodes(r.data, 3); if (L !== "L2") it.sub = half2(r.data, r.n); } catch { /* histogram only */ } }
-      TEX.set(key, it); stats.loads = (stats.loads || []).concat([{key, format: r.format, ms: Math.round(r.ms), decodeMs: Math.round(r.decodeMs || 0), webpError: r.webpError, smoothed: r.smoothed || 0}]);
+      setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: r.format, ms: Math.round(r.ms), decodeMs: Math.round(r.decodeMs || 0), webpError: r.webpError, smoothed: r.smoothed || 0}]);
       evict(); return it; })().finally(() => { if (PEND.get(key) === pend) PEND.delete(key); }); PEND.set(key, pend); }
     return PEND.get(key);
   }
@@ -1317,12 +1485,12 @@ void main() {
      prefilter would mix unweighted means) are packed on the CPU into one RGBA cube (vizdata.packVelocity) and uploaded
      as one texture; the component bytes are dropped once packed */
   let cmpPreloadingVel = false;
-  async function velTex(key, L, prio) {
+  async function velTex(key, L, prio, signal) {
     const pr = {got: 0, total: dlBytes(key)}; PROG.set(key, pr);
     let rs;
-    try { rs = await Promise.all(VEL_COMP_KEYS.map(c => loader.load("gas", c, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))); }
+    try { rs = await Promise.all(VEL_COMP_KEYS.map(c => loader.load("gas", c, L, {prio, signal, onBytes: b => { pr.got += b; progressSoon(); }}))); }
     finally { PROG.delete(key); progressSoon(); }
-    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+    if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     /* the user left the velocity views while this level downloaded: do not upload it (freeVel already ran). A velocity
        view still shown while another field loads keeps it (the user may come back) */
     if (!cmpPreloadingVel && !isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
@@ -1352,28 +1520,28 @@ void main() {
   }
   /* Zero-storage TEMET derived cube: fetch hosted dependency cubes via loader (CacheStorage-backed), synthesize Uint8Array
      in < 40 ms via LUTs, upload as a normal R8 3D texture, and cache in TEX LRU. */
-  async function temetTex(key, k, L, prio) {
+  async function temetTex(key, k, L, prio, signal) {
     const f = fld(k), F = manifest.gas.fields;
     const deps = [...f.deps, ...(f.optDeps || []).filter(d => !!F[d]?.cubes?.[L])];
     const pr = {got: 0, total: dlBytes(key)}; PROG.set(key, pr);
     let rs;
-    try { rs = await Promise.all(deps.map(d => loader.load("gas", d, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))); }
+    try { rs = await Promise.all(deps.map(d => loader.load("gas", d, L, {prio, signal, onBytes: b => { pr.got += b; progressSoon(); }}))); }
     finally { PROG.delete(key); progressSoon(); }
-    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+    if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     const rawCubes = {}, ranges = {};
     deps.forEach((d, i) => { rawCubes[d] = rs[i].data; if (F[d]) ranges[d] = [F[d].vmin, F[d].vmax]; });
     if (VELI) ranges.velV = VELI.V;
     const syn = computeTemetCube(k, rawCubes, ranges);
     const n = rs[0].n, r = {n, kind: "gas", data: syn.data};
     const tex = makeTex(r); uploadTex3D(tex, r.data, n, false);
-    const it = {tex, bytes: r.data.length, used: performance.now(), format: "derived", ms: Math.max(...rs.map(x => x.ms)) + syn.ms, decodeMs: syn.ms};
+    const it = {tex, bytes: r.data.length, used: performance.now(), format: "derived", ms: Math.max(...rs.map(x => x.ms)) + syn.ms, decodeMs: syn.ms, n};
     try { it.codes = histCodes(r.data, 3); if (L !== "L2") it.sub = half2(r.data, n); } catch { /* histogram only */ }
-    TEX.set(key, it); stats.loads = (stats.loads || []).concat([{key, format: "derived", ms: Math.round(it.ms), decodeMs: Math.round(syn.ms), smoothed: 0}]);
+    setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: "derived", ms: Math.round(it.ms), decodeMs: Math.round(syn.ms), smoothed: 0}]);
     evict(); return it;
   }
   /* CLOUDY c17.03 line emissivity cube: lazy-fetches data/cloudy_emissivity_z0.bin on first activation, synthesizes
      log10(epsilon [erg s^-1 cm^-3]) over [-48, -12] from hosted nH, T, and optional Z cubes via trilinear interpolation. */
-  async function cloudyTex(key, lineId, L, prio) {
+  async function cloudyTex(key, lineId, L, prio, signal) {
     const F = manifest.gas.fields;
     const deps = ["nH", "T", ...(F.Z?.cubes?.[L] ? ["Z"] : [])];
     const pr = {got: 0, total: dlBytes(key)}; PROG.set(key, pr);
@@ -1381,18 +1549,18 @@ void main() {
     try {
       [lutBytes, ...rs] = await Promise.all([
         loadCloudyLut(),
-        ...deps.map(d => loader.load("gas", d, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))
+        ...deps.map(d => loader.load("gas", d, L, {prio, signal, onBytes: b => { pr.got += b; progressSoon(); }}))
       ]);
     } finally { PROG.delete(key); progressSoon(); }
-    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
+    if (disposed || signal?.aborted) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     const rawCubes = {}, ranges = {};
     deps.forEach((d, i) => { rawCubes[d] = rs[i].data; if (F[d]) ranges[d] = [F[d].vmin, F[d].vmax]; });
     const syn = computeCloudyEmissivityCube(lineId, rawCubes, ranges, lutBytes);
     const n = rs[0].n, r = {n, kind: "gas", data: syn.data};
     const tex = makeTex(r); uploadTex3D(tex, r.data, n, false);
-    const it = {tex, bytes: r.data.length, used: performance.now(), format: "cloudy", ms: Math.max(...rs.map(x => x.ms)) + syn.ms, decodeMs: syn.ms};
+    const it = {tex, bytes: r.data.length, used: performance.now(), format: "cloudy", ms: Math.max(...rs.map(x => x.ms)) + syn.ms, decodeMs: syn.ms, n};
     try { it.codes = histCodes(r.data, 3); } catch { /* histogram only */ }
-    TEX.set(key, it); stats.loads = (stats.loads || []).concat([{key, format: "cloudy", ms: Math.round(it.ms), decodeMs: Math.round(syn.ms), smoothed: 0}]);
+    setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: "cloudy", ms: Math.round(it.ms), decodeMs: Math.round(syn.ms), smoothed: 0}]);
     evict(); return it;
   }
   /* vel3d: leaving the velocity views frees their packed cubes (4 bytes per voxel, the largest gas textures) */
@@ -1520,12 +1688,31 @@ void main() {
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
     if ((species || mode === "emission") && (!wanted || wanted === species)) {
-      const rest = plan.filter(x => !TEX.has(x) && !failed.has(x));
-      if (rest.length && (!msgEl.textContent || msgEl.dataset.prog)) {
-        const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
-        const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
-        say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true); }
-      else if (!rest.length) clearProg(); }
+      if (offlinePriorOnly) {
+        updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, fieldLabel: activeLabel, field: species});
+      } else {
+        const rest = plan.filter(x => !hasRealTex(x) && !failed.has(x));
+        const realCount = plan.filter(x => hasRealTex(x)).length;
+        if (rest.length) {
+          const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
+          const frac = tot2 > 0 ? Math.max(0, Math.min(0.98, got2 / tot2)) : (plan.length > 0 ? realCount / plan.length : 0.2);
+          const stage = realCount > 0 ? LOD_STAGE_PREVIEW_64 : LOD_STAGE_INSTANT_PRIOR;
+          const curRes = realCount > 0 ? (nCube < 128 ? nCube : 64) : 32;
+          updateLodHud(stage, {resolution: curRes, progress: frac, fieldLabel: activeLabel, field: species});
+          if (!msgEl.textContent || msgEl.dataset.prog) {
+            const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
+            say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true);
+          }
+        } else {
+          clearProg();
+          if (plan.length > 0 && realCount > 0) {
+            updateLodHud(LOD_STAGE_FULL_256, {resolution: nCube || 256, progress: 1, fieldLabel: activeLabel, field: species});
+          } else if (plan.length > 0 && failed.size > 0) {
+            updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, fieldLabel: activeLabel, field: species});
+          }
+        }
+      }
+    }
   }
   const cubeOf = key => { const [kind, kk, L] = key.split("|"); return kind === "stars" ? manifest?.stars?.cubes?.[L] : manifest?.gas?.fields?.[kk]?.cubes?.[L]; };
   /* final (cold first load): one staged queue. `plan` = the keys the current view uses, in priority order; at most LOAD_PAR
@@ -1536,16 +1723,18 @@ void main() {
   let plan = [], planFirst = new Set(), active = 0;
   const failed = new Map(), waiters = new Map(), tries = new Map();
   function settle(key, err) { const ws = waiters.get(key); if (!ws) return; waiters.delete(key); for (const [res, rej] of ws) err ? rej(err) : res(); }
-  function waitKey(key) { if (TEX.has(key)) return Promise.resolve(); if (failed.has(key)) return Promise.reject(failed.get(key));
+  function waitKey(key) { if (hasRealTex(key)) return Promise.resolve(); if (failed.has(key)) return Promise.reject(failed.get(key));
     return new Promise((res, rej) => { if (!waiters.has(key)) waiters.set(key, []); waiters.get(key).push([res, rej]); }); }
   function pump() {
-    if (disposed) return;
+    if (disposed || offlinePriorOnly || !loader) return;
+    const sig = activeFieldAbort?.signal || null;
     for (const key of plan) {
-      if (TEX.has(key) || PEND.has(key) || failed.has(key)) continue;
+      if (hasRealTex(key) || PEND.has(key) || failed.has(key)) continue;
       const first = planFirst.has(key); if (!first && active >= LOAD_PAR) break;
       active++;
-      getTex(key, first ? 0 : 1).then(() => { (stats.boundAt ||= {})[key] ??= Math.round(performance.now()); settle(key, null); },
-        x => { if (x instanceof HostError) hostErr = x; failed.set(key, x); settle(key, x);
+      getTex(key, first ? 0 : 1, sig).then(() => { (stats.boundAt ||= {})[key] ??= Math.round(performance.now()); settle(key, null); },
+        x => { if (x?.cancelled) { settle(key, x); return; }
+          if (x instanceof HostError) hostErr = x; failed.set(key, x); settle(key, x);
           /* a background level that stalled or failed is retried twice (3 s, 6 s later) while the view still wants it */
           const n = (tries.get(key) || 0) + 1; tries.set(key, n);
           if (!first && n <= 2 && !disposed) setTimeout(() => { if (!disposed && failed.get(key) === x) { failed.delete(key); pump(); } }, 3000 * n); })
@@ -1575,6 +1764,8 @@ void main() {
   const onCtxLost = ev => {
     if (disposed) return;
     ev.preventDefault(); ctxLost = true; losses++;
+    if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
@@ -1602,7 +1793,7 @@ void main() {
     const host = x.host || "the data host";
     say(`The 3D data host (${host}) is unreachable. Sightlines, ray picking and the spectra still work.`, true, false, x.message.slice(0, 300));
   }
-  async function setSpecies(k) {
+  async function setSpecies(k, sOpts = {}) {
     if (!manifest) { say(viz ? `3D data not available${manErr ? ` (${manErr})` : ""}. Sightlines, ray picking and the spectra still work.` : "3D data not published for this build. Sightlines, ray picking and the spectra still work.", false); return false; }
     if (!canShow(k)) { const x = specOf(k);   // Phase 3: an ion whose cubes are not built yet (or an unknown key): no exception
       viewer.loadError = {key: k, message: x ? x.reason || "not available" : `unknown field ${k}`};
@@ -1610,38 +1801,81 @@ void main() {
     const vel = isVel(k), firstKey = L => (vel ? keyOf("vel", "", L) : keyOf("gas", k, L));
     /* back to the field still shown: re-plan its levels (another field's plan may have replaced them); a velocity view
        whose Weight changed meanwhile takes the full path, so the new weights load and are switched in */
-    if (species === k && (TEX.has(firstKey("L0")) || TEX.has(firstKey("L1"))) && (!vel || boundW === velW)) {
+    if (species === k && (hasRealTex(firstKey("L0")) || hasRealTex(firstKey("L1"))) && (!vel || boundW === velW)) {
       if (wanted !== k) { loadTok++; wanted = k; progMsg = null; clearProg(); ensure().catch(() => {}); } markSpecies(k); thumbLabel(); return true; }
     const tok = ++loadTok; wanted = k; markSpecies(k); viewer.loadError = null;
+    /* Cancel any stale in-flight fetches from the previous field/snapshot */
+    if (activeFieldAbort) { try { activeFieldAbort.abort(); } catch { /* ignore */ } }
+    activeFieldAbort = new AbortController();
     /* σ_los has no volume rendering; non-emissivity fields have no emission SB view: switch to integral mode if incompatible */
     const toInteg = !modeOk(k, mode) && setMode("integral"), modeNote = toInteg ? (k === "sigmalos" ? ", integral mode: the dispersion has no volume view" : ", integral mode: this field has no emission view") : "";
     /* final: the first frame waits for L0 alone (the coarse, whole-halo level); L1 and the rest follow (ensure / pump) */
     const cubes = fld(vel ? "vx" : k).cubes, L1st = cubes.L0 ? "L0" : "L1";
     const k1 = firstKey(L1st), tot1 = dlBytes(k1);
-    say(`loading ${lab(k)} (${L1st}, ${mb(tot1)})${modeNote}…`, false, false, "", true); announce(`loading ${lab(k)}${modeNote}`);
-    progMsg = () => { if (tok !== loadTok || species === k) { progMsg = null; return; } const p = PROG.get(k1);
-      if (p) say(`loading ${lab(k)} (${L1st}), ${mb(p.got)} of ${mb(p.total)}…`, false, false, "", true); else if (TEX.has(k1) || PEND.has(k1)) say(`preparing ${lab(k)}…`, false, false, "", true); };
-    try {
-      const t0 = performance.now(); stats.speciesAt ??= Math.round(t0);
-      /* a Weight change while this view loads re-plans without a new token and cancels this wait (its old weight key left
-         the plan): wait again for the current plan rather than report a false failure */
-      for (;;) { try { await ensure(); break; } catch (x) { if (!(x?.cancelled && tok === loadTok)) throw x; } }
-      if (tok !== loadTok) return false;
-      species = k; if (vel) boundW = velW; bindAll(); if (!vel) freeVel(); syncTfInputs(); applyTf(); tfUrl();
-      if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
-      else { const fk = activeFieldKey(), sCur = fieldTf(species); rangeState.lastFieldKey = fk; rangeState.emaLo = sCur.lo; rangeState.emaHi = sCur.hi; }
-      const gl = renderer.getContext(), t1 = performance.now(); draw(true); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
-      stats.firstFrameMs = performance.now() - t1; stats.firstBindMs = t1 - t0; stats.firstFrameAt ??= Math.round(performance.now());
-      if (toInteg) { const m = `${lab(k)} shown${modeNote}.`; say(m, false, true); setTimeout(() => { if (msgEl.textContent === m) say(""); }, 5000); } else say(""); announce(`${lab(k)} shown${modeNote}`); hostErr = null; lodStatus(); thumbLabel(); spinKick();
-      setTimeout(() => { ensure().catch(() => {}); calibrate(); }, 0);
-      return true;
-    } catch (x) {
-      if (tok !== loadTok) return false;
-      progMsg = null; viewer.loadError = {key: k, message: x.message}; wanted = species; markSpecies(species || null);
-      if (x instanceof HostError) hostMessage(x);
-      else say(`Could not load ${lab(k)}: ${String(x.message).replace(/\.?$/, ".")}` + (species ? ` Still showing ${lab(species)}.` : ""), true);
-      return false;
+    /* Wave 85A Frame 0 Instant Prior (<1 ms): immediately render an interactive coarse 3D halo prior
+       so the canvas is never blank while remote/HF volumes stream in the background. */
+    const seededPrior = !vel && mode !== "emission" && !hasRealTex(k1) && seedInstantPrior(k, L1st);
+    if (seededPrior) {
+      species = k;
+      bindAll(true);
+      syncTfInputs();
+      applyTf();
+      draw(true);
+      updateLodHud(offlinePriorOnly ? LOD_STAGE_OFFLINE_FALLBACK : LOD_STAGE_INSTANT_PRIOR, {
+        resolution: 32,
+        progress: offlinePriorOnly ? 1 : 0.1,
+        fieldLabel: lab(k),
+        field: k,
+      });
     }
+    if (offlinePriorOnly) {
+      say(hostDown ? `Offline preview (${hostDown} unreachable). Interactive coarse volume active.` : "Offline preview active.", false, true);
+      announce(`${lab(k)} offline preview shown`);
+      thumbLabel(); spinKick();
+      return true;
+    }
+    say(`loading ${lab(k)} (${L1st}, ${mb(tot1)})${modeNote}…`, false, false, "", true); announce(`loading ${lab(k)}${modeNote}`);
+    progMsg = () => { if (tok !== loadTok || (species === k && hasRealTex(k1))) { progMsg = null; return; } const p = PROG.get(k1);
+      if (p) {
+        const frac = p.total > 0 ? Math.min(0.95, p.got / p.total) : 0.25;
+        updateLodHud(LOD_STAGE_INSTANT_PRIOR, {resolution: 32, progress: frac, fieldLabel: lab(k), field: k});
+        say(`loading ${lab(k)} (${L1st}), ${mb(p.got)} of ${mb(p.total)}…`, false, false, "", true);
+      } else if (hasRealTex(k1) || PEND.has(k1)) say(`preparing ${lab(k)}…`, false, false, "", true); };
+    const finishUpgrade = (async () => {
+      try {
+        const t0 = performance.now(); stats.speciesAt ??= Math.round(t0);
+        /* a Weight change while this view loads re-plans without a new token and cancels this wait (its old weight key left
+           the plan): wait again for the current plan rather than report a false failure */
+        for (;;) { try { await ensure(); break; } catch (x) { if (!(x?.cancelled && tok === loadTok)) throw x; } }
+        if (tok !== loadTok) return false;
+        species = k; if (vel) boundW = velW; bindAll(); if (!vel) freeVel(); syncTfInputs(); applyTf(); tfUrl();
+        if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
+        else { const fk = activeFieldKey(), sCur = fieldTf(species); rangeState.lastFieldKey = fk; rangeState.emaLo = sCur.lo; rangeState.emaHi = sCur.hi; }
+        const gl = renderer.getContext(), t1 = performance.now(); draw(true); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        stats.firstFrameMs = performance.now() - t1; stats.firstBindMs = t1 - t0; stats.firstFrameAt ??= Math.round(performance.now());
+        if (toInteg) { const m = `${lab(k)} shown${modeNote}.`; say(m, false, true); setTimeout(() => { if (msgEl.textContent === m) say(""); }, 5000); } else say(""); announce(`${lab(k)} shown${modeNote}`); hostErr = null; lodStatus(); thumbLabel(); spinKick();
+        setTimeout(() => { ensure().catch(() => {}); calibrate(); }, 0);
+        return true;
+      } catch (x) {
+        if (tok !== loadTok || x?.cancelled) return false;
+        progMsg = null; viewer.loadError = {key: k, message: x.message};
+        if (seededPrior && TEX.has(k1)) {
+          updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, progress: 1, fieldLabel: lab(k), field: k});
+          if (x instanceof HostError) hostMessage(x);
+          else say(`Showing coarse preview for ${lab(k)} (remote fetch failed: ${String(x.message).replace(/\.?$/, ".")})`, false, true);
+          return true;
+        }
+        wanted = species; markSpecies(species || null);
+        if (x instanceof HostError) hostMessage(x);
+        else say(`Could not load ${lab(k)}: ${String(x.message).replace(/\.?$/, ".")}` + (species ? ` Still showing ${lab(species)}.` : ""), true);
+        return false;
+      }
+    })();
+    if (seededPrior && sOpts.nonBlocking) {
+      thumbLabel(); spinKick();
+      return true;
+    }
+    return finishUpgrade;
   }
   /* fix-ui V8: the gas-field options carry the unit of what is drawn (a column in integral mode, a density in volume mode) */
   /* fix-ui V8 / Phase 3: each field button's tooltip names what is drawn and its unit (a column in integral mode) */
@@ -1985,7 +2219,8 @@ void main() {
     const zw = zoomW();
     const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
     const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    const priorBound = hasPriorBound();
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
@@ -2079,7 +2314,12 @@ void main() {
     if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
-  let calPoll = 0;
+  let calPoll = 0, calQueries = [];
+  function clearCalQueries() {
+    const g = renderer.getContext?.();
+    if (g && calQueries.length) { for (const qy of calQueries) g.deleteQuery(qy); }
+    calQueries = [];
+  }
   function timeFrames(n, exact, movingExact) {
     const gl = renderer.getContext(), px = new Uint8Array(4), ts = [], keep = useMovingExact; useMovingExact = movingExact;
     for (let i = 0; i < n; i++) { const off = camera.position.clone().sub(controls.target).applyAxisAngle(camera.up, 2 * Math.PI / Math.max(n, 12));
@@ -2103,6 +2343,7 @@ void main() {
     const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : "") + `|px${Math.round(bufPx / 2e5)}`; if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
     const p0 = camera.position.clone();
     if (tq && gl.createQuery) {
@@ -2130,8 +2371,9 @@ void main() {
       applyCalibration(median(mCpu), bufPx > CAL_EXACT_PX ? median(eCpu) : NaN, pr0, bufPx);
       draw(true);
       const allQ = [...mQueries, ...eQueries], tStart = performance.now();
+      calQueries = allQ;
       const poll = () => {
-        calPoll = 0; if (ctxLost || calibrated !== sig) { allQ.forEach(qy => gl.deleteQuery(qy)); return; }
+        calPoll = 0; if (disposed || ctxLost || calibrated !== sig) { clearCalQueries(); return; }
         const ready = allQ.every(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT_AVAILABLE));
         if (!ready && performance.now() - tStart < 500) { calPoll = requestAnimationFrame(poll); return; }
         const dis = gl.getParameter(tq.GPU_DISJOINT_EXT);
@@ -2140,7 +2382,7 @@ void main() {
           const te = eQueries.length ? median(eQueries.map(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT) / 1e6)) : NaN;
           if (tm > 0) { applyCalibration(tm, te, pr0, bufPx); if (!moving && !spinRaf) draw(true); }
         }
-        allQ.forEach(qy => gl.deleteQuery(qy));
+        clearCalQueries();
       };
       calPoll = requestAnimationFrame(poll);
       return;
@@ -2561,6 +2803,7 @@ void main() {
     const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     if (next !== projMode) {
+      anim++;
       const hv = hVis();
       if (next === "ortho") {
         orthoCam.position.copy(perspCam.position); orthoCam.up.copy(perspCam.up).normalize();
@@ -2712,6 +2955,7 @@ void main() {
   async function applySceneSnapshot(snap = {}) {
     if (!snap || typeof snap !== "object") return false;
     if (snap.species && canShow(snap.species)) await setSpecies(snap.species);
+    if (disposed) return false;
     if (snap.emissionLine && isCloudyLine(snap.emissionLine)) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
@@ -2739,6 +2983,7 @@ void main() {
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
+    anim++;
     if (Array.isArray(snap.pivot) && snap.pivot.length === 3) {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
@@ -3426,12 +3671,13 @@ void main() {
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
-    dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+    lodHudState: () => (lodHudState ? {...lodHudState} : null),
+    dispose() { disposed = true; if (activeFieldAbort) { try { activeFieldAbort.abort(); } catch { /* ignore */ } activeFieldAbort = null; } clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       if (rqId) cancelAnimationFrame(rqId); rqId = 0; rq = false; clearTimeout(endT); endT = 0; clearTimeout(calResizeT); calResizeT = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
-      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
+      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0; clearCalQueries();
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
       try { dprMq?.removeEventListener("change", onDpr); } catch { /* ignore */ }
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
@@ -3587,7 +3833,8 @@ void main() {
   }
   function _attachThumb(host, o = {}) {
     if (!host) throw new Error("mountThumb: no host element");
-    if (thumbHost && thumbHost !== host) { if (thumbClick) thumbHost.removeEventListener("click", thumbClick); io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
+    if (thumbHost && thumbClick) { thumbHost.removeEventListener("click", thumbClick); thumbClick = null; }
+    if (thumbHost && thumbHost !== host) { io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
     thumbHost = host; thumbSpin = o.spin !== false; io?.observe(host); el.classList.toggle("v3d-notags", o.tags === false);
     if (typeof o.onOpen === "function") { thumbClick = ev => { ev.preventDefault(); o.onOpen(); }; host.addEventListener("click", thumbClick); }
     if (!docked || (docked === "full" && !onScreen("full") && shown(host))) dock("thumb");
@@ -3610,7 +3857,7 @@ void main() {
       if (tfBoot && canShow(tfBoot.k) && modeOk(tfBoot.k, "volume")) { k = tfBoot.k; mode = "volume"; markMode("volume"); speciesUnits();
         if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) tfs[k] = {...st, preset: st.preset || "custom"}; } }
       else if (modeBoot && modeOk(k || "nH", modeBoot)) { mode = modeBoot; markMode(modeBoot); speciesUnits(); }
-      return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0]);
+      return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0], {nonBlocking: true});
     })();
   }
   Object.assign(viewer, {dock, _attachFull, _attachThumb, _start});

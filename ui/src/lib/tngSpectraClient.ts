@@ -8,7 +8,24 @@ import type { PinnedComparisonRef } from '../state/comparison';
 import type { IonSpectrum, ScaleId, SpectralBand } from '../types';
 
 export type TngLoadMode = 'cutout_only' | 'spectra_only' | 'cutout_and_spectra';
+export type TngLoadModeInput = TngLoadMode | 'both' | 'spectra-only' | 'cutout-only';
 export type TngSightlinePickMode = 'index' | 'random' | 'nearest';
+
+/**
+ * Normalize a SALSA / TNG load mode string, accepting both canonical snake_case
+ * (`cutout_only`, `spectra_only`, `cutout_and_spectra`) and user-facing aliases
+ * (`cutout-only`, `spectra-only`, `both`).
+ */
+export function normalizeTngLoadMode(raw: string | null | undefined): TngLoadMode {
+  const key = (raw ?? '').trim().toLowerCase();
+  if (key === 'spectra_only' || key === 'spectra-only' || key === 'spectra') {
+    return 'spectra_only';
+  }
+  if (key === 'cutout_and_spectra' || key === 'cutout-and-spectra' || key === 'both') {
+    return 'cutout_and_spectra';
+  }
+  return 'cutout_only';
+}
 
 export interface SalsaSimulationSpec {
   name: string;
@@ -408,6 +425,10 @@ export interface TngLoadedSalsaEvent {
 export interface TngSpectraClientOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
+  /** Optional retry count for transient HTTP 429/502/503/504 responses (default 0). */
+  maxRetries?: number;
+  /** Base backoff delay in ms for client-side retries (default 250). */
+  retryDelayMs?: number;
 }
 
 // ============================================================================
@@ -595,15 +616,167 @@ export class TngSpectraNotFoundError extends Error {
   }
 }
 
+export interface TngHttpErrorInfo {
+  status: number;
+  category: string;
+  retryable: boolean;
+  message: string;
+  hint: string;
+}
+
+/**
+ * Classify HTTP 403/404/503/504 (and 401/429/502) responses from TNG/SALSA
+ * endpoints into actionable user error messages and retryability metadata.
+ */
+export function classifyTngHttpError(
+  status: number,
+  serverDetail?: string,
+  diagnosticHint?: string,
+): TngHttpErrorInfo {
+  const detail = serverDetail?.trim() ?? '';
+  const customHint = diagnosticHint?.trim() ?? '';
+
+  if (status === 401) {
+    const hint =
+      customHint ||
+      'Verify your TNG API key at tng-project.org/users/profile/ or paste a valid key.';
+    return {
+      status,
+      category: 'auth_unauthorized',
+      retryable: false,
+      message: detail || `IllustrisTNG authentication failed (HTTP 401). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 403) {
+    const hint =
+      customHint ||
+      'Verify your TNG API key at tng-project.org/users/profile/, or click Clear saved key and re-enter it.';
+    return {
+      status,
+      category: 'auth_forbidden',
+      retryable: false,
+      message: detail
+        ? detail.includes(hint)
+          ? detail
+          : `${detail} ${hint}`
+        : `IllustrisTNG access forbidden (HTTP 403). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 404) {
+    const hint =
+      customHint ||
+      'Verify the Simulation (TNG50-1, Eagle100-1, Simba100-1, TNG-Cluster), Redshift, Config, Instrument, and Ion.';
+    return {
+      status,
+      category: 'not_found',
+      retryable: false,
+      message: detail || `Requested TNG/SALSA resource was not found (HTTP 404). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 429) {
+    const hint = customHint || 'Rate limit reached; retry shortly or use local SSD cache.';
+    return {
+      status,
+      category: 'rate_limited',
+      retryable: true,
+      message: detail ? `${detail} ${hint}` : `IllustrisTNG rate limit reached (HTTP 429). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 503) {
+    const hint =
+      customHint ||
+      'IllustrisTNG/SALSA upstream service is temporarily unavailable; retry shortly or load a locally cached HDF5 file.';
+    return {
+      status,
+      category: 'service_unavailable',
+      retryable: true,
+      message: detail
+        ? detail.includes(hint)
+          ? detail
+          : `${detail} ${hint}`
+        : `IllustrisTNG/SALSA service unavailable (HTTP 503). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 504) {
+    const hint =
+      customHint ||
+      'Upstream TNG/SALSA gateway timed out; retry shortly, choose a smaller cutout preset, or load from local SSD cache.';
+    return {
+      status,
+      category: 'gateway_timeout',
+      retryable: true,
+      message: detail
+        ? detail.includes(hint)
+          ? detail
+          : `${detail} ${hint}`
+        : `IllustrisTNG/SALSA gateway timed out (HTTP 504). ${hint}`,
+      hint,
+    };
+  }
+  if (status === 502) {
+    const hint = customHint || 'Transient upstream gateway error; retry shortly.';
+    return {
+      status,
+      category: 'bad_gateway',
+      retryable: true,
+      message: detail ? `${detail} ${hint}` : `IllustrisTNG upstream bad gateway (HTTP 502). ${hint}`,
+      hint,
+    };
+  }
+  const hint = customHint || 'Check request parameters and retry.';
+  return {
+    status,
+    category: 'upstream_error',
+    retryable: false,
+    message: detail || `IllustrisTNG/SALSA request failed (HTTP ${status}).`,
+    hint,
+  };
+}
+
+/**
+ * Execute a fetch with bounded exponential backoff on transient HTTP 429/502/503/504 responses.
+ */
+export async function fetchWithRetryBackoff(
+  url: string,
+  init: RequestInit,
+  opts?: TngSpectraClientOptions,
+): Promise<Response> {
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const maxRetries = Math.max(0, Math.min(4, Math.floor(opts?.maxRetries ?? 0)));
+  const baseDelayMs = Math.max(0, opts?.retryDelayMs ?? 250);
+
+  let lastRes: Response | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await doFetch(url, init);
+    lastRes = res;
+    const isTransient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+    if (!isTransient || attempt === maxRetries) {
+      return res;
+    }
+    const delayMs = baseDelayMs * Math.pow(2, attempt);
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return lastRes!;
+}
+
 async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promise<T> {
   if (!res.ok) {
-    let detail = `${fallbackPrefix} (HTTP ${res.status})`;
+    let detail = '';
+    let diagnosticHint = '';
     let requestedFilename: string | null = null;
     let availableFiles: TngSpectraFileEntry[] = [];
     try {
       const body = (await res.json()) as {
         error?: string;
         message?: string;
+        diagnostic_hint?: string;
         requested_filename?: string;
         available_files?: TngSpectraFileEntry[];
       };
@@ -611,6 +784,9 @@ async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promi
         detail = body.error.trim();
       } else if (typeof body.message === 'string' && body.message.trim()) {
         detail = body.message.trim();
+      }
+      if (typeof body.diagnostic_hint === 'string' && body.diagnostic_hint.trim()) {
+        diagnosticHint = body.diagnostic_hint.trim();
       }
       if (typeof body.requested_filename === 'string' && body.requested_filename.trim()) {
         requestedFilename = body.requested_filename.trim();
@@ -622,9 +798,17 @@ async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promi
       // keep HTTP status message
     }
     if (res.status === 404 && (requestedFilename || availableFiles.length > 0)) {
-      throw new TngSpectraNotFoundError(detail, requestedFilename, availableFiles);
+      throw new TngSpectraNotFoundError(
+        detail || `${fallbackPrefix} (HTTP 404)`,
+        requestedFilename,
+        availableFiles,
+      );
     }
-    throw new Error(detail);
+    if (res.status === 403 || res.status === 404 || res.status === 503 || res.status === 504) {
+      const classified = classifyTngHttpError(res.status, detail || undefined, diagnosticHint || undefined);
+      throw new Error(classified.message);
+    }
+    throw new Error(detail || `${fallbackPrefix} (HTTP ${res.status})`);
   }
   return (await res.json()) as T;
 }
@@ -676,12 +860,15 @@ export async function fetchTngSpectrum(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectrumPayload> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/fetch`, {
-    method: 'POST',
-    headers: resolveHeaders(apiKey, true),
-    body: JSON.stringify(req),
-  });
+  const res = await fetchWithRetryBackoff(
+    `${base}/api/tng/spectra/fetch`,
+    {
+      method: 'POST',
+      headers: resolveHeaders(apiKey, true),
+      body: JSON.stringify(req),
+    },
+    opts,
+  );
   return parseJsonOrThrow<TngSpectrumPayload>(res, 'Failed to fetch TNG SALSA spectrum');
 }
 

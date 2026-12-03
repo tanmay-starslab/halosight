@@ -159,6 +159,22 @@ export function setTngRememberSessionEnabled(enabled: boolean): void {
   setTngSessionOnlyMode(!enabled);
 }
 
+/**
+ * Returns `true` when "Remember key locally" is active (persisted in `localStorage`
+ * across browser sessions rather than tab-scoped `sessionStorage`).
+ */
+export function isTngRememberKeyLocally(): boolean {
+  return !isTngSessionOnlyMode();
+}
+
+/**
+ * Set whether the IllustrisTNG API key should be remembered locally across browser
+ * sessions (`localStorage`) or kept only for the current tab session (`sessionStorage`).
+ */
+export function setTngRememberKeyLocally(remember: boolean): void {
+  setTngSessionOnlyMode(!remember);
+}
+
 function hydrateOnce(): void {
   if (initialized) return;
   initialized = true;
