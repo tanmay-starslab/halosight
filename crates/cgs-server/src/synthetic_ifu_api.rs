@@ -1,9 +1,14 @@
 //! HTTP API handlers for the Wave 87C Multi-Instrument Synthetic IFU Spectroscopy Data-Cube Engine.
 
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use crate::AppState;
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use cgs_core::synthetic_ifu::{
     get_synthetic_ifu_instruments, synthesize_ifu_cube, SyntheticIfuRequest,
 };
+use std::sync::Arc;
+
+/// Default maximum number of concurrent blocking synthetic IFU cube syntheses per server.
+pub const MAX_CONCURRENT_SYNTHETIC_IFU: usize = 4;
 
 /// `GET /api/science/synthetic-ifu/instruments` — list built-in IFU instrument presets
 /// (VLT/MUSE WFM, Keck/KCWI Blue Medium, JWST/NIRSpec IFU, XRISM/Resolve).
@@ -21,8 +26,29 @@ pub async fn instruments_handler(req_headers: axum::http::HeaderMap) -> impl Int
 /// with Gaussian LSF + PSF convolution and photon/read noise, returning 2D moment maps
 /// (M0, M1, M2), circular aperture 1D spectrum, flux-conservation diagnostics, and
 /// instrument metadata.
-pub async fn synthesize_handler(Json(req): Json<SyntheticIfuRequest>) -> impl IntoResponse {
-    match tokio::task::spawn_blocking(move || synthesize_ifu_cube(&req)).await {
+pub async fn synthesize_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SyntheticIfuRequest>,
+) -> impl IntoResponse {
+    let permit = match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Synthetic IFU concurrency semaphore closed"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        synthesize_ifu_cube(&req)
+    })
+    .await
+    {
         Ok(Ok(res)) => match serde_json::to_value(res) {
             Ok(val) => (StatusCode::OK, Json(val)).into_response(),
             Err(err) => (
@@ -157,5 +183,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn axum_synthetic_ifu_respects_concurrency_semaphore() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-synthetic-ifu-sem-test-cache")
+            .with_synthetic_ifu_concurrency(1);
+        let sem = state.synthetic_ifu_sem.clone();
+        let app = build_router(state);
+
+        let held_permit = sem.acquire_owned().await.unwrap();
+        let payload = serde_json::json!({
+            "instrument": "muse_wfm",
+            "redshift": 0.05,
+            "nx": 8,
+            "ny": 8,
+            "n_wave": 32,
+            "include_noise": false
+        });
+        let app_clone = app.clone();
+        let mut handle = tokio::spawn(async move {
+            app_clone
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/science/synthetic-ifu")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut handle).await;
+        assert!(
+            timed_out.is_err(),
+            "synthetic IFU synthesis completed despite exhausted concurrency semaphore"
+        );
+
+        drop(held_permit);
+        let resp = handle.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

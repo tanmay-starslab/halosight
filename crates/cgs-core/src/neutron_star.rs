@@ -21,6 +21,7 @@
 //! 5. RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX exporters.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -41,6 +42,11 @@ pub const R_G_SUN_KM: f64 = (G_CGS * M_SUN_G / C2_CGS) * 1.0e-5; // 1.476625 km
 pub const RHO_CGS_TO_KM2: f64 = (G_CGS / C2_CGS) * 1.0e10;
 /// Conversion from CGS pressure / energy density [dyne cm^-2] to geometric [km^-2].
 pub const P_CGS_TO_KM2: f64 = (G_CGS / (C2_CGS * C2_CGS)) * 1.0e10;
+const INV_P_CGS_TO_KM2: f64 = 1.0 / P_CGS_TO_KM2;
+const INV_R_G_SUN_KM: f64 = 1.0 / R_G_SUN_KM;
+const INV_RHO_NUC_CGS: f64 = 1.0 / RHO_NUC_CGS;
+const FOUR_PI: f64 = 4.0 * std::f64::consts::PI;
+const DEATH_LINE_COEFF: f64 = 2.818_382_931_264_455_e-17; // 10^-16.55
 /// Nuclear saturation density rho_nuc [g cm^-3].
 pub const RHO_NUC_CGS: f64 = 2.8e14;
 /// Read et al. (2009) core dividing density rho_1 = 10^14.7 g cm^-3.
@@ -207,28 +213,36 @@ pub struct EosPresetSpec {
 struct PolytropeSegment {
     rho_min: f64,
     p_min: f64,
+    p_min_geom: f64,
     k_cgs: f64,
     inv_k_cgs: f64,
+    inv_k_geom: f64,
     gamma: f64,
     inv_gamma: f64,
     inv_gamma_m1: f64,
     a_const: f64,
     one_plus_a_c2: f64,
+    one_plus_a_c2_geom: f64,
 }
 
 impl PolytropeSegment {
     #[inline]
     fn new(rho_min: f64, p_min: f64, k_cgs: f64, gamma: f64, a_const: f64) -> Self {
+        let inv_k_cgs = 1.0 / k_cgs;
+        let one_plus_a_c2 = (1.0 + a_const) * C2_CGS;
         Self {
             rho_min,
             p_min,
+            p_min_geom: p_min * P_CGS_TO_KM2,
             k_cgs,
-            inv_k_cgs: 1.0 / k_cgs,
+            inv_k_cgs,
+            inv_k_geom: inv_k_cgs * INV_P_CGS_TO_KM2,
             gamma,
             inv_gamma: 1.0 / gamma,
             inv_gamma_m1: 1.0 / (gamma - 1.0),
             a_const,
-            one_plus_a_c2: (1.0 + a_const) * C2_CGS,
+            one_plus_a_c2,
+            one_plus_a_c2_geom: one_plus_a_c2 * P_CGS_TO_KM2,
         }
     }
 }
@@ -403,15 +417,48 @@ impl PiecewisePolytropeEos {
         }
     }
 
-    /// Geometric energy density [km^-2] and dP/depsilon from geometric pressure [km^-2].
+    /// Fused `(P_cgs, eps_cgs, cs2)` at rest-mass density `rho_cgs` [g cm^-3],
+    /// computing `rho^gamma` once instead of three times.
     #[inline]
-    fn geom_state(&self, p_geom: f64) -> (f64, f64, f64) {
-        if p_geom <= 0.0 {
+    pub fn state_from_rho(&self, rho_cgs: f64) -> (f64, f64, f64) {
+        if !rho_cgs.is_finite() || rho_cgs <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
-        let p_cgs = p_geom / P_CGS_TO_KM2;
-        let (rho_cgs, eps_cgs, cs2) = self.state_from_pressure_cgs(p_cgs);
-        (rho_cgs, eps_cgs * P_CGS_TO_KM2, cs2)
+        let seg = self.segment_for_rho(rho_cgs);
+        let p = seg.k_cgs * rho_cgs.powf(seg.gamma);
+        let eps = seg.one_plus_a_c2 * rho_cgs + p * seg.inv_gamma_m1;
+        let cs2 = if eps + p > 0.0 {
+            (seg.gamma * p) / (eps + p)
+        } else {
+            0.0
+        };
+        (p, eps, cs2)
+    }
+
+    /// Geometric energy density [km^-2] and dP/depsilon from geometric pressure [km^-2]
+    /// using a monotonically-tracked segment hint for O(1) lookup during TOV integration.
+    #[inline]
+    fn geom_state_hinted(&self, p_geom: f64, hint: &mut usize) -> (f64, f64) {
+        if !p_geom.is_finite() || p_geom <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let mut idx = (*hint).min(self.segments.len() - 1);
+        while idx > 0 && p_geom < self.segments[idx].p_min_geom {
+            idx -= 1;
+        }
+        while idx + 1 < self.segments.len() && p_geom >= self.segments[idx + 1].p_min_geom {
+            idx += 1;
+        }
+        *hint = idx;
+        let seg = self.segments[idx];
+        let rho = (p_geom * seg.inv_k_geom).powf(seg.inv_gamma);
+        let eps_geom = seg.one_plus_a_c2_geom * rho + p_geom * seg.inv_gamma_m1;
+        let cs2 = if eps_geom + p_geom > 0.0 {
+            (seg.gamma * p_geom) / (eps_geom + p_geom)
+        } else {
+            0.0
+        };
+        (eps_geom, cs2)
     }
 }
 
@@ -510,28 +557,36 @@ pub fn binary_lambda_tilde(m1: f64, m2: f64, lambda1: f64, lambda2: f64) -> f64 
 }
 
 #[inline]
-fn tov_tidal_rhs(eos: &PiecewisePolytropeEos, r: f64, m: f64, p: f64, y: f64) -> (f64, f64, f64) {
+fn tov_tidal_rhs(
+    eos: &PiecewisePolytropeEos,
+    r: f64,
+    m: f64,
+    p: f64,
+    y: f64,
+    seg_hint: &mut usize,
+) -> (f64, f64, f64) {
     if r <= 0.0 || p <= 0.0 {
         return (0.0, 0.0, 0.0);
     }
-    let (_rho, eps, cs2) = eos.geom_state(p);
-    let r_minus_2m = (r - 2.0 * m).max(1.0e-12);
-    let four_pi = 4.0 * std::f64::consts::PI;
-    let r2 = r * r;
-    let r3 = r2 * r;
+    let (eps, cs2) = eos.geom_state_hinted(p, seg_hint);
+    let inv_r_minus_2m = 1.0 / (r - 2.0 * m).max(1.0e-12);
+    let inv_r = 1.0 / r;
+    let four_pi_r2 = FOUR_PI * r * r;
+    let four_pi_r3 = four_pi_r2 * r;
 
-    let dm_dr = four_pi * r2 * eps;
-    let m_eff = m + four_pi * r3 * p;
-    let dp_dr = -((eps + p) * m_eff) / (r * r_minus_2m);
+    let dm_dr = four_pi_r2 * eps;
+    let m_eff = m + four_pi_r3 * p;
+    let dp_dr = -((eps + p) * m_eff) * inv_r * inv_r_minus_2m;
 
     // Hinderer (2008) / Postnikov+10 Riccati ODE:
     // r dy/dr + y^2 + y F(r) + r^2 Q(r) = 0
-    let f_r = (r - four_pi * r3 * (eps - p)) / r_minus_2m;
+    let f_r = (r - four_pi_r3 * (eps - p)) * inv_r_minus_2m;
     let cs2_safe = cs2.max(1.0e-8);
     let inv_drho_dp_term = (eps + p) / cs2_safe;
-    let r2_q_r = (four_pi * r3 * (5.0 * eps + 9.0 * p + inv_drho_dp_term) - 6.0 * r) / r_minus_2m
-        - (2.0 * m_eff / r_minus_2m).powi(2);
-    let dy_dr = -(y * y + y * f_r + r2_q_r) / r;
+    let two_m_eff_over = 2.0 * m_eff * inv_r_minus_2m;
+    let r2_q_r = (four_pi_r3 * (5.0 * eps + 9.0 * p + inv_drho_dp_term) - 6.0 * r) * inv_r_minus_2m
+        - two_m_eff_over * two_m_eff_over;
+    let dy_dr = -(y * y + y * f_r + r2_q_r) * inv_r;
 
     (dm_dr, dp_dr, dy_dr)
 }
@@ -553,17 +608,14 @@ pub fn solve_tov_star_with_profile(
     record_profile: bool,
 ) -> (TovStarSolution, Vec<InteriorProfilePoint>) {
     let rho_c = rho_c_g_cm3.clamp(1.5e14, 1.0e16);
-    let p_c_cgs = eos.pressure_from_rho(rho_c);
-    let eps_c_cgs = eos.energy_density_from_rho(rho_c);
-    let cs2_c = eos.cs2_from_rho(rho_c);
+    let (p_c_cgs, eps_c_cgs, cs2_c) = eos.state_from_rho(rho_c);
 
     let p_c_geom = p_c_cgs * P_CGS_TO_KM2;
     let eps_c_geom = eps_c_cgs * P_CGS_TO_KM2;
 
     // Small analytic start radius r_0 = 1e-3 km (1 meter)
     let mut r = 1.0e-3_f64;
-    let four_pi = 4.0 * std::f64::consts::PI;
-    let mut m = (four_pi / 3.0) * eps_c_geom * r * r * r;
+    let mut m = (FOUR_PI / 3.0) * eps_c_geom * r * r * r;
     let mut p = p_c_geom
         - (2.0 * std::f64::consts::PI / 3.0)
             * (eps_c_geom + p_c_geom)
@@ -581,6 +633,8 @@ pub fn solve_tov_star_with_profile(
     };
 
     // Adaptive RK4 step size: fine near center and crust, brisk in outer core
+    let mut seg_hint = eos.segments.len() - 1;
+    let p_crust_thresh = 1.0e-4 * p_c_geom;
     let max_steps = 12_000_usize;
     for _ in 0..max_steps {
         if p <= p_surf || r > 40.0 {
@@ -590,13 +644,13 @@ pub fn solve_tov_star_with_profile(
             0.002
         } else if r < 0.5 {
             0.01
-        } else if p < 1.0e-4 * p_c_geom {
+        } else if p < p_crust_thresh {
             0.004
         } else {
             0.025
         };
 
-        let (k1_m, k1_p, k1_y) = tov_tidal_rhs(eos, r, m, p, y);
+        let (k1_m, k1_p, k1_y) = tov_tidal_rhs(eos, r, m, p, y, &mut seg_hint);
         // Limit step so P never drops more than 25% in a single step
         let dr = if k1_p < 0.0 {
             let max_dr_p = 0.25 * (p - p_surf).max(1.0e-22) / (-k1_p);
@@ -605,7 +659,8 @@ pub fn solve_tov_star_with_profile(
             dr_base
         };
 
-        let p2 = (p + 0.5 * dr * k1_p).max(0.0);
+        let half_dr = 0.5 * dr;
+        let p2 = (p + half_dr * k1_p).max(0.0);
         if p2 <= p_surf {
             // Linear interpolation to exact surface
             let frac = if k1_p < 0.0 {
@@ -619,9 +674,10 @@ pub fn solve_tov_star_with_profile(
             break;
         }
 
+        let mut h2 = seg_hint;
         let (k2_m, k2_p, k2_y) =
-            tov_tidal_rhs(eos, r + 0.5 * dr, m + 0.5 * dr * k1_m, p2, y + 0.5 * dr * k1_y);
-        let p3 = (p + 0.5 * dr * k2_p).max(0.0);
+            tov_tidal_rhs(eos, r + half_dr, m + half_dr * k1_m, p2, y + half_dr * k1_y, &mut h2);
+        let p3 = (p + half_dr * k2_p).max(0.0);
         if p3 <= p_surf {
             let frac = if k1_p < 0.0 {
                 ((p - p_surf) / (-k1_p * dr)).clamp(0.0, 1.0)
@@ -633,8 +689,9 @@ pub fn solve_tov_star_with_profile(
             y += frac * dr * k1_y;
             break;
         }
+        let mut h3 = h2;
         let (k3_m, k3_p, k3_y) =
-            tov_tidal_rhs(eos, r + 0.5 * dr, m + 0.5 * dr * k2_m, p3, y + 0.5 * dr * k2_y);
+            tov_tidal_rhs(eos, r + half_dr, m + half_dr * k2_m, p3, y + half_dr * k2_y, &mut h3);
         let p4 = (p + dr * k3_p).max(0.0);
         if p4 <= p_surf {
             let frac = if k1_p < 0.0 {
@@ -647,11 +704,13 @@ pub fn solve_tov_star_with_profile(
             y += frac * dr * k1_y;
             break;
         }
-        let (k4_m, k4_p, k4_y) = tov_tidal_rhs(eos, r + dr, m + dr * k3_m, p4, y + dr * k3_y);
+        let mut h4 = h3;
+        let (k4_m, k4_p, k4_y) = tov_tidal_rhs(eos, r + dr, m + dr * k3_m, p4, y + dr * k3_y, &mut h4);
 
-        let dm = (dr / 6.0) * (k1_m + 2.0 * k2_m + 2.0 * k3_m + k4_m);
-        let dp = (dr / 6.0) * (k1_p + 2.0 * k2_p + 2.0 * k3_p + k4_p);
-        let dy = (dr / 6.0) * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y);
+        let dr_over_6 = dr / 6.0;
+        let dm = dr_over_6 * (k1_m + 2.0 * k2_m + 2.0 * k3_m + k4_m);
+        let dp = dr_over_6 * (k1_p + 2.0 * k2_p + 2.0 * k3_p + k4_p);
+        let dy = dr_over_6 * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y);
 
         if p + dp <= p_surf {
             let frac = if dp < 0.0 {
@@ -671,18 +730,18 @@ pub fn solve_tov_star_with_profile(
         y += dy;
 
         if record_profile {
-            let p_cur_cgs = (p / P_CGS_TO_KM2).max(1.0);
+            let p_cur_cgs = (p * INV_P_CGS_TO_KM2).max(1.0);
             let (rho_cur, _eps_cur, cs2_cur) = eos.state_from_pressure_cgs(p_cur_cgs);
-            raw_profile.push((r, rho_cur, p_cur_cgs, m / R_G_SUN_KM, cs2_cur, y));
+            raw_profile.push((r, rho_cur, p_cur_cgs, m * INV_R_G_SUN_KM, cs2_cur, y));
         }
     }
 
     let radius_km = r.max(1.0e-3);
-    let mass_msun = (m / R_G_SUN_KM).max(0.0);
+    let mass_msun = (m * INV_R_G_SUN_KM).max(0.0);
     let compactness = (m / radius_km).clamp(0.0, 0.495);
     let (love_k2, lambda_tidal) = compute_love_k2_and_lambda(compactness, y);
     let surface_redshift_z = if compactness < 0.499 {
-        (1.0 - 2.0 * compactness).powf(-0.5) - 1.0
+        1.0 / (1.0 - 2.0 * compactness).sqrt() - 1.0
     } else {
         0.0
     };
@@ -936,13 +995,13 @@ pub fn compute_eos_curve(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<Eo
         let frac = (i as f64) / ((n - 1) as f64);
         let log_rho = log_min + frac * (log_max - log_min);
         let rho = 10.0_f64.powf(log_rho);
-        let p = eos.pressure_from_rho(rho).max(1.0);
-        let eps = eos.energy_density_from_rho(rho).max(1.0);
-        let cs2 = eos.cs2_from_rho(rho);
+        let (p_raw, eps_raw, cs2) = eos.state_from_rho(rho);
+        let p = p_raw.max(1.0);
+        let eps = eps_raw.max(1.0);
         pts.push(EosCurvePoint {
             rho_g_cm3: rho,
             log10_rho: log_rho,
-            rho_over_rho_nuc: rho / RHO_NUC_CGS,
+            rho_over_rho_nuc: rho * INV_RHO_NUC_CGS,
             p_dyne_cm2: p,
             log10_p: p.log10(),
             eps_erg_cm3: eps,
@@ -1143,7 +1202,7 @@ pub fn pulsar_death_line_pdot(period_s: f64) -> f64 {
     if !period_s.is_finite() || period_s <= 0.0 {
         return 0.0;
     }
-    10.0_f64.powf(-16.55) * period_s.powi(3)
+    DEATH_LINE_COEFF * period_s * period_s * period_s
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1385,15 +1444,19 @@ pub fn dispersion_delay_ms(dm_pc_cm3: f64, nu_mhz: f64, nu_ref_mhz: f64) -> f64 
     DISPERSION_CONST_MS_MHZ2 * dm_pc_cm3 * (1.0 / (nu_mhz * nu_mhz) - 1.0 / (nu_ref_mhz * nu_ref_mhz))
 }
 
+#[inline]
+fn scattering_tau_1ghz_ms(dm_pc_cm3: f64) -> f64 {
+    let log_dm = dm_pc_cm3.max(1.0).log10();
+    let log_tau_1ghz = -6.46 + 0.154 * log_dm + 1.07 * log_dm * log_dm;
+    10.0_f64.powf(log_tau_1ghz.clamp(-8.0, 5.0))
+}
+
 /// Bhat et al. (2004) empirical ISM pulse-broadening timescale at 1 GHz scaled as nu^-4.4 [ms].
 pub fn scattering_tau_ms(dm_pc_cm3: f64, nu_mhz: f64) -> f64 {
     if !dm_pc_cm3.is_finite() || !nu_mhz.is_finite() || dm_pc_cm3 <= 0.0 || nu_mhz <= 0.0 {
         return 0.0;
     }
-    let log_dm = dm_pc_cm3.max(1.0).log10();
-    let log_tau_1ghz = -6.46 + 0.154 * log_dm + 1.07 * log_dm * log_dm;
-    let tau_1ghz = 10.0_f64.powf(log_tau_1ghz.clamp(-8.0, 5.0));
-    tau_1ghz * (nu_mhz / 1000.0).powf(-4.4)
+    scattering_tau_1ghz_ms(dm_pc_cm3) * (nu_mhz * 1.0e-3).powf(-4.4)
 }
 
 /// Abramowitz & Stegun 7.1.26 rational approximation for erfc(x) (x >= 0, accuracy < 1.5e-7).
@@ -1420,37 +1483,73 @@ fn erfcx_nonneg(x: f64) -> f64 {
     }
 }
 
+/// Precomputed Exponentially Modified Gaussian evaluator hoisting per-channel reciprocals.
+#[derive(Debug, Clone, Copy)]
+struct EmgKernel {
+    pure_gaussian: bool,
+    inv_sw: f64,
+    gauss_norm: f64,
+    inv_tau: f64,
+    half_inv_tau: f64,
+    u_offset: f64,
+    inv_sqrt2_sw: f64,
+    half_sw_over_tau_sq: f64,
+}
+
+impl EmgKernel {
+    #[inline]
+    fn new(sigma_w_ms: f64, tau_s_ms: f64) -> Self {
+        const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+        let sw = sigma_w_ms.max(1.0e-4);
+        let inv_sw = 1.0 / sw;
+        let pure_gaussian = tau_s_ms <= 1.0e-3 * sw;
+        let inv_tau = if pure_gaussian { 0.0 } else { 1.0 / tau_s_ms };
+        let sw_over_tau = sw * inv_tau;
+        Self {
+            pure_gaussian,
+            inv_sw,
+            gauss_norm: INV_SQRT_2PI * inv_sw,
+            inv_tau,
+            half_inv_tau: 0.5 * inv_tau,
+            u_offset: sw_over_tau * std::f64::consts::FRAC_1_SQRT_2,
+            inv_sqrt2_sw: inv_sw * std::f64::consts::FRAC_1_SQRT_2,
+            half_sw_over_tau_sq: 0.5 * sw_over_tau * sw_over_tau,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, t_ms: f64) -> f64 {
+        let z = t_ms * self.inv_sw;
+        let gauss_arg = -0.5 * z * z;
+        if self.pure_gaussian {
+            return self.gauss_norm * gauss_arg.exp();
+        }
+        let u = self.u_offset - t_ms * self.inv_sqrt2_sw;
+        if u >= 0.0 {
+            let val = self.half_inv_tau * gauss_arg.exp() * erfcx_nonneg(u);
+            if val.is_finite() && val >= 0.0 {
+                val
+            } else {
+                0.0
+            }
+        } else {
+            let exp_arg = (self.half_sw_over_tau_sq - t_ms * self.inv_tau).clamp(-700.0, 50.0);
+            let term1 = self.inv_tau * exp_arg.exp();
+            let term2 = self.half_inv_tau * gauss_arg.exp() * erfcx_nonneg(-u);
+            let val = (term1 - term2).max(0.0);
+            if val.is_finite() {
+                val
+            } else {
+                let _ = erfc_nonneg(-u);
+                0.0
+            }
+        }
+    }
+}
+
 /// Exponentially Modified Gaussian (Gaussian pulse width sigma_w convolved with exp(-t/tau_s)/tau_s).
 pub fn emg_pulse_profile(t_ms: f64, sigma_w_ms: f64, tau_s_ms: f64) -> f64 {
-    let sw = sigma_w_ms.max(1.0e-4);
-    let sqrt2 = std::f64::consts::SQRT_2;
-    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-    if tau_s_ms <= 1.0e-3 * sw {
-        let z = t_ms / sw;
-        return (inv_sqrt_2pi / sw) * (-0.5 * z * z).exp();
-    }
-    let u = sw / (sqrt2 * tau_s_ms) - t_ms / (sqrt2 * sw);
-    let gauss_arg = -0.5 * (t_ms / sw).powi(2);
-    if u >= 0.0 {
-        let val = (0.5 / tau_s_ms) * gauss_arg.exp() * erfcx_nonneg(u);
-        if val.is_finite() && val >= 0.0 {
-            val
-        } else {
-            0.0
-        }
-    } else {
-        let exp_arg = (0.5 * (sw / tau_s_ms).powi(2) - t_ms / tau_s_ms).clamp(-700.0, 50.0);
-        let term1 = (1.0 / tau_s_ms) * exp_arg.exp();
-        let term2 = (0.5 / tau_s_ms) * gauss_arg.exp() * erfcx_nonneg(-u);
-        let val = (term1 - term2).max(0.0);
-        if val.is_finite() {
-            val
-        } else {
-            // Fallback using erfc_nonneg directly
-            let _ = erfc_nonneg(-u);
-            0.0
-        }
-    }
+    EmgKernel::new(sigma_w_ms, tau_s_ms).eval(t_ms)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1496,6 +1595,9 @@ fn compute_radio_dispersion_bundle(
     let dm = dm_pc_cm3.clamp(2.0, 2000.0);
     let sw = pulse_width_ms.clamp(0.2, 30.0);
     let nu_ref = 1500.0_f64;
+    let inv_nu_ref2 = 1.0 / (nu_ref * nu_ref);
+    let dm_disp_const = DISPERSION_CONST_MS_MHZ2 * dm;
+    let tau_1ghz = scattering_tau_1ghz_ms(dm);
 
     // 1. Exact dispersion & scattering sweep across 300-1500 MHz
     let n_sweep = 49_usize;
@@ -1504,15 +1606,20 @@ fn compute_radio_dispersion_bundle(
         let nu = 300.0 + (1200.0 * (i as f64) / ((n_sweep - 1) as f64));
         sweep.push(DispersionSweepPoint {
             nu_mhz: nu,
-            delay_ms: dispersion_delay_ms(dm, nu, nu_ref),
-            tau_scatter_ms: scattering_tau_ms(dm, nu),
+            delay_ms: dm_disp_const * (1.0 / (nu * nu) - inv_nu_ref2),
+            tau_scatter_ms: tau_1ghz * (nu * 1.0e-3).powf(-4.4),
         });
     }
 
     // 2. De-dispersed scattered pulse profiles at 400, 800, 1400 MHz
-    let tau_400 = scattering_tau_ms(dm, 400.0);
-    let tau_800 = scattering_tau_ms(dm, 800.0);
-    let tau_1400 = scattering_tau_ms(dm, 1400.0);
+    let tau_400 = tau_1ghz * 0.4_f64.powf(-4.4);
+    let tau_800 = tau_1ghz * 0.8_f64.powf(-4.4);
+    let tau_1400 = tau_1ghz * 1.4_f64.powf(-4.4);
+
+    let k_400 = EmgKernel::new(sw, tau_400);
+    let k_800 = EmgKernel::new(sw, tau_800);
+    let k_1400 = EmgKernel::new(sw, tau_1400);
+    let k_int = EmgKernel::new(sw, 0.0);
 
     let t_left = -4.0 * sw;
     let t_right = (5.0 * sw + 4.5 * tau_400.min(18.0 * sw)).max(8.0 * sw);
@@ -1523,28 +1630,29 @@ fn compute_radio_dispersion_bundle(
     let mut raw_int = Vec::with_capacity(n_prof);
     let mut ts = Vec::with_capacity(n_prof);
 
+    let dt_prof = (t_right - t_left) / ((n_prof - 1) as f64);
     for i in 0..n_prof {
-        let t = t_left + (t_right - t_left) * (i as f64) / ((n_prof - 1) as f64);
+        let t = t_left + dt_prof * (i as f64);
         ts.push(t);
-        raw_400.push(emg_pulse_profile(t, sw, tau_400));
-        raw_800.push(emg_pulse_profile(t, sw, tau_800));
-        raw_1400.push(emg_pulse_profile(t, sw, tau_1400));
-        raw_int.push(emg_pulse_profile(t, sw, 0.0));
+        raw_400.push(k_400.eval(t));
+        raw_800.push(k_800.eval(t));
+        raw_1400.push(k_1400.eval(t));
+        raw_int.push(k_int.eval(t));
     }
     let norm = |v: &[f64]| -> f64 { v.iter().copied().fold(0.0_f64, f64::max).max(1.0e-30) };
-    let n400 = norm(&raw_400);
-    let n800 = norm(&raw_800);
-    let n1400 = norm(&raw_1400);
-    let nint = norm(&raw_int);
+    let inv_n400 = 1.0 / norm(&raw_400);
+    let inv_n800 = 1.0 / norm(&raw_800);
+    let inv_n1400 = 1.0 / norm(&raw_1400);
+    let inv_nint = 1.0 / norm(&raw_int);
 
     let mut pulse_profiles = Vec::with_capacity(n_prof);
     for i in 0..n_prof {
         pulse_profiles.push(ScatteredPulsePoint {
             t_ms: ts[i],
-            flux_400mhz: raw_400[i] / n400,
-            flux_800mhz: raw_800[i] / n800,
-            flux_1400mhz: raw_1400[i] / n1400,
-            flux_intrinsic: raw_int[i] / nint,
+            flux_400mhz: raw_400[i] * inv_n400,
+            flux_800mhz: raw_800[i] * inv_n800,
+            flux_1400mhz: raw_1400[i] * inv_n1400,
+            flux_intrinsic: raw_int[i] * inv_nint,
         });
     }
 
@@ -1553,28 +1661,36 @@ fn compute_radio_dispersion_bundle(
     let n_time = 96_usize;
     let nu_min = 400.0_f64;
     let nu_max = 1400.0_f64;
-    let sweep_total = dispersion_delay_ms(dm, nu_min, nu_max);
+    let inv_nu_max2 = 1.0 / (nu_max * nu_max);
+    let sweep_total = dm_disp_const * (1.0 / (nu_min * nu_min) - inv_nu_max2);
     let t_pad = (0.10 * sweep_total).max(3.5 * sw);
     let t_min = -t_pad;
     let t_max = sweep_total + t_pad + (2.5 * tau_400).min(0.45 * sweep_total + 6.0 * sw);
     let eff_sw = sw.max(0.014 * (t_max - t_min));
+    let dt_wf = (t_max - t_min) / ((n_time - 1) as f64);
+    let dnu_wf = (nu_max - nu_min) / ((n_freq - 1) as f64);
+    let tau_cap = 0.55 * (t_max - t_min);
 
     let mut intensity = vec![0.0_f64; n_freq * n_time];
     for f_idx in 0..n_freq {
-        let nu = nu_min + (nu_max - nu_min) * (f_idx as f64) / ((n_freq - 1) as f64);
-        let dt = dispersion_delay_ms(dm, nu, nu_max);
-        let tau_nu = scattering_tau_ms(dm, nu).min(0.55 * (t_max - t_min));
+        let nu = nu_min + dnu_wf * (f_idx as f64);
+        let dt = dm_disp_const * (1.0 / (nu * nu) - inv_nu_max2);
+        let tau_nu = (tau_1ghz * (nu * 1.0e-3).powf(-4.4)).min(tau_cap);
+        let kernel = EmgKernel::new(eff_sw, tau_nu);
+        let row_start = f_idx * n_time;
+        let row = &mut intensity[row_start..row_start + n_time];
         let mut row_max = 1.0e-30_f64;
-        for t_idx in 0..n_time {
-            let t = t_min + (t_max - t_min) * (t_idx as f64) / ((n_time - 1) as f64);
-            let val = emg_pulse_profile(t - dt, eff_sw, tau_nu);
-            intensity[f_idx * n_time + t_idx] = val;
+        for (t_idx, slot) in row.iter_mut().enumerate() {
+            let t = t_min + dt_wf * (t_idx as f64);
+            let val = kernel.eval(t - dt);
+            *slot = val;
             if val > row_max {
                 row_max = val;
             }
         }
-        for t_idx in 0..n_time {
-            intensity[f_idx * n_time + t_idx] /= row_max;
+        let inv_row_max = 1.0 / row_max;
+        for slot in row.iter_mut() {
+            *slot *= inv_row_max;
         }
     }
 
@@ -2023,7 +2139,8 @@ pub fn format_neutron_star_bibtex() -> String {
 pub fn format_neutron_star_csv(res: &NeutronStarResult) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("# Cosmic Gas Studio - Neutron Star EoS & Relativistic TOV Export (Wave 60A)\r\n");
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "# EoS: {}, stiffness_scale={:.3}, M_TOV={:.4} M_sun, R_1.4={:.3} km, Lambda_1.4={:.1}, Lambda_tilde_GW170817={:.1}\r\n",
         res.eos_preset_name,
         res.stiffness_scale,
@@ -2031,12 +2148,13 @@ pub fn format_neutron_star_csv(res: &NeutronStarResult) -> String {
         res.r_14_km,
         res.lambda_14,
         res.lambda_tilde_gw170817,
-    ));
+    );
     out.push_str(
         "rho_c_g_cm3,p_c_dyne_cm2,mass_msun,radius_km,compactness,love_k2,lambda_tidal,central_cs2,surface_redshift_z\r\n",
     );
     for pt in &res.mr_sequence {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{:.6e},{:.6e},{:.5},{:.4},{:.5},{:.6},{:.2},{:.5},{:.5}\r\n",
             pt.rho_c_g_cm3,
             pt.p_c_dyne_cm2,
@@ -2047,7 +2165,7 @@ pub fn format_neutron_star_csv(res: &NeutronStarResult) -> String {
             pt.lambda_tidal,
             pt.central_cs2,
             pt.surface_redshift_z,
-        ));
+        );
     }
     out
 }
@@ -2071,45 +2189,31 @@ pub fn format_neutron_star_apj_latex(res: &NeutronStarResult) -> String {
     out.push_str("  \\colhead{} & \\colhead{($M_\\odot$)} & \\colhead{(km)} & \\colhead{(km)} & \\colhead{} & \\colhead{} & \\colhead{} & \\colhead{($\\Lambda_{1.4}\\le 580$)} & \\colhead{}\n");
     out.push_str("}\n");
     out.push_str("\\startdata\n");
-    for row in &res.scorecard {
-        let r208_str = match row.r_208_km {
-            Some(r) => format!("{r:.2}"),
-            None => "\\nodata".to_string(),
-        };
+    let write_row = |out: &mut String, name_suffix: &str, row: &EosScorecardRow| {
         let gw_str = if row.pass_gw170817_lambda { "Pass" } else { "Fail" };
-        out.push_str(&format!(
-            "{} & {:.2} & {:.2} & {} & {:.0} & {:.0} & {:.2} & {} & {} \\\\\n",
-            row.preset_name,
-            row.m_tov_msun,
-            row.r_14_km,
-            r208_str,
-            row.lambda_14,
-            row.lambda_tilde_gw170817,
-            row.max_cs2,
-            gw_str,
-            row.verdict,
-        ));
+        let _ = write!(
+            out,
+            "{}{} & {:.2} & {:.2} & ",
+            row.preset_name, name_suffix, row.m_tov_msun, row.r_14_km
+        );
+        match row.r_208_km {
+            Some(r) => {
+                let _ = write!(out, "{r:.2}");
+            }
+            None => out.push_str("\\nodata"),
+        }
+        let _ = writeln!(
+            out,
+            " & {:.0} & {:.0} & {:.2} & {} & {} \\\\",
+            row.lambda_14, row.lambda_tilde_gw170817, row.max_cs2, gw_str, row.verdict,
+        );
+    };
+    for row in &res.scorecard {
+        write_row(&mut out, "", row);
     }
     if (res.stiffness_scale - 1.0).abs() > 1.0e-3 {
-        let row = &res.active_scorecard;
-        let r208_str = match row.r_208_km {
-            Some(r) => format!("{r:.2}"),
-            None => "\\nodata".to_string(),
-        };
-        let gw_str = if row.pass_gw170817_lambda { "Pass" } else { "Fail" };
         out.push_str("\\hline\n");
-        out.push_str(&format!(
-            "{} (Active) & {:.2} & {:.2} & {} & {:.0} & {:.0} & {:.2} & {} & {} \\\\\n",
-            row.preset_name,
-            row.m_tov_msun,
-            row.r_14_km,
-            r208_str,
-            row.lambda_14,
-            row.lambda_tilde_gw170817,
-            row.max_cs2,
-            gw_str,
-            row.verdict,
-        ));
+        write_row(&mut out, " (Active)", &res.active_scorecard);
     }
     out.push_str("\\enddata\n");
     out.push_str("\\tablecomments{Computed via RK4 integration of the TOV equations coupled to the Hinderer (2008) quadrupolar tidal perturbation ODE using Read et al. (2009) piecewise-polytrope nuclear equations of state. Observational benchmarks: PSR J0740+6620 ($M \\ge 2.01\\,M_\\odot$), NICER PSR J0030+0451, PSR J0437-4715, PSR J0740+6620, and GW170817 ($\\Lambda_{1.4} = 190^{+390}_{-120}$).}\n");
@@ -2343,5 +2447,51 @@ mod tests {
             assert!((a.m_tov_msun - b.m_tov_msun).abs() < 1.0e-15);
             assert!((a.r_14_km - b.r_14_km).abs() < 1.0e-15);
         }
+    }
+
+    #[test]
+    fn test_wave93d_neutron_star_golden_parity() {
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Sly4, 1.05);
+        let mut hint = eos.segments.len() - 1;
+        for &rho in &[2.0e15, 1.0e15, 6.0e14, 2.0e14, 5.0e12, 1.0e10] {
+            let (p, eps, cs2) = eos.state_from_rho(rho);
+            let p_ref = eos.pressure_from_rho(rho);
+            let eps_ref = eos.energy_density_from_rho(rho);
+            let cs2_ref = eos.cs2_from_rho(rho);
+            assert!((p - p_ref).abs() / p_ref < 1.0e-13);
+            assert!((eps - eps_ref).abs() / eps_ref < 1.0e-13);
+            assert!((cs2 - cs2_ref).abs() < 1.0e-13);
+
+            // Hinted geometric state matches CGS state_from_pressure_cgs to <= 1e-12
+            let p_geom = p * P_CGS_TO_KM2;
+            let (eps_g, cs2_g) = eos.geom_state_hinted(p_geom, &mut hint);
+            let (_, eps_cgs_ref, cs2_cgs_ref) = eos.state_from_pressure_cgs(p);
+            assert!((eps_g - eps_cgs_ref * P_CGS_TO_KM2).abs() / (eps_cgs_ref * P_CGS_TO_KM2) < 1.0e-12);
+            assert!((cs2_g - cs2_cgs_ref).abs() < 1.0e-12);
+        }
+
+        // Death line constant parity
+        let p_s = 0.5_f64;
+        let dl_ref = 10.0_f64.powf(-16.55) * p_s.powi(3);
+        assert!((pulsar_death_line_pdot(p_s) - dl_ref).abs() / dl_ref < 1.0e-12);
+
+        // EMG kernel & scattering parity
+        let kernel = EmgKernel::new(2.5, 4.2);
+        for &t in &[-5.0, -1.0, 0.0, 2.0, 8.0, 20.0] {
+            let v1 = kernel.eval(t);
+            let v2 = emg_pulse_profile(t, 2.5, 4.2);
+            assert!((v1 - v2).abs() <= 1.0e-14 * v2.max(1.0));
+        }
+
+        // Exporters parity & integrity
+        let res = analyze_neutron_star(&NeutronStarRequest {
+            eos_preset: EosPreset::Sly4,
+            stiffness_scale: 1.05,
+            ..Default::default()
+        });
+        let csv = format_neutron_star_csv(&res);
+        assert!(csv.contains("rho_c_g_cm3,p_c_dyne_cm2,mass_msun"));
+        let tex = format_neutron_star_apj_latex(&res);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("(Active)"));
     }
 }

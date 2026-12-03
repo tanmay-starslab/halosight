@@ -2029,7 +2029,73 @@ void main() {
   const tfTex = RM.tfTex || (() => { const t = new T.DataTexture(new Uint8Array(TF_W * TF_H * 4), TF_W, TF_H, T.RGBAFormat, T.UnsignedByteType);
     t.minFilter = t.magFilter = T.LinearFilter; t.wrapS = t.wrapT = T.ClampToEdgeWrapping; t.needsUpdate = true; if (U.uTF) U.uTF.value = t; return t; })();
   let tfBaked = "", tfRow = null;
-  function applyTfMode() { const on = !!manifest && tfOn();
+  let studioTf2d = null;
+  let studioTf2dTex = null;
+  function applyStudioTf2dUniforms() {
+    if (!studioTf2d?.enabled || !U) return false;
+    if (U.uTFOn) U.uTFOn.value = 1;
+    if (U.uTF2D) U.uTF2D.value = 1;
+    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
+    if (U.uShade) U.uShade.value = studioTf2d.shade;
+    if (U.uTFW) U.uTFW.value = 0;
+    if (U.uGamma) U.uGamma.value = 0;
+    return true;
+  }
+  function setTransferFunction2D(msg = {}) {
+    const enabled = Boolean(msg && msg.enabled && msg.lut && msg.lut.rgba);
+    if (!enabled) {
+      studioTf2d = null;
+      if (studioTf2dTex) {
+        if (U.uTF && U.uTF.value === studioTf2dTex) U.uTF.value = tfTex;
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+      }
+      tfBaked = "";
+      applyTfMode();
+      render();
+      return { enabled: false, presetId: null };
+    }
+    const w = Math.max(2, Math.round(Number(msg.lut.valueBins) || TF_W));
+    const h = Math.max(2, Math.round(Number(msg.lut.gradientBins) || TF_H));
+    const raw = msg.lut.rgba instanceof Uint8Array ? msg.lut.rgba : new Uint8Array(msg.lut.rgba);
+    const expected = w * h * 4;
+    if (raw.length < expected) return { enabled: false, presetId: null };
+    if (tfTex?.image?.data?.length === expected) {
+      if (studioTf2dTex) {
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+      }
+      tfTex.image.data.set(raw.subarray(0, expected));
+      tfTex.needsUpdate = true;
+      if (U.uTF && U.uTF.value !== tfTex) U.uTF.value = tfTex;
+    } else if (T?.DataTexture) {
+      if (studioTf2dTex) studioTf2dTex.dispose?.();
+      studioTf2dTex = new T.DataTexture(new Uint8Array(raw.subarray(0, expected)), w, h, T.RGBAFormat, T.UnsignedByteType);
+      studioTf2dTex.minFilter = studioTf2dTex.magFilter = T.LinearFilter;
+      studioTf2dTex.wrapS = studioTf2dTex.wrapT = T.ClampToEdgeWrapping;
+      studioTf2dTex.needsUpdate = true;
+      if (U.uTF) U.uTF.value = studioTf2dTex;
+    }
+    const shading = msg.config?.shading || {};
+    const gradEmph = Number.isFinite(+shading.gradientEmphasis) ? Math.max(0.25, Math.min(4.0, +shading.gradientEmphasis)) : 1.0;
+    const gradMax = Math.max(0.08, Math.min(2.0, 0.5 / gradEmph));
+    const diff = Number.isFinite(+shading.diffuse) ? Math.max(0, Math.min(1, +shading.diffuse)) : 0.62;
+    const spec = Number.isFinite(+shading.specular) ? Math.max(0, Math.min(1, +shading.specular)) : 0.25;
+    const shade = Math.max(0, Math.min(1, diff * 0.7 + spec * 0.5));
+    studioTf2d = {
+      enabled: true,
+      presetId: typeof msg.presetId === "string" ? msg.presetId : "custom",
+      gradMax,
+      shade,
+      width: w,
+      height: h,
+    };
+    applyStudioTf2dUniforms();
+    render();
+    return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
+  }
+  function applyTfMode() { if (studioTf2d?.enabled) { applyStudioTf2dUniforms(); return; } const on = !!manifest && tfOn();
     if (U.uTFOn) U.uTFOn.value = on ? 1 : 0; if (!on) return;
     const st = tfs[species], f = fld(species), cm = fieldTf(species, "volume").cmap, key = encodeTF(st) + "|" + cm;
     if (key !== tfBaked) { const b = buildTF(st, lut(cm), st.win); tfTex.image.data.set(b); tfTex.needsUpdate = true; tfBaked = key;
@@ -3648,7 +3714,8 @@ void main() {
         RM.lutTex.needsUpdate = true;
         lastCmap = "__studio_custom__";
       }
-      if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
+      if (studioTf2d?.enabled) applyStudioTf2dUniforms();
+      else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
     }
     if (state.stars && typeof state.stars === "object") {
       const s = state.stars;
@@ -3732,7 +3799,7 @@ void main() {
   }
 
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
-    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit, compositePostFxToCanvas,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
@@ -3775,7 +3842,7 @@ void main() {
       disposeObj(volMesh.geometry); disposeObj(blitGeom);
       for (const o of TEX.values()) disposeObj(o.tex);
       TEX.clear();
-      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
+      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex); disposeObj(studioTf2dTex);
       disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(moveRT); disposeObj(blitMat); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
