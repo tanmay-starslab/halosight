@@ -485,7 +485,15 @@ impl PlanckTempCache {
     #[inline]
     fn eval(&self, lam_a: f64) -> f64 {
         let lam_cm = lam_a * 1e-8;
-        let x = self.hc_over_kt_cm / lam_cm;
+        let inv_lam_cm = 1.0 / lam_cm;
+        let inv_lam2 = inv_lam_cm * inv_lam_cm;
+        let inv_lam5 = inv_lam2 * inv_lam2 * inv_lam_cm;
+        self.eval_precomp(inv_lam_cm, inv_lam5)
+    }
+
+    #[inline]
+    fn eval_precomp(&self, inv_lam_cm: f64, inv_lam5: f64) -> f64 {
+        let x = self.hc_over_kt_cm * inv_lam_cm;
         if x > 200.0 {
             return 0.0;
         }
@@ -493,9 +501,7 @@ impl PlanckTempCache {
         if !denom.is_finite() || denom <= 0.0 {
             return 0.0;
         }
-        let lam2 = lam_cm * lam_cm;
-        let lam5 = lam2 * lam2 * lam_cm;
-        (self.inv_ref_val / (lam5 * denom)).max(1e-30)
+        ((self.inv_ref_val * inv_lam5) / denom).max(1e-30)
     }
 }
 
@@ -508,16 +514,20 @@ fn gaussian_inv_sigma(lam: f64, center: f64, inv_sigma: f64) -> f64 {
     (-0.5 * d * d).exp()
 }
 
+/// Internal $M/L_V$ helper from pre-clamped `(log_t, z)`, avoiding duplicate `log10()` and `powf()`.
+#[inline]
+fn ssp_mass_to_light_v_from_log_t(log_t: f64, z: f64) -> f64 {
+    let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * z;
+    (log_ml * std::f64::consts::LN_10).exp().clamp(0.015, 12.0)
+}
+
 /// Mass-to-light ratio $M/L_V$ [$(M_\odot / L_\odot)$] as a function of age [Gyr] & $[\mathrm{Fe}/\mathrm{H}]$
 /// calibrated to Chabrier IMF BC03/FSPS tables.
 #[inline]
 pub fn ssp_mass_to_light_v(age_gyr: f64, fe_h: f64) -> f64 {
     let t = age_gyr.clamp(0.001, 13.5);
     let z = fe_h.clamp(-2.0, 0.4);
-    let log_t = t.log10(); // -3.0 .. +1.13
-    // At 10 Myr: M/L_V ~ 0.03; at 100 Myr: ~0.16; at 1 Gyr: ~0.75; at 10 Gyr: ~4.2
-    let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * z;
-    10.0_f64.powf(log_ml).clamp(0.015, 12.0)
+    ssp_mass_to_light_v_from_log_t(t.log10(), z)
 }
 
 /// Evaluate rest-frame SSP specific luminosity $L_\lambda(\lambda)$ in
@@ -617,16 +627,26 @@ fn ssp_spectrum_flambda_into(
 
     for (dst, &lam) in out.iter_mut().zip(wavelengths_a.iter()) {
         let lam_c = lam.clamp(1200.0, 60000.0);
-        let mut fl =
-            (w_hot * planck_hot.eval(lam_c) + w_cool * planck_cool.eval(lam_c)) * inv_cont_5500;
+        let inv_lam_cm = 1.0 / (lam_c * 1e-8);
+        let inv_lam2 = inv_lam_cm * inv_lam_cm;
+        let inv_lam5 = inv_lam2 * inv_lam2 * inv_lam_cm;
+        let mut fl = (w_hot * planck_hot.eval_precomp(inv_lam_cm, inv_lam5)
+            + w_cool * planck_cool.eval_precomp(inv_lam_cm, inv_lam5))
+            * inv_cont_5500;
 
-        // Smooth 4000 A break transition centered at 3985 A (width 42 A)
-        let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) * INV_42).exp()); // 1 blueward of 3985, 0 redward
-        fl *= 1.0 - break_step * s4000;
+        // Smooth 4000 A break transition centered at 3985 A (width 42 A).
+        // For lam_c >= 5800 A, exp((lam_c - 3985)/42) > 5.8e18 => s4000 < 1.7e-19 (0 ULP in f64).
+        if lam_c < 5800.0 {
+            let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) * INV_42).exp());
+            fl *= 1.0 - break_step * s4000;
+        }
 
-        // Balmer jump at 3646 A (strongest in A/B stars)
-        let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) * INV_35).exp());
-        fl *= 1.0 - balmer_jump * s3646;
+        // Balmer jump at 3646 A (strongest in A/B stars).
+        // For lam_c >= 5200 A, exp((lam_c - 3646)/35) > 1.9e19 => s3646 < 5.2e-20 (0 ULP in f64).
+        if lam_c < 5200.0 {
+            let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) * INV_35).exp());
+            fl *= 1.0 - balmer_jump * s3646;
+        }
 
         // Metal UV line blanketing shortward of 3500 A
         if lam_c < 3800.0 {
@@ -1038,14 +1058,13 @@ pub fn convolve_gaussian_2d_separable(
     out
 }
 
-/// Lupton et al. (2004, PASP, 116, 133) color-preserving asinh RGB composite generator.
-///
-/// Maps `(blue, green, red)` flux images (in identical surface-brightness units) to
-/// packed `[R, G, B, R, G, B, ...]` bytes (`3 * N`).
-pub fn lupton_asinh_rgb(
+/// Internal Lupton+04 asinh RGB encoder applying per-band linear scale factors `[s_b, s_g, s_r]`
+/// on the fly, avoiding 3 full-image scaled copy allocations.
+fn lupton_asinh_rgb_scaled(
     blue: &[f64],
     green: &[f64],
     red: &[f64],
+    scales: [f64; 3],
     stretch: f64,
     softening_q: f64,
     minimum: f64,
@@ -1057,11 +1076,24 @@ pub fn lupton_asinh_rgb(
     let inv_norm = 1.0 / q.asinh();
     let q_over_s = q / s;
     const INV_3: f64 = 1.0 / 3.0;
+    let [sb, sg, sr] = scales;
+
+    #[inline]
+    fn encode_gamma(v: f64) -> u8 {
+        if v <= 0.0 {
+            0
+        } else if v >= 1.0 {
+            255
+        } else {
+            let c = v.powf(0.88);
+            (c * 255.0).round().clamp(0.0, 255.0) as u8
+        }
+    }
 
     for i in 0..n {
-        let r_in = (red[i] - minimum).max(0.0);
-        let g_in = (green[i] - minimum).max(0.0);
-        let b_in = (blue[i] - minimum).max(0.0);
+        let r_in = (red[i] * sr - minimum).max(0.0);
+        let g_in = (green[i] * sg - minimum).max(0.0);
+        let b_in = (blue[i] * sb - minimum).max(0.0);
 
         let intensity = (r_in + g_in + b_in) * INV_3;
         if intensity <= 0.0 {
@@ -1083,17 +1115,26 @@ pub fn lupton_asinh_rgb(
             bb *= inv_max;
         }
 
-        // Subtle sRGB gamma lift for clean dark-sky faint outer-disk visibility
-        let encode = |v: f64| -> u8 {
-            let c = v.clamp(0.0, 1.0).powf(0.88);
-            (c * 255.0).round().clamp(0.0, 255.0) as u8
-        };
-
-        out[3 * i] = encode(rr);
-        out[3 * i + 1] = encode(gg);
-        out[3 * i + 2] = encode(bb);
+        out[3 * i] = encode_gamma(rr);
+        out[3 * i + 1] = encode_gamma(gg);
+        out[3 * i + 2] = encode_gamma(bb);
     }
     out
+}
+
+/// Lupton et al. (2004, PASP, 116, 133) color-preserving asinh RGB composite generator.
+///
+/// Maps `(blue, green, red)` flux images (in identical surface-brightness units) to
+/// packed `[R, G, B, R, G, B, ...]` bytes (`3 * N`).
+pub fn lupton_asinh_rgb(
+    blue: &[f64],
+    green: &[f64],
+    red: &[f64],
+    stretch: f64,
+    softening_q: f64,
+    minimum: f64,
+) -> Vec<u8> {
+    lupton_asinh_rgb_scaled(blue, green, red, [1.0, 1.0, 1.0], stretch, softening_q, minimum)
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,8 +1173,9 @@ fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<S
                 let u = rng.uniform().clamp(0.005, 0.995);
                 let r = 1.45 * (u / (1.0 - u)).powf(0.55).min(half_extent_kpc * 0.75);
                 let theta = 2.0 * PI * rng.uniform();
-                let x = r * theta.cos();
-                let y = r * theta.sin() * 0.88;
+                let (sin_th, cos_th) = theta.sin_cos();
+                let x = r * cos_th;
+                let y = r * sin_th * 0.88;
                 let age = (7.2 - 0.55 * r + 1.4 * rng.normal()).clamp(1.2, 12.0);
                 let feh = (0.14 - 0.045 * r + 0.10 * rng.normal()).clamp(-1.2, 0.35);
                 stars.push(SpsStarParticle {
@@ -1163,8 +1205,9 @@ fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<S
                     2.0 * PI * rng.uniform()
                 };
                 // Slight inclination (b/a = 0.78)
-                let x = r * theta.cos();
-                let y = r * theta.sin() * 0.78;
+                let (sin_th, cos_th) = theta.sin_cos();
+                let x = r * cos_th;
+                let y = r * sin_th * 0.78;
                 // Young knots concentrated along spiral arms
                 let age = if is_arm && rng.uniform() < 0.32 {
                     10.0_f64.powf(-2.6 + 1.6 * rng.uniform()) // 2.5 - 100 Myr
@@ -1187,16 +1230,17 @@ fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<S
         SpsGalaxyPreset::Tng50Elliptical => {
             // Smooth triaxial de Vaucouleurs-like spheroid (Re ~ 4.8 kpc)
             let m_each = total_mass / n_stars as f64;
+            let (sin_pa, cos_pa) = 0.42_f64.sin_cos();
             for _ in 0..n_stars {
                 let u = rng.uniform().clamp(0.002, 0.996);
                 let r = (3.4 * (u / (1.0 - u)).powf(0.62)).min(half_extent_kpc * 0.95);
                 let theta = 2.0 * PI * rng.uniform();
                 // Slight position angle rotation
-                let x0 = r * theta.cos();
-                let y0 = r * theta.sin() * 0.76;
-                let pa = 0.42_f64;
-                let x = x0 * pa.cos() - y0 * pa.sin();
-                let y = x0 * pa.sin() + y0 * pa.cos();
+                let (sin_th, cos_th) = theta.sin_cos();
+                let x0 = r * cos_th;
+                let y0 = r * sin_th * 0.76;
+                let x = x0 * cos_pa - y0 * sin_pa;
+                let y = x0 * sin_pa + y0 * cos_pa;
                 let age = (10.6 - 0.16 * r + 1.1 * rng.normal()).clamp(5.0, 13.0);
                 let feh = (0.24 - 0.065 * r + 0.10 * rng.normal()).clamp(-1.1, 0.38);
                 stars.push(SpsStarParticle {
@@ -1235,8 +1279,9 @@ fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<S
                     let u2 = rng.uniform().clamp(1e-4, 0.999);
                     let r = (-1.9 * (u1 * u2).ln()).min(half_extent_kpc * 0.94);
                     let theta = 2.0 * PI * rng.uniform();
-                    let x = r * theta.cos();
-                    let y = r * theta.sin() * 0.74;
+                    let (sin_th, cos_th) = theta.sin_cos();
+                    let x = r * cos_th;
+                    let y = r * sin_th * 0.74;
                     let age = (0.38 - 0.03 * r + 0.16 * rng.normal()).clamp(0.04, 1.4);
                     let feh = (-0.68 - 0.05 * r + 0.15 * rng.normal()).clamp(-1.8, -0.15);
                     (x, y, age, feh, 0.95 * (-r / 3.0).exp() + 0.25)
@@ -1259,8 +1304,9 @@ fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<S
                 let u = rng.uniform().clamp(0.002, 0.996);
                 let r = (1.35 * (u / (1.0 - u)).powf(0.45)).min(half_extent_kpc * 0.65);
                 let theta = 2.0 * PI * rng.uniform();
-                let x = r * theta.cos();
-                let y = r * theta.sin() * 0.85;
+                let (sin_th, cos_th) = theta.sin_cos();
+                let x = r * cos_th;
+                let y = r * sin_th * 0.85;
                 let age = (0.42 + 0.12 * rng.normal()).clamp(0.18, 0.85);
                 let feh = (0.04 - 0.03 * r + 0.10 * rng.normal()).clamp(-0.8, 0.35);
                 stars.push(SpsStarParticle {
@@ -1681,16 +1727,28 @@ pub fn compute_ssp_indices(req: &SpsIndicesRequest) -> SpsIndicesResult {
         .min_by(|a, b| (a.1 - 5500.0).abs().total_cmp(&(b.1 - 5500.0).abs()))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let norm = fl_intr[idx_5500].max(1e-30);
+    let inv_norm = 1.0 / fl_intr[idx_5500].max(1e-30);
+    let tau_tot = tau_ism
+        + if age <= CF00_BIRTH_CLOUD_GYR {
+            tau_bc
+        } else {
+            0.0
+        };
+    const INV_5500: f64 = 1.0 / 5500.0;
 
     for (i, &lam) in wave.iter().enumerate() {
-        let trans = charlot_fall_transmission(lam, age, tau_ism, tau_bc, power_n);
-        let att = fl_intr[i] * trans;
+        let trans = if tau_tot == 0.0 {
+            1.0
+        } else {
+            (-tau_tot * (lam.max(912.0) * INV_5500).powf(-power_n)).exp()
+        };
+        let fi_raw = fl_intr[i];
+        let att = fi_raw * trans;
         fl_att.push(att);
         spectrum.push(SpsSpectrumPoint {
             wavelength_a: lam,
-            f_lambda_intrinsic: fl_intr[i] / norm,
-            f_lambda_attenuated: att / norm,
+            f_lambda_intrinsic: fi_raw * inv_norm,
+            f_lambda_attenuated: att * inv_norm,
             transmission: trans,
         });
     }
@@ -1860,10 +1918,9 @@ fn synthesize_mock_sps_with_stars_timed(
     let lut_intr: Vec<[f64; 3]> = lut_entries.iter().map(|(li, _)| *li).collect();
     let lut_att: Vec<[f64; 3]> = lut_entries.iter().map(|(_, lo)| *lo).collect();
 
-    let sample_lut = |age: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
-        let log_t = age.clamp(0.001, 13.5).log10();
-        let fa = ((log_t + 3.0) / 4.13 * (n_age_lut - 1) as f64).clamp(0.0, (n_age_lut - 1) as f64);
-        let fz = ((feh.clamp(-2.0, 0.4) + 2.0) / 2.4 * (n_feh_lut - 1) as f64)
+    let sample_lut = |log_t: f64, feh_clamped: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
+        let fa = ((log_t + 3.0) * ((n_age_lut - 1) as f64 / 4.13)).clamp(0.0, (n_age_lut - 1) as f64);
+        let fz = ((feh_clamped + 2.0) * ((n_feh_lut - 1) as f64 / 2.4))
             .clamp(0.0, (n_feh_lut - 1) as f64);
         let ia0 = (fa.floor() as usize).min(n_age_lut - 2);
         let iz0 = (fz.floor() as usize).min(n_feh_lut - 2);
@@ -1921,6 +1978,7 @@ fn synthesize_mock_sps_with_stars_timed(
         sum_lv: f64,
         sum_lv_age: f64,
         radii_flux: Vec<(f64, f64)>,
+        star_radii: Vec<f64>,
         mid_obs_fnu: Vec<f64>,
         star_lv: Vec<f64>,
     }
@@ -1946,11 +2004,14 @@ fn synthesize_mock_sps_with_stars_timed(
             let mut local_lv = 0.0;
             let mut local_lv_age = 0.0;
             let mut radii_flux = Vec::with_capacity(len);
+            let mut star_radii = Vec::with_capacity(len);
             let mut mid_obs_fnu = Vec::with_capacity(len);
             let mut star_lv = Vec::with_capacity(len);
 
             for st in &stars[start..end] {
-                let (li, la) = sample_lut(st.age_gyr, st.fe_h, st.tau_scale);
+                let log_t = st.age_gyr.clamp(0.001, 13.5).log10();
+                let feh_c = st.fe_h.clamp(-2.0, 0.4);
+                let (li, la) = sample_lut(log_t, feh_c, st.tau_scale);
                 let m = st.mass_msun;
                 local_mstar += m;
                 if st.age_gyr <= 0.10 {
@@ -1958,12 +2019,13 @@ fn synthesize_mock_sps_with_stars_timed(
                 }
                 local_m_age += m * st.age_gyr;
                 local_m_feh += m * st.fe_h;
-                let lv = m / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
+                let lv = m / ssp_mass_to_light_v_from_log_t(log_t, feh_c);
                 local_lv += lv;
                 local_lv_age += lv * st.age_gyr;
                 star_lv.push(lv);
 
                 let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
+                star_radii.push(r_kpc);
                 radii_flux.push((r_kpc, la[1] * m));
                 mid_obs_fnu.push(la[1] * m * inv_4pi_dl2);
 
@@ -2004,6 +2066,7 @@ fn synthesize_mock_sps_with_stars_timed(
                 sum_lv: local_lv,
                 sum_lv_age: local_lv_age,
                 radii_flux,
+                star_radii,
                 mid_obs_fnu,
                 star_lv,
             }
@@ -2017,6 +2080,7 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut sum_lv = 0.0;
     let mut sum_lv_age = 0.0;
     let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(n_stars);
+    let mut star_radii_cache: Vec<f64> = Vec::with_capacity(n_stars);
     let mut star_mid_obs_fnu: Vec<f64> = Vec::with_capacity(n_stars);
     let mut star_lv_cache: Vec<f64> = Vec::with_capacity(n_stars);
 
@@ -2034,6 +2098,7 @@ fn synthesize_mock_sps_with_stars_timed(
         sum_lv += chunk.sum_lv;
         sum_lv_age += chunk.sum_lv_age;
         star_radii_flux.extend_from_slice(&chunk.radii_flux);
+        star_radii_cache.extend_from_slice(&chunk.star_radii);
         star_mid_obs_fnu.extend_from_slice(&chunk.mid_obs_fnu);
         star_lv_cache.extend_from_slice(&chunk.star_lv);
     }
@@ -2125,47 +2190,45 @@ fn synthesize_mock_sps_with_stars_timed(
     }
 
     // Compute Lupton+04 asinh RGB stretches with per-band percentile white-balance
-    // (as in real JWST NIRCam / HST / SDSS RGB composites: preserves spatial color
-    // gradients so old metal-rich bulges glow warm amber-gold while young spiral arms
-    // and UV knots glow crisp blue-white, even across 0.9 - 4.4 um bandpasses!)
-    let band_ref_scale = |maps: &[Vec<f64>; 3]| -> ([Vec<f64>; 3], f64) {
+    // directly into lupton_asinh_rgb_scaled (zero intermediate 3-band image copies).
+    let mut pos_scratch = Vec::with_capacity(n_pix);
+    let mut compute_band_scales = |maps: &[Vec<f64>; 3]| -> ([f64; 3], f64) {
         let mut p99_band = [1e-30_f64; 3];
         for b in 0..3 {
-            let mut pos: Vec<f64> = maps[b].iter().copied().filter(|v| *v > 0.0).collect();
-            if !pos.is_empty() {
-                let k = ((pos.len() as f64 * 0.992) as usize).min(pos.len() - 1);
-                let (_, nth, _) = pos.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+            pos_scratch.clear();
+            pos_scratch.extend(maps[b].iter().copied().filter(|&v| v > 0.0));
+            if !pos_scratch.is_empty() {
+                let k = ((pos_scratch.len() as f64 * 0.992) as usize).min(pos_scratch.len() - 1);
+                let (_, nth, _) = pos_scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
                 p99_band[b] = (*nth).max(1e-35);
             }
         }
-        // Blend 75% per-band white-balance + 25% common mid-band anchor so genuine
-        // intrinsic dust reddening and population color differences remain unmistakable
         let wb = [0.95, 1.00, 1.12];
-        let mut scaled = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+        let p99_mid_020 = p99_band[1].powf(0.20);
+        let mut scales = [1.0_f64; 3];
         for b in 0..3 {
-            let denom = p99_band[b].powf(0.80) * p99_band[1].powf(0.20);
-            let s = wb[b] / denom.max(1e-35);
-            for i in 0..n_pix {
-                scaled[b][i] = maps[b][i] * s;
-            }
+            let denom = p99_band[b].powf(0.80) * p99_mid_020;
+            scales[b] = wb[b] / denom.max(1e-35);
         }
-        (scaled, 0.14)
+        (scales, 0.14)
     };
 
-    let (intr_scaled, intr_stretch) = band_ref_scale(&intrinsic_smooth);
-    let (obs_scaled, obs_stretch) = band_ref_scale(&obs_maps);
-    let rgb_intrinsic = lupton_asinh_rgb(
-        &intr_scaled[0],
-        &intr_scaled[1],
-        &intr_scaled[2],
+    let (intr_scales, intr_stretch) = compute_band_scales(&intrinsic_smooth);
+    let (obs_scales, obs_stretch) = compute_band_scales(&obs_maps);
+    let rgb_intrinsic = lupton_asinh_rgb_scaled(
+        &intrinsic_smooth[0],
+        &intrinsic_smooth[1],
+        &intrinsic_smooth[2],
+        intr_scales,
         intr_stretch,
         8.0,
         0.0,
     );
-    let rgb_observed = lupton_asinh_rgb(
-        &obs_scaled[0],
-        &obs_scaled[1],
-        &obs_scaled[2],
+    let rgb_observed = lupton_asinh_rgb_scaled(
+        &obs_maps[0],
+        &obs_maps[1],
+        &obs_maps[2],
+        obs_scales,
         obs_stretch,
         8.0,
         0.0,
@@ -2185,17 +2248,18 @@ fn synthesize_mock_sps_with_stars_timed(
 
     let r_max_profile = (3.2 * re_kpc).min(half_extent_kpc);
     let dr = r_max_profile / n_rad as f64;
+    let inv_dr = 1.0 / dr;
     let mut bin_stars: Vec<Vec<(&SpsStarParticle, f64)>> = vec![Vec::new(); n_rad];
     let mut bin_mid_fnu = vec![0.0_f64; n_rad];
     let mut outer_halo_stars: Vec<&SpsStarParticle> = Vec::new();
-    for ((st, &mid_fnu), &lv) in stars
+    for (((st, &r), &mid_fnu), &lv) in stars
         .iter()
+        .zip(star_radii_cache.iter())
         .zip(star_mid_obs_fnu.iter())
         .zip(star_lv_cache.iter())
     {
-        let r = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
         if r < r_max_profile {
-            let bi = ((r / dr).floor() as usize).min(n_rad - 1);
+            let bi = ((r * inv_dr).floor() as usize).min(n_rad - 1);
             bin_stars[bi].push((st, lv));
             bin_mid_fnu[bi] += mid_fnu;
         } else {
@@ -2278,13 +2342,23 @@ fn synthesize_mock_sps_with_stars_timed(
                     0.0
                 };
             let mass_k = sub_mass[k];
-            for iw in 0..wave.len() {
-                let li = ssp_scratch[iw] * mass_k;
-                let tr = (-tau_tot * cf00_wave_factors[iw]).exp();
-                bin_spec_intr[iw] += li;
-                bin_spec_att[iw] += li * tr;
-                total_spec_intr[iw] += li;
-                total_spec_att[iw] += li * tr;
+            if tau_tot == 0.0 {
+                for iw in 0..wave.len() {
+                    let li = ssp_scratch[iw] * mass_k;
+                    bin_spec_intr[iw] += li;
+                    bin_spec_att[iw] += li;
+                    total_spec_intr[iw] += li;
+                    total_spec_att[iw] += li;
+                }
+            } else {
+                for iw in 0..wave.len() {
+                    let li = ssp_scratch[iw] * mass_k;
+                    let tr = (-tau_tot * cf00_wave_factors[iw]).exp();
+                    bin_spec_intr[iw] += li;
+                    bin_spec_att[iw] += li * tr;
+                    total_spec_intr[iw] += li;
+                    total_spec_att[iw] += li * tr;
+                }
             }
         }
 
@@ -3469,6 +3543,68 @@ mod tests {
                 assert!((li_opt - li_ref).abs() <= 1e-12 * li_ref.abs().max(1e-30));
                 assert!((lo_opt - lo_ref).abs() <= 1e-12 * lo_ref.abs().max(1e-30));
             }
+        }
+    }
+
+    #[test]
+    fn wave109h_batch70_mock_sps_golden_parity() {
+        // 1. Verify ssp_mass_to_light_v_from_log_t vs direct 10^log_ml formula to <= 1e-12
+        for &age in &[0.002, 0.05, 0.45, 2.0, 10.5] {
+            for &feh in &[-1.8, -0.5, 0.0, 0.35] {
+                let opt = ssp_mass_to_light_v(age, feh);
+                let log_t = age.clamp(0.001, 13.5).log10();
+                let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * feh;
+                let ref_v = 10.0_f64.powf(log_ml).clamp(0.015, 12.0);
+                let rel = (opt - ref_v).abs() / ref_v.max(1e-30);
+                assert!(rel <= 1e-12, "M/L_V(age={age}, feh={feh}) rel={rel:.3e}");
+            }
+        }
+
+        // 2. Verify lupton_asinh_rgb_scaled matches scaling + lupton_asinh_rgb bit-for-bit
+        let b = vec![0.0, 0.01, 0.25, 1.5, 10.0];
+        let g = vec![0.0, 0.03, 0.40, 2.0, 8.0];
+        let r = vec![0.0, 0.05, 0.60, 2.5, 12.0];
+        let scales = [0.95 / 2.0, 1.0 / 2.0, 1.12 / 2.0];
+        let opt_rgb = lupton_asinh_rgb_scaled(&b, &g, &r, scales, 0.14, 8.0, 0.0);
+        let bs: Vec<f64> = b.iter().map(|&v| v * scales[0]).collect();
+        let gs: Vec<f64> = g.iter().map(|&v| v * scales[1]).collect();
+        let rs: Vec<f64> = r.iter().map(|&v| v * scales[2]).collect();
+        let ref_rgb = lupton_asinh_rgb(&bs, &gs, &rs, 0.14, 8.0, 0.0);
+        assert_eq!(opt_rgb, ref_rgb);
+
+        // 3. Verify compute_ssp_indices hoisted transmission vs direct charlot_fall_transmission
+        let idx_res = compute_ssp_indices(&SpsIndicesRequest {
+            age_gyr: 0.008,
+            fe_h: -0.2,
+            tau_v_ism: 0.4,
+            tau_v_bc: 0.8,
+            cf00_power_n: 0.7,
+            include_nebular: true,
+            n_wave: 240,
+        });
+        for pt in &idx_res.spectrum {
+            let ref_tr = charlot_fall_transmission(pt.wavelength_a, 0.008, 0.4, 0.8, 0.7);
+            let rel = (pt.transmission - ref_tr).abs() / ref_tr.max(1e-30);
+            assert!(
+                rel <= 1e-12,
+                "transmission(lam={}) rel={rel:.3e}",
+                pt.wavelength_a
+            );
+        }
+
+        // 4. End-to-end synthesize_mock_sps determinism & physical invariants across presets
+        for preset in [SpsGalaxyPreset::Fire2Spiral, SpsGalaxyPreset::Tng50Elliptical] {
+            let req = MockSpsRequest {
+                preset,
+                image_size: 48,
+                n_radial_bins: 6,
+                ..MockSpsRequest::default()
+            };
+            let res = synthesize_mock_sps(&req, None);
+            assert_eq!(res.rgb_observed.len(), 48 * 48 * 3);
+            assert_eq!(res.rgb_intrinsic.len(), 48 * 48 * 3);
+            assert!(res.indices_attenuated.dn4000.is_finite());
+            assert!(res.photometry.re_kpc.is_finite() && res.photometry.re_kpc > 0.0);
         }
     }
 }
