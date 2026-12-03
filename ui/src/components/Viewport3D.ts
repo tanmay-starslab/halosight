@@ -3,6 +3,11 @@ import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import {
+  AdaptiveFpsGovernor,
+  probeBrowserDeviceCapabilities,
+  type AdaptiveQualityDirective,
+} from '../lib/adaptiveFpsGovernor';
 import type {
   RenderStudioPanel,
   RenderStudioCameraState,
@@ -605,6 +610,7 @@ export class Viewport3D {
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
+  private fpsGovernor: AdaptiveFpsGovernor;
   private captureSeq = 0;
   private lastColorbarRange: [number, number] | null = null;
   private pendingCaptures = new Map<
@@ -631,6 +637,14 @@ export class Viewport3D {
   private unsubSettings: () => void;
 
   constructor() {
+    const initialSettings = settingsStore.get();
+    this.fpsGovernor = new AdaptiveFpsGovernor(
+      probeBrowserDeviceCapabilities({
+        rendererPreference: initialSettings.rendererPreference,
+        fpsCap: initialSettings.fpsCap,
+        powerSaveMode: initialSettings.powerSaveMode,
+      }),
+    );
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
@@ -854,6 +868,20 @@ export class Viewport3D {
     });
 
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      if (
+        changed.has('rendererPreference') ||
+        changed.has('fpsCap') ||
+        changed.has('powerSaveMode')
+      ) {
+        const res = this.fpsGovernor.updatePreferences({
+          rendererPreference: _settings.rendererPreference,
+          fpsCap: _settings.fpsCap,
+          powerSaveMode: _settings.powerSaveMode,
+        });
+        if (res.changed) {
+          this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+        }
+      }
       if (
         changed.has('tooltipsEnabled') ||
         changed.has('tooltipDelayMs') ||
@@ -1393,6 +1421,10 @@ export class Viewport3D {
     return this.pendingAdaptiveLod;
   }
 
+  getAdaptiveQualityDirective(): AdaptiveQualityDirective {
+    return this.fpsGovernor.getDirective();
+  }
+
   private setRenderStudioHidden(hidden: boolean): void {
     if (this.renderStudioPanel) {
       this.renderStudioPanel.setHidden(hidden);
@@ -1728,6 +1760,12 @@ export class Viewport3D {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);
       const renderer = typeof msg.renderer === 'string' ? msg.renderer : 'WebGL2';
+      if (Number.isFinite(frameMs) && frameMs > 0) {
+        const step = this.fpsGovernor.recordFrame(frameMs);
+        if (step.changed) {
+          this.post({ type: 'cgs:set-adaptive-quality', ...step.directive });
+        }
+      }
       for (const cb of this.telemetryListeners) {
         try {
           cb({ fps, frameMs, renderer });
