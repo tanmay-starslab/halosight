@@ -58,11 +58,15 @@ const perfHudCss = readFileSync(resolve(process.cwd(), 'src/styles/perf-hud.css'
 const shortcutsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/shortcuts-modal.css'), 'utf8');
 const roiBundlePanelCss = readFileSync(resolve(process.cwd(), 'src/styles/roi-bundle-panel.css'), 'utf8');
 const spectrumExplainerModalCss = readFileSync(resolve(process.cwd(), 'src/styles/spectrum-explainer-modal.css'), 'utf8');
+const explorerHudCss = readFileSync(resolve(process.cwd(), 'src/styles/explorer-hud.css'), 'utf8');
+const workflowWorkbenchModalCss = readFileSync(resolve(process.cwd(), 'src/styles/workflow-workbench-modal.css'), 'utf8');
+const workflowStepperCss = readFileSync(resolve(process.cwd(), 'src/styles/workflow-stepper.css'), 'utf8');
+const lssBaoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lss-bao-modal.css'), 'utf8');
+const handsFreeCardCss = readFileSync(resolve(process.cwd(), 'src/styles/hands-free-card.css'), 'utf8');
 const spectraCaliperOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-caliper-overlay.css'), 'utf8');
 const detectabilityStripCss = readFileSync(resolve(process.cwd(), 'src/styles/detectability-strip.css'), 'utf8');
 const velocityStackXcorrCss = readFileSync(resolve(process.cwd(), 'src/styles/velocity-stack-xcorr.css'), 'utf8');
 const sightlineFinderPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/sightline-finder-popover.css'), 'utf8');
-const lssBaoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lss-bao-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -130,11 +134,15 @@ const allModalCss = [
   shortcutsModalCss,
   roiBundlePanelCss,
   spectrumExplainerModalCss,
+  explorerHudCss,
+  workflowWorkbenchModalCss,
+  workflowStepperCss,
+  lssBaoModalCss,
+  handsFreeCardCss,
   spectraCaliperOverlayCss,
   detectabilityStripCss,
   velocityStackXcorrCss,
   sightlineFinderPopoverCss,
-  lssBaoModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1388,11 +1396,52 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     }
   });
 
+  it('keeps Wave-105B lazy-component stylesheets modular, imported by their modules, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/ExplorerHud.ts', '../styles/explorer-hud.css', explorerHudCss, '.explorer-hud'],
+      ['src/components/WorkflowWorkbenchModal.ts', '../styles/workflow-workbench-modal.css', workflowWorkbenchModalCss, '.wf-backdrop'],
+      ['src/components/WorkflowStepper.ts', '../styles/workflow-stepper.css', workflowStepperCss, '.wf-stepper'],
+      ['src/components/LssBaoModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
+      ['src/components/CamelsSuiteModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
+      ['src/lib/handsFreeBridge.ts', '../styles/hands-free-card.css', handsFreeCardCss, '.cgs-hf-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+    const camelsSrc = readFileSync(resolve(process.cwd(), 'src/components/CamelsSuiteModal.ts'), 'utf8');
+    const lssImportIdx = camelsSrc.indexOf("import '../styles/lss-bao-modal.css';");
+    const camelsImportIdx = camelsSrc.indexOf("import '../styles/camels-suite-modal.css';");
+    assert.ok(
+      lssImportIdx !== -1 && camelsImportIdx !== -1 && lssImportIdx < camelsImportIdx,
+      'Expected CamelsSuiteModal.ts to import ../styles/lss-bao-modal.css before ../styles/camels-suite-modal.css so CAMELS overrides win the cascade',
+    );
+  });
+
   it('keeps Wave-105D lazy component & SpectraPane sub-tool stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
     const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     const pairs: Array<[string, string, string, string]> = [
-      ['src/components/LssBaoModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
-      ['src/components/CamelsSuiteModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
       ['src/components/spectra/sightlineFinderTools.ts', '../../styles/sightline-finder-popover.css', sightlineFinderPopoverCss, '.sf-header'],
       ['src/components/spectra/detectabilityRenderer.ts', '../../styles/detectability-strip.css', detectabilityStripCss, '.studio-shell .spectra-root [data-emission-sb-strip]'],
       ['src/components/spectra/velocityStackRenderer.ts', '../../styles/velocity-stack-xcorr.css', velocityStackXcorrCss, '.spectra-xcorr-strip'],
