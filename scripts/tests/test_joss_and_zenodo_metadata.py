@@ -195,6 +195,11 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         # Keywords parity between CITATION.cff and .zenodo.json
         self.assertEqual(set(zenodo["keywords"]), set(cff_keywords))
 
+        # cgs-core public module count parity in .zenodo.json description
+        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
+
         # Title & author parity with paper/paper.md frontmatter
         paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
         fm_m = re.match(r"^---\n(.*?)\n---\n", paper_text, re.DOTALL)
