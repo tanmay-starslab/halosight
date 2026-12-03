@@ -8929,6 +8929,14 @@ app.loadHostedCatalog().finally(() => {
           rebuildDopplerRayGeometry({ triggerRender: true });
         }
       };
+      v.hooks.onLodStage = (info) => {
+        if (!info || typeof info !== "object") return;
+        postToParent({ type: "cgs:lod-stage", ...info });
+      };
+      const initialLod = v.lodHudState?.();
+      if (initialLod) {
+        postToParent({ type: "cgs:lod-stage", ...initialLod });
+      }
     }
     if (pendingCameraPreset) {
       const queued = pendingCameraPreset;
@@ -9029,7 +9037,7 @@ window.addEventListener("message", (ev) => {
   } else if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
     const sp = msg.species.trim();
     if (sp && viewer?.setSpecies) {
-      void viewer.setSpecies(sp);
+      void viewer.setSpecies(sp, { nonBlocking: true });
     }
   } else if (msg.type === "cgs:set-explorer-layer" && typeof msg.layer === "string") {
     const layerId = msg.layer.trim().toLowerCase();
