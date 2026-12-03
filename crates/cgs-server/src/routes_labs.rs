@@ -15,7 +15,7 @@ use crate::{
     neutron_star_api, obs_api, outflows_api, paper_package_api, pdr_astrochem_api, project_api, proto_disk_api,
     radio_api, regions_api, reionization_api, selection_api, shocks_api, starforge_api,
     stellar_evo_api, stellar_wind_api, substructure_api,
-    svo_api, tap_archive_api, timeseries_api, tng_api, tng_spectra,
+    svo_api, synthetic_ifu_api, tap_archive_api, timeseries_api, tng_api, tng_spectra,
     transients_api, universal_import_api, vo_api, voigt_api, xray_binary_api, xray_maps_api,
     xrism_sz_api, AppState,
 };
@@ -914,5 +914,14 @@ pub fn mount_science_lab_routes(
         .route(
             "/api/habitability/export",
             post(habitability_api::habitability_export_handler),
+        )
+        // Wave 87C: Multi-Instrument Synthetic IFU Spectroscopy Data-Cube Engine (MUSE, KCWI, NIRSpec, XRISM)
+        .route(
+            "/api/science/synthetic-ifu/instruments",
+            get(synthetic_ifu_api::instruments_handler),
+        )
+        .route(
+            "/api/science/synthetic-ifu",
+            post(synthetic_ifu_api::synthesize_handler),
         )
 }

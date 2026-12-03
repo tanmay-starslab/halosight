@@ -825,6 +825,141 @@ pub fn lookup_line(query: &str) -> Option<&'static AtomicLineEntry> {
         .find(|e| eq_compact(e.id, b'_', q) || eq_compact(e.ion, b' ', q))
 }
 
+/// Astrophysical scale regime presets for curated absorption-line lists across
+/// CGM, ICM, Cold-ISM, and IGM/WHIM sightlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleLinePreset {
+    /// Circumgalactic Medium (L* halo multiphase UV + EUV resonant lines).
+    Cgm,
+    /// Intracluster Medium (hot X-ray resonance transitions: O VII, O VIII, Fe XVII, Ne IX).
+    Icm,
+    /// Cold Interstellar Medium (neutral/low-ion UV + optical Na I D doublet).
+    Ism,
+    /// Intergalactic Medium / WHIM (H I Lyman series + warm-hot UV/X-ray tracers).
+    Igm,
+}
+
+impl ScaleLinePreset {
+    /// All four scale regimes in canonical order.
+    pub const ALL: [ScaleLinePreset; 4] = [Self::Cgm, Self::Icm, Self::Ism, Self::Igm];
+
+    /// Machine-readable identifier (`"cgm"`, `"icm"`, `"ism"`, `"igm"`).
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Cgm => "cgm",
+            Self::Icm => "icm",
+            Self::Ism => "ism",
+            Self::Igm => "igm",
+        }
+    }
+
+    /// Human-readable preset label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cgm => "CGM Multiphase UV/EUV",
+            Self::Icm => "ICM Hot X-Ray (XRISM / Athena)",
+            Self::Ism => "Cold ISM UV & Optical",
+            Self::Igm => "IGM Ly-alpha Forest & WHIM",
+        }
+    }
+
+    /// Parse a scale preset name or demo snapshot preset identifier (case-insensitive).
+    pub fn from_name(s: &str) -> Option<Self> {
+        let key = s.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        match key.as_str() {
+            "cgm" | "demo-cgm" | "cgm-uv" => Some(Self::Cgm),
+            "icm" | "demo-icm" | "icm-xray" | "xray" => Some(Self::Icm),
+            "ism" | "demo-ism" | "cold-ism" | "ism-uv" => Some(Self::Ism),
+            "igm" | "demo-igm" | "whim" | "igm-whim" => Some(Self::Igm),
+            _ => None,
+        }
+    }
+
+    /// Canonical `LINE_ID_CATALOG` transition IDs for this scale regime.
+    pub const fn line_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Cgm => &[
+                "HI_1216",
+                "OVI_1032",
+                "OVI_1038",
+                "CIV_1548",
+                "CIV_1551",
+                "MgII_2796",
+                "MgII_2803",
+                "SiIV_1394",
+                "SiIV_1403",
+                "SiIII_1206",
+                "SiII_1260",
+                "CII_1335",
+                "CIII_977",
+                "NV_1239",
+                "NeVIII_770",
+            ],
+            Self::Icm => &["OVII_21.6", "OVIII_18.97", "FeXVII_15.01", "NeIX_13.45"],
+            Self::Ism => &[
+                "OI_1302",
+                "CII_1335",
+                "SiII_1260",
+                "FeII_2600",
+                "MgII_2796",
+                "MgII_2803",
+                "NaI_5892",
+                "NaI_5898",
+            ],
+            Self::Igm => &[
+                "HI_1216",
+                "HI_1026",
+                "HI_973",
+                "OVI_1032",
+                "CIV_1548",
+                "OVII_21.6",
+                "OVIII_18.97",
+            ],
+        }
+    }
+
+    /// Resolve all canonical [`AtomicLineEntry`] records for this scale regime.
+    pub fn lines(self) -> Vec<&'static AtomicLineEntry> {
+        self.line_ids()
+            .iter()
+            .filter_map(|id| lookup_line(id))
+            .collect()
+    }
+
+    /// Canonical `IonId` tracers supported by the 16-ion CLOUDY raycaster for this regime.
+    pub const fn ion_ids(self) -> &'static [crate::ionization::IonId] {
+        use crate::ionization::IonId;
+        match self {
+            Self::Cgm => &[
+                IonId::HI,
+                IonId::MgII,
+                IonId::SiII,
+                IonId::CII,
+                IonId::SiIII,
+                IonId::CIII,
+                IonId::SiIV,
+                IonId::CIV,
+                IonId::NV,
+                IonId::OVI,
+                IonId::NeVIII,
+            ],
+            Self::Icm => &[IonId::OVII, IonId::OVIII, IonId::FeXVII],
+            Self::Ism => &[
+                IonId::HI,
+                IonId::OI,
+                IonId::CII,
+                IonId::SiII,
+                IonId::FeII,
+                IonId::MgII,
+            ],
+            Self::Igm => &[IonId::HI, IonId::CIV, IonId::OVI, IonId::OVII, IonId::OVIII],
+        }
+    }
+}
+
 /// Candidate line identification match returned by [`identify_lines_at_wavelength`].
 #[derive(Debug, Clone, Serialize)]
 pub struct LineIdMatch {

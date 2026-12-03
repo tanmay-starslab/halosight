@@ -148,6 +148,7 @@ pub mod stretch;
 pub mod substructure;
 pub mod survey;
 pub mod swift_toolkit;
+pub mod synthetic_ifu;
 pub mod tau_attribution;
 pub mod tap_archive;
 pub(crate) mod text_util;
@@ -171,9 +172,9 @@ pub mod xspec_toolkit;
 pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
-    GhostApronBrick, RefinementHotspot, RefinementMode, SelectedBrickEntry, SightlineRay,
-    SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode, SvoRaymarchResult, WireframeBrick3D,
-    BRICK_VRAM_BYTES_PER_VOXEL,
+    GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,
+    SelectedBrickEntry, SightlineRay, SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode,
+    SvoRaymarchResult, WireframeBrick3D, ZoomScaleRegime, BRICK_VRAM_BYTES_PER_VOXEL,
 };
 pub use agn_smbh::{
     bentz13_r_blr_days, bondi_hoyle_accretion, builtin_rm_anchors, compute_agn_scaling_and_feedback,
@@ -526,13 +527,21 @@ pub use nebular_sed::{
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
-    compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions, ion_fraction,
-    ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
+    compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions,
+    evaluate_all_lines_surface_brightness, evaluate_line_emissivity,
+    evaluate_line_emissivity_with_table, halpha_case_b_eff_alpha_cgs, hydrogen_case_b_alpha_cgs,
+    ion_fraction, ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
     ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
-    ion_number_density_with_model, ionization_model_catalog, log10_ion_fraction,
-    log10_ion_fraction_with_model, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
-    IonFractionPoint, IonId, IonSpec, IonizationModel, IonizationModelInfo, ALL_IONIZATION_MODELS,
-    ALL_IONS, CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE,
+    ion_number_density_with_model, ionization_model_catalog, load_cloudy_grid_table_or_fallback,
+    load_external_cloudy_grid_table, log10_ion_fraction, log10_ion_fraction_with_model,
+    surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
+    AtomicEmissionLineSpec, CloudyGridProvenance, CloudyIonFractionsResponse, CloudyIonRatio,
+    CloudyIonSlice, ExternalCloudyGridTable, IonFractionPoint, IonId, IonSpec, IonizationModel,
+    IonizationModelInfo, LineEmissivityEvaluation, ALL_ATOMIC_EMISSION_LINES,
+    ALL_IONIZATION_MODELS, ALL_IONS, ATOMIC_ARCSEC2_PER_SR, ATOMIC_CM_PER_KPC,
+    CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE, EXTERNAL_CLOUDY_BIN_MAGIC,
+    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT,
+    TABLE_SOURCE_EXTERNAL_C17_FG11, TABLE_SOURCE_EXTERNAL_C23_FG20, TABLE_SOURCE_EXTERNAL_RAW_U8,
 };
 pub use kinematics::{
     compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
@@ -1053,8 +1062,8 @@ pub use voigt_fit::{
     lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
     parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,
     AtomicLineEntry, ContinuumNode, ContinuumNormResult, FittedVoigtComponent, LineIdMatch,
-    ParsedDoubletPartner, ParsedObservedSpectrum, TransitionFitOutput, TransitionSpectrumInput,
-    VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
+    ParsedDoubletPartner, ParsedObservedSpectrum, ScaleLinePreset, TransitionFitOutput,
+    TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
