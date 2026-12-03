@@ -1886,7 +1886,19 @@ export class ExportModal {
     });
   }
 
+  private destroyed = false;
+  private fitsAbortController: AbortController | null = null;
+  private packageAbortController: AbortController | null = null;
+
+  private abortPendingExports(): void {
+    this.fitsAbortController?.abort();
+    this.fitsAbortController = null;
+    this.packageAbortController?.abort();
+    this.packageAbortController = null;
+  }
+
   close(opts: { silent?: boolean } = {}): void {
+    this.abortPendingExports();
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
@@ -1929,13 +1941,20 @@ export class ExportModal {
   }
 
   dispose(): void {
+    this.destroyed = true;
+    this.abortPendingExports();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     if (this.ensembleCopyTimer !== null) {
       window.clearTimeout(this.ensembleCopyTimer);
       this.ensembleCopyTimer = null;
     }
     this.el.remove();
+  }
+
+  destroy(): void {
+    this.dispose();
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
@@ -2126,12 +2145,17 @@ export class ExportModal {
     this.fitsCubeBtn.disabled = true;
     this.setFitsStatus(kind === '2d' ? `Writing ${field} 2D FITS...` : `Voxelizing ${field} 3D FITS...`);
 
+    this.fitsAbortController?.abort();
+    const controller = new AbortController();
+    this.fitsAbortController = controller;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
         let errDetail = `HTTP ${res.status}`;
         try {
@@ -2144,6 +2168,7 @@ export class ExportModal {
       }
 
       const blob = await res.blob();
+      if (this.destroyed || controller.signal.aborted) return;
       const shape = res.headers.get('x-cgs-fits-shape') || (kind === '2d' ? '128x128' : '48x48x48');
       const blocks = res.headers.get('x-cgs-fits-blocks');
       const slug = sanitizeFilenameSlug(field).replace(/-/g, '');
@@ -2152,11 +2177,17 @@ export class ExportModal {
       const blkTag = blocks ? `, ${blocks} blocks` : '';
       this.setFitsStatus(`Saved ${filename} (${shape}${blkTag})`, 'ok');
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setFitsStatus(`FITS export failed: ${msg}`, 'error');
     } finally {
-      this.fits2dBtn.disabled = false;
-      this.fitsCubeBtn.disabled = false;
+      if (this.fitsAbortController === controller) {
+        this.fitsAbortController = null;
+      }
+      if (!this.destroyed) {
+        this.fits2dBtn.disabled = false;
+        this.fitsCubeBtn.disabled = false;
+      }
     }
   }
 
@@ -2547,10 +2578,14 @@ export class ExportModal {
   }
 
   private async downloadPaperPackage(): Promise<void> {
+    if (this.destroyed) return;
     const ctx = this.opts.getContext();
     this.paperPackageBtn.disabled = true;
     this.setFigureStatus('Building Paper Package (.zip)...');
 
+    this.packageAbortController?.abort();
+    const controller = new AbortController();
+    this.packageAbortController = controller;
     try {
       let figurePngB64: string | null = null;
       try {
@@ -2579,11 +2614,14 @@ export class ExportModal {
         figureTheme: this.figureTheme,
       });
 
+      if (this.destroyed || controller.signal.aborted) return;
       const res = await fetch(`${API_BASE}/api/export/paper-package`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
         let errDetail = `HTTP ${res.status}`;
         try {
@@ -2596,6 +2634,7 @@ export class ExportModal {
       }
 
       const blob = await res.blob();
+      if (this.destroyed || controller.signal.aborted) return;
       const fileCount = res.headers.get('x-cgs-package-files');
       const slug = sanitizeFilenameSlug(ctx.objectId || ctx.galaxyLabel);
       const filename = `halosight-paper-package-${slug}.zip`;
@@ -2603,10 +2642,16 @@ export class ExportModal {
       const countTag = fileCount ? ` (${fileCount} files)` : '';
       this.setFigureStatus(`Saved ${filename}${countTag}`, 'ok');
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setFigureStatus(`Paper Package export failed: ${msg}`, 'error');
     } finally {
-      this.paperPackageBtn.disabled = false;
+      if (this.packageAbortController === controller) {
+        this.packageAbortController = null;
+      }
+      if (!this.destroyed) {
+        this.paperPackageBtn.disabled = false;
+      }
     }
   }
 

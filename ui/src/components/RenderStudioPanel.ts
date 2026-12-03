@@ -137,7 +137,7 @@ export interface ProLookPreset {
 
 export interface RenderStudioHost {
   applyRenderStudio(state: RenderStudioState): void;
-  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void;
+  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }): void;
   applyStudioPostFx(postfx: RenderStudioPostFxState): void;
   applyStudioClip(clip: RenderStudioClipState): void;
   onRenderStudioOpenChange?(open: boolean): void;
@@ -269,7 +269,6 @@ export const PRO_LOOK_PRESETS: readonly ProLookPreset[] = [
         vignette: 0.18,
         backdrop: 'deep-space',
       },
-      overlays: { showVirialSphere: true, showScaleBar: true, showSightlines: true },
     },
   },
   {
@@ -344,13 +343,6 @@ export const PRO_LOOK_PRESETS: readonly ProLookPreset[] = [
         bloomThreshold: 0.9,
         vignette: 0.0,
         backdrop: 'paper-light',
-      },
-      overlays: {
-        showVirialSphere: true,
-        showTriad: true,
-        showScaleBar: true,
-        showSightlines: true,
-        showImpactRings: true,
       },
     },
   },
@@ -447,7 +439,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       showVirialSphere: false,
       showTriad: false,
       showScaleBar: true,
-      showSightlines: true,
+      showSightlines: false,
       showImpactRings: false,
       showVelocityVectors: false,
     },
@@ -1552,8 +1544,37 @@ export class RenderStudioPanel {
     this.trackEl.style.transform = `translate3d(-${(idx * 100) / TAB_DEFS.length}%, 0, 0)`;
   }
 
+  /** Synchronize externally toggled store/viewport state without re-emitting commands. */
+  syncExternalState(patch: {
+    autoOrbit?: boolean;
+    showVirialSphere?: boolean;
+    showSightlines?: boolean;
+  }): void {
+    let changed = false;
+    if (typeof patch.autoOrbit === 'boolean' && this.state.camera.autoOrbit !== patch.autoOrbit) {
+      this.state.camera.autoOrbit = patch.autoOrbit;
+      changed = true;
+    }
+    if (typeof patch.showVirialSphere === 'boolean' && this.state.overlays.showVirialSphere !== patch.showVirialSphere) {
+      this.state.overlays.showVirialSphere = patch.showVirialSphere;
+      changed = true;
+    }
+    if (typeof patch.showSightlines === 'boolean' && this.state.overlays.showSightlines !== patch.showSightlines) {
+      this.state.overlays.showSightlines = patch.showSightlines;
+      changed = true;
+    }
+    if (changed) {
+      this.syncControlsFromState();
+    }
+  }
+
   applyState(next: RenderStudioState): void {
-    this.state = sanitizeLoadedState(next);
+    const wasOrbiting = this.state.camera.autoOrbit;
+    const sanitized = sanitizeLoadedState(next);
+    if (wasOrbiting) {
+      sanitized.camera.autoOrbit = true;
+    }
+    this.state = sanitized;
     this.syncControlsFromState();
     this.emitAll(Boolean(this.state.camera.bookmark));
   }
@@ -1561,14 +1582,18 @@ export class RenderStudioPanel {
   applyProPreset(presetId: string): boolean {
     const preset = PRO_LOOK_PRESETS.find((p) => p.id === presetId);
     if (!preset) return false;
-    const next = createDefaultRenderStudioState();
-    next.camera.autoOrbit = this.state.camera.autoOrbit;
+    // Start from current user state so presets only apply their visual style properties
+    // and never clobber user-modified overlays, clip planes, or active orbit settings.
+    const next = cloneRenderStudioState(this.state);
     if (preset.patch.volume) Object.assign(next.volume, preset.patch.volume);
     if (preset.patch.stars) Object.assign(next.stars, preset.patch.stars);
-    if (preset.patch.camera) Object.assign(next.camera, preset.patch.camera);
+    if (preset.patch.camera) {
+      const { fov, projection, bookmark } = preset.patch.camera;
+      if (fov !== undefined) next.camera.fov = fov;
+      if (projection !== undefined) next.camera.projection = projection;
+      if (bookmark !== undefined) next.camera.bookmark = bookmark;
+    }
     if (preset.patch.postfx) Object.assign(next.postfx, preset.patch.postfx);
-    if (preset.patch.clip) Object.assign(next.clip, preset.patch.clip);
-    if (preset.patch.overlays) Object.assign(next.overlays, preset.patch.overlays);
     this.state = sanitizeLoadedState(next);
     this.activePresetId = preset.id;
     this.syncControlsFromState();
@@ -1614,11 +1639,13 @@ export class RenderStudioPanel {
   }
 
   resetAll(): void {
+    const wasOrbiting = this.state.camera.autoOrbit;
     this.activePresetId = null;
     this.state = createDefaultRenderStudioState();
+    this.state.camera.autoOrbit = wasOrbiting;
     this.syncControlsFromState();
     this.emitAll();
-    this.host.applyStudioCamera({ ...this.state.camera, reset: true });
+    this.host.applyStudioCamera({ ...this.state.camera, reset: true, explicitOrbit: false });
   }
 
   dispose(): void {
@@ -1629,10 +1656,11 @@ export class RenderStudioPanel {
     this.host.applyRenderStudio(cloneRenderStudioState(this.state));
   }
 
-  private emitCamera(reset = false, applyBookmark = false): void {
+  private emitCamera(reset = false, applyBookmark = false, explicitOrbit = false): void {
     this.host.applyStudioCamera({
       ...this.state.camera,
       bookmark: applyBookmark ? this.state.camera.bookmark : null,
+      explicitOrbit,
       ...(reset ? { reset: true } : {}),
     });
   }
@@ -2476,7 +2504,7 @@ export class RenderStudioPanel {
         tip: 'Play or pause continuous 3D camera orbit',
         onChange: (checked) => {
           this.state.camera.autoOrbit = checked;
-          this.emitCamera(false);
+          this.emitCamera(false, false, true);
         },
       }),
       this.createSliderRow({
@@ -2507,7 +2535,7 @@ export class RenderStudioPanel {
         tip: 'Enable smooth elevation rocking during turntable sweep',
         onChange: (checked) => {
           this.state.camera.turntableSweep = checked;
-          this.emitCamera(false);
+          this.emitCamera(false, false, true);
         },
       }),
       this.createSliderRow({

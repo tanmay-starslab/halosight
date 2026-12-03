@@ -814,7 +814,20 @@ export class HaloxToolkitModal {
     await this.runSolver();
   }
 
+  private destroyed = false;
+  private statusAbortController: AbortController | null = null;
+  private runAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.activeRequestToken += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+  }
+
   public close(): void {
+    this.abortPendingRequests();
     this.focusTrap?.deactivate();
     this.isOpen = false;
     this.root.classList.remove('open');
@@ -830,7 +843,10 @@ export class HaloxToolkitModal {
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    this.abortPendingRequests();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     document.removeEventListener('keydown', this.handleKeyDown);
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];
@@ -838,10 +854,18 @@ export class HaloxToolkitModal {
   }
 
   private async fetchBridgeStatus(): Promise<void> {
+    if (this.destroyed) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/halox/status`);
-      if (!resp.ok) return;
-      this.bridgeStatus = (await resp.json()) as HaloxBridgeStatus;
+      const resp = await fetch(`${API_BASE}/api/toolkits/halox/status`, {
+        signal: controller.signal,
+      });
+      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
+      const status = (await resp.json()) as HaloxBridgeStatus;
+      if (this.destroyed || controller.signal.aborted) return;
+      this.bridgeStatus = status;
       const badge = this.q<HTMLElement>('#halox-bridge-badge');
       if (badge && this.bridgeStatus) {
         badge.textContent =
@@ -851,10 +875,18 @@ export class HaloxToolkitModal {
       }
     } catch {
       // Keep native badge fallback
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   private async runSolver(): Promise<void> {
+    if (this.destroyed) return;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
     const token = ++this.activeRequestToken;
     const statusEl = this.q<HTMLElement>('#halox-status');
     if (statusEl) statusEl.textContent = 'Computing differentiable HMF, bias, concentration, and sensitivities...';
@@ -864,9 +896,11 @@ export class HaloxToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
       const data = await resp.json();
-      if (token !== this.activeRequestToken) return;
+      if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
       if (!resp.ok) {
         if (statusEl) statusEl.textContent = `Validation error: ${escapeHtml(String(data?.error ?? resp.statusText))}`;
         return;
@@ -879,8 +913,12 @@ export class HaloxToolkitModal {
         statusEl.textContent = `Solved ${this.result.mass_points.length} mass bins (${this.result.request.hmf_model}, ${this.result.request.mdef}, z = ${this.result.request.redshift.toFixed(2)}) | r_s = ${s.sound_horizon_mpc_h.toFixed(1)} h\u207b\u00b9 Mpc | n(>10\u00b9\u2074) = ${formatSciUnicode(s.n_gt_1e14_h3_mpc3)} h\u00b3 Mpc\u207b\u00b3`;
       }
     } catch (err) {
-      if (token !== this.activeRequestToken) return;
+      if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
       if (statusEl) statusEl.textContent = `Network error running halox solver: ${String(err)}`;
+    } finally {
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 

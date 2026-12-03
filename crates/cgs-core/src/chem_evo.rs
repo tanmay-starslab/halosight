@@ -684,9 +684,8 @@ impl EvoState {
 #[derive(Debug, Clone, Copy)]
 struct SfrHistoryNode {
     t_gyr: f64,
-    dt_gyr: f64,
-    sfr_msun_gyr: f64,
-    z_solar: f64,
+    dm_formed: f64,
+    dm_z_clamped: f64,
 }
 
 /// Instantaneous enrichment rates returned alongside state derivative.
@@ -853,26 +852,26 @@ fn agb_dtd(dt_gyr: f64) -> f64 {
     }
     // Analytical integral of (1/t) * exp(-(ln(t/t0))^2 / (2 s^2)) is sqrt(2 pi) * s.
     // Use log-normal peaking around t0 = 0.30 Gyr, sigma = 1.05, normalized numerically on [0.045, 13.8].
-    const T0: f64 = 0.30;
-    const SIGMA: f64 = 1.05;
+    const INV_T0: f64 = 1.0 / 0.30;
+    const INV_SIGMA: f64 = 1.0 / 1.05;
     // Normalization factor precomputed for [0.045, 13.8] Gyr:
-    const NORM: f64 = 2.5364;
-    let u = (dt_gyr / T0).ln() / SIGMA;
-    ((-0.5 * u * u).exp() / dt_gyr) / NORM
+    const INV_NORM: f64 = 1.0 / 2.5364;
+    let u = (dt_gyr * INV_T0).ln() * INV_SIGMA;
+    ((-0.5 * u * u).exp() * INV_NORM) / dt_gyr
 }
 
 /// Smooth VMS / Wolf-Rayet prompt wind delay kernel (peaks at $5\text{--}15\,\mathrm{Myr}$).
 #[inline]
 fn vms_dtd(dt_gyr: f64) -> f64 {
-    const TAU_VMS: f64 = 0.012;
+    const INV_TAU_VMS: f64 = 1.0 / 0.012;
     if dt_gyr < 0.002 {
         return 0.0;
     }
-    let x = (dt_gyr - 0.002) / TAU_VMS;
+    let x = (dt_gyr - 0.002) * INV_TAU_VMS;
     if x > 40.0 {
         return 0.0;
     }
-    (x * (-x).exp()) / TAU_VMS
+    (x * (-x).exp()) * INV_TAU_VMS
 }
 
 /// Compute elemental abundance diagnostics from ISM gas+dust metal masses and total gas mass.
@@ -944,7 +943,13 @@ struct PreparedChemConstants {
     snia_dtd_prefactor: f64,
     inflow_amp: f64,
     inv_inflow_tau: f64,
+    one_minus_r: f64,
+    one_minus_f_esc: f64,
+    inv_tau_dust: f64,
     has_vms: bool,
+    has_dust: bool,
+    f_d_elem: [f64; NUM_METALS],
+    wind_boost: [f64; NUM_METALS],
 }
 
 impl PreparedChemConstants {
@@ -959,12 +964,30 @@ impl PreparedChemConstants {
                 let norm = 1.0 - (-params.t_max_gyr / tin).exp();
                 (params.inflow_mass_msun / (tin * norm.max(1.0e-6)), 1.0 / tin)
             };
+        let has_vms = params.vms_nitrogen_boost > 0.0;
+        let has_dust = !params.closed_box_analytical && params.f_dust > 0.0;
+        let mut f_d_elem = [0.0_f64; NUM_METALS];
+        let mut wind_boost = [1.0_f64; NUM_METALS];
+        for i in 0..NUM_METALS {
+            f_d_elem[i] = (params.f_dust * ELEMENT_DUST_WEIGHT[i] / 0.55).clamp(0.0, 0.88);
+            if has_vms && i == IDX_O {
+                wind_boost[i] = 1.28;
+            } else if has_vms && i == IDX_N {
+                wind_boost[i] = 0.65;
+            }
+        }
         Self {
             tau_ia_gyr,
             snia_dtd_prefactor,
             inflow_amp,
             inv_inflow_tau,
-            has_vms: params.vms_nitrogen_boost > 0.0,
+            one_minus_r: 1.0 - params.return_fraction,
+            one_minus_f_esc: 1.0 - params.f_esc,
+            inv_tau_dust: 1.0 / TAU_DUST_GYR,
+            has_vms,
+            has_dust,
+            f_d_elem,
+            wind_boost,
         }
     }
 }
@@ -972,7 +995,7 @@ impl PreparedChemConstants {
 /// Delayed SN Ia, AGB, and VMS enrichment convolution integrals at a single cosmic time `t_gyr`.
 #[derive(Clone, Copy, Default)]
 struct DelayedEnrichment {
-    snia_rate_events_gyr: f64,
+    snia_unscaled: f64,
     agb_sfr_conv: f64,
     agb_sfr_z_conv: f64,
     vms_sfr_conv: f64,
@@ -989,19 +1012,18 @@ fn accumulate_delayed_node(
     if dt <= 0.0 {
         return;
     }
-    let dm_formed = node.sfr_msun_gyr * node.dt_gyr;
     if dt >= prep.tau_ia_gyr && prep.snia_dtd_prefactor > 0.0 {
-        acc.snia_rate_events_gyr += dm_formed * (prep.snia_dtd_prefactor * dt.powf(-1.1));
+        acc.snia_unscaled += node.dm_formed * dt.powf(-1.1);
     }
     let w_agb = agb_dtd(dt);
     if w_agb > 0.0 {
-        acc.agb_sfr_conv += dm_formed * w_agb;
-        acc.agb_sfr_z_conv += dm_formed * w_agb * node.z_solar.clamp(0.0, 4.0);
+        acc.agb_sfr_conv += node.dm_formed * w_agb;
+        acc.agb_sfr_z_conv += node.dm_z_clamped * w_agb;
     }
     if prep.has_vms {
         let w_vms = vms_dtd(dt);
         if w_vms > 0.0 {
-            acc.vms_sfr_conv += dm_formed * w_vms;
+            acc.vms_sfr_conv += node.dm_formed * w_vms;
         }
     }
 }
@@ -1053,15 +1075,16 @@ fn evaluate_rhs_with_delayed(
     let mut rates = ChannelRates::default();
 
     let m_gas_pos = st.m_gas.max(0.0);
-    let m_gas = st.m_gas.max(1.0);
-    let one_minus_r = 1.0 - params.return_fraction;
+    let inv_m_gas = 1.0 / st.m_gas.max(1.0);
+    let one_minus_r = prep.one_minus_r;
 
     // Star-formation rate [Msun / Gyr], optionally quenched after quench_time_gyr
     let quench_fac = match params.quench_time_gyr {
-        Some(tq) if t_gyr > tq => (-(t_gyr - tq) / 0.25).exp(),
+        Some(tq) if t_gyr > tq => (-(t_gyr - tq) * 4.0).exp(),
         _ => 1.0,
     };
     let sfr = (params.sfe_gyr_inv * m_gas_pos * quench_fac).max(0.0);
+    let one_minus_r_sfr = one_minus_r * sfr;
 
     // Pristine cosmological inflow rate [Msun / Gyr]
     let mdot_inflow = if prep.inflow_amp <= 0.0 {
@@ -1082,26 +1105,30 @@ fn evaluate_rhs_with_delayed(
         params.recycle_rate_gyr_inv * st.m_cgm.max(0.0)
     };
 
-    let mdot_to_cgm = (1.0 - params.f_esc) * mdot_out;
+    let mdot_to_cgm = prep.one_minus_f_esc * mdot_out;
     let mdot_to_igm = params.f_esc * mdot_out;
 
     // Baryon reservoir ODEs
-    d.m_gas = mdot_inflow + mdot_rec - one_minus_r * sfr - mdot_out;
-    d.m_star = one_minus_r * sfr;
+    d.m_gas = mdot_inflow + mdot_rec - one_minus_r_sfr - mdot_out;
+    d.m_star = one_minus_r_sfr;
     d.m_cgm = mdot_to_cgm - mdot_rec;
     d.m_igm = mdot_to_igm;
 
-    let snia_rate_events_gyr = delayed.snia_rate_events_gyr;
+    let snia_rate_events_gyr = delayed.snia_unscaled * prep.snia_dtd_prefactor;
     let agb_sfr_conv = delayed.agb_sfr_conv;
     let agb_sfr_z_conv = delayed.agb_sfr_z_conv;
-    let vms_sfr_conv = delayed.vms_sfr_conv;
+    let vms_base = if !params.closed_box_analytical && prep.has_vms {
+        params.vms_nitrogen_boost * one_minus_r * (0.4 * sfr + 0.6 * delayed.vms_sfr_conv)
+    } else {
+        0.0
+    };
 
     // Current ISM gas-phase & dust metal fractions
-    let m_cgm_safe = st.m_cgm.max(1.0);
+    let inv_m_cgm = 1.0 / st.m_cgm.max(1.0);
 
     for i in 0..NUM_METALS {
         // 1. Prompt CCSN production
-        let p_ccsn = CCSN_YIELDS[i] * one_minus_r * sfr;
+        let p_ccsn = CCSN_YIELDS[i] * one_minus_r_sfr;
 
         // 2. Delayed SN Ia production
         let p_snia = if params.closed_box_analytical {
@@ -1114,16 +1141,17 @@ fn evaluate_rhs_with_delayed(
         let p_agb = if params.closed_box_analytical {
             0.0
         } else {
-            one_minus_r * (AGB_PRIMARY_YIELDS[i] * agb_sfr_conv + AGB_SECONDARY_YIELDS[i] * agb_sfr_z_conv)
+            one_minus_r
+                * (AGB_PRIMARY_YIELDS[i] * agb_sfr_conv + AGB_SECONDARY_YIELDS[i] * agb_sfr_z_conv)
         };
 
         // 4. High-z VMS / Wolf-Rayet N & C wind channel
-        let p_vms = if params.closed_box_analytical || params.vms_nitrogen_boost <= 0.0 {
+        let p_vms = if vms_base == 0.0 {
             0.0
         } else if i == IDX_N {
-            params.vms_nitrogen_boost * VMS_NITROGEN_YIELD * one_minus_r * (0.4 * sfr + 0.6 * vms_sfr_conv)
+            vms_base * VMS_NITROGEN_YIELD
         } else if i == IDX_C {
-            params.vms_nitrogen_boost * VMS_CARBON_YIELD * one_minus_r * (0.4 * sfr + 0.6 * vms_sfr_conv)
+            vms_base * VMS_CARBON_YIELD
         } else {
             0.0
         };
@@ -1154,40 +1182,33 @@ fn evaluate_rhs_with_delayed(
         }
 
         // Exact reservoir transfers (sum of all 5 reservoir derivatives == p_total identically!)
-        let z_ism_gas = st.m_ism[i] / m_gas;
-        let z_ism_dust = st.m_dust[i] / m_gas;
-        let z_cgm_elem = st.m_cgm_z[i] / m_cgm_safe;
+        let z_ism_gas = st.m_ism[i] * inv_m_gas;
+        let z_ism_dust = st.m_dust[i] * inv_m_gas;
+        let z_cgm_elem = st.m_cgm_z[i] * inv_m_cgm;
 
         // Differential CCSN wind loading for high-z starbursts: O-rich SN ejecta vent slightly
         // more efficiently than dense N-rich VMS wind pockets (still 100% mass-conserving!).
-        let wind_boost = if params.vms_nitrogen_boost > 0.0 && i == IDX_O {
-            1.28
-        } else if params.vms_nitrogen_boost > 0.0 && i == IDX_N {
-            0.65
-        } else {
-            1.0
-        };
+        let mdot_out_eff = mdot_out * prep.wind_boost[i];
 
-        let lock_gas = one_minus_r * sfr * z_ism_gas;
-        let lock_dust = one_minus_r * sfr * z_ism_dust;
-        let out_gas = mdot_out * wind_boost * z_ism_gas;
-        let out_dust = mdot_out * wind_boost * z_ism_dust;
+        let lock_gas = one_minus_r_sfr * z_ism_gas;
+        let lock_dust = one_minus_r_sfr * z_ism_dust;
+        let out_gas = mdot_out_eff * z_ism_gas;
+        let out_dust = mdot_out_eff * z_ism_dust;
         let out_tot = out_gas + out_dust;
         let rec_in = mdot_rec * z_cgm_elem;
 
         // Dust condensation / destruction exchange strictly between ISM gas and ISM dust
-        let f_d_elem = (params.f_dust * ELEMENT_DUST_WEIGHT[i] / 0.55).clamp(0.0, 0.88);
         let m_ism_tot_i = st.m_ism[i] + st.m_dust[i];
-        let dust_exchange = if params.closed_box_analytical || params.f_dust <= 0.0 {
+        let dust_exchange = if !prep.has_dust {
             0.0
         } else {
-            (f_d_elem * m_ism_tot_i - st.m_dust[i]) / TAU_DUST_GYR
+            (prep.f_d_elem[i] * m_ism_tot_i - st.m_dust[i]) * prep.inv_tau_dust
         };
 
         d.m_ism[i] = p_total + rec_in - lock_gas - out_gas - dust_exchange;
         d.m_dust[i] = dust_exchange - lock_dust - out_dust;
         d.m_stars[i] = lock_gas + lock_dust;
-        d.m_cgm_z[i] = (1.0 - params.f_esc) * out_tot - rec_in;
+        d.m_cgm_z[i] = prep.one_minus_f_esc * out_tot - rec_in;
         d.m_igm_z[i] = params.f_esc * out_tot;
         d.m_prod[i] = p_total;
     }
@@ -1275,11 +1296,11 @@ fn pending_history_node(
     } else {
         0.0
     };
+    let dm_formed = (dm_acc / dt_acc.max(1.0e-12)) * dt_acc;
     Some(SfrHistoryNode {
         t_gyr: t_node,
-        dt_gyr: dt_acc,
-        sfr_msun_gyr: dm_acc / dt_acc.max(1.0e-12),
-        z_solar: z_node,
+        dm_formed,
+        dm_z_clamped: dm_formed * z_node.clamp(0.0, 4.0),
     })
 }
 
@@ -1745,6 +1766,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
 
     // Radial abundance bins (6 logarithmic shells from 0 to R_vir)
     const NBINS: usize = 6;
+    let inv_rvir_nbins = (NBINS as f64) / rvir;
     let mut bin_mass = [0.0_f64; NBINS];
     let mut bin_mz = [0.0_f64; NBINS];
     let mut bin_r_sum = [0.0_f64; NBINS];
@@ -1798,7 +1820,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
             m_z_igm_cells += m_z_cell;
         }
 
-        let b = ((r / rvir) * NBINS as f64).floor() as usize;
+        let b = (r * inv_rvir_nbins).floor() as usize;
         let b = b.min(NBINS - 1);
         bin_mass[b] += m_cell;
         bin_mz[b] += m_z_cell;
@@ -2724,6 +2746,77 @@ mod tests {
                     assert!((fast - expected).abs() < 1e-15);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn batch27_chem_evo_hoisted_dtd_and_rhs_parity() {
+        // 1. Verify reciprocal-constant AGB and VMS DTD kernels match exact division formulas
+        for &dt in &[0.001_f64, 0.005, 0.015, 0.045, 0.12, 0.30, 1.5, 8.0, 13.5] {
+            let ref_agb = if dt < 0.045 {
+                0.0
+            } else {
+                let u = (dt / 0.30).ln() / 1.05;
+                ((-0.5 * u * u).exp() / dt) / 2.5364
+            };
+            assert!(
+                (agb_dtd(dt) - ref_agb).abs() <= 1e-14 * ref_agb.abs().max(1.0),
+                "agb_dtd parity mismatch at dt={dt}"
+            );
+
+            let ref_vms = if dt < 0.002 || (dt - 0.002) / 0.012 > 40.0 {
+                0.0
+            } else {
+                let x = (dt - 0.002) / 0.012;
+                (x * (-x).exp()) / 0.012
+            };
+            assert!(
+                (vms_dtd(dt) - ref_vms).abs() <= 1e-14 * ref_vms.abs().max(1.0),
+                "vms_dtd parity mismatch at dt={dt}"
+            );
+        }
+
+        // 2. Verify PreparedChemConstants + DelayedEnrichment exact conservation & parity
+        let params = resolve_chem_params(&ChemEvoPreset::JwstHighzStarburst.default_request());
+        let prep = PreparedChemConstants::new(&params);
+        let mut st = EvoState::zeros();
+        st.m_gas = 2.5e9;
+        st.m_cgm = 8.0e8;
+        for i in 0..NUM_METALS {
+            st.m_ism[i] = 1.0e6 * (i as f64 + 1.0);
+            st.m_dust[i] = 2.0e5 * (i as f64 + 1.0);
+            st.m_cgm_z[i] = 4.0e5 * (i as f64 + 1.0);
+        }
+        let history = vec![
+            pending_history_node(0.0, 0.02, 2.0e8, 0.01 * 2.0e8, 0.25 * 2.0e8).unwrap(),
+            pending_history_node(0.02, 0.03, 4.5e8, 0.035 * 4.5e8, 0.65 * 4.5e8).unwrap(),
+        ];
+        let t_eval = 0.25;
+        let delayed = compute_delayed_enrichment(t_eval, &history, None, &params, &prep);
+        let (deriv, rates) = evaluate_rhs_with_delayed(t_eval, &st, &params, &prep, delayed);
+
+        // Reference direct SN Ia rate from maoz_mannucci_dtd
+        let tau_ia_gyr = params.tau_ia_myr * 1.0e-3;
+        let ref_snia_rate: f64 = history
+            .iter()
+            .map(|n| n.dm_formed * maoz_mannucci_dtd(t_eval - n.t_gyr, tau_ia_gyr))
+            .sum();
+        let ref_fe_snia = SNIA_EVENT_YIELDS_MSUN[IDX_FE] * ref_snia_rate;
+        assert!(
+            (rates.fe_snia - ref_fe_snia).abs() <= 1e-13 * ref_fe_snia.abs().max(1.0),
+            "SN Ia Fe rate parity mismatch: {} vs {ref_fe_snia}",
+            rates.fe_snia
+        );
+
+        // Exact algebraic derivative conservation per element: sum of 5 reservoirs == d.m_prod[i]
+        for i in 0..NUM_METALS {
+            let sum_res =
+                deriv.m_ism[i] + deriv.m_dust[i] + deriv.m_stars[i] + deriv.m_cgm_z[i] + deriv.m_igm_z[i];
+            assert!(
+                (sum_res - deriv.m_prod[i]).abs() <= 1e-12 * deriv.m_prod[i].abs().max(1.0),
+                "element {i} derivative conservation mismatch: {sum_res} vs {}",
+                deriv.m_prod[i]
+            );
         }
     }
 }

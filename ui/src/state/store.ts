@@ -370,8 +370,8 @@ export class StudioStore {
         dust: true,
         dustLaw: 'skirt',
         dustOpacity: 1.0,
-        virialShell: true,
-        sightline: true,
+        virialShell: false,
+        sightline: false,
         boundingBox: true,
       },
       transfer: {

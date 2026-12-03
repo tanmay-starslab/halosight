@@ -67,6 +67,7 @@ export class WorkflowWorkbenchModal {
   private gridEl!: HTMLElement;
   private activeResumeWrapEl!: HTMLElement;
   private footerMetaEl!: HTMLElement;
+  private unsubWorkflow: (() => void) | null = null;
 
   constructor(private options: WorkflowWorkbenchModalOptions) {
     this.el = document.createElement('div');
@@ -74,7 +75,7 @@ export class WorkflowWorkbenchModal {
     this.el.setAttribute('data-workflow-workbench', '');
     this.renderShell();
 
-    workflowEngine.subscribe(() => {
+    this.unsubWorkflow = workflowEngine.subscribe(() => {
       if (this.openState) {
         this.renderDynamic();
       }
@@ -497,6 +498,8 @@ export class WorkflowWorkbenchModal {
   }
 
   destroy(): void {
+    this.unsubWorkflow?.();
+    this.unsubWorkflow = null;
     this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();

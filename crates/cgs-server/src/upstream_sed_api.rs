@@ -494,7 +494,7 @@ pub async fn upstream_sed_load_photometry_handler(
             .into_response();
     }
 
-    let meta = match std::fs::metadata(&canonical) {
+    let meta = match tokio::fs::metadata(&canonical).await {
         Ok(m) if m.is_file() => m,
         _ => {
             return (
