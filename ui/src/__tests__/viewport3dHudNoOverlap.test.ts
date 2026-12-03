@@ -26,6 +26,7 @@ interface ParsedRule {
   transform?: string;
   display?: string;
   flexDirection?: string;
+  zIndex?: string;
 }
 
 function escapeRegExp(s: string): string {
@@ -33,7 +34,7 @@ function escapeRegExp(s: string): string {
 }
 
 function extractCssRule(source: string, selector: string): ParsedRule {
-  const re = new RegExp(`(?:^|[}\\s])${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`, 'm');
+  const re = new RegExp(`(?:^|[};\`]|\\*/)\\s*${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`);
   const match = source.match(re);
   assert.ok(match, `Expected CSS rule for selector "${selector}"`);
   const body = match[1];
@@ -55,6 +56,7 @@ function extractCssRule(source: string, selector: string): ParsedRule {
     else if (prop === 'transform') rule.transform = val;
     else if (prop === 'display') rule.display = val;
     else if (prop === 'flex-direction') rule.flexDirection = val;
+    else if (prop === 'z-index') rule.zIndex = val;
   }
   return rule;
 }
@@ -141,6 +143,7 @@ function assertZeroPairwiseOverlap(rects: Rect[], label: string): void {
 
 describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () => {
   const viewer3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
+  const haloNodesSrc = readFileSync(resolve(REPO_ROOT, 'portals/igm/js/halonodes.js'), 'utf8');
   const unified3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/unified3d/index.html'), 'utf8');
   const viewportSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'), 'utf8');
   const explorerHudSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/ExplorerHud.ts'), 'utf8');
@@ -328,5 +331,89 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
       viewportSrc.includes('max-width: clamp(180px, calc(100% - 620px), 320px);'),
       'Viewport3D.ts .cgs-hud-status-lane must clamp to a positive minimum width on narrow viewports'
     );
+  });
+
+  test('Wave 100B: IGM sub-halo popover (.v3d-halo-hud) & .v3d-back-cosmic clear left 3D controls rail, status lane, and top-right overlays', () => {
+    const haloHudRule = extractCssRule(haloNodesSrc, '.v3d-halo-hud');
+    const backCosmicRule = extractCssRule(haloNodesSrc, '.v3d-back-cosmic');
+    const leftRailRule = extractCssRule(unified3dSrc, '.v3d-left-rail');
+    const drawerRule = extractCssRule(unified3dSrc, '#v3d-controls-drawer');
+    const savePopRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-save-pop');
+    const pvRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-pv');
+    const legRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-leg');
+    const laneRule = extractCssRule(viewportSrc, '.cgs-hud-status-lane');
+    const lodHudRule = extractCssRule(viewportSrc, '.cgs-lod-hud');
+    const rsRootRule = extractCssRule(viewportSrc, '.cgs-rs-root');
+    const rsToggleRule = extractCssRule(viewportSrc, '.cgs-rs-toggle');
+
+    const haloZ = Number(haloHudRule.zIndex);
+    const backZ = Number(backCosmicRule.zIndex);
+    const leftRailZ = Number(leftRailRule.zIndex);
+    const drawerZ = Number(drawerRule.zIndex);
+    const savePopZ = Number(savePopRule.zIndex);
+
+    assert.ok(Number.isFinite(haloZ) && haloZ >= 60, `.v3d-halo-hud z-index must be >= 60 (got ${haloHudRule.zIndex})`);
+    assert.ok(haloZ > leftRailZ && haloZ > drawerZ && haloZ > savePopZ,
+      `.v3d-halo-hud z-index (${haloZ}) must exceed left rail (${leftRailZ}), drawer (${drawerZ}), and save popover (${savePopZ})`);
+    assert.ok(Number.isFinite(backZ) && backZ >= 58, `.v3d-back-cosmic z-index must be >= 58 (got ${backCosmicRule.zIndex})`);
+
+    // Mutual exclusion with Save popover so .v3d-halo-hud (z-index: 60) never paints over #v3-save-pop
+    assert.ok(
+      haloNodesSrc.includes('.v3d:has(#v3-save-pop:not([hidden])) .v3d-halo-hud{display:none!important}'),
+      'halonodes.js must hide .v3d-halo-hud while #v3-save-pop is open'
+    );
+
+    // Calm Graphite surface, typo fix, and accessibility invariants
+    assert.ok(!haloNodesSrc.includes('.hh- badge-dot'), 'halonodes.js must not contain the ".hh- badge-dot" selector typo');
+    assert.ok(haloNodesSrc.includes('.hh-badge-dot'), 'halonodes.js must define ".hh-badge-dot"');
+    assert.ok(haloNodesSrc.includes('rgba(23,23,23,.92)'), '.v3d-halo-hud must use Calm Graphite dark surface rgba(23,23,23,.92)');
+    assert.ok(haloNodesSrc.includes('rgba(255,255,255,.12)'), '.v3d-halo-hud must use Calm Graphite border rgba(255,255,255,.12)');
+    assert.ok(!haloNodesSrc.includes('title='), 'halonodes.js must not use raw HTML title= attributes');
+    assert.ok(!haloNodesSrc.includes('\u00b7') && !haloNodesSrc.includes('\u2022'), 'halonodes.js must not contain dot separators');
+
+    for (const [vw, vh] of [
+      [1280, 720],
+      [900, 600],
+    ] as const) {
+      const haloHudRect = computeRect('.v3d-halo-hud', haloHudRule, vw, vh, 316, 216);
+      const backCosmicRect = computeRect('.v3d-back-cosmic', backCosmicRule, vw, vh, 196, 32);
+      const pvRect = computeRect('#v3d-stage .v3d-pv', pvRule, vw, vh, 92, 28);
+      const legRect = computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 92);
+      const rsTop = parsePx(rsRootRule.top) ?? 48;
+      const rsRight = parsePx(rsRootRule.right) ?? 12;
+      const rsToggleH = parsePx(rsToggleRule.height) ?? 32;
+      const rsToggleRect: Rect = {
+        name: '.cgs-rs-toggle (Render Studio pill)',
+        left: vw - rsRight - 138,
+        top: rsTop,
+        right: vw - rsRight,
+        bottom: rsTop + rsToggleH,
+      };
+      const leftControlsZone: Rect = {
+        name: 'left-3d-controls-rail (0..64px)',
+        left: 0,
+        top: 0,
+        right: 64,
+        bottom: vh,
+      };
+      const laneTop = parsePx(laneRule.top) ?? 12;
+      const lodH = parsePx(lodHudRule.height) ?? 24;
+      const statusLaneRect: Rect = {
+        name: '.cgs-hud-status-lane',
+        left: (vw - 176) / 2,
+        top: laneTop,
+        right: (vw + 176) / 2,
+        bottom: laneTop + lodH,
+      };
+
+      assert.ok(
+        haloHudRect.left >= 64,
+        `[${vw}x${vh}] .v3d-halo-hud left (${haloHudRect.left}) must clear left 3D controls rail (0..64px)`
+      );
+      assertZeroPairwiseOverlap(
+        [leftControlsZone, statusLaneRect, rsToggleRect, pvRect, haloHudRect, backCosmicRect, legRect],
+        `Wave 100B IGM Halo HUD ${vw}x${vh}`
+      );
+    }
   });
 });

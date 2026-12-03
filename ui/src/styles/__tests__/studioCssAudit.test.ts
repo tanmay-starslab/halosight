@@ -33,6 +33,11 @@ const gwSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/gw-smbh-m
 const cmbSpectraModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cmb-spectra-modal.css'), 'utf8');
 const galacticDynamicsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/galactic-dynamics-modal.css'), 'utf8');
 const stellarWindModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-wind-modal.css'), 'utf8');
+const athenaToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/athena-toolkit-modal.css'), 'utf8');
+const cigaleToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cigale-toolkit-modal.css'), 'utf8');
+const arepoSublinkToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/arepo-sublink-toolkit-modal.css'), 'utf8');
+const radexToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/radex-toolkit-modal.css'), 'utf8');
+const enzoGrackleToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/enzo-grackle-toolkit-modal.css'), 'utf8');
 const radioObservatoryModalCss = readFileSync(resolve(process.cwd(), 'src/styles/radio-observatory-modal.css'), 'utf8');
 const jwstAlmaModalCss = readFileSync(resolve(process.cwd(), 'src/styles/jwst-alma-modal.css'), 'utf8');
 const xrismSzModalCss = readFileSync(resolve(process.cwd(), 'src/styles/xrism-sz-modal.css'), 'utf8');
@@ -80,6 +85,11 @@ const allModalCss = [
   cmbSpectraModalCss,
   galacticDynamicsModalCss,
   stellarWindModalCss,
+  athenaToolkitModalCss,
+  cigaleToolkitModalCss,
+  arepoSublinkToolkitModalCss,
+  radexToolkitModalCss,
+  enzoGrackleToolkitModalCss,
   radioObservatoryModalCss,
   jwstAlmaModalCss,
   xrismSzModalCss,
@@ -287,10 +297,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
 
   it('prevents 1fr grid overflow clipping in .radex-body and .emcee-dynesty-body', () => {
     assert.match(
-      extractRuleBody(studioCss, '.radex-body'),
+      extractRuleBody(radexToolkitModalCss, '.radex-body'),
       /grid-template-columns:\s*270px\s+minmax\(0,\s*1fr\);/,
     );
-    assert.match(extractRuleBody(studioCss, '.radex-main'), /min-width:\s*0;/);
+    assert.match(extractRuleBody(radexToolkitModalCss, '.radex-main'), /min-width:\s*0;/);
 
     assert.match(
       extractRuleBody(studioCss, '.emcee-dynesty-body'),
@@ -332,7 +342,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
     const surface2 = blendRgbaOver([233, 233, 226, 0.94], canvas);
 
-    const athenaErr = extractRuleBody(studioCss, "[data-theme='light'] .athena-status-bar.is-error");
+    const athenaErr = extractRuleBody(athenaToolkitModalCss, "[data-theme='light'] .athena-status-bar.is-error");
     const athenaColor = athenaErr.match(/color:\s*(#[0-9a-fA-F]{6});/);
     assert.ok(athenaColor, 'Expected Light Mode color override on .athena-status-bar.is-error');
     const athenaRatio = contrastRatio(parseHexRgb(athenaColor[1]), surface2);
@@ -487,17 +497,17 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
 
   it('prevents 1fr grid clipping and uses theme-aware code preview surface in Enzo/Grackle modal', () => {
     assert.match(
-      extractRuleBody(studioCss, '.enzo-body'),
+      extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-body'),
       /grid-template-columns:\s*290px\s+minmax\(0,\s*1fr\);/,
     );
     assert.match(
-      extractRuleBody(studioCss, '.enzo-amr-grid'),
+      extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-amr-grid'),
       /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\);/,
     );
-    const amrWraps = extractRuleBody(studioCss, '.enzo-amr-table-wrap,\n.enzo-export-wrap');
+    const amrWraps = extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-amr-table-wrap,\n.enzo-export-wrap');
     assert.match(amrWraps, /min-width:\s*0;/);
 
-    const codePre = extractRuleBody(studioCss, '.enzo-code-pre');
+    const codePre = extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-code-pre');
     assert.match(codePre, /background:\s*var\(--bg-canvas\);/);
     assert.match(codePre, /border:\s*1px solid var\(--border-hairline\);/);
   });
@@ -521,7 +531,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       "[data-theme='light'] .arepo-badge-major",
       "[data-theme='light'] .arepo-badge-minor",
     ]) {
-      const rule = extractRuleBody(studioCss, sel);
+      const rule = extractRuleBody(arepoSublinkToolkitModalCss, sel);
       const bgMatch = rule.match(/background:\s*(#[0-9a-fA-F]{6});/);
       const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
       assert.ok(bgMatch && fgMatch, `Expected hex background and color on ${sel}`);
@@ -1135,6 +1145,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/CmbSpectraModal.ts', '../styles/cmb-spectra-modal.css', cmbSpectraModalCss, '.cmb-backdrop'],
       ['src/components/GalacticDynamicsModal.ts', '../styles/galactic-dynamics-modal.css', galacticDynamicsModalCss, '.gal-dyn-card'],
       ['src/components/StellarWindModal.ts', '../styles/stellar-wind-modal.css', stellarWindModalCss, '.swind-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-99F lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/AthenaToolkitModal.ts', '../styles/athena-toolkit-modal.css', athenaToolkitModalCss, '.athena-modal-card'],
+      ['src/components/CigaleToolkitModal.ts', '../styles/cigale-toolkit-modal.css', cigaleToolkitModalCss, '.cigale-backdrop'],
+      ['src/components/ArepoSublinkToolkitModal.ts', '../styles/arepo-sublink-toolkit-modal.css', arepoSublinkToolkitModalCss, '.arepo-modal-backdrop'],
+      ['src/components/RadexToolkitModal.ts', '../styles/radex-toolkit-modal.css', radexToolkitModalCss, '.radex-modal-card'],
+      ['src/components/EnzoGrackleToolkitModal.ts', '../styles/enzo-grackle-toolkit-modal.css', enzoGrackleToolkitModalCss, '.enzo-backdrop'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
