@@ -602,6 +602,7 @@ export interface StudioSettings {
   aiProvider: AiProviderId;
   aiBaseUrl: string;
   aiModelId: string;
+  aiUseServerEnv: boolean;
   aiProfiles: Record<AiProviderId, AiProviderProfile>;
   aiToolPolicy: AiToolPolicy;
   aiToolAllowlist: Record<AiToolId, boolean>;
@@ -1402,6 +1403,7 @@ export function getDefaultSettings(): StudioSettings {
     aiProvider: 'anthropic',
     aiBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
     aiModelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
+    aiUseServerEnv: false,
     aiProfiles: getDefaultAiProfiles(),
     aiToolPolicy: 'ask',
     aiToolAllowlist: getDefaultAiToolAllowlist(),
@@ -1535,6 +1537,9 @@ export function sanitizeSettingsPatch(
   if (raw.aiModelId !== undefined) {
     out.aiModelId = sanitizeModelId(raw.aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
   }
+  if (typeof raw.aiUseServerEnv === 'boolean') {
+    out.aiUseServerEnv = raw.aiUseServerEnv;
+  }
   if (raw.aiProfiles && typeof raw.aiProfiles === 'object' && !Array.isArray(raw.aiProfiles)) {
     const rawProfiles = raw.aiProfiles as Record<string, unknown>;
     const defaults = getDefaultAiProfiles();
@@ -1599,6 +1604,16 @@ function normalizeAiSettingsPatch(
   const nextFallback = normalized.aiFallbackProvider ?? base.aiFallbackProvider;
   if (nextFallback === nextProvider) {
     normalized.aiFallbackProvider = 'none';
+  }
+
+  if (nextProvider === 'ollama') {
+    normalized.aiUseServerEnv = false;
+  } else if (
+    normalized.aiProvider !== undefined &&
+    normalized.aiProvider !== base.aiProvider &&
+    normalized.aiUseServerEnv === undefined
+  ) {
+    normalized.aiUseServerEnv = false;
   }
 
   return normalized;
@@ -2032,6 +2047,7 @@ export class SettingsStore {
           changed.has('aiProvider') ||
           changed.has('aiBaseUrl') ||
           changed.has('aiModelId') ||
+          changed.has('aiUseServerEnv') ||
           changed.has('aiProfiles') ||
           changed.has('aiToolPolicy') ||
           changed.has('aiToolAllowlist') ||

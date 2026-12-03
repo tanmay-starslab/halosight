@@ -2293,6 +2293,7 @@ export class SettingsModal {
       tngInput.value = '';
       uisfx.play('select');
       if (saved) {
+        settingsStore.update({ aiUseServerEnv: false });
         this.opts.onNotify?.(
           'IllustrisTNG API key saved',
           (tngRemember?.checked ?? true)
@@ -2389,6 +2390,7 @@ export class SettingsModal {
       this.resetAiKeyInputState();
       uisfx.play('select');
       if (saved) {
+        settingsStore.update({ aiUseServerEnv: false });
         this.opts.onNotify?.(
           `${AI_PROVIDER_DEFAULTS[provider].shortLabel} API key saved`,
           mode === 'device'
@@ -2431,6 +2433,7 @@ export class SettingsModal {
         aiProvider: 'ollama',
         aiBaseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
         aiModelId: firstModel,
+        aiUseServerEnv: false,
       });
       this.opts.onNotify?.('Switched to Local Ollama', `Model set to ${firstModel}`);
     });
@@ -2441,7 +2444,7 @@ export class SettingsModal {
       if (!target) return;
       const candidateId = target.dataset.candidateId ?? '';
       const candidate = this.lastDiscoverySummary?.candidates.find((c) => c.id === candidateId);
-      if (!candidate) return;
+      if (!candidate || !candidate.oneClickSelectable || !candidate.ready) return;
       uisfx.play('select');
       this.abortAiTestProbe();
       this.resetAiKeyInputState();
@@ -2449,7 +2452,9 @@ export class SettingsModal {
       settingsStore.update(patch);
       this.opts.onNotify?.(
         `Switched to ${candidate.label}`,
-        `Active provider set to ${AI_PROVIDER_DEFAULTS[candidate.providerId].shortLabel}`,
+        candidate.sourceKind === 'env_key'
+          ? `Active provider set to ${AI_PROVIDER_DEFAULTS[candidate.providerId].shortLabel} (Server Env)`
+          : `Active provider set to ${AI_PROVIDER_DEFAULTS[candidate.providerId].shortLabel}`,
       );
     });
 
@@ -2689,6 +2694,12 @@ export class SettingsModal {
     const provider = settings.aiProvider;
     const profile = settings.aiProfiles[provider];
     const apiKey = getAiProviderApiKey(provider);
+    const supportsServerEnv =
+      provider === 'anthropic' ||
+      provider === 'openai' ||
+      provider === 'gemini' ||
+      provider === 'openrouter';
+    const useServerEnv = !apiKey && Boolean(settings.aiUseServerEnv) && supportsServerEnv;
 
     try {
       const res = await fetch(`${API_BASE}/api/ai/proxy/test`, {
@@ -2700,6 +2711,7 @@ export class SettingsModal {
           model: profile.modelId,
           endpoint_url: profile.baseUrl,
           api_key: apiKey ?? undefined,
+          ...(useServerEnv ? { use_server_env: true } : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as AiProxyTestPayload;
@@ -2749,6 +2761,10 @@ export class SettingsModal {
         aiBadge.classList.remove('is-off');
       } else if (hasAi) {
         aiBadge.textContent = mode === 'device' ? 'Device Saved' : 'Session Key';
+        aiBadge.classList.add('is-on');
+        aiBadge.classList.remove('is-off');
+      } else if (settings.aiUseServerEnv) {
+        aiBadge.textContent = 'Server Env';
         aiBadge.classList.add('is-on');
         aiBadge.classList.remove('is-off');
       } else {
@@ -3634,7 +3650,9 @@ export class SettingsModal {
       this.renderDetectedBadges(detected);
     } catch {
       if (controller.signal.aborted) return;
+      this.lastDetected = null;
       this.detectError = 'Local provider detection unavailable (server offline).';
+      this.resetDetectedBadgesOffline();
       if (statusEl) statusEl.textContent = this.detectError;
       this.renderAuthDiscoverySummary?.(false);
     } finally {
@@ -3643,6 +3661,24 @@ export class SettingsModal {
         if (detectBtn) detectBtn.disabled = false;
       }
     }
+  }
+
+  private resetDetectedBadgesOffline(): void {
+    const resetBadge = (key: string, label: string) => {
+      const pill = this.el?.querySelector?.<HTMLElement>(`[data-detect-badge="${key}"]`);
+      if (!pill) return;
+      pill.textContent = label;
+      pill.classList.remove('is-on');
+      pill.classList.add('is-off');
+    };
+    resetBadge('env', 'Env (Offline)');
+    resetBadge('ollama', 'Ollama (Offline)');
+    resetBadge('claude', 'Claude CLI');
+    resetBadge('codex', 'Codex CLI');
+    resetBadge('gemini', 'Gemini CLI');
+    resetBadge('vllm', 'vLLM CLI');
+    const useOllamaBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="use-detected-ollama"]');
+    if (useOllamaBtn) useOllamaBtn.hidden = true;
   }
 
   private renderAuthDiscoverySummary(probing = false): void {
@@ -3654,6 +3690,7 @@ export class SettingsModal {
       hasOpenRouterSessionKey: Boolean(getAiProviderApiKey('openrouter')),
       sessionStorageOptIn: isAiSessionStorageOptIn(),
       hasActiveProviderKey: Boolean(getAiProviderApiKey(settings.aiProvider)),
+      useServerEnv: Boolean(settings.aiUseServerEnv),
       probing,
       probeError: this.detectError,
     });

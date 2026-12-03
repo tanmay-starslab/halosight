@@ -1571,6 +1571,7 @@ pub struct DetectedOllamaStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DetectedAiProvidersResponse {
     pub source: &'static str,
+    pub server_env_allowed: bool,
     pub env_keys: DetectedEnvKeys,
     pub local_clis: Vec<DetectedLocalCli>,
     pub ollama: DetectedOllamaStatus,
@@ -2678,8 +2679,13 @@ pub async fn providers_detect_handler(State(state): State<AppState>) -> Response
             .collect()
     });
 
+    let server_env_allowed = state
+        .ai_workspace
+        .is_server_env_allowed(state.auth_token.is_some());
+
     Json(DetectedAiProvidersResponse {
         source: "env",
+        server_env_allowed,
         env_keys,
         local_clis,
         ollama,
@@ -8109,6 +8115,7 @@ mod tests {
 
         let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
         assert_eq!(body["source"], "env");
+        assert!(body["server_env_allowed"].is_boolean());
         assert_eq!(body["env_keys"]["anthropic"], true);
         assert_eq!(body["env_keys"]["openai"], false);
         assert_eq!(body["env_keys"]["gemini"], false);

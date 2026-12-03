@@ -41,7 +41,7 @@ export const KNOWN_LOCAL_CLIS: readonly LocalCliDescriptor[] = [
     providerId: 'anthropic',
     recommendedBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
     recommendedModel: AI_PROVIDER_DEFAULTS.anthropic.modelId,
-    detailWhenReady: 'Local Claude CLI detected on PATH',
+    detailWhenReady: 'Installed on PATH (configure API key, OAuth, or server env for HTTP proxy)',
   },
   {
     id: 'codex',
@@ -49,7 +49,7 @@ export const KNOWN_LOCAL_CLIS: readonly LocalCliDescriptor[] = [
     providerId: 'openai',
     recommendedBaseUrl: AI_PROVIDER_DEFAULTS.openai.baseUrl,
     recommendedModel: AI_PROVIDER_DEFAULTS.openai.modelId,
-    detailWhenReady: 'Local Codex CLI detected on PATH',
+    detailWhenReady: 'Installed on PATH (configure API key, OAuth, or server env for HTTP proxy)',
   },
   {
     id: 'gemini',
@@ -57,7 +57,7 @@ export const KNOWN_LOCAL_CLIS: readonly LocalCliDescriptor[] = [
     providerId: 'gemini',
     recommendedBaseUrl: AI_PROVIDER_DEFAULTS.gemini.baseUrl,
     recommendedModel: AI_PROVIDER_DEFAULTS.gemini.modelId,
-    detailWhenReady: 'Local Gemini CLI detected on PATH',
+    detailWhenReady: 'Installed on PATH (configure API key, OAuth, or server env for HTTP proxy)',
   },
   {
     id: 'ollama',
@@ -65,7 +65,7 @@ export const KNOWN_LOCAL_CLIS: readonly LocalCliDescriptor[] = [
     providerId: 'ollama',
     recommendedBaseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
     recommendedModel: AI_PROVIDER_DEFAULTS.ollama.modelId,
-    detailWhenReady: 'Local Ollama CLI detected on PATH',
+    detailWhenReady: 'Installed on PATH (start local Ollama daemon on 127.0.0.1:11434 to connect)',
   },
   {
     id: 'vllm',
@@ -73,7 +73,7 @@ export const KNOWN_LOCAL_CLIS: readonly LocalCliDescriptor[] = [
     providerId: 'ollama',
     recommendedBaseUrl: 'http://localhost:8000/v1',
     recommendedModel: AI_PROVIDER_DEFAULTS.ollama.modelId,
-    detailWhenReady: 'Local vLLM OpenAI-compatible runtime detected on PATH',
+    detailWhenReady: 'Installed on PATH (start local vLLM server and configure endpoint URL to connect)',
   },
 ];
 
@@ -109,6 +109,7 @@ export interface AiAuthDiscoveryContext {
   hasOpenRouterSessionKey: boolean;
   sessionStorageOptIn: boolean;
   hasActiveProviderKey?: boolean;
+  useServerEnv?: boolean;
   probing?: boolean;
   probeError?: string | null;
 }
@@ -165,6 +166,8 @@ export function buildAiAuthDiscoverySummary(
 ): AiAuthDiscoverySummary {
   const probing = Boolean(ctx.probing);
   const probeError = ctx.probeError ? sanitizeDiscoveryText(ctx.probeError) : null;
+  // Never surface stale server-side detection results after a failed probe.
+  const effectiveDetected = probeError ? null : detected;
 
   const oauthStorageMode: OAuthSignInStatus['storageMode'] = !ctx.hasOpenRouterSessionKey
     ? 'none'
@@ -199,14 +202,16 @@ export function buildAiAuthDiscoverySummary(
       detail: ctx.sessionStorageOptIn
         ? 'Active OpenRouter OAuth/session credential stored in tab sessionStorage'
         : 'Active OpenRouter OAuth/session credential held in memory only',
-      isActive: ctx.activeProvider === 'openrouter',
+      isActive: ctx.activeProvider === 'openrouter' && !ctx.useServerEnv,
     });
   }
 
   // 2. Local Ollama endpoint
-  const ollamaReachable = Boolean(detected?.ollama?.reachable);
-  const ollamaModels = Array.isArray(detected?.ollama?.models)
-    ? detected.ollama.models.map((m) => sanitizeDiscoveryText(String(m))).filter((m) => m.length > 0)
+  const ollamaReachable = Boolean(effectiveDetected?.ollama?.reachable);
+  const ollamaModels = Array.isArray(effectiveDetected?.ollama?.models)
+    ? effectiveDetected.ollama.models
+        .map((m) => sanitizeDiscoveryText(String(m)))
+        .filter((m) => m.length > 0)
     : [];
   if (ollamaReachable) {
     const firstModel = ollamaModels[0] || AI_PROVIDER_DEFAULTS.ollama.modelId;
@@ -233,62 +238,73 @@ export function buildAiAuthDiscoverySummary(
   }
 
   // 3. Server Environment Keys (booleans only, never raw secrets)
+  const serverEnvAllowed = effectiveDetected?.server_env_allowed !== false;
   const envProviders: Array<{ id: AiProviderId; present: boolean }> = [
-    { id: 'anthropic', present: Boolean(detected?.env_keys?.anthropic) },
-    { id: 'openai', present: Boolean(detected?.env_keys?.openai) },
-    { id: 'gemini', present: Boolean(detected?.env_keys?.gemini) },
-    { id: 'openrouter', present: Boolean(detected?.env_keys?.openrouter) },
+    { id: 'anthropic', present: Boolean(effectiveDetected?.env_keys?.anthropic) },
+    { id: 'openai', present: Boolean(effectiveDetected?.env_keys?.openai) },
+    { id: 'gemini', present: Boolean(effectiveDetected?.env_keys?.gemini) },
+    { id: 'openrouter', present: Boolean(effectiveDetected?.env_keys?.openrouter) },
   ];
   const envReadyProviders: AiProviderId[] = [];
   for (const envEntry of envProviders) {
     if (!envEntry.present) continue;
-    envReadyProviders.push(envEntry.id);
+    if (serverEnvAllowed) {
+      envReadyProviders.push(envEntry.id);
+    }
     const def = AI_PROVIDER_DEFAULTS[envEntry.id];
     candidates.push({
       id: `env-${envEntry.id}`,
       providerId: envEntry.id,
       label: `${def.shortLabel} (Server Env)`,
-      statusLabel: 'Env Key Ready',
+      statusLabel: serverEnvAllowed ? 'Env Key Ready' : 'Env Key Locked',
       sourceKind: 'env_key',
-      ready: true,
-      oneClickSelectable: true,
+      ready: serverEnvAllowed,
+      oneClickSelectable: serverEnvAllowed,
       recommendedModel: def.modelId,
       recommendedBaseUrl: def.baseUrl,
-      detail: 'Server environment credential detected (never sent to browser)',
-      isActive: ctx.activeProvider === envEntry.id,
+      detail: serverEnvAllowed
+        ? 'Server environment credential detected (never sent to browser)'
+        : 'Server env key detected; enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN to use',
+      isActive:
+        serverEnvAllowed &&
+        ctx.activeProvider === envEntry.id &&
+        Boolean(ctx.useServerEnv) &&
+        !ctx.hasActiveProviderKey,
     });
   }
 
-  // 4. Local CLI agents (claude, codex, gemini, ollama, vllm)
+  // 4. Local CLI agents (claude, codex, gemini, ollama, vllm) — informational only;
+  // binary presence on PATH does not mean an HTTP proxy credential or running daemon exists.
   const cliStatuses: DetectedCliStatusItem[] = KNOWN_LOCAL_CLIS.map((desc) => ({
     id: desc.id,
     label: desc.label,
-    available: isCliAvailable(detected, desc.id),
+    available: isCliAvailable(effectiveDetected, desc.id),
     providerId: desc.providerId,
   }));
 
   for (const desc of KNOWN_LOCAL_CLIS) {
-    if (!isCliAvailable(detected, desc.id)) continue;
-    // Skip duplicate Ollama CLI card when loopback Ollama server is already listed
+    if (!isCliAvailable(effectiveDetected, desc.id)) continue;
+    // Skip duplicate Ollama CLI row when loopback Ollama server is already listed
     if (desc.id === 'ollama' && ollamaReachable) continue;
     candidates.push({
       id: `cli-${desc.id}`,
       providerId: desc.providerId,
       label: desc.label,
-      statusLabel: 'CLI Ready',
+      statusLabel: 'CLI Detected',
       sourceKind: 'local_cli',
-      ready: true,
-      oneClickSelectable: true,
+      ready: false,
+      oneClickSelectable: false,
       recommendedModel: desc.recommendedModel,
       recommendedBaseUrl: desc.recommendedBaseUrl,
       detail: desc.detailWhenReady,
-      isActive: ctx.activeProvider === desc.providerId && desc.id !== 'vllm',
+      isActive: false,
     });
   }
 
-  // Pick highest-priority recommended candidate
-  const recommendedCandidate = pickRecommendedCandidate(candidates, ollamaModels.length > 0);
-  const readyCount = candidates.length;
+  // Pick highest-priority recommended candidate (strictly among ready, one-click-selectable providers)
+  const readyCandidates = candidates.filter((c) => c.ready && c.oneClickSelectable);
+  const recommendedCandidate = pickRecommendedCandidate(readyCandidates, ollamaModels.length > 0);
+  const readyCount = readyCandidates.length;
   const totalChecked = KNOWN_LOCAL_CLIS.length + envProviders.length + 2; // CLIs + env keys + Ollama + OAuth
 
   let headline: string;
@@ -319,16 +335,19 @@ export function buildAiAuthDiscoverySummary(
           : 'Ollama: Reachable',
       );
     }
-    const readyClis = cliStatuses.filter((c) => c.available).map((c) => c.label);
-    if (readyClis.length > 0) {
-      parts.push(`Local CLIs: ${readyClis.join(', ')}`);
+    const detectedClis = cliStatuses.filter((c) => c.available).map((c) => c.label);
+    if (detectedClis.length > 0) {
+      parts.push(`Detected CLIs: ${detectedClis.join(', ')}`);
+    }
+    if (probeError) {
+      parts.push(probeError);
     }
     subline = parts.join(' | ');
-  } else if (detected === null) {
+  } else if (effectiveDetected === null) {
     headline = 'Provider discovery not run yet';
     subline = 'Click Detect Local Providers or sign in with OpenRouter OAuth PKCE to connect without raw API keys.';
   } else {
-    headline = 'No local credentials detected';
+    headline = 'No ready zero-friction credentials detected';
     subline =
       'Sign in with OpenRouter OAuth PKCE, start local Ollama or vLLM, or configure a server env key.';
   }
@@ -353,18 +372,19 @@ function pickRecommendedCandidate(
   candidates: DetectedProviderCandidate[],
   ollamaHasModels: boolean,
 ): DetectedProviderCandidate | null {
-  if (candidates.length === 0) return null;
-  const oauth = candidates.find((c) => c.sourceKind === 'oauth_session');
+  const selectable = candidates.filter((c) => c.ready && c.oneClickSelectable);
+  if (selectable.length === 0) return null;
+  const oauth = selectable.find((c) => c.sourceKind === 'oauth_session');
   if (oauth) return oauth;
   if (ollamaHasModels) {
-    const ollama = candidates.find((c) => c.sourceKind === 'local_ollama');
+    const ollama = selectable.find((c) => c.sourceKind === 'local_ollama');
     if (ollama) return ollama;
   }
-  const env = candidates.find((c) => c.sourceKind === 'env_key');
+  const env = selectable.find((c) => c.sourceKind === 'env_key');
   if (env) return env;
-  const ollamaAny = candidates.find((c) => c.sourceKind === 'local_ollama');
+  const ollamaAny = selectable.find((c) => c.sourceKind === 'local_ollama');
   if (ollamaAny) return ollamaAny;
-  return candidates[0] ?? null;
+  return selectable[0] ?? null;
 }
 
 /**
@@ -379,6 +399,7 @@ export function resolveDetectedProviderPatch(
     aiProvider: candidate.providerId,
     aiBaseUrl: candidate.recommendedBaseUrl || def.baseUrl,
     aiModelId: candidate.recommendedModel || def.modelId,
+    aiUseServerEnv: candidate.sourceKind === 'env_key',
   };
 }
 
@@ -403,16 +424,20 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
     summary.candidates.length > 0
       ? summary.candidates
           .map((cand) => {
-            const actionHtml = cand.isActive
-              ? `<span class="settings-status-pill is-on" data-active-detected-provider="${escapeHtml(cand.id)}">Active</span>`
-              : `<button type="button" class="mini-pill-btn settings-auth-use-btn" data-action="use-detected-provider" data-candidate-id="${escapeHtml(cand.id)}" data-provider-id="${escapeHtml(cand.providerId)}" aria-label="Use detected provider ${escapeHtml(cand.label)}">Use Detected Provider</button>`;
+            const statusPillClass = cand.ready ? 'is-on' : 'is-off';
+            const actionHtml =
+              cand.isActive && cand.ready
+                ? `<span class="settings-status-pill is-on" data-active-detected-provider="${escapeHtml(cand.id)}">Active</span>`
+                : cand.oneClickSelectable && cand.ready
+                  ? `<button type="button" class="mini-pill-btn settings-auth-use-btn" data-action="use-detected-provider" data-candidate-id="${escapeHtml(cand.id)}" data-provider-id="${escapeHtml(cand.providerId)}" aria-label="Use detected provider ${escapeHtml(cand.label)}">Use Detected Provider</button>`
+                  : `<span class="settings-status-pill is-off" data-nonselectable-detected-provider="${escapeHtml(cand.id)}">Manual Setup</span>`;
 
             return `
               <div class="settings-auth-discovery-item" role="listitem" data-detected-candidate="${escapeHtml(cand.id)}">
                 <div class="settings-auth-discovery-meta">
                   <div class="settings-auth-discovery-name-row">
                     <span class="settings-auth-discovery-name">${escapeHtml(cand.label)}</span>
-                    <span class="settings-status-pill is-on">${escapeHtml(cand.statusLabel)}</span>
+                    <span class="settings-status-pill ${statusPillClass}">${escapeHtml(cand.statusLabel)}</span>
                   </div>
                   <div class="settings-auth-discovery-detail">${escapeHtml(cand.detail)}</div>
                 </div>
