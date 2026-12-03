@@ -774,7 +774,16 @@ impl IgmZoomRequest {
         } else {
             500.0
         };
-        let fov = self.fov_y_deg.clamp(5.0, 170.0);
+        let fov = if self.fov_y_deg.is_finite() {
+            self.fov_y_deg.clamp(5.0, 170.0)
+        } else {
+            default_cam_fov()
+        };
+        let aspect = if self.aspect.is_finite() {
+            self.aspect.clamp(0.25, 4.0)
+        } else {
+            default_cam_aspect()
+        };
         let tan_half = (0.5 * fov).to_radians().tan().max(1e-3);
         let dist = scale / tan_half;
         let near = (dist * 1e-3).max(0.05);
@@ -788,7 +797,7 @@ impl IgmZoomRequest {
             forward: [0.0, 0.0, -1.0],
             up: [0.0, 1.0, 0.0],
             fov_y_deg: fov,
-            aspect: self.aspect.clamp(0.25, 4.0),
+            aspect,
             near_kpc: near,
             far_kpc: far,
         }
@@ -1568,7 +1577,7 @@ impl AdaptiveSvo {
             (1.0 + zoom_ratio.log2().floor()).clamp(1.0, max_depth as f64) as u8
         };
         // Also ensure deep zoom near finest brick scale always reaches max_depth.
-        let finest_half = self.domain_half_size_kpc / (1u64 << max_depth) as f64;
+        let finest_half = self.domain_half_size_kpc / (1u64 << max_depth.min(62)) as f64;
         let target_lod_depth = if zoom_scale_kpc <= finest_half * 2.5 {
             max_depth
         } else {
@@ -1587,7 +1596,7 @@ impl AdaptiveSvo {
         let mut total_non_empty = 0usize;
         let mut frustum_visible_nodes = 0usize;
         let mut coarse: Vec<(&SvoNode, f64, bool)> = Vec::new();
-        let mut fine: Vec<(&SvoNode, f64, bool)> = Vec::new();
+        let mut fine: Vec<(&SvoNode, f64, bool, bool)> = Vec::new();
 
         for node in &self.nodes {
             if node.empty {
@@ -1645,13 +1654,17 @@ impl AdaptiveSvo {
             if is_coarse_fallback {
                 coarse.push((node, priority, hits_ray));
             } else {
-                fine.push((node, priority, hits_ray));
+                let contains_target =
+                    point_in_aabb(req.target_kpc, node.center_kpc, node.half_size_kpc);
+                fine.push((node, priority, hits_ray, contains_target));
             }
         }
 
         let frustum_culled_nodes = total_non_empty.saturating_sub(frustum_visible_nodes);
 
-        // Deterministic sort: coarse by (depth asc, priority desc, id asc); fine by (priority desc, depth desc, id asc)
+        // Deterministic sort:
+        // - coarse by (depth asc, priority desc, id asc)
+        // - fine by (contains_target desc, priority desc, depth desc, id asc)
         coarse.sort_by(|a, b| {
             a.0.depth
                 .cmp(&b.0.depth)
@@ -1659,16 +1672,18 @@ impl AdaptiveSvo {
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
         fine.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
+            b.3.cmp(&a.3)
+                .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| b.0.depth.cmp(&a.0.depth))
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
 
-        // Reserve coarse fallback bricks while leaving room for target fine bricks when zoomed in.
+        // Reserve coarse fallback bricks while always leaving at least one slot for fine target
+        // bricks when zoomed in (including the single-slot `total_brick_slots == 1` budget case).
         let coarse_cap = if fine.is_empty() || target_lod_depth <= 1 {
             coarse.len()
         } else {
-            (total_brick_slots / 2).max(1)
+            total_brick_slots / 2
         };
 
         let mut pool = BrickPool::with_budget_bytes(effective_budget_bytes);
@@ -1694,14 +1709,19 @@ impl AdaptiveSvo {
         }
 
         let mut min_resident_fine_prio = f64::INFINITY;
-        for (node, priority, hits_ray) in fine {
+        for (node, priority, hits_ray, contains_target) in fine {
+            let pool_prio = if contains_target {
+                priority + 1e12
+            } else {
+                priority
+            };
             if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes()
-                && priority <= min_resident_fine_prio
+                && pool_prio <= min_resident_fine_prio
             {
                 break;
             }
-            if pool.touch_or_insert(node.id, priority, bytes_per_brick) {
-                min_resident_fine_prio = min_resident_fine_prio.min(priority);
+            if pool.touch_or_insert(node.id, pool_prio, bytes_per_brick) {
+                min_resident_fine_prio = min_resident_fine_prio.min(pool_prio);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -4445,6 +4465,21 @@ mod tests {
         let ids_b: Vec<u32> = tight_b.selected.iter().map(|s| s.node_id).collect();
         assert_eq!(ids_a, ids_b);
         assert_eq!(tight_a.resident_vram_bytes, tight_b.resident_vram_bytes);
+
+        // Single-slot deep-zoom regression check: `max_bricks = Some(1)` must reserve the sole
+        // slot for the requested fine LOD brick covering the target rather than a coarse fallback.
+        let mut one_slot_req = IgmZoomRequest::new(galaxy_a, 25.0);
+        one_slot_req.max_bricks = Some(1);
+        let one_slot = svo.plan_igm_to_galaxy_zoom(&one_slot_req);
+        assert_eq!(one_slot.selected.len(), 1);
+        assert!(one_slot.resident_vram_bytes <= one_slot.vram_budget_bytes);
+        assert_eq!(one_slot.fine_target_count, 1);
+        assert_eq!(one_slot.progressive_coarse_count, 0);
+        assert_eq!(
+            one_slot.target_brick_depth, 4,
+            "Single-slot deep zoom must prioritize the max_depth=4 brick covering target, got {}",
+            one_slot.target_brick_depth
+        );
 
         // Convenience Mpc constructor matches kpc constructor
         let mpc_plan = svo.plan_igm_to_galaxy_zoom(&IgmZoomRequest::from_mpc(galaxy_a, 2.0));
