@@ -458,29 +458,53 @@ pub fn charlot_fall_transmission(
 // Parametric Simple Stellar Population (SPS) Spectral Library (BC03 / MILES calibrated)
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn planck_flambda_rel(lam_a: f64, temp_k: f64) -> f64 {
-    let lam_cm = lam_a * 1e-8;
-    let x = (H_PLANCK_CGS * C_CGS) / (lam_cm * K_BOLTZ_CGS * temp_k.max(1500.0));
-    let denom = if x > 200.0 {
-        f64::INFINITY
-    } else {
-        x.exp_m1()
-    };
-    if !denom.is_finite() || denom <= 0.0 {
-        return 0.0;
+/// Precomputed temperature-dependent constants for `planck_flambda_rel`, avoiding
+/// redundant reference-wavelength evaluations on every wavelength sample.
+#[derive(Clone, Copy)]
+struct PlanckTempCache {
+    hc_over_kt_cm: f64,
+    inv_ref_val: f64,
+}
+
+impl PlanckTempCache {
+    #[inline]
+    fn new(temp_k: f64) -> Self {
+        let t = temp_k.max(1500.0);
+        let hc_over_kt_cm = (H_PLANCK_CGS * C_CGS) / (K_BOLTZ_CGS * t);
+        let lam_ref = 5500e-8_f64;
+        let x_ref = hc_over_kt_cm / lam_ref;
+        let lam_ref2 = lam_ref * lam_ref;
+        let lam_ref5 = lam_ref2 * lam_ref2 * lam_ref;
+        let inv_ref_val = lam_ref5 * x_ref.exp_m1().max(1e-30);
+        Self {
+            hc_over_kt_cm,
+            inv_ref_val,
+        }
     }
-    // Normalized to ~order unity near 5500 A for numerical stability
-    let raw = 1.0 / (lam_cm.powi(5) * denom);
-    let lam_ref = 5500e-8_f64;
-    let x_ref = (H_PLANCK_CGS * C_CGS) / (lam_ref * K_BOLTZ_CGS * temp_k.max(1500.0));
-    let ref_val = 1.0 / (lam_ref.powi(5) * x_ref.exp_m1().max(1e-30));
-    (raw / ref_val).max(1e-30)
+
+    #[inline]
+    fn eval(&self, lam_a: f64) -> f64 {
+        let lam_cm = lam_a * 1e-8;
+        let x = self.hc_over_kt_cm / lam_cm;
+        if x > 200.0 {
+            return 0.0;
+        }
+        let denom = x.exp_m1();
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0.0;
+        }
+        let lam2 = lam_cm * lam_cm;
+        let lam5 = lam2 * lam2 * lam_cm;
+        (self.inv_ref_val / (lam5 * denom)).max(1e-30)
+    }
 }
 
 #[inline]
-fn gaussian(lam: f64, center: f64, sigma: f64) -> f64 {
-    let d = (lam - center) / sigma;
+fn gaussian_inv_sigma(lam: f64, center: f64, inv_sigma: f64) -> f64 {
+    let d = (lam - center) * inv_sigma;
+    if d.abs() >= 9.0 {
+        return 0.0;
+    }
     (-0.5 * d * d).exp()
 }
 
@@ -508,12 +532,16 @@ pub fn ssp_mass_to_light_v(age_gyr: f64, fe_h: f64) -> f64 {
 ///   Fe5270 (5270 Å), Fe5335 (5335 Å), Na D (5893 Å), H$\alpha$ (6563 Å), and Ca II triplet
 /// - Young ($t < 15\,\mathrm{Myr}$) nebular emission in $[\mathrm{O\,II}]\,3727$, $\mathrm{H}\delta$,
 ///   $\mathrm{H}\beta$, $[\mathrm{O\,III}]\,5007$, $\mathrm{H}\alpha$, $[\mathrm{N\,II}]\,6584$.
-pub fn ssp_spectrum_flambda(
+///
+/// Internal implementation writing into a caller-provided buffer.
+fn ssp_spectrum_flambda_into(
     wavelengths_a: &[f64],
     age_gyr: f64,
     fe_h: f64,
     include_nebular: bool,
-) -> Vec<f64> {
+    out: &mut [f64],
+) {
+    debug_assert_eq!(wavelengths_a.len(), out.len());
     let t = age_gyr.clamp(0.001, 13.5);
     let z = fe_h.clamp(-2.0, 0.4);
     let log_t = t.log10(); // -3.0 (1 Myr) to +1.13 (13.5 Gyr)
@@ -548,6 +576,7 @@ pub fn ssp_spectrum_flambda(
     let metal_strength = (metal_age * z_lin).clamp(0.02, 1.75);
 
     let ca_hk_depth = (0.40 * metal_strength).clamp(0.02, 0.68);
+    let ca_h_depth = ca_hk_depth * 0.92 + hdelta_depth * 0.35;
     let gband_depth = (0.28 * metal_strength * age_frac.sqrt()).clamp(0.01, 0.45);
     let mgb_depth = (0.24 * metal_strength).clamp(0.015, 0.42);
     let fe5270_depth = (0.17 * metal_strength).clamp(0.01, 0.32);
@@ -561,86 +590,120 @@ pub fn ssp_spectrum_flambda(
     } else {
         0.0
     };
+    let has_neb = neb_weight > 1e-4;
     let oiii_z_boost = (1.0 - 0.35 * z).clamp(0.35, 1.65);
+    let oii_coeff = 0.85 * neb_weight * oiii_z_boost;
+    let hd_em_coeff = 0.35 * neb_weight;
+    let hb_em_coeff = 1.25 * neb_weight;
+    let oiii_coeff = 2.10 * neb_weight * oiii_z_boost;
+    let ha_em_coeff = 3.60 * neb_weight;
+    let nii_coeff = 0.85 * neb_weight * (1.0 + 0.3 * z).clamp(0.3, 1.6);
 
     // 5. Luminosity normalization at V-band (5500 A) per solar mass
     // Solar V-band specific luminosity per Angstrom: L_V_sun / dlam_V ~ 1 / 880 L_sun/A
     let ml_v = ssp_mass_to_light_v(t, z);
     let l_5500_per_msun = (1.0 / (880.0 * ml_v)).max(1e-8);
 
-    // Precompute reference continuum value at 5500 A
-    let cont_5500 = w_hot * planck_flambda_rel(5500.0, t_hot)
-        + w_cool * planck_flambda_rel(5500.0, t_cool);
+    // Precompute Planck temperature caches and loop-invariant continuum parameters
+    let planck_hot = PlanckTempCache::new(t_hot);
+    let planck_cool = PlanckTempCache::new(t_cool);
+    let cont_5500 = w_hot * planck_hot.eval(5500.0) + w_cool * planck_cool.eval(5500.0);
+    let inv_cont_5500 = 1.0 / cont_5500.max(1e-30);
+    let balmer_jump = (0.12 + 0.30 * a_star_bump + 0.14 * uv_blanketing).clamp(0.05, 0.62);
 
-    let mut out = Vec::with_capacity(wavelengths_a.len());
-    for &lam in wavelengths_a {
+    const INV_42: f64 = 1.0 / 42.0;
+    const INV_35: f64 = 1.0 / 35.0;
+    const INV_1800: f64 = 1.0 / 1800.0;
+
+    for (dst, &lam) in out.iter_mut().zip(wavelengths_a.iter()) {
         let lam_c = lam.clamp(1200.0, 60000.0);
-        let mut fl = (w_hot * planck_flambda_rel(lam_c, t_hot)
-            + w_cool * planck_flambda_rel(lam_c, t_cool))
-            / cont_5500.max(1e-30);
+        let mut fl =
+            (w_hot * planck_hot.eval(lam_c) + w_cool * planck_cool.eval(lam_c)) * inv_cont_5500;
 
         // Smooth 4000 A break transition centered at 3985 A (width 42 A)
-        let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) / 42.0).exp()); // 1 blueward of 3985, 0 redward
+        let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) * INV_42).exp()); // 1 blueward of 3985, 0 redward
         fl *= 1.0 - break_step * s4000;
 
         // Balmer jump at 3646 A (strongest in A/B stars)
-        let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) / 35.0).exp());
-        let balmer_jump = (0.12 + 0.30 * a_star_bump + 0.14 * uv_blanketing).clamp(0.05, 0.62);
+        let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) * INV_35).exp());
         fl *= 1.0 - balmer_jump * s3646;
 
         // Metal UV line blanketing shortward of 3500 A
         if lam_c < 3800.0 {
-            let blank = ((3800.0 - lam_c) / 1800.0).clamp(0.0, 1.0);
+            let blank = ((3800.0 - lam_c) * INV_1800).clamp(0.0, 1.0);
             fl *= (1.0 - uv_blanketing * blank).max(0.08);
         }
 
-        // Absorption features (multiplicative depression)
+        // Absorption features (multiplicative depression, gated at 9-sigma where exp(-40.5) < eps)
         let mut abs_sum = 0.0;
         if (3850.0..=6700.0).contains(&lam_c) {
-            // Ca II K & H
-            abs_sum += ca_hk_depth * gaussian(lam_c, 3933.7, 7.2);
-            abs_sum += (ca_hk_depth * 0.92 + hdelta_depth * 0.35) * gaussian(lam_c, 3968.5, 7.6);
-            // H-delta (broad Stark wings + narrow core for realistic Hdelta_A EW)
-            abs_sum += hdelta_depth * (0.68 * gaussian(lam_c, 4101.7, 8.5) + 0.32 * gaussian(lam_c, 4101.7, 17.5));
-            // G-band CH
-            abs_sum += gband_depth * gaussian(lam_c, 4304.0, 12.0);
-            // H-gamma
-            abs_sum += hgamma_depth * (0.70 * gaussian(lam_c, 4340.5, 8.0) + 0.30 * gaussian(lam_c, 4340.5, 16.0));
-            // H-beta
-            abs_sum += hbeta_depth * (0.72 * gaussian(lam_c, 4861.3, 7.5) + 0.28 * gaussian(lam_c, 4861.3, 15.5));
-            // Mg b triplet (5167, 5173, 5184 A)
-            abs_sum += mgb_depth * (0.45 * gaussian(lam_c, 5172.7, 8.2) + 0.55 * gaussian(lam_c, 5181.5, 9.0));
-            // Fe5270 & Fe5335
-            abs_sum += fe5270_depth * gaussian(lam_c, 5269.5, 9.5);
-            abs_sum += fe5335_depth * gaussian(lam_c, 5334.8, 9.0);
-            // Na D
-            abs_sum += nad_depth * gaussian(lam_c, 5892.9, 8.5);
-            // H-alpha absorption
-            abs_sum += halpha_abs_depth * gaussian(lam_c, 6562.8, 8.5);
+            if lam_c <= 4600.0 {
+                // Ca II K & H
+                abs_sum += ca_hk_depth * gaussian_inv_sigma(lam_c, 3933.7, 1.0 / 7.2);
+                abs_sum += ca_h_depth * gaussian_inv_sigma(lam_c, 3968.5, 1.0 / 7.6);
+                // H-delta (broad Stark wings + narrow core for realistic Hdelta_A EW)
+                abs_sum += hdelta_depth
+                    * (0.68 * gaussian_inv_sigma(lam_c, 4101.7, 1.0 / 8.5)
+                        + 0.32 * gaussian_inv_sigma(lam_c, 4101.7, 1.0 / 17.5));
+                // G-band CH
+                abs_sum += gband_depth * gaussian_inv_sigma(lam_c, 4304.0, 1.0 / 12.0);
+                // H-gamma
+                abs_sum += hgamma_depth
+                    * (0.70 * gaussian_inv_sigma(lam_c, 4340.5, 1.0 / 8.0)
+                        + 0.30 * gaussian_inv_sigma(lam_c, 4340.5, 1.0 / 16.0));
+            }
+            if (4700.0..=5500.0).contains(&lam_c) {
+                // H-beta
+                abs_sum += hbeta_depth
+                    * (0.72 * gaussian_inv_sigma(lam_c, 4861.3, 1.0 / 7.5)
+                        + 0.28 * gaussian_inv_sigma(lam_c, 4861.3, 1.0 / 15.5));
+                // Mg b triplet (5167, 5173, 5184 A)
+                abs_sum += mgb_depth
+                    * (0.45 * gaussian_inv_sigma(lam_c, 5172.7, 1.0 / 8.2)
+                        + 0.55 * gaussian_inv_sigma(lam_c, 5181.5, 1.0 / 9.0));
+                // Fe5270 & Fe5335
+                abs_sum += fe5270_depth * gaussian_inv_sigma(lam_c, 5269.5, 1.0 / 9.5);
+                abs_sum += fe5335_depth * gaussian_inv_sigma(lam_c, 5334.8, 1.0 / 9.0);
+            }
+            if lam_c >= 5800.0 {
+                // Na D
+                abs_sum += nad_depth * gaussian_inv_sigma(lam_c, 5892.9, 1.0 / 8.5);
+                // H-alpha absorption
+                abs_sum += halpha_abs_depth * gaussian_inv_sigma(lam_c, 6562.8, 1.0 / 8.5);
+            }
         } else if (8400.0..=8750.0).contains(&lam_c) {
             // Ca II NIR triplet
-            abs_sum += 0.65 * cat_depth * gaussian(lam_c, 8498.0, 6.5);
-            abs_sum += 1.00 * cat_depth * gaussian(lam_c, 8542.1, 7.5);
-            abs_sum += 0.82 * cat_depth * gaussian(lam_c, 8662.1, 7.5);
+            abs_sum += 0.65 * cat_depth * gaussian_inv_sigma(lam_c, 8498.0, 1.0 / 6.5);
+            abs_sum += cat_depth * gaussian_inv_sigma(lam_c, 8542.1, 1.0 / 7.5);
+            abs_sum += 0.82 * cat_depth * gaussian_inv_sigma(lam_c, 8662.1, 1.0 / 7.5);
         }
 
         fl *= (1.0 - abs_sum.min(0.84)).max(0.12);
 
         // Young-star nebular emission lines (additive)
-        if neb_weight > 1e-4 && (3680.0..=6650.0).contains(&lam_c) {
+        if has_neb && (3680.0..=6650.0).contains(&lam_c) {
             let mut em = 0.0;
-            em += 0.85 * neb_weight * oiii_z_boost * gaussian(lam_c, 3727.4, 4.2);
-            em += 0.35 * neb_weight * gaussian(lam_c, 4101.7, 3.8);
-            em += 1.25 * neb_weight * gaussian(lam_c, 4861.3, 4.2);
-            em += 2.10 * neb_weight * oiii_z_boost * gaussian(lam_c, 5006.8, 4.4);
-            em += 3.60 * neb_weight * gaussian(lam_c, 6562.8, 4.8);
-            em += 0.85 * neb_weight * (1.0 + 0.3 * z).clamp(0.3, 1.6) * gaussian(lam_c, 6583.5, 4.4);
+            em += oii_coeff * gaussian_inv_sigma(lam_c, 3727.4, 1.0 / 4.2);
+            em += hd_em_coeff * gaussian_inv_sigma(lam_c, 4101.7, 1.0 / 3.8);
+            em += hb_em_coeff * gaussian_inv_sigma(lam_c, 4861.3, 1.0 / 4.2);
+            em += oiii_coeff * gaussian_inv_sigma(lam_c, 5006.8, 1.0 / 4.4);
+            em += ha_em_coeff * gaussian_inv_sigma(lam_c, 6562.8, 1.0 / 4.8);
+            em += nii_coeff * gaussian_inv_sigma(lam_c, 6583.5, 1.0 / 4.4);
             fl += em;
         }
 
-        out.push((fl * l_5500_per_msun).max(1e-30));
+        *dst = (fl * l_5500_per_msun).max(1e-30);
     }
+}
 
+pub fn ssp_spectrum_flambda(
+    wavelengths_a: &[f64],
+    age_gyr: f64,
+    fe_h: f64,
+    include_nebular: bool,
+) -> Vec<f64> {
+    let mut out = vec![0.0_f64; wavelengths_a.len()];
+    ssp_spectrum_flambda_into(wavelengths_a, age_gyr, fe_h, include_nebular, &mut out);
     out
 }
 
@@ -678,15 +741,30 @@ pub struct LickIndices {
     pub spectral_class: String,
 }
 
-fn integrate_mean_band(wave: &[f64], flux: &[f64], lo: f64, hi: f64, weight_lam2: bool) -> f64 {
+fn integrate_mean_band_sorted(
+    wave: &[f64],
+    flux: &[f64],
+    lo: f64,
+    hi: f64,
+    weight_lam2: bool,
+    is_sorted: bool,
+) -> f64 {
     if wave.len() < 2 || wave.len() != flux.len() || hi <= lo {
         return 0.0;
     }
+    let start = if is_sorted {
+        wave.partition_point(|&w| w <= lo).saturating_sub(1)
+    } else {
+        0
+    };
     let mut num = 0.0;
     let mut den = 0.0;
-    for i in 0..(wave.len() - 1) {
+    for i in start..(wave.len() - 1) {
         let x0 = wave[i];
         let x1 = wave[i + 1];
+        if is_sorted && x0 >= hi {
+            break;
+        }
         if x1 <= lo || x0 >= hi || x1 <= x0 {
             continue;
         }
@@ -696,10 +774,12 @@ fn integrate_mean_band(wave: &[f64], flux: &[f64], lo: f64, hi: f64, weight_lam2
         if dx <= 0.0 {
             continue;
         }
-        let t_a = (a - x0) / (x1 - x0);
-        let t_b = (b - x0) / (x1 - x0);
-        let mut ya = flux[i] + t_a * (flux[i + 1] - flux[i]);
-        let mut yb = flux[i] + t_b * (flux[i + 1] - flux[i]);
+        let inv_seg = 1.0 / (x1 - x0);
+        let t_a = (a - x0) * inv_seg;
+        let t_b = (b - x0) * inv_seg;
+        let df = flux[i + 1] - flux[i];
+        let mut ya = flux[i] + t_a * df;
+        let mut yb = flux[i] + t_b * df;
         if weight_lam2 {
             ya *= a * a;
             yb *= b * b;
@@ -714,15 +794,16 @@ fn integrate_mean_band(wave: &[f64], flux: &[f64], lo: f64, hi: f64, weight_lam2
     }
 }
 
-fn measure_lick_ew(
+fn measure_lick_ew_sorted(
     wave: &[f64],
     flux: &[f64],
     blue: (f64, f64),
     band: (f64, f64),
     red: (f64, f64),
+    is_sorted: bool,
 ) -> f64 {
-    let f_blue = integrate_mean_band(wave, flux, blue.0, blue.1, false);
-    let f_red = integrate_mean_band(wave, flux, red.0, red.1, false);
+    let f_blue = integrate_mean_band_sorted(wave, flux, blue.0, blue.1, false, is_sorted);
+    let f_red = integrate_mean_band_sorted(wave, flux, red.0, red.1, false, is_sorted);
     if f_blue <= 0.0 || f_red <= 0.0 {
         return 0.0;
     }
@@ -730,10 +811,18 @@ fn measure_lick_ew(
     let lam_red = 0.5 * (red.0 + red.1);
     let slope = (f_red - f_blue) / (lam_red - lam_blue);
 
+    let start = if is_sorted {
+        wave.partition_point(|&w| w <= band.0).saturating_sub(1)
+    } else {
+        0
+    };
     let mut ew = 0.0;
-    for i in 0..(wave.len() - 1) {
+    for i in start..(wave.len() - 1) {
         let x0 = wave[i];
         let x1 = wave[i + 1];
+        if is_sorted && x0 >= band.1 {
+            break;
+        }
         if x1 <= band.0 || x0 >= band.1 || x1 <= x0 {
             continue;
         }
@@ -743,10 +832,12 @@ fn measure_lick_ew(
         if dx <= 0.0 {
             continue;
         }
-        let t_a = (a - x0) / (x1 - x0);
-        let t_b = (b - x0) / (x1 - x0);
-        let ya = flux[i] + t_a * (flux[i + 1] - flux[i]);
-        let yb = flux[i] + t_b * (flux[i + 1] - flux[i]);
+        let inv_seg = 1.0 / (x1 - x0);
+        let t_a = (a - x0) * inv_seg;
+        let t_b = (b - x0) * inv_seg;
+        let df = flux[i + 1] - flux[i];
+        let ya = flux[i] + t_a * df;
+        let yb = flux[i] + t_b * df;
         let ca = (f_blue + slope * (a - lam_blue)).max(1e-30);
         let cb = (f_blue + slope * (b - lam_blue)).max(1e-30);
         ew += 0.5 * ((1.0 - ya / ca) + (1.0 - yb / cb)) * dx;
@@ -769,48 +860,54 @@ pub fn classify_kauffmann03(dn4000: f64, hdelta_a: f64) -> &'static str {
 
 /// Measure Balogh+99 $D_n(4000)$ and Worthey+94/97 Lick indices on a rest-frame spectrum.
 pub fn compute_lick_indices(wavelengths_a: &[f64], f_lambda: &[f64]) -> LickIndices {
-    let fnu_blue = integrate_mean_band(wavelengths_a, f_lambda, 3850.0, 3950.0, true);
-    let fnu_red = integrate_mean_band(wavelengths_a, f_lambda, 4000.0, 4100.0, true);
+    let is_sorted = wavelengths_a.windows(2).all(|w| w[0] <= w[1]);
+    let fnu_blue = integrate_mean_band_sorted(wavelengths_a, f_lambda, 3850.0, 3950.0, true, is_sorted);
+    let fnu_red = integrate_mean_band_sorted(wavelengths_a, f_lambda, 4000.0, 4100.0, true, is_sorted);
     let dn4000 = if fnu_blue > 0.0 {
         (fnu_red / fnu_blue).clamp(0.5, 3.5)
     } else {
         1.0
     };
 
-    let hdelta_a = measure_lick_ew(
+    let hdelta_a = measure_lick_ew_sorted(
         wavelengths_a,
         f_lambda,
         (4041.60, 4079.75),
         (4083.50, 4122.25),
         (4128.50, 4161.00),
+        is_sorted,
     );
-    let hbeta = measure_lick_ew(
+    let hbeta = measure_lick_ew_sorted(
         wavelengths_a,
         f_lambda,
         (4827.875, 4847.875),
         (4847.875, 4876.625),
         (4876.625, 4891.625),
+        is_sorted,
     );
-    let mg_b = measure_lick_ew(
+    let mg_b = measure_lick_ew_sorted(
         wavelengths_a,
         f_lambda,
         (5142.625, 5161.375),
         (5160.125, 5192.625),
         (5191.375, 5206.375),
+        is_sorted,
     );
-    let fe5270 = measure_lick_ew(
+    let fe5270 = measure_lick_ew_sorted(
         wavelengths_a,
         f_lambda,
         (5233.150, 5248.150),
         (5245.650, 5285.650),
         (5285.650, 5318.150),
+        is_sorted,
     );
-    let fe5335 = measure_lick_ew(
+    let fe5335 = measure_lick_ew_sorted(
         wavelengths_a,
         f_lambda,
         (5304.625, 5315.875),
         (5312.125, 5352.125),
         (5353.375, 5363.375),
+        is_sorted,
     );
     let fe_mean = 0.5 * (fe5270 + fe5335);
     let mg_fe_prime = (mg_b.max(0.0) * (0.72 * fe5270.max(0.0) + 0.28 * fe5335.max(0.0))).sqrt();
@@ -874,31 +971,67 @@ pub fn convolve_gaussian_2d_separable(
 
     // Horizontal pass (scatter with clamped edges => exact flux conservation)
     let mut tmp = vec![0.0_f64; n];
+    let r_i = r as isize;
+    let w_max = width as isize - 1;
+    let has_interior = width > 2 * r;
     for y in 0..height {
         let row = y * width;
-        for x in 0..width {
-            let val = image[row + x];
-            if val == 0.0 {
-                continue;
+        let dst_row = &mut tmp[row..row + width];
+        if has_interior {
+            for x in 0..r {
+                let val = image[row + x];
+                if val == 0.0 {
+                    continue;
+                }
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let tx = (x as isize + ki as isize - r_i).clamp(0, w_max) as usize;
+                    dst_row[tx] += val * w;
+                }
             }
-            for (ki, &w) in kernel.iter().enumerate() {
-                let dx = ki as isize - r as isize;
-                let tx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
-                tmp[row + tx] += val * w;
+            for x in r..(width - r) {
+                let val = image[row + x];
+                if val == 0.0 {
+                    continue;
+                }
+                let base = x - r;
+                for (ki, &w) in kernel.iter().enumerate() {
+                    dst_row[base + ki] += val * w;
+                }
+            }
+            for x in (width - r)..width {
+                let val = image[row + x];
+                if val == 0.0 {
+                    continue;
+                }
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let tx = (x as isize + ki as isize - r_i).clamp(0, w_max) as usize;
+                    dst_row[tx] += val * w;
+                }
+            }
+        } else {
+            for x in 0..width {
+                let val = image[row + x];
+                if val == 0.0 {
+                    continue;
+                }
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let tx = (x as isize + ki as isize - r_i).clamp(0, w_max) as usize;
+                    dst_row[tx] += val * w;
+                }
             }
         }
     }
 
     // Vertical pass
     let mut out = vec![0.0_f64; n];
+    let h_max = height as isize - 1;
     for y in 0..height {
+        let src_row = &tmp[y * width..(y + 1) * width];
         for (ki, &w) in kernel.iter().enumerate() {
-            let dy = ki as isize - r as isize;
-            let ty = (y as isize + dy).clamp(0, height as isize - 1) as usize;
-            let src_row = y * width;
-            let dst_row = ty * width;
-            for x in 0..width {
-                out[dst_row + x] += tmp[src_row + x] * w;
+            let ty = (y as isize + ki as isize - r_i).clamp(0, h_max) as usize;
+            let dst_row = &mut out[ty * width..(ty + 1) * width];
+            for (dst_val, &src_val) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst_val += src_val * w;
             }
         }
     }
@@ -921,18 +1054,20 @@ pub fn lupton_asinh_rgb(
     let mut out = vec![0u8; n * 3];
     let s = stretch.max(1e-30);
     let q = softening_q.max(0.1);
-    let norm = q.asinh();
+    let inv_norm = 1.0 / q.asinh();
+    let q_over_s = q / s;
+    const INV_3: f64 = 1.0 / 3.0;
 
     for i in 0..n {
         let r_in = (red[i] - minimum).max(0.0);
         let g_in = (green[i] - minimum).max(0.0);
         let b_in = (blue[i] - minimum).max(0.0);
 
-        let intensity = (r_in + g_in + b_in) / 3.0;
+        let intensity = (r_in + g_in + b_in) * INV_3;
         if intensity <= 0.0 {
             continue;
         }
-        let f_i = (q * intensity / s).asinh() / norm;
+        let f_i = (q_over_s * intensity).asinh() * inv_norm;
         let scale = f_i / intensity;
 
         let mut rr = r_in * scale;
@@ -942,9 +1077,10 @@ pub fn lupton_asinh_rgb(
         // Preserve chromaticity when brightest channel saturates
         let max_c = rr.max(gg).max(bb);
         if max_c > 1.0 {
-            rr /= max_c;
-            gg /= max_c;
-            bb /= max_c;
+            let inv_max = 1.0 / max_c;
+            rr *= inv_max;
+            gg *= inv_max;
+            bb *= inv_max;
         }
 
         // Subtle sRGB gamma lift for clean dark-sky faint outer-disk visibility
@@ -1239,8 +1375,74 @@ struct DustScreenParams {
     power_n: f64,
 }
 
+/// Precomputed rest-frame quadrature nodes and Charlot & Fall (2000) dust wavelength
+/// factors for a single telescope filter at fixed `(z, power_n)`.
+#[derive(Debug, Clone, Copy)]
+struct PreparedFilterBand {
+    rest_waves: [f64; 5],
+    lnu_weight_scales: [f64; 5],
+    cf00_lam_factors: [f64; 5],
+    zp1: f64,
+}
+
+impl PreparedFilterBand {
+    fn new(band: &FilterBandSpec, z: f64, power_n: f64) -> Self {
+        let lam_obs_a = band.lambda_eff_um * 1.0e4;
+        let dlam_obs_a = band.width_um * 1.0e4;
+        let zp1 = 1.0 + z.max(0.0);
+        let inv_zp1 = 1.0 / zp1;
+        let n = power_n.clamp(0.2, 1.5);
+        let offsets = [-0.38, -0.19, 0.0, 0.19, 0.38];
+        let weights = [0.14, 0.23, 0.26, 0.23, 0.14];
+        let lnu_const = L_SUN_CGS * 1.0e-8 / C_CGS;
+        let mut rest_waves = [0.0_f64; 5];
+        let mut lnu_weight_scales = [0.0_f64; 5];
+        let mut cf00_lam_factors = [0.0_f64; 5];
+        for k in 0..5 {
+            let lam_a = ((lam_obs_a + offsets[k] * dlam_obs_a) * inv_zp1).clamp(1200.0, 60000.0);
+            rest_waves[k] = lam_a;
+            lnu_weight_scales[k] = weights[k] * lnu_const * lam_a * lam_a;
+            cf00_lam_factors[k] = (lam_a.max(912.0) / 5500.0).powf(-n);
+        }
+        Self {
+            rest_waves,
+            lnu_weight_scales,
+            cf00_lam_factors,
+            zp1,
+        }
+    }
+
+    #[inline]
+    fn eval_star(
+        &self,
+        age_gyr: f64,
+        fe_h: f64,
+        dust: DustScreenParams,
+        include_nebular: bool,
+    ) -> (f64, f64) {
+        let mut spec = [0.0_f64; 5];
+        ssp_spectrum_flambda_into(&self.rest_waves, age_gyr, fe_h, include_nebular, &mut spec);
+        let tau_tot = dust.tau_v_ism.max(0.0)
+            + if age_gyr <= CF00_BIRTH_CLOUD_GYR {
+                dust.tau_v_bc.max(0.0)
+            } else {
+                0.0
+            };
+        let mut lnu_intr = 0.0;
+        let mut lnu_obs = 0.0;
+        for k in 0..5 {
+            let weighted_lnu = spec[k] * self.lnu_weight_scales[k];
+            let trans = (-tau_tot * self.cf00_lam_factors[k]).exp();
+            lnu_intr += weighted_lnu;
+            lnu_obs += weighted_lnu * trans;
+        }
+        (lnu_intr * self.zp1, lnu_obs * self.zp1)
+    }
+}
+
 /// Compute observed-frame filter specific luminosity $L_\nu$ [erg s^-1 Hz^-1 Msun^-1]
 /// for a star of `(age_gyr, fe_h)` observed at redshift `z` through filter `band`.
+#[allow(dead_code)]
 fn star_filter_lnu_per_msun(
     age_gyr: f64,
     fe_h: f64,
@@ -1249,34 +1451,7 @@ fn star_filter_lnu_per_msun(
     dust: DustScreenParams,
     include_nebular: bool,
 ) -> (f64, f64) {
-    // 5-point Gauss-like integration across filter bandpass in rest frame
-    let lam_obs_a = band.lambda_eff_um * 1.0e4;
-    let dlam_obs_a = band.width_um * 1.0e4;
-    let zp1 = 1.0 + z.max(0.0);
-    let offsets = [-0.38, -0.19, 0.0, 0.19, 0.38];
-    let weights = [0.14, 0.23, 0.26, 0.23, 0.14];
-    let mut rest_waves = [0.0_f64; 5];
-    for (k, &off) in offsets.iter().enumerate() {
-        rest_waves[k] = ((lam_obs_a + off * dlam_obs_a) / zp1).clamp(1200.0, 60000.0);
-    }
-    let spec = ssp_spectrum_flambda(&rest_waves, age_gyr, fe_h, include_nebular);
-
-    let mut lnu_intr = 0.0;
-    let mut lnu_obs = 0.0;
-    for k in 0..5 {
-        let lam_a = rest_waves[k];
-        // L_lambda [L_sun/A] -> L_nu [erg/s/Hz] = L_lambda_cgs * lam_cm^2 / c
-        // Since 1 A = 1e-8 cm: L_lambda [erg/s/cm] = fl_lsun_a * L_SUN_CGS * 1e8
-        // => L_nu = fl_lsun_a * L_SUN_CGS * 1e8 * (lam_a * 1e-8)^2 / C_CGS
-        //         = fl_lsun_a * L_SUN_CGS * lam_a^2 * 1e-8 / C_CGS
-        let lnu_k = spec[k] * L_SUN_CGS * lam_a * lam_a * 1.0e-8 / C_CGS;
-        let trans =
-            charlot_fall_transmission(lam_a, age_gyr, dust.tau_v_ism, dust.tau_v_bc, dust.power_n);
-        lnu_intr += weights[k] * lnu_k;
-        lnu_obs += weights[k] * lnu_k * trans;
-    }
-    // K-correction bandwidth factor (1 + z)
-    (lnu_intr * zp1, lnu_obs * zp1)
+    PreparedFilterBand::new(band, z, dust.power_n).eval_star(age_gyr, fe_h, dust, include_nebular)
 }
 
 /// Convert observed flux density $F_\nu$ [erg s^-1 cm^-2 Hz^-1] to AB magnitude.
@@ -1658,6 +1833,11 @@ fn synthesize_mock_sps_with_stars_timed(
         tau_v_bc,
         power_n,
     };
+    let prepared_bands = [
+        PreparedFilterBand::new(&tel_spec.filters[0], z, power_n),
+        PreparedFilterBand::new(&tel_spec.filters[1], z, power_n),
+        PreparedFilterBand::new(&tel_spec.filters[2], z, power_n),
+    ];
     let lut_entries: Vec<([f64; 3], [f64; 3])> = (0..(n_age_lut * n_feh_lut))
         .into_par_iter()
         .map(|idx| {
@@ -1669,14 +1849,8 @@ fn synthesize_mock_sps_with_stars_timed(
             let mut intr = [0.0_f64; 3];
             let mut att = [0.0_f64; 3];
             for b in 0..3 {
-                let (li, lo) = star_filter_lnu_per_msun(
-                    age,
-                    feh,
-                    z,
-                    &tel_spec.filters[b],
-                    dust_params,
-                    req.include_nebular,
-                );
+                let (li, lo) =
+                    prepared_bands[b].eval_star(age, feh, dust_params, req.include_nebular);
                 intr[b] = li;
                 att[b] = lo;
             }
@@ -1939,11 +2113,12 @@ fn synthesize_mock_sps_with_stars_timed(
         for b in 0..3 {
             // Slight wavelength-dependent sky noise weighting
             let band_noise = sigma_sky_px * [1.05, 1.0, 1.15][b];
+            let band_noise2 = band_noise * band_noise;
+            let shot_scale = band_noise * 0.28;
             for px in &mut obs_maps[b] {
                 let sig_pos = px.max(0.0);
-                // Shot noise + sky/read background variance
-                let shot_sigma = (sig_pos * band_noise * 0.28).sqrt();
-                let tot_sigma = (band_noise * band_noise + shot_sigma * shot_sigma).sqrt();
+                // Shot noise + sky/read background variance (avoids redundant sqrt -> square)
+                let tot_sigma = (band_noise2 + sig_pos * shot_scale).sqrt();
                 *px += tot_sigma * noise_rng.normal();
             }
         }
@@ -2028,6 +2203,16 @@ fn synthesize_mock_sps_with_stars_timed(
         }
     }
 
+    // Precompute Charlot & Fall (2000) wavelength power-law factors once across `wave`
+    // and reuse scratch buffers across all radial bins and outer-halo sub-populations.
+    let cf00_wave_factors: Vec<f64> = wave
+        .iter()
+        .map(|&lam| (lam.max(912.0) / 5500.0).powf(-power_n))
+        .collect();
+    let mut ssp_scratch = vec![0.0_f64; wave.len()];
+    let mut bin_spec_intr = vec![0.0_f64; wave.len()];
+    let mut bin_spec_att = vec![0.0_f64; wave.len()];
+
     let mut radial_bins = Vec::with_capacity(n_rad);
     let mut spaxels = Vec::with_capacity(n_rad * 4);
     let mut spaxel_rng = SplitMix64::new(req.seed ^ 0x55AA_33CC);
@@ -2076,8 +2261,8 @@ fn synthesize_mock_sps_with_stars_timed(
             bin_lv_age += lv * st.age_gyr;
         }
 
-        let mut bin_spec_intr = vec![0.0_f64; wave.len()];
-        let mut bin_spec_att = vec![0.0_f64; wave.len()];
+        bin_spec_intr.fill(0.0);
+        bin_spec_att.fill(0.0);
         for k in 0..3 {
             if sub_mass[k] <= 0.0 {
                 continue;
@@ -2085,16 +2270,17 @@ fn synthesize_mock_sps_with_stars_timed(
             let mean_a = sub_age[k] / sub_mass[k];
             let mean_z = sub_feh[k] / sub_mass[k];
             let mean_ts = sub_tau[k] / sub_mass[k];
-            let ssp = ssp_spectrum_flambda(&wave, mean_a, mean_z, req.include_nebular);
-            for (iw, &lam) in wave.iter().enumerate() {
-                let li = ssp[iw] * sub_mass[k];
-                let tr = charlot_fall_transmission(
-                    lam,
-                    mean_a,
-                    tau_v_ism * mean_ts,
-                    tau_v_bc * mean_ts,
-                    power_n,
-                );
+            ssp_spectrum_flambda_into(&wave, mean_a, mean_z, req.include_nebular, &mut ssp_scratch);
+            let tau_tot = (tau_v_ism * mean_ts).max(0.0)
+                + if mean_a <= CF00_BIRTH_CLOUD_GYR {
+                    (tau_v_bc * mean_ts).max(0.0)
+                } else {
+                    0.0
+                };
+            let mass_k = sub_mass[k];
+            for iw in 0..wave.len() {
+                let li = ssp_scratch[iw] * mass_k;
+                let tr = (-tau_tot * cf00_wave_factors[iw]).exp();
                 bin_spec_intr[iw] += li;
                 bin_spec_att[iw] += li * tr;
                 total_spec_intr[iw] += li;
@@ -2171,16 +2357,17 @@ fn synthesize_mock_sps_with_stars_timed(
             let mean_a = sub_age[k] / sub_mass[k];
             let mean_z = sub_feh[k] / sub_mass[k];
             let mean_ts = sub_tau[k] / sub_mass[k];
-            let ssp = ssp_spectrum_flambda(&wave, mean_a, mean_z, req.include_nebular);
-            for (iw, &lam) in wave.iter().enumerate() {
-                let li = ssp[iw] * sub_mass[k];
-                let tr = charlot_fall_transmission(
-                    lam,
-                    mean_a,
-                    tau_v_ism * mean_ts,
-                    tau_v_bc * mean_ts,
-                    power_n,
-                );
+            ssp_spectrum_flambda_into(&wave, mean_a, mean_z, req.include_nebular, &mut ssp_scratch);
+            let tau_tot = (tau_v_ism * mean_ts).max(0.0)
+                + if mean_a <= CF00_BIRTH_CLOUD_GYR {
+                    (tau_v_bc * mean_ts).max(0.0)
+                } else {
+                    0.0
+                };
+            let mass_k = sub_mass[k];
+            for iw in 0..wave.len() {
+                let li = ssp_scratch[iw] * mass_k;
+                let tr = (-tau_tot * cf00_wave_factors[iw]).exp();
                 total_spec_intr[iw] += li;
                 total_spec_att[iw] += li * tr;
             }
@@ -3209,5 +3396,79 @@ mod tests {
         assert!((r1.photometry.re_kpc - r2.photometry.re_kpc).abs() <= 1e-12);
         assert_eq!(r1.rgb_observed, r2.rgb_observed);
         assert_eq!(r1.rgb_intrinsic, r2.rgb_intrinsic);
+    }
+
+    #[test]
+    fn test_wave96d_mock_sps_golden_parity() {
+        // 1. Verify PlanckTempCache vs direct Planck formula (<= 1e-12 rel)
+        let ref_planck = |lam_a: f64, temp_k: f64| -> f64 {
+            let lam_cm = lam_a * 1e-8;
+            let t = temp_k.max(1500.0);
+            let x = (H_PLANCK_CGS * C_CGS) / (lam_cm * K_BOLTZ_CGS * t);
+            if x > 200.0 {
+                return 0.0;
+            }
+            let raw = 1.0 / (lam_cm.powi(5) * x.exp_m1());
+            let lam_ref = 5500e-8_f64;
+            let x_ref = (H_PLANCK_CGS * C_CGS) / (lam_ref * K_BOLTZ_CGS * t);
+            let ref_val = 1.0 / (lam_ref.powi(5) * x_ref.exp_m1().max(1e-30));
+            (raw / ref_val).max(1e-30)
+        };
+        for &temp in &[3400.0, 5800.0, 12500.0, 26000.0] {
+            let cache = PlanckTempCache::new(temp);
+            for &lam in &[1500.0, 3646.0, 4000.0, 5500.0, 8542.1, 22000.0] {
+                let got = cache.eval(lam);
+                let expected = ref_planck(lam, temp);
+                let rel = (got - expected).abs() / expected.abs().max(1e-30);
+                assert!(
+                    rel <= 1e-12,
+                    "PlanckTempCache parity mismatch T={temp} lam={lam}: got={got} ref={expected} rel={rel:.3e}"
+                );
+            }
+        }
+
+        // 2. Verify sorted partition_point Lick index integration matches linear scan
+        let wave = default_optical_wave_grid(420);
+        for &(age, feh, neb) in &[(0.008, -0.4, true), (0.45, 0.0, false), (8.5, 0.2, false)] {
+            let fl = ssp_spectrum_flambda(&wave, age, feh, neb);
+            let idx_sorted = compute_lick_indices(&wave, &fl);
+            let dn_blue_lin = integrate_mean_band_sorted(&wave, &fl, 3850.0, 3950.0, true, false);
+            let dn_red_lin = integrate_mean_band_sorted(&wave, &fl, 4000.0, 4100.0, true, false);
+            let dn_ref = (dn_red_lin / dn_blue_lin).clamp(0.5, 3.5);
+            assert!(
+                (idx_sorted.dn4000 - dn_ref).abs() <= 1e-12 * dn_ref.abs().max(1.0),
+                "Dn4000 sorted vs linear scan mismatch"
+            );
+            let hd_ref = measure_lick_ew_sorted(
+                &wave,
+                &fl,
+                (4041.60, 4079.75),
+                (4083.50, 4122.25),
+                (4128.50, 4161.00),
+                false,
+            );
+            assert!(
+                (idx_sorted.hdelta_a - hd_ref).abs() <= 1e-12 * hd_ref.abs().max(1.0),
+                "Hdelta_A sorted vs linear scan mismatch"
+            );
+        }
+
+        // 3. Verify PreparedFilterBand matches direct Charlot & Fall integration
+        let tel = TelescopeId::JwstNircam.spec();
+        let dust = DustScreenParams {
+            tau_v_ism: 0.45,
+            tau_v_bc: 0.85,
+            power_n: 0.7,
+        };
+        for filter in &tel.filters {
+            let prep = PreparedFilterBand::new(filter, 0.35, dust.power_n);
+            for &(age, feh) in &[(0.005, -0.5), (1.2, 0.05)] {
+                let (li_opt, lo_opt) = prep.eval_star(age, feh, dust, true);
+                let (li_ref, lo_ref) =
+                    star_filter_lnu_per_msun(age, feh, 0.35, filter, dust, true);
+                assert!((li_opt - li_ref).abs() <= 1e-12 * li_ref.abs().max(1e-30));
+                assert!((lo_opt - lo_ref).abs() <= 1e-12 * lo_ref.abs().max(1e-30));
+            }
+        }
     }
 }
