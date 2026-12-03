@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -279,6 +280,20 @@ const PRESET_LOCAL_DEFAULTS: Record<
 };
 
 export class ProtoDiskModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -361,9 +376,11 @@ export class ProtoDiskModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -376,6 +393,7 @@ export class ProtoDiskModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -425,7 +443,7 @@ export class ProtoDiskModal {
           <div class="pdisk-header-left">
             <span class="pdisk-header-icon" aria-hidden="true">${iconSvg('radio-dish', 14)}</span>
             <h2 class="pdisk-title">Protoplanetary Disks &amp; ALMA DSHARP/MAPS</h2>
-            <span class="pdisk-status mono" data-slot="status">Ready</span>
+            <span class="pdisk-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="pdisk-header-controls">
             <label class="pdisk-select-wrap" data-tip-title="ALMA DSHARP / MAPS Disk Preset" data-tip="Switch between 5 iconic protoplanetary disks calibrated to ALMA DSHARP and MAPS observations.">

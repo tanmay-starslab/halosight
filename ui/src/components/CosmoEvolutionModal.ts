@@ -9,6 +9,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type CosmoEvoTabId = 'assembly' | 'sfh' | 'accretion' | 'scanner';
 export type CosmoEvoPresetId =
   | 'fire2_m12i_mw'
@@ -230,6 +231,20 @@ const PRESET_DEFAULTS: Record<CosmoEvoPresetId, PresetDefaults> = {
 };
 
 export class CosmoEvolutionModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
@@ -316,9 +331,11 @@ export class CosmoEvolutionModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -367,7 +384,7 @@ export class CosmoEvolutionModal {
           <div class="cosmo-evo-header-left">
             <span class="cosmo-evo-header-icon" aria-hidden="true">${iconSvg('history-tree', 14)}</span>
             <h2 class="cosmo-evo-title">Cosmological Halo Assembly &amp; Baryon-Cycle Lab</h2>
-            <span class="cosmo-evo-status mono" data-slot="status">Ready</span>
+            <span class="cosmo-evo-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="cosmo-evo-header-controls">
             <label class="cosmo-evo-select-wrap" data-tip-title="Simulation Evolution Preset" data-tip="Switch across 5 calibrated FIRE-2, IllustrisTNG TNG50-1, SIMBA AGN-Jet, Dwarf, and Cluster BCG baryon-cycle tracks.">
@@ -593,7 +610,7 @@ export class CosmoEvolutionModal {
               <div class="cosmo-evo-table-card">
                 <div class="cosmo-evo-card-head">
                   <span class="cosmo-evo-card-title">Safe Multi-Snapshot HDF5 Directory Auto-Scanner (FIRE-2 / TNG50 / SIMBA / SWIFT)</span>
-                  <span class="cosmo-evo-badge mono" data-slot="scan-status">Ready (1-Level Safe Scan)</span>
+                  <span class="cosmo-evo-badge mono" data-slot="scan-status" role="status" aria-live="polite">Ready (1-Level Safe Scan)</span>
                 </div>
                 <div class="cosmo-evo-scan-bar">
                   <input
@@ -2631,6 +2648,7 @@ export class CosmoEvolutionModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

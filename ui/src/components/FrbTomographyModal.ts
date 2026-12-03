@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 interface MacquartCurvePoint {
@@ -728,6 +729,20 @@ function ensureStyles(): void {
 }
 
 export class FrbTomographyModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
@@ -801,9 +816,11 @@ export class FrbTomographyModal {
       this.el.querySelector<HTMLElement>('.frb-card')?.focus({ preventScroll: true });
       this.redrawActiveTab();
     });
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -862,7 +879,7 @@ export class FrbTomographyModal {
             <label class="frb-slider" data-tip-title="Feedback Fluctuation Parameter F" data-tip="Macquart scatter sigma_DM = F / sqrt(z); larger F implies stronger halo clumping / weaker AGN expulsion.">
               <span>${formatMathHtml('$F$')}</span>
               <input type="range" min="0.06" max="0.60" step="0.01" value="${this.fFeedback}" data-slider="f_feedback" />
-              <span class="frb-mono" data-val="f_feedback">${this.fFeedback.toFixed(2)}</span>
+              <span class="frb-mono" data-val="f_feedback" role="status" aria-live="polite">${this.fFeedback.toFixed(2)}</span>
             </label>
             <label class="frb-slider" data-tip-title="Rest-Frame Host DM" data-tip="Median host-galaxy rest-frame dispersion measure divided by (1 + z) in observer frame.">
               <span>${formatMathHtml('$\\mathrm{DM}_{\\rm host}$')}</span>
@@ -1119,9 +1136,9 @@ export class FrbTomographyModal {
           </div>
         </div>
 
-        <div class="frb-status-bar">
-          <span data-slot="status-left">Pure-Rust Planck18 FRB Tomography Engine ready</span>
-          <span class="frb-mono" data-slot="status-right">Esc to close</span>
+        <div class="frb-status-bar" role="status" aria-live="polite">
+          <span data-slot="status-left" role="status" aria-live="polite">Pure-Rust Planck18 FRB Tomography Engine ready</span>
+          <span class="frb-mono" data-slot="status-right" role="status" aria-live="polite">Esc to close</span>
         </div>
       </div>
     `;
@@ -2526,6 +2543,7 @@ export class FrbTomographyModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

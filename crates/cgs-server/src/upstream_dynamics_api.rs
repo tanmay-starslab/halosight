@@ -57,24 +57,6 @@ fn dynamics_run_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS))
 }
 
-#[cfg(unix)]
-fn terminate_worker_process_group(pgid: u32) {
-    if pgid <= 1 || pgid > i32::MAX as u32 {
-        return;
-    }
-    const SIGKILL: i32 = 9;
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: Validated positive process group id negated for POSIX kill(2).
-    unsafe {
-        let _ = kill(-(pgid as i32), SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_worker_process_group(_pgid: u32) {}
-
 /// Supported initial-condition table extensions for `/api/upstream-dynamics/load-ic`.
 const ALLOWED_IC_EXTENSIONS: &[&str] = &["csv", "tsv", "dat", "txt", "fits", "fit"];
 /// Maximum initial-condition file size accepted by `/api/upstream-dynamics/load-ic` (25 MiB).
@@ -426,6 +408,7 @@ async fn run_worker_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     cmd.env_clear();
     for var in ALLOWED_WORKER_ENV_VARS {
@@ -446,7 +429,7 @@ async fn run_worker_command(
             format!("Failed to launch upstream dynamics worker: {e}"),
         )
     })?;
-    let child_pid = child.id();
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take().ok_or_else(|| {
@@ -480,13 +463,15 @@ async fn run_worker_command(
 
     let (out_res, err_res, status_res) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
-            Ok(res) => res,
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
             Err(_) => {
-                if let Some(pid) = child_pid {
-                    terminate_worker_process_group(pid);
-                }
+                pg_guard.kill_now();
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("Upstream dynamics worker timed out after {timeout_secs}s"),

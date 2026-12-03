@@ -14,6 +14,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export interface WorkflowWorkbenchModalOptions {
   getContext: () => WorkflowContextSnapshot;
   onLaunchWorkflowStep: (workflow: ScienceWorkflowDef, stepIndex: number) => void;
@@ -43,6 +44,20 @@ const CHECK_ICON_SVG = `
 `;
 
 export class WorkflowWorkbenchModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
@@ -76,7 +91,7 @@ export class WorkflowWorkbenchModal {
               <h2 id="wf-modal-title" class="wf-title">Guided Science Workflows</h2>
               <span class="wf-count-pill mono">${SCIENCE_WORKFLOWS.length} Curated Pipelines</span>
             </div>
-            <p class="wf-subtitle">
+            <p class="wf-subtitle" role="status" aria-live="polite">
               Chain specialized astrophysics labs end-to-end while preserving active galaxy, redshift, and sightline context.
             </p>
           </div>
@@ -463,9 +478,11 @@ export class WorkflowWorkbenchModal {
     this.renderDynamic();
     this.el.classList.add('open');
     uisfx.play('popover-open');
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -480,6 +497,7 @@ export class WorkflowWorkbenchModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

@@ -50,6 +50,7 @@ import {
   renderScorecardIntoElement,
 } from './ObsOverlayPicker';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'sz' | 'redshift' | 'rays';
 export type ScalingScaleFilter = 'ALL' | ScaleId;
 export type ScalingExplorerMode = 'atlas' | 'supplementary';
@@ -573,6 +574,20 @@ async function copyTextSafe(text: string): Promise<boolean> {
 }
 
 export class ScalingExplorerModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: ScalingExplorerOptions;
@@ -766,7 +781,7 @@ export class ScalingExplorerModal {
           <div class="se-title-group">
             <span class="se-header-icon">${iconSvg('scatter', 15)}</span>
             <h2 id="cgs-scaling-explorer-title" class="se-title">Catalog Scaling Explorer</h2>
-            <span class="se-subtitle mono" data-slot="se-subtitle">901 objects across 4 cosmic scales</span>
+            <span class="se-subtitle mono" data-slot="se-subtitle" role="status" aria-live="polite">901 objects across 4 cosmic scales</span>
             <span class="se-cvd-badge" data-slot="se-cvd-badge" hidden>Okabe-Ito CVD</span>
           </div>
           <div class="se-header-right">
@@ -1303,9 +1318,11 @@ export class ScalingExplorerModal {
       if (!this.openState) return;
       this.drawPlot();
     });
+      this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._unbindRovingTablists();
     this.suppDossierAbortCtrl?.abort();
     this.suppDossierAbortCtrl = null;
     this.suppDossierReqId++;
@@ -3335,6 +3352,7 @@ export class ScalingExplorerModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

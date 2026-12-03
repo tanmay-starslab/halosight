@@ -9,6 +9,8 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
 export type ReboundPresetId =
   | 'exoplanet_resonant'
@@ -468,6 +470,7 @@ type ActiveTab = 'orbits' | 'conservation' | 'export';
 
 export class ReboundToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
@@ -493,6 +496,7 @@ export class ReboundToolkitModal {
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -531,6 +535,7 @@ export class ReboundToolkitModal {
         : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', this.onKeyDown);
@@ -545,6 +550,7 @@ export class ReboundToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -1294,6 +1300,7 @@ export class ReboundToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);

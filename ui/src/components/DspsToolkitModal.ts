@@ -6,6 +6,9 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
 export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
 export type DspsTabId = 'sfh' | 'sed' | 'gradients';
@@ -600,7 +603,22 @@ export interface DspsToolkitModalOptions {
 }
 
 export class DspsToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly options: DspsToolkitModalOptions;
   private overlay: HTMLDivElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
@@ -614,6 +632,7 @@ export class DspsToolkitModal {
   private runSeq = 0;
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
     if (this.isOpen && ev.key === 'Escape') {
+      consumeEscapeEvent(ev);
       ev.preventDefault();
       this.close();
     }
@@ -641,14 +660,18 @@ export class DspsToolkitModal {
     this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.overlay?.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.overlay?.setAttribute('aria-hidden', 'false');
     this.overlay?.querySelector<HTMLButtonElement>('[data-dsps-close]')?.focus();
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.isOpen = false;
     this.overlay?.classList.remove('open');
     this.overlay?.setAttribute('aria-hidden', 'true');
@@ -658,6 +681,8 @@ export class DspsToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onKeyDown);
     }
@@ -687,7 +712,7 @@ export class DspsToolkitModal {
             </div>
           </div>
           <div class="dsps-header-actions">
-            <span class="dsps-badge" data-dsps-bridge data-tooltip="Dual-Engine status: Rust native autodiff solver plus optional local Python JAX dsps bridge">Rust Native Engine</span>
+            <span class="dsps-badge" data-dsps-bridge data-tooltip="Dual-Engine status: Rust native autodiff solver plus optional local Python JAX dsps bridge" role="status" aria-live="polite">Rust Native Engine</span>
             <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
             <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
           </div>
@@ -792,7 +817,7 @@ export class DspsToolkitModal {
                 <tbody data-dsps-tbody></tbody>
               </table>
             </div>
-            <div class="dsps-status-line" data-dsps-status></div>
+            <div class="dsps-status-line" data-dsps-status role="status" aria-live="polite"></div>
           </section>
         </div>
       </div>

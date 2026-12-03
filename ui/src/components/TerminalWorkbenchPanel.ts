@@ -1,4 +1,7 @@
 import { API_BASE, getDesktopAuthToken } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -780,6 +783,7 @@ export class TerminalWorkbenchPanel {
     this.tabListEl.className = 'tw-tablist';
     this.tabListEl.setAttribute('role', 'tablist');
     this.tabListEl.setAttribute('aria-label', 'Terminal sessions');
+    this.unbindTablist = bindRovingTablist(this.tabListEl);
 
     this.newTabBtn = document.createElement('button');
     this.newTabBtn.type = 'button';
@@ -1995,8 +1999,12 @@ export class TerminalWorkbenchPanel {
     this.renderOutput();
   }
 
+  private unbindTablist: (() => void) | null = null;
+
   destroy(): void {
     this.destroyed = true;
+    this.unbindTablist?.();
+    this.unbindTablist = null;
     this.pausePolling();
     if (this.floatingHandle) {
       const id = this.floatingHandle.id;
@@ -2027,6 +2035,7 @@ export class TerminalWorkbenchDrawer {
   private openState = false;
   private readonly onClose?: () => void;
   private readonly onKeydown: (ev: KeyboardEvent) => void;
+  private focusTrap: ModalFocusTrap | null = null;
 
   constructor(opts: TerminalWorkbenchDrawerOptions = {}) {
     this.onClose = opts.onClose;
@@ -2048,7 +2057,7 @@ export class TerminalWorkbenchDrawer {
 
     this.onKeydown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && this.openState) {
-        ev.preventDefault();
+        consumeEscapeEvent(ev);
         this.close();
       }
     };
@@ -2066,12 +2075,14 @@ export class TerminalWorkbenchDrawer {
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('is-open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     void this.panel.refresh();
     this.panel.focusInput();
   }
 
   close(): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate();
     this.openState = false;
     this.panel.pausePolling();
     this.el.classList.remove('is-open');
@@ -2088,6 +2099,7 @@ export class TerminalWorkbenchDrawer {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('keydown', this.onKeydown);
     }

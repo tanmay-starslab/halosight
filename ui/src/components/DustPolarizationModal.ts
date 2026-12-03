@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -307,6 +308,20 @@ function fmtCompact(val: number, digits = 2): string {
 }
 
 export class DustPolarizationModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
@@ -393,9 +408,11 @@ export class DustPolarizationModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -418,7 +435,7 @@ export class DustPolarizationModal {
           <div class="dustpol-header-left">
             <span class="dustpol-header-icon" aria-hidden="true">${iconSvg('mhd-field', 14)}</span>
             <h2 class="dustpol-title">${formatMathHtml('Dust Polarization, Zeeman $B_{\\rm LOS}$ & ALMA / Planck / SOFIA Studio')}</h2>
-            <span class="dustpol-status mono" data-slot="status">Ready</span>
+            <span class="dustpol-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="dustpol-header-controls">
             <label class="dustpol-ctrl-wrap">
@@ -2280,6 +2297,7 @@ export class DustPolarizationModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

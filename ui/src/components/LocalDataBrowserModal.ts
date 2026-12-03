@@ -20,7 +20,7 @@
  */
 
 import { API_BASE } from '../api/client';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -713,12 +713,14 @@ export class LocalDataBrowserModal {
   private activePickerCallback: ((entry: UpstreamBrowseEntry) => void) | null = null;
   private activePickerLabel = 'Select Path';
   private fetchAbort: AbortController | null = null;
+  private readonly focusTrap: ModalFocusTrap;
 
   constructor(opts: LocalDataBrowserModalOptions = {}) {
     this.opts = opts;
     this.el = document.createElement('div');
     this.el.className = 'ldb-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
+    this.focusTrap = new ModalFocusTrap(this.el, { onEscape: () => this.close() });
   }
 
   public isOpen(): boolean {
@@ -745,6 +747,7 @@ export class LocalDataBrowserModal {
     this.isOpenFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this.focusTrap.activate();
     document.addEventListener('keydown', this.onKeyDown, true);
     uisfx.play('popover-open');
 
@@ -759,11 +762,13 @@ export class LocalDataBrowserModal {
     this.fetchAbort = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this.focusTrap.deactivate();
     document.removeEventListener('keydown', this.onKeyDown, true);
   }
 
   public destroy(): void {
     this.close();
+    this.focusTrap.destroy();
     this.el.remove();
     this.domBuilt = false;
   }
@@ -1166,35 +1171,6 @@ export class LocalDataBrowserModal {
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!this.isOpenFlag) return;
-    if (e.key === 'Escape') {
-      consumeEscapeEvent(e);
-      this.close();
-      return;
-    }
-
-    if (e.key === 'Tab') {
-      const dialog = this.el.querySelector<HTMLElement>('.ldb-dialog');
-      if (dialog) {
-        const focusables = Array.from(
-          dialog.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusables.length > 0) {
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          const active = document.activeElement as HTMLElement | null;
-          if (e.shiftKey && (active === first || !dialog.contains(active))) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && (active === last || !dialog.contains(active))) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
-      return;
-    }
 
     const activeTag = (document.activeElement?.tagName ?? '').toUpperCase();
     const inTextInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
