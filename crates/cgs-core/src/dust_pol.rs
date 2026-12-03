@@ -834,8 +834,8 @@ fn integrate_stokes_los_with_ctx(
     let p_eff = rat_alignment_efficiency(p0, nh_col, n_rat_cm2, alpha_rat);
 
     let mut stokes_i = 0.0_f64;
-    let mut stokes_q = 0.0_f64;
-    let mut stokes_u = 0.0_f64;
+    let mut stokes_q_raw = 0.0_f64;
+    let mut stokes_u_raw = 0.0_f64;
     let mut weight_sum = 0.0_f64;
     let mut blos_w = 0.0_f64;
     let mut b3d_w = 0.0_f64;
@@ -849,32 +849,33 @@ fn integrate_stokes_los_with_ctx(
             continue;
         }
         let b_nu = ctx.b_nu(s.td_k);
-        let d_i = kappa_mu_mp * nh * b_nu * dl;
+        let w = nh * dl;
+        let d_i = kappa_mu_mp * w * b_nu;
 
-        let b_pos_sq = s.bu_ug * s.bu_ug + s.bv_ug * s.bv_ug;
+        let bu2 = s.bu_ug * s.bu_ug;
+        let bv2 = s.bv_ug * s.bv_ug;
+        let b_pos_sq = bu2 + bv2;
         let b_tot_sq = b_pos_sq + s.blos_ug * s.blos_ug;
 
-        let (cos2psi, sin2psi, sin2_gamma) = if b_tot_sq > 1.0e-30 && b_pos_sq > 1.0e-30 {
-            let sin2_g = b_pos_sq / b_tot_sq;
-            // E-vector angle psi = theta_B - pi/2 => cos(2*psi) = -cos(2*theta_B), sin(2*psi) = -sin(2*theta_B)
-            let cos2_tb = (s.bu_ug * s.bu_ug - s.bv_ug * s.bv_ug) / b_pos_sq;
-            let sin2_tb = (2.0 * s.bu_ug * s.bv_ug) / b_pos_sq;
-            (-cos2_tb, -sin2_tb, sin2_g)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-
         stokes_i += d_i;
-        stokes_q += p_eff * d_i * cos2psi * sin2_gamma;
-        stokes_u += p_eff * d_i * sin2psi * sin2_gamma;
+        // Exact algebraic cancellation:
+        // cos(2*psi) * sin^2(gamma) = -(bu^2 - bv^2) / b_pos_sq * (b_pos_sq / b_tot_sq) = -(bu^2 - bv^2) / b_tot_sq
+        // sin(2*psi) * sin^2(gamma) = -(2*bu*bv)     / b_pos_sq * (b_pos_sq / b_tot_sq) = -(2*bu*bv)     / b_tot_sq
+        if b_tot_sq > 1.0e-30 && b_pos_sq > 1.0e-30 {
+            let scale = d_i / b_tot_sq;
+            stokes_q_raw += scale * (bv2 - bu2);
+            stokes_u_raw += scale * (-2.0 * s.bu_ug * s.bv_ug);
+        }
 
-        let w = nh * dl;
         weight_sum += w;
         blos_w += w * s.blos_ug;
         b3d_w += w * b_tot_sq.sqrt();
         bpos_w += w * b_pos_sq.sqrt();
         nh_w += w * nh;
     }
+
+    let stokes_q = p_eff * stokes_q_raw;
+    let stokes_u = p_eff * stokes_u_raw;
 
     let i_mjy = (stokes_i * CGS_TO_MJY_SR).max(0.0);
     let q_mjy = stokes_q * CGS_TO_MJY_SR;
@@ -889,12 +890,8 @@ fn integrate_stokes_los_with_ctx(
     let theta_b_rad = wrap_axial_rad(chi_rad + FRAC_PI_2);
 
     let (b_los, b_3d, b_pos, mean_nh) = if weight_sum > 0.0 {
-        (
-            blos_w / weight_sum,
-            b3d_w / weight_sum,
-            bpos_w / weight_sum,
-            nh_w / weight_sum,
-        )
+        let inv_w = 1.0 / weight_sum;
+        (blos_w * inv_w, b3d_w * inv_w, bpos_w * inv_w, nh_w * inv_w)
     } else {
         (0.0, 0.0, 0.0, if total_l > 0.0 { nh_col / total_l } else { 0.0 })
     };
@@ -1125,23 +1122,27 @@ fn sample_preset_voxel_with_ctx(
         DustPolPreset::Fire2SpiralHawc => {
             // Magnetized spiral arm segment: dense diagonal arm ridge + inter-arm spurs
             let r_arm = ((nx * 0.82 - ny * 0.57) - 0.12 * (2.6 * (nx * 0.57 + ny * 0.82)).sin()).abs();
-            let arm = spec.peak_nh_cm3 * (-r_arm * r_arm / (0.17 * 0.17) - nz * nz / 0.16).exp();
-            let env_mask = (1.0 - (-r_arm * r_arm / 0.08).exp()).clamp(0.0, 1.0);
+            let r_arm2 = r_arm * r_arm;
+            let nx2_ny2 = nx * nx + ny * ny;
+            let nz2 = nz * nz;
+            let arm = spec.peak_nh_cm3 * (-r_arm2 * (1.0 / (0.17 * 0.17)) - nz2 * (1.0 / 0.16)).exp();
+            let env_mask = (1.0 - (-r_arm2 * (1.0 / 0.08)).exp()).clamp(0.0, 1.0);
             let spur = 18.0
                 * env_mask
                 * (0.55 + 0.45 * (9.5 * (nx * 0.57 + ny * 0.82) + turb[0]).cos())
-                * (-0.4 * (nx * nx + ny * ny + 2.0 * nz * nz)).exp();
-            let diffuse = 2.4 * (-0.3 * (nx * nx + ny * ny) - 1.8 * nz * nz).exp();
+                * (-0.4 * (nx2_ny2 + 2.0 * nz2)).exp();
+            let diffuse = 2.4 * (-0.3 * nx2_ny2 - 1.8 * nz2).exp();
             let nh = (arm + spur + diffuse) * (1.0 + 0.28 * turb[1]).max(0.2);
 
-            let td = (t_dust_k * (0.95 + 0.18 * (-r_arm * r_arm / 0.06).exp())).clamp(12.0, 65.0);
+            let td = (t_dust_k * (0.95 + 0.18 * (-r_arm2 * (1.0 / 0.06)).exp())).clamp(12.0, 65.0);
             // Pitch-angle ordered spiral B-field transitioning across dense molecular arm
-            let b_scale = spec.b0_ug * (1.0 + (nh / 25.0).powf(0.45)).min(6.0) * 0.58;
+            let b_scale = spec.b0_ug * (1.0 + (nh * (1.0 / 25.0)).powf(0.45)).min(6.0) * 0.58;
             let dense_weight = (arm / (arm + 28.0)).clamp(0.0, 1.0);
             // Diffuse inter-arm field aligned with spurs; compressed dense arm rotates toward perpendicular
             let angle_b = 0.62 - 0.85 * dense_weight;
-            let bx0 = b_scale * sin_inc * angle_b.cos();
-            let by0 = b_scale * sin_inc * angle_b.sin();
+            let (sin_ab, cos_ab) = angle_b.sin_cos();
+            let bx0 = b_scale * sin_inc * cos_ab;
+            let by0 = b_scale * sin_inc * sin_ab;
             let bz0 = b_scale * cos_inc * (0.7 + 0.5 * (2.2 * (nx + ny)).sin());
             let amp_t = b_scale * alfven_mach * 0.46;
             (
@@ -1666,6 +1667,8 @@ pub fn synthesize_dust_polarization(
             format!("Calibrated 3D MHD preset ({})", spec.citation)
         };
 
+        let inv_n2 = 2.0 / (n as f64);
+        let inv_los2 = 2.0 / (req.los_steps as f64);
         let rows: Vec<LosStokesOutput> = (0..total)
             .into_par_iter()
             .map_init(
@@ -1674,10 +1677,10 @@ pub fn synthesize_dust_polarization(
                     samples.clear();
                     let ix = pidx % n;
                     let iy = pidx / n;
-                    let u = ((ix as f64 + 0.5) / n as f64) * 2.0 - 1.0;
-                    let v = ((iy as f64 + 0.5) / n as f64) * 2.0 - 1.0;
+                    let u = (ix as f64 + 0.5) * inv_n2 - 1.0;
+                    let v = (iy as f64 + 0.5) * inv_n2 - 1.0;
                     for is in 0..req.los_steps {
-                        let w = ((is as f64 + 0.5) / req.los_steps as f64) * 2.0 - 1.0;
+                        let w = (is as f64 + 0.5) * inv_los2 - 1.0;
                         let (nx, ny, nz) = match req.axis {
                             SliceAxis::Z => (u, v, w),
                             SliceAxis::Y => (u, w, v),
@@ -1768,13 +1771,24 @@ pub fn synthesize_dust_polarization(
         i_min_pos = 1.0e-6;
     }
 
-    let mut p_sorted = pol_frac.clone();
-    p_sorted.sort_by(|a, b| a.total_cmp(b));
-    let pol_median_pct = p_sorted.get(total / 2).copied().unwrap_or(0.0) * 100.0;
+    let pol_median_pct = if total > 0 {
+        let mut p_scratch = pol_frac.clone();
+        *p_scratch
+            .select_nth_unstable_by(total / 2, |a, b| a.total_cmp(b))
+            .1
+            * 100.0
+    } else {
+        0.0
+    };
 
-    let mut b3d_sorted = b_true_3d_ug.clone();
-    b3d_sorted.sort_by(|a, b| a.total_cmp(b));
-    let b_true_median_ug = b3d_sorted.get(total / 2).copied().unwrap_or(0.0);
+    let b_true_median_ug = if total > 0 {
+        let mut b3d_scratch = b_true_3d_ug.clone();
+        *b3d_scratch
+            .select_nth_unstable_by(total / 2, |a, b| a.total_cmp(b))
+            .1
+    } else {
+        0.0
+    };
 
     let lic_drapery = compute_polarimetric_lic(&theta_b_rad_vec, n, 12);
 
@@ -1839,10 +1853,10 @@ pub fn hro_relative_angle_deg(theta_b_rad: f64, grad_x: f64, grad_y: f64) -> Opt
     if g_mag < 1.0e-12 || !g_mag.is_finite() {
         return None;
     }
-    let gx = grad_x / g_mag;
-    let gy = grad_y / g_mag;
-    let bx = theta_b_rad.cos();
-    let by = theta_b_rad.sin();
+    let inv_g = 1.0 / g_mag;
+    let gx = grad_x * inv_g;
+    let gy = grad_y * inv_g;
+    let (by, bx) = theta_b_rad.sin_cos();
     let dot_abs = (bx * gx + by * gy).abs().clamp(0.0, 1.0);
     Some(dot_abs.asin().to_degrees())
 }
@@ -1877,8 +1891,9 @@ pub fn circular_angle_dispersion_rad(theta_rad: &[f64]) -> f64 {
     let mut sum_c = 0.0_f64;
     let mut sum_s = 0.0_f64;
     for &a in theta_rad {
-        sum_c += (2.0 * a).cos();
-        sum_s += (2.0 * a).sin();
+        let (s, c) = (2.0 * a).sin_cos();
+        sum_c += c;
+        sum_s += s;
     }
     let mean_theta = 0.5 * sum_s.atan2(sum_c);
     let mut sum_sq = 0.0_f64;
@@ -1934,6 +1949,10 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
 
     if !sorted_by_nh.is_empty() {
         let count = sorted_by_nh.len();
+        let sin_inc_sq_100 = synth.inclination_deg.to_radians().sin().powi(2) * 100.0;
+        let max_bin_len = count.div_ceil(n_bins) + 1;
+        let mut phis_buf = Vec::with_capacity(max_bin_len);
+        let mut p_vals_buf = Vec::with_capacity(max_bin_len);
         for b in 0..n_bins {
             let lo_i = (b * count) / n_bins;
             let hi_i = (((b + 1) * count) / n_bins).max(lo_i + 1).min(count);
@@ -1944,23 +1963,42 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
             let lnh_lo = synth.log10_nh_cm2[slice[0]];
             let lnh_hi = synth.log10_nh_cm2[slice[slice.len() - 1]];
             let lnh_center = 0.5 * (lnh_lo + lnh_hi);
-            let phis: Vec<f64> = slice.iter().map(|&idx| pixel_phi_deg[idx]).collect();
-            let (xi, xi_err, f_par, f_perp) = compute_hro_xi(&phis);
+            phis_buf.clear();
+            p_vals_buf.clear();
+            for &idx in slice {
+                phis_buf.push(pixel_phi_deg[idx]);
+                p_vals_buf.push(synth.pol_frac[idx] * 100.0);
+            }
+            let (xi, xi_err, f_par, f_perp) = compute_hro_xi(&phis_buf);
 
-            let mut p_vals: Vec<f64> = slice.iter().map(|&idx| synth.pol_frac[idx] * 100.0).collect();
-            p_vals.sort_by(|a, b| a.total_cmp(b));
-            let pn = p_vals.len();
-            let p_med = p_vals[pn / 2];
-            let p16 = p_vals[(pn * 16) / 100];
-            let p84 = p_vals[((pn * 84) / 100).min(pn - 1)];
+            let pn = p_vals_buf.len();
+            let i84 = ((pn * 84) / 100).min(pn - 1);
+            let i50 = pn / 2;
+            let i16 = (pn * 16) / 100;
+            let p84 = *p_vals_buf
+                .select_nth_unstable_by(i84, |a, b| a.total_cmp(b))
+                .1;
+            let p_med = if i50 == i84 {
+                p84
+            } else {
+                *p_vals_buf[..i84]
+                    .select_nth_unstable_by(i50, |a, b| a.total_cmp(b))
+                    .1
+            };
+            let p16 = if i16 == i50 {
+                p_med
+            } else {
+                *p_vals_buf[..i50]
+                    .select_nth_unstable_by(i16, |a, b| a.total_cmp(b))
+                    .1
+            };
 
             let rat_pct = rat_alignment_efficiency(
                 synth.p0_intrinsic,
                 10.0_f64.powf(lnh_center),
                 n_rat_ref,
                 synth.alpha_rat,
-            ) * synth.inclination_deg.to_radians().sin().powi(2)
-                * 100.0;
+            ) * sin_inc_sq_100;
 
             hro_bins.push(HroColumnBin {
                 log10_nh_center: lnh_center,
@@ -2067,6 +2105,12 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
     let n_shells = shell_labels.len();
     let mut dcf_shells = Vec::with_capacity(n_shells);
 
+    let max_shell_len = total.div_ceil(n_shells).max(total / 2 + 1);
+    let mut theta_buf = Vec::with_capacity(max_shell_len);
+    let mut val_buf = Vec::with_capacity(max_shell_len);
+    let sqrt_3 = 3.0_f64.sqrt();
+    let inv_gauss_km = 1.0 / (GAUSS_TO_UG * KM_TO_CM);
+
     for (si, &label) in shell_labels.iter().enumerate() {
         let lo_i = (si * total) / n_shells;
         let hi_i = (((si + 1) * total) / n_shells).max(lo_i + 1).min(total);
@@ -2074,27 +2118,33 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
         if sl.is_empty() {
             continue;
         }
-        let thetas: Vec<f64> = sl
-            .iter()
-            .map(|&idx| synth.theta_b_deg[idx].to_radians())
-            .collect();
-        let dphi_rad = circular_angle_dispersion_rad(&thetas);
+        theta_buf.clear();
+        for &idx in sl {
+            theta_buf.push(synth.theta_b_deg[idx].to_radians());
+        }
+        let dphi_rad = circular_angle_dispersion_rad(&theta_buf);
+        let mid = sl.len() / 2;
 
-        let mut nh_v: Vec<f64> = sl.iter().map(|&idx| synth.mean_nh_cm3[idx]).collect();
-        nh_v.sort_by(|a, b| a.total_cmp(b));
-        let nh_med = nh_v[nh_v.len() / 2].max(1.0e-3);
+        // `all_idx` is already sorted by `mean_nh_cm3`, so median is O(1) directly!
+        let nh_med = synth.mean_nh_cm3[sl[mid]].max(1.0e-3);
 
-        let mut col_v: Vec<f64> = sl.iter().map(|&idx| synth.log10_nh_cm2[idx]).collect();
-        col_v.sort_by(|a, b| a.total_cmp(b));
-        let col_med = col_v[col_v.len() / 2];
+        val_buf.clear();
+        for &idx in sl {
+            val_buf.push(synth.log10_nh_cm2[idx]);
+        }
+        let col_med = *val_buf.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
 
-        let mut b3d_v: Vec<f64> = sl.iter().map(|&idx| synth.b_true_3d_ug[idx]).collect();
-        b3d_v.sort_by(|a, b| a.total_cmp(b));
-        let b3d_med = b3d_v[b3d_v.len() / 2].max(0.1);
+        val_buf.clear();
+        for &idx in sl {
+            val_buf.push(synth.b_true_3d_ug[idx]);
+        }
+        let b3d_med = (*val_buf.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1).max(0.1);
 
-        let mut bpos_v: Vec<f64> = sl.iter().map(|&idx| synth.b_true_pos_ug[idx]).collect();
-        bpos_v.sort_by(|a, b| a.total_cmp(b));
-        let bpos_med = bpos_v[bpos_v.len() / 2].max(0.1);
+        val_buf.clear();
+        for &idx in sl {
+            val_buf.push(synth.b_true_pos_ug[idx]);
+        }
+        let bpos_med = (*val_buf.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1).max(0.1);
 
         // Velocity dispersion scales gently with local density/Larson relation
         let shell_sigma_v = synth.sigma_v_kms * (0.85 + 0.06 * si as f64);
@@ -2102,8 +2152,8 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
         let b_st21 = st21_field_ug(nh_med, shell_sigma_v, dphi_rad);
 
         let rho = MU_H * M_P_G * nh_med;
-        let va_kms = (b3d_med / GAUSS_TO_UG) / (4.0 * PI * rho).sqrt() / KM_TO_CM;
-        let ma_est = ((3.0_f64).sqrt() * shell_sigma_v / va_kms.max(1.0e-3)).clamp(0.01, 50.0);
+        let va_kms = (b3d_med * inv_gauss_km) / (4.0 * PI * rho).sqrt();
+        let ma_est = (sqrt_3 * shell_sigma_v / va_kms.max(1.0e-3)).clamp(0.01, 50.0);
         // Critical mass-to-flux ratio: mu_Phi = 7.6e-21 * N(H2) / B[uG] (Crutcher 2004; N_H2 = 0.5 N_H)
         let mu_crit = (3.8e-21 * 10.0_f64.powf(col_med) / b3d_med.max(0.1)).clamp(0.001, 100.0);
 
@@ -2127,33 +2177,54 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
 
     // Global DCF / ST21 summary (median over upper 50% signal pixels)
     let sig_slice = &all_idx[total / 2..];
-    let g_thetas: Vec<f64> = sig_slice
-        .iter()
-        .map(|&idx| synth.theta_b_deg[idx].to_radians())
-        .collect();
-    let g_dphi = circular_angle_dispersion_rad(&g_thetas);
-    let mut g_nh: Vec<f64> = sig_slice.iter().map(|&idx| synth.mean_nh_cm3[idx]).collect();
-    g_nh.sort_by(|a, b| a.total_cmp(b));
-    let g_nh_med = g_nh.get(g_nh.len() / 2).copied().unwrap_or(100.0).max(1.0e-3);
+    theta_buf.clear();
+    for &idx in sig_slice {
+        theta_buf.push(synth.theta_b_deg[idx].to_radians());
+    }
+    let g_dphi = circular_angle_dispersion_rad(&theta_buf);
+    let g_mid = sig_slice.len() / 2;
+    let g_nh_med = sig_slice
+        .get(g_mid)
+        .map(|&idx| synth.mean_nh_cm3[idx])
+        .unwrap_or(100.0)
+        .max(1.0e-3);
 
-    let mut g_col: Vec<f64> = sig_slice.iter().map(|&idx| synth.log10_nh_cm2[idx]).collect();
-    g_col.sort_by(|a, b| a.total_cmp(b));
-    let g_col_med = g_col.get(g_col.len() / 2).copied().unwrap_or(21.7);
+    let g_col_med = if !sig_slice.is_empty() {
+        val_buf.clear();
+        for &idx in sig_slice {
+            val_buf.push(synth.log10_nh_cm2[idx]);
+        }
+        *val_buf.select_nth_unstable_by(g_mid, |a, b| a.total_cmp(b)).1
+    } else {
+        21.7
+    };
 
-    let mut g_b3d: Vec<f64> = sig_slice.iter().map(|&idx| synth.b_true_3d_ug[idx]).collect();
-    g_b3d.sort_by(|a, b| a.total_cmp(b));
-    let g_b3d_med = g_b3d.get(g_b3d.len() / 2).copied().unwrap_or(10.0).max(0.1);
+    let g_b3d_med = if !sig_slice.is_empty() {
+        val_buf.clear();
+        for &idx in sig_slice {
+            val_buf.push(synth.b_true_3d_ug[idx]);
+        }
+        (*val_buf.select_nth_unstable_by(g_mid, |a, b| a.total_cmp(b)).1).max(0.1)
+    } else {
+        10.0
+    };
 
-    let mut g_bpos: Vec<f64> = sig_slice.iter().map(|&idx| synth.b_true_pos_ug[idx]).collect();
-    g_bpos.sort_by(|a, b| a.total_cmp(b));
-    let g_bpos_med = g_bpos.get(g_bpos.len() / 2).copied().unwrap_or(8.0).max(0.1);
+    let g_bpos_med = if !sig_slice.is_empty() {
+        val_buf.clear();
+        for &idx in sig_slice {
+            val_buf.push(synth.b_true_pos_ug[idx]);
+        }
+        (*val_buf.select_nth_unstable_by(g_mid, |a, b| a.total_cmp(b)).1).max(0.1)
+    } else {
+        8.0
+    };
 
     let global_b_dcf_ug = dcf_field_ug(g_nh_med, synth.sigma_v_kms, g_dphi, DCF_Q_FACTOR);
     let global_b_st21_ug = st21_field_ug(g_nh_med, synth.sigma_v_kms, g_dphi);
     let g_rho = MU_H * M_P_G * g_nh_med;
-    let g_va_kms = (g_b3d_med / GAUSS_TO_UG) / (4.0 * PI * g_rho).sqrt() / KM_TO_CM;
+    let g_va_kms = (g_b3d_med * inv_gauss_km) / (4.0 * PI * g_rho).sqrt();
     let global_alfven_mach =
-        ((3.0_f64).sqrt() * synth.sigma_v_kms / g_va_kms.max(1.0e-3)).clamp(0.01, 50.0);
+        (sqrt_3 * synth.sigma_v_kms / g_va_kms.max(1.0e-3)).clamp(0.01, 50.0);
     let global_mass_to_flux_crit =
         (3.8e-21 * 10.0_f64.powf(g_col_med) / g_b3d_med.max(0.1)).clamp(0.001, 100.0);
 
@@ -2238,7 +2309,8 @@ pub fn get_dust_pol_benchmarks() -> DustPolBenchmarksBundle {
         let n = 10.0_f64.powf(log_n);
         let bmax = crutcher12_b_max_ug(n);
         // Critical mass-to-flux scaling B_crit ~ 10 uG * (n / 300)^(2/3)
-        let b_crit = 7.5 * (n / CRUTCHER12_N0_CM3).max(1.0e-4).powf(2.0 / 3.0);
+        let ratio_c = (n / CRUTCHER12_N0_CM3).max(1.0e-4).cbrt();
+        let b_crit = 7.5 * ratio_c * ratio_c;
         crutcher_envelope.push(CrutcherCurvePoint {
             log10_nh_cm3: log_n,
             b_max_ug: bmax,
@@ -3083,5 +3155,63 @@ mod tests {
         let min_v = lic_a.iter().copied().fold(f64::INFINITY, f64::min);
         let max_v = lic_a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         assert!(max_v - min_v > 0.5, "LIC contrast stretch should span [0, 1]");
+    }
+
+    #[test]
+    fn batch42_dust_pol_golden_parity() {
+        // 1. Exact Stokes LOS parity against direct uncancelled formula
+        let samples = vec![
+            LosDustSample { nh_cm3: 420.0, td_k: 18.5, bu_ug: 14.0, bv_ug: -9.5, blos_ug: 6.2, dl_cm: 1.5e17 },
+            LosDustSample { nh_cm3: 1850.0, td_k: 14.2, bu_ug: -5.3, bv_ug: 22.1, blos_ug: -11.4, dl_cm: 1.5e17 },
+            LosDustSample { nh_cm3: 85.0, td_k: 24.0, bu_ug: 4.1, bv_ug: 3.7, blos_ug: 2.0, dl_cm: 1.5e17 },
+        ];
+        let nu_hz = 353.0e9;
+        let out = integrate_stokes_los(&samples, nu_hz, 0.15, 0.52, 10.0_f64.powf(21.7));
+        let nh_col: f64 = samples.iter().map(|s| s.nh_cm3 * s.dl_cm).sum();
+        let p_eff = rat_alignment_efficiency(0.15, nh_col, 10.0_f64.powf(21.7), 0.52);
+        let kappa_mu_mp = dust_opacity_cgs(nu_hz) * MU_H * M_P_G;
+        let (mut ref_i, mut ref_q, mut ref_u) = (0.0, 0.0, 0.0);
+        for s in &samples {
+            let d_i = kappa_mu_mp * s.nh_cm3 * planck_b_nu_cgs(nu_hz, s.td_k) * s.dl_cm;
+            let b_pos_sq = s.bu_ug * s.bu_ug + s.bv_ug * s.bv_ug;
+            let b_tot_sq = b_pos_sq + s.blos_ug * s.blos_ug;
+            let sin2_g = b_pos_sq / b_tot_sq;
+            let cos2_tb = (s.bu_ug * s.bu_ug - s.bv_ug * s.bv_ug) / b_pos_sq;
+            let sin2_tb = (2.0 * s.bu_ug * s.bv_ug) / b_pos_sq;
+            ref_i += d_i;
+            ref_q += p_eff * d_i * (-cos2_tb) * sin2_g;
+            ref_u += p_eff * d_i * (-sin2_tb) * sin2_g;
+        }
+        ref_i *= CGS_TO_MJY_SR;
+        ref_q *= CGS_TO_MJY_SR;
+        ref_u *= CGS_TO_MJY_SR;
+        assert!((out.stokes_i_mjy_sr - ref_i).abs() <= 1e-12 * ref_i.abs().max(1.0));
+        assert!((out.stokes_q_mjy_sr - ref_q).abs() <= 1e-12 * ref_q.abs().max(1.0));
+        assert!((out.stokes_u_mjy_sr - ref_u).abs() <= 1e-12 * ref_u.abs().max(1.0));
+
+        // 2. Crutcher B_crit cbrt^2 parity vs powf(2/3)
+        let bench = get_dust_pol_benchmarks();
+        for pt in &bench.crutcher_envelope {
+            let n = 10.0_f64.powf(pt.log10_nh_cm3);
+            let ref_crit = (7.5 * (n / CRUTCHER12_N0_CM3).max(1.0e-4).powf(2.0 / 3.0)).max(0.5);
+            assert!(
+                (pt.b_crit_flux_ug - ref_crit).abs() <= 1e-12 * ref_crit.abs().max(1.0),
+                "b_crit mismatch at log_n={}: got {}, ref {}",
+                pt.log10_nh_cm3,
+                pt.b_crit_flux_ug,
+                ref_crit
+            );
+        }
+
+        // 3. Full synthesize + HRO/DCF determinism and finiteness across Fire2SpiralHawc
+        let mut req = DustPolRequest::from_preset(DustPolPreset::Fire2SpiralHawc);
+        req.map_size = 32;
+        req.los_steps = 16;
+        let synth = synthesize_dust_polarization(None, &req);
+        let hro = compute_hro_and_dcf(&synth);
+        assert_eq!(hro.hro_bins.len(), 10);
+        assert_eq!(hro.dcf_shells.len(), 6);
+        assert!(hro.global_b_dcf_ug.is_finite() && hro.global_b_dcf_ug > 0.0);
+        assert!(hro.global_b_st21_ug.is_finite() && hro.global_b_st21_ug > 0.0);
     }
 }

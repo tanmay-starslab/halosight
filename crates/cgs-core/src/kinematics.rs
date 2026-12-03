@@ -1218,9 +1218,8 @@ pub fn curve_of_growth_ew_ma(
         return 0.0;
     }
 
-    let inv_sqrt_pi = 1.0 / PI.sqrt();
     // Characteristic Lorentzian wing radius u_d where tau(u_d) ~ (u_d / u)^2 = 1
-    let u_d_sq = tau_0 * a_damp * inv_sqrt_pi;
+    let u_d_sq = tau_0 * a_damp * INV_SQRT_PI;
     let u_d = u_d_sq.max(0.0).sqrt();
 
     // Gaussian saturation shoulder u_gauss = sqrt(ln(tau_0)) for tau_0 > 1
@@ -1262,13 +1261,19 @@ pub fn curve_of_growth_ew_ma(
     if t1 > t0 {
         let wing_dt = (t1 - t0) / (WING_PANELS as f64);
         let half_wing = 0.5 * wing_dt;
+        let wing_step = wing_dt.exp();
+        let mut node_exp = [0.0_f64; 8];
+        for (slot, &node) in node_exp.iter_mut().zip(GL8_NODES.iter()) {
+            *slot = (half_wing * (1.0 + node)).exp();
+        }
         let mut wing_sum = 0.0_f64;
-        for p in 0..WING_PANELS {
-            let mid = t0 + (p as f64) * wing_dt + half_wing;
-            for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-                let u = (mid + half_wing * node).exp();
+        let mut u_panel = u_core;
+        for _ in 0..WING_PANELS {
+            for (&ne, &weight) in node_exp.iter().zip(GL8_WEIGHTS.iter()) {
+                let u = u_panel * ne;
                 wing_sum += weight * u * absorb_at(u);
             }
+            u_panel *= wing_step;
         }
         half_integral += half_wing * wing_sum;
     }
@@ -4444,5 +4449,99 @@ mod tests {
         assert!(tex.ends_with("\\end{deluxetable}"));
         assert!(csv.starts_with("halo,ion,log_n_threshold,"));
         assert!(csv.ends_with('\n'));
+    }
+
+    #[test]
+    fn golden_parity_cog_wing_quadrature_and_velocity_xcorr() {
+        // 1. Verify damped Lyman-alpha CoG (logN = 20.5, b = 25 km/s) against direct exp(mid + half*node)
+        let log_n = 20.5;
+        let b_kms = 25.0;
+        let lambda0_a = 1215.6701;
+        let f_osc = 0.4164;
+        let gamma_s = 6.265e8;
+        let got = curve_of_growth_ew_ma(log_n, b_kms, lambda0_a, f_osc, gamma_s);
+
+        let n_col = 10.0_f64.powf(log_n);
+        let lambda_cm = lambda0_a * 1e-8;
+        let b_cms = b_kms * 1e5;
+        let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+        let tau_0 = (SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_col) / b_cms;
+        let u_d_sq = tau_0 * a_damp / PI.sqrt();
+        let u_d = u_d_sq.sqrt();
+        let u_core = (tau_0.ln().sqrt() + 6.0).max(10.0);
+        let u_max = 25.0_f64.max((200.0 * u_d).max(200.0 * a_damp)).max(2.0 * u_core);
+        let abs_ref = |u: f64| -> f64 {
+            let tau = tau_0 * voigt_h_exact(a_damp, u);
+            if tau <= 0.0 { 0.0 } else if tau >= 700.0 { 1.0 } else { -((-tau).exp_m1()) }
+        };
+        let mut half_int = 0.0;
+        let core_du = u_core / 16.0;
+        for p in 0..16 {
+            let mid = (p as f64) * core_du + 0.5 * core_du;
+            let mut s = 0.0;
+            for (&node, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
+                s += w * abs_ref(mid + 0.5 * core_du * node);
+            }
+            half_int += 0.5 * core_du * s;
+        }
+        let t0 = u_core.ln();
+        let t1 = u_max.ln();
+        let wing_dt = (t1 - t0) / 16.0;
+        for p in 0..16 {
+            let mid = t0 + (p as f64) * wing_dt + 0.5 * wing_dt;
+            let mut s = 0.0;
+            for (&node, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
+                let u = (mid + 0.5 * wing_dt * node).exp();
+                s += w * u * abs_ref(u);
+            }
+            half_int += 0.5 * wing_dt * s;
+        }
+        let tau_edge = u_d_sq / (u_max * u_max);
+        half_int += (u_d_sq / u_max) * (1.0 - tau_edge / 6.0).max(0.0);
+        let expected = 1000.0 * (lambda0_a / C_KMS) * (2.0 * b_kms * half_int);
+        let rel = (got - expected).abs() / expected.abs().max(1e-12);
+        assert!(rel <= 1e-12, "CoG DLA wing parity mismatch: got={got}, expected={expected}, rel={rel}");
+
+        // 2. Verify prefix-sum velocity_xcorr matches naive two-pass Pearson correlation at every lag
+        let vel: Vec<f64> = (-100..=100).map(|i| i as f64 * 2.0).collect();
+        let fa: Vec<f64> = vel.iter().map(|&v| 1.0 - 0.8 * (-(v / 22.0).powi(2)).exp()).collect();
+        let fb: Vec<f64> = vel
+            .iter()
+            .map(|&v| 1.0 - 0.75 * (-((v - 18.0) / 22.0).powi(2)).exp())
+            .collect();
+        let xcorr = compute_velocity_xcorr(&vel, &fa, &fb, 80.0);
+        assert!((xcorr.dv_peak_kms - 18.0).abs() < 0.05);
+        assert!(xcorr.r_max > 0.999);
+
+        let da: Vec<f64> = fa.iter().map(|&f| (1.0 - f).max(0.0)).collect();
+        let db: Vec<f64> = fb.iter().map(|&f| (1.0 - f).max(0.0)).collect();
+        let n = vel.len();
+        let max_lag_pix = 40_isize;
+        for (idx, k) in (-max_lag_pix..=max_lag_pix).enumerate() {
+            let (sa, sb, len) = if k >= 0 {
+                (0usize, k as usize, n - k as usize)
+            } else {
+                ((-k) as usize, 0usize, n - (-k) as usize)
+            };
+            let ma: f64 = da[sa..sa + len].iter().sum::<f64>() / (len as f64);
+            let mb: f64 = db[sb..sb + len].iter().sum::<f64>() / (len as f64);
+            let mut num = 0.0;
+            let mut va = 0.0;
+            let mut vb = 0.0;
+            for j in 0..len {
+                let xa = da[sa + j] - ma;
+                let xb = db[sb + j] - mb;
+                num += xa * xb;
+                va += xa * xa;
+                vb += xb * xb;
+            }
+            let r_ref = (num / (va * vb).sqrt()).clamp(-1.0, 1.0);
+            let diff = (xcorr.xi[idx] - r_ref).abs();
+            assert!(
+                diff <= 1e-12,
+                "xcorr xi parity mismatch at lag k={k}: got={}, ref={r_ref}, diff={diff}",
+                xcorr.xi[idx]
+            );
+        }
     }
 }

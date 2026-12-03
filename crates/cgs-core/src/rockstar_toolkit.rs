@@ -688,6 +688,10 @@ fn generate_nbody_cloud(
     // 1. Primary NFW host halo with coherent rotation tuned to target_spin (Bullock 2001)
     // Tangential streaming velocity v_rot ~ 2.4 * lambda_B * V_vir gives lambda_B close to target.
     let v_rot_amp = (2.45 * req.target_spin * v_vir).min(0.45 * v_vir);
+    let inv_r_vir = 1.0 / r_vir;
+    let c_host_over_rvir = c_host * inv_r_vir;
+    let inv_nfw_host = 1.0 / nfw_f(c_host);
+    let r_min_host = 0.01 * r_vir;
     for _ in 0..n_host {
         let r = sample_nfw_radius(&mut rng, r_vir, c_host);
         let dir = rng.unit_vec();
@@ -695,16 +699,17 @@ fn generate_nbody_cloud(
         let pos = [r * dir[0], r * dir[1] * 0.90, r * dir[2] * 0.80];
 
         // Local 1D velocity dispersion from NFW Jeans approximation: sigma_1d(r) ~ 0.65 * V_circ(r)
-        let x = (r / r_vir) * c_host;
-        let m_enc = m_host * (nfw_f(x) / nfw_f(c_host)).clamp(0.005, 1.0);
-        let v_circ = (G_ASTRO * m_enc / r.max(0.01 * r_vir)).sqrt();
+        let x = r * c_host_over_rvir;
+        let m_enc = m_host * (nfw_f(x) * inv_nfw_host).clamp(0.005, 1.0);
+        let v_circ = (G_ASTRO * m_enc / r.max(r_min_host)).sqrt();
         let sigma_1d = 0.56 * v_circ;
 
         // Tangential rotation about z-axis
         let r_xy = (pos[0] * pos[0] + pos[1] * pos[1]).sqrt().max(1e-6);
-        let v_rot = v_rot_amp * (r_xy / r_vir).sqrt().clamp(0.15, 1.15);
-        let vx = -v_rot * (pos[1] / r_xy) + sigma_1d * rng.normal();
-        let vy = v_rot * (pos[0] / r_xy) + sigma_1d * rng.normal();
+        let inv_r_xy = 1.0 / r_xy;
+        let v_rot = v_rot_amp * (r_xy * inv_r_vir).sqrt().clamp(0.15, 1.15);
+        let vx = -v_rot * (pos[1] * inv_r_xy) + sigma_1d * rng.normal();
+        let vy = v_rot * (pos[0] * inv_r_xy) + sigma_1d * rng.normal();
         let vz = sigma_1d * rng.normal();
         particles.push(Particle {
             pos,
@@ -718,6 +723,9 @@ fn generate_nbody_cloud(
         let m_comp = m_part * n_merger as f64;
         let r_comp = radius_from_overdensity(m_comp, delta_vir, rho_crit);
         let c_comp = (c_host * 1.05).clamp(3.0, 20.0);
+        let c_comp_over_r = c_comp / r_comp;
+        let inv_nfw_comp = 1.0 / nfw_f(c_comp);
+        let r_min_comp = 0.01 * r_comp;
         // Place at ~0.48 R_vir so 3D FOF bridges it with the host while 6D phase-space cleanly splits it
         let center = [0.42 * r_vir, 0.22 * r_vir, -0.10 * r_vir];
         let v_bulk = [-1.15 * v_vir, 0.85 * v_vir, 0.45 * v_vir];
@@ -729,9 +737,9 @@ fn generate_nbody_cloud(
                 center[1] + r * dir[1],
                 center[2] + r * dir[2],
             ];
-            let x = (r / r_comp) * c_comp;
-            let m_enc = m_comp * (nfw_f(x) / nfw_f(c_comp)).clamp(0.01, 1.0);
-            let sigma_1d = 0.42 * (G_ASTRO * m_enc / r.max(0.01 * r_comp)).sqrt();
+            let x = r * c_comp_over_r;
+            let m_enc = m_comp * (nfw_f(x) * inv_nfw_comp).clamp(0.01, 1.0);
+            let sigma_1d = 0.42 * (G_ASTRO * m_enc / r.max(r_min_comp)).sqrt();
             let vel = [
                 v_bulk[0] + sigma_1d * rng.normal(),
                 v_bulk[1] + sigma_1d * rng.normal(),
@@ -783,6 +791,9 @@ fn generate_nbody_cloud(
 
         // Tidal truncation radius ~ 0.55 R_sub
         let r_trunc = 0.55 * r_sub;
+        let c_sub_over_r = c_sub / r_sub;
+        let inv_nfw_sub = 1.0 / nfw_f(c_sub);
+        let r_min_sub = 0.01 * r_sub;
         for _ in 0..n_p {
             let r = sample_nfw_radius(&mut rng, r_trunc, c_sub);
             let u = rng.unit_vec();
@@ -791,9 +802,9 @@ fn generate_nbody_cloud(
                 center[1] + r * u[1],
                 center[2] + r * u[2],
             ];
-            let x = (r / r_sub) * c_sub;
-            let m_enc = m_sub * (nfw_f(x) / nfw_f(c_sub)).clamp(0.02, 1.0);
-            let sigma_1d = 0.36 * (G_ASTRO * m_enc / r.max(0.01 * r_sub)).sqrt();
+            let x = r * c_sub_over_r;
+            let m_enc = m_sub * (nfw_f(x) * inv_nfw_sub).clamp(0.02, 1.0);
+            let sigma_1d = 0.36 * (G_ASTRO * m_enc / r.max(r_min_sub)).sqrt();
             let vel = [
                 v_bulk[0] + sigma_1d * rng.normal(),
                 v_bulk[1] + sigma_1d * rng.normal(),
@@ -1098,18 +1109,34 @@ fn rockstar_6d_subgroups(
 
     let mut raw_subs: std::collections::BTreeMap<usize, Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (a, &p_idx) in group.iter().enumerate() {
-        raw_subs.entry(uf.find(a)).or_default().push(p_idx);
+    for a in 0..m {
+        raw_subs.entry(uf.find(a)).or_default().push(a);
     }
 
-    let mut seeds: Vec<Vec<usize>> = raw_subs
+    let mut seed_locals: Vec<Vec<usize>> = raw_subs
         .into_values()
         .filter(|s| s.len() >= min_size)
         .collect();
-    if seeds.is_empty() {
+    if seed_locals.is_empty() {
         return vec![group.to_vec()];
     }
-    seeds.sort_by_key(|a| (std::cmp::Reverse(a.len()), a.first().copied().unwrap_or(usize::MAX)));
+    seed_locals.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(a.len()),
+            a.first().map(|&loc| group[loc]).unwrap_or(usize::MAX),
+        )
+    });
+
+    let mut in_seed = vec![false; m];
+    let mut seeds: Vec<Vec<usize>> = Vec::with_capacity(seed_locals.len());
+    for sl in &seed_locals {
+        let mut g_ids = Vec::with_capacity(sl.len());
+        for &loc in sl {
+            in_seed[loc] = true;
+            g_ids.push(group[loc]);
+        }
+        seeds.push(g_ids);
+    }
 
     // Compute 6D seed centers & dispersions, then assign unlinked group particles to nearest seed
     struct SeedCenter {
@@ -1121,18 +1148,21 @@ fn rockstar_6d_subgroups(
     let seed_centers: Vec<SeedCenter> = seeds
         .iter()
         .map(|s| {
-            let n = s.len() as f64;
+            let inv_n = 1.0 / (s.len() as f64);
             let mut pos = [0.0; 3];
             let mut vel = [0.0; 3];
             for &idx in s {
-                for k in 0..3 {
-                    pos[k] += particles[idx].pos[k];
-                    vel[k] += particles[idx].vel[k];
-                }
+                let p = &particles[idx];
+                pos[0] += p.pos[0];
+                pos[1] += p.pos[1];
+                pos[2] += p.pos[2];
+                vel[0] += p.vel[0];
+                vel[1] += p.vel[1];
+                vel[2] += p.vel[2];
             }
             for k in 0..3 {
-                pos[k] /= n;
-                vel[k] /= n;
+                pos[k] *= inv_n;
+                vel[k] *= inv_n;
             }
             let (sx, sv) = group_dispersions(particles, s);
             SeedCenter {
@@ -1144,28 +1174,22 @@ fn rockstar_6d_subgroups(
         })
         .collect();
 
-    let mut in_seed = std::collections::HashSet::with_capacity(m);
-    for s in &seeds {
-        for &idx in s {
-            in_seed.insert(idx);
-        }
-    }
-
-    for &idx in group {
-        if in_seed.contains(&idx) {
+    for (a, &idx) in group.iter().enumerate() {
+        if in_seed[a] {
             continue;
         }
         let p = &particles[idx];
         let mut best_s = 0usize;
         let mut best_d2 = f64::INFINITY;
         for (si, sc) in seed_centers.iter().enumerate() {
-            let dx2 = (p.pos[0] - sc.pos[0]).powi(2)
-                + (p.pos[1] - sc.pos[1]).powi(2)
-                + (p.pos[2] - sc.pos[2]).powi(2);
-            let dv2 = (p.vel[0] - sc.vel[0]).powi(2)
-                + (p.vel[1] - sc.vel[1]).powi(2)
-                + (p.vel[2] - sc.vel[2]).powi(2);
-            let d2 = dx2 * sc.inv_sx2 + dv2 * sc.inv_sv2;
+            let dx0 = p.pos[0] - sc.pos[0];
+            let dx1 = p.pos[1] - sc.pos[1];
+            let dx2 = p.pos[2] - sc.pos[2];
+            let dv0 = p.vel[0] - sc.vel[0];
+            let dv1 = p.vel[1] - sc.vel[1];
+            let dv2 = p.vel[2] - sc.vel[2];
+            let d2 = (dx0 * dx0 + dx1 * dx1 + dx2 * dx2) * sc.inv_sx2
+                + (dv0 * dv0 + dv1 * dv1 + dv2 * dv2) * sc.inv_sv2;
             if d2 < best_d2 {
                 best_d2 = d2;
                 best_s = si;
@@ -1193,60 +1217,65 @@ fn unbind_and_measure_halo(
 
     let initial_count = indices.len();
     let mut current: Vec<usize> = indices.to_vec();
+    let mut next: Vec<usize> = Vec::with_capacity(initial_count);
+    let mut rad_list: Vec<(usize, f64)> = Vec::with_capacity(initial_count);
+    let mut ext_pot: Vec<f64> = Vec::with_capacity(initial_count);
+    let clamped_unbound = unbound_threshold.clamp(0.1, 0.9);
+    let inv_initial = 1.0 / (initial_count as f64);
 
     // Two unbinding passes using exact spherical monopole potential U(r) = -G M(<r)/r - G int_r^inf dM/r'
     for _pass in 0..2 {
         if current.len() < min_size {
             return None;
         }
-        let n = current.len() as f64;
+        let inv_n = 1.0 / (current.len() as f64);
         let mut cx = [0.0; 3];
         let mut cv = [0.0; 3];
         for &idx in &current {
-            for k in 0..3 {
-                cx[k] += particles[idx].pos[k];
-                cv[k] += particles[idx].vel[k];
-            }
+            let p = &particles[idx];
+            cx[0] += p.pos[0];
+            cx[1] += p.pos[1];
+            cx[2] += p.pos[2];
+            cv[0] += p.vel[0];
+            cv[1] += p.vel[1];
+            cv[2] += p.vel[2];
         }
         for k in 0..3 {
-            cx[k] /= n;
-            cv[k] /= n;
+            cx[k] *= inv_n;
+            cv[k] *= inv_n;
         }
 
-        // Sort particles by radius from center
-        let mut rad_list: Vec<(usize, f64)> = current
-            .iter()
-            .map(|&idx| {
-                let p = &particles[idx];
-                let r = ((p.pos[0] - cx[0]).powi(2)
-                    + (p.pos[1] - cx[1]).powi(2)
-                    + (p.pos[2] - cx[2]).powi(2))
-                .sqrt()
-                .max(1e-3);
-                (idx, r)
-            })
-            .collect();
+        // Sort particles by radius from center (reusing scratch buffer)
+        rad_list.clear();
+        for &idx in &current {
+            let p = &particles[idx];
+            let dx = p.pos[0] - cx[0];
+            let dy = p.pos[1] - cx[1];
+            let dz = p.pos[2] - cx[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+            rad_list.push((idx, r));
+        }
         rad_list.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         // Exterior shell contribution suffix sum: sum_{j > i} m_j / r_j
         let k_len = rad_list.len();
-        let mut ext_pot = vec![0.0; k_len];
+        ext_pot.resize(k_len, 0.0);
         let mut acc_ext = 0.0;
         for i in (0..k_len).rev() {
             ext_pot[i] = acc_ext;
             acc_ext += particles[rad_list[i].0].mass / rad_list[i].1;
         }
 
-        let mut next = Vec::with_capacity(k_len);
+        next.clear();
         let mut m_enc = 0.0;
         for (i, &(idx, r)) in rad_list.iter().enumerate() {
             let p = &particles[idx];
             m_enc += p.mass;
             let u_i = -G_ASTRO * (m_enc / r + ext_pot[i]);
-            let dv2 = (p.vel[0] - cv[0]).powi(2)
-                + (p.vel[1] - cv[1]).powi(2)
-                + (p.vel[2] - cv[2]).powi(2);
-            let t_i = 0.5 * dv2;
+            let dvx = p.vel[0] - cv[0];
+            let dvy = p.vel[1] - cv[1];
+            let dvz = p.vel[2] - cv[2];
+            let t_i = 0.5 * (dvx * dvx + dvy * dvy + dvz * dvz);
             // Keep if gravitationally bound (T_i + U_i <= 0)
             if t_i + u_i <= 0.0 {
                 next.push(idx);
@@ -1254,11 +1283,11 @@ fn unbind_and_measure_halo(
         }
 
         // ROCKSTAR threshold: discard halo if bound fraction < unbound_threshold
-        let bound_frac = next.len() as f64 / initial_count as f64;
-        if bound_frac < unbound_threshold.clamp(0.1, 0.9) || next.len() < min_size {
+        let bound_frac = next.len() as f64 * inv_initial;
+        if bound_frac < clamped_unbound || next.len() < min_size {
             return None;
         }
-        current = next;
+        std::mem::swap(&mut current, &mut next);
     }
 
     // Final center of mass & bulk velocity of bound particles
@@ -1268,33 +1297,34 @@ fn unbind_and_measure_halo(
     for &idx in &current {
         let p = &particles[idx];
         m_tot += p.mass;
-        for k in 0..3 {
-            cx[k] += p.mass * p.pos[k];
-            cv[k] += p.mass * p.vel[k];
-        }
+        cx[0] += p.mass * p.pos[0];
+        cx[1] += p.mass * p.pos[1];
+        cx[2] += p.mass * p.pos[2];
+        cv[0] += p.mass * p.vel[0];
+        cv[1] += p.mass * p.vel[1];
+        cv[2] += p.mass * p.vel[2];
     }
     if m_tot <= 0.0 {
         return None;
     }
+    let inv_m_tot = 1.0 / m_tot;
     for k in 0..3 {
-        cx[k] /= m_tot;
-        cv[k] /= m_tot;
+        cx[k] *= inv_m_tot;
+        cv[k] *= inv_m_tot;
     }
 
-    // Sort bound particles by radius to measure spherical overdensities & V_max
-    let mut rad_sorted: Vec<(usize, f64)> = current
-        .iter()
-        .map(|&idx| {
-            let p = &particles[idx];
-            let r = ((p.pos[0] - cx[0]).powi(2)
-                + (p.pos[1] - cx[1]).powi(2)
-                + (p.pos[2] - cx[2]).powi(2))
-            .sqrt()
-            .max(1e-3);
-            (idx, r)
-        })
-        .collect();
-    rad_sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Sort bound particles by radius to measure spherical overdensities & V_max (reusing rad_list)
+    rad_list.clear();
+    for &idx in &current {
+        let p = &particles[idx];
+        let dx = p.pos[0] - cx[0];
+        let dy = p.pos[1] - cx[1];
+        let dz = p.pos[2] - cx[2];
+        let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+        rad_list.push((idx, r));
+    }
+    rad_list.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let rad_sorted = &rad_list;
 
     // Measure spherical overdensity crossings (Delta_vir, 200c, 500c) and V_max
     let mut m_vir = m_tot;
@@ -1311,11 +1341,12 @@ fn unbind_and_measure_halo(
     let mut found_200 = false;
     let mut found_500 = false;
 
+    let inv_rho_crit = 1.0 / rho_crit.max(1e-12);
+    let four_thirds_pi = (4.0 / 3.0) * std::f64::consts::PI;
     for (i, &(idx, r)) in rad_sorted.iter().enumerate() {
         m_enc += particles[idx].mass;
-        let vol = (4.0 / 3.0) * std::f64::consts::PI * r * r * r;
-        let mean_rho = m_enc / vol.max(1e-12);
-        let overdensity = mean_rho / rho_crit.max(1e-12);
+        let vol = four_thirds_pi * r * r * r;
+        let overdensity = (m_enc / vol.max(1e-12)) * inv_rho_crit;
 
         if overdensity >= delta_vir {
             m_vir = m_enc;
@@ -1371,13 +1402,14 @@ fn unbind_and_measure_halo(
     let mut total_u = 0.0;
     let mut v2_sum = 0.0;
     let k_len = rad_sorted.len();
-    let mut ext_pot = vec![0.0; k_len];
+    ext_pot.resize(k_len, 0.0);
     let mut acc_ext = 0.0;
     for i in (0..k_len).rev() {
         ext_pot[i] = acc_ext;
         acc_ext += particles[rad_sorted[i].0].mass / rad_sorted[i].1;
     }
 
+    let neg_half_g = -0.5 * G_ASTRO;
     let mut m_cum = 0.0;
     for (i, &(idx, r)) in rad_sorted.iter().enumerate() {
         let p = &particles[idx];
@@ -1395,15 +1427,16 @@ fn unbind_and_measure_halo(
         v2_sum += dv2;
         total_t += 0.5 * p.mass * dv2;
         m_cum += p.mass;
-        total_u += -0.5 * G_ASTRO * p.mass * (m_cum / r + ext_pot[i]);
+        total_u += neg_half_g * p.mass * (m_cum / r + ext_pot[i]);
     }
 
     let j_mag = (j_vec[0] * j_vec[0] + j_vec[1] * j_vec[1] + j_vec[2] * j_vec[2]).sqrt();
     let spin_bullock =
         (j_mag / (std::f64::consts::SQRT_2 * m_vir * v_vir * r_vir).max(1e-12)).clamp(0.001, 0.35);
     let total_e = (total_t + total_u).abs().max(1e-12);
+    let m_vir_25 = m_vir * m_vir * m_vir.sqrt();
     let spin_peebles =
-        (j_mag * total_e.sqrt() / (G_ASTRO * m_vir.powf(2.5)).max(1e-12)).clamp(0.001, 0.35);
+        (j_mag * total_e.sqrt() / (G_ASTRO * m_vir_25).max(1e-12)).clamp(0.001, 0.35);
     let virial_ratio = (2.0 * total_t / total_u.abs().max(1e-12)).clamp(0.2, 2.5);
     let v_rms_kms = (v2_sum / k_len.max(1) as f64).sqrt();
     let bound_fraction = (current.len() as f64 / initial_count.max(1) as f64).clamp(0.0, 1.0);
@@ -1584,6 +1617,9 @@ fn build_consistent_trees_mah(
     }
 
     let mut log_m_peak = log_m0;
+    let mut prev_t_lb = 0.0_f64;
+    let mut prev_m_vir = 0.0_f64;
+    let one_plus_z0 = 1.0 + z_0;
     for i in 0..n_snap {
         let z = zs[i];
         let a = scales[i];
@@ -1596,19 +1632,21 @@ fn build_consistent_trees_mah(
         let dv = bryan_norman_delta_vir(z, req.omega_m, req.omega_l);
         let r_vir = radius_from_overdensity(m_vir, dv, rc);
         let v_vir = (G_ASTRO * m_vir / r_vir.max(1e-3)).sqrt();
-        let c_z = (host.c_vir * ((1.0 + z_0) / (1.0 + z)).powf(0.75)).clamp(2.5, 25.0);
+        let z_ratio_sqrt = (one_plus_z0 / (1.0 + z)).sqrt();
+        let c_z = (host.c_vir * (z_ratio_sqrt * z_ratio_sqrt.sqrt())).clamp(2.5, 25.0);
         let v_max = v_vir * (0.216 * c_z / nfw_f(c_z)).sqrt().max(1.0);
         let t_lb = lookback_time_gyr(z_0, z, req.h0, req.omega_m, req.omega_l);
 
-        // Instantaneous accretion rate dM/dt [M_sun / yr]
+        // Instantaneous accretion rate dM/dt [M_sun / yr] (reuses cached prev_t_lb & prev_m_vir)
         let mdot = if i > 0 {
-            let t_prev = lookback_time_gyr(z_0, zs[i - 1], req.h0, req.omega_m, req.omega_l);
-            let dt_yr = ((t_prev - t_lb).abs() * 1e9).max(1e6);
-            let dm = m_vir - 10f64.powf(raw_log_m[i - 1]);
+            let dt_yr = ((prev_t_lb - t_lb).abs() * 1e9).max(1e6);
+            let dm = m_vir - prev_m_vir;
             (dm / dt_yr).max(0.0)
         } else {
             0.0
         };
+        prev_t_lb = t_lb;
+        prev_m_vir = m_vir;
 
         // Spin jumps modestly during major mergers (Vitvitska et al. 2002)
         let spin_z = (host.spin_bullock
@@ -2560,5 +2598,41 @@ mod tests {
         brute.sort_by_key(|a| (std::cmp::Reverse(a.len()), a.first().copied().unwrap_or(usize::MAX)));
 
         assert_eq!(fast, brute, "flat intrusive spatial hash 3D FOF must match brute-force exactly");
+    }
+
+    #[test]
+    fn batch42_rockstar_golden_parity() {
+        // 1. Verify m^2.5 = m^2 * sqrt(m) and (r)^0.75 = sqrt(r)*sqrt(sqrt(r)) parity <= 1e-12
+        for m in [1.0e10_f64, 1.4e12, 8.5e14] {
+            let fast = m * m * m.sqrt();
+            let exact = m.powf(2.5);
+            assert!((fast - exact).abs() <= 1e-12 * exact.abs());
+        }
+        for r in [0.15_f64, 0.5, 1.0, 2.5] {
+            let s = r.sqrt();
+            let fast = s * s.sqrt();
+            let exact = r.powf(0.75);
+            assert!((fast - exact).abs() <= 1e-12 * exact.abs());
+        }
+
+        // 2. Verify full ROCKSTAR 6D phase-space + unbinding + Consistent-Trees MAH determinism & parity
+        let req = RockstarToolkitRequest {
+            n_particles: 900,
+            n_subhalos: 6,
+            include_major_merger: true,
+            mah_snapshots: 20,
+            seed: 2026,
+            ..Default::default()
+        };
+        let r1 = run_rockstar_toolkit(&req);
+        let r2 = run_rockstar_toolkit(&req);
+        assert_eq!(r1.halos.len(), r2.halos.len());
+        assert!(!r1.halos.is_empty());
+        assert!((r1.halos[0].m_vir_msun - r2.halos[0].m_vir_msun).abs() <= 1e-12 * r1.halos[0].m_vir_msun);
+        assert!((r1.halos[0].spin_peebles - r2.halos[0].spin_peebles).abs() <= 1e-12);
+        assert_eq!(r1.mah_track.len(), 20);
+        for (a, b) in r1.mah_track.iter().zip(r2.mah_track.iter()) {
+            assert!((a.accretion_rate_msun_yr - b.accretion_rate_msun_yr).abs() <= 1e-12 * a.accretion_rate_msun_yr.abs().max(1.0));
+        }
     }
 }
