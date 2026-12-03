@@ -14,16 +14,12 @@ import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
 import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
-import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
-import { ExplorerHud } from './components/ExplorerHud';
-import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
 import { mountIconSprite } from './components/IconSprite';
 import type { LabsHubActions, LabsHubModalOptions } from './data/labsHubCatalog';
 import type { MacroPreviewTabId, MacroReplayStepResult } from './components/MacroRecorderModal';
-import { PerfHud } from './components/PerfHud';
-import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
+import type { ProjectBundleTabId } from './components/ProjectBundleModal';
 import type { RoiBoxPayload } from './components/RoiBundlePanel';
 import type { ScaleLadderLabAction } from './components/ScaleLadderModal';
 import { ScaleRail } from './components/ScaleRail';
@@ -46,13 +42,10 @@ import {
 } from './components/Viewport3D';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import {
-  APP_VERSION,
   CATALOG_OBJECTS,
-  EMISSION_LINE_MAP,
   ensureFullCatalogLoaded,
   resolveActiveFieldWindow,
 } from './data/catalog';
-import { completePendingOpenRouterOAuth } from './lib/aiAuth';
 import {
   basenameOf,
   extractNativePathFromDrop,
@@ -71,22 +64,11 @@ import {
   hasModalRelevantMutation,
   isCgmShortcutWorkspace,
   isTrustedViewportKeydownMessage,
-  sanitizeLayersImport,
-  sanitizeProjectBundleRay,
-  sanitizeSessionRenderState,
-  sanitizeSpectraControlsImport,
-  sanitizeTransferImport,
   shouldAllowKeyInToolkitPopout,
   VALID_COLORMAPS,
   VALID_FIELD_IDS,
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
-import {
-  applyWorkspaceSession,
-  captureWorkspaceSession,
-  type WorkspaceSessionBundleV1,
-  type WorkspaceSessionRestoreSummary,
-} from './lib/workspaceSession';
 import {
   buildMainWindowUrl,
   isPopoutSearch,
@@ -94,7 +76,6 @@ import {
   workspaceRouter,
 } from './state/workspaceRouter';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
-import { mapIonToStoreField } from './lib/fitsWorkspaceSync';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
   formatObservatoryWindow,
@@ -103,7 +84,6 @@ import {
   setObservatoryPreset,
 } from './lib/observatories';
 import {
-  clearPinnedRef,
   cycleCompareMode,
   getCompareMode,
   getPinnedRef,
@@ -138,11 +118,9 @@ import type {
   CosmicObject,
   EmissionLineId,
   FieldId,
-  LayoutMode,
   ScaleId,
   SpectraViewMode,
   ThemeMode,
-  TransferPresetId,
   UiMode,
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
@@ -1161,11 +1139,17 @@ function bootstrap(): void {
   const showToast = createToastController(root);
   const modalManager = new ModalManager();
 
-  // Complete any pending OpenRouter OAuth PKCE redirect before lazy modals are created.
-  void completePendingOpenRouterOAuth({
-    apiBase: API_BASE,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
+  if (/[?&](?:code|state|error)=/.test(window.location.search)) {
+    void import('./lib/aiAuth')
+      .then(({ completePendingOpenRouterOAuth }) =>
+        completePendingOpenRouterOAuth({
+          apiBase: API_BASE,
+          onNotify: (msg, sub) => showToast(msg, sub),
+        }),
+      )
+      .catch(() => {});
+  }
 
   const copyShareableLink = async () => {
     const url = store.getShareableUrl();
@@ -1187,6 +1171,7 @@ function bootstrap(): void {
   setUiMode = (mode: UiMode, opts?: { silentToast?: boolean }) => {
     const prev = store.get().uiMode;
     if (mode === 'explorer') {
+      void ensureExplorerHudMounted().catch(() => {});
       modalManager.closeAll({ silent: true, includeNonExclusive: true });
       if (workspaceRouter.getActive() !== 'cgm') {
         activateWorkspace('cgm');
@@ -1205,42 +1190,60 @@ function bootstrap(): void {
     }
   };
 
-  const explorerHud = new ExplorerHud({
-    onCameraPreset: (preset) => {
-      viewport.setCameraPreset(preset);
-    },
-    onExplorerLayer: (layer) => {
-      viewport.setExplorerLayer(layer);
-    },
-    onShootBeam: () => {
-      void spectra.castRay();
-    },
-    onInspectInResearch: () => {
-      setUiMode('research', { silentToast: true });
-      if (store.get().layoutMode === '3d') {
-        store.patch({ layoutMode: 'split' });
-      }
-      setActiveRightTab(spectra.el, 'spectra');
-      void spectra.castRay();
-      requestAnimationFrame(handleResize);
-      showToast('Inspecting Starlight Spectrum', 'Switched to Research Mode');
-    },
-    onSwitchToResearch: () => {
-      setUiMode('research');
-    },
-    onOpenWorkflows: () => {
-      setUiMode('research', { silentToast: true });
-      openWorkflowWorkbench();
-    },
-    onOpenScaleLadder: () => {
-      openScaleLadder();
-    },
-    onOpenProjectBundler: () => {
-      openProjectBundler();
-    },
-    getActiveSpectra: () => spectra.getActiveSpectra(),
-  });
-  viewport.el.appendChild(explorerHud.el);
+  let explorerHudInstance: import('./components/ExplorerHud').ExplorerHud | null = null;
+  let explorerHudPromise: Promise<import('./components/ExplorerHud').ExplorerHud> | null = null;
+  const ensureExplorerHudMounted = (): Promise<import('./components/ExplorerHud').ExplorerHud> => {
+    if (explorerHudInstance) return Promise.resolve(explorerHudInstance);
+    if (!explorerHudPromise) {
+      explorerHudPromise = import('./components/ExplorerHud').then(({ ExplorerHud }) => {
+        const inst = new ExplorerHud({
+          onCameraPreset: (preset) => {
+            viewport.setCameraPreset(preset);
+          },
+          onExplorerLayer: (layer) => {
+            viewport.setExplorerLayer(layer);
+          },
+          onShootBeam: () => {
+            void spectra.castRay();
+          },
+          onInspectInResearch: () => {
+            setUiMode('research', { silentToast: true });
+            if (store.get().layoutMode === '3d') {
+              store.patch({ layoutMode: 'split' });
+            }
+            setActiveRightTab(spectra.el, 'spectra');
+            void spectra.castRay();
+            requestAnimationFrame(handleResize);
+            showToast('Inspecting Starlight Spectrum', 'Switched to Research Mode');
+          },
+          onSwitchToResearch: () => {
+            setUiMode('research');
+          },
+          onOpenWorkflows: () => {
+            setUiMode('research', { silentToast: true });
+            openWorkflowWorkbench();
+          },
+          onOpenScaleLadder: () => {
+            openScaleLadder();
+          },
+          onOpenProjectBundler: () => {
+            openProjectBundler();
+          },
+          getActiveSpectra: () => spectra.getActiveSpectra(),
+        });
+        explorerHudInstance = inst;
+        viewport.el.appendChild(inst.el);
+        return inst;
+      }).catch((err) => {
+        explorerHudPromise = null;
+        throw err;
+      });
+    }
+    return explorerHudPromise;
+  };
+  if (store.get().uiMode === 'explorer') {
+    void ensureExplorerHudMounted().catch(() => {});
+  }
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
@@ -2167,7 +2170,8 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
-  const perfHud = new PerfHud();
+  let perfHudInstance: import('./components/PerfHud').PerfHud | null = null;
+  let perfHudPromise: Promise<import('./components/PerfHud').PerfHud> | null = null;
   const perfProfilerModal = createLazyModal(
     'perfProfiler',
     () => import('./components/PerfProfilerModal'),
@@ -2227,217 +2231,37 @@ function bootstrap(): void {
   }
   header.syncActivePreset(getActiveWorkspacePresetId());
 
-  const getExportContext = (): ExportContext => {
-    const st = store.get();
-    const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const halfBoxPhys = obj.boxSize * 0.5;
-    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
-    const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
-    const activeTab = getActiveRightTab(spectra.el);
-
-    return {
-      scale: st.activeScale,
-      objectId: obj.id,
-      galaxyLabel: obj.name,
-      suite: obj.suite,
-      bKpc,
-      rVirKpc,
-      redshift: obj.redshift,
-      activeField: st.activeField,
-      activeTab,
-      theme: st.theme,
-      rUV: st.spectraControls.rUV,
-      snr: st.spectraControls.snr,
-      azimuthDeg: st.ray.azimuthDeg,
-      inclinationDeg: st.ray.inclinationDeg,
-      capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
-      captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
-        const curTab = getActiveRightTab(spectra.el);
-        if (curTab === 'analysis') {
-          const rendered = spectra.renderAnalysisExportCanvas(themeOverride);
-          if (rendered && rendered.width > 0 && rendered.height > 0) {
-            return [rendered];
-          }
-          return Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas')).filter(
-            (c) => !c.hidden && c.width > 0 && c.height > 0,
-          );
-        }
-        const rendered = spectra.renderExportCanvas(themeOverride);
-        if (rendered && rendered.width > 0 && rendered.height > 0) {
-          return [rendered];
-        }
-        const specCanvas = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
-        if (specCanvas && !specCanvas.hidden && specCanvas.width > 0 && specCanvas.height > 0) {
-          return [specCanvas];
-        }
-        return [];
-      },
-      serializeSession: () => {
-        const cur = store.get();
-        const pinned = getPinnedRef();
-        return {
-          schema: 'cgs-session',
-          schemaVersion: 1,
-          scale: cur.activeScale,
-          objectId: cur.activeObject.id,
-          galaxyLabel: cur.activeObject.name,
-          suite: cur.activeObject.suite,
-          theme: cur.theme,
-          layoutMode: cur.layoutMode,
-          railCollapsed: cur.railCollapsed,
-          splitRatio: Number(split.getRatio().toFixed(4)),
-          activeTab: getActiveRightTab(spectra.el),
-          ray: { ...cur.ray },
-          selectedSightlineId: store.getSelectedSightlineId(),
-          customRayActive: store.isCustomRayActive(),
-          spectraControls: { ...cur.spectraControls },
-          layers: { ...cur.layers },
-          transfer: { ...cur.transfer },
-          activeField: cur.activeField,
-          renderMode: cur.renderMode,
-          activeEmissionLine: cur.activeEmissionLine,
-          favorites: readFavoriteIds(),
-          analysis: readAnalysisSessionState(spectra.el),
-          pinnedReference: pinned
-            ? {
-                id: pinned.id,
-                label: pinned.label,
-                suite: pinned.suite,
-                scale: pinned.scale,
-                bKpc: pinned.bKpc,
-                rayLabel: pinned.rayLabel,
-              }
-            : null,
-        };
-      },
-      getCatalogRows: () => spectra.getAnalysisCatalogExportRows(),
-    };
-  };
-
   const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
-    const st = store.get();
-    const patch: Partial<typeof st> = {};
-
-    if (session.theme === 'dark' || session.theme === 'light') {
-      patch.theme = session.theme as ThemeMode;
-    }
-    if (session.layoutMode === 'split' || session.layoutMode === '3d' || session.layoutMode === 'spectra') {
-      patch.layoutMode = session.layoutMode as LayoutMode;
-    }
-    if (typeof session.railCollapsed === 'boolean') {
-      patch.railCollapsed = session.railCollapsed;
-    }
-    if (Object.keys(patch).length > 0) {
-      store.patch(patch);
-    }
-
-    if (typeof session.splitRatio === 'number' && Number.isFinite(session.splitRatio)) {
-      const normalized = session.splitRatio > 1 ? session.splitRatio / 100 : session.splitRatio;
-      split.setRatio(normalized, true);
-    }
-
-    if (Array.isArray(session.favorites)) {
-      writeFavoriteIds(session.favorites.filter((x): x is string => typeof x === 'string'));
-    }
-
-    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-    const reqObjId = typeof session.objectId === 'string' ? session.objectId.trim() : '';
-    const reqScale =
-      typeof session.scale === 'string' ? (session.scale.trim().toUpperCase() as ScaleId) : null;
-    let targetObj = reqObjId
-      ? allObjs.find((o) => o.id === reqObjId || o.rawId === reqObjId) ?? null
-      : null;
-    if (!targetObj && reqScale && (reqScale === 'ISM' || reqScale === 'CGM' || reqScale === 'ICM' || reqScale === 'IGM')) {
-      targetObj = allObjs.find((o) => o.scale === reqScale) ?? null;
-    }
-    if (targetObj && targetObj.id !== store.get().activeObject.id) {
-      store.selectObject(targetObj);
-    }
-
-    if (session.ray && typeof session.ray === 'object') {
-      const r = session.ray as Record<string, unknown>;
-      const impactB = Number(r.impactB);
-      const azimuthDeg = Number(r.azimuthDeg);
-      const inclinationDeg = Number(r.inclinationDeg);
-      const rayPatch: Partial<typeof st.ray> = {};
-      if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
-      if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
-      if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
-
-      const sid = typeof session.selectedSightlineId === 'string' ? session.selectedSightlineId : null;
-      if (session.customRayActive === true) {
-        store.updateRay({ ...rayPatch, custom: true });
-      } else if (sid) {
-        store.selectSightline(sid, rayPatch);
-      } else if (Object.keys(rayPatch).length > 0) {
-        store.updateRay(rayPatch);
-      }
-    }
-
-    const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
-    if (Object.keys(safeSpectraControls).length > 0) {
-      store.updateSpectraControls(safeSpectraControls);
-    }
-    const safeLayers = sanitizeLayersImport(session.layers);
-    if (Object.keys(safeLayers).length > 0) {
-      store.updateLayers(safeLayers);
-    }
-    const safeTransfer = sanitizeTransferImport(session.transfer);
-    if (Object.keys(safeTransfer).length > 0) {
-      store.updateTransfer(safeTransfer);
-    }
-    const safeRenderState = sanitizeSessionRenderState(session, EMISSION_LINE_MAP);
-    if (Object.keys(safeRenderState).length > 0) {
-      store.patch(safeRenderState);
-    }
-
-    const tabRaw = typeof session.activeTab === 'string' ? session.activeTab.toLowerCase() : '';
-    if (tabRaw === 'analysis' || tabRaw === 'detectability' || tabRaw === 'spectra') {
-      setActiveRightTab(spectra.el, tabRaw);
-    }
-
-    if (session.analysis && typeof session.analysis === 'object') {
-      requestAnimationFrame(() => {
-        applyAnalysisSessionState(spectra.el, session.analysis as Record<string, unknown>);
-      });
-    }
-
-    const rawPinned = session.pinnedReference;
-    if (rawPinned === null) {
-      clearPinnedRef();
-    } else if (rawPinned && typeof rawPinned === 'object') {
-      const p = rawPinned as Record<string, unknown>;
-      const refId = typeof p.id === 'string' ? p.id : '';
-      const refObj = refId ? allObjs.find((o) => o.id === refId) ?? null : null;
-      if (refObj) {
-        const ref: PinnedComparisonRef = {
-          id: refObj.id,
-          label: typeof p.label === 'string' ? p.label : refObj.name,
-          suite: typeof p.suite === 'string' ? p.suite : refObj.suite,
-          scale: refObj.scale,
-          bKpc: typeof p.bKpc === 'number' && Number.isFinite(p.bKpc) ? p.bKpc : 50,
-          rayLabel: typeof p.rayLabel === 'string' ? p.rayLabel : undefined,
-          catalog: [],
-          spectrum: null,
-          pinnedAt: Date.now(),
-          unit: refObj.unit,
-          object: { ...refObj },
-        };
-        setPinnedRef(ref);
-        spectra.hydrateAnalysisCatalogForRef(ref, refObj);
-      }
-    }
-
-    showToast('Restored research session', store.get().activeObject.name);
+    const { handleImportSessionAction } = await import('./lib/sessionBundleDispatcher');
+    await handleImportSessionAction(
+      {
+        spectra,
+        split,
+        setActiveRightTab,
+        applyAnalysisSessionState,
+        showToast,
+      },
+      session,
+    );
   };
 
   const exportModal = createLazyModal(
     'export',
-    () => import('./components/ExportModal'),
-    (m) =>
+    () =>
+      Promise.all([
+        import('./components/ExportModal'),
+        import('./lib/sessionBundleDispatcher'),
+      ]),
+    ([m, disp]) =>
       new m.ExportModal({
-        getContext: getExportContext,
+        getContext: () =>
+          disp.buildExportContext({
+            spectra,
+            viewport,
+            split,
+            getActiveRightTab,
+            readAnalysisSessionState,
+          }),
         onImportSession: handleImportSession,
         onOpenFigureComposer: () => openFigureComposer(),
         onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -2447,11 +2271,24 @@ function bootstrap(): void {
 
   const voInteropModal = createLazyModal(
     'voInterop',
-    () => import('./components/VoInteropModal'),
-    (m) =>
+    () =>
+      Promise.all([
+        import('./components/VoInteropModal'),
+        import('./lib/sessionBundleDispatcher'),
+      ]),
+    ([m, disp]) =>
       new m.VoInteropModal({
         getContext: () => ({
-          serializeSession: () => getExportContext().serializeSession(),
+          serializeSession: () =>
+            disp
+              .buildExportContext({
+                spectra,
+                viewport,
+                split,
+                getActiveRightTab,
+                readAnalysisSessionState,
+              })
+              .serializeSession(),
           getActiveSpectra: () => spectra.getActiveSpectra(),
           getCatalogRows: () => spectra.getAnalysisCatalogExportRows(),
           getShareableUrl: () => store.getShareableUrl(),
@@ -3027,7 +2864,9 @@ function bootstrap(): void {
     const lower = clean.toLowerCase();
     if (VALID_EXPLORER_LAYERS.has(lower)) {
       const expLayer = lower as ExplorerLayerId;
-      explorerHud.selectLayer(expLayer);
+      void ensureExplorerHudMounted()
+        .then((hud) => hud.selectLayer(expLayer))
+        .catch(() => {});
       return;
     }
     const matchedField = Array.from(VALID_FIELD_IDS).find((f) => f.toLowerCase() === lower);
@@ -3465,228 +3304,35 @@ function bootstrap(): void {
     }
   };
 
-  const captureCurrentProjectBundle = (): CgsProjectBundle => {
-    const st = store.get();
-    const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const halfBoxPhys = obj.boxSize * 0.5;
-    const impactKpc = Math.max(0, Number((st.ray.impactB * halfBoxPhys * toKpc).toFixed(3)));
-    const zoomKpc = Math.max(1e-6, Number((st.zoomHalfExtent * toKpc).toFixed(4)));
-    const activeIons = spectra
-      .getActiveSpectra()
-      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
-      .slice(0, 6)
-      .map((s) => s.ionId.split('_')[0]);
-    const ions = activeIons.length > 0 ? Array.from(new Set(activeIons)) : ['HI', 'MgII', 'OVI'];
-
-    return {
-      schema_version: '1.0',
-      app_version: APP_VERSION,
-      title: `${obj.name} (${obj.scale}) Session`,
-      author: '',
-      notes: `Captured from HaloSight v${APP_VERSION} in ${st.uiMode} mode.`,
-      created_utc: new Date().toISOString(),
-      ui_mode: st.uiMode,
-      theme: st.theme,
-      dataset: {
-        id: obj.id,
-        simulation_code: obj.suite,
-        halo_id: obj.name,
-        redshift: obj.redshift,
-      },
-      viewport: {
-        layer: st.activeField,
-        palette: st.transfer.colormap,
-        stretch: 'log',
-        azimuth_deg: Number(st.ray.azimuthDeg.toFixed(2)),
-        elevation_deg: Number((90 - st.ray.inclinationDeg).toFixed(2)),
-        zoom_kpc: zoomKpc,
-        adaptive_svo_enabled: adaptiveLodModal.isOpen(),
-      },
-      sightline: {
-        enabled: st.layers.sightline,
-        impact_kpc: impactKpc,
-        angle_deg: Number(st.ray.azimuthDeg.toFixed(2)),
-        ions,
-      },
-      active_lab: null,
-      tags: [obj.scale.toLowerCase(), obj.suite.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')].filter(Boolean),
-      fingerprint: '',
-    };
-  };
-
-  const applyProjectBundle = (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => {
-    if (!bundle || typeof bundle !== 'object') return;
-    const modeRaw = typeof bundle.ui_mode === 'string' ? bundle.ui_mode.trim().toLowerCase() : '';
-    if (modeRaw === 'explorer' || modeRaw === 'research') {
-      setUiMode(modeRaw, { silentToast: true });
-    }
-    const themeRaw = typeof bundle.theme === 'string' ? bundle.theme.trim().toLowerCase() : '';
-    if (themeRaw === 'dark' || themeRaw === 'light') {
-      store.patch({ theme: themeRaw as ThemeMode });
-    }
-
-    const dsId = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() : '';
-    if (dsId) {
-      const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-      const targetObj =
-        allObjs.find((o) => o.id === dsId) ??
-        allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
-        allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
-        null;
-      if (targetObj && targetObj.id !== store.get().activeObject.id) {
-        store.selectObject(targetObj);
-      }
-    }
-
-    if (typeof bundle.viewport?.layer === 'string') {
-      applyLayerFromParam(bundle.viewport.layer);
-    }
-    if (typeof bundle.viewport?.palette === 'string') {
-      applyPaletteFromParam(bundle.viewport.palette);
-    }
-
-    const objNow = store.get().activeObject;
-    const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * unitToKpcFactor(objNow.unit));
-    const { sightlineEnabled, rayPatch } = sanitizeProjectBundleRay(bundle, halfBoxKpc);
-    if (typeof sightlineEnabled === 'boolean') {
-      store.updateLayers({ sightline: sightlineEnabled });
-    }
-    if (Object.keys(rayPatch).length > 0) {
-      store.updateRay(rayPatch);
-    }
-
-    if (opts?.openLab && typeof bundle.active_lab?.lab_id === 'string' && bundle.active_lab.lab_id.trim()) {
-      const labId = bundle.active_lab.lab_id;
-      const presetId =
-        typeof bundle.active_lab.preset_id === 'string' ? bundle.active_lab.preset_id : undefined;
-      requestAnimationFrame(() => {
-        openLabByDeepLinkId(labId, presetId);
-      });
-    }
-  };
-
-  const captureCurrentWorkspaceSession = (): WorkspaceSessionBundleV1 => {
-    const st = store.get();
-    const s = settingsStore.get();
-    return captureWorkspaceSession({
-      appVersion: APP_VERSION,
-      activeObject: st.activeObject,
-      workspaceTab: workspaceRouter.getActive(),
-      layoutMode: st.layoutMode,
-      swapPanes: st.swapPanes,
-      theme: st.theme,
-      themePreference: s.themePreference,
-      accentTheme: s.accentTheme,
-      iconStyle: s.iconStyle,
-      brandLogo: s.brandLogo,
-      sightlineEnabled: st.layers.sightline,
-      ray: st.ray,
-      colormap: st.transfer.colormap,
-      activeField: st.activeField,
-      backendModeByToolkit: s.backendModeByToolkit,
-    });
-  };
-
-  const resolveSessionObject = (objectId: string): CosmicObject | null => {
-    const clean = objectId.trim();
-    if (!clean) return null;
-    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-    return (
-      allObjs.find((o) => o.id === clean) ??
-      allObjs.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
-      allObjs.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
-      null
-    );
-  };
-
-  const applyCurrentWorkspaceSession = async (
-    session: WorkspaceSessionBundleV1,
-  ): Promise<WorkspaceSessionRestoreSummary> => {
-    if (!resolveSessionObject(session.object.id)) {
-      try {
-        await ensureFullCatalogLoaded();
-      } catch {
-        // Proceed with scale fallback if deferred catalog hydration fails.
-      }
-    }
-    return applyWorkspaceSession(session, {
-      resolveObject: resolveSessionObject,
-      selectObject: (obj) => {
-        if (obj.id !== store.get().activeObject.id) {
-          store.selectObject(obj);
-        }
-      },
-      setScale: (scale) => {
-        const st = store.get();
-        const fallbackObj = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
-        if (fallbackObj) {
-          if (fallbackObj.id !== st.activeObject.id) {
-            store.selectObject(fallbackObj);
-          } else if (st.activeScale !== scale) {
-            store.patch({ activeScale: scale, suiteFilter: 'ALL' });
-          }
-        } else {
-          store.patch({ activeScale: scale, suiteFilter: 'ALL' });
-        }
-      },
-      setWorkspaceTab: (tab) => {
-        activateWorkspace(tab);
-      },
-      setLayoutMode: (layoutMode, swapPanes) => {
-        const activeWs = workspaceRouter.getActive();
-        const effectiveLayoutMode = activeWs === 'spectra' ? 'spectra' : layoutMode;
-        if (effectiveLayoutMode !== 'spectra') {
-          prevCgmLayoutMode = effectiveLayoutMode;
-        }
-        store.patch({
-          layoutMode: effectiveLayoutMode,
-          ...(typeof swapPanes === 'boolean' ? { swapPanes } : {}),
-        });
-      },
-      setTheme: (theme, themePreference, accentTheme) => {
-        store.patch({ theme });
-        settingsStore.update({
-          theme,
-          themePreference: themePreference ?? theme,
-          ...(accentTheme !== undefined ? { accentTheme } : {}),
-        });
-      },
-      setIconAndLogoStyle: (iconStyle, brandLogo) => {
-        settingsStore.update({ iconStyle, brandLogo });
-      },
-      setSightline: (sightline) => {
-        store.updateLayers({ sightline: sightline.enabled });
-        store.updateRay({
-          impactB: sightline.impactB,
-          azimuthDeg: sightline.azimuthDeg,
-          inclinationDeg: sightline.inclinationDeg,
-        });
-      },
-      setColormap: (colormap, activeField) => {
-        if (activeField) {
-          applyLayerFromParam(activeField);
-        }
-        applyPaletteFromParam(colormap);
-      },
-      setBackendModeOverrides: (overrides) => {
-        settingsStore.update({ backendModeByToolkit: overrides });
-      },
-    });
-  };
-
   const projectBundleModal = createLazyModal(
     'projectBundle',
-    () => import('./components/ProjectBundleModal'),
-    (m) =>
-      new m.ProjectBundleModal({
-        captureCurrentBundle: captureCurrentProjectBundle,
-        applyProjectBundle,
-        captureWorkspaceSession: captureCurrentWorkspaceSession,
-        applyWorkspaceSession: applyCurrentWorkspaceSession,
+    () =>
+      Promise.all([
+        import('./components/ProjectBundleModal'),
+        import('./lib/sessionBundleDispatcher'),
+      ]),
+    ([m, disp]) => {
+      const handlers = disp.createProjectBundleHandlers({
+        spectra,
+        isAdaptiveLodOpen: () => adaptiveLodModal.isOpen(),
+        setUiMode,
+        applyLayerFromParam,
+        applyPaletteFromParam,
+        openLabByDeepLinkId,
+        activateWorkspace,
+        setPrevCgmLayoutMode: (mode) => {
+          prevCgmLayoutMode = mode;
+        },
+      });
+      return new m.ProjectBundleModal({
+        captureCurrentBundle: handlers.captureCurrentBundle,
+        applyProjectBundle: handlers.applyProjectBundle,
+        captureWorkspaceSession: handlers.captureWorkspaceSession,
+        applyWorkspaceSession: handlers.applyWorkspaceSession,
         onCopyText: copyTextReliable,
         onNotify: (msg, sub) => showToast(msg, sub),
-      }),
+      });
+    },
     lazyModalBase,
   );
 
@@ -3757,53 +3403,6 @@ function bootstrap(): void {
 
   openFigureComposer = () => {
     void figureComposerModal.open();
-  };
-
-  const getAskContext = (): AskStudioContext => {
-    const st = store.get();
-    const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const halfBoxPhys = obj.boxSize * 0.5;
-    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
-    const activeTab = getActiveRightTab(spectra.el);
-    const topIons = spectra
-      .getActiveSpectra()
-      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
-      .sort((a, b) => b.logNTotal - a.logNTotal)
-      .slice(0, 8)
-      .map((s) => ({
-        name:
-          (s.label || s.ionId)
-            .replace(/\s+\d+(?:\.\d+)?(?:\s*Å)?$/u, '')
-            .replace(/_.*$/, '')
-            .trim() || s.ionId,
-        logN: s.logNTotal,
-      }));
-
-    return {
-      scale: st.activeScale,
-      galaxyName: obj.name,
-      suite: obj.suite,
-      redshift: obj.redshift,
-      bKpc,
-      activeTab,
-      topIons,
-      sightlineId: store.getSelectedSightlineId(),
-      azimuthDeg: st.ray.azimuthDeg,
-      inclinationDeg: st.ray.inclinationDeg,
-      activeField: st.activeField,
-      renderMode: st.renderMode,
-      mstar: obj.mstar,
-      m200c: obj.m200c,
-      r200c: obj.r200c,
-      sfr: obj.sfr,
-      nSightlines: obj.nRays,
-      rUV: st.spectraControls.rUV,
-      rEUV: st.spectraControls.rEUV,
-      rXray: st.spectraControls.rXray,
-      snr: st.spectraControls.snr,
-      velWindow: st.spectraControls.velWindow,
-    };
   };
 
   const explainerModal = createLazyModal(
@@ -3960,497 +3559,6 @@ function bootstrap(): void {
   openDiskIsmLab = () => {
     void diskIsmModal.open();
   };
-  const handleAskNavigate = (action: AskNavigateAction): void => {
-    if (action.scale) {
-      const upper = action.scale.trim().toUpperCase();
-      if (upper === 'ISM' || upper === 'CGM' || upper === 'ICM' || upper === 'IGM') {
-        jumpToScale(upper);
-      }
-    }
-    if (action.tab) {
-      const lower = action.tab.trim().toLowerCase();
-      if (lower === 'spectra' || lower === 'analysis' || lower === 'detectability') {
-        if (store.get().layoutMode === '3d') {
-          store.patch({ layoutMode: 'split' });
-        }
-        setActiveRightTab(spectra.el, lower);
-      }
-    }
-    if (action.openExplainer) {
-      openSpectrumExplainer();
-    }
-  };
-
-  const handleAskToolCall = async (
-    name: string,
-    input: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> => {
-    const VALID_3D_FIELDS: ReadonlySet<string> = new Set([
-      'nH',
-      'T',
-      'Z',
-      'Pth',
-      'K',
-      'EM',
-      'tcool',
-      'Mach',
-      'HI',
-      'MgII',
-      'CIV',
-      'OVI',
-      'NeVIII',
-      'OVII',
-      'OVIII',
-    ]);
-    const VORONOI_MULTIPHYSICS_FIELDS: ReadonlySet<string> = new Set([
-      'Bmag',
-      'PlasmaBeta',
-      'ComptonY',
-      'Ksz',
-      'H2',
-      'SFR',
-      'ShockMach',
-      'ShockDissipation',
-      'RamPressureRatio',
-    ]);
-    const VALID_TF_PRESETS: ReadonlySet<string> = new Set([
-      'ramp',
-      'thor',
-      'nelson16',
-      'iso',
-      'clouds',
-    ]);
-
-    if (name === 'open_lab') {
-      const lab = typeof input.lab === 'string' ? input.lab.trim().toLowerCase() : '';
-      const tabHint = typeof input.tab === 'string' ? input.tab.trim().toLowerCase() : undefined;
-      switch (lab) {
-        case 'disk_ism':
-          openDiskIsmLab();
-          return { ok: true, lab, opened: 'Disk & ISM HI/H2 Lab' };
-        case 'multi_messenger':
-          openMultiMessenger();
-          return { ok: true, lab, opened: 'Multi-Messenger X-ray / SZ / FRB Lab' };
-        case 'morph_env':
-          openMorphEnv();
-          return { ok: true, lab, opened: 'Optical Morphology & Cosmic Web Lab' };
-        case 'ifu':
-          openIfuViewer();
-          return { ok: true, lab, opened: '3D FITS IFU Moment-Map Viewer' };
-        case 'shocks_cavities':
-          openShocksCavities();
-          return { ok: true, lab, opened: 'Shocks, AGN Cavities & RPS Lab' };
-        case 'radio':
-          openRadioObservatory();
-          return { ok: true, lab, opened: 'Radio / HI 21cm & Synchrotron Observatory' };
-        case 'timeseries':
-          openTimeSeries();
-          return { ok: true, lab, opened: 'Time-Series Cosmic Evolution Studio' };
-        case 'composer':
-          openFigureComposer();
-          return { ok: true, lab, opened: 'Publication Figure Composer' };
-        case 'lensing':
-          openLensingPhaseSpace();
-          return { ok: true, lab, opened: 'Gravitational Lensing & Cluster Phase-Space Lab' };
-        case 'voigt_lab':
-          openVoigtLab();
-          return { ok: true, lab, opened: 'Interactive Voigt Lab' };
-        case 'jwst_alma':
-          openJwstAlma();
-          return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
-        case 'cosmic_rays':
-          openCosmicRays();
-          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
-        case 'multisim_compare':
-          openMultiSimCompare();
-          return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
-        case 'remote_compute':
-          openRemoteCompute();
-          return { ok: true, lab, opened: 'Remote SSH & HPC Cluster Compute' };
-        case 'universal_importer':
-          openUniversalImporter();
-          return { ok: true, lab, opened: 'Universal Multi-Code Simulation Importer' };
-        case 'vo_interop': {
-          const validVoTabs: ReadonlySet<VoInteropTabId> = new Set([
-            'votable',
-            'samp',
-            'session',
-            'bibtex',
-          ]);
-          const voTab: VoInteropTabId =
-            tabHint && validVoTabs.has(tabHint as VoInteropTabId)
-              ? (tabHint as VoInteropTabId)
-              : 'votable';
-          openVoInterop(voTab);
-          return { ok: true, lab, tab: voTab, opened: 'Virtual Observatory Interoperability' };
-        }
-        case 'settings':
-          openSettingsModal();
-          return { ok: true, lab, opened: 'Studio Settings' };
-        case 'scaling_explorer': {
-          const mode = tabHint === 'supplementary' ? 'supplementary' : 'atlas';
-          openScalingExplorer(mode);
-          return { ok: true, lab, mode, opened: 'Catalog Scaling Explorer' };
-        }
-        case 'merger_history':
-          openMergerHistory();
-          return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
-        case 'notebook_console':
-        case 'python_console':
-        case 'jupyter':
-          toggleNotebookConsole(tabHint);
-          return { ok: true, lab, opened: 'Live Python & Jupyter Console' };
-        case 'starforge':
-        case 'starforge_gmc':
-          openStarforgeGmc();
-          return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
-        case 'ml_phase_space':
-          openMlPhaseSpace();
-          return { ok: true, lab, opened: 'ML Phase-Space & Bayesian Anomaly Studio' };
-        default:
-          return { ok: false, error: `Unknown studio lab '${lab}'` };
-      }
-    }
-
-    if (name === 'get_page_state') {
-      const ctx = getAskContext();
-      return { ok: true, state: ctx };
-    }
-
-    if (name === 'set_view') {
-      const tab = typeof input.tab === 'string' ? input.tab.trim().toLowerCase() : 'spectra';
-      if (tab === '3d') {
-        store.patch({ layoutMode: '3d' });
-        return { ok: true, tab: '3d', layoutMode: '3d' };
-      }
-      if (store.get().layoutMode === '3d') {
-        store.patch({ layoutMode: 'split' });
-      }
-      if (tab === 'analysis' || tab === 'detectability' || tab === 'spectra') {
-        setActiveRightTab(spectra.el, tab);
-      } else {
-        setActiveRightTab(spectra.el, 'spectra');
-      }
-      return { ok: true, tab: getActiveRightTab(spectra.el), layoutMode: store.get().layoutMode };
-    }
-
-    if (name === 'show_3d') {
-      if (store.get().layoutMode === 'spectra') {
-        store.patch({ layoutMode: 'split' });
-      }
-      const applied: Record<string, unknown> = {};
-      if (typeof input.emission_line === 'string') {
-        const lineId = input.emission_line.trim() as EmissionLineId;
-        if (lineId in EMISSION_LINE_MAP) {
-          store.patch({ renderMode: 'emission', activeEmissionLine: lineId });
-          applied.emission_line = lineId;
-          applied.mode = 'emission';
-        } else {
-          applied.emission_line_note = `Unknown emission line '${lineId}'`;
-        }
-      }
-      if (typeof input.species === 'string') {
-        const sp = input.species.trim();
-        if (VALID_3D_FIELDS.has(sp)) {
-          store.patch({ activeField: sp as FieldId });
-          applied.species = sp;
-        } else if (VORONOI_MULTIPHYSICS_FIELDS.has(sp)) {
-          // Local Voronoi/MHD/SZ/shock fields can also be inspected via local HDF5 Voronoi render or dedicated labs
-          applied.species = sp;
-          applied.species_scope = 'voronoi-multiphysics';
-          applied.species_note =
-            `${sp} is supported in local Voronoi 3D snapshots and dedicated multi-messenger/shocks/disk labs; keeping clipmap field ${store.get().activeField}.`;
-        } else {
-          applied.species_note = `${sp} is not a native 3D volume field; keeping ${store.get().activeField}`;
-        }
-      }
-      if (typeof input.tf === 'string' && VALID_TF_PRESETS.has(input.tf)) {
-        store.applyTransferPreset(input.tf as TransferPresetId);
-        store.patch({ renderMode: 'volume' });
-        applied.tf = input.tf;
-        applied.mode = 'volume';
-      } else if (input.mode === 'volume') {
-        store.patch({ renderMode: 'volume' });
-        applied.mode = 'volume';
-      } else if (input.mode === 'integral') {
-        store.patch({ renderMode: 'absorption' });
-        applied.mode = 'absorption';
-      } else if (input.mode === 'emission') {
-        store.patch({ renderMode: 'emission' });
-        applied.mode = 'emission';
-      } else if (input.mode === 'slice') {
-        store.patch({ renderMode: 'slice' });
-        applied.mode = 'slice';
-      }
-      if (typeof input.preset === 'string') {
-        const presetMap: Record<string, CameraPreset> = {
-          'face-on': 'face-on',
-          'edge-on': 'edge-on',
-          sightline: 'iso',
-        };
-        const mapped = presetMap[input.preset];
-        if (mapped) {
-          viewport.setCameraPreset(mapped);
-          applied.preset = input.preset;
-        }
-      }
-      return {
-        ok: true,
-        ...applied,
-        activeField: store.get().activeField,
-        renderMode: store.get().renderMode,
-        activeEmissionLine: store.get().activeEmissionLine,
-      };
-    }
-
-    if (name === 'list_galaxies') {
-      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-      let rows = all.slice();
-      if (typeof input.sim === 'string' && input.sim.trim()) {
-        const simLower = input.sim.trim().toLowerCase();
-        rows = rows.filter((o) => {
-          const suiteLower = o.suite.toLowerCase();
-          return (
-            suiteLower.includes(simLower) ||
-            (simLower === 'fire-2' && suiteLower.includes('fire')) ||
-            (simLower === 'tng-cluster' && suiteLower.includes('cluster'))
-          );
-        });
-      }
-      if (typeof input.scale === 'string' && input.scale.trim()) {
-        const scaleUpper = input.scale.trim().toUpperCase();
-        rows = rows.filter((o) => o.scale.toUpperCase() === scaleUpper);
-      }
-      if (typeof input.central === 'boolean') {
-        rows = rows.filter((o) => o.central === input.central);
-      }
-      if (typeof input.logMstar_min === 'number') {
-        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar >= (input.logMstar_min as number));
-      }
-      if (typeof input.logMstar_max === 'number') {
-        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar <= (input.logMstar_max as number));
-      }
-      if (typeof input.logM200c_min === 'number') {
-        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c >= (input.logM200c_min as number));
-      }
-      if (typeof input.logM200c_max === 'number') {
-        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c <= (input.logM200c_max as number));
-      }
-      if (typeof input.sfr_min === 'number') {
-        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr >= (input.sfr_min as number));
-      }
-      if (typeof input.sfr_max === 'number') {
-        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr <= (input.sfr_max as number));
-      }
-      if (typeof input.query === 'string' && input.query.trim()) {
-        const tokens = input.query.trim().toLowerCase().split(/\s+/);
-        rows = rows.filter((o) => {
-          const hay = `${o.id} ${o.rawId ?? ''} ${o.name} ${o.suite} ${o.scale}`.toLowerCase();
-          return tokens.every((tok) => hay.includes(tok));
-        });
-      }
-      const sortKey = typeof input.sort === 'string' ? input.sort : 'Mstar';
-      const asc = input.order === 'asc';
-      rows.sort((a, b) => {
-        if (sortKey === 'id') {
-          return asc ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id);
-        }
-        const av =
-          sortKey === 'M200c'
-            ? (a.m200c ?? -Infinity)
-            : sortKey === 'SFR'
-              ? (a.sfr ?? -Infinity)
-              : (a.mstar ?? -Infinity);
-        const bv =
-          sortKey === 'M200c'
-            ? (b.m200c ?? -Infinity)
-            : sortKey === 'SFR'
-              ? (b.sfr ?? -Infinity)
-              : (b.mstar ?? -Infinity);
-        return asc ? av - bv : bv - av;
-      });
-      const limit =
-        typeof input.limit === 'number' && Number.isFinite(input.limit)
-          ? Math.max(1, Math.min(20, Math.trunc(input.limit)))
-          : 10;
-      return {
-        ok: true,
-        total_matched: rows.length,
-        galaxies: rows.slice(0, limit).map((o) => ({
-          id: o.rawId ?? o.id,
-          name: o.name,
-          scale: o.scale,
-          suite: o.suite,
-          logMstar: o.mstar ?? null,
-          logM200c: o.m200c ?? null,
-          R200c_kpc: o.r200c ?? null,
-          SFR: o.sfr ?? null,
-          n_sightlines: o.nRays ?? null,
-        })),
-      };
-    }
-
-    if (name === 'select_galaxy') {
-      const needle = String(input.id ?? '').trim();
-      const needleLower = needle.toLowerCase();
-      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-      const found =
-        all.find((o) => o.id === needle || o.rawId === needle) ??
-        all.find(
-          (o) =>
-            o.id.toLowerCase() === needleLower ||
-            o.rawId?.toLowerCase() === needleLower ||
-            o.name.toLowerCase() === needleLower ||
-            o.name.toLowerCase().includes(needleLower),
-        ) ??
-        null;
-      if (!found) {
-        return { ok: false, error: `Galaxy or object '${needle}' not found in studio catalog` };
-      }
-      store.selectObject(found);
-      showToast('Assistant selected target', `${found.name} (${found.suite})`);
-      return {
-        ok: true,
-        galaxy: {
-          id: found.rawId ?? found.id,
-          name: found.name,
-          scale: found.scale,
-          suite: found.suite,
-          redshift: found.redshift,
-          logMstar: found.mstar ?? null,
-          logM200c: found.m200c ?? null,
-          R200c_kpc: found.r200c ?? null,
-          SFR: found.sfr ?? null,
-          n_sightlines: found.nRays ?? null,
-        },
-        sightline: store.getSelectedSightlineId(),
-      };
-    }
-
-    if (name === 'search_sightlines') {
-      const q = (input.query ?? {}) as Record<string, unknown>;
-      const ion = typeof q.ion === 'string' ? q.ion.trim() : 'OVI';
-      const entries = spectra.getActiveAnalysisCatalogEntries();
-      if (entries.length === 0) {
-        return {
-          ok: true,
-          ion,
-          matches: [],
-          note: 'No hosted sightline catalog is loaded for the current object yet.',
-        };
-      }
-      let filtered = entries.map((e) => {
-        const logN =
-          (typeof e.logN?.[ion] === 'number' && Number.isFinite(e.logN[ion])
-            ? e.logN[ion]
-            : undefined) ??
-          (typeof e.logN_aod?.[ion] === 'number' && Number.isFinite(e.logN_aod[ion])
-            ? e.logN_aod[ion]
-            : undefined);
-        return {
-          id: e.id,
-          b_kpc: e.b_kpc,
-          orientation: e.orientation ?? 'random',
-          logN: logN ?? null,
-        };
-      });
-      if (typeof q.logN_min === 'number') {
-        filtered = filtered.filter((r) => r.logN !== null && r.logN >= (q.logN_min as number));
-      }
-      if (typeof q.logN_max === 'number') {
-        filtered = filtered.filter((r) => r.logN !== null && r.logN <= (q.logN_max as number));
-      }
-      if (Array.isArray(q.b_kpc) && q.b_kpc.length === 2) {
-        const [bLo, bHi] = q.b_kpc.map(Number);
-        filtered = filtered.filter((r) => r.b_kpc >= bLo && r.b_kpc <= bHi);
-      }
-      if (typeof q.orientation === 'string' && q.orientation.trim()) {
-        const ori = q.orientation.trim().toLowerCase();
-        filtered = filtered.filter((r) => r.orientation.toLowerCase() === ori);
-      }
-      const sortMode = typeof q.sort === 'string' ? q.sort : 'score';
-      if (sortMode === 'b_kpc') {
-        filtered.sort((a, b) => a.b_kpc - b.b_kpc);
-      } else {
-        filtered.sort((a, b) => (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
-      }
-      const limit =
-        typeof q.limit === 'number' && Number.isFinite(q.limit)
-          ? Math.max(1, Math.min(15, Math.trunc(q.limit)))
-          : 8;
-      return {
-        ok: true,
-        ion,
-        total_matched: filtered.length,
-        matches: filtered.slice(0, limit),
-      };
-    }
-
-    if (name === 'select_sightline') {
-      const sid = typeof input.id === 'string' ? input.id.trim() : '';
-      if (!sid) return { ok: false, error: 'Missing sightline id' };
-      spectra.selectHostedSightline({ sid }, { dispatchEvent: true });
-      return { ok: true, id: sid, selected: store.getSelectedSightlineId() };
-    }
-
-    if (name === 'set_instrument') {
-      const patch: Partial<ReturnType<typeof store.get>['spectraControls']> = {};
-      if (input.R && typeof input.R === 'object') {
-        const rObj = input.R as Record<string, unknown>;
-        const firstNum = (v: unknown): number | undefined => {
-          if (typeof v === 'number' && Number.isFinite(v)) return v;
-          if (Array.isArray(v) && typeof v[0] === 'number' && Number.isFinite(v[0])) return v[0];
-          return undefined;
-        };
-        const uv = firstNum(rObj.uv);
-        const euv = firstNum(rObj.euv);
-        const xray = firstNum(rObj.xray);
-        if (uv !== undefined) patch.rUV = uv;
-        if (euv !== undefined) patch.rEUV = euv;
-        if (xray !== undefined) patch.rXray = xray;
-      }
-      if (typeof input.snr === 'number' && Number.isFinite(input.snr)) {
-        patch.snr = input.snr;
-      } else if (Array.isArray(input.snr) && typeof input.snr[0] === 'number') {
-        patch.snr = input.snr[0];
-      }
-      if (typeof input.vhw === 'number' && Number.isFinite(input.vhw)) {
-        patch.velWindow = input.vhw;
-      }
-      if (typeof input.fit === 'boolean') {
-        patch.showVoigtFit = input.fit;
-      }
-      if (Object.keys(patch).length > 0) {
-        store.updateSpectraControls(patch);
-      }
-      return { ok: true, spectraControls: store.get().spectraControls };
-    }
-
-    if (name === 'request_sightline') {
-      const st = store.get();
-      const obj = st.activeObject;
-      const toKpc = unitToKpcFactor(obj.unit);
-      const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * toKpc);
-      const bKpc = typeof input.b_kpc === 'number' && Number.isFinite(input.b_kpc) ? input.b_kpc : 50;
-      const az =
-        typeof input.azimuth_deg === 'number' && Number.isFinite(input.azimuth_deg)
-          ? input.azimuth_deg
-          : st.ray.azimuthDeg;
-      const inc =
-        input.orientation === 'face-on' ? 10 : input.orientation === 'edge-on' ? 88 : st.ray.inclinationDeg;
-      const impactB = Math.max(0, Math.min(0.95, bKpc / halfBoxKpc));
-      store.updateRay({ impactB, azimuthDeg: az, inclinationDeg: inc });
-      return {
-        ok: true,
-        b_kpc: Number((impactB * halfBoxKpc).toFixed(2)),
-        azimuth_deg: az,
-        inclination_deg: inc,
-      };
-    }
-
-    return { ok: false, error: `Tool '${name}' is not supported in this HaloSight view.` };
-  };
-
   const agentDashboardModal = createLazyModal(
     'agentDashboard',
     () => import('./components/AgentDashboardModal'),
@@ -4464,12 +3572,47 @@ function bootstrap(): void {
 
   const askDrawer = createLazyModal(
     'askDrawer',
-    () => import('./components/AskChatDrawer'),
-    (m) =>
-      new m.AskChatDrawer({
-        getContext: getAskContext,
-        onNavigate: handleAskNavigate,
-        onToolCall: handleAskToolCall,
+    () =>
+      Promise.all([
+        import('./components/AskChatDrawer'),
+        import('./lib/askAgentDispatcher'),
+      ]),
+    ([m, disp]) => {
+      const handlers = disp.createAskAgentHandlers({
+        spectra,
+        viewport,
+        getActiveRightTab,
+        setActiveRightTab,
+        jumpToScale,
+        showToast,
+        openSpectrumExplainer: () => openSpectrumExplainer(),
+        openDiskIsmLab: () => openDiskIsmLab(),
+        openMultiMessenger: () => openMultiMessenger(),
+        openMorphEnv: () => openMorphEnv(),
+        openIfuViewer: () => openIfuViewer(),
+        openShocksCavities: () => openShocksCavities(),
+        openRadioObservatory: () => openRadioObservatory(),
+        openTimeSeries: () => openTimeSeries(),
+        openFigureComposer: () => openFigureComposer(),
+        openLensingPhaseSpace: () => openLensingPhaseSpace(),
+        openVoigtLab: () => openVoigtLab(),
+        openJwstAlma: () => openJwstAlma(),
+        openCosmicRays: () => openCosmicRays(),
+        openMultiSimCompare: () => openMultiSimCompare(),
+        openRemoteCompute: () => openRemoteCompute(),
+        openUniversalImporter: () => openUniversalImporter(),
+        openVoInterop: (tab) => openVoInterop(tab),
+        openSettingsModal: () => openSettingsModal(),
+        openScalingExplorer: (mode) => openScalingExplorer(mode),
+        openMergerHistory: () => openMergerHistory(),
+        toggleNotebookConsole: (tabHint) => toggleNotebookConsole(tabHint),
+        openStarforgeGmc: () => openStarforgeGmc(),
+        openMlPhaseSpace: () => openMlPhaseSpace(),
+      });
+      return new m.AskChatDrawer({
+        getContext: handlers.getAskContext,
+        onNavigate: handlers.handleAskNavigate,
+        onToolCall: handlers.handleAskToolCall,
         onOpenWorkspace: () => {
           void agentDashboardModal.open();
         },
@@ -4477,7 +3620,8 @@ function bootstrap(): void {
         onClose: () => {
           header.setAskOpen(false);
         },
-      }),
+      });
+    },
     lazyModalBase,
   );
 
@@ -4487,17 +3631,18 @@ function bootstrap(): void {
     (m) =>
       new m.NotebookConsoleDrawer({
         getContext: () => {
-          const ctx = getAskContext();
           const st = store.get();
+          const obj = st.activeObject;
+          const bKpc = Math.max(0, st.ray.impactB * (obj.boxSize * 0.5) * unitToKpcFactor(obj.unit));
           return {
-            object_id: st.activeObject.id,
-            object_name: ctx.galaxyName,
-            scale: ctx.scale,
-            suite: ctx.suite,
-            redshift: ctx.redshift,
-            b_kpc: ctx.bKpc,
-            sightline_id: ctx.sightlineId ?? null,
-            active_field: ctx.activeField,
+            object_id: obj.id,
+            object_name: obj.name,
+            scale: st.activeScale,
+            suite: obj.suite,
+            redshift: obj.redshift,
+            b_kpc: bKpc,
+            sightline_id: store.getSelectedSightlineId() ?? null,
+            active_field: st.activeField,
           };
         },
         apiBase: API_BASE,
@@ -5339,9 +4484,61 @@ function bootstrap(): void {
     showToast('Cleared comparison reference');
   };
 
+  const ensurePerfHudMounted = (): Promise<import('./components/PerfHud').PerfHud> => {
+    if (perfHudInstance) return Promise.resolve(perfHudInstance);
+    if (!perfHudPromise) {
+      perfHudPromise = import('./components/PerfHud').then(({ PerfHud }) => {
+        const inst = new PerfHud();
+        perfHudInstance = inst;
+        root.append(inst.el);
+        inst.updateMemoryMb(store.get().telemetry.memoryMb);
+        inst.updateServerLatencies(
+          store.get().telemetry.rayLatencyMs,
+          store.get().telemetry.voxelizeLatencyMs,
+        );
+        inst.onVisibilityChange((visible) => {
+          viewport.setTelemetrySubscribed(visible, 'perf-hud');
+          if (perfToggleBtn) {
+            perfToggleBtn.classList.toggle('active', visible);
+            perfToggleBtn.setAttribute('aria-pressed', String(visible));
+          }
+          if (visible) {
+            void pollServerTelemetryForHud();
+            if (perfTelemetryTimer === null) {
+              perfTelemetryTimer = window.setInterval(() => {
+                void pollServerTelemetryForHud();
+              }, 10000);
+            }
+          } else {
+            if (perfTelemetryTimer !== null) {
+              window.clearInterval(perfTelemetryTimer);
+              perfTelemetryTimer = null;
+            }
+            perfTelemetryAbort?.abort();
+            perfTelemetryAbort = null;
+          }
+        });
+        return inst;
+      }).catch((err) => {
+        perfHudPromise = null;
+        throw err;
+      });
+    }
+    return perfHudPromise;
+  };
+
   const togglePerfHud = () => {
-    const next = perfHud.toggle();
-    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    if (perfHudInstance) {
+      const next = perfHudInstance.toggle();
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      return;
+    }
+    void ensurePerfHudMounted()
+      .then((inst) => {
+        const next = inst.toggle();
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      })
+      .catch(() => {});
   };
 
   const toggleVoronoiSuperres = () => {
@@ -6234,7 +5431,7 @@ function bootstrap(): void {
   let perfTelemetryAbort: AbortController | null = null;
 
   const pollServerTelemetryForHud = async () => {
-    if (!perfHud.isVisible()) return;
+    if (!perfHudInstance?.isVisible()) return;
     perfTelemetryAbort?.abort();
     const controller = new AbortController();
     perfTelemetryAbort = controller;
@@ -6253,7 +5450,7 @@ function bootstrap(): void {
             ? tel.ram_used_mb
             : null;
       if (memMb !== null) {
-        perfHud.updateMemoryMb(memMb);
+        perfHudInstance?.updateMemoryMb(memMb);
       }
       store.updateTelemetry({
         connected: true,
@@ -6272,35 +5469,8 @@ function bootstrap(): void {
     }
   };
 
-  perfHud.updateMemoryMb(store.get().telemetry.memoryMb);
-  perfHud.updateServerLatencies(
-    store.get().telemetry.rayLatencyMs,
-    store.get().telemetry.voxelizeLatencyMs,
-  );
-  perfHud.onVisibilityChange((visible) => {
-    viewport.setTelemetrySubscribed(visible, 'perf-hud');
-    if (perfToggleBtn) {
-      perfToggleBtn.classList.toggle('active', visible);
-      perfToggleBtn.setAttribute('aria-pressed', String(visible));
-    }
-    if (visible) {
-      void pollServerTelemetryForHud();
-      if (perfTelemetryTimer === null) {
-        perfTelemetryTimer = window.setInterval(() => {
-          void pollServerTelemetryForHud();
-        }, 10000);
-      }
-    } else {
-      if (perfTelemetryTimer !== null) {
-        window.clearInterval(perfTelemetryTimer);
-        perfTelemetryTimer = null;
-      }
-      perfTelemetryAbort?.abort();
-      perfTelemetryAbort = null;
-    }
-  });
   viewport.onTelemetry((data) => {
-    perfHud.updateGpuTelemetry(data);
+    perfHudInstance?.updateGpuTelemetry(data);
   });
 
   let activeFitsPath: string | null = null;
@@ -6725,7 +5895,7 @@ function bootstrap(): void {
   body.append(rail.el, split.el);
 
   shell.append(header.el, popoutToolbar.el, body, statusBar.el);
-  root.append(shell, perfHud.el);
+  root.append(shell);
 
   installUnifiedTooltip();
   installModalFocusTrap();
@@ -6860,10 +6030,15 @@ function bootstrap(): void {
     const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
     if (typeof ionCandidate === 'string' && ionCandidate.trim().length > 0) {
       spectra.setAnalysisSelectedIon(ionCandidate);
-      const mappedField = mapIonToStoreField(detail?.ionKey ?? ionCandidate);
-      if (mappedField && store.get().activeField !== mappedField) {
-        store.patch({ activeField: mappedField });
-      }
+      const ionLookup = detail?.ionKey ?? ionCandidate;
+      void import('./lib/fitsWorkspaceSync')
+        .then(({ mapIonToStoreField }) => {
+          const mappedField = mapIonToStoreField(ionLookup);
+          if (mappedField && store.get().activeField !== mappedField) {
+            store.patch({ activeField: mappedField });
+          }
+        })
+        .catch(() => {});
     }
   });
   window.addEventListener('cgs:select-sightline', (ev) => {
@@ -6927,8 +6102,8 @@ function bootstrap(): void {
       pushCurrentUndoSnapshot();
     }
     if (changed.has('telemetry')) {
-      perfHud.updateMemoryMb(state.telemetry.memoryMb);
-      perfHud.updateServerLatencies(
+      perfHudInstance?.updateMemoryMb(state.telemetry.memoryMb);
+      perfHudInstance?.updateServerLatencies(
         state.telemetry.rayLatencyMs,
         state.telemetry.voxelizeLatencyMs,
       );
