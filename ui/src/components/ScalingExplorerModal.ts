@@ -1,3 +1,4 @@
+import '../styles/scaling-explorer-modal.css';
 import {
   fetchCatalogColumns,
   fetchSubhaloDossier,
