@@ -467,9 +467,10 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // When the directory holds more packfiles than the LRU cache capacity, inspect uncached
-    // files using header-only validation so status polls never thrash the 32-entry LRU cache.
-    let use_header_only = candidates.len() > MAX_CACHED_PACKFILES;
+    // When the directory holds more packfiles than the LRU cache capacity, fully validate
+    // uncached files without inserting them into the cache so status polls never thrash the
+    // 32-entry LRU while still verifying TOC CRCs and payload bounds before reporting `valid`.
+    let bypass_cache_insert = candidates.len() > MAX_CACHED_PACKFILES;
 
     let mut files = Vec::with_capacity(candidates.len());
     let mut total_entries: u64 = 0;
@@ -485,14 +486,15 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
         let size_bytes = meta.len();
         let stamp = FileStamp::from_metadata(&meta);
 
-        let inspect_result = if use_header_only {
+        let inspect_result = if bypass_cache_insert {
             if let Some(header) = cache.get_cached_header(&canonical_file, stamp) {
                 Ok(header)
             } else {
                 open_regular_nofollow(&canonical_file)
                     .map_err(PackfileError::Io)
                     .and_then(|file| {
-                        PackfileReader::inspect_header_with_limits(file, HTTP_PACKFILE_LIMITS)
+                        PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS)
+                            .map(|reader| *reader.header())
                     })
             }
         } else {

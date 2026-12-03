@@ -533,10 +533,6 @@ fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
     kernel
 }
 
-/// Flux-conserving 1D Gaussian convolution via half-sample reflecting boundaries.
-///
-/// In the interior this is identical to standard discrete Gaussian convolution;
-/// at boundaries every unit of source flux is strictly conserved (`sum(out) == sum(in)`)
 /// Maximum allowed surface brightness / spectral feature amplitude (in 1e-18 erg/s/cm^2/arcsec^2)
 /// to prevent Inf/NaN overflow in bin-integrated emission and Poisson sampling.
 pub const MAX_SURFACE_BRIGHTNESS: f64 = 1.0e12;
