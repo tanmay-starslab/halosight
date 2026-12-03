@@ -2059,7 +2059,7 @@ export class AstroOrcaPanel {
         });
 
         slurmBar.append(summaryText, refreshSlurmBtn);
-        card.append(slurmBar);
+        drawer.append(slurmBar);
 
         const live = this.getNodeSlurmStatus(dag.id, selected.id);
         if (live) {
@@ -2087,7 +2087,7 @@ export class AstroOrcaPanel {
             logPre.textContent = live.stdout_tail;
             liveBox.append(logPre);
           }
-          card.append(liveBox);
+          drawer.append(liveBox);
         }
       }
 
