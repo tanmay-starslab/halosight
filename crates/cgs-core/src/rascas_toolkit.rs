@@ -692,8 +692,9 @@ fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
         sum += w;
     }
     if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
         for w in &mut k {
-            *w /= sum;
+            *w *= inv_sum;
         }
     }
     k
@@ -702,16 +703,21 @@ fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
 /// Convolves a 1D signal with a symmetric kernel using zero-edge padding into `out`.
 fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = data.len();
-    let half = kernel.len() / 2;
+    let k_len = kernel.len();
+    if n == 0 || k_len == 0 {
+        return;
+    }
+    let half = k_len / 2;
     for (i, dst) in out.iter_mut().enumerate().take(n) {
+        let j_start = half.saturating_sub(i);
+        let j_end = (n + half - i).min(k_len);
+        let src_start = i + j_start - half;
         let mut acc = 0.0;
-        let i_isize = i as isize;
-        let half_isize = half as isize;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let src_idx = i_isize + (j as isize) - half_isize;
-            if src_idx >= 0 && (src_idx as usize) < n {
-                acc += data[src_idx as usize] * kw;
-            }
+        for (&s, &kw) in data[src_start..src_start + (j_end - j_start)]
+            .iter()
+            .zip(&kernel[j_start..j_end])
+        {
+            acc += s * kw;
         }
         *dst = acc;
     }
@@ -727,40 +733,35 @@ fn convolve_2d_separable_flat(
     tmp: &mut [f64],
     out: &mut [f64],
 ) {
-    if ny == 0 || nx == 0 {
+    let k_len = kernel.len();
+    if ny == 0 || nx == 0 || k_len == 0 {
         return;
     }
-    let half = (kernel.len() / 2) as isize;
+    let half = k_len / 2;
 
-    // Horizontal pass
+    // Horizontal pass: branchless contiguous 1D convolution per row
     for y in 0..ny {
         let row_off = y * nx;
-        for x in 0..nx {
-            let mut acc = 0.0;
-            let x_isize = x as isize;
-            for (j, &kw) in kernel.iter().enumerate() {
-                let sx = x_isize + (j as isize) - half;
-                if sx >= 0 && (sx as usize) < nx {
-                    acc += img[row_off + (sx as usize)] * kw;
-                }
-            }
-            tmp[row_off + x] = acc;
-        }
+        convolve_1d_into(
+            &img[row_off..row_off + nx],
+            kernel,
+            &mut tmp[row_off..row_off + nx],
+        );
     }
 
-    // Vertical pass
+    // Vertical pass: outer y, middle valid kernel taps, inner contiguous x (cache-friendly + SIMD)
     for y in 0..ny {
         let row_off = y * nx;
-        let y_isize = y as isize;
-        for x in 0..nx {
-            let mut acc = 0.0;
-            for (j, &kw) in kernel.iter().enumerate() {
-                let sy = y_isize + (j as isize) - half;
-                if sy >= 0 && (sy as usize) < ny {
-                    acc += tmp[(sy as usize) * nx + x] * kw;
-                }
+        let out_row = &mut out[row_off..row_off + nx];
+        out_row.fill(0.0);
+        let j_start = half.saturating_sub(y);
+        let j_end = (ny + half - y).min(k_len);
+        for (j, &kw) in kernel[j_start..j_end].iter().enumerate() {
+            let sy = y + j_start + j - half;
+            let src_row = &tmp[sy * nx..(sy + 1) * nx];
+            for (dst, &src) in out_row.iter_mut().zip(src_row.iter()) {
+                *dst += src * kw;
             }
-            out[row_off + x] = acc;
         }
     }
 }
@@ -812,7 +813,7 @@ fn run_mcrt_resonant_transfer(
         1.0
     };
 
-    let mut total_weight: f64 = 0.0;
+    let total_weight = req.n_photons as f64;
     let mut escaped_weight: f64 = 0.0;
     let mut total_scat_weighted: f64 = 0.0;
 
@@ -820,6 +821,7 @@ fn run_mcrt_resonant_transfer(
     let inv_dv = 1.0 / dv;
     let ln_clump_lo = 0.25_f64.ln();
     let ln_clump_hi = 4.0_f64.ln();
+    let log_clump_thresh = (1.0e-3 / a_tau).ln();
     let a_tau_cbrt = a_tau.cbrt();
     let tau0_pow068 = tau_0.powf(0.68);
     let half_tau0_pow068 = (tau_0 * 0.5).powf(0.68);
@@ -829,12 +831,9 @@ fn run_mcrt_resonant_transfer(
     let nv_max_f = (nv as f64) - 0.5;
 
     for _ in 0..req.n_photons {
-        total_weight += 1.0;
-
         // Draw packet optical depth realization (clumpy CGM log-normal scatter ~0.25 dex)
         let log_clump = (0.28 * rng.next_normal()).clamp(ln_clump_lo, ln_clump_hi);
-        let clump_factor = log_clump.exp();
-        let local_a_tau_cbrt = if a_tau * clump_factor <= 1.0e-3 {
+        let local_a_tau_cbrt = if log_clump <= log_clump_thresh {
             0.1
         } else {
             a_tau_cbrt * (log_clump * (1.0 / 3.0)).exp()
@@ -913,8 +912,9 @@ fn run_mcrt_resonant_transfer(
     // [v_min, v_max] is preserved as missing rather than rescaled into the window)
     let total_escaped_area = escaped_weight * dv;
     if total_escaped_area > 0.0 {
+        let inv_area = 1.0 / total_escaped_area;
         for h in &mut hist {
-            *h /= total_escaped_area;
+            *h *= inv_area;
         }
     }
 
@@ -1140,6 +1140,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
 
     // Second pass: flux-weighted moment-1 and moment-2 (regularized in low-S/N outskirts)
     let sb_floor = (peak_sb_1e18 * 0.025).max(1.0e-6);
+    let raw_sb_floor = sb_floor * inv_dv_kms;
     for iy in 0..ny {
         let row_off = iy * nx;
         for ix in 0..nx {
@@ -1147,20 +1148,21 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
             let spaxel = &cube[base..base + nv];
             let mut w_sum = 0.0;
             let mut m1_num = 0.0;
-            for iv in 0..nv {
-                let w = spaxel[iv].max(0.0) * dv_kms;
+            for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
+                let w = s.max(0.0);
                 w_sum += w;
-                m1_num += w * vel_grid[iv];
+                m1_num += w * v;
             }
-            if w_sum > sb_floor {
-                let v_mean = m1_num / w_sum;
+            if w_sum > raw_sb_floor {
+                let inv_w_sum = 1.0 / w_sum;
+                let v_mean = m1_num * inv_w_sum;
                 let mut m2_num = 0.0;
-                for iv in 0..nv {
-                    let w = spaxel[iv].max(0.0) * dv_kms;
-                    let dv_i = vel_grid[iv] - v_mean;
+                for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
+                    let w = s.max(0.0);
+                    let dv_i = v - v_mean;
                     m2_num += w * dv_i * dv_i;
                 }
-                let disp = (m2_num / w_sum).max(0.0).sqrt();
+                let disp = (m2_num * inv_w_sum).max(0.0).sqrt();
                 moment1_vel_map[iy][ix] = v_mean.clamp(-v_half, v_half);
                 moment2_disp_map[iy][ix] = disp.clamp(0.0, v_half);
             } else {
@@ -1242,7 +1244,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         });
     }
 
-    radial_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    radial_pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut cum = 0.0;
     let mut half_light_radius_arcsec = r_scale_arcsec;
     for &(r, f) in &radial_pairs {
@@ -1262,21 +1264,26 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         if r_sky <= r_max_arcsec {
             integrated_noise_sq += spax_noise_sq;
             let base = p * nv;
-            for iv in 0..nv {
-                integrated_flux_per_kms[iv] += cube[base + iv] * spaxel_area_arcsec2;
+            for (dst, &src) in integrated_flux_per_kms.iter_mut().zip(&cube[base..base + nv]) {
+                *dst += src;
             }
         }
+    }
+    for v in &mut integrated_flux_per_kms {
+        *v *= spaxel_area_arcsec2;
     }
     let integrated_err_per_kms = integrated_noise_sq.sqrt().max(1.0e-8);
 
     // Build SpectralPoint array (units: 10^-18 erg s^-1 cm^-2 per 100 km/s)
     let mut integrated_spectrum = Vec::with_capacity(nv);
+    let inv_c_kms = 1.0 / C_KMS;
+    let total_flux_100 = total_flux_1e18 * 100.0;
+    let f_err_100 = integrated_err_per_kms * 100.0;
     for iv in 0..nv {
         let v = vel_grid[iv];
-        let lam_obs = lambda_obs_a * (1.0 + v / C_KMS);
+        let lam_obs = lambda_obs_a * (1.0 + v * inv_c_kms);
         let f_obs_100 = integrated_flux_per_kms[iv] * 100.0;
-        let f_int_100 = total_flux_1e18 * intrinsic_norm_spec[iv] * 100.0;
-        let f_err_100 = integrated_err_per_kms * 100.0;
+        let f_int_100 = total_flux_100 * intrinsic_norm_spec[iv];
         integrated_spectrum.push(SpectralPoint {
             velocity_kms: v,
             wavelength_obs_a: lam_obs,
@@ -2099,6 +2106,44 @@ mod tests {
                 ((a_tau.cbrt() * (log_clump / 3.0).exp()) - (a_tau * clump_ref).cbrt()).abs()
                     < 1e-12
             );
+        }
+    }
+
+    #[test]
+    fn perf_b55_branchless_conv_and_log_thresh_mcrt_golden_parity() {
+        // 1. Verify branchless 1D convolution matches naive bounds-checked reference
+        let data: Vec<f64> = (0..64)
+            .map(|i| (i as f64 * 0.23).sin() + 1.5 * (i as f64 * 0.07).cos())
+            .collect();
+        let kernel = gaussian_kernel_1d(2.1);
+        let mut out_opt = vec![0.0; data.len()];
+        convolve_1d_into(&data, &kernel, &mut out_opt);
+
+        let half = (kernel.len() / 2) as isize;
+        for (i, &got) in out_opt.iter().enumerate() {
+            let mut expected = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = i as isize + j as isize - half;
+                if idx >= 0 && (idx as usize) < data.len() {
+                    expected += data[idx as usize] * kw;
+                }
+            }
+            let rel = (got - expected).abs() / expected.abs().max(1.0);
+            assert!(rel <= 1.0e-12, "convolve_1d_into mismatch at {i}: rel={rel:.3e}");
+        }
+
+        // 2. Verify hoisted log-threshold check in MCRT matches clump_factor = exp(log_clump)
+        for &a_tau in &[1.0e-3_f64, 5.0e-3, 0.25, 42.5] {
+            let log_thresh = (1.0e-3 / a_tau).ln();
+            for k in -20..=20 {
+                let log_c = (k as f64) * 0.06;
+                let ref_low = a_tau * log_c.exp() <= 1.0e-3;
+                let opt_low = log_c <= log_thresh;
+                // Avoid exact floating-point boundary equality test
+                if (log_c - log_thresh).abs() > 1.0e-12 {
+                    assert_eq!(opt_low, ref_low, "threshold mismatch for a_tau={a_tau}, log_c={log_c}");
+                }
+            }
         }
     }
 }
