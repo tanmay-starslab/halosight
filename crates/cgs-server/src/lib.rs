@@ -100,6 +100,7 @@ pub mod stellar_evo_api;
 pub mod stellar_wind_api;
 pub mod substructure_api;
 pub mod svo_api;
+pub mod synthetic_ifu_api;
 pub mod tap_archive_api;
 pub mod terminal_api;
 pub mod timeseries_api;
