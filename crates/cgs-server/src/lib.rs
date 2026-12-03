@@ -1635,6 +1635,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(terminal_api::session_output_handler),
         )
         .route(
+            "/api/terminal/sessions/{id}/stream",
+            get(terminal_api::session_stream_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/interrupt",
+            post(terminal_api::session_interrupt_handler),
+        )
+        .route(
             "/api/terminal/sessions/{id}/cancel",
             post(terminal_api::session_cancel_handler),
         )

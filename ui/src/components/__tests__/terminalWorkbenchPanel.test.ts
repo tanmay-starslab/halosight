@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  type TerminalEventSourceLike,
+  TerminalWorkbenchPanel,
   WORKBENCH_OPT_IN_SNIPPET,
   WORKBENCH_QUICK_SNIPPETS,
   buildCwdBreadcrumbs,
@@ -11,6 +13,7 @@ import {
   renderAnsiToHtml,
   stripAnsiPlainText,
 } from '../TerminalWorkbenchPanel';
+import type { FloatingWindowHandle, FloatingWindowManager } from '../FloatingWindowManager';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -99,9 +102,14 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
     assert.ok(code.includes('/api/terminal/sessions'));
     assert.ok(code.includes('/exec'));
     assert.ok(code.includes('/output'));
+    assert.ok(code.includes('/stream'));
+    assert.ok(code.includes('/interrupt'));
     assert.ok(code.includes('/cancel'));
     assert.ok(code.includes('/clear'));
     assert.ok(code.includes('DELETE'));
+    assert.ok(code.includes('FloatingWindowManager'));
+    assert.ok(code.includes('floatElement'));
+    assert.ok(code.includes('dockWindow'));
 
     const agentCode = readSrc('components/AgentDashboardModal.ts');
     assert.ok(agentCode.includes('TerminalWorkbenchPanel'));
@@ -110,5 +118,267 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
     assert.ok(agentCode.includes('toggleFloatingTerminal'));
     assert.ok(code.includes('syncPolling'), 'must poll running sessions discovered via refresh()');
     assert.ok(code.includes('pausePolling'), 'must pause polling when drawer closes or panel destroys');
+  });
+
+  it('renders extended ANSI SGR (italic, strike, magenta, bg, 256-color, truecolor) safely with zero XSS', () => {
+    const raw =
+      '\x1b[3;9;35;42mMag\x1b[0m ' +
+      '\x1b[38;5;196mC256\x1b[0m ' +
+      '\x1b[38;2;40;220;90mRGB\x1b[0m ' +
+      '\x1bPignored-dcs\x1b\\\x1b(B<img src=x onerror=alert(1)>';
+
+    const segs = parseAnsiSegments(raw);
+    assert.equal(segs[0].text, 'Mag');
+    assert.deepEqual(segs[0].classes, [
+      'tw-ansi-italic',
+      'tw-ansi-strike',
+      'tw-ansi-magenta',
+      'tw-ansi-bg-ok',
+    ]);
+
+    const c256Seg = segs.find((s) => s.text === 'C256');
+    assert.ok(c256Seg);
+    assert.deepEqual(c256Seg.classes, ['tw-ansi-err']);
+
+    const rgbSeg = segs.find((s) => s.text === 'RGB');
+    assert.ok(rgbSeg);
+    assert.deepEqual(rgbSeg.classes, ['tw-ansi-ok']);
+
+    const html = renderAnsiToHtml(raw);
+    assert.ok(html.includes('<span class="tw-ansi-italic tw-ansi-strike tw-ansi-magenta tw-ansi-bg-ok">Mag</span>'));
+    assert.ok(html.includes('<span class="tw-ansi-err">C256</span>'));
+    assert.ok(html.includes('<span class="tw-ansi-ok">RGB</span>'));
+    assert.ok(!html.includes('ignored-dcs'));
+    assert.ok(!html.includes('<img '));
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  });
+
+  it('streams SSE chunks, sends SIGINT interrupt, and floats/docks via FloatingWindowManager', async () => {
+    class MiniEl {
+      tagName: string;
+      className = '';
+      textContent = '';
+      innerHTML = '';
+      type = '';
+      value = '';
+      disabled = false;
+      hidden = false;
+      autocomplete = '';
+      spellcheck = false;
+      placeholder = '';
+      tabIndex = 0;
+      scrollTop = 0;
+      scrollHeight = 100;
+      attrs = new Map<string, string>();
+      children: MiniEl[] = [];
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      classList = {
+        set: new Set<string>(),
+        add: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.add(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        remove: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.delete(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        toggle: (c: string, force?: boolean) => {
+          const next = force ?? !this.classList.set.has(c);
+          if (next) this.classList.set.add(c);
+          else this.classList.set.delete(c);
+          this.className = Array.from(this.classList.set).join(' ');
+          return next;
+        },
+        contains: (c: string) => this.classList.set.has(c),
+      };
+      constructor(tag: string) {
+        this.tagName = tag.toUpperCase();
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      }
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      append(...nodes: MiniEl[]) {
+        this.children.push(...nodes);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      querySelectorAll() {
+        return [];
+      }
+      focus() {}
+      setSelectionRange() {}
+      remove() {}
+    }
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => new MiniEl(tag),
+    };
+
+    try {
+      const openedUrls: string[] = [];
+      let closedStreams = 0;
+      const streamListeners = new Map<string, Array<(ev: MessageEvent | Event) => void>>();
+      const fakeEventSource: TerminalEventSourceLike = {
+        addEventListener(type, fn) {
+          const list = streamListeners.get(type) ?? [];
+          list.push(fn);
+          streamListeners.set(type, list);
+        },
+        close() {
+          closedStreams += 1;
+        },
+      };
+
+      const fetchCalls: Array<{ url: string; method: string }> = [];
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        fetchCalls.push({ url, method });
+
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              requires_auth: false,
+              loopback_bind: true,
+              snippets: WORKBENCH_QUICK_SNIPPETS,
+              sessions: [
+                {
+                  id: 'term-42',
+                  label: 'Shell 42',
+                  cwd: '/scratch/astro',
+                  activate_env: true,
+                  active_env: 'astro-py',
+                  running: true,
+                  command_count: 1,
+                  last_exit_code: null,
+                  buffered_bytes: 0,
+                  next_seq: 1,
+                  created_at_ms: 1,
+                  updated_at_ms: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-42/output')) {
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-42',
+              label: 'Shell 42',
+              cwd: '/scratch/astro',
+              active_env: 'astro-py',
+              running: true,
+              chunks: [],
+              next_seq: 1,
+              dropped_chunks: 0,
+              total_bytes: 0,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-42/interrupt') && method === 'POST') {
+          return new Response(
+            JSON.stringify({ session_id: 'term-42', interrupted: true, signal: 'SIGINT' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      let floatCalled = 0;
+      let dockCalled = 0;
+      let closeCalled = 0;
+      let capturedOnDock: ((id: string) => void) | undefined;
+      const fakeFwManager = {
+        floatElement(_el: HTMLElement, opts: { id?: string; onDock?: (id: string) => void }) {
+          floatCalled += 1;
+          capturedOnDock = opts.onDock;
+          return { id: opts.id ?? 'terminal-workbench' } as FloatingWindowHandle;
+        },
+        dockWindow(id: string) {
+          dockCalled += 1;
+          capturedOnDock?.(id);
+          return true;
+        },
+        closeWindow() {
+          closeCalled += 1;
+          return true;
+        },
+      } as unknown as FloatingWindowManager;
+
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        eventSourceFactory: (url) => {
+          openedUrls.push(url);
+          return fakeEventSource;
+        },
+        floatingWindowManager: fakeFwManager,
+      });
+
+      await panel.refresh();
+      assert.equal(openedUrls.length, 1);
+      assert.ok(openedUrls[0].includes('/api/terminal/sessions/term-42/stream'));
+
+      // Emit SSE snapshot and chunk events
+      const emit = (type: string, payload: unknown) => {
+        for (const fn of streamListeners.get(type) ?? []) {
+          fn({ data: JSON.stringify(payload) } as MessageEvent);
+        }
+      };
+      emit('snapshot', {
+        session_id: 'term-42',
+        label: 'Shell 42',
+        cwd: '/scratch/astro',
+        running: true,
+        next_seq: 1,
+      });
+      assert.equal(panel.isStreamConnected('term-42'), true);
+
+      emit('chunk', {
+        seq: 1,
+        command_id: 1,
+        stream: 'stdout',
+        text: '\x1b[32mstreamed-ok\x1b[0m',
+        timestamp_ms: Date.now(),
+      });
+
+      // Interrupt active command -> POST .../interrupt
+      const interrupted = await panel.interruptActiveCommand();
+      assert.equal(interrupted, true);
+      assert.ok(
+        fetchCalls.some(
+          (c) => c.method === 'POST' && c.url.endsWith('/api/terminal/sessions/term-42/interrupt'),
+        ),
+      );
+
+      // 1-click Float Terminal -> FloatingWindowManager.floatElement / dockWindow
+      assert.equal(panel.isFloated(), false);
+      assert.equal(panel.toggleFloatWindow(), true);
+      assert.equal(panel.isFloated(), true);
+      assert.equal(floatCalled, 1);
+
+      assert.equal(panel.toggleFloatWindow(), false);
+      assert.equal(panel.isFloated(), false);
+      assert.equal(dockCalled, 1);
+
+      // Re-float and verify destroy cleans up both floating window and SSE stream
+      panel.toggleFloatWindow();
+      panel.destroy();
+      assert.equal(closedStreams, 1);
+      assert.equal(closeCalled, 1);
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
   });
 });
