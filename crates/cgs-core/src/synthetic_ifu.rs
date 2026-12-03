@@ -19,10 +19,16 @@
 //!    extraction and circular aperture 1D spectrum extraction.
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
 /// Speed of light in vacuum (`km/s`).
 pub const C_KMS: f64 = 299_792.458;
+
+/// Planck's constant times speed of light in `eV * Angstrom`.
+const HC_EV_ANGSTROM: f64 = 12_398.419_84;
+
+/// XRISM/Resolve nominal constant energy resolution FWHM (`eV`; Tashiro et al. 2020).
+const XRISM_RESOLVE_FWHM_EV: f64 = 5.0;
 
 /// Gaussian FWHM to sigma conversion factor: `1 / (2 * sqrt(2 * ln 2))`.
 const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
@@ -420,14 +426,95 @@ impl SplitMix64 {
         let u2 = self.next_uniform();
         (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
     }
+
+    /// Sample an integer count from `Poisson(lambda)`.
+    ///
+    /// Uses Knuth's exact algorithm for `lambda < 64` (critical for low-count faint channels
+    /// where Poisson discreteness and skewness matter) and a rounded non-negative Gaussian
+    /// draw for `lambda >= 64`.
+    fn next_poisson(&mut self, lambda: f64) -> f64 {
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return 0.0;
+        }
+        if lambda < 64.0 {
+            let threshold = (-lambda).exp();
+            let mut k = 0u64;
+            let mut prod = 1.0_f64;
+            loop {
+                k += 1;
+                prod *= self.next_uniform();
+                if prod <= threshold {
+                    return (k - 1) as f64;
+                }
+            }
+        } else {
+            (lambda + lambda.sqrt() * self.next_normal())
+                .round()
+                .max(0.0)
+        }
+    }
+}
+
+/// Complementary error function `erfc(x)` for `x >= 0` (Abramowitz & Stegun 7.1.26,
+/// max absolute error `< 1.5e-7`). Direct evaluation avoids catastrophic cancellation
+/// in Gaussian bin integrals far in the line wings.
+fn erfc_nonneg(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x > 26.0 {
+        return 0.0;
+    }
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    (poly * (-x * x).exp()).clamp(0.0, 1.0)
+}
+
+/// Exact fraction of a unit-area Gaussian `N(0, sigma^2)` falling inside `[x_lo, x_hi]`.
+fn gaussian_bin_fraction(x_lo: f64, x_hi: f64, sigma: f64) -> f64 {
+    if !sigma.is_finite() || sigma <= 0.0 || x_hi <= x_lo {
+        return 0.0;
+    }
+    let inv = 1.0 / (SQRT_2 * sigma);
+    let a = x_lo * inv;
+    let b = x_hi * inv;
+    let frac = if a >= 0.0 {
+        0.5 * (erfc_nonneg(a) - erfc_nonneg(b))
+    } else if b <= 0.0 {
+        0.5 * (erfc_nonneg(-b) - erfc_nonneg(-a))
+    } else {
+        1.0 - 0.5 * (erfc_nonneg(-a) + erfc_nonneg(b))
+    };
+    frac.max(0.0)
+}
+
+/// Half-sample reflecting boundary map (`-1 -> 0`, `-2 -> 1`, `n -> n-1`, `n+1 -> n-2`).
+///
+/// Periodic with period `2 * n`, making symmetric Gaussian convolution doubly-stochastic:
+/// total flux is conserved strictly (`sum(out) == sum(in)`) and flat continua remain exact.
+#[inline]
+fn reflect_half_sample(idx: isize, n: usize) -> usize {
+    let period = (2 * n) as isize;
+    let r = idx.rem_euclid(period) as usize;
+    if r < n {
+        r
+    } else {
+        2 * n - 1 - r
+    }
 }
 
 /// Build a normalized 1D discrete Gaussian kernel of half-width `ceil(4 * sigma)`.
+///
+/// Does not silently truncate broad kernels at 64 pixels; supports arbitrarily broad
+/// instrument LSFs/PSFs up to the maximum valid grid ratio.
 fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
     if !sigma_pix.is_finite() || sigma_pix <= 1e-6 {
         return vec![1.0];
     }
-    let radius = (4.0 * sigma_pix).ceil().clamp(1.0, 64.0) as usize;
+    let radius = (4.0 * sigma_pix).ceil().clamp(1.0, 65_536.0) as usize;
     let len = 2 * radius + 1;
     let inv_2sig2 = 0.5 / (sigma_pix * sigma_pix);
     let mut kernel = Vec::with_capacity(len);
@@ -446,10 +533,12 @@ fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
     kernel
 }
 
-/// Flux-conserving 1D Gaussian convolution via scatter with clamped boundaries.
+/// Flux-conserving 1D Gaussian convolution via half-sample reflecting boundaries.
 ///
 /// In the interior this is identical to standard discrete Gaussian convolution;
-/// at boundaries every unit of source flux is strictly conserved (`sum(out) == sum(in)`).
+/// at boundaries every unit of source flux is strictly conserved (`sum(out) == sum(in)`)
+/// and flat continua are preserved without edge pile-up. When the kernel radius exceeds
+/// the grid length `n`, weights are folded modulo `2 * n` so the result is exact in `O(n^2)`.
 fn convolve_1d_flux_conserving(input: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = input.len();
     out.fill(0.0);
@@ -461,16 +550,40 @@ fn convolve_1d_flux_conserving(input: &[f64], kernel: &[f64], out: &mut [f64]) {
         out.copy_from_slice(input);
         return;
     }
-    let max_idx = (n - 1) as isize;
-    for (i, &val) in input.iter().enumerate() {
-        if val == 0.0 {
-            continue;
+    if radius < n {
+        for (i, &val) in input.iter().enumerate() {
+            if val == 0.0 {
+                continue;
+            }
+            let center = i as isize;
+            for (k_idx, &kw) in kernel.iter().enumerate() {
+                let offset = k_idx as isize - radius as isize;
+                let dst = reflect_half_sample(center + offset, n);
+                out[dst] += val * kw;
+            }
         }
-        let center = i as isize;
+    } else {
+        // Fold kernel modulo the 2*n reflection period for exact O(n^2) broad-kernel convolution.
+        let period = 2 * n;
+        let period_i = period as isize;
+        let mut folded = vec![0.0_f64; period];
         for (k_idx, &kw) in kernel.iter().enumerate() {
             let offset = k_idx as isize - radius as isize;
-            let dst = (center + offset).clamp(0, max_idx) as usize;
-            out[dst] += val * kw;
+            let m = offset.rem_euclid(period_i) as usize;
+            folded[m] += kw;
+        }
+        for (i, &val) in input.iter().enumerate() {
+            if val == 0.0 {
+                continue;
+            }
+            let center = i as isize;
+            for (m, &kw) in folded.iter().enumerate() {
+                if kw == 0.0 {
+                    continue;
+                }
+                let dst = reflect_half_sample(center + m as isize, n);
+                out[dst] += val * kw;
+            }
         }
     }
 }
@@ -669,6 +782,16 @@ fn validate_and_resolve(
         ));
     }
 
+    // XRISM/Resolve is an X-ray microcalorimeter with approximately constant energy resolution
+    // (~5 eV FWHM across 0.3-12 keV), so its resolving power R = E / dE scales inversely with
+    // observed wavelength unless the caller explicitly specifies a resolving_power override.
+    if req.instrument == SyntheticIfuInstrument::XrismResolve && req.resolving_power.is_none() {
+        let photon_energy_ev = HC_EV_ANGSTROM / primary_obs_a;
+        let eff_r = (photon_energy_ev / XRISM_RESOLVE_FWHM_EV).max(1.0);
+        meta.resolving_power = eff_r;
+        meta.lsf_fwhm_kms = C_KMS / eff_r;
+    }
+
     Ok((meta, features, aperture_r))
 }
 
@@ -768,7 +891,10 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 }
             }
 
-            // Add emission features with exact discrete normalization so sum(F * d_lambda) == SB.
+            // Add emission features via exact bin-integrated Gaussian flux fractions so
+            // in-window lines conserve flux accurately while truncated/off-window lines
+            // retain only the true fraction inside the spectral window.
+            let half_dl = 0.5 * d_lambda_a;
             for feat in features.iter().filter(|f| !f.is_absorption) {
                 let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
                 let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
@@ -778,18 +904,13 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 if sig_a <= 0.0 || target_sb <= 0.0 {
                     continue;
                 }
-                let inv_2sig2 = 0.5 / (sig_a * sig_a);
-                let mut profile_sum = 0.0;
-                for &lam in &wavelength_a {
-                    let dl = lam - lam_shifted;
-                    profile_sum += (-dl * dl * inv_2sig2).exp();
-                }
-                if profile_sum > 0.0 {
-                    let norm = target_sb / (profile_sum * d_lambda_a);
-                    for iw in 0..nw {
-                        let dl = wavelength_a[iw] - lam_shifted;
-                        cube[base + iw] += norm * (-dl * dl * inv_2sig2).exp();
-                    }
+                for (iw, &lam) in wavelength_a.iter().enumerate() {
+                    let frac = gaussian_bin_fraction(
+                        lam - half_dl - lam_shifted,
+                        lam + half_dl - lam_shifted,
+                        sig_a,
+                    );
+                    cube[base + iw] += (target_sb * frac) / d_lambda_a;
                 }
             }
         }
@@ -866,21 +987,25 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
         }
     }
 
-    // Stage 4: Photon (Poisson) + detector read noise.
+    // Stage 4: Photon (Poisson) + sky + detector read noise.
     let mut noise_sigma_cube = vec![0.0_f64; n_spax * nw];
     let exp_hr = req.exposure_time_s / 3600.0;
     let sky_sigma = meta.sensitivity_1e18_cgs / exp_hr.sqrt();
     let gain_t = (meta.gain_e_per_flux_s * req.exposure_time_s).max(1e-9);
     let read_sigma = meta.read_noise_e / gain_t;
+    let bg_sigma = (sky_sigma * sky_sigma + read_sigma * read_sigma).sqrt();
     let mut rng = SplitMix64::new(req.seed);
 
     for idx in 0..cube.len() {
         let signal = cube[idx].max(0.0);
         let photon_var = signal / gain_t;
-        let sigma = (photon_var + sky_sigma * sky_sigma + read_sigma * read_sigma).sqrt();
+        let sigma = (photon_var + bg_sigma * bg_sigma).sqrt();
         noise_sigma_cube[idx] = sigma;
         if req.include_noise {
-            cube[idx] += sigma * rng.next_normal();
+            let mean_counts = signal * gain_t;
+            let sampled_counts = rng.next_poisson(mean_counts);
+            let source_flux = sampled_counts / gain_t;
+            cube[idx] = source_flux + bg_sigma * rng.next_normal();
         }
     }
     let final_total_flux = sum_cube_flux(&cube);
@@ -1234,5 +1359,204 @@ mod tests {
             ..Default::default()
         };
         assert!(synthesize_ifu_cube(&bad).is_err());
+    }
+
+    #[test]
+    fn off_window_and_truncated_emission_lines_preserve_true_fraction() {
+        // 1. Secondary [N II] 6583.45 A is ~943 km/s away from H-alpha 6562.801 A,
+        // well outside a +/- 200 km/s window; it must not pile flux into the window edge.
+        let req_off = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 9,
+            ny: 9,
+            n_wave: 64,
+            half_window_kms: 200.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 30.0,
+            include_noise: false,
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "H-alpha 6563".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 0.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+                SpectralFeatureSpec {
+                    name: "[N II] 6583".to_string(),
+                    rest_wavelength_a: 6583.45,
+                    amplitude: 50.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+            ],
+            ..Default::default()
+        };
+        let res_off = synthesize_ifu_cube(&req_off).expect("off-window feature should succeed");
+        let center_idx = (res_off.ny / 2) * res_off.nx + (res_off.nx / 2);
+        assert!(
+            res_off.moments.moment0_sb[center_idx] < 1e-4,
+            "off-window line must not renormalize into edge channels, got M0={}",
+            res_off.moments.moment0_sb[center_idx]
+        );
+
+        // 2. A line centered right at the +half_window_kms edge should retain ~50% of its SB.
+        let edge_rest_a = 6562.801 * (1.0 + 200.0 / C_KMS);
+        let req_half = SyntheticIfuRequest {
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "H-alpha 6563".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 0.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+                SpectralFeatureSpec {
+                    name: "Edge line".to_string(),
+                    rest_wavelength_a: edge_rest_a,
+                    amplitude: 20.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+            ],
+            ..req_off
+        };
+        let res_half = synthesize_ifu_cube(&req_half).expect("edge line should succeed");
+        let m0_half = res_half.moments.moment0_sb[center_idx];
+        assert!(
+            (m0_half - 10.0).abs() < 1.5,
+            "edge-centered line should retain ~50% (~10.0) of its SB, got {m0_half}"
+        );
+    }
+
+    #[test]
+    fn xrism_resolve_uses_constant_energy_resolution_across_bandpass() {
+        // Fe XXV w at z=0 (6.700 keV => R ≈ 1340)
+        let req_fe = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::XrismResolve,
+            redshift: 0.0,
+            nx: 8,
+            ny: 8,
+            n_wave: 48,
+            include_noise: false,
+            ..Default::default()
+        };
+        let res_fe = synthesize_ifu_cube(&req_fe).expect("XRISM Fe-K should succeed");
+        assert!(
+            (res_fe.instrument.resolving_power - 1340.0).abs() < 2.0,
+            "expected Fe-K R≈1340, got {}",
+            res_fe.instrument.resolving_power
+        );
+
+        // O VIII Ly-alpha at z=0 (18.969 A = 653.6 eV => R ≈ 130.7)
+        let req_o8 = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::XrismResolve,
+            redshift: 0.0,
+            nx: 8,
+            ny: 8,
+            n_wave: 64,
+            half_window_kms: 3000.0,
+            include_noise: false,
+            features: vec![SpectralFeatureSpec {
+                name: "O VIII Lya".to_string(),
+                rest_wavelength_a: 18.969,
+                amplitude: 15.0,
+                is_absorption: false,
+                intrinsic_sigma_kms: Some(100.0),
+            }],
+            ..Default::default()
+        };
+        let res_o8 = synthesize_ifu_cube(&req_o8).expect("XRISM O VIII should succeed");
+        let expected_r = (HC_EV_ANGSTROM / 18.969) / XRISM_RESOLVE_FWHM_EV;
+        assert!(
+            (res_o8.instrument.resolving_power - expected_r).abs() < 1.0,
+            "expected O VIII R≈{expected_r:.1}, got {}",
+            res_o8.instrument.resolving_power
+        );
+        assert!(
+            res_o8.instrument.lsf_fwhm_kms > 9.0 * res_fe.instrument.lsf_fwhm_kms,
+            "O VIII LSF FWHM should be ~10x broader in velocity than Fe-K"
+        );
+
+        // Explicit resolving_power override must still be respected.
+        let req_override = SyntheticIfuRequest {
+            resolving_power: Some(2000.0),
+            ..req_o8
+        };
+        let res_override = synthesize_ifu_cube(&req_override).expect("override should succeed");
+        assert!((res_override.instrument.resolving_power - 2000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn broad_lsf_kernel_is_not_truncated_and_preserves_flat_continuum() {
+        // MUSE with n_wave=256 and half_window_kms=50 => lsf_sigma_pix ≈ 108 (> 64).
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 8,
+            ny: 8,
+            n_wave: 256,
+            half_window_kms: 50.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 10.0,
+            include_noise: false,
+            include_cube: true,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("broad LSF synthesis should succeed");
+        assert!(res.diagnostics.convolution_flux_rel_err < 1e-11);
+        let lsf_sigma_pix = res.diagnostics.lsf_sigma_a / res.diagnostics.d_lambda_a;
+        assert!(lsf_sigma_pix > 100.0);
+
+        // Verify a flat continuum with zero line emission remains identically flat after LSF.
+        let req_flat = SyntheticIfuRequest {
+            peak_surface_brightness: 0.0,
+            continuum_sb: 12.0,
+            ..req
+        };
+        let res_flat = synthesize_ifu_cube(&req_flat).expect("flat continuum should succeed");
+        let cube = res_flat.cube_flux.as_ref().unwrap();
+        let center_idx = (res_flat.ny / 2) * res_flat.nx + (res_flat.nx / 2);
+        let slice = &cube[center_idx * res_flat.n_wave..(center_idx + 1) * res_flat.n_wave];
+        let first = slice[0];
+        assert!(first > 0.0);
+        for &val in slice {
+            assert!(
+                (val - first).abs() < 1e-11,
+                "flat continuum should not develop boundary ripple after LSF: {val} vs {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn poisson_photon_sampling_matches_faint_count_statistics() {
+        let mut rng = SplitMix64::new(12345);
+        let lambda = 2.0_f64;
+        let n = 20_000usize;
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        let mut zeros = 0usize;
+        for _ in 0..n {
+            let k = rng.next_poisson(lambda);
+            assert!(k >= 0.0 && (k - k.round()).abs() < 1e-12);
+            if k == 0.0 {
+                zeros += 1;
+            }
+            sum += k;
+            sum_sq += k * k;
+        }
+        let mean = sum / (n as f64);
+        let var = (sum_sq / (n as f64)) - mean * mean;
+        let p_zero = (zeros as f64) / (n as f64);
+        let expected_p_zero = (-lambda).exp();
+        assert!((mean - lambda).abs() < 0.05, "mean={mean}");
+        assert!((var - lambda).abs() < 0.08, "var={var}");
+        assert!(
+            (p_zero - expected_p_zero).abs() < 0.015,
+            "p_zero={p_zero}, expected={expected_p_zero}"
+        );
     }
 }
