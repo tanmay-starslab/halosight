@@ -83,7 +83,7 @@ const PROXY_TEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 pub const OPENROUTER_AUTH_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 
-const ALLOWED_LOCAL_CLIS: [&str; 4] = ["claude", "codex", "gemini", "ollama"];
+const ALLOWED_LOCAL_CLIS: [&str; 5] = ["claude", "codex", "gemini", "ollama", "vllm"];
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -8121,7 +8121,7 @@ mod tests {
             .iter()
             .filter_map(|c| c["id"].as_str())
             .collect();
-        assert_eq!(cli_ids, vec!["claude", "codex", "gemini", "ollama"]);
+        assert_eq!(cli_ids, vec!["claude", "codex", "gemini", "ollama", "vllm"]);
 
         assert_eq!(body["ollama"]["reachable"], true);
         assert_eq!(
