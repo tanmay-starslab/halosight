@@ -147,6 +147,7 @@ pub mod stretch;
 pub mod substructure;
 pub mod survey;
 pub mod swift_toolkit;
+pub mod synthetic_ifu;
 pub mod tau_attribution;
 pub mod tap_archive;
 pub(crate) mod text_util;
