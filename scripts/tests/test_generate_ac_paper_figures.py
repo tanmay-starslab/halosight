@@ -295,7 +295,10 @@ def test_manuscript_references_all_generated_artifacts() -> None:
     # Caption wording must match Figure 2's Codex P1 title ("Independent Octree LOD 2D Fidelity")
     assert "Independent Octree LOD 2D Fidelity" in manuscript_tex
 
-    # README must document the 1-command figure generator invocation
+    # README must document the full paper-scale figure generator invocation
     assert "scripts/generate_ac_paper_figures.py" in readme_md
     assert "--out-dir paper/ac_astro3dgs/figures" in readme_md
+    # Quick smoke run must not overwrite paper/ac_astro3dgs/figures consumed by manuscript.tex
+    assert "generate_ac_paper_figures.py --out-dir paper/ac_astro3dgs/figures" not in readme_md
+    assert "--out-dir /tmp/halosight_ac_smoke_figures" in readme_md
 

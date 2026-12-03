@@ -31,23 +31,23 @@ python3 scripts/generate_ac_paper_figures.py \
   --out-dir paper/ac_astro3dgs/figures
 ```
 
-**Quick synthetic 1-command smoke reproduction** ($N \in \{2\text{k}, 5\text{k}, 10\text{k}\}$, $64\times 64$ grid, no pre-computed JSON required):
+**Quick synthetic 1-command smoke reproduction** ($N \in \{2\text{k}, 5\text{k}, 10\text{k}\}$, $64\times 64$ grid, no pre-computed JSON required — writes to a separate temporary directory so it does not overwrite the full paper-scale artifacts in `paper/ac_astro3dgs/figures/`):
 
 ```bash
-python3 scripts/generate_ac_paper_figures.py --out-dir paper/ac_astro3dgs/figures
+python3 scripts/generate_ac_paper_figures.py --out-dir /tmp/halosight_ac_smoke_figures
 ```
 
-To run the same benchmark and figure generator on a local FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot (requires `h5py`):
+To run the same benchmark and figure generator on a local FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot into a separate output directory (requires `h5py`):
 
 ```bash
 python3 scripts/benchmark_astro_3dgs.py \
   --hdf5 /path/to/snap_600.hdf5 \
   --ratios 1 4 16 64 \
   --center \
-  --json-out paper/ac_astro3dgs/astro3dgs_hdf5_bench.json && \
+  --json-out /tmp/halosight_ac_hdf5_bench.json && \
 python3 scripts/generate_ac_paper_figures.py \
-  --bench-json paper/ac_astro3dgs/astro3dgs_hdf5_bench.json \
-  --out-dir paper/ac_astro3dgs/figures
+  --bench-json /tmp/halosight_ac_hdf5_bench.json \
+  --out-dir /tmp/halosight_ac_hdf5_figures
 ```
 
 ### 2. Core Physics Verification Suite (`paper_benchmarks.rs`)
@@ -78,7 +78,7 @@ cargo test -p cgs-core packfile
 
 ## Compiling the Manuscript PDF
 
-First generate `paper/ac_astro3dgs/figures/` using the one-command reproduction above, then compile with a LaTeX distribution providing `elsarticle` (`texlive-publishers` / TeX Live) and `bibtex`:
+First generate `paper/ac_astro3dgs/figures/` using the **full paper-scale sweep** command above (not the quick smoke run), then compile with a LaTeX distribution providing `elsarticle` (`texlive-publishers` / TeX Live) and `bibtex`:
 
 ```bash
 cd paper/ac_astro3dgs
