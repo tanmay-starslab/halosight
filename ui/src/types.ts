@@ -6,6 +6,8 @@ export type LayoutMode = 'split' | '3d' | 'spectra';
 
 export type UiMode = 'research' | 'explorer';
 
+export type ExperienceMode = 'guided' | 'advanced';
+
 export type ThemeMode = 'dark' | 'light';
 
 export type RenderMode = 'absorption' | 'emission' | 'volume' | 'slice';
@@ -381,6 +383,7 @@ export interface SightlineAnomalyFlag {
 export interface StudioState {
   engineMode: EngineMode;
   uiMode: UiMode;
+  experienceMode: ExperienceMode;
   layoutMode: LayoutMode;
   swapPanes: boolean;
   theme: ThemeMode;
