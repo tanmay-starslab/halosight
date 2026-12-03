@@ -353,8 +353,44 @@ class TestDocsAccuracy(unittest.TestCase):
             "REST API",
             ".halosight.json",
             "Golden Science",
+            # Wave 93C: Astro-3DGS & CGSSPLT1, yt 2D Maps + DS9 .reg + Blink, Literature + CLOUDY c23.01 + IFU
+            "astro-3dgs",
+            "astro-3dgs-physics",
+            "cgssplt1-packs",
+            "CGSSPLT1",
+            "Beer-Lambert",
+            "Analytical 1D Sightlines",
+            "maps-ds9-blink",
+            "yt-2d-maps",
+            "ds9-regions-blink",
+            "ProjectionPlot",
+            "SlicePlot",
+            "DS9 v4.1",
+            "Frame Blink",
+            "literature-cloudy-ifu",
+            "literature-table-ingestion",
+            "cloudy-c23-grid",
+            "multi-instrument-ifu",
+            "c23.01",
+            "grid_ions.hdf5",
+            "/api/science/synthetic-ifu",
+            "JWST/NIRSpec",
+            "XRISM/Resolve",
         ):
             self.assertIn(marker, index_html, f"Missing '{marker}' in docs-site/index.html")
+
+        # Verify zero emojis in docs-site assets
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+        for name, content in (
+            ("index.html", index_html),
+            ("styles.css", styles_css),
+            ("docs.js", docs_js),
+        ):
+            self.assertIsNone(emoji_re.search(content), f"Emoji character found in docs-site/{name}")
+
+        # Verify Wave 93C search normalization helper is wired in docs.js
+        self.assertIn("normalizeSearchText", docs_js)
+        self.assertIn("search: (query) => searchEntries(query, searchIndex)", docs_js)
 
 
 if __name__ == "__main__":

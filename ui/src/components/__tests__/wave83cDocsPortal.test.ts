@@ -141,4 +141,64 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
     assert.ok(!spectra.includes('rgba(20, 18, 13, 0.94)'), 'spectra-observatory.css must replace dark hardcoded caliper badge');
     assert.ok(!hdf5.includes('background: rgba(0, 0, 0, 0.22)'), 'hdf5-modal.css must use var(--bg-canvas) on filter input');
   });
+
+  it('Wave 93C: documents Astro-3DGS/CGSSPLT1, yt 2D Maps/DS9 .reg/Blink, and Literature/CLOUDY c23.01/IFU with searchable zero-CDN hygiene', () => {
+    const html = readRepoFile('docs-site/index.html');
+    const css = readRepoFile('docs-site/styles.css');
+    const js = readRepoFile('docs-site/docs.js');
+
+    // Strict hygiene: zero CDN, zero raw title=, zero middle dots/bullets, zero emojis
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u;
+    for (const [name, content] of [
+      ['index.html', html],
+      ['styles.css', css],
+      ['docs.js', js],
+    ] as const) {
+      assert.ok(!emojiRe.test(content), `${name} must not contain emojis`);
+      assert.ok(!content.includes('\u00b7'), `${name} must not contain middle dot U+00B7`);
+      assert.ok(!content.includes('\u2022'), `${name} must not contain bullet U+2022`);
+      for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
+        assert.ok(!content.includes(cdn), `${name} must not reference external CDN ${cdn}`);
+      }
+    }
+    assert.ok(!/\btitle=/.test(html), 'docs-site/index.html must not contain raw HTML title= attributes');
+
+    // Section 1: Astro-3DGS & Progressive CGSSPLT1 Packs
+    for (const id of ['astro-3dgs', 'astro-3dgs-physics', 'cgssplt1-packs']) {
+      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
+      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
+    }
+    assert.ok(html.includes('CGSSPLT1'), 'Astro-3DGS section must document CGSSPLT1');
+    assert.ok(html.includes('Beer-Lambert'), 'Astro-3DGS section must document Beer-Lambert dust mode');
+    assert.ok(html.includes('Optically-Thin'), 'Astro-3DGS section must document optically-thin additive mode');
+    assert.ok(html.includes('Analytical 1D Sightlines'), 'Astro-3DGS section must document analytical 1D sightlines');
+
+    // Section 2: yt-Grade 2D Maps, SAOImage DS9 .reg Regions & Frame Blink
+    for (const id of ['maps-ds9-blink', 'yt-2d-maps', 'ds9-regions-blink']) {
+      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
+      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
+    }
+    assert.ok(html.includes('ProjectionPlot'), '2D Maps section must document ProjectionPlot');
+    assert.ok(html.includes('SlicePlot'), '2D Maps section must document SlicePlot');
+    assert.ok(html.includes('DS9 v4.1'), 'DS9 section must document DS9 v4.1 .reg support');
+    assert.ok(html.includes('Frame Blink'), 'DS9 section must document Frame Blink');
+
+    // Section 3: Structured Literature Table Ingestion & CLOUDY c23.01 / Multi-Instrument IFU
+    for (const id of ['literature-cloudy-ifu', 'literature-table-ingestion', 'cloudy-c23-grid', 'multi-instrument-ifu']) {
+      assert.ok(html.includes(`href="#${id}"`), `Sidebar TOC must link to #${id}`);
+      assert.ok(html.includes(`id="${id}"`), `index.html must contain #${id}`);
+    }
+    assert.ok(html.includes('Markdown pipe-table'), 'Literature section must document Markdown table ingestion');
+    assert.ok(html.includes('CSV/TSV'), 'Literature section must document CSV/TSV ingestion');
+    assert.ok(html.includes('c23.01'), 'CLOUDY section must document c23.01 external HDF5 grid loader');
+    assert.ok(html.includes('grid_ions.hdf5'), 'CLOUDY section must document grid_ions.hdf5');
+    assert.ok(html.includes('/api/science/synthetic-ifu'), 'IFU section must document /api/science/synthetic-ifu');
+    for (const inst of ['MUSE', 'KCWI', 'JWST/NIRSpec', 'XRISM/Resolve']) {
+      assert.ok(html.includes(inst), `IFU section must document ${inst}`);
+    }
+
+    // Search engine normalization + direct search helper in docs.js
+    assert.ok(js.includes('function normalizeSearchText('), 'docs.js must define normalizeSearchText');
+    assert.ok(js.includes('search: (query) => searchEntries(query, searchIndex)'), 'HaloSightDocsSearch must expose search()');
+  });
 });
