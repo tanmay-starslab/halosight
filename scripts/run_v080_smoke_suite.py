@@ -87,6 +87,7 @@ SPECTROSCOPY_1D_FILES: Tuple[str, ...] = (
 SPLAT_MODULE_FILES: Tuple[str, ...] = (
     "crates/cgs-core/src/gaussian_splat.rs",
     "crates/cgs-server/src/splats_api.rs",
+    "scripts/build_astro_splat_pack.py",
 )
 
 FORBIDDEN_SPLAT_IN_1D_RE = re.compile(
@@ -97,7 +98,7 @@ FORBIDDEN_SPLAT_IN_1D_RE = re.compile(
 
 FORBIDDEN_1D_IN_SPLAT_RE = re.compile(
     r"(?:\b(?:routes_spectra|voigt_api|tng_spectra|upstream_spec_api|"
-    r"synthesize_spectrum|raycast)\b|/api/(?:spectrum|spectra|sightline)\b)"
+    r"synthesize_spectrum|raycast|extract_analytical_1d_sightline)\b|/api/(?:spectrum|spectra|sightline)\b)"
 )
 
 ROUTE_DECL_RE = re.compile(
@@ -592,7 +593,11 @@ def check_astro_3dgs_scientific_boundary(root: Path) -> SmokeCheckResult:
             continue
         checked_splat_files += 1
         raw = path.read_text(encoding="utf-8", errors="replace")
-        code = _strip_rust_comments_keep_strings(raw)
+        code = (
+            _strip_rust_comments_keep_strings(raw)
+            if path.suffix == ".rs"
+            else _strip_python_comments_keep_strings(raw)
+        )
         for lineno, line in enumerate(code.splitlines(), 1):
             match = FORBIDDEN_1D_IN_SPLAT_RE.search(line)
             if match:

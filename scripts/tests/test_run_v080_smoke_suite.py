@@ -238,6 +238,16 @@ def test_scientific_boundary_clean_and_violations(tmp_path: Path) -> None:
     assert bad_py.ok is False
     assert any("tng_spectra_bridge.py" in v for v in bad_py.data["violations"])
 
+    # Restore and inject 1D sightline extractor into scripts/build_astro_splat_pack.py
+    _write_minimal_clean_boundary_repo(tmp_path)
+    (tmp_path / "scripts/build_astro_splat_pack.py").write_text(
+        "def extract_analytical_1d_sightline():\n    return None\n",
+        encoding="utf-8",
+    )
+    bad_splat_py = smoke.check_astro_3dgs_scientific_boundary(tmp_path)
+    assert bad_splat_py.ok is False
+    assert any("build_astro_splat_pack.py" in v for v in bad_splat_py.data["violations"])
+
     # Restore and inject bad router dispatch in lib.rs
     _write_minimal_clean_boundary_repo(tmp_path)
     (tmp_path / "crates/cgs-server/src/lib.rs").write_text(
