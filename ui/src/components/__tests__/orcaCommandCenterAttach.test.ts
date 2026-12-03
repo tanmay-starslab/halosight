@@ -573,12 +573,13 @@ describe('Wave-75C Astro-Orca Worker & Terminal Command Center Cross-Tab Attach'
       }
       if (url.includes('/api/cluster/jobs/') && url.includes('/logs')) {
         logRequests.push(url);
+        const requestedJobId = url.split('/api/cluster/jobs/')[1]?.split('/logs')[0] || '842190';
         return new Response(
           JSON.stringify({
-            job_id: '842190',
-            stdout_path: '/scratch/astro/jobs/842190.out',
+            job_id: requestedJobId,
+            stdout_path: `/scratch/astro/jobs/${requestedJobId}.out`,
             stderr_path: null,
-            stdout: 'CLOUDY step 1 ok',
+            stdout: `CLOUDY job ${requestedJobId} step 1 ok`,
             stderr: '',
             stdout_truncated: false,
             stderr_truncated: false,
@@ -633,6 +634,28 @@ describe('Wave-75C Astro-Orca Worker & Terminal Command Center Cross-Tab Attach'
     assert.ok(
       logRequests.some((u) => u.includes('/api/cluster/jobs/842190/logs')),
       'Cluster tab must auto-load Slurm logs for the focused DAG node job ID',
+    );
+
+    // 3. Switch away from Cluster tab, then jump to a DIFFERENT Slurm job ID;
+    //    Cluster tab must reload logs for the new job rather than showing stale logs from 842190.
+    modal.setTab('orchestrator');
+    modal.openClusterForDagNode({
+      dagId: 'dag-slurm-1',
+      dagName: 'CGM Slurm Pipeline',
+      node: {
+        ...dag.nodes[0],
+        id: 'cloudy_dispatch_2',
+        label: 'Cloudy Grid Slurm Batch 2',
+        slurm_job_id: '842191',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(modal.getActiveTab(), 'cluster');
+    assert.equal(modal.getClusterPanel().getFocusedDagTarget()?.slurmJobId, '842191');
+    assert.ok(
+      logRequests.some((u) => u.includes('/api/cluster/jobs/842191/logs')),
+      'Cluster tab must reload Slurm logs when focused Slurm job ID changes across unmounts',
     );
 
     modal.destroy();

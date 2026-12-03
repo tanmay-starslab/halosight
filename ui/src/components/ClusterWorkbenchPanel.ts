@@ -497,8 +497,18 @@ export class ClusterWorkbenchPanel {
       this.draft.partition = target.slurmSpec.partition.trim();
       this.invalidatePreview();
     }
-    if (target.slurmJobId?.trim()) {
-      this.selectedLogJobId = target.slurmJobId.trim();
+    const focusedJobId = target.slurmJobId?.trim() ?? '';
+    if (focusedJobId) {
+      const switchingJob =
+        this.selectedLogJobId !== focusedJobId ||
+        (this.logData !== null && this.logData.job_id !== focusedJobId);
+      if (switchingJob) {
+        this.logAbort?.abort();
+        this.logLoading = false;
+        this.logData = null;
+        this.logError = '';
+      }
+      this.selectedLogJobId = focusedJobId;
       if (this.containerEl) {
         void this.loadJobLogs(this.selectedLogJobId);
       }
@@ -525,8 +535,9 @@ export class ClusterWorkbenchPanel {
     if (!this.status && !this.loadingStatus) {
       void this.refreshStatus();
     }
-    if (this.focusedDagTarget?.slurmJobId && !this.logData && !this.logLoading) {
-      void this.loadJobLogs(this.focusedDagTarget.slurmJobId);
+    const focusedJobId = this.focusedDagTarget?.slurmJobId?.trim() ?? '';
+    if (focusedJobId && this.logData?.job_id !== focusedJobId && !this.logLoading) {
+      void this.loadJobLogs(focusedJobId);
     }
   }
 
