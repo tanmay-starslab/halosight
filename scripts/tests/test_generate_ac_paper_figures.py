@@ -1,0 +1,191 @@
+"""Tests for scripts/generate_ac_paper_figures.py (Wave 102A Astronomy & Computing figures)."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import benchmark_astro_3dgs as bench  # noqa: E402
+import generate_ac_paper_figures as gen  # noqa: E402
+
+EXPECTED_FILES = (
+    "fig1_moment_conservation_lod.pdf",
+    "fig1_moment_conservation_lod.png",
+    "fig2_psnr_vs_prefix_budget.pdf",
+    "fig2_psnr_vs_prefix_budget.png",
+    "fig3_build_and_render_scaling.pdf",
+    "fig3_build_and_render_scaling.png",
+    "table1_benchmarks.tex",
+)
+
+
+def _sample_bench_report() -> dict[str, Any]:
+    """Build a small deterministic synthetic benchmark report matching astro-3dgs-bench-v1."""
+    return bench.run_benchmark(
+        counts=(500, 1000),
+        ratios=(1.0, 4.0, 16.0, 64.0),
+        grid_size=32,
+        seed=42,
+    )
+
+
+def _assert_valid_artifacts(out_dir: Path) -> None:
+    """Verify all expected PDFs, PNGs, and LaTeX table exist and have valid magic bytes."""
+    for filename in EXPECTED_FILES:
+        path = out_dir / filename
+        assert path.is_file(), f"Missing generated artifact: {filename}"
+        size = path.stat().st_size
+        assert size > 0, f"Artifact is empty: {filename}"
+        raw = path.read_bytes()
+        if filename.endswith(".pdf"):
+            assert raw.startswith(b"%PDF-"), f"Invalid PDF header in {filename}"
+            assert size > 2_000, f"PDF unexpectedly small ({size} B): {filename}"
+        elif filename.endswith(".png"):
+            assert raw.startswith(b"\x89PNG\r\n\x1a\n"), f"Invalid PNG signature in {filename}"
+            assert size > 5_000, f"PNG unexpectedly small ({size} B): {filename}"
+
+
+def test_cli_with_bench_json_generates_all_artifacts(tmp_path: Path) -> None:
+    bench_json = tmp_path / "bench.json"
+    out_dir = tmp_path / "figures"
+    report = _sample_bench_report()
+    bench_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "generate_ac_paper_figures.py"),
+            "--bench-json",
+            str(bench_json),
+            "--out-dir",
+            str(out_dir),
+            "--quiet",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+    _assert_valid_artifacts(out_dir)
+
+
+def test_cli_quick_mode_without_bench_json(tmp_path: Path) -> None:
+    out_dir = tmp_path / "quick_figures"
+    rc = gen.main(["--out-dir", str(out_dir), "--quiet"])
+    assert rc == 0
+    _assert_valid_artifacts(out_dir)
+
+
+def test_latex_table_syntax_and_deterministic_values(tmp_path: Path) -> None:
+    report = _sample_bench_report()
+    tex_a = gen.render_latex_table(report)
+    tex_b = gen.render_latex_table(report)
+    assert tex_a == tex_b, "LaTeX table generation must be byte-for-byte deterministic"
+
+    # Structural elsarticle + booktabs checks
+    assert r"\begin{table*}[t]" in tex_a
+    assert r"\end{table*}" in tex_a
+    assert r"\begin{tabular}{rrrcrrrrrr}" in tex_a
+    assert r"\end{tabular}" in tex_a
+    assert r"\toprule" in tex_a
+    assert r"\midrule" in tex_a
+    assert r"\bottomrule" in tex_a
+    assert r"\label{tab:astro3dgs_benchmarks}" in tex_a
+
+    # Scientific boundary statement must be explicit in caption
+    assert "1D QSO absorption spectroscopy remains 100\\% on native Voronoi/SPH cells" in tex_a
+
+    # Balanced braces across the entire LaTeX document
+    depth = 0
+    for ch in tex_a:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            assert depth >= 0, "Unmatched closing brace in LaTeX table"
+    assert depth == 0, f"Unbalanced braces in LaTeX table (net depth {depth})"
+
+    # Every data row has exactly 10 columns (9 '&' separators) and ends with '\\'
+    data_lines = [
+        line
+        for line in tex_a.splitlines()
+        if line and line[0].isdigit() and "&" in line
+    ]
+    assert len(data_lines) == len(report["results"])
+    for line in data_lines:
+        assert line.count("&") == 9, f"Expected 9 '&' separators in row: {line}"
+        assert line.rstrip().endswith(r"\\"), f"Row missing LaTeX line break: {line}"
+
+    # Verify exact JSON -> LaTeX numeric values for every row
+    for row in report["results"]:
+        n_part_str = f"{int(row['n_particles']):,}"
+        n_splats_str = f"{int(row['n_splats']):,}"
+        rel_l2_str = f"{float(row['projection_2d']['rel_l2']):.4f}"
+        splat_mb_str = f"{float(row['memory']['splat_mb']):.3f}"
+        build_ms_str = f"{float(row['build_time_ms']):.2f}"
+        psnr = row["projection_2d"]["psnr_db"]
+        psnr_str = r"$\infty$" if psnr is None else f"{float(psnr):.2f}"
+
+        pattern = (
+            re.escape(n_part_str)
+            + r"\s*&\s*\$\d+\\times\$\s*&\s*"
+            + re.escape(n_splats_str)
+            + r"\s*&.*?"
+            + re.escape(rel_l2_str)
+            + r"\s*&\s*"
+            + re.escape(psnr_str)
+            + r"\s*&\s*"
+            + re.escape(splat_mb_str)
+            + r"\s*&.*?"
+            + re.escape(build_ms_str)
+        )
+        assert re.search(pattern, tex_a), f"Row values not found in LaTeX table for {row['n_particles']} @ {row['target_ratio']}x"
+
+
+def test_single_count_hdf5_style_report_generates_cleanly(tmp_path: Path) -> None:
+    """Verify single-particle-count JSON (as produced by --hdf5 mode) renders all 3 figures + table."""
+    report = bench.run_benchmark(
+        counts=(800,),
+        ratios=(1.0, 4.0, 16.0, 64.0),
+        grid_size=32,
+        seed=7,
+    )
+    report["config"]["mode"] = "hdf5"
+    report["snapshot"] = {
+        "path": "/data/snap_600_fire2.hdf5",
+        "sim_code": "FIRE-2 / GIZMO",
+        "radius_source": "SmoothingLength",
+        "total_gas_particles": 800,
+        "loaded_particles": 800,
+        "box_size_kpc": 100.0,
+        "hubble_param": 0.702,
+        "redshift": 0.0,
+        "scale_factor": 1.0,
+    }
+
+    out_dir = tmp_path / "hdf5_figures"
+    artifacts = gen.generate_all_artifacts(report, out_dir)
+    assert len(artifacts) == len(EXPECTED_FILES)
+    _assert_valid_artifacts(out_dir)
+
+    tex = (out_dir / "table1_benchmarks.tex").read_text(encoding="utf-8")
+    assert r"snap\_600\_fire2.hdf5" in tex
+    assert "FIRE-2 / GIZMO" in tex
+
+
+def test_validate_benchmark_report_rejects_malformed_json() -> None:
+    with pytest.raises(ValueError, match="missing required top-level key"):
+        gen.validate_benchmark_report({"config": {}, "summary": {}})
+
+    with pytest.raises(ValueError, match="non-empty list"):
+        gen.validate_benchmark_report({"config": {}, "summary": {}, "results": []})
