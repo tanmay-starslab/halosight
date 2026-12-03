@@ -1,3 +1,4 @@
+import '../styles/tng-salsa-banner.css';
 import {
   API_BASE,
   cleanTngApiKey,

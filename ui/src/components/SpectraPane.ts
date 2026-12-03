@@ -1098,6 +1098,9 @@ export class SpectraPane {
   private retryBarEl!: HTMLElement;
   private retryMsgEl!: HTMLElement;
   private salsaBannerEl!: HTMLElement;
+  private salsaBannerCssLoaded = false;
+  private localSurveyCssLoaded = false;
+  private physicalIntuitionCssLoaded = false;
   private salsaBannerTextEl!: HTMLElement;
   private salsaBannerMetricsEl!: HTMLElement;
   private salsaInfoBtn!: HTMLButtonElement;
@@ -2049,6 +2052,10 @@ export class SpectraPane {
       this.salsaInfoPopoverEl.hidden = true;
       this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
       return;
+    }
+    if (!this.salsaBannerCssLoaded) {
+      this.salsaBannerCssLoaded = true;
+      void import('../styles/tng-salsa-banner.css');
     }
     this.salsaBannerEl.hidden = false;
     const rayPart =
@@ -3836,6 +3843,10 @@ export class SpectraPane {
     if (!this.intuitionStripEl) return;
     const showOverride = readShowExplanationsOverride();
     const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    if (visible && !this.physicalIntuitionCssLoaded) {
+      this.physicalIntuitionCssLoaded = true;
+      void import('../styles/physical-intuition-strip.css');
+    }
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -5909,6 +5920,10 @@ export class SpectraPane {
       Boolean(state.activeObject.hdf5Path) ||
       state.activeObject.id.startsWith('native-');
     if (this.localSurveyWrapEl) {
+      if (isLocal && !this.localSurveyCssLoaded) {
+        this.localSurveyCssLoaded = true;
+        void import('../styles/local-survey-control.css');
+      }
       this.localSurveyWrapEl.hidden = !isLocal;
     }
     if (!isLocal) {

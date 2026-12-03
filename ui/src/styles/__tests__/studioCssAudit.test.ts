@@ -58,6 +58,11 @@ const perfHudCss = readFileSync(resolve(process.cwd(), 'src/styles/perf-hud.css'
 const shortcutsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/shortcuts-modal.css'), 'utf8');
 const roiBundlePanelCss = readFileSync(resolve(process.cwd(), 'src/styles/roi-bundle-panel.css'), 'utf8');
 const spectrumExplainerModalCss = readFileSync(resolve(process.cwd(), 'src/styles/spectrum-explainer-modal.css'), 'utf8');
+const tngSalsaBannerCss = readFileSync(resolve(process.cwd(), 'src/styles/tng-salsa-banner.css'), 'utf8');
+const dndOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles/dnd-overlay.css'), 'utf8');
+const localSurveyControlCss = readFileSync(resolve(process.cwd(), 'src/styles/local-survey-control.css'), 'utf8');
+const settingsAccentThemeCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-accent-theme.css'), 'utf8');
+const physicalIntuitionStripCss = readFileSync(resolve(process.cwd(), 'src/styles/physical-intuition-strip.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -125,6 +130,11 @@ const allModalCss = [
   shortcutsModalCss,
   roiBundlePanelCss,
   spectrumExplainerModalCss,
+  tngSalsaBannerCss,
+  dndOverlayCss,
+  localSurveyControlCss,
+  settingsAccentThemeCss,
+  physicalIntuitionStripCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -246,7 +256,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
       assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-drawer\);/);
     }
-    assert.match(extractRuleBody(studioCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
+    assert.match(extractRuleBody(allModalCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
 
     const modalSelectors = [
       '.modal-backdrop',
@@ -282,7 +292,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /this\.el\.className\s*=\s*['"][^'"]*\bpalette-backdrop\b[^'"]*['"]/,
       'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
     );
-    assert.match(extractRuleBody(studioCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
     assert.match(extractRuleBody(studioCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
     assert.match(extractRuleBody(studioCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
@@ -867,9 +877,9 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Shared eager SpectraPane classes must remain in studio.css
-    assert.ok(studioCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner to remain in studio.css');
-    assert.ok(studioCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap to remain in studio.css');
+    // TNG SALSA banner & popover classes were extracted to tng-salsa-banner.css in Wave-106C
+    assert.ok(tngSalsaBannerCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner in tng-salsa-banner.css');
+    assert.ok(tngSalsaBannerCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap in tng-salsa-banner.css');
   });
 
   it('keeps Wave-82B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
@@ -1351,6 +1361,42 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/ShortcutsModal.ts', '../styles/shortcuts-modal.css', shortcutsModalCss, '#shortcuts-modal .shortcuts-card'],
       ['src/components/RoiBundlePanel.ts', '../styles/roi-bundle-panel.css', roiBundlePanelCss, '#roi-bundle-panel'],
       ['src/components/SpectrumExplainerModal.ts', '../styles/spectrum-explainer-modal.css', spectrumExplainerModalCss, '#spectrum-explainer-modal .explainer-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-106C lazy-component stylesheets modular, imported by their components, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/lib/tngSpectraClient.ts', '../styles/tng-salsa-banner.css', tngSalsaBannerCss, '.spectra-salsa-banner'],
+      ['src/components/TngApiTab.ts', '../styles/tng-salsa-banner.css', tngSalsaBannerCss, '.tng-info-wrap'],
+      ['src/lib/dndOverlay.ts', '../styles/dnd-overlay.css', dndOverlayCss, '.cgs-dnd-overlay'],
+      ['src/components/Hdf5Modal.ts', '../styles/local-survey-control.css', localSurveyControlCss, '.local-survey-menu'],
+      ['src/components/SettingsModal.ts', '../styles/settings-accent-theme.css', settingsAccentThemeCss, '.settings-accent-grid'],
+      ['src/components/LabsHubModal.ts', '../styles/physical-intuition-strip.css', physicalIntuitionStripCss, '.physical-intuition-strip'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
