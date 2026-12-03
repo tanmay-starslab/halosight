@@ -181,4 +181,17 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
     const paletteSrc = src('components/CommandPalette.ts');
     assert.match(paletteSrc, /onOpenYtWorkbenchToolkit/);
   });
+
+  it('Wave-74D hardening: density_contrast uses rho_0, light-theme overrides, aspect-ratio canvas, and browseAbort', () => {
+    const dc = YT_DERIVED_FIELD_PRESETS.find((p) => p.id === 'density_contrast');
+    assert.ok(dc, 'density_contrast preset missing');
+    assert.match(dc.formula, /\brho_0\b/);
+    assert.ok(!dc.formula.includes('m_p / m_p'), 'Must not divide by dimensionless m_p / m_p');
+
+    const modalSrc = src('components/YtWorkbenchModal.ts');
+    assert.match(modalSrc, /\[data-theme="light"\]\s+\.ytwb-pill\.ok/);
+    assert.match(modalSrc, /\[data-theme="light"\]\s+\.ytwb-error/);
+    assert.match(modalSrc, /object-fit:\s*contain/);
+    assert.match(modalSrc, /browseAbort/);
+  });
 });

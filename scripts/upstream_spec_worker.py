@@ -30,6 +30,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+# NumPy 2.0+ compatibility: np.trapz was removed in favor of np.trapezoid
+_trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
+
+ION_NAME_RE = re.compile(r"^[A-Za-z0-9_ .+-]{1,48}$")
+ROMAN_STAGE_RE = re.compile(r"^[IVX]+$")
+
 C_KMS = 299792.458
 # Savage & Sembach (1991) AODM constant: m_e c / (pi e^2) in cm^-2 / (km/s) * Angstrom
 AODM_CONST = 3.768e14
@@ -254,6 +260,131 @@ def _sigma_clipped_continuum(
     return cont, mask, rms, chi2_red, int(np.sum(mask))
 
 
+def _convert_wavelength_to_angstrom(wave: np.ndarray, unit_str: Optional[str]) -> np.ndarray:
+    """Convert wavelength array to Angstrom when a non-Angstrom FITS unit is specified."""
+    if not unit_str:
+        return wave
+    cleaned = str(unit_str).strip()
+    if not cleaned:
+        return wave
+    low = cleaned.lower().replace(" ", "")
+    if low in ("angstrom", "angstroms", "aa", "a", "ang"):
+        return wave
+    try:
+        from astropy import units as u  # type: ignore
+
+        src_unit = u.Unit(cleaned)
+        factor = float(src_unit.to(u.AA))
+        if math.isfinite(factor) and factor > 0.0:
+            return wave * factor
+    except Exception:
+        # Lightweight fallback for common SI length units if astropy.units cannot parse
+        scale_map = {"nm": 10.0, "nanometer": 10.0, "um": 1e4, "micron": 1e4, "m": 1e10, "cm": 1e8}
+        if low in scale_map:
+            return wave * scale_map[low]
+    return wave
+
+
+def _coadd_multisegment_x1d(
+    raw_w: np.ndarray,
+    raw_f: np.ndarray,
+    raw_e: Optional[np.ndarray],
+    raw_c: Optional[np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Cleanly combine 2D multi-segment (N_seg, N_pix) FITS tables without interleaving overlaps."""
+    if raw_w.ndim != 2 or raw_w.shape[0] <= 1:
+        return (
+            raw_w.ravel(),
+            raw_f.ravel(),
+            raw_e.ravel() if raw_e is not None else None,
+            raw_c.ravel() if raw_c is not None else None,
+        )
+
+    segments: List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]] = []
+    for i in range(raw_w.shape[0]):
+        wi = np.asarray(raw_w[i], dtype=np.float64).ravel()
+        fi = np.asarray(raw_f[i], dtype=np.float64).ravel()
+        ei = np.asarray(raw_e[i], dtype=np.float64).ravel() if raw_e is not None else None
+        ci = np.asarray(raw_c[i], dtype=np.float64).ravel() if raw_c is not None else None
+        good = np.isfinite(wi) & (wi > 0.0) & np.isfinite(fi)
+        if int(np.sum(good)) < 2:
+            continue
+        wi = wi[good]
+        fi = fi[good]
+        ei = ei[good] if ei is not None else None
+        ci = ci[good] if ci is not None else None
+        ord_i = np.argsort(wi)
+        wi = wi[ord_i]
+        fi = fi[ord_i]
+        ei = ei[ord_i] if ei is not None else None
+        ci = ci[ord_i] if ci is not None else None
+        segments.append((wi, fi, ei, ci))
+
+    if not segments:
+        return (
+            raw_w.ravel(),
+            raw_f.ravel(),
+            raw_e.ravel() if raw_e is not None else None,
+            raw_c.ravel() if raw_c is not None else None,
+        )
+    if len(segments) == 1:
+        return segments[0]
+
+    # Sort segments by starting wavelength
+    segments.sort(key=lambda s: float(s[0][0]))
+    # Check if any segments overlap; if disjoint, simple concatenation is exact
+    has_overlap = any(
+        float(segments[i][0][-1]) >= float(segments[i + 1][0][0])
+        for i in range(len(segments) - 1)
+    )
+    if not has_overlap:
+        out_w = np.concatenate([s[0] for s in segments])
+        out_f = np.concatenate([s[1] for s in segments])
+        out_e = np.concatenate([s[2] for s in segments]) if all(s[2] is not None for s in segments) else None
+        out_c = np.concatenate([s[3] for s in segments]) if all(s[3] is not None for s in segments) else None
+        return out_w, out_f, out_e, out_c
+
+    # Build a monotonic non-interleaved wavelength grid using median positive dispersion
+    dws = [np.diff(s[0]) for s in segments]
+    pos_dws = np.concatenate([d[d > 0] for d in dws if np.any(d > 0)])
+    dw_med = float(np.median(pos_dws)) if pos_dws.size else 0.01
+    w_min = min(float(s[0][0]) for s in segments)
+    w_max = max(float(s[0][-1]) for s in segments)
+    n_grid = max(4, min(int(round((w_max - w_min) / max(dw_med, 1e-6))) + 1, 65536))
+    grid_w = np.linspace(w_min, w_max, n_grid, dtype=np.float64)
+
+    num_f = np.zeros(n_grid, dtype=np.float64)
+    den_w = np.zeros(n_grid, dtype=np.float64)
+    num_c = np.zeros(n_grid, dtype=np.float64)
+    has_err = any(s[2] is not None for s in segments)
+    has_cont = all(s[3] is not None for s in segments)
+
+    for wi, fi, ei, ci in segments:
+        in_range = (grid_w >= float(wi[0])) & (grid_w <= float(wi[-1]))
+        if not np.any(in_range):
+            continue
+        f_interp = np.interp(grid_w[in_range], wi, fi)
+        if ei is not None and np.any(np.isfinite(ei) & (ei > 0)):
+            e_med = float(np.nanmedian(ei[np.isfinite(ei) & (ei > 0)]))
+            e_clean = np.where(np.isfinite(ei) & (ei > 0), ei, e_med)
+            e_interp = np.maximum(np.interp(grid_w[in_range], wi, e_clean), 1e-12)
+            wt = 1.0 / (e_interp * e_interp)
+        else:
+            wt = np.ones_like(f_interp)
+        num_f[in_range] += wt * f_interp
+        den_w[in_range] += wt
+        if has_cont and ci is not None:
+            c_interp = np.interp(grid_w[in_range], wi, ci)
+            num_c[in_range] += wt * c_interp
+
+    covered = den_w > 0.0
+    out_w = grid_w[covered]
+    out_f = num_f[covered] / den_w[covered]
+    out_e = (1.0 / np.sqrt(den_w[covered])) if has_err else None
+    out_c = (num_c[covered] / den_w[covered]) if has_cont else None
+    return out_w, out_f, out_e, out_c
+
+
 def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Dict[str, Any]]:
     """Load HST/COS x1d, SDSS/DESI spec1d, generic FITS table, or 1D WCS image."""
     try:
@@ -291,13 +422,15 @@ def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarr
         wave_keys = ("WAVELENGTH", "WAVE", "LAMBDA", "LAM", "LOGLAM", "AWAV")
         flux_keys = ("FLUX", "FLUX_DENSITY", "F_LAMBDA", "FLAM", "SPEC", "DATA", "NET")
         err_keys = ("ERROR", "ERR", "FLUX_ERR", "FLUX_ERROR", "SIGMA", "ERR_FLUX", "IVAR")
-        cont_keys = ("CONTINUUM", "CONT", "CONT_FLUX", "MODEL")
+        # Exclude SDSS 'MODEL' (full galaxy/QSO template with lines) from continuum keys
+        cont_keys = ("CONTINUUM", "CONT", "CONT_FLUX")
 
         for idx in candidate_indices:
             hdu = hdul[idx]
             if not hasattr(hdu, "columns") or hdu.columns is None or hdu.data is None:
                 continue
             col_map = {c.name.upper(): c.name for c in hdu.columns}
+            col_unit_map = {c.name.upper(): c.unit for c in hdu.columns}
             w_col = next((col_map[k] for k in wave_keys if k in col_map), None)
             f_col = next((col_map[k] for k in flux_keys if k in col_map), None)
             if w_col is None or f_col is None:
@@ -305,25 +438,30 @@ def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarr
             e_col = next((col_map[k] for k in err_keys if k in col_map), None)
             c_col = next((col_map[k] for k in cont_keys if k in col_map), None)
 
-            raw_w = np.asarray(hdu.data[w_col], dtype=np.float64).ravel()
+            raw_w = np.asarray(hdu.data[w_col], dtype=np.float64)
             if w_col.upper() == "LOGLAM":
                 raw_w = np.power(10.0, raw_w)
-            raw_f = np.asarray(hdu.data[f_col], dtype=np.float64).ravel()
+            else:
+                w_unit = col_unit_map.get(w_col.upper())
+                raw_w = _convert_wavelength_to_angstrom(raw_w, w_unit)
+            raw_f = np.asarray(hdu.data[f_col], dtype=np.float64)
             raw_e: Optional[np.ndarray] = None
             if e_col is not None:
-                arr_e = np.asarray(hdu.data[e_col], dtype=np.float64).ravel()
+                arr_e = np.asarray(hdu.data[e_col], dtype=np.float64)
                 if e_col.upper() == "IVAR":
                     with np.errstate(divide="ignore", invalid="ignore"):
                         arr_e = np.where(arr_e > 0, 1.0 / np.sqrt(arr_e), np.nan)
                 raw_e = arr_e
             raw_c: Optional[np.ndarray] = None
             if c_col is not None:
-                raw_c = np.asarray(hdu.data[c_col], dtype=np.float64).ravel()
+                raw_c = np.asarray(hdu.data[c_col], dtype=np.float64)
+
+            out_w, out_f, out_e, out_c = _coadd_multisegment_x1d(raw_w, raw_f, raw_e, raw_c)
 
             meta["hdu_used"] = f"{idx}:{hdu.name or 'TABLE'}"
             if not meta["instrument"]:
                 meta["instrument"] = str(hdu.header.get("INSTRUME", "") or "").strip() or None
-            return raw_w, raw_f, raw_e, raw_c, meta
+            return out_w, out_f, out_e, out_c, meta
 
         # Second pass: 1D image HDU with WCS (CRVAL1, CDELT1/CD1_1, CRPIX1)
         for idx in candidate_indices:
@@ -345,6 +483,8 @@ def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarr
             wave = crval1 + (pix - crpix1) * cdelt1
             if int(hdr.get("DC-FLAG", 0)) == 1 or "LOG" in str(hdr.get("CTYPE1", "")).upper():
                 wave = np.power(10.0, wave)
+            else:
+                wave = _convert_wavelength_to_angstrom(wave, hdr.get("CUNIT1"))
             err = None
             if arr.ndim == 2 and arr.shape[0] >= 2 and arr.shape[0] <= 4:
                 err = arr[1]
@@ -566,13 +706,75 @@ def _load_clean_spectrum_from_path(
     return wave, flux, err, cont, meta, has_file_error, has_file_continuum
 
 
+def _validate_confined_path(
+    raw_path: str, allowed_roots: Optional[Sequence[str]] = None
+) -> Path:
+    """Defense-in-depth path confinement against allowed_roots or CGS_DATA_ROOTS."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Spectrum path cannot be empty")
+    trimmed = raw_path.strip()
+    if "\x00" in trimmed:
+        raise ValueError("Invalid path: contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid path: leading '-' is not permitted")
+    expanded = os.path.expanduser(trimmed)
+    if ".." in Path(expanded).parts:
+        raise ValueError("Path traversal ('..') is not permitted")
+
+    p = Path(expanded)
+    if not p.is_file():
+        raise FileNotFoundError(f"Spectrum file '{p.name}' not found")
+    canonical = p.resolve(strict=True)
+
+    roots: List[Path] = []
+    confinement_requested = False
+    if allowed_roots is not None:
+        confinement_requested = True
+        for r in allowed_roots:
+            try:
+                rc = Path(os.path.expanduser(str(r))).resolve(strict=True)
+                if rc.is_dir():
+                    roots.append(rc)
+            except OSError:
+                continue
+    else:
+        env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+        if env_roots:
+            confinement_requested = True
+            for r in env_roots.split(os.pathsep):
+                r = r.strip()
+                if not r:
+                    continue
+                try:
+                    rc = Path(os.path.expanduser(r)).resolve(strict=True)
+                    if rc.is_dir():
+                        roots.append(rc)
+                except OSError:
+                    continue
+
+    if confinement_requested and not roots:
+        raise ValueError("No valid allowed data roots configured")
+
+    if roots:
+        inside = False
+        for root in roots:
+            try:
+                canonical.relative_to(root)
+                inside = True
+                break
+            except ValueError:
+                continue
+        if not inside:
+            raise ValueError(f"Spectrum path '{p.name}' is outside allowed data roots")
+
+    return canonical
+
+
 def handle_load_spectrum(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_path = str(payload.get("path", "")).strip()
     if not raw_path:
         raise ValueError("Missing 'path' in load-spectrum request")
-    path = Path(raw_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Spectrum file '{path.name}' not found")
+    path = _validate_confined_path(raw_path, payload.get("allowed_roots"))
 
     max_points = max(128, min(int(payload.get("max_points", 4096)), 16384))
     wave, flux, err, cont, meta, has_file_error, has_file_continuum = _load_clean_spectrum_from_path(
@@ -622,9 +824,7 @@ def _extract_arrays(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     source_path = str(payload.get("source_path") or "").strip()
     if allow_full_res_source and source_path:
-        path = Path(source_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Spectrum file '{path.name}' not found")
+        path = _validate_confined_path(source_path, payload.get("allowed_roots"))
         wave, flux, err, cont, _, _, _ = _load_clean_spectrum_from_path(path, payload.get("hdu"))
         # Preserve any user-fitted continuum passed from the client by interpolating onto full-res wave
         raw_w = payload.get("wave_a")
@@ -722,6 +922,42 @@ def _safe_filename(payload: Dict[str, Any]) -> str:
     raw = str(payload.get("filename", "spectrum.fits") or "spectrum.fits")
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", Path(raw).name)
     return cleaned or "spectrum.fits"
+
+
+def _validate_ion_name(raw: str) -> str:
+    cleaned = str(raw).strip()
+    if not ION_NAME_RE.match(cleaned):
+        raise ValueError(
+            "`ion_name` must be 1..48 characters matching [A-Za-z0-9_ .+-]"
+        )
+    return cleaned
+
+
+def _format_voigtfit_ion(ion_name: str) -> str:
+    parts = ion_name.split()
+    if len(parts) >= 2 and ROMAN_STAGE_RE.match(parts[1]):
+        return f"{parts[0]}{parts[1]}"
+    return parts[0] if parts else "HI"
+
+
+def _validate_z_abs(z_abs: float) -> float:
+    if not math.isfinite(z_abs) or z_abs <= -0.9 or z_abs > 20.0:
+        raise ValueError("`z_abs` must be finite and within (-0.9, 20.0]")
+    return z_abs
+
+
+def _validate_physics_bounds(
+    *,
+    gamma_s_inv: Optional[float] = None,
+    log_n: Optional[float] = None,
+    b_kms: Optional[float] = None,
+) -> None:
+    if gamma_s_inv is not None and (not math.isfinite(gamma_s_inv) or gamma_s_inv < 0.0):
+        raise ValueError("`gamma_s_inv` must be finite and >= 0")
+    if log_n is not None and (not math.isfinite(log_n) or log_n < 5.0 or log_n > 25.0):
+        raise ValueError("`log_n` must be finite and within [5.0, 25.0]")
+    if b_kms is not None and (not math.isfinite(b_kms) or b_kms < 0.5 or b_kms > 1000.0):
+        raise ValueError("`b_kms` must be finite and within [0.5, 1000.0]")
 
 
 def _opt_int(payload: Dict[str, Any], key: str, default: int) -> int:
@@ -824,7 +1060,7 @@ print(f"Continuum normalization configured: basis={{basis}}, order={{poly_order}
 
 def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave, flux, err, cont = _extract_arrays(payload)
-    z_abs = _opt_float(payload, "z_abs", 0.0)
+    z_abs = _validate_z_abs(_opt_float(payload, "z_abs", 0.0))
     snr_threshold = max(1.0, min(_opt_float(payload, "snr_threshold", 3.0), 50.0))
     vel_tol_kms = max(10.0, min(_opt_float(payload, "velocity_tol_kms", 150.0), 1000.0))
     fname = _safe_filename(payload)
@@ -847,10 +1083,17 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
             for row in ll._data:
                 wrest = float(row["wrest"])
                 if wrest > 0:
+                    name_str = str(row["name"]).strip()
+                    parts = name_str.split()
+                    ion_lbl = (
+                        " ".join(parts[:2])
+                        if len(parts) >= 2 and ROMAN_STAGE_RE.match(parts[1])
+                        else (parts[0] if parts else name_str)
+                    )
                     extracted.append(
                         (
-                            str(row["name"]).split()[0],
-                            str(row["name"]),
+                            ion_lbl,
+                            name_str,
                             wrest,
                             float(row["f"]),
                             float(row["gamma"]),
@@ -886,7 +1129,7 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
         dv_peak = float(v_w[peak_i])
         # Rest-frame EW estimate in mA over window
         w_win = wave[in_win]
-        ew_obs_a = float(np.trapz(np.maximum(0.0, 1.0 - nf_w), w_win)) if w_win.size >= 2 else 0.0
+        ew_obs_a = float(_trapz(np.maximum(0.0, 1.0 - nf_w), w_win)) if w_win.size >= 2 else 0.0
         ew_rest_ma = (ew_obs_a / (1.0 + z_abs)) * 1000.0
         detected = peak_snr >= snr_threshold and peak_depth > 0.05
         identified.append(
@@ -917,7 +1160,7 @@ from astropy import units as u
 from linetools.spectra.xspectrum1d import XSpectrum1D
 from linetools.lists.linelist import LineList
 
-sp = XSpectrum1D.from_file("{fname}")
+sp = XSpectrum1D.from_file({json.dumps(fname)})
 llist = LineList("ISM")
 z_abs = {z_abs:.6f}
 for line in llist.available_transitions((sp.wvmin / (1 + z_abs), sp.wvmax / (1 + z_abs))):
@@ -982,10 +1225,10 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave, flux, err, cont = _extract_arrays(payload)
     rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
     f_osc = _opt_float(payload, "f_osc", 0.4164)
-    z_abs = _opt_float(payload, "z_abs", 0.0)
+    z_abs = _validate_z_abs(_opt_float(payload, "z_abs", 0.0))
     v_min = _opt_float(payload, "v_min_kms", -150.0)
     v_max = _opt_float(payload, "v_max_kms", 150.0)
-    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
     fname = _safe_filename(payload)
 
     if rest_wave_a <= 0 or f_osc <= 0:
@@ -1011,10 +1254,11 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
             "rbcodes/linetools not installed locally; executed Built-in Preview Savage & Sembach (1991) AODM integration."
         )
 
-    # Apparent optical depth tau_a(v) = -ln(max(F_norm, floor))
+    # Savage & Sembach (1991) signed apparent optical depth tau_a(v) = -ln(F_norm)
+    # Preserving negative tau_a for F > 1 ensures upward continuum noise cancels in N_a.
     floor = np.maximum(ne * 0.5, 0.02)
-    clipped_f = np.clip(nf, floor, 1.5)
-    tau_a = np.maximum(0.0, -np.log(np.minimum(clipped_f, 1.0)))
+    clipped_f = np.clip(nf, floor, 2.0)
+    tau_a = -np.log(clipped_f)
     tau_err = ne / np.maximum(clipped_f, 0.05)
 
     n_a = (AODM_CONST / (f_osc * rest_wave_a)) * tau_a
@@ -1036,16 +1280,20 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     ew_rest_ma = (ew_obs_a / (1.0 + z_abs)) * 1000.0
     ew_rest_err_ma = (ew_obs_err_a / (1.0 + z_abs)) * 1000.0
 
-    col_n = max(float(np.sum(na_w * dv_arr)), 1e8)
+    col_n_raw = float(np.sum(na_w * dv_arr))
     col_n_err = float(np.sqrt(np.sum((na_err_w * dv_arr) ** 2)))
+    is_detection_3sigma = bool(col_n_err > 0.0 and (col_n_raw / col_n_err) >= 3.0)
+    col_n = max(col_n_raw, 1e8)
     log_n = math.log10(col_n)
     log_n_err = col_n_err / (col_n * math.log(10.0)) if col_n > 0 else 0.0
+    log_n_3sigma_upper = math.log10(max(3.0 * col_n_err, 1e8))
 
-    # Velocity centroid and v_90 (Prochaska & Wolfe 1997)
+    # Velocity centroid and v_90 (Prochaska & Wolfe 1997) using signed tau_a cumulative profile
     tau_sum = float(np.sum(tau_w * dv_arr))
-    if tau_sum > 1e-9:
+    if tau_sum > 1e-9 and (is_detection_3sigma or col_n_raw > col_n_err):
         v_centroid = float(np.sum(v_w * tau_w * dv_arr) / tau_sum)
-        cdf = np.cumsum(tau_w * dv_arr) / tau_sum
+        cdf = np.clip(np.cumsum(tau_w * dv_arr) / tau_sum, 0.0, 1.0)
+        cdf = np.maximum.accumulate(cdf)
         v_05 = float(np.interp(0.05, cdf, v_w))
         v_95 = float(np.interp(0.95, cdf, v_w))
         v_90 = max(0.0, v_95 - v_05)
@@ -1055,14 +1303,14 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     max_tau = float(np.max(tau_w)) if tau_w.size else 0.0
     is_saturated = bool(np.any(nf_w <= floor[in_win]) or max_tau >= 3.0)
-    model_flux = np.exp(-tau_a)
+    model_flux = np.exp(-np.maximum(0.0, tau_a))
     residual = nf - model_flux
 
     script = f'''"""Reproducible AODM Measurement Script (Phase B2 - rbcodes / linetools)."""
 from rbcodes.IGM import rb_spec
 
 # Load real spectrum {fname} and measure {ion_name} at z={z_abs:.6f}
-sp = rb_spec.from_file("{fname}")
+sp = rb_spec.from_file({json.dumps(fname)})
 sp.shift_spec({z_abs:.6f})
 sp.slice_spec({rest_wave_a:.4f}, {v_min:.1f}, {v_max:.1f}, use_vel=True)
 sp.compute_EW({rest_wave_a:.4f}, vmin={v_min:.1f}, vmax={v_max:.1f})
@@ -1083,6 +1331,8 @@ print("W_r (mA):", sp.W * 1e3, "log10 N_a:", sp.logN)
             "ew_rest_err_ma": round(ew_rest_err_ma, 2),
             "log_n_aodm": round(log_n, 3),
             "log_n_aodm_err": round(log_n_err, 3),
+            "log_n_3sigma_upper": round(log_n_3sigma_upper, 3),
+            "is_detection_3sigma": is_detection_3sigma,
             "v_centroid_kms": round(v_centroid, 2),
             "v_90_kms": round(v_90, 2),
             "max_tau_a": round(max_tau, 3),
@@ -1109,14 +1359,15 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
     rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
     f_osc = _opt_float(payload, "f_osc", 0.4164)
     gamma_s_inv = _opt_float(payload, "gamma_s_inv", 6.265e8)
-    z_abs = _opt_float(payload, "z_abs", 0.0)
+    z_abs = _validate_z_abs(_opt_float(payload, "z_abs", 0.0))
     v_min = _opt_float(payload, "v_min_kms", -200.0)
     v_max = _opt_float(payload, "v_max_kms", 200.0)
     n_comp = max(1, min(_opt_int(payload, "n_components", 1), 3))
     fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
-    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
     fname = _safe_filename(payload)
 
+    _validate_physics_bounds(gamma_s_inv=gamma_s_inv)
     if rest_wave_a <= 0 or f_osc <= 0:
         raise ValueError("`rest_wave_a` and `f_osc` must be positive")
     if v_min >= v_max:
@@ -1161,6 +1412,20 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
         ub.extend([v_max, 21.5, 180.0])
 
     def _eval_model(params: np.ndarray, v_grid: np.ndarray) -> np.ndarray:
+        # Evaluate and LSF-convolve on a padded velocity grid so wings return to continuum 1.0
+        if fwhm_kms > 0.5 and v_grid.size >= 5:
+            dv_med = float(np.median(np.abs(np.diff(v_grid))))
+            if dv_med > 0:
+                n_pad = min(max(int(math.ceil(4.5 * (fwhm_kms / 2.354820045) / dv_med)), 4), 256)
+                v_left = float(v_grid[0]) - dv_med * np.arange(n_pad, 0, -1, dtype=np.float64)
+                v_right = float(v_grid[-1]) + dv_med * np.arange(1, n_pad + 1, dtype=np.float64)
+                v_ext = np.concatenate([v_left, v_grid, v_right])
+                tau_ext = np.zeros_like(v_ext, dtype=np.float64)
+                for k in range(n_comp):
+                    vc, log_n, b_k = params[3 * k], params[3 * k + 1], params[3 * k + 2]
+                    tau_ext += _voigt_optical_depth(v_ext, rest_wave_a, f_osc, gamma_s_inv, log_n, b_k, vc)
+                conv_ext = _convolve_lsf_kms(v_ext, np.exp(-tau_ext), fwhm_kms)
+                return conv_ext[n_pad : n_pad + v_grid.size]
         tau_tot = np.zeros_like(v_grid, dtype=np.float64)
         for k in range(n_comp):
             vc, log_n, b_k = params[3 * k], params[3 * k + 1], params[3 * k + 2]
@@ -1197,7 +1462,7 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     model_full = _eval_model(best_params, vel)
     residual = nf - model_full
-    ew_model_ma = float(np.trapz(np.maximum(0.0, 1.0 - model_full), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
+    ew_model_ma = float(_trapz(np.maximum(0.0, 1.0 - model_full), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
 
     components: List[Dict[str, Any]] = []
     for k in range(n_comp):
@@ -1218,8 +1483,9 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    voigtfit_ion = _format_voigtfit_ion(ion_name)
     comp_lines = "\n".join(
-        f'dataset.add_component("{ion_name.split()[0]}", {c["z_comp"]:.7f}, {c["b_kms"]:.2f}, {c["log_n"]:.3f})'
+        f"dataset.add_component({json.dumps(voigtfit_ion)}, {c['z_comp']:.7f}, {c['b_kms']:.2f}, {c['log_n']:.3f})"
         for c in components
     )
     script = f'''"""Reproducible Voigt Profile Fit Script (Phase B2 - VoigtFit)."""
@@ -1227,7 +1493,7 @@ import VoigtFit
 
 dataset = VoigtFit.DataSet({z_abs:.6f})
 dataset.add_data(wave_a, flux, res={fwhm_kms:.1f}, err=err, normalized=True)
-dataset.add_line("{ion_name}")
+dataset.add_line({json.dumps(ion_name)})
 {comp_lines}
 dataset.prepare_dataset(norm=False, mask=False)
 popt, chi2 = dataset.fit()
@@ -1267,8 +1533,8 @@ dataset.print_total()
 
 def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave, flux, err, cont = _extract_arrays(payload)
-    ion_name = _opt_str(payload, "ion_name", "O VI")
-    z_abs = _opt_float(payload, "z_abs", 0.0)
+    ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "O VI"))
+    z_abs = _validate_z_abs(_opt_float(payload, "z_abs", 0.0))
     log_n = _opt_float(payload, "log_n", 14.3)
     b_kms = _opt_float(payload, "b_kms", 25.0)
     v_min = _opt_float(payload, "v_min_kms", -200.0)
@@ -1283,6 +1549,7 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
     rest_wave_a = _opt_float(payload, "rest_wave_a", 1031.9261)
     f_osc = _opt_float(payload, "f_osc", 0.13254)
     gamma_s_inv = _opt_float(payload, "gamma_s_inv", 4.149e8)
+    _validate_physics_bounds(gamma_s_inv=gamma_s_inv, log_n=log_n, b_kms=b_kms)
     trident_lines_matched = 0
 
     if tr_ok:
@@ -1311,14 +1578,15 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
     model_flux = _convolve_lsf_kms(vel, np.exp(-tau), fwhm_kms)
     residual = nf - model_flux
     chi2_red = float(np.mean((residual / np.maximum(ne, 1e-4)) ** 2))
-    ew_synth_ma = float(np.trapz(np.maximum(0.0, 1.0 - model_flux), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
+    ew_synth_ma = float(_trapz(np.maximum(0.0, 1.0 - model_flux), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
 
+    trident_ion_query = " ".join(ion_name.split()[:2])
     script = f'''"""Reproducible Trident Synthetic Absorption Ray Script (Phase B2)."""
 import trident
 
 # Query Trident atomic line database for {ion_name}
 ld = trident.LineDatabase("lines.txt")
-lines = ld.parse_subset(["{" ".join(ion_name.split()[:2])}"])
+lines = ld.parse_subset([{json.dumps(trident_ion_query)}])
 sg = trident.SpectrumGenerator(
     lambda_min={float(w_sub[0]):.2f},
     lambda_max={float(w_sub[-1]):.2f},
@@ -1326,8 +1594,8 @@ sg = trident.SpectrumGenerator(
     line_database="lines.txt",
 )
 # Apply to a Trident LightRay (e.g., ray = trident.make_simple_ray(ds, ...))
-# sg.make_spectrum(ray, lines=["{" ".join(ion_name.split()[:2])}"])
-# sg.apply_lsf(width_kms={fwhm_kms:.1f})
+# sg.make_spectrum(ray, lines=[{json.dumps(trident_ion_query)}])
+# sg.apply_lsf(function="gaussian", width={fwhm_kms:.1f})
 print(f"Loaded {{len(lines)}} Trident lines; target log10 N={log_n:.2f}, b={b_kms:.1f} km/s")
 '''
 
@@ -1366,10 +1634,10 @@ def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave, flux, err, cont = _extract_arrays(payload)
     rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
     f_osc = _opt_float(payload, "f_osc", 0.4164)
-    z_abs = _opt_float(payload, "z_abs", 0.0)
+    z_abs = _validate_z_abs(_opt_float(payload, "z_abs", 0.0))
     v_min = _opt_float(payload, "v_min_kms", -120.0)
     v_max = _opt_float(payload, "v_max_kms", 120.0)
-    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
     fname = _safe_filename(payload)
 
     pi_ok, _ = _probe_module("pianistpy", "pianistpy")
@@ -1398,9 +1666,15 @@ def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
     ew_rest_err_ma = max((ew_obs_err_a / (1.0 + z_abs)) * 1000.0, 1e-3)
     ew_snr = ew_rest_ma / ew_rest_err_ma
     ew_3sigma_ma = 3.0 * ew_rest_err_ma
+    is_det = ew_snr >= 3.0
+    denom = max(f_osc * (rest_wave_a**2), 1e-12)
     # Linear curve-of-growth column density estimate: N_lin = 1.13e20 * W_r(A) / (f * lambda_A^2)
-    ew_a_pos = max(ew_rest_ma * 1e-3, 1e-5)
-    log_n_linear = math.log10(1.13e20 * ew_a_pos / max(f_osc * (rest_wave_a**2), 1e-12))
+    log_n_3sigma_upper = math.log10(1.13e20 * (ew_3sigma_ma * 1e-3) / denom)
+    log_n_linear: Optional[float] = (
+        round(math.log10(1.13e20 * (ew_rest_ma * 1e-3) / denom), 3)
+        if is_det and ew_rest_ma > 0.0
+        else None
+    )
 
     model_flux = np.ones_like(nf)
     residual = nf - model_flux
@@ -1427,8 +1701,9 @@ print(f"PIANISTpy EW window: {{v_window_kms}} km/s around {{rest_wave_a * (1 + z
             "ew_rest_err_ma": round(ew_rest_err_ma, 2),
             "ew_snr": round(ew_snr, 2),
             "ew_3sigma_upper_ma": round(ew_3sigma_ma, 2),
-            "is_detection_3sigma": ew_snr >= 3.0,
-            "log_n_linear_cog": round(log_n_linear, 3),
+            "is_detection_3sigma": is_det,
+            "log_n_linear_cog": log_n_linear,
+            "log_n_3sigma_upper": round(log_n_3sigma_upper, 3),
         },
         "plot": {
             "x_label": "Velocity (km/s)",

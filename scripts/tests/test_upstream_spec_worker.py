@@ -296,3 +296,209 @@ def test_builtin_steps_never_claim_upstream_when_package_only_importable(
     )
     assert res["engine_mode"] == "builtin_preview"
     assert res["provenance_label"] == "Built-in Preview"
+
+
+# ---------------------------------------------------------------------------
+# Wave-74D Phase B2 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_b2_sec_01_rejects_ion_name_code_injection():
+    wave, flux, err = _make_synthetic_ovi_spectrum(100)
+    for step in ("aodm", "voigt_fit", "trident_ray", "pianist_ew"):
+        with pytest.raises(ValueError, match="ion_name"):
+            usw.handle_run_step(
+                {
+                    "step": step,
+                    "wave_a": wave.tolist(),
+                    "flux": flux.tolist(),
+                    "err": err.tolist(),
+                    "z_abs": 0.226,
+                    "ion_name": 'O VI"); import os; os.system("id") #',
+                    "rest_wave_a": 1031.9261,
+                    "f_osc": 0.13254,
+                    "gamma_s_inv": 4.149e8,
+                }
+            )
+
+
+def test_b2_confinement_01_and_02_worker_path_and_numeric_bounds(tmp_path: Path):
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.csv"
+    secret.write_text("wave_a,flux\n1200,1\n1201,1\n1202,1\n1203,1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="outside allowed"):
+        usw.handle_load_spectrum({"path": str(secret), "allowed_roots": [str(allowed)]})
+
+    with pytest.raises(ValueError, match="No valid allowed data roots"):
+        usw.handle_load_spectrum({"path": str(secret), "allowed_roots": []})
+
+    wave, flux, err = _make_synthetic_ovi_spectrum(100)
+    with pytest.raises(ValueError, match="gamma_s_inv"):
+        usw.handle_run_step(
+            {
+                "step": "voigt_fit",
+                "wave_a": wave.tolist(),
+                "flux": flux.tolist(),
+                "err": err.tolist(),
+                "z_abs": 0.226,
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+                "gamma_s_inv": -10.0,
+            }
+        )
+    with pytest.raises(ValueError, match="log_n"):
+        usw.handle_run_step(
+            {
+                "step": "trident_ray",
+                "wave_a": wave.tolist(),
+                "flux": flux.tolist(),
+                "err": err.tolist(),
+                "z_abs": 0.226,
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+                "log_n": 500.0,
+            }
+        )
+    with pytest.raises(ValueError, match="z_abs"):
+        usw.handle_run_step(
+            {
+                "step": "aodm",
+                "wave_a": wave.tolist(),
+                "flux": flux.tolist(),
+                "err": err.tolist(),
+                "z_abs": -1.0,
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+            }
+        )
+
+
+def test_b2_phys_02_aodm_unbiased_on_pure_noise_and_pianist_upper_limit():
+    rng = np.random.default_rng(12345)
+    obs_c = 1031.9261 * 1.226
+    wave = np.linspace(obs_c - 4.0, obs_c + 4.0, 200)
+    # Pure symmetric zero-mean noise around continuum 1.0
+    noise = rng.normal(0.0, 0.05, size=wave.size)
+    noise -= np.mean(noise)
+    flux = 1.0 + noise
+    err = np.full_like(wave, 0.05)
+    cont = np.ones_like(wave)
+
+    aodm = usw.handle_run_step(
+        {
+            "step": "aodm",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "continuum": cont.tolist(),
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "v_min_kms": -150.0,
+            "v_max_kms": 150.0,
+        }
+    )
+    assert aodm["summary"]["is_detection_3sigma"] is False
+    assert aodm["summary"]["v_90_kms"] == 0.0
+    # Signed tau_a must include negative values for F > 1
+    assert min(aodm["tau_a"]) < 0.0
+
+    # B2-PHYS-05: PIANISTpy non-detection reports log_n_3sigma_upper and None for log_n_linear_cog
+    pianist = usw.handle_run_step(
+        {
+            "step": "pianist_ew",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "continuum": cont.tolist(),
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "v_min_kms": -150.0,
+            "v_max_kms": 150.0,
+        }
+    )
+    assert pianist["summary"]["is_detection_3sigma"] is False
+    assert pianist["summary"]["log_n_linear_cog"] is None
+    assert pianist["summary"]["log_n_3sigma_upper"] > 12.0
+
+
+def test_b2_phys_03_fits_multisegment_sdss_model_and_nm_units(tmp_path: Path):
+    astropy_fits = pytest.importorskip("astropy.io.fits")
+
+    # 1. 2D multi-segment overlapping HST/COS x1d table (2 segments, 60 pixels each)
+    w_seg0 = np.linspace(1250.0, 1270.0, 60)
+    w_seg1 = np.linspace(1260.0, 1280.0, 60)
+    f_seg0 = np.ones(60)
+    f_seg1 = np.ones(60)
+    e_seg0 = np.full(60, 0.02)
+    e_seg1 = np.full(60, 0.02)
+    x1d_2d = tmp_path / "cos_2seg_x1d.fits"
+    cols = [
+        astropy_fits.Column(name="WAVELENGTH", format="60D", array=np.vstack([w_seg0, w_seg1]), unit="nm"),
+        astropy_fits.Column(name="FLUX", format="60D", array=np.vstack([f_seg0, f_seg1])),
+        astropy_fits.Column(name="ERROR", format="60D", array=np.vstack([e_seg0, e_seg1])),
+        astropy_fits.Column(name="MODEL", format="60D", array=np.full((2, 60), 0.1)),
+    ]
+    hdul = astropy_fits.HDUList([astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(cols, name="SCI")])
+    hdul.writeto(x1d_2d, overwrite=True)
+
+    loaded = usw.handle_load_spectrum({"path": str(x1d_2d)})
+    # nm -> Angstrom conversion (1250 nm == 12500 A)
+    assert loaded["wave_a"][0] == pytest.approx(12500.0, rel=1e-3)
+    assert loaded["wave_a"][-1] == pytest.approx(12800.0, rel=1e-3)
+    # MODEL column must NOT be treated as continuum (continuum should be ~1.0, not 0.1)
+    assert loaded["metadata"]["has_file_continuum"] is False
+    assert float(np.median(loaded["continuum"])) > 0.9
+    # Coadded grid must be strictly increasing (no interleaved duplicates)
+    assert np.all(np.diff(loaded["wave_a"]) > 0.0)
+
+    # 2. WCS 1D image with CUNIT1='nm'
+    wcs_nm = tmp_path / "xshooter_nm.fits"
+    hdu = astropy_fits.PrimaryHDU(data=np.ones(50))
+    hdu.header["CRVAL1"] = 500.0
+    hdu.header["CDELT1"] = 0.1
+    hdu.header["CRPIX1"] = 1.0
+    hdu.header["CUNIT1"] = "nm"
+    hdu.writeto(wcs_nm, overwrite=True)
+    loaded_nm = usw.handle_load_spectrum({"path": str(wcs_nm)})
+    assert loaded_nm["wave_a"][0] == pytest.approx(5000.0, rel=1e-4)
+
+
+def test_b2_phys_04_voigtfit_and_trident_exported_script_syntax():
+    wave, flux, err = _make_synthetic_ovi_spectrum(140)
+    vf = usw.handle_run_step(
+        {
+            "step": "voigt_fit",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "gamma_s_inv": 4.149e8,
+        }
+    )
+    assert 'dataset.add_component("OVI"' in vf["python_script"]
+
+    tr = usw.handle_run_step(
+        {
+            "step": "trident_ray",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "gamma_s_inv": 4.149e8,
+        }
+    )
+    assert 'sg.apply_lsf(function="gaussian", width=' in tr["python_script"]
