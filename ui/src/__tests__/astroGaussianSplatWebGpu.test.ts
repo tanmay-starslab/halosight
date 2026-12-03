@@ -305,10 +305,11 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     assert.match(ASTRO_SPLAT_RENDER_WGSL, /@group\(0\)\s+@binding\(1\)\s+var<storage,\s*read>\s+projectedSplats:\s*array<ProjectedSplat>/);
     assert.match(ASTRO_SPLAT_RENDER_WGSL, /@group\(0\)\s+@binding\(2\)\s+var<storage,\s*read>\s+sortEntries:\s*array<SortEntry>/);
 
-    // Exact retainedMass renormalization & frustum culling in projection shader
+    // Exact retainedMass renormalization, frustum culling & OpenGL [-1,1] -> WebGPU [0,1] depth remap
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('1.0 - exp(-0.5 * r2)'));
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('norm2D / retainedMass'));
     assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('writeCulledSplat(idx)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('0.5 * ndcCenter.z + 0.5'));
 
     // Bitonic sort workgroup bounds guards
     assert.ok(ASTRO_SPLAT_BITONIC_SORT_WGSL.includes('if (idx >= params.count)'));
@@ -637,5 +638,108 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     assert.equal(hybridBackend.isDisposed(), true);
     assert.deepEqual(mockGlFallback.deleted.buffers, mockGlFallback.allocated.buffers);
     assert.deepEqual(mockGlFallback.deleted.vaos, mockGlFallback.allocated.vaos);
+  });
+
+  test('canvas-only WebGPU lock-in falls back via replacement canvas and preserves raw CGSSPLT1 uploads across device loss', async () => {
+    const mockGpu = createMockWebGPUDevice();
+    const mockGlReplacement = createMockWebGL2Context();
+
+    function createSpecLockedCanvas(glContext: unknown) {
+      let lockedMode: string | null = null;
+      const canvas: Record<string, any> = {
+        width: 1280,
+        height: 720,
+        className: 'astro-viewport',
+        id: 'astro-canvas',
+        style: { cssText: 'width:100%;height:100%;' },
+        parentNode: null,
+        ownerDocument: null,
+        getContext(kind: string) {
+          if (lockedMode && lockedMode !== kind) {
+            return null;
+          }
+          if (kind === 'webgpu') {
+            lockedMode = 'webgpu';
+            return {
+              configure: () => {},
+              getCurrentTexture: () => ({ createView: () => ({ label: 'view' }) }),
+            };
+          }
+          if (kind === 'webgl2') {
+            lockedMode = 'webgl2';
+            return glContext;
+          }
+          return null;
+        },
+      };
+      return canvas;
+    }
+
+    const replacementCanvas = createSpecLockedCanvas(mockGlReplacement.gl);
+    let replacedOld: unknown = null;
+    let replacedNew: unknown = null;
+    const primaryCanvas = createSpecLockedCanvas(null);
+    primaryCanvas.parentNode = {
+      replaceChild(newNode: unknown, oldNode: unknown) {
+        replacedNew = newNode;
+        replacedOld = oldNode;
+      },
+    };
+    primaryCanvas.ownerDocument = {
+      createElement(tag: string) {
+        assert.equal(tag, 'canvas');
+        return replacementCanvas;
+      },
+    };
+
+    const backend = await createAstroSplatBackend({
+      canvas: primaryCanvas as unknown as HTMLCanvasElement,
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => mockGpu.device,
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+
+    assert.equal(backend.backend, 'webgpu');
+    // Confirm the primary canvas is now spec-locked to webgpu (webgl2 returns null)
+    assert.equal(primaryCanvas.getContext('webgl2'), null);
+
+    // Upload a RAW CGSSPLT1 ArrayBuffer directly via uploadSplats() while WebGPU is active
+    const rawPacked = packCgsSplats([
+      { position: [0, 0, -5], scale: [1, 1, 1], weight: 4, importance: 30 },
+      { position: [1, -1, -12], scale: [2, 1, 0.5], weight: 7, importance: 20 },
+      { position: [-2, 1, -20], scale: [0.8, 0.8, 0.8], weight: 3, importance: 10 },
+    ]);
+    const rawArrayBuffer = rawPacked.buffer.slice(
+      rawPacked.byteOffset,
+      rawPacked.byteOffset + rawPacked.byteLength,
+    );
+    const uploadRes = backend.uploadSplats(rawArrayBuffer);
+    assert.equal(uploadRes.count, 3);
+    assert.equal(backend.getSplatCount(), 3);
+
+    // Trigger runtime device loss: must swap in replacement canvas and decode raw CGSSPLT1 for WebGL2
+    mockGpu.triggerDeviceLost('context lost on locked canvas');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(backend.backend, 'webgl2');
+    assert.equal(replacedOld, primaryCanvas);
+    assert.equal(replacedNew, replacementCanvas);
+    assert.equal(backend.canvas, replacementCanvas);
+    assert.equal(backend.getSplatCount(), 3);
+    assert.equal(mockGpu.destroyedBuffers.size, mockGpu.allocatedBuffers.size);
+
+    // Uploading another raw CGSSPLT1 buffer directly while WebGL2 is active must also decode cleanly
+    const reupload = backend.uploadSplats(rawPacked);
+    assert.equal(reupload.count, 3);
+    assert.equal(backend.getSplatCount(), 3);
+
+    backend.dispose();
+    assert.equal(backend.isDisposed(), true);
+    assert.deepEqual(mockGlReplacement.deleted.buffers, mockGlReplacement.allocated.buffers);
+    assert.deepEqual(mockGlReplacement.deleted.vaos, mockGlReplacement.allocated.vaos);
   });
 });

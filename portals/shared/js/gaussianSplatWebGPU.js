@@ -272,8 +272,12 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
   let truncNorm = norm2D / retainedMass;
   let renormalizedFluxWeight = max(0.0, s.weight) * truncNorm;
 
+  // Remap OpenGL/WebGL [-1, 1] NDC depth to WebGPU [0, 1] clip-space depth so
+  // shared projection matrices never clip near-half splats where z_ndc < 0.
+  let webgpuDepth = 0.5 * ndcCenter.z + 0.5;
+
   projectedSplats[idx] = ProjectedSplat(
-    vec4<f32>(ndcCenter.x, ndcCenter.y, ndcCenter.z, 1.0),
+    vec4<f32>(ndcCenter.x, ndcCenter.y, webgpuDepth, 1.0),
     vec4<f32>(majorAxis.x, majorAxis.y, minorAxis.x, minorAxis.y),
     vec4<f32>(conic.x, conic.y, conic.z, renormalizedFluxWeight),
     vec4<f32>(s.r, s.g, s.b, s.a)
@@ -1230,6 +1234,8 @@ export async function createAstroSplatBackend(options = {}) {
   const preferWebGPU = options.preferWebGPU !== false;
   let activeBackend = null;
   let activeKind = "none";
+  let activeCanvas = options.canvas || null;
+  let webgpuContextAcquired = false;
   let fallbackReason = null;
   let disposed = false;
   let lastUploadedSplats = null;
@@ -1237,15 +1243,73 @@ export async function createAstroSplatBackend(options = {}) {
     ? ASTRO_SPLAT_MODE_BEER_LAMBERT
     : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
 
-  function resolveWebGL2Context() {
-    if (options.gl) return options.gl;
-    if (options.canvas && typeof options.canvas.getContext === "function") {
-      return options.canvas.getContext("webgl2");
+  function isRawCgsBuffer(data) {
+    return data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+  }
+
+  function createFallbackCanvasCandidate(sourceCanvas) {
+    if (typeof options.createFallbackCanvas === "function") {
+      return options.createFallbackCanvas(sourceCanvas);
+    }
+    if (options.fallbackCanvas) {
+      return options.fallbackCanvas;
+    }
+    const doc = sourceCanvas?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (doc && typeof doc.createElement === "function") {
+      const replacement = doc.createElement("canvas");
+      if (sourceCanvas) {
+        if (typeof sourceCanvas.width === "number") replacement.width = sourceCanvas.width;
+        if (typeof sourceCanvas.height === "number") replacement.height = sourceCanvas.height;
+        if (sourceCanvas.className) replacement.className = sourceCanvas.className;
+        if (sourceCanvas.id) replacement.id = sourceCanvas.id;
+        if (sourceCanvas.style && replacement.style && typeof sourceCanvas.style.cssText === "string") {
+          replacement.style.cssText = sourceCanvas.style.cssText;
+        }
+      }
+      return replacement;
     }
     return null;
   }
 
-  function initWebGL2Fallback(reason) {
+  function resolveWebGL2Context() {
+    if (options.gl) return options.gl;
+
+    // If the original canvas has not been locked to a WebGPU context yet,
+    // acquire WebGL2 directly on it.
+    if (!webgpuContextAcquired && activeCanvas && typeof activeCanvas.getContext === "function") {
+      const directGl = activeCanvas.getContext("webgl2");
+      if (directGl) return directGl;
+    }
+
+    // Once getContext("webgpu") succeeds on an HTMLCanvasElement, the spec
+    // locks that canvas's context mode so getContext("webgl2") returns null.
+    // Provision a fresh fallback canvas and swap it into the DOM if attached.
+    const candidate = createFallbackCanvasCandidate(activeCanvas);
+    if (candidate && typeof candidate.getContext === "function") {
+      const fallbackGl = candidate.getContext("webgl2");
+      if (fallbackGl) {
+        if (
+          activeCanvas &&
+          candidate !== activeCanvas &&
+          activeCanvas.parentNode &&
+          typeof activeCanvas.parentNode.replaceChild === "function"
+        ) {
+          activeCanvas.parentNode.replaceChild(candidate, activeCanvas);
+        }
+        activeCanvas = candidate;
+        return fallbackGl;
+      }
+    }
+
+    // Final fallback for non-DOM/mock canvases that may permit dual contexts
+    if (webgpuContextAcquired && activeCanvas && typeof activeCanvas.getContext === "function") {
+      return activeCanvas.getContext("webgl2");
+    }
+
+    return null;
+  }
+
+  function initWebGL2Fallback(reason, preResolvedGl = null) {
     fallbackReason = reason;
     if (activeBackend) {
       try {
@@ -1256,7 +1320,7 @@ export async function createAstroSplatBackend(options = {}) {
       activeBackend = null;
     }
 
-    const gl = resolveWebGL2Context();
+    const gl = preResolvedGl || resolveWebGL2Context();
     if (!gl) {
       throw new Error(
         `Astro-3DGS backend unavailable: WebGPU failed (${reason}) and no WebGL2 context was provided`,
@@ -1271,7 +1335,12 @@ export async function createAstroSplatBackend(options = {}) {
     activeKind = "webgl2";
 
     if (lastUploadedSplats) {
-      activeBackend.uploadSplats(lastUploadedSplats);
+      if (isRawCgsBuffer(lastUploadedSplats)) {
+        const decoded = activeBackend.uploadProgressivePrefix(lastUploadedSplats, 1.0);
+        lastUploadedSplats = decoded;
+      } else {
+        activeBackend.uploadSplats(lastUploadedSplats);
+      }
     }
     if (typeof options.onFallback === "function") {
       options.onFallback(reason);
@@ -1288,8 +1357,11 @@ export async function createAstroSplatBackend(options = {}) {
       try {
         const device = await probe.adapter.requestDevice();
         let context = null;
-        if (options.canvas && typeof options.canvas.getContext === "function") {
-          context = options.canvas.getContext("webgpu");
+        if (activeCanvas && typeof activeCanvas.getContext === "function") {
+          context = activeCanvas.getContext("webgpu");
+          if (context) {
+            webgpuContextAcquired = true;
+          }
           if (context && typeof context.configure === "function") {
             context.configure({
               device,
@@ -1310,7 +1382,7 @@ export async function createAstroSplatBackend(options = {}) {
             const lostMsg = info?.message || info?.reason || "WebGPU device lost";
             const gl = resolveWebGL2Context();
             if (gl) {
-              initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`);
+              initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`, gl);
             } else if (activeBackend) {
               activeBackend.dispose();
             }
@@ -1338,11 +1410,19 @@ export async function createAstroSplatBackend(options = {}) {
     get backend() {
       return activeKind;
     },
+    get canvas() {
+      return activeCanvas;
+    },
     get fallbackReason() {
       return fallbackReason;
     },
     uploadSplats(splatData) {
       ensureActive();
+      if (activeKind === "webgl2" && isRawCgsBuffer(splatData)) {
+        const decoded = activeBackend.uploadProgressivePrefix(splatData, 1.0);
+        lastUploadedSplats = decoded;
+        return { count: decoded.count, preserveViewState: true };
+      }
       lastUploadedSplats = splatData;
       return activeBackend.uploadSplats(splatData);
     },
