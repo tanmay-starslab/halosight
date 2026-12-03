@@ -26,6 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 /// Number of finite-volume latitude bands in the 1D climate EBM ($\phi \in [-90^\circ, +90^\circ]$).
@@ -719,9 +720,55 @@ fn solve_kepler_eccentric_anomaly(mean_anom: f64, e: f64) -> f64 {
     ea
 }
 
+/// Precomputed orbital-phase solar declination & inverse-square flux factor (latitude-invariant).
+#[derive(Clone, Copy)]
+struct PhaseInsolationGeom {
+    sin_dec: f64,
+    cos_dec: f64,
+    flux_scale: f64,
+}
+
+impl PhaseInsolationGeom {
+    #[inline]
+    fn new(s_circ_w_m2: f64, sin_obl: f64, ecc: f64, sqrt_one_m_e2: f64, phase: f64) -> Self {
+        let mean_anom = 2.0 * PI * phase;
+        let ea = solve_kepler_eccentric_anomaly(mean_anom, ecc);
+        let (sin_e, cos_e) = ea.sin_cos();
+        let r_over_a = (1.0 - ecc * cos_e).max(0.2);
+        let nu = (sqrt_one_m_e2 * sin_e).atan2(cos_e - ecc);
+
+        let sin_dec = (sin_obl * nu.sin()).clamp(-1.0, 1.0);
+        let cos_dec = (1.0 - sin_dec * sin_dec).max(0.0).sqrt();
+        let flux_scale = s_circ_w_m2 / (PI * r_over_a * r_over_a);
+        Self {
+            sin_dec,
+            cos_dec,
+            flux_scale,
+        }
+    }
+
+    #[inline]
+    fn eval_at_lat(&self, sin_lat: f64, cos_lat: f64) -> f64 {
+        let cos_h0 = if cos_lat < 1.0e-9 || self.cos_dec < 1.0e-9 {
+            if sin_lat * self.sin_dec >= 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+        } else {
+            (-(sin_lat * self.sin_dec) / (cos_lat * self.cos_dec)).clamp(-1.0, 1.0)
+        };
+        let h0 = cos_h0.acos();
+        let sin_h0 = (1.0 - cos_h0 * cos_h0).max(0.0).sqrt();
+        let flux = self.flux_scale * (h0 * sin_lat * self.sin_dec + cos_lat * self.cos_dec * sin_h0);
+        flux.max(0.0)
+    }
+}
+
 /// Diurnal-mean top-of-atmosphere insolation ($\mathrm{W\,m^{-2}}$) at latitude $\phi$
 /// and orbital phase $f_{\rm orb} \in [0, 1)$ for circular-orbit flux `s_circ_w_m2`,
 /// obliquity `obliquity_rad`, and eccentricity `ecc`.
+#[cfg(test)]
 fn diurnal_mean_insolation(
     sin_lat: f64,
     cos_lat: f64,
@@ -730,29 +777,14 @@ fn diurnal_mean_insolation(
     ecc: f64,
     phase: f64,
 ) -> f64 {
-    let mean_anom = 2.0 * PI * phase;
-    let ea = solve_kepler_eccentric_anomaly(mean_anom, ecc);
-    let cos_e = ea.cos();
-    let sin_e = ea.sin();
-    let r_over_a = (1.0 - ecc * cos_e).max(0.2);
-    let nu = ((1.0 - ecc * ecc).sqrt() * sin_e).atan2(cos_e - ecc);
-
-    let sin_dec = (obliquity_rad.sin() * nu.sin()).clamp(-1.0, 1.0);
-    let cos_dec = (1.0 - sin_dec * sin_dec).max(0.0).sqrt();
-
-    let cos_h0 = if cos_lat < 1.0e-9 || cos_dec < 1.0e-9 {
-        if sin_lat * sin_dec >= 0.0 {
-            -1.0
-        } else {
-            1.0
-        }
-    } else {
-        (-(sin_lat * sin_dec) / (cos_lat * cos_dec)).clamp(-1.0, 1.0)
-    };
-    let h0 = cos_h0.acos();
-    let flux = (s_circ_w_m2 / (PI * r_over_a * r_over_a))
-        * (h0 * sin_lat * sin_dec + cos_lat * cos_dec * h0.sin());
-    flux.max(0.0)
+    let geom = PhaseInsolationGeom::new(
+        s_circ_w_m2,
+        obliquity_rad.sin(),
+        ecc,
+        (1.0 - ecc * ecc).sqrt(),
+        phase,
+    );
+    geom.eval_at_lat(sin_lat, cos_lat)
 }
 
 /// Finite-volume 48-band latitude grid geometry on $x = \sin\phi \in [-1, +1]$.
@@ -829,22 +861,20 @@ fn annual_mean_insolation_profile(
     obliquity_deg: f64,
     ecc: f64,
 ) -> [f64; EBM_N_LAT] {
-    let obl_rad = obliquity_deg.to_radians();
+    let sin_obl = obliquity_deg.to_radians().sin();
+    let sqrt_one_m_e2 = (1.0 - ecc * ecc).sqrt();
     let n_quad = 36usize;
     let inv_n = 1.0 / (n_quad as f64);
     let mut out = [0.0; EBM_N_LAT];
     for k in 0..n_quad {
         let phase = (k as f64 + 0.5) * inv_n;
+        let geom = PhaseInsolationGeom::new(s_circ_w_m2, sin_obl, ecc, sqrt_one_m_e2, phase);
         for i in 0..EBM_N_LAT {
-            out[i] += diurnal_mean_insolation(
-                grid.sin_lat[i],
-                grid.cos_lat[i],
-                s_circ_w_m2,
-                obl_rad,
-                ecc,
-                phase,
-            ) * inv_n;
+            out[i] += geom.eval_at_lat(grid.sin_lat[i], grid.cos_lat[i]);
         }
+    }
+    for slot in &mut out {
+        *slot *= inv_n;
     }
     out
 }
@@ -859,6 +889,44 @@ struct EbmRadiativeParams {
     alpha_ice: f64,
 }
 
+/// Hoisted OLR transition constants for the 1D climate EBM solver.
+#[derive(Clone, Copy)]
+struct OlrLinearQuartic {
+    olr_a: f64,
+    olr_b: f64,
+    t_trans: f64,
+    inv_t_trans: f64,
+    quartic_coeff: f64,
+}
+
+impl OlrLinearQuartic {
+    #[inline]
+    fn new(olr_a: f64, olr_b: f64) -> Self {
+        let t_zero = (T_FREEZE_K - olr_a / olr_b).max(1.0);
+        let t_trans = (4.0 / 3.0) * t_zero;
+        Self {
+            olr_a,
+            olr_b,
+            t_trans,
+            inv_t_trans: 1.0 / t_trans,
+            quartic_coeff: 0.25 * olr_b * t_trans,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, temp_k: f64) -> (f64, f64) {
+        let t = temp_k.max(0.0);
+        if t >= self.t_trans {
+            let olr = self.olr_a + self.olr_b * (t - T_FREEZE_K);
+            (olr, self.olr_b)
+        } else {
+            let x = t * self.inv_t_trans;
+            let x3 = x * x * x;
+            (self.quartic_coeff * x3 * x, self.olr_b * x3)
+        }
+    }
+}
+
 /// Strictly positive, $C^1$-smooth outgoing longwave radiation $\text{OLR}(T)$ ($\text{W m}^{-2}$)
 /// and its derivative $\mathrm{d}(\text{OLR})/\mathrm{d}T$ ($\text{W m}^{-2}\,\text{K}^{-1}$).
 ///
@@ -867,24 +935,14 @@ struct EbmRadiativeParams {
 /// Below $T_t$, it transitions smoothly to a physical Stefan-Boltzmann law
 /// $\text{OLR}(T) = \frac{B T_t}{4}(T / T_t)^4 > 0$, preventing unphysical negative OLR and
 /// ensuring $T \to 0$ as $S \to 0$.
+#[inline]
 fn ebm_olr_and_deriv(temp_k: f64, olr_a: f64, olr_b: f64) -> (f64, f64) {
-    let t = temp_k.max(0.0);
-    let t_zero = (T_FREEZE_K - olr_a / olr_b).max(1.0);
-    let t_trans = (4.0 / 3.0) * t_zero;
-    if t >= t_trans {
-        let olr = olr_a + olr_b * (t - T_FREEZE_K);
-        (olr, olr_b)
-    } else {
-        let x = t / t_trans;
-        let x3 = x * x * x;
-        let olr = 0.25 * olr_b * t_trans * x3 * x;
-        let d_olr = olr_b * x3;
-        (olr, d_olr)
-    }
+    OlrLinearQuartic::new(olr_a, olr_b).eval(temp_k)
 }
 
 /// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$
 /// using caller-supplied precomputed surface albedos `alb_prev`.
+/// Fuses matrix assembly and forward elimination into a single pass (eliminating 4 stack arrays).
 fn solve_ebm_implicit_step_with_albedo(
     grid: &LatGrid,
     temp_prev: &[f64; EBM_N_LAT],
@@ -893,35 +951,36 @@ fn solve_ebm_implicit_step_with_albedo(
     dt_over_c: f64,
     params: EbmRadiativeParams,
 ) -> [f64; EBM_N_LAT] {
-    let mut lower = [0.0; EBM_N_LAT];
-    let mut diag = [0.0; EBM_N_LAT];
-    let mut upper = [0.0; EBM_N_LAT];
-    let mut rhs = [0.0; EBM_N_LAT];
-
+    let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
     let gamma_d = dt_over_c * params.diffusion_d;
-    for i in 0..EBM_N_LAT {
-        let c_left = gamma_d * grid.diff_left[i];
-        let c_right = gamma_d * grid.diff_right[i];
 
-        let (olr_val, d_olr_dt) = ebm_olr_and_deriv(temp_prev[i], params.olr_a, params.olr_b);
-
-        lower[i] = -c_left;
-        upper[i] = -c_right;
-        diag[i] = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
-
-        let absorbed = insol[i] * (1.0 - alb_prev[i]);
-        rhs[i] = temp_prev[i] + dt_over_c * (absorbed - olr_val + d_olr_dt * temp_prev[i]);
-    }
-
-    // Forward elimination
     let mut c_prime = [0.0; EBM_N_LAT];
     let mut d_prime = [0.0; EBM_N_LAT];
-    c_prime[0] = upper[0] / diag[0];
-    d_prime[0] = rhs[0] / diag[0];
+
+    // Row 0 (south pole, c_left = 0)
+    {
+        let c_right = gamma_d * grid.diff_right[0];
+        let (olr_val, d_olr_dt) = olr_model.eval(temp_prev[0]);
+        let inv_diag0 = 1.0 / (1.0 + c_right + dt_over_c * d_olr_dt);
+        let absorbed = insol[0] * (1.0 - alb_prev[0]);
+        let rhs0 = temp_prev[0] + dt_over_c * (absorbed - olr_val + d_olr_dt * temp_prev[0]);
+        c_prime[0] = -c_right * inv_diag0;
+        d_prime[0] = rhs0 * inv_diag0;
+    }
+
+    // Fused assembly + Thomas forward sweep for rows 1..EBM_N_LAT
     for i in 1..EBM_N_LAT {
-        let denom = (diag[i] - lower[i] * c_prime[i - 1]).max(1.0e-12);
-        c_prime[i] = upper[i] / denom;
-        d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) / denom;
+        let c_left = gamma_d * grid.diff_left[i];
+        let c_right = gamma_d * grid.diff_right[i];
+        let (olr_val, d_olr_dt) = olr_model.eval(temp_prev[i]);
+        let diag = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
+        let absorbed = insol[i] * (1.0 - alb_prev[i]);
+        let rhs = temp_prev[i] + dt_over_c * (absorbed - olr_val + d_olr_dt * temp_prev[i]);
+
+        // lower[i] = -c_left, upper[i] = -c_right
+        let inv_denom = 1.0 / (diag + c_left * c_prime[i - 1]).max(1.0e-12);
+        c_prime[i] = -c_right * inv_denom;
+        d_prime[i] = (rhs + c_left * d_prime[i - 1]) * inv_denom;
     }
 
     // Back substitution
@@ -965,6 +1024,7 @@ fn converge_annual_ebm(
     for i in 0..EBM_N_LAT {
         alb[i] = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
     }
+    let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
     let mut dt_over_c = 0.35_f64;
     for _ in 0..400 {
         let next =
@@ -981,21 +1041,22 @@ fn converge_annual_ebm(
         t = next;
         alb = next_alb;
 
-        // Check actual discrete PDE flux residual (W m^-2), accounting for clamped boundary states.
-        let div = meridional_divergence(grid, &t, params.diffusion_d);
-        let mut max_flux_resid = 0.0_f64;
-        for i in 0..EBM_N_LAT {
-            let (olr_val, _) = ebm_olr_and_deriv(t[i], params.olr_a, params.olr_b);
-            let net = insol[i] * (1.0 - alb[i]) + div[i] - olr_val;
-            let clamped_floor = t[i] <= 2.725 + 1.0e-9 && net < 0.0;
-            let clamped_ceil = t[i] >= 900.0 - 1.0e-9 && net > 0.0;
-            if !clamped_floor && !clamped_ceil {
-                max_flux_resid = max_flux_resid.max(net.abs());
+        // Only evaluate discrete PDE flux residual when step change has already converged (< 1e-4 K).
+        if max_diff < 1.0e-4 {
+            let div = meridional_divergence(grid, &t, params.diffusion_d);
+            let mut max_flux_resid = 0.0_f64;
+            for i in 0..EBM_N_LAT {
+                let (olr_val, _) = olr_model.eval(t[i]);
+                let net = insol[i] * (1.0 - alb[i]) + div[i] - olr_val;
+                let clamped_floor = t[i] <= 2.725 + 1.0e-9 && net < 0.0;
+                let clamped_ceil = t[i] >= 900.0 - 1.0e-9 && net > 0.0;
+                if !clamped_floor && !clamped_ceil {
+                    max_flux_resid = max_flux_resid.max(net.abs());
+                }
             }
-        }
-
-        if max_diff < 1.0e-4 && max_flux_resid < 1.0e-4 {
-            break;
+            if max_flux_resid < 1.0e-4 {
+                break;
+            }
         }
 
         if max_alb_diff < 1.0e-5 {
@@ -1143,20 +1204,15 @@ fn solve_seasonal_heatmap(
     orbital_period_days: f64,
     params: EbmRadiativeParams,
 ) -> SeasonalHeatmap {
-    let obl_rad = obliquity_deg.to_radians();
-    // Precompute diurnal-mean insolation for all 24 seasonal phases
+    let sin_obl = obliquity_deg.to_radians().sin();
+    let sqrt_one_m_e2 = (1.0 - ecc * ecc).sqrt();
+    // Precompute diurnal-mean insolation for all 24 seasonal phases (hoisting orbital geometry once per phase)
     let mut seasonal_insol = [[0.0; EBM_N_LAT]; EBM_N_SEASON];
     for (s, row) in seasonal_insol.iter_mut().enumerate() {
         let phase = (s as f64 + 0.5) / (EBM_N_SEASON as f64);
+        let geom = PhaseInsolationGeom::new(s_circ_w_m2, sin_obl, ecc, sqrt_one_m_e2, phase);
         for (i, slot) in row.iter_mut().enumerate() {
-            *slot = diurnal_mean_insolation(
-                grid.sin_lat[i],
-                grid.cos_lat[i],
-                s_circ_w_m2,
-                obl_rad,
-                ecc,
-                phase,
-            );
+            *slot = geom.eval_at_lat(grid.sin_lat[i], grid.cos_lat[i]);
         }
     }
 
@@ -1238,14 +1294,14 @@ fn main_sequence_l_teff(m_star_msun: f64) -> (f64, f64) {
     let l_lsun = if m < 0.43 {
         0.23 * m.powf(2.3)
     } else {
-        m.powf(4.0)
+        m.powi(4)
     };
     let r_rsun = if m < 1.0 {
         m.powf(0.80)
     } else {
         m.powf(0.57)
     };
-    let t_eff = (5778.0 * (l_lsun / (r_rsun * r_rsun)).powf(0.25)).clamp(2550.0, 7200.0);
+    let t_eff = (5778.0 * (l_lsun / (r_rsun * r_rsun)).sqrt().sqrt()).clamp(2550.0, 7200.0);
     (l_lsun, t_eff)
 }
 
@@ -1253,11 +1309,9 @@ fn main_sequence_l_teff(m_star_msun: f64) -> (f64, f64) {
 /// for a $1\,M_\oplus, 1\,R_\oplus$ terrestrial planet.
 pub fn build_tidal_lock_curves(tidal_q: f64) -> Vec<TidalLockCurvePoint> {
     let mut pts = Vec::with_capacity(TIDAL_N_MASS);
-    let log_m_min = 0.08_f64.log10();
-    let log_m_max = 1.40_f64.log10();
-    for k in 0..TIDAL_N_MASS {
-        let frac = (k as f64) / ((TIDAL_N_MASS - 1) as f64);
-        let m_star = 10.0_f64.powf(log_m_min + frac * (log_m_max - log_m_min));
+    let m_step = ((1.40_f64 / 0.08_f64).ln() / ((TIDAL_N_MASS - 1) as f64)).exp();
+    let mut m_star = 0.08_f64;
+    for _ in 0..TIDAL_N_MASS {
         let (l_star, t_eff) = main_sequence_l_teff(m_star);
         let hz = kopparapu13_hz_boundaries(t_eff, l_star);
         let d_inner = hz.d_runaway_gh_au;
@@ -1274,6 +1328,7 @@ pub fn build_tidal_lock_curves(tidal_q: f64) -> Vec<TidalLockCurvePoint> {
             tau_mid_gyr: tidal_locking_timescale_gyr(m_star, d_mid, 1.0, 1.0, tidal_q),
             tau_outer_gyr: tidal_locking_timescale_gyr(m_star, d_outer, 1.0, 1.0, tidal_q),
         });
+        m_star *= m_step;
     }
     pts
 }
@@ -1516,7 +1571,8 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
     let t_eq_k = ((s_eff_earth * SOLAR_CONSTANT_W_M2 * (1.0 - bond_albedo_active))
         / (4.0 * sigma_sb))
         .max(1.0)
-        .powf(0.25);
+        .sqrt()
+        .sqrt();
 
     let eq_idx_a = EBM_N_LAT / 2 - 1;
     let eq_idx_b = EBM_N_LAT / 2;
@@ -1723,7 +1779,8 @@ pub fn get_habitability_benchmarks() -> HabitabilityBenchmarksBundle {
 pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("# Cosmic Gas Studio - Planetary Habitability & 1D Climate EBM Export\r\n");
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "# Planet: {} ({}) | Teff={:.1} K | L={:.6} Lsun | a={:.5} AU | S={:.4} S_earth | pCO2={:.5} bar\r\n",
         res.preset_name,
         res.spectral_type,
@@ -1732,8 +1789,9 @@ pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
         res.semi_major_axis_au,
         res.s_eff_earth,
         res.pco2_bar
-    ));
-    out.push_str(&format!(
+    );
+    let _ = write!(
+        out,
         "# T_global_active={:.2} K | T_warm={:.2} K | T_cold={:.2} K | f_hab={:.4} | phi_ice={:.2} deg | ESI={:.4} | tau_lock={:.5} Gyr\r\n",
         res.t_global_active_k,
         res.t_global_warm_k,
@@ -1742,12 +1800,13 @@ pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
         res.ice_lat_active_deg,
         res.esi.esi_total,
         res.tau_lock_gyr
-    ));
+    );
     out.push_str(
         "section,lat_deg_or_s_earth,t_active_or_warm_k,t_cold_k,albedo_or_fhab_warm,absorbed_or_fhab_cold_w_m2,olr_or_icelat_warm,meridional_div_or_icelat_cold\r\n",
     );
     for b in &res.latitude_bands {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "latitude_band,{:.4},{:.4},{:.4},{:.5},{:.4},{:.4},{:.4}\r\n",
             b.lat_deg,
             b.t_active_k,
@@ -1756,10 +1815,11 @@ pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
             b.absorbed_w_m2,
             b.olr_w_m2,
             b.meridional_div_w_m2
-        ));
+        );
     }
     for h in &res.hysteresis_curve {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "hysteresis,{:.4},{:.4},{:.4},{:.5},{:.5},{:.3},{:.3}\r\n",
             h.s_earth,
             h.t_warm_k,
@@ -1768,7 +1828,7 @@ pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
             h.f_hab_cold,
             h.ice_lat_warm_deg,
             h.ice_lat_cold_deg
-        ));
+        );
     }
     out
 }
@@ -1793,13 +1853,9 @@ pub fn format_habitability_apj_latex(res: &HabitabilityResult) -> String {
     out.push_str("}\n");
     out.push_str("\\startdata\n");
     for row in &res.benchmark_scorecard {
-        let tau_str = if row.tau_lock_gyr < 0.01 {
-            format!("{:.2e}", row.tau_lock_gyr)
-        } else {
-            format!("{:.3}", row.tau_lock_gyr)
-        };
-        out.push_str(&format!(
-            "{} & {} & {:.4} & {:.3} & {:.4} & {:.1} & {:.3} & {:.1} & {} & {:.3} \\\\\n",
+        let _ = write!(
+            out,
+            "{} & {} & {:.4} & {:.3} & {:.4} & {:.1} & {:.3} & {:.1} & ",
             latex_escape(&row.name),
             latex_escape(&row.spectral_type),
             row.semi_major_axis_au,
@@ -1808,13 +1864,18 @@ pub fn format_habitability_apj_latex(res: &HabitabilityResult) -> String {
             row.t_global_k,
             row.f_hab,
             row.ice_lat_deg,
-            tau_str,
-            row.esi
-        ));
+        );
+        if row.tau_lock_gyr < 0.01 {
+            let _ = write!(out, "{:.2e}", row.tau_lock_gyr);
+        } else {
+            let _ = write!(out, "{:.3}", row.tau_lock_gyr);
+        }
+        let _ = writeln!(out, " & {:.3} \\\\", row.esi);
     }
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Active model ({}): $S_{{\\rm eff}}={:.3}\\,S_\\oplus$, $T_{{\\rm warm}}={:.1}\\,\\mathrm{{K}}$, $T_{{\\rm cold}}={:.1}\\,\\mathrm{{K}}$, $S_{{\\rm freeze}}={:.2}\\,S_\\oplus$, $S_{{\\rm melt}}={:.2}\\,S_\\oplus$, Kopparapu+13 conservative HZ $[{:.3},\\,{:.3}]\\,\\mathrm{{AU}}$.}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Active model ({}): $S_{{\\rm eff}}={:.3}\\,S_\\oplus$, $T_{{\\rm warm}}={:.1}\\,\\mathrm{{K}}$, $T_{{\\rm cold}}={:.1}\\,\\mathrm{{K}}$, $S_{{\\rm freeze}}={:.2}\\,S_\\oplus$, $S_{{\\rm melt}}={:.2}\\,S_\\oplus$, Kopparapu+13 conservative HZ $[{:.3},\\,{:.3}]\\,\\mathrm{{AU}}$.}}",
         latex_escape(&res.preset_name),
         res.s_eff_earth,
         res.t_global_warm_k,
@@ -1823,7 +1884,7 @@ pub fn format_habitability_apj_latex(res: &HabitabilityResult) -> String {
         res.s_melt_earth,
         res.hz_boundaries.d_runaway_gh_au,
         res.hz_boundaries.d_max_gh_au
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -2116,6 +2177,92 @@ mod tests {
         let s2 = solve_ebm_implicit_step_with_albedo(&grid, &t0, &alb0, &insol, 0.35, params);
         for i in 0..EBM_N_LAT {
             assert!((s1[i] - s2[i]).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn wave94f_habitability_ebm_golden_parity() {
+        // 1. Hoisted PhaseInsolationGeom parity vs direct Kepler/trig diurnal_mean_insolation
+        let grid = build_lat_grid();
+        let obl_deg = 23.44;
+        let ecc = 0.08;
+        let fast_prof = annual_mean_insolation_profile(&grid, 1361.0, obl_deg, ecc);
+        let obl_rad = obl_deg.to_radians();
+        for i in 0..EBM_N_LAT {
+            let mut naive = 0.0;
+            for k in 0..36 {
+                let phase = (k as f64 + 0.5) / 36.0;
+                naive += diurnal_mean_insolation(
+                    grid.sin_lat[i],
+                    grid.cos_lat[i],
+                    1361.0,
+                    obl_rad,
+                    ecc,
+                    phase,
+                ) / 36.0;
+            }
+            let denom = naive.abs().max(1.0);
+            assert!((fast_prof[i] - naive).abs() / denom <= 1e-12);
+        }
+
+        // 2. Fused Thomas solver parity vs explicit 4-array reference Thomas solver
+        let params = EbmRadiativeParams {
+            diffusion_d: 0.58,
+            olr_a: 203.3,
+            olr_b: 2.09,
+            alpha_ocean: 0.28,
+            alpha_ice: 0.62,
+        };
+        let t_prev = [245.0; EBM_N_LAT];
+        let mut alb = [0.0; EBM_N_LAT];
+        for i in 0..EBM_N_LAT {
+            alb[i] = surface_albedo(t_prev[i], params.alpha_ocean, params.alpha_ice);
+        }
+        let dt_over_c = 0.35;
+        let fast_step =
+            solve_ebm_implicit_step_with_albedo(&grid, &t_prev, &alb, &fast_prof, dt_over_c, params);
+
+        let mut lower = [0.0; EBM_N_LAT];
+        let mut diag = [0.0; EBM_N_LAT];
+        let mut upper = [0.0; EBM_N_LAT];
+        let mut rhs = [0.0; EBM_N_LAT];
+        let gamma_d = dt_over_c * params.diffusion_d;
+        for i in 0..EBM_N_LAT {
+            let c_left = gamma_d * grid.diff_left[i];
+            let c_right = gamma_d * grid.diff_right[i];
+            let (olr_val, d_olr_dt) = ebm_olr_and_deriv(t_prev[i], params.olr_a, params.olr_b);
+            lower[i] = -c_left;
+            upper[i] = -c_right;
+            diag[i] = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
+            rhs[i] = t_prev[i]
+                + dt_over_c * (fast_prof[i] * (1.0 - alb[i]) - olr_val + d_olr_dt * t_prev[i]);
+        }
+        let mut cp = [0.0; EBM_N_LAT];
+        let mut dp = [0.0; EBM_N_LAT];
+        cp[0] = upper[0] / diag[0];
+        dp[0] = rhs[0] / diag[0];
+        for i in 1..EBM_N_LAT {
+            let denom = (diag[i] - lower[i] * cp[i - 1]).max(1.0e-12);
+            cp[i] = upper[i] / denom;
+            dp[i] = (rhs[i] - lower[i] * dp[i - 1]) / denom;
+        }
+        let mut ref_step = [0.0; EBM_N_LAT];
+        ref_step[EBM_N_LAT - 1] = dp[EBM_N_LAT - 1].clamp(2.725, 900.0);
+        for i in (0..(EBM_N_LAT - 1)).rev() {
+            ref_step[i] = (dp[i] - cp[i] * ref_step[i + 1]).clamp(2.725, 900.0);
+        }
+        for i in 0..EBM_N_LAT {
+            assert!((fast_step[i] - ref_step[i]).abs() / ref_step[i] <= 1e-12);
+        }
+
+        // 3. Main-sequence L/Teff sqrt().sqrt() & powi(4) parity
+        for &m in &[0.12, 0.42, 0.75, 1.0, 1.35] {
+            let (l_fast, t_fast) = main_sequence_l_teff(m);
+            let l_ref = if m < 0.43 { 0.23 * m.powf(2.3) } else { m.powf(4.0) };
+            let r_ref = if m < 1.0 { m.powf(0.80) } else { m.powf(0.57) };
+            let t_ref = (5778.0 * (l_ref / (r_ref * r_ref)).powf(0.25)).clamp(2550.0, 7200.0);
+            assert!((l_fast - l_ref).abs() / l_ref <= 1e-12);
+            assert!((t_fast - t_ref).abs() / t_ref <= 1e-12);
         }
     }
 }

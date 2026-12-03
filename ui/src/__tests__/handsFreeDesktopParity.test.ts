@@ -227,4 +227,96 @@ describe('Wave 88A Desktop Hands-Free Head & Hand Tracking Parity', () => {
       assert.match(unifiedHtml, /cgs:headctl-state/);
     });
   });
+
+  describe('Wave 94C Audit 60A hardening regressions', () => {
+    it('clears starting when active transitions to true without explicit starting: false', () => {
+      const posted: Record<string, unknown>[] = [];
+      const ctrl = new HandsFreeBridgeController({
+        postMessage: (m) => posted.push(m),
+      });
+      ctrl.handleIncomingState({ starting: true, active: false });
+      assert.equal(ctrl.getState().starting, true);
+      assert.equal(ctrl.getState().active, false);
+
+      ctrl.handleIncomingState({ active: true, ctrl: 'Head' });
+      assert.equal(ctrl.getState().active, true);
+      assert.equal(ctrl.getState().starting, false, 'explicit active: true must clear starting');
+      assert.equal(ctrl.getState().ctrl, 'Head');
+    });
+
+    it('stops active tracking and nulls all cached child DOM refs on dispose()', () => {
+      const posted: Record<string, unknown>[] = [];
+      const ctrl = new HandsFreeBridgeController({
+        postMessage: (m) => posted.push(m),
+      });
+      ctrl.handleIncomingState({ active: true, starting: false });
+
+      // Simulate mounted child DOM references without requiring a full DOM environment
+      const fakeEl = {
+        remove: () => {},
+        classList: { toggle: () => {} },
+        style: { setProperty: () => {} },
+        hidden: false,
+        textContent: '',
+        value: '1',
+      };
+      const internal = ctrl as unknown as Record<string, unknown>;
+      for (const field of [
+        'cardEl',
+        'statusDotEl',
+        'ctrlLabelEl',
+        'statusLineEl',
+        'sliderEl',
+        'readoutEl',
+        'controlsBodyEl',
+        'fallbackBoxEl',
+        'fallbackMsgEl',
+      ]) {
+        internal[field] = fakeEl;
+      }
+
+      ctrl.dispose();
+
+      assert.ok(
+        posted.some((m) => m.type === 'cgs-handsfree-stop'),
+        'dispose() while active must post cgs-handsfree-stop',
+      );
+      assert.equal(ctrl.getState().active, false);
+      for (const field of [
+        'cardEl',
+        'statusDotEl',
+        'ctrlLabelEl',
+        'statusLineEl',
+        'sliderEl',
+        'readoutEl',
+        'controlsBodyEl',
+        'fallbackBoxEl',
+        'fallbackMsgEl',
+      ]) {
+        assert.equal(internal[field], null, `${field} must be nulled on dispose()`);
+      }
+    });
+
+    it('guards createOneEuroFilter and createEmaDamper against non-finite inputs and non-positive tauSec', () => {
+      const f = createOneEuroFilter();
+      // Initial NaN timestamp must not freeze the filter
+      assert.equal(f.filter(5, Number.NaN), 0);
+      const first = f.filter(1.0, 0.1);
+      assert.equal(first, 1.0);
+      const second = f.filter(2.0, 0.15);
+      assert.ok(Number.isFinite(second) && second > 1.0 && second <= 2.0);
+
+      const damper = createEmaDamper({ tauSec: 0 });
+      const init = damper.step({ yaw: 10, pitch: 5, zoom: 1 }, 0.016);
+      assert.deepEqual(init.value, { yaw: 10, pitch: 5, zoom: 1 });
+      // Non-finite target must not poison current state
+      const poisoned = damper.step({ yaw: Number.NaN, pitch: Number.POSITIVE_INFINITY, zoom: 1 }, 0.016);
+      assert.equal(poisoned.moved, false);
+      assert.deepEqual(poisoned.value, { yaw: 10, pitch: 5, zoom: 1 });
+      // Subsequent finite step must continue smoothly
+      const next = damper.step({ yaw: 20, pitch: 5, zoom: 1 }, 0.016);
+      assert.equal(next.moved, true);
+      assert.ok(Number.isFinite(next.value.yaw) && next.value.yaw > 10);
+    });
+  });
 });

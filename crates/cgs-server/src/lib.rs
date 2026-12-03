@@ -478,6 +478,8 @@ pub struct AppState {
     pub splat_dir: Option<PathBuf>,
     /// Per-server semaphore bounding concurrent blocking `.cgs-splat` prefix streams.
     pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server semaphore bounding concurrent blocking synthetic IFU cube syntheses.
+    pub synthetic_ifu_sem: Arc<tokio::sync::Semaphore>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -592,6 +594,9 @@ impl AppState {
             splat_dir,
             splats_stream_sem: Arc::new(tokio::sync::Semaphore::new(
                 splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
+            )),
+            synthetic_ifu_sem: Arc::new(tokio::sync::Semaphore::new(
+                synthetic_ifu_api::MAX_CONCURRENT_SYNTHETIC_IFU,
             )),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
@@ -738,6 +743,12 @@ impl AppState {
     /// Override the maximum number of concurrent blocking `.cgs-splat` prefix streams.
     pub fn with_splats_stream_concurrency(mut self, max_concurrent: usize) -> Self {
         self.splats_stream_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Override the maximum number of concurrent blocking synthetic IFU cube syntheses.
+    pub fn with_synthetic_ifu_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.synthetic_ifu_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         self
     }
 
@@ -2536,6 +2547,18 @@ async fn serve_docs_file(
         return (StatusCode::NOT_FOUND, "Documentation asset not found").into_response();
     };
 
+    const MAX_DOCS_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+    let Ok(meta) = tokio::fs::metadata(&final_target).await else {
+        return (StatusCode::NOT_FOUND, "Failed to inspect documentation asset").into_response();
+    };
+    if meta.len() > MAX_DOCS_ASSET_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Documentation asset exceeds maximum allowed size",
+        )
+            .into_response();
+    }
+
     let Ok(mut bytes) = tokio::fs::read(&final_target).await else {
         return (StatusCode::NOT_FOUND, "Failed to read documentation asset").into_response();
     };
@@ -4311,5 +4334,18 @@ pub(crate) mod test_temp {
             !root_dir.exists(),
             "unique_test_dir must be removed once the last referencing AppState drops"
         );
+    }
+
+    #[tokio::test]
+    async fn serve_docs_file_rejects_oversized_asset_with_payload_too_large() {
+        let dir = TestTempDir::new("cgs-docs-oversize");
+        let big_file = dir.path().join("huge.bin");
+        let f = std::fs::File::create(&big_file).unwrap();
+        // Sparse 17 MiB file (> 16 MiB MAX_DOCS_ASSET_BYTES) without writing 17 MiB to disk.
+        f.set_len(17 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let resp = crate::serve_docs_file(dir.path(), "huge.bin", false).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

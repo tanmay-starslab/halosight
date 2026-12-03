@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Planck 2015 cosmological parameters shared across all IllustrisTNG runs.
 pub const PLANCK15_H0: f64 = 67.74; // km s^-1 Mpc^-1
@@ -108,6 +110,55 @@ const GL16_WEIGHTS: [f64; 16] = [
     0.0271524594117541,
 ];
 
+const PLANCK15_T_H_GYR: f64 = KM_PER_MPC / (PLANCK15_H0 * SEC_PER_GYR);
+const EDDINGTON_PREFACTOR: f64 =
+    (4.0 * std::f64::consts::PI * G_CGS * M_PROTON_CGS * SEC_PER_YR) / (SIGMA_T_CGS * C_CGS);
+
+/// Precomputed $3 \cdot \frac{x_k + 1}{2}$ factors for the 16-point Gauss-Legendre lookback integral.
+const GL16_THREE_HALF_XP1: [f64; 16] = [
+    1.5 * (GL16_NODES[0] + 1.0),
+    1.5 * (GL16_NODES[1] + 1.0),
+    1.5 * (GL16_NODES[2] + 1.0),
+    1.5 * (GL16_NODES[3] + 1.0),
+    1.5 * (GL16_NODES[4] + 1.0),
+    1.5 * (GL16_NODES[5] + 1.0),
+    1.5 * (GL16_NODES[6] + 1.0),
+    1.5 * (GL16_NODES[7] + 1.0),
+    1.5 * (GL16_NODES[8] + 1.0),
+    1.5 * (GL16_NODES[9] + 1.0),
+    1.5 * (GL16_NODES[10] + 1.0),
+    1.5 * (GL16_NODES[11] + 1.0),
+    1.5 * (GL16_NODES[12] + 1.0),
+    1.5 * (GL16_NODES[13] + 1.0),
+    1.5 * (GL16_NODES[14] + 1.0),
+    1.5 * (GL16_NODES[15] + 1.0),
+];
+
+/// Cached exact Planck 2015 lookback times (Gyr) for the 100 canonical IllustrisTNG snapshots.
+fn tng_snap_lookback_table() -> &'static [f64; 100] {
+    static TABLE: OnceLock<[f64; 100]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut out = [0.0_f64; 100];
+        for (i, &z) in TNG_SNAP_REDSHIFTS.iter().enumerate() {
+            out[i] = planck15_lookback_time_gyr(z);
+        }
+        out
+    })
+}
+
+/// Fast O(1) lookback-time lookup when `(snap_num, z)` matches the canonical TNG snapshot table,
+/// falling back to the exact 16-point Gauss-Legendre quadrature for custom redshifts.
+#[inline]
+fn cached_lookback_time_gyr(snap_num: i32, z: f64) -> f64 {
+    if (0..100).contains(&snap_num) {
+        let idx = snap_num as usize;
+        if z.to_bits() == TNG_SNAP_REDSHIFTS[idx].to_bits() {
+            return tng_snap_lookback_table()[idx];
+        }
+    }
+    planck15_lookback_time_gyr(z)
+}
+
 /// Compute exact flat-$\Lambda$CDM lookback time $t_{\rm lb}(z)$ in Gyr using the Planck 2015
 /// parameters ($H_0 = 67.74$, $\Omega_m = 0.3089$, $\Omega_\Lambda = 0.6911$) via 16-point
 /// Gauss-Legendre quadrature over $u = \ln(1 + z')$.
@@ -115,16 +166,14 @@ pub fn planck15_lookback_time_gyr(z: f64) -> f64 {
     if !z.is_finite() || z <= 0.0 {
         return 0.0;
     }
-    let t_h_gyr = KM_PER_MPC / (PLANCK15_H0 * SEC_PER_GYR);
-    let u_max = (1.0 + z).ln();
-    let half = 0.5 * u_max;
+    let u_max = z.ln_1p();
     let mut sum = 0.0;
-    for (&x, &w) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
-        let u = half * (x + 1.0);
-        let e_z = (PLANCK15_OMEGA_M * (3.0 * u).exp() + PLANCK15_OMEGA_L).sqrt();
-        sum += w / e_z;
+    for k in 0..16 {
+        let e_z = (PLANCK15_OMEGA_M * (GL16_THREE_HALF_XP1[k] * u_max).exp() + PLANCK15_OMEGA_L)
+            .sqrt();
+        sum += GL16_WEIGHTS[k] / e_z;
     }
-    t_h_gyr * half * sum
+    (0.5 * PLANCK15_T_H_GYR) * u_max * sum
 }
 
 /// Eddington accretion rate $\dot{M}_{\rm Edd}$ in $M_\odot\,\mathrm{yr}^{-1}$ for a black hole of
@@ -134,10 +183,7 @@ pub fn eddington_mdot_msun_yr(mbh_msun: f64, eps_r: f64) -> f64 {
     if !mbh_msun.is_finite() || mbh_msun <= 0.0 || !eps_r.is_finite() || eps_r <= 0.0 {
         return 0.0;
     }
-    let m_cgs = mbh_msun * MSUN_CGS;
-    let mdot_cgs = (4.0 * std::f64::consts::PI * G_CGS * m_cgs * M_PROTON_CGS)
-        / (eps_r * SIGMA_T_CGS * C_CGS);
-    mdot_cgs * (SEC_PER_YR / MSUN_CGS)
+    EDDINGTON_PREFACTOR * mbh_msun / eps_r
 }
 
 /// Weinberger et al. (2017, MNRAS 465, 3291) IllustrisTNG AGN kinetic-mode Eddington threshold:
@@ -354,16 +400,18 @@ impl AssemblyHistory {
     /// Export the Main Progenitor Branch timeline and detected mergers as a clean CSV document.
     pub fn to_csv(&self) -> String {
         let mut out = String::with_capacity(self.mpb.len() * 180 + self.mergers.len() * 120 + 512);
-        out.push_str(&format!(
-            "# Cosmic Gas Studio Assembly History Export | sim={} | subhalo_id={} | source={} | root_snap={}\n",
+        let _ = writeln!(
+            out,
+            "# Cosmic Gas Studio Assembly History Export | sim={} | subhalo_id={} | source={} | root_snap={}",
             self.meta.sim_name, self.meta.subhalo_id, self.meta.source_kind, self.meta.root_snap
-        ));
+        );
         out.push_str(
             "snap_num,redshift,lookback_gyr,subfind_id,subhalo_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg\n",
         );
         for p in &self.mpb {
-            out.push_str(&format!(
-                "{},{:.5},{:.5},{},{},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.5e},{:.5e},{:.4},{:.4},{:.4e},{:.5e},{:.5e},{:.5e},{:.4e},{:.4e}\n",
+            let _ = writeln!(
+                out,
+                "{},{:.5},{:.5},{},{},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.5e},{:.5e},{:.4},{:.4},{:.4e},{:.5e},{:.5e},{:.5e},{:.4e},{:.4e}",
                 p.snap_num,
                 p.redshift,
                 p.lookback_gyr,
@@ -384,7 +432,7 @@ impl AssemblyHistory {
                 p.chi_kin_threshold,
                 p.cum_egy_therm_erg,
                 p.cum_egy_kin_erg,
-            ));
+            );
         }
 
         if !self.mergers.is_empty() {
@@ -393,8 +441,9 @@ impl AssemblyHistory {
                 "merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_node_id,progenitor_subfind_id,gas_frac_progenitor,is_wet\n",
             );
             for m in &self.mergers {
-                out.push_str(&format!(
-                    "{},{},{:.5},{:.5},{},{:.4},{:.4e},{:.4e},{},{},{:.4},{}\n",
+                let _ = writeln!(
+                    out,
+                    "{},{},{:.5},{:.5},{},{:.4},{:.4e},{:.4e},{},{},{:.4},{}",
                     m.merger_id,
                     m.snap_num,
                     m.redshift,
@@ -407,7 +456,7 @@ impl AssemblyHistory {
                     m.progenitor_subfind_id,
                     m.gas_frac_progenitor,
                     m.is_wet,
-                ));
+                );
             }
         }
         out
@@ -453,9 +502,33 @@ fn peak_branch_stellar_mass(
     let mut cur = start_id;
     let mut best_mstar = 0.0_f64;
     let mut best_f_gas = 0.0_f64;
-    let mut visited: HashSet<i64> = HashSet::new();
+    // Stack-allocated cycle guard for the common small max_steps (typically 8), avoiding HashSet allocation.
+    let mut visited_stack = [0i64; 16];
+    let mut visited_len = 0usize;
+    let mut visited_overflow: Option<HashSet<i64>> = None;
     for _ in 0..max_steps {
-        if cur < 0 || !visited.insert(cur) {
+        if cur < 0 {
+            break;
+        }
+        let is_new = if visited_len < visited_stack.len() && visited_overflow.is_none() {
+            if visited_stack[..visited_len].contains(&cur) {
+                false
+            } else {
+                visited_stack[visited_len] = cur;
+                visited_len += 1;
+                true
+            }
+        } else {
+            let set = visited_overflow.get_or_insert_with(|| {
+                let mut s = HashSet::with_capacity(max_steps);
+                for &v in &visited_stack[..visited_len] {
+                    s.insert(v);
+                }
+                s
+            });
+            set.insert(cur)
+        };
+        if !is_new {
             break;
         }
         let Some(&idx) = id_to_idx.get(&cur) else {
@@ -479,23 +552,23 @@ pub fn detect_kinetic_switch_epoch(mpb: &[MpbPoint]) -> Option<(f64, f64)> {
     if n == 0 {
         return None;
     }
+    #[inline]
+    fn is_kin(q: &MpbPoint) -> bool {
+        q.mbh_msun > 1.0e7 && q.eddington_ratio < q.chi_kin_threshold
+    }
+    let mut kin_rem = mpb.iter().filter(|q| is_kin(q)).count();
     for i in 0..n {
         let p = &mpb[i];
-        if p.mbh_msun <= 1.0e7 || p.chi_kin_threshold <= 0.0 || p.eddington_ratio >= p.chi_kin_threshold {
-            continue;
+        let p_is_kin = is_kin(p);
+        if p_is_kin && p.chi_kin_threshold > 0.0 {
+            let rem_len = n - i;
+            let consecutive_start = mpb[i..n.min(i + 3)].iter().all(is_kin);
+            if consecutive_start && (kin_rem as f64 / rem_len as f64) >= 0.7 {
+                return Some((p.lookback_gyr, p.redshift));
+            }
         }
-        let rem = &mpb[i..];
-        let kin_count = rem
-            .iter()
-            .filter(|q| q.mbh_msun > 1.0e7 && q.eddington_ratio < q.chi_kin_threshold)
-            .count();
-        let consecutive_start = rem
-            .iter()
-            .take(3)
-            .all(|q| q.mbh_msun > 1.0e7 && q.eddington_ratio < q.chi_kin_threshold);
-        let sustained = consecutive_start && (kin_count as f64 / rem.len() as f64) >= 0.7;
-        if sustained {
-            return Some((p.lookback_gyr, p.redshift));
+        if p_is_kin {
+            kin_rem -= 1;
         }
     }
     None
@@ -513,18 +586,20 @@ pub fn detect_quenching_epoch(mpb: &[MpbPoint]) -> Option<(f64, f64)> {
     if mpb[n - 1].ssfr_yr_inv >= QUENCH_SSFR_THRESHOLD {
         return None;
     }
-    for i in 0..n {
-        let p = &mpb[i];
-        if p.redshift >= 4.0 || p.mstar_msun <= 0.0 || p.ssfr_yr_inv >= QUENCH_SSFR_THRESHOLD {
-            continue;
+    let mut quenched_rem = mpb
+        .iter()
+        .filter(|q| q.ssfr_yr_inv < QUENCH_SSFR_THRESHOLD)
+        .count();
+    for (i, p) in mpb.iter().enumerate() {
+        let p_quenched = p.ssfr_yr_inv < QUENCH_SSFR_THRESHOLD;
+        if p_quenched && p.redshift < 4.0 && p.mstar_msun > 0.0 {
+            let rem_len = n - i;
+            if (quenched_rem as f64 / rem_len as f64) >= 0.85 {
+                return Some((p.lookback_gyr, p.redshift));
+            }
         }
-        let rem = &mpb[i..];
-        let quenched_count = rem
-            .iter()
-            .filter(|q| q.ssfr_yr_inv < QUENCH_SSFR_THRESHOLD)
-            .count();
-        if (quenched_count as f64 / rem.len() as f64) >= 0.85 {
-            return Some((p.lookback_gyr, p.redshift));
+        if p_quenched {
+            quenched_rem -= 1;
         }
     }
     None
@@ -620,6 +695,8 @@ pub fn build_assembly_history_from_raw(
     let mut mergers: Vec<MergerEvent> = Vec::new();
     let mut exsitu_added_by_snap: HashMap<i32, f64> = HashMap::new();
     let mut merger_ratio_by_prog: HashMap<i64, f64> = HashMap::new();
+    let mut secondary_ids: Vec<i64> = Vec::new();
+    let mut seen_sec: HashSet<i64> = HashSet::new();
 
     for &desc_idx in &mpb_indices {
         let desc = &nodes[desc_idx];
@@ -628,26 +705,32 @@ pub fn build_assembly_history_from_raw(
             continue;
         };
 
+        let mut next_p = nodes[fp_idx].next_progenitor_id;
+        let desc_children = children_by_desc.get(&desc.subhalo_id);
+        let has_extra_child = desc_children.is_some_and(|c| c.len() > 1 || (c.len() == 1 && c[0] != fp_id));
+        if next_p < 0 && !has_extra_child {
+            continue;
+        }
+
         // Gather secondary progenitors via NextProgenitorID chain starting from FirstProgenitor
-        let mut secondary_ids: Vec<i64> = Vec::new();
-        let mut seen_sec: HashSet<i64> = HashSet::new();
+        secondary_ids.clear();
+        seen_sec.clear();
         seen_sec.insert(fp_id);
 
-        let mut next_p = nodes[fp_idx].next_progenitor_id;
         while next_p >= 0 {
             if !seen_sec.insert(next_p) {
                 break;
             }
-            if id_to_idx.contains_key(&next_p) {
+            if let Some(&np_idx) = id_to_idx.get(&next_p) {
                 secondary_ids.push(next_p);
-                next_p = nodes[id_to_idx[&next_p]].next_progenitor_id;
+                next_p = nodes[np_idx].next_progenitor_id;
             } else {
                 break;
             }
         }
 
         // Also catch any secondary progenitors linked only via descendant_id (e.g., CAESAR / simplified trees)
-        if let Some(desc_children) = children_by_desc.get(&desc.subhalo_id) {
+        if let Some(desc_children) = desc_children {
             for &cid in desc_children {
                 if cid != fp_id && seen_sec.insert(cid) && id_to_idx.contains_key(&cid) {
                     secondary_ids.push(cid);
@@ -661,8 +744,10 @@ pub fn build_assembly_history_from_raw(
 
         let (m1_peak, _) = peak_branch_stellar_mass(fp_id, &id_to_idx, &nodes, 8);
         let m1_base = m1_peak.max(clean_nonneg(nodes[fp_idx].mstar_msun));
+        let z = node_redshift(desc);
+        let t_lb = cached_lookback_time_gyr(desc.snap_num, z);
 
-        for prog_id in secondary_ids {
+        for &prog_id in &secondary_ids {
             let prog_idx = id_to_idx[&prog_id];
             let prog = &nodes[prog_idx];
             let (m2_peak, fgas_peak) = peak_branch_stellar_mass(prog_id, &id_to_idx, &nodes, 8);
@@ -677,8 +762,6 @@ pub fn build_assembly_history_from_raw(
             };
             let mu = (m2 / m1).clamp(0.0, 1.0);
             let classification = MergerClass::from_ratio(mu);
-            let z = node_redshift(desc);
-            let t_lb = planck15_lookback_time_gyr(z);
             let prog_fgas = fgas_peak.max(gas_fraction(prog.mgas_msun, prog.mstar_msun));
 
             *exsitu_added_by_snap.entry(desc.snap_num).or_insert(0.0) += m2_base;
@@ -725,7 +808,7 @@ pub fn build_assembly_history_from_raw(
     for &idx in &mpb_chrono_indices {
         let n = &nodes[idx];
         let z = node_redshift(n);
-        let t_lb = planck15_lookback_time_gyr(z);
+        let t_lb = cached_lookback_time_gyr(n.snap_num, z);
         let mstar = clean_nonneg(n.mstar_msun);
         let mgas = clean_nonneg(n.mgas_msun);
         let m200c = clean_nonneg(n.m200c_msun);
@@ -801,9 +884,12 @@ pub fn build_assembly_history_from_raw(
     }
 
     // 4. Construct DAG nodes & edges (MPB spine depth 0 + incoming merger branches up to depth 2)
-    let mut dag_nodes: Vec<TreeNode> = Vec::new();
-    let mut dag_edges: Vec<TreeEdge> = Vec::new();
-    let mut included_ids: HashSet<i64> = HashSet::new();
+    const MAX_DAG_NODES: usize = 260;
+    const MAX_BRANCH_DEPTH: u32 = 2;
+    let init_dag_cap = mpb_indices.len().min(MAX_DAG_NODES);
+    let mut dag_nodes: Vec<TreeNode> = Vec::with_capacity(init_dag_cap);
+    let mut dag_edges: Vec<TreeEdge> = Vec::with_capacity(init_dag_cap);
+    let mut included_ids: HashSet<i64> = HashSet::with_capacity(init_dag_cap);
 
     // Add MPB nodes & spine edges
     for (pos, &idx) in mpb_indices.iter().enumerate() {
@@ -819,7 +905,7 @@ pub fn build_assembly_history_from_raw(
                 node_id: n.subhalo_id,
                 snap_num: n.snap_num,
                 redshift: z,
-                lookback_gyr: planck15_lookback_time_gyr(z),
+                lookback_gyr: cached_lookback_time_gyr(n.snap_num, z),
                 subfind_id: n.subfind_id,
                 mstar_msun: clean_nonneg(n.mstar_msun),
                 mgas_msun: clean_nonneg(n.mgas_msun),
@@ -841,14 +927,12 @@ pub fn build_assembly_history_from_raw(
     }
 
     // BFS/DFS to include secondary progenitor branches (cap total DAG nodes at 260 for responsive rendering)
-    const MAX_DAG_NODES: usize = 260;
-    const MAX_BRANCH_DEPTH: u32 = 2;
+    // Prioritize higher mass-ratio mergers via index permutation (avoiding cloning MergerEvent structs)
+    let mut prioritized_indices: Vec<usize> = (0..mergers.len()).collect();
+    prioritized_indices.sort_by(|&a, &b| mergers[b].mass_ratio.total_cmp(&mergers[a].mass_ratio));
 
-    // Prioritize higher mass-ratio mergers so the most important branches are always preserved
-    let mut prioritized_mergers = mergers.clone();
-    prioritized_mergers.sort_by(|a, b| b.mass_ratio.total_cmp(&a.mass_ratio));
-
-    for m in &prioritized_mergers {
+    for &m_idx in &prioritized_indices {
+        let m = &mergers[m_idx];
         if dag_nodes.len() >= MAX_DAG_NODES {
             break;
         }
@@ -870,7 +954,7 @@ pub fn build_assembly_history_from_raw(
                 node_id: cur_id,
                 snap_num: n.snap_num,
                 redshift: z,
-                lookback_gyr: planck15_lookback_time_gyr(z),
+                lookback_gyr: cached_lookback_time_gyr(n.snap_num, z),
                 subfind_id: n.subfind_id,
                 mstar_msun: clean_nonneg(n.mstar_msun),
                 mgas_msun: clean_nonneg(n.mgas_msun),
@@ -906,7 +990,7 @@ pub fn build_assembly_history_from_raw(
                                     node_id: sub_np,
                                     snap_num: sn.snap_num,
                                     redshift: sz,
-                                    lookback_gyr: planck15_lookback_time_gyr(sz),
+                                    lookback_gyr: cached_lookback_time_gyr(sn.snap_num, sz),
                                     subfind_id: sn.subfind_id,
                                     mstar_msun: clean_nonneg(sn.mstar_msun),
                                     mgas_msun: clean_nonneg(sn.mgas_msun),
@@ -1104,7 +1188,7 @@ fn assemble_demo_tree(
                 mgas_msun: mgas,
                 sfr_msun_yr: if fgas > 0.2 { ms * 1.2e-10 } else { ms * 4e-12 },
                 z_gas_zsun: 0.45,
-                rhalf_star_kpc: 2.0 * (ms / 1e10).powf(0.25),
+                rhalf_star_kpc: 2.0 * (ms * 1.0e-10).sqrt().sqrt(),
                 mbh_msun: ms * 1.5e-3,
                 mdot_bh_msun_yr: 1e-4,
                 cum_egy_therm_erg: None,
@@ -1181,17 +1265,18 @@ fn build_demo_mw_starforming() -> AssemblyHistory {
     // Stays on SFMS to z=0; SMBH stays in thermal feedback mode (M_BH ~ 4.8e7 Msun)
     let mut mpb_raw = Vec::with_capacity(DEMO_SNAPS.len());
     let n = DEMO_SNAPS.len();
+    let inv_n_m1 = 1.0 / (n - 1) as f64;
     for (i, &snap) in DEMO_SNAPS.iter().enumerate() {
         let z = tng_snap_to_redshift(snap);
-        let t_lb = planck15_lookback_time_gyr(z);
+        let t_lb = cached_lookback_time_gyr(snap, z);
         let t_age = (13.80 - t_lb).max(0.8);
-        let f = i as f64 / (n - 1) as f64;
+        let f = i as f64 * inv_n_m1;
 
         // Smooth halo & stellar assembly with burst around z~2 major merger (i=10)
         let log_m200 = 10.15 + 1.98 * (1.0 - (-t_age / 3.4).exp()) + 0.04 * (i as f64 * 0.4).sin();
         let log_mstar = 8.15 + 2.52 * (1.0 - (-t_age / 4.2).exp());
-        let m200 = 10.0_f64.powf(log_m200);
-        let mstar = 10.0_f64.powf(log_mstar);
+        let m200 = (log_m200 * std::f64::consts::LN_10).exp();
+        let mstar = (log_mstar * std::f64::consts::LN_10).exp();
         let exsitu_frac = (0.03 + 0.16 * (1.0 / (1.0 + (-(t_age - 3.6) / 1.4).exp()))).clamp(0.02, 0.21);
         let mstar_exs = mstar * exsitu_frac;
         let mstar_ins = (mstar - mstar_exs).max(0.0);
@@ -1200,12 +1285,13 @@ fn build_demo_mw_starforming() -> AssemblyHistory {
         // Peak SFR ~ 14 Msun/yr at cosmic noon z~1.8, declining gently to ~2.4 Msun/yr at z=0
         let merger_boost = 1.0 + 0.55 * (-((t_lb - 10.5) / 0.55).powi(2)).exp();
         let sfr = (2.3 + 10.8 * (t_age / 3.2) * (1.0 - t_age / 3.2).exp()) * merger_boost;
-        let z_gas = (0.18 + 1.12 * f.powf(0.75)).clamp(0.15, 1.45);
+        let f_sqrt = f.sqrt();
+        let z_gas = (0.18 + 1.12 * (f_sqrt * f_sqrt.sqrt())).clamp(0.15, 1.45);
         let rhalf = 1.1 + 5.1 * f.powf(0.85);
 
         // SMBH grows smoothly to ~4.8e7 Msun, staying above Weinberger+17 chi threshold (thermal mode)
         let log_mbh = 5.95 + 1.73 * (1.0 - (-t_age / 4.8).exp());
-        let mbh = 10.0_f64.powf(log_mbh);
+        let mbh = (log_mbh * std::f64::consts::LN_10).exp();
         let mdot_edd = eddington_mdot_msun_yr(mbh, TNG_BH_RADIATIVE_EFF);
         let lambda = (0.14 * (-t_age / 5.5).exp() + 0.008 * (1.0 + 0.25 * (i as f64 * 0.7).sin()))
             .clamp(0.004, 0.35);
@@ -1286,16 +1372,17 @@ fn build_demo_quenched_elliptical() -> AssemblyHistory {
     // followed by rapid CGM gas heating/expulsion & Quenching Epoch at z ~ 0.58 (snap 64)
     let mut mpb_raw = Vec::with_capacity(DEMO_SNAPS.len());
     let n = DEMO_SNAPS.len();
+    let inv_n_m1 = 1.0 / (n - 1) as f64;
     for (i, &snap) in DEMO_SNAPS.iter().enumerate() {
         let z = tng_snap_to_redshift(snap);
-        let t_lb = planck15_lookback_time_gyr(z);
+        let t_lb = cached_lookback_time_gyr(snap, z);
         let t_age = (13.80 - t_lb).max(0.8);
-        let f = i as f64 / (n - 1) as f64;
+        let f = i as f64 * inv_n_m1;
 
         let log_m200 = 10.65 + 2.22 * (1.0 - (-t_age / 3.0).exp());
         let log_mstar = 8.70 + 2.56 * (1.0 - (-t_age / 2.7).exp());
-        let m200 = 10.0_f64.powf(log_m200);
-        let mstar = 10.0_f64.powf(log_mstar);
+        let m200 = (log_m200 * std::f64::consts::LN_10).exp();
+        let mstar = (log_mstar * std::f64::consts::LN_10).exp();
 
         // Significant ex-situ accretion (~44% at z=0) from major mergers at z~1.8 and z~1.1
         let exsitu_frac = (0.06 + 0.39 * (1.0 / (1.0 + (-(t_age - 5.2) / 1.5).exp()))).clamp(0.05, 0.46);
@@ -1316,7 +1403,7 @@ fn build_demo_quenched_elliptical() -> AssemblyHistory {
 
         // SMBH grows rapidly during major mergers past 10^8.3 Msun around z ~ 0.85 -> triggers Weinberger+17 kinetic mode!
         let log_mbh = 6.25 + 2.38 * (1.0 / (1.0 + (-(t_age - 5.1) / 1.4).exp()));
-        let mbh = 10.0_f64.powf(log_mbh);
+        let mbh = (log_mbh * std::f64::consts::LN_10).exp();
         let mdot_edd = eddington_mdot_msun_yr(mbh, TNG_BH_RADIATIVE_EFF);
 
         // Eddington ratio high (~0.2-0.4) in thermal quasar phase at z > 0.85, drops below chi(M_BH) for z <= 0.82
@@ -1404,16 +1491,17 @@ fn build_demo_cluster_bcg() -> AssemblyHistory {
     // early kinetic AGN switch at z ~ 1.5, early quenching at z ~ 1.2, M_BH ~ 5.5e9 Msun
     let mut mpb_raw = Vec::with_capacity(DEMO_SNAPS.len());
     let n = DEMO_SNAPS.len();
+    let inv_n_m1 = 1.0 / (n - 1) as f64;
     for (i, &snap) in DEMO_SNAPS.iter().enumerate() {
         let z = tng_snap_to_redshift(snap);
-        let t_lb = planck15_lookback_time_gyr(z);
+        let t_lb = cached_lookback_time_gyr(snap, z);
         let t_age = (13.80 - t_lb).max(0.8);
-        let f = i as f64 / (n - 1) as f64;
+        let f = i as f64 * inv_n_m1;
 
         let log_m200 = 11.75 + 3.12 * (1.0 - (-t_age / 3.8).exp());
         let log_mstar = 9.55 + 2.62 * (1.0 - (-t_age / 2.8).exp());
-        let m200 = 10.0_f64.powf(log_m200);
-        let mstar = 10.0_f64.powf(log_mstar);
+        let m200 = (log_m200 * std::f64::consts::LN_10).exp();
+        let mstar = (log_mstar * std::f64::consts::LN_10).exp();
 
         // Ex-situ dominated BCG: ~73% ex-situ stellar mass at z=0
         let exsitu_frac = (0.14 + 0.60 * (1.0 / (1.0 + (-(t_age - 4.2) / 1.7).exp()))).clamp(0.12, 0.76);
@@ -1433,7 +1521,7 @@ fn build_demo_cluster_bcg() -> AssemblyHistory {
 
         // Ultramassive SMBH reaches ~5.5e9 Msun; switches into kinetic mode early at z ~ 1.55
         let log_mbh = 7.05 + 2.70 * (1.0 / (1.0 + (-(t_age - 3.6) / 1.4).exp()));
-        let mbh = 10.0_f64.powf(log_mbh);
+        let mbh = (log_mbh * std::f64::consts::LN_10).exp();
         let mdot_edd = eddington_mdot_msun_yr(mbh, TNG_BH_RADIATIVE_EFF);
 
         let lambda = if z > 1.58 {
@@ -1792,5 +1880,91 @@ mod tests {
         assert!(csv.contains("snap_num,redshift,lookback_gyr"));
         assert!(csv.contains("chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg"));
         assert!(csv.contains("# Detected Mergers Along Main Progenitor Branch"));
+    }
+
+    #[test]
+    fn wave94f_merger_tree_golden_parity() {
+        // Verify Planck15 lookback time & TNG snapshot cache parity against naive 16-pt GL quadrature
+        let t_h_gyr = KM_PER_MPC / (PLANCK15_H0 * SEC_PER_GYR);
+        for &snap in &[13, 33, 50, 67, 85, 99] {
+            let z = tng_snap_to_redshift(snap);
+            let fast = cached_lookback_time_gyr(snap, z);
+            let u_max = (1.0 + z).ln();
+            let half = 0.5 * u_max;
+            let mut sum = 0.0;
+            for (&x, &w) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
+                let u = half * (x + 1.0);
+                let e_z = (PLANCK15_OMEGA_M * (3.0 * u).exp() + PLANCK15_OMEGA_L).sqrt();
+                sum += w / e_z;
+            }
+            let naive = if z <= 0.0 { 0.0 } else { t_h_gyr * half * sum };
+            let rel = if naive > 0.0 {
+                (fast - naive).abs() / naive
+            } else {
+                (fast - naive).abs()
+            };
+            assert!(rel <= 1e-12, "lookback parity mismatch at snap={snap}: rel={rel:.3e}");
+        }
+
+        // Verify Eddington accretion rate parity against un-canceled CGS formula
+        for &mbh in &[1.0e6, 4.8e7, 5.5e9] {
+            let fast = eddington_mdot_msun_yr(mbh, TNG_BH_RADIATIVE_EFF);
+            let m_cgs = mbh * MSUN_CGS;
+            let naive = ((4.0 * std::f64::consts::PI * G_CGS * m_cgs * M_PROTON_CGS)
+                / (TNG_BH_RADIATIVE_EFF * SIGMA_T_CGS * C_CGS))
+                * (SEC_PER_YR / MSUN_CGS);
+            let rel = (fast - naive).abs() / naive;
+            assert!(rel <= 1e-12, "Eddington parity mismatch for mbh={mbh:.2e}: rel={rel:.3e}");
+        }
+
+        // Verify O(N) kinetic switch & quenching epoch detectors match O(N^2) reference scans
+        for preset in ["mw_starforming", "quenched_elliptical", "cluster_bcg"] {
+            let hist = build_demo_assembly_history(preset).unwrap();
+            let naive_kin = (0..hist.mpb.len()).find_map(|i| {
+                let p = &hist.mpb[i];
+                if p.mbh_msun <= 1.0e7
+                    || p.chi_kin_threshold <= 0.0
+                    || p.eddington_ratio >= p.chi_kin_threshold
+                {
+                    return None;
+                }
+                let rem = &hist.mpb[i..];
+                let kin_count = rem
+                    .iter()
+                    .filter(|q| q.mbh_msun > 1.0e7 && q.eddington_ratio < q.chi_kin_threshold)
+                    .count();
+                let consec = rem
+                    .iter()
+                    .take(3)
+                    .all(|q| q.mbh_msun > 1.0e7 && q.eddington_ratio < q.chi_kin_threshold);
+                (consec && (kin_count as f64 / rem.len() as f64) >= 0.7)
+                    .then_some((p.lookback_gyr, p.redshift))
+            });
+            assert_eq!(detect_kinetic_switch_epoch(&hist.mpb), naive_kin);
+
+            let naive_q = if hist.mpb.last().map(|p| p.ssfr_yr_inv).unwrap_or(1.0) >= 1.0e-11 {
+                None
+            } else {
+                (0..hist.mpb.len()).find_map(|i| {
+                    let p = &hist.mpb[i];
+                    if p.redshift >= 4.0 || p.mstar_msun <= 0.0 || p.ssfr_yr_inv >= 1.0e-11 {
+                        return None;
+                    }
+                    let rem = &hist.mpb[i..];
+                    let qc = rem.iter().filter(|q| q.ssfr_yr_inv < 1.0e-11).count();
+                    ((qc as f64 / rem.len() as f64) >= 0.85)
+                        .then_some((p.lookback_gyr, p.redshift))
+                })
+            };
+            assert_eq!(detect_quenching_epoch(&hist.mpb), naive_q);
+
+            // Verify rhalf sqrt().sqrt() parity
+            for p in &hist.mpb {
+                let ms = p.mstar_msun.max(1.0);
+                let fast_r = 2.0 * (ms * 1.0e-10).sqrt().sqrt();
+                let naive_r = 2.0 * (ms / 1e10).powf(0.25);
+                assert!((fast_r - naive_r).abs() / naive_r <= 1e-12);
+            }
+        }
     }
 }
