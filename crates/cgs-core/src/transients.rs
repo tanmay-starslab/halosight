@@ -1213,6 +1213,9 @@ fn interpolate_kilonova_mag(curve: &[LightcurvePoint], t_days: f64, band: &str) 
         return get_m(&curve[0]);
     }
     let idx = curve.partition_point(|p| p.time_days < t_days);
+    if idx == 0 {
+        return get_m(&curve[0]);
+    }
     if idx >= curve.len() {
         return get_m(&curve[curve.len() - 1]);
     }

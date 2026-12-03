@@ -1273,10 +1273,6 @@ pub fn fit_xspec_model(
     let inv_energies: Vec<f64> = energies.iter().map(|&e| 1.0 / e.max(1e-30)).collect();
     let width_exp: Vec<f64> = widths.iter().map(|&w| w * exposure_s).collect();
     let obs_pos: Vec<f64> = obs_counts.iter().map(|&d| d.max(0.0)).collect();
-    let obs_cstat_const: Vec<f64> = obs_pos
-        .iter()
-        .map(|&d| if d > 0.0 { d * d.ln() - d } else { 0.0 })
-        .collect();
     let mut raw_tot = vec![0.0_f64; n];
     let mut rate_buf = vec![0.0_f64; n];
 
@@ -1318,7 +1314,7 @@ pub fn fit_xspec_model(
                     let d_pos = obs_pos[i];
                     let m = (rate_buf[i] * width_exp[i]).max(1.0e-30);
                     if d_pos > 0.0 {
-                        half_c_stat += m + obs_cstat_const[i] - d_pos * m.ln();
+                        half_c_stat += m - d_pos + d_pos * (d_pos / m).ln();
                     } else {
                         half_c_stat += m;
                     }
