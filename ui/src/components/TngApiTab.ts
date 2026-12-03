@@ -1,3 +1,4 @@
+import '../styles/tng-salsa-banner.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   batchFetchTngCutouts,
