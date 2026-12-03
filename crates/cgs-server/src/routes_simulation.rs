@@ -516,7 +516,7 @@ fn inspect_daemon_slot() -> &'static Mutex<Option<InspectDaemon>> {
 struct CachedBridgeInspect {
     mtime_ns: u128,
     size_bytes: u64,
-    payload: serde_json::Value,
+    payload: Arc<serde_json::Value>,
 }
 
 fn bridge_inspect_cache() -> &'static Mutex<HashMap<PathBuf, CachedBridgeInspect>> {
@@ -712,14 +712,14 @@ where
 fn run_bridge_inspect(
     path: &std::path::Path,
     primary_only: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<Arc<serde_json::Value>, String> {
     let cache_key = path.to_path_buf();
     let stamp = file_mtime_and_size(path);
     if let Some((mtime_ns, size_bytes)) = stamp {
         if let Ok(cache) = bridge_inspect_cache().lock() {
             if let Some(hit) = cache.get(&cache_key) {
                 if hit.mtime_ns == mtime_ns && hit.size_bytes == size_bytes {
-                    return Ok(hit.payload.clone());
+                    return Ok(Arc::clone(&hit.payload));
                 }
             }
         }
@@ -729,14 +729,14 @@ fn run_bridge_inspect(
         "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
     })?;
 
-    let payload = run_inspect_via_slot(
+    let payload = Arc::new(run_inspect_via_slot(
         inspect_daemon_slot(),
         &bridge,
         path,
         primary_only,
         INSPECT_DAEMON_TIMEOUT,
         || run_bridge_inspect_oneshot(&bridge, path),
-    )?;
+    )?);
 
     if let Some((mtime_ns, size_bytes)) = stamp {
         if let Ok(mut cache) = bridge_inspect_cache().lock() {
@@ -748,7 +748,7 @@ fn run_bridge_inspect(
                 CachedBridgeInspect {
                     mtime_ns,
                     size_bytes,
-                    payload: payload.clone(),
+                    payload: Arc::clone(&payload),
                 },
             );
         }
@@ -902,18 +902,20 @@ fn fits_cube_to_gas_snapshot(
     let mut x_kpc = Vec::with_capacity(est_n);
     let mut y_kpc = Vec::with_capacity(est_n);
     let mut z_kpc = Vec::with_capacity(est_n);
-    let mut vx_kms = Vec::with_capacity(est_n);
-    let mut vy_kms = Vec::with_capacity(est_n);
     let mut vz_kms = Vec::with_capacity(est_n);
     let mut nh_cm3 = Vec::with_capacity(est_n);
     let mut temp_k = Vec::with_capacity(est_n);
     let mut metallicity_zsun = Vec::with_capacity(est_n);
-    let mut hsml_kpc = Vec::with_capacity(est_n);
     let mut mass_msun = Vec::with_capacity(est_n);
-    let mut x_hi = Vec::with_capacity(est_n);
+
+    let half_box = 0.5 * box_size_kpc;
+    let dx_box = box_size_kpc / (nx as f64);
+    let dy_box = box_size_kpc / (ny as f64);
+    let dz_box = box_size_kpc / (nz as f64);
+    let mass_scale = RHO_MSUN_PER_KPC3_PER_NH * vol_h_kpc3;
 
     for iz in (0..nz).step_by(sz) {
-        let z_pos = (((iz as f64 + 0.5) / nz as f64) - 0.5) * box_size_kpc;
+        let z_pos = ((iz as f64 + 0.5) * dz_box - half_box) as f32;
         let vz = if is_vel_axis && cube.cdelt[2].is_finite() && cube.cdelt[2].abs() > 0.0 {
             let v_raw =
                 (cube.crval[2] + ((iz as f64 + 1.0) - cube.crpix[2]) * cube.cdelt[2]) * vel_to_kms;
@@ -925,7 +927,7 @@ fn fits_cube_to_gas_snapshot(
         };
 
         for iy in (0..ny).step_by(sy) {
-            let y_pos = (((iy as f64 + 0.5) / ny as f64) - 0.5) * box_size_kpc;
+            let y_pos = ((iy as f64 + 0.5) * dy_box - half_box) as f32;
             for ix in (0..nx).step_by(sx) {
                 let Some(raw_val) = cube.get(ix, iy, iz) else {
                     continue;
@@ -933,33 +935,33 @@ fn fits_cube_to_gas_snapshot(
                 if !raw_val.is_finite() {
                     continue;
                 }
-                let x_pos = (((ix as f64 + 0.5) / nx as f64) - 0.5) * box_size_kpc;
+                let x_pos = ((ix as f64 + 0.5) * dx_box - half_box) as f32;
                 let u = ((raw_val - lo) / span).clamp(0.0, 1.0);
                 // Map normalized FITS intensity into LocalViz nH transfer range [-4.5, +0.3] dex
                 // while preserving exact extensive density n_H * V_cell = nh_stored * V_h.
                 let nh_target = 10.0_f64.powf(-4.5 + 4.8 * (u as f64));
                 let nh = (nh_target * vol_boost) as f32;
-                let mass = (nh as f64 * RHO_MSUN_PER_KPC3_PER_NH * vol_h_kpc3).max(1.0) as f32;
+                let mass = (nh as f64 * mass_scale).max(1.0) as f32;
                 let temp = 10.0_f32.powf(4.2 + 2.4 * u);
                 let z_met = 0.1 + 1.4 * u;
 
-                x_kpc.push(x_pos as f32);
-                y_kpc.push(y_pos as f32);
-                z_kpc.push(z_pos as f32);
-                vx_kms.push(0.0);
-                vy_kms.push(0.0);
+                x_kpc.push(x_pos);
+                y_kpc.push(y_pos);
+                z_kpc.push(z_pos);
                 vz_kms.push(vz);
                 nh_cm3.push(nh);
                 temp_k.push(temp);
                 metallicity_zsun.push(z_met);
-                hsml_kpc.push(hsml_val);
                 mass_msun.push(mass);
-                x_hi.push(0.0);
             }
         }
     }
 
     let num_cells = x_kpc.len();
+    let vx_kms = vec![0.0_f32; num_cells];
+    let vy_kms = vec![0.0_f32; num_cells];
+    let hsml_kpc = vec![hsml_val; num_cells];
+    let x_hi = vec![0.0_f32; num_cells];
     let display_name = if !cube.object.trim().is_empty() {
         format!("{} (FITS {}x{}x{})", cube.object.trim(), nx, ny, nz)
     } else {
@@ -1154,7 +1156,8 @@ fn inspect_simulation_blocking(
                     SimCodeKind::GenericHdf5
                 };
                 if !gas_refs.is_empty() {
-                    let table = FieldAliasTable::new();
+                    static ALIAS_TABLE: OnceLock<FieldAliasTable> = OnceLock::new();
+                    let table = ALIAS_TABLE.get_or_init(FieldAliasTable::new);
                     manifest.fields = table.discover_fields(&gas_refs);
                 }
                 if manifest.part_types.gas == 0 {
@@ -1389,12 +1392,11 @@ pub(crate) async fn simulation_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SimulationOpenRequest>,
 ) -> Response {
-    let state_clone = state.clone();
     let target = req.effective_path();
     let subvolume = req.subvolume_filter();
     let bbox = req.bbox;
     let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state_clone, target, subvolume, bbox)
+        open_simulation_blocking(&state, target, subvolume, bbox)
     })
     .await;
 
@@ -1436,8 +1438,8 @@ pub struct LocalSurveyEntry {
     pub az_deg: f64,
     pub inclination_deg: f64,
     pub v_sys: f64,
-    pub source: String,
-    pub lines: Vec<String>,
+    pub source: &'static str,
+    pub lines: &'static [&'static str],
     #[serde(rename = "logN")]
     pub log_n: BTreeMap<String, f64>,
     pub p0: [f64; 3],
@@ -1460,10 +1462,17 @@ pub struct CastSurveyResponse {
     pub model: String,
     pub model_label: String,
     pub seed: u64,
-    pub ions: Vec<String>,
+    pub ions: &'static [&'static str],
     pub disk_frame: [[f64; 3]; 3],
     pub center_kpc: [f64; 3],
     pub galaxy: serde_json::Value,
+}
+
+fn static_all_ion_names() -> &'static [&'static str] {
+    static ION_NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    ION_NAMES
+        .get_or_init(|| ALL_IONS.iter().map(|ion| ion.spec().name).collect())
+        .as_slice()
 }
 
 pub(crate) async fn simulation_cast_survey_handler(
@@ -1536,7 +1545,7 @@ pub(crate) async fn simulation_cast_survey_handler(
         if survey.n_rays > 0 {
             counters.set_last_raycast_ms(survey.elapsed_ms / (survey.n_rays as f64));
         }
-        let ions: Vec<String> = ALL_IONS.iter().map(|ion| ion.spec().name.to_string()).collect();
+        let ions = static_all_ion_names();
         let entries: Vec<LocalSurveyEntry> = survey
             .entries
             .into_iter()
@@ -1548,8 +1557,8 @@ pub(crate) async fn simulation_cast_survey_handler(
                 az_deg: e.az_deg,
                 inclination_deg: e.inclination_deg,
                 v_sys: 0.0,
-                source: "local-survey".to_string(),
-                lines: ions.clone(),
+                source: "local-survey",
+                lines: ions,
                 log_n: e.log_n,
                 p0: e.p0_kpc,
                 p1: e.p1_kpc,
@@ -1834,7 +1843,6 @@ pub(crate) async fn simulation_recenter_handler(
             .into_response();
     };
     let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
-    let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let expected_version = loaded.version;
         let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
@@ -1843,7 +1851,7 @@ pub(crate) async fn simulation_recenter_handler(
         // without deep-cloning the multi-million-cell GasSnapshot.
         drop(loaded);
         // A snapshot opened while we solved wins; never overwrite it with the stale re-frame.
-        let (meta, _) = state_clone
+        let (meta, _) = state
             .recenter_loaded_snapshot_if_version(expected_version, &frame)
             .ok_or(StatusCode::CONFLICT)?;
         Ok(RecenterResponse { frame, meta })
@@ -1869,12 +1877,11 @@ pub(crate) async fn snapshot_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SnapshotOpenRequest>,
 ) -> Response {
-    let state_clone = state.clone();
     let subvolume = req.subvolume_filter();
     let target = req.path_or_preset;
     let bbox = req.bbox;
     let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state_clone, target, subvolume, bbox)
+        open_simulation_blocking(&state, target, subvolume, bbox)
     })
     .await;
 
@@ -2112,6 +2119,87 @@ if "--inspect-daemon" in sys.argv:
             slot.lock().unwrap().is_some(),
             "healthy daemon should be returned to slot after IPC"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn cast_survey_static_ion_lines_and_fits_conversion_regression() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-survey-perf-reg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(512)).unwrap();
+        state.load_snapshot_blocking(snap, "demo-cgm".into());
+        let app = crate::build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays":16,"seed":42}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let ions = json["ions"].as_array().unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 16);
+        assert_eq!(ions.len(), ALL_IONS.len());
+        for entry in entries {
+            assert_eq!(entry["source"].as_str(), Some("local-survey"));
+            assert_eq!(entry["lines"].as_array().unwrap(), ions);
+        }
+
+        // Verify fits_cube_to_gas_snapshot populates constant and spatial arrays consistently
+        let cube = FitsCube3D {
+            nx: 4,
+            ny: 4,
+            nz: 4,
+            data: (0..64).map(|i| (i as f32) * 0.1).collect(),
+            vmin: 0.0,
+            vmax: 6.3,
+            finite_count: 64,
+            ctype: ["RA".into(), "DEC".into(), "VRAD".into()],
+            cunit: ["kpc".into(), "kpc".into(), "km/s".into()],
+            crval: [0.0, 0.0, 0.0],
+            crpix: [1.0, 1.0, 2.5],
+            cdelt: [2.0, 2.0, 10.0],
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            unit: "Jy/beam".into(),
+            object: "TestCube".into(),
+            telescope: String::new(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let converted = fits_cube_to_gas_snapshot(&cube, "fallback", None);
+        assert_eq!(converted.len(), 64);
+        assert_eq!(converted.vx_kms.len(), 64);
+        assert_eq!(converted.vy_kms.len(), 64);
+        assert_eq!(converted.hsml_kpc.len(), 64);
+        assert_eq!(converted.x_hi.len(), 64);
+        assert!(converted.vx_kms.iter().all(|&v| v == 0.0));
+        assert!(converted.vy_kms.iter().all(|&v| v == 0.0));
+        assert!(converted.x_hi.iter().all(|&v| v == 0.0));
+        assert!(converted.hsml_kpc.iter().all(|&h| h > 0.0 && h == converted.hsml_kpc[0]));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

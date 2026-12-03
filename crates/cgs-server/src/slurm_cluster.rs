@@ -1835,11 +1835,13 @@ pub async fn query_slurm_job_live_status(
     let mut queue_job: Option<SlurmJobInfo> = None;
     let mut squeue_succeeded = false;
 
-    let known = cluster
-        .submitted_jobs
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    // Clone only the single matching SubmittedJobRecord instead of cloning the entire map.
+    let mut known = HashMap::with_capacity(1);
+    if let Ok(guard) = cluster.submitted_jobs.read() {
+        if let Some(rec) = guard.get(job_id) {
+            known.insert(job_id.to_string(), rec.clone());
+        }
+    }
 
     let script_path = known
         .get(job_id)
