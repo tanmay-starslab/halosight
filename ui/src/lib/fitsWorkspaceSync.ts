@@ -246,12 +246,23 @@ export function buildLive2DMapRequest(
   nPix = 256,
   widthRvir = 2.0,
   isLocalSnapshot = false,
+  ytMode?: Volume2DDisplayMode,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
   const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
+  let method: MapRenderBody['method'] = meta.extensive ? 'column' : 'weighted';
+  if (ytMode === 'slice') {
+    method = 'slice';
+  } else if (ytMode === 'density_weighted') {
+    method = 'weighted';
+  } else if (ytMode === 'max') {
+    method = 'maxip';
+  } else if (ytMode === 'column') {
+    method = meta.extensive ? 'column' : 'weighted';
+  }
   return {
     field: meta.id,
-    method: meta.extensive ? 'column' : 'weighted',
+    method,
     weight: 'mass',
     view: axis,
     width_rvir: Math.min(20, Math.max(0.05, widthRvir)),

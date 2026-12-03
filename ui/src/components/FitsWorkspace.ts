@@ -806,17 +806,19 @@ export class FitsWorkspace {
         this.activeVolumeMeta !== null &&
         this.activeVolumeMeta.objId === st.activeObject.id &&
         this.activeVolumeMeta.field === snapNow.field;
-      const needsWeight =
-        nextMode === 'density_weighted' &&
-        map2DFieldToVolumeField(snapNow.field) !== 'nH' &&
-        this.activeWeightCube === null;
+      const volFieldNow = map2DFieldToVolumeField(snapNow.field);
+      const effectiveWeight =
+        nextMode === 'density_weighted'
+          ? (volFieldNow === 'nH' ? this.activeVolumeCube : this.activeWeightCube)
+          : null;
+      const needsWeight = nextMode === 'density_weighted' && effectiveWeight === null;
       if (hasCachedPrimary && !needsWeight && !this.loadedFits) {
         this.applyVolumeCubeMap(
           st.activeObject,
           snapNow.field,
           snapNow.axis,
           this.activeVolumeCube!,
-          nextMode === 'density_weighted' ? this.activeWeightCube : null,
+          effectiveWeight,
         );
       } else {
         this.refreshFromActiveObject();
@@ -950,11 +952,15 @@ export class FitsWorkspace {
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
     }
-    if (this.ytModeSelectEl && this.ytModeSelectEl.value !== this.ytMode) {
-      this.ytModeSelectEl.value = this.ytMode;
+    if (this.ytModeSelectEl) {
+      if (this.ytModeSelectEl.value !== this.ytMode) {
+        this.ytModeSelectEl.value = this.ytMode;
+      }
+      this.ytModeSelectEl.disabled = snap.loadedFitsPath !== null;
     }
     if (this.sliceOffsetGroupEl) {
-      const showSliceSlider = this.ytMode === 'slice' && snap.loadedFitsPath === null;
+      const showSliceSlider =
+        this.ytMode === 'slice' && this.activeVolumeCube !== null && snap.loadedFitsPath === null;
       this.sliceOffsetGroupEl.hidden = !showSliceSlider;
       this.updateSliceOffsetLabel();
     }
@@ -1432,7 +1438,7 @@ export class FitsWorkspace {
     this.activeWeightCube = weightCube;
     this.activeVolumeMeta = { objId: obj.id, field, dim, source: cube.source };
     this.syncCtrl.setDataSource('volume-cube');
-    this.currentMap = {
+    this.setActiveMap({
       width: res.width,
       height: res.height,
       values: res.values,
@@ -1454,8 +1460,8 @@ export class FitsWorkspace {
         demoScale: obj.scale === 'ICM' ? 'icm' : 'cgm',
         halfExtentKpc,
       },
-    };
-    this.updateSliceOffsetLabel();
+    });
+    this.syncToolbarUi();
     this.updateHeaderMeta();
     this.inspector.onMapDataUpdated();
     if (this.active) {
@@ -1505,7 +1511,15 @@ export class FitsWorkspace {
     const volField = map2DFieldToVolumeField(field);
 
     const runBackendMapsRender = async (): Promise<void> => {
-      const reqBody = buildLive2DMapRequest(field, axis, obj.scale, 256, 2.0, isLocalSnapshot);
+      const reqBody = buildLive2DMapRequest(
+        field,
+        axis,
+        obj.scale,
+        256,
+        2.0,
+        isLocalSnapshot,
+        this.ytMode,
+      );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1537,6 +1551,14 @@ export class FitsWorkspace {
           : Math.max(10, obj.boxSize * 0.5);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
       const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
+      const backendModeTag =
+        reqBody.method === 'slice'
+          ? 'Slice'
+          : reqBody.method === 'weighted'
+            ? 'Density-Weighted'
+            : reqBody.method === 'maxip'
+              ? 'Max'
+              : 'Column';
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
@@ -1548,7 +1570,7 @@ export class FitsWorkspace {
         values: resp.values,
         yUp: true,
         unit: unitLabel,
-        label: `${identity.displayObjectName} | ${meta.label} (${axis.toUpperCase()})`,
+        label: `${identity.displayObjectName} | ${meta.label} (${axis.toUpperCase()} ${backendModeTag})`,
         halfExtentKpc: halfExtent,
         redshift: obj.redshift,
         diverging: meta.signed,
@@ -1562,6 +1584,7 @@ export class FitsWorkspace {
           halfExtentKpc: halfExtent,
         },
       });
+      this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       if (this.active) {
@@ -1575,8 +1598,9 @@ export class FitsWorkspace {
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
       if (!isLocalSnapshot && volField !== null) {
         try {
-          const needWeight = this.ytMode === 'density_weighted' && volField !== 'nH';
-          const [primaryCube, weightCube] = needWeight
+          const isWeighted = this.ytMode === 'density_weighted';
+          const needSeparateWeight = isWeighted && volField !== 'nH';
+          const [primaryCube, fetchedWeightCube] = needSeparateWeight
             ? await Promise.all([
                 this.getOrFetchVolumeCube(obj, volField, ctrl.signal),
                 this.getOrFetchVolumeCube(obj, 'nH', ctrl.signal).catch(() => null),
@@ -1586,9 +1610,17 @@ export class FitsWorkspace {
           if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
 
           if (primaryCube.source !== 'synthetic') {
-            const validWeight = weightCube && weightCube.source !== 'synthetic' ? weightCube : null;
-            this.applyVolumeCubeMap(obj, field, axis, primaryCube, validWeight);
-            return;
+            if (isWeighted) {
+              const weightCube = volField === 'nH' ? primaryCube : fetchedWeightCube;
+              if (weightCube && weightCube.source !== 'synthetic') {
+                this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube);
+                return;
+              }
+              // Required real nH weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
+            } else {
+              this.applyVolumeCubeMap(obj, field, axis, primaryCube, null);
+              return;
+            }
           }
         } catch (err) {
           if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -1609,6 +1641,7 @@ export class FitsWorkspace {
         this.activeVolumeMeta = null;
         this.syncCtrl.setDataSource('procedural-fallback');
         this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
+        this.syncToolbarUi();
         this.updateHeaderMeta();
         this.inspector.onMapDataUpdated();
         if (this.active) {
@@ -1662,7 +1695,7 @@ export class FitsWorkspace {
       snap.dataSource === 'local-fits'
         ? `FITS: ${snap.loadedFitsPath ?? 'local'}`
         : snap.dataSource === 'volume-cube'
-          ? (this.currentMap.volumeProvenance ??
+          ? (desc.volumeProvenance ??
               formatVolume2DProvenance(
                 this.activeVolumeMeta?.dim ?? 256,
                 this.ytMode,

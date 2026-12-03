@@ -12,7 +12,7 @@ import {
   resolveSlabBounds,
   type Volume2DAxis,
 } from '../lib/volume2dProjection';
-import { getVolume2DUnit, map2DFieldToVolumeField } from '../lib/fitsWorkspaceSync';
+import { buildLive2DMapRequest, getVolume2DUnit, map2DFieldToVolumeField } from '../lib/fitsWorkspaceSync';
 
 function makeUniformCube(nx: number, ny: number, nz: number, normVal: number): Float32Array {
   const arr = new Float32Array(nx * ny * nz);
@@ -292,6 +292,52 @@ describe('Wave 92A: Volume-to-2D yt ProjectionPlot & SlicePlot Parity', () => {
     assert.equal(getVolume2DUnit('Z', 'slice'), 'log₁₀(Z/Z☉)');
   });
 
+  it('computes exact self-weighted nH density-weighted projection sum(n^2)/sum(n) rather than unweighted mean', () => {
+    const nx = 2;
+    const ny = 2;
+    const nz = 2;
+    // z=0: n1 = 1e-1 cm^-3, z=1: n2 = 1e-3 cm^-3
+    const n1 = 1e-1;
+    const n2 = 1e-3;
+    const nRange: [number, number] = [-6.0, 0.0];
+    const normN1 = (Math.log10(n1) - nRange[0]) / (nRange[1] - nRange[0]);
+    const normN2 = (Math.log10(n2) - nRange[0]) / (nRange[1] - nRange[0]);
+    const nCube = new Float64Array(nx * ny * nz);
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        nCube[idx3(x, y, 0, nx, ny)] = normN1;
+        nCube[idx3(x, y, 1, nx, ny)] = normN2;
+      }
+    }
+
+    const res = computeVolumeProjection2D(
+      nCube,
+      nx,
+      ny,
+      nz,
+      'xy',
+      'density_weighted',
+      1.0,
+      nRange,
+      nCube,
+      { weightPhysicalRange: nRange },
+    );
+    const expectedWeighted = Math.log10((n1 * n1 + n2 * n2) / (n1 + n2));
+    const unweightedMean = Math.log10((n1 + n2) / 2);
+    assert.ok(Math.abs(res.values[0] - expectedWeighted) < 1e-12);
+    assert.ok(Math.abs(res.values[0] - unweightedMean) > 0.2);
+  });
+
+  it('maps ytMode cleanly into backend /api/maps/render requests', () => {
+    assert.equal(buildLive2DMapRequest('nH', 'xy', 'CGM', 256, 2.0, false, 'column').method, 'column');
+    assert.equal(buildLive2DMapRequest('nH', 'xy', 'CGM', 256, 2.0, false, 'density_weighted').method, 'weighted');
+    assert.equal(buildLive2DMapRequest('nH', 'xy', 'CGM', 256, 2.0, false, 'slice').method, 'slice');
+    assert.equal(buildLive2DMapRequest('nH', 'xy', 'CGM', 256, 2.0, false, 'max').method, 'maxip');
+    assert.equal(buildLive2DMapRequest('T', 'xz', 'CGM', 256, 2.0, true, 'column').method, 'weighted');
+    assert.equal(buildLive2DMapRequest('T', 'xz', 'CGM', 256, 2.0, true, 'slice').method, 'slice');
+    assert.equal(buildLive2DMapRequest('vel_los', 'yz', 'ICM', 256, 2.0, false, 'slice').method, 'slice');
+  });
+
   it('wires FitsWorkspace.ts for crisp non-smoothed rendering, volume 2D engine, and Calm Graphite hygiene', () => {
     const src = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
     assert.ok(src.includes('computeVolumeProjection2D'), 'FitsWorkspace must call computeVolumeProjection2D');
@@ -301,6 +347,8 @@ describe('Wave 92A: Volume-to-2D yt ProjectionPlot & SlicePlot Parity', () => {
     assert.ok(!src.includes('ctx.imageSmoothingEnabled = true'), 'FitsWorkspace must not enable blurry bilinear smoothing');
     assert.ok(src.includes('data-slot="yt-mode-select"'), 'FitsWorkspace must expose yt mode selector');
     assert.ok(src.includes('data-slot="slice-offset-slider"'), 'FitsWorkspace must expose slice offset slider');
+    assert.ok(src.includes("volField === 'nH' ? primaryCube : fetchedWeightCube"), 'nH density_weighted must self-weight with primaryCube');
+    assert.ok(src.includes('this.ytMode,\n      );'), 'backend render fallback must forward this.ytMode');
     assert.ok(!/\btitle="/.test(src), 'FitsWorkspace must not use raw HTML title= attributes');
   });
 });

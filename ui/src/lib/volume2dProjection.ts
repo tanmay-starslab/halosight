@@ -336,12 +336,13 @@ export function computeVolumeProjection2D(
           const idx = voxelIndex(axis, ix, iy, k, nx, ny);
           const fv = decodeVoxel(cube, idx, isU8, hasRange, lo, span);
           if (!Number.isFinite(fv)) continue;
-          finiteCount++;
-          if (isLogField && fv > maxFLog) maxFLog = fv;
           if (hasWeight) {
             const wv = decodeVoxel(weightCube!, idx, wIsU8, wHasRange, wLo, wSpan);
-            if (Number.isFinite(wv) && wv > maxWLog) maxWLog = wv;
+            if (!Number.isFinite(wv)) continue;
+            if (wv > maxWLog) maxWLog = wv;
           }
+          finiteCount++;
+          if (isLogField && fv > maxFLog) maxFLog = fv;
         }
 
         if (finiteCount === 0 || (hasWeight && !Number.isFinite(maxWLog))) {
