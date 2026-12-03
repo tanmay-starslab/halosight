@@ -648,6 +648,15 @@ class CgsClient:
             notification_count=len(self.notifications),
         )
 
+    def create_embed_ticket(self) -> dict[str, Any]:
+        """Mint a short-lived, single-use browser authentication handoff ticket.
+
+        Calls `POST /api/auth/embed-ticket` using this client's configured bearer token so an
+        embedded JupyterLab iframe can establish an `HttpOnly` `cgs_token` cookie without placing
+        the long-lived `CGS_AUTH_TOKEN` in HTML or notebook outputs.
+        """
+        return self._request_json("POST", "/api/auth/embed-ticket", body={})
+
     def embed(
         self,
         workspace: str | None = None,
@@ -660,9 +669,27 @@ class CgsClient:
         theme: str | None = None,
         toolkit: str | None = None,
         extra_params: Mapping[str, Any] | None = None,
+        authenticate: bool = True,
     ) -> HaloSightWidget:
-        """Return a `HaloSightWidget` iframe pointing at this client's `base_url`."""
+        """Return a `HaloSightWidget` iframe pointing at this client's `base_url`.
+
+        When this client is configured with a bearer token (`token` / `CGS_AUTH_TOKEN`) and
+        `authenticate=True` (the default), a short-lived single-use handoff ticket is minted via
+        `POST /api/auth/embed-ticket` so the iframe establishes an `HttpOnly` `cgs_token` cookie
+        without exposing the bearer token in HTML or URLs.
+        """
         resolved_status = status if status is not None else ("connected" if self._ws is not None else "ready")
+        auth_ticket: str | None = None
+        auth_redeem_path = "/auth/embed"
+        if self.token and authenticate:
+            ticket_resp = self.create_embed_ticket()
+            if isinstance(ticket_resp, Mapping):
+                raw_ticket = ticket_resp.get("ticket")
+                if isinstance(raw_ticket, str) and raw_ticket.strip():
+                    auth_ticket = raw_ticket.strip()
+                raw_redeem = ticket_resp.get("redeem_path")
+                if isinstance(raw_redeem, str) and raw_redeem.strip():
+                    auth_redeem_path = raw_redeem.strip()
         return embed_workbench(
             self.base_url,
             workspace=workspace,
@@ -674,6 +701,8 @@ class CgsClient:
             theme=theme,
             toolkit=toolkit,
             extra_params=extra_params,
+            auth_ticket=auth_ticket,
+            auth_redeem_path=auth_redeem_path,
         )
 
     def _ws_url(self) -> str:

@@ -31,6 +31,7 @@ _MAX_CELL_CHARS = 160
 _DEFAULT_IFRAME_SANDBOX = (
     "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
 )
+_DEFAULT_IFRAME_ALLOW = "clipboard-write; fullscreen"
 
 _STATUS_PALETTE: dict[str, tuple[str, str, str]] = {
     # status_group -> (bg, border, fg)
@@ -192,6 +193,8 @@ class HaloSightWidget:
         theme: str | None = None,
         toolkit: str | None = None,
         extra_params: Mapping[str, Any] | None = None,
+        auth_ticket: str | None = None,
+        auth_redeem_path: str = "/auth/embed",
     ) -> None:
         self.base_url = _validate_widget_base_url(url)
         self.workspace = self._clean_optional_str(workspace, "workspace")
@@ -202,6 +205,13 @@ class HaloSightWidget:
         self.status = _validate_no_control_chars(status, "status").strip() or "ready"
         self.theme = self._clean_optional_str(theme, "theme")
         self.toolkit = self._clean_optional_str(toolkit, "toolkit")
+        self._auth_ticket = self._clean_optional_str(auth_ticket, "auth_ticket")
+        cleaned_redeem = _validate_no_control_chars(auth_redeem_path, "auth_redeem_path").strip()
+        if not cleaned_redeem.startswith("/") or cleaned_redeem.startswith("//") or "\\" in cleaned_redeem:
+            raise ValueError(
+                f"Invalid auth_redeem_path {auth_redeem_path!r}: must be a relative path starting with '/'"
+            )
+        self._auth_redeem_path = cleaned_redeem
         self.extra_params: dict[str, str] = {}
         if extra_params is not None:
             if not isinstance(extra_params, Mapping):
@@ -242,6 +252,19 @@ class HaloSightWidget:
             return f"{self.base_url}/"
         return f"{self.base_url}/?{urllib.parse.urlencode(params)}"
 
+    @property
+    def embed_src_url(self) -> str:
+        """Return the iframe `src` URL (using the single-use `/auth/embed` handoff when present)."""
+        target_url = self.iframe_url
+        if self._auth_ticket is None:
+            return target_url
+        parsed_target = urllib.parse.urlsplit(target_url)
+        next_path = parsed_target.path or "/"
+        if parsed_target.query:
+            next_path = f"{next_path}?{parsed_target.query}"
+        query = urllib.parse.urlencode([("ticket", self._auth_ticket), ("next", next_path)])
+        return f"{self.base_url}{self._auth_redeem_path}?{query}"
+
     def build_url(self) -> str:
         """Alias for `self.iframe_url`."""
         return self.iframe_url
@@ -249,7 +272,9 @@ class HaloSightWidget:
     def _repr_html_(self) -> str:
         """Render a safe, self-contained HTML widget card + sandboxed iframe."""
         target_url = self.iframe_url
+        src_url = self.embed_src_url
         esc_url = _esc(target_url)
+        esc_src = _esc(src_url)
         esc_title = _esc(self.title)
         esc_width = _esc(self.width)
 
@@ -283,9 +308,10 @@ class HaloSightWidget:
             'style="font-size:12px;font-weight:600;text-decoration:none;color:#2563eb;'
             'white-space:nowrap;">Open in tab &#8599;</a>'
             "</div>"
-            f'<iframe src="{esc_url}" title="{esc_title}" '
+            f'<iframe src="{esc_src}" title="{esc_title}" '
             f'width="100%" height="{self.height}" '
             f'sandbox="{_DEFAULT_IFRAME_SANDBOX}" '
+            f'allow="{_DEFAULT_IFRAME_ALLOW}" allowfullscreen '
             'referrerpolicy="no-referrer" loading="lazy" '
             f'style="display:block;width:100%;height:{self.height}px;border:0;background:#0f172a;">'
             "</iframe>"
@@ -325,6 +351,8 @@ def embed_workbench(
     theme: str | None = None,
     toolkit: str | None = None,
     extra_params: Mapping[str, Any] | None = None,
+    auth_ticket: str | None = None,
+    auth_redeem_path: str = "/auth/embed",
 ) -> HaloSightWidget:
     """Create a JupyterLab / IPython `HaloSightWidget` embedding the HaloSight Workbench."""
     return HaloSightWidget(
@@ -338,6 +366,8 @@ def embed_workbench(
         theme=theme,
         toolkit=toolkit,
         extra_params=extra_params,
+        auth_ticket=auth_ticket,
+        auth_redeem_path=auth_redeem_path,
     )
 
 

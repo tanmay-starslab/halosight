@@ -69,6 +69,8 @@ def test_embed_workbench_bare_url_and_https():
     assert 'referrerpolicy="no-referrer"' in rendered
     assert 'loading="lazy"' in rendered
     assert 'sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"' in rendered
+    assert 'allow="clipboard-write; fullscreen"' in rendered
+    assert "allowfullscreen" in rendered
     assert 'rel="noopener noreferrer"' in rendered
     assert ">ready<" in rendered
 
@@ -381,3 +383,69 @@ def test_cgs_client_embed_helper_and_wrapped_json_response():
     html_card = health._repr_html_()
     assert "HaloSight Health" in html_card
     assert "test-1.0" in html_card
+
+
+def test_cgs_client_embed_authenticated_mints_single_use_ticket_without_leaking_token():
+    secret_token = "super-secret-cgs-auth-token-xyz"
+    ticket_value = "a" * 64
+    seen_requests: list[tuple[str, str, str | None]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float | None = None) -> _FakeResp:
+            seen_requests.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+            body = json.dumps(
+                {
+                    "auth_required": True,
+                    "ticket": ticket_value,
+                    "expires_in_secs": 60,
+                    "redeem_path": "/auth/embed",
+                }
+            ).encode("utf-8")
+            return _FakeResp(body)
+
+    client = CgsClient("http://127.0.0.1:8790", token=secret_token)
+    client._opener = _FakeOpener()  # type: ignore[assignment]
+
+    widget = client.embed(workspace="spectra", object_id="cgm-488530", height=640)
+    assert len(seen_requests) == 1
+    assert seen_requests[0] == (
+        "POST",
+        "http://127.0.0.1:8790/api/auth/embed-ticket",
+        f"Bearer {secret_token}",
+    )
+
+    # Clean workbench URL stays on iframe_url / Open-in-tab link; iframe src uses /auth/embed handoff
+    assert widget.iframe_url == "http://127.0.0.1:8790/?workspace=spectra&object=cgm-488530"
+    parsed_src = urllib.parse.urlsplit(widget.embed_src_url)
+    assert parsed_src.path == "/auth/embed"
+    qs = urllib.parse.parse_qs(parsed_src.query)
+    assert qs["ticket"] == [ticket_value]
+    assert qs["next"] == ["/?workspace=spectra&object=cgm-488530"]
+
+    rendered = widget._repr_html_()
+    assert secret_token not in rendered
+    assert secret_token not in repr(widget)
+    assert ticket_value not in repr(widget)
+    assert 'allow="clipboard-write; fullscreen"' in rendered
+    assert "allowfullscreen" in rendered
+    assert "/auth/embed?" in rendered
+    assert 'href="http://127.0.0.1:8790/?workspace=spectra&amp;object=cgm-488530"' in rendered
+
+    # authenticate=False skips minting a ticket
+    offline_widget = client.embed(workspace="3d", authenticate=False)
+    assert len(seen_requests) == 1
+    assert offline_widget.embed_src_url == offline_widget.iframe_url
+
+
+def test_widget_rejects_invalid_auth_redeem_path():
+    with pytest.raises(ValueError):
+        embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="//evil.org/auth")
+    with pytest.raises(ValueError):
+        embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="https://evil.org")

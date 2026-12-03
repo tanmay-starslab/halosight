@@ -64,7 +64,7 @@ client.health() # returns a dict-compatible CgsResponse with a status badge card
 client.embed(workspace="3d", object_id="cgm-488530", height=720)
 ```
 
-- **Strict XSS safety:** All URLs are validated to `http://` or `https://` without embedded credentials, `iframe` elements include `sandbox` and `referrerpolicy="no-referrer"`, and every user- or server-supplied string is escaped via `html.escape(..., quote=True)`.
+- **Strict XSS safety & secure auth handoff:** All URLs are validated to `http://` or `https://` without embedded credentials, `iframe` elements include `sandbox`, `allow="clipboard-write; fullscreen"`, `allowfullscreen`, and `referrerpolicy="no-referrer"`, and every user- or server-supplied string is escaped via `html.escape(..., quote=True)`. When `CgsClient` holds a `CGS_AUTH_TOKEN`, `client.embed()` mints a short-lived single-use `/api/auth/embed-ticket` handoff ticket (redeemed via `/auth/embed` into an `HttpOnly` `cgs_token` cookie) instead of exposing the bearer token in HTML or notebook outputs.
 - **100% `dict` compatibility:** `CgsResponse` subclasses `dict`, so `isinstance(resp, dict)`, `resp == {...}`, indexing, and `json.dumps(resp)` continue to work identically.
 
 ## Error Handling
