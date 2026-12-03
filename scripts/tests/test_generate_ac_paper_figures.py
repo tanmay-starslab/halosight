@@ -259,3 +259,46 @@ def test_fractional_ratios_and_edge_cases(tmp_path: Path) -> None:
     minimal_tex = (minimal_dir / "table1_benchmarks.tex").read_text(encoding="utf-8")
     assert r"$\infty$" in minimal_tex
     assert r"$0$" in minimal_tex
+
+
+def test_manuscript_references_all_generated_artifacts() -> None:
+    """Verify paper/ac_astro3dgs/manuscript.tex cleanly references all generated figures and table."""
+    repo_root = SCRIPTS_DIR.parent
+    manuscript_path = repo_root / "paper" / "ac_astro3dgs" / "manuscript.tex"
+    readme_path = repo_root / "paper" / "ac_astro3dgs" / "README.md"
+
+    assert manuscript_path.is_file(), f"Missing manuscript: {manuscript_path}"
+    assert readme_path.is_file(), f"Missing manuscript README: {readme_path}"
+
+    manuscript_tex = manuscript_path.read_text(encoding="utf-8")
+    readme_md = readme_path.read_text(encoding="utf-8")
+
+    # Every generated PDF figure must be wired into an \includegraphics command
+    expected_pdfs = [name for name in EXPECTED_FILES if name.endswith(".pdf")]
+    assert len(expected_pdfs) == 3
+    for pdf_name in expected_pdfs:
+        pattern = re.compile(
+            r"\\includegraphics(?:\[[^\]]*\])?\{figures/" + re.escape(pdf_name) + r"\}"
+        )
+        assert pattern.search(manuscript_tex), (
+            f"manuscript.tex missing \\includegraphics reference to figures/{pdf_name}"
+        )
+        assert pdf_name.removesuffix(".pdf") in readme_md, (
+            f"README.md missing reference to {pdf_name}"
+        )
+
+    # Generated LaTeX benchmark table must be included via \input and cross-referenced
+    assert r"\input{figures/table1_benchmarks.tex}" in manuscript_tex
+    assert r"\ref{tab:astro3dgs_benchmarks}" in manuscript_tex
+    assert "table1_benchmarks.tex" in readme_md
+
+    # Caption wording must match Figure 2's Codex P1 title ("Independent Octree LOD 2D Fidelity")
+    assert "Independent Octree LOD 2D Fidelity" in manuscript_tex
+
+    # README must document the full paper-scale figure generator invocation
+    assert "scripts/generate_ac_paper_figures.py" in readme_md
+    assert "--out-dir paper/ac_astro3dgs/figures" in readme_md
+    # Quick smoke run must not overwrite paper/ac_astro3dgs/figures consumed by manuscript.tex
+    assert "generate_ac_paper_figures.py --out-dir paper/ac_astro3dgs/figures" not in readme_md
+    assert "--out-dir /tmp/halosight_ac_smoke_figures" in readme_md
+

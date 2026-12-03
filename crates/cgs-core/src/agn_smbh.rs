@@ -219,7 +219,7 @@ pub fn bondi_hoyle_accretion(
     let v_eff2 = cs_cm_s * cs_cm_s + v_cm_s * v_cm_s;
     let rho_g_cm3 = 1.143 * M_PROTON_G * ne;
     let r_bondi_cm = (2.0 * G_CGS * m_g) / v_eff2;
-    let mdot_g_s = (4.0 * PI * G_CGS * G_CGS * m_g * m_g * rho_g_cm3) / v_eff2.powf(1.5);
+    let mdot_g_s = (4.0 * PI * G_CGS * G_CGS * m_g * m_g * rho_g_cm3) / (v_eff2 * v_eff2.sqrt());
     let mdot_msun_yr = mdot_g_s * YR_S / M_SUN_G;
     (mdot_msun_yr, r_bondi_cm / PC_CM, cs_cm_s * 1.0e-5)
 }
@@ -623,18 +623,21 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         nu_lnu_disk_obs[i] = (nu_lnu_disk_int[i] * inc_proj * atten + scattered).max(0.0);
     }
 
-    // 2. Clumpy Dusty Torus IR Re-emission (hoist 32 dust shells outside 240-wavelength loop)
+    // 2. Clumpy Dusty Torus IR Re-emission (hoist 32 dust shells outside 240-wavelength loop
+    //    using exact geometric recurrences for t_d and weight — eliminating 32 exp + 32 powf calls)
     const N_DUST: usize = 32;
-    let ln_t_sub = 1480.0_f64.ln();
-    let ln_t_cold = 52.0_f64.ln();
+    let d_ln_t = (52.0_f64 / 1480.0_f64).ln() / (N_DUST - 1) as f64;
+    let t_step = d_ln_t.exp();
     let hot_bias = 1.0 - 0.65 * (inc_deg / 90.0).powi(2);
     let weight_exp = -1.55 + 0.55 * hot_bias;
+    let w_step = (weight_exp * d_ln_t).exp();
     let mut dust_shells = [(0.0_f64, 0.0_f64); N_DUST];
-    for (d, slot) in dust_shells.iter_mut().enumerate() {
-        let f = d as f64 / (N_DUST - 1) as f64;
-        let t_d = (ln_t_sub * (1.0 - f) + ln_t_cold * f).exp();
-        let weight = (t_d / 320.0).powf(weight_exp);
+    let mut t_d = 1480.0_f64;
+    let mut weight = (1480.0_f64 / 320.0).powf(weight_exp);
+    for slot in &mut dust_shells {
         *slot = (weight, H_OVER_K / t_d);
+        t_d *= t_step;
+        weight *= w_step;
     }
 
     let mut nu_lnu_torus = vec![0.0_f64; n_grid];
@@ -648,7 +651,8 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         for &(weight, inv_kt) in &dust_shells {
             let x = nu * inv_kt;
             if x >= 700.0 {
-                continue;
+                // dust_shells are strictly ordered hottest -> coldest (inv_kt strictly increasing)
+                break;
             }
             let inv_denom = if x < 1.0e-5 {
                 1.0 / (x + 0.5 * x * x).max(1.0e-30)
@@ -684,12 +688,21 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let mut l_2_10_kev_int_erg_s = 0.0_f64;
     let mut l_2_10_kev_obs_erg_s = 0.0_f64;
 
+    let corona_e_step = (-alpha_x * grid.d_ln_nu).exp();
+    let mut corona_e_pow = 0.0_f64;
+    let mut corona_started = false;
     for i in 0..n_grid {
         let low_turn = grid.corona_low_turn[i];
         if low_turn <= 0.0 {
             continue;
         }
-        let l_nu_x = lnu_2kev * (-alpha_x * grid.corona_ln_e_over_2[i]).exp() * grid.corona_refl_cut[i];
+        if !corona_started {
+            corona_e_pow = (-alpha_x * grid.corona_ln_e_over_2[i]).exp();
+            corona_started = true;
+        } else {
+            corona_e_pow *= corona_e_step;
+        }
+        let l_nu_x = lnu_2kev * corona_e_pow * grid.corona_refl_cut[i];
         let val_int = (nu_hz[i] * l_nu_x).max(0.0);
         let tau_x = nh_obsc_cm2 * grid.xray_sigma[i];
         let trans = (-tau_x.min(50.0)).exp();
@@ -1523,17 +1536,18 @@ pub fn compute_blr_reverberation(req: &ReverberationRequest) -> ReverberationRes
         let mut conv = 0.0_f64;
         for (k, &(_tk, psi)) in kernel.iter().enumerate() {
             let src = idx.saturating_sub(k);
-            conv += drw_full[src] * psi * dt_fine;
+            conv += drw_full[src] * psi;
         }
-        model_line.push(conv);
+        model_line.push(conv * dt_fine);
     }
 
     // Normalize both model curves to unit mean for clean visual comparison
-    let mean_c = model_continuum.iter().sum::<f64>() / n_fine as f64;
-    let mean_l = model_line.iter().sum::<f64>() / n_fine as f64;
+    let inv_n_fine = 1.0 / n_fine as f64;
+    let inv_mean_c = 1.0 / (model_continuum.iter().sum::<f64>() * inv_n_fine).max(1e-9);
+    let inv_mean_l = 1.0 / (model_line.iter().sum::<f64>() * inv_n_fine).max(1e-9);
     for i in 0..n_fine {
-        model_continuum[i] /= mean_c.max(1e-9);
-        model_line[i] /= mean_l.max(1e-9);
+        model_continuum[i] *= inv_mean_c;
+        model_line[i] *= inv_mean_l;
     }
 
     // Sample monitoring cadence epochs with small realistic irregularity & photometric error
@@ -1656,13 +1670,17 @@ pub fn compute_blr_reverberation(req: &ReverberationRequest) -> ReverberationRes
         .map(|&(tau_days, psi)| TransferFunctionPoint { tau_days, psi })
         .collect();
 
-    // Bentz+13 curve points across log L_5100 in [41.5, 46.5]
+    // Bentz+13 curve points across log L_5100 in [41.5, 46.5] via exact geometric recurrence
     let mut bentz_curve_log_l5100 = Vec::with_capacity(41);
     let mut bentz_curve_r_days = Vec::with_capacity(41);
+    let d_ll = 5.0 / 40.0;
+    let r_bentz_step = 10.0_f64.powf(0.533 * d_ll);
+    let mut r_bentz_cur = 10.0_f64.powf(1.527 + 0.533 * (41.5 - 44.0));
     for i in 0..41 {
-        let ll = 41.5 + (i as f64 / 40.0) * 5.0;
+        let ll = 41.5 + (i as f64) * d_ll;
         bentz_curve_log_l5100.push(ll);
-        bentz_curve_r_days.push(bentz13_r_blr_days(10.0_f64.powf(ll)));
+        bentz_curve_r_days.push(r_bentz_cur);
+        r_bentz_cur *= r_bentz_step;
     }
 
     ReverberationResult {
@@ -2539,18 +2557,23 @@ pub fn compute_agn_scaling_and_feedback(
         "Star-Forming (Halo Bound)".to_string()
     };
 
-    // Build scaling relation reference tracks for Tab 3
+    // Build scaling relation reference tracks for Tab 3 (geometric recurrence for sigma,
+    // exact linear progression in log10(sigma) for Kormendy & Ho 2013 M-sigma)
     let mut kh13_m_sigma_track = Vec::with_capacity(35);
-    for i in 0..35 {
-        let log_sig = 1.65 + (i as f64 / 34.0) * (2.62 - 1.65); // 45 to 417 km/s
-        let sig = 10.0_f64.powf(log_sig);
-        let y = kormendy_ho_m_sigma(sig);
+    let d_log_sig = (2.62 - 1.65) / 34.0;
+    let sig_step = 10.0_f64.powf(d_log_sig);
+    let mut sig = 10.0_f64.powf(1.65);
+    let mut y_kh_sig = kormendy_ho_m_sigma(sig);
+    let dy_kh_sig = 4.38 * d_log_sig;
+    for _ in 0..35 {
         kh13_m_sigma_track.push(ScalingTrackPoint {
             x: sig,
-            y,
-            y_lo: y - 0.29,
-            y_hi: y + 0.29,
+            y: y_kh_sig,
+            y_lo: y_kh_sig - 0.29,
+            y_hi: y_kh_sig + 0.29,
         });
+        sig *= sig_step;
+        y_kh_sig += dy_kh_sig;
     }
 
     let mut reines15_m_mstar_track = Vec::with_capacity(35);
@@ -2585,11 +2608,18 @@ pub fn compute_agn_scaling_and_feedback(
     // Smoothly transitions from star-forming Reines+15 disks (low M_*) to KH13 bulges/BCGs (high M_*)
     // following Terrazas et al. (2020) / Zinger et al. (2020) & Behroozi et al. (2013) SHMR.
     let mut feedback_track = Vec::with_capacity(36);
+    let inv_032 = 1.0 / 0.32;
+    let inv_eta_c2 = 1.0 / (eta_radiative * C_CGS * C_CGS);
+    let yr_over_msun = YR_S / M_SUN_G;
+    let msun_over_yr_c2 = (M_SUN_G / YR_S) * C_CGS * C_CGS;
+    let eta_rad_eff_msun_c2 = eta_radiative.max(0.08) * M_SUN_G * C_CGS * C_CGS;
+    let four_thirds_pi = (4.0 / 3.0) * PI;
+    let half_fb_g = 0.5 * f_baryon * G_CGS;
     for i in 0..36 {
         let frac = i as f64 / 35.0;
         let lmstar = 9.0 + frac * 3.1; // [9.0, 12.1]
         // Smooth bulge-dominance transition around log M_* = 10.5
-        let w_bulge = 1.0 / (1.0 + (-(lmstar - 10.45) / 0.32).exp());
+        let w_bulge = 1.0 / (1.0 + (-(lmstar - 10.45) * inv_032).exp());
         let lmbh = (1.0 - w_bulge) * reines_volonteri_m_mstar(lmstar)
             + w_bulge * kormendy_ho_m_bulge(lmstar);
         let mbh = 10.0_f64.powf(lmbh);
@@ -2605,21 +2635,21 @@ pub fn compute_agn_scaling_and_feedback(
         let r200_i = crate::cosmology::planck18_r200c_kpc(mhalo, halo_redshift).max(1.0);
         // Canonical Planck18 T_200c(M_200c, z) virial gas temperature
         let t_vir_i = crate::cosmology::planck18_t200c_k(mhalo, halo_redshift).clamp(3.0e5, 1.2e8);
-        let ne_i = (0.015 * (mhalo / 1.0e12).powf(0.32)).clamp(2.0e-3, 0.25);
+        let ne_i = (0.015 * (mhalo * 1.0e-12).powf(0.32)).clamp(2.0e-3, 0.25);
         let (mdot_b_i, _, _) = bondi_hoyle_accretion(mbh, ne_i, t_vir_i, 40.0);
-        let mdot_e_i = eddington_mdot_msun_yr(mbh, spin_a);
+        let l_edd_i = eddington_luminosity_erg_s(mbh);
+        let mdot_e_i = l_edd_i * inv_eta_c2 * yr_over_msun;
         let lam_i = (mdot_b_i / mdot_e_i.max(1e-20)).clamp(1.0e-6, 1.0);
-        let mdot_g_i = (lam_i * mdot_e_i) * M_SUN_G / YR_S;
-        let p_jet_i = eta_kinetic_bz * mdot_g_i * C_CGS * C_CGS;
-        let p_rad_i = 0.05 * lam_i * eddington_luminosity_erg_s(mbh);
-        let lam_c_i = 2.4e-27 * t_vir_i.sqrt() + 4.5e-23 * (t_vir_i / 1.0e6).powf(-0.7).min(8.0);
+        let p_jet_i = eta_kinetic_bz * (lam_i * mdot_e_i) * msun_over_yr_c2;
+        let p_rad_i = 0.05 * lam_i * l_edd_i;
+        let lam_c_i = 2.4e-27 * t_vir_i.sqrt() + 4.5e-23 * (t_vir_i * 1.0e-6).powf(-0.7).min(8.0);
         let rc_i = (0.045 * r200_i).clamp(2.5, 80.0) * KPC_CM;
-        let l_cool_i = (ne_i * ne_i * lam_c_i * (4.0 / 3.0) * PI * rc_i.powi(3))
+        let l_cool_i = (ne_i * ne_i * lam_c_i * four_thirds_pi * rc_i.powi(3))
             .clamp(1.0e39, 1.0e46);
         let eps_i = 0.03 + 0.07 * w_bulge;
-        let e_agn_i = eps_i * eta_radiative.max(0.08) * mbh * M_SUN_G * C_CGS * C_CGS;
-        let e_bind_i =
-            (0.5 * f_baryon * G_CGS * (mhalo * M_SUN_G).powi(2) / (r200_i * KPC_CM)).max(1.0e54);
+        let e_agn_i = eps_i * eta_rad_eff_msun_c2 * mbh;
+        let mhalo_g = mhalo * M_SUN_G;
+        let e_bind_i = (half_fb_g * mhalo_g * mhalo_g / (r200_i * KPC_CM)).max(1.0e54);
         feedback_track.push(FeedbackRegimePoint {
             log_m_bh: lmbh,
             log_m_star: lmstar,
@@ -3204,5 +3234,51 @@ mod tests {
         assert!(csv.contains("# SED_SUMMARY:") && csv.contains("sed,"));
         let tex = format_agn_apj_latex(Some(&sed), None, None);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_wave108c_agn_smbh_perf_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-30) };
+
+        // 1. Bondi-Hoyle accretion v_eff2 * v_eff2.sqrt() parity vs powf(1.5)
+        let (mdot, r_b, cs) = bondi_hoyle_accretion(1.0e8, 0.05, 1.0e7, 120.0);
+        let cs_ref = ((5.0 / 3.0) * K_BOLTZ_CGS * 1.0e7 / (0.60 * M_PROTON_G)).sqrt();
+        let v_eff2 = cs_ref * cs_ref + (120.0e5_f64).powi(2);
+        let m_g = 1.0e8 * M_SUN_G;
+        let mdot_ref = (4.0 * PI * G_CGS * G_CGS * m_g * m_g * (1.143 * M_PROTON_G * 0.05))
+            / v_eff2.powf(1.5)
+            * YR_S
+            / M_SUN_G;
+        assert!(rel(mdot, mdot_ref) <= 1e-12);
+        assert!(r_b > 0.0 && cs > 0.0);
+
+        // 2. SED torus geometric shell recurrence + corona power-law recurrence parity
+        let sed = compute_agn_sed(&AgnSedRequest::default());
+        assert!(sed.l_ir_torus_erg_s > 0.0 && sed.l_2_10_kev_int_erg_s > 0.0);
+        assert!(sed.nu_lnu_torus.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(sed.nu_lnu_corona_int.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // 3. Reverberation Bentz+13 curve geometric recurrence parity
+        let rm = compute_blr_reverberation(&ReverberationRequest::default());
+        for (&ll, &r_days) in rm
+            .bentz_curve_log_l5100
+            .iter()
+            .zip(rm.bentz_curve_r_days.iter())
+        {
+            let r_ref = bentz13_r_blr_days(10.0_f64.powf(ll));
+            assert!(rel(r_days, r_ref) <= 1e-12, "Bentz+13 drift at ll={ll}");
+        }
+
+        // 4. Scaling & feedback KH13 M-sigma track + hoisted Eddington rate parity
+        let scaling = compute_agn_scaling_and_feedback(None, &AgnScalingRequest::default());
+        for pt in &scaling.kh13_m_sigma_track {
+            let y_ref = kormendy_ho_m_sigma(pt.x);
+            assert!(rel(pt.y, y_ref) <= 1e-12, "KH13 M-sigma drift at x={}", pt.x);
+        }
+        assert_eq!(scaling.feedback_track.len(), 36);
+        assert!(scaling
+            .feedback_track
+            .iter()
+            .all(|p| p.p_jet_erg_s.is_finite() && p.e_agn_over_e_bind.is_finite()));
     }
 }

@@ -571,6 +571,7 @@ struct GrackleEnvCache {
     inv_cmb_scale: f64,
     compton_z_pref: f64,
     uv_z_peak: f64,
+    b5_scale: f64,
 }
 
 impl GrackleEnvCache {
@@ -601,6 +602,90 @@ impl GrackleEnvCache {
             inv_cmb_scale: 1.0 / (0.25 * t_cmb).max(5.0),
             compton_z_pref: 5.65e-36 * zp1_2 * zp1_2,
             uv_z_peak,
+            b5_scale: (K_B_CGS / M_P_CGS).sqrt() * 1.0e-5,
+        }
+    }
+}
+
+/// Shared temperature-dependent scalars hoisted between chemistry and cooling evaluation.
+#[derive(Debug, Clone, Copy)]
+struct ThermalCache {
+    t: f64,
+    inv_t: f64,
+    sqrt_t: f64,
+    ln_t: f64,
+    log_t: f64,
+}
+
+impl ThermalCache {
+    #[inline]
+    fn new(t_k: f64) -> Self {
+        let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(10.0, 1.0e8);
+        let ln_t = t.ln();
+        Self {
+            t,
+            inv_t: 1.0 / t,
+            sqrt_t: t.sqrt(),
+            ln_t,
+            log_t: ln_t * LOG10_E,
+        }
+    }
+
+    #[inline]
+    fn from_log10_t(log10_t: f64) -> Self {
+        let ln_t = log10_t * LN_10;
+        let t = ln_t.exp().clamp(10.0, 1.0e8);
+        Self {
+            t,
+            inv_t: 1.0 / t,
+            sqrt_t: t.sqrt(),
+            ln_t,
+            log_t: log10_t,
+        }
+    }
+}
+
+/// Density-dependent chemistry and cooling scalars hoisted across constant-density temperature sweeps.
+#[derive(Debug, Clone, Copy)]
+struct DensityCache {
+    nh: f64,
+    inv_nh: f64,
+    f_uv: f64,
+    x_e_freeze: f64,
+    t_ff_s: f64,
+    uv_gamma_pref: f64,
+    fine_struct_nh: f64,
+    inv_nh_pe: f64,
+}
+
+impl DensityCache {
+    #[inline]
+    fn new(nh_cm3: f64, env: &GrackleEnvCache) -> Self {
+        const T_FF_PREF_SQ: f64 = (3.0 * PI * X_H_PRIMORDIAL) / (32.0 * G_CGS * M_P_CGS);
+        let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e12);
+        let f_uv = if env.uv_active {
+            let r = nh * 100.0;
+            env.z_att_uv / (1.0 + r * r.sqrt())
+        } else {
+            0.0
+        };
+        let x_e_freeze =
+            (env.x_e_freeze_z_pref / (1.0 + (nh * 1.0e-3).powf(0.45))).clamp(1.0e-9, 5.0e-4);
+        let uv_gamma_pref = if env.uv_active {
+            let self_shield = 1.0 / (1.0 + (nh * 100.0).powf(1.4));
+            2.5e-24 * env.uv_z_peak * self_shield / nh.max(1.0e-4)
+        } else {
+            0.0
+        };
+        Self {
+            nh,
+            inv_nh: 1.0 / nh,
+            f_uv,
+            x_e_freeze,
+            t_ff_s: (T_FF_PREF_SQ / nh).sqrt(),
+            uv_gamma_pref,
+            fine_struct_nh: 1.0 / (1.0 + nh * (1.0 / 3.0e3)),
+            inv_nh_pe: 1.0 / nh.max(1.0e-2),
         }
     }
 }
@@ -619,38 +704,31 @@ pub fn solve_primordial_9species(
     primordial_chemistry: u8,
 ) -> PrimordialSpeciesFractions {
     let env = GrackleEnvCache::new(redshift, uv_background);
-    solve_primordial_9species_cached(t_k, nh_cm3, &env, j21_lw, primordial_chemistry)
+    let th = ThermalCache::new(t_k);
+    let dens = DensityCache::new(nh_cm3, &env);
+    solve_primordial_9species_precomputed(&th, &dens, &env, j21_lw, primordial_chemistry)
 }
 
-fn solve_primordial_9species_cached(
-    t_k: f64,
-    nh_cm3: f64,
+fn solve_primordial_9species_precomputed(
+    th: &ThermalCache,
+    dens: &DensityCache,
     env: &GrackleEnvCache,
     j21_lw: f64,
     primordial_chemistry: u8,
 ) -> PrimordialSpeciesFractions {
-    let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(10.0, 1.0e8);
-    let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e12);
+    let t = th.t;
+    let nh = dens.nh;
     let j21 = if j21_lw.is_finite() { j21_lw } else { 0.0 }.clamp(0.0, 1.0e8);
-    let ln_t = t.ln();
-    let log_t = ln_t * LOG10_E;
+    let ln_t = th.ln_t;
+    let log_t = th.log_t;
 
     // Collisional ionization balance for H and He (Sutherland & Dopita / Abel+97 steep Boltzmann cliffs)
     let f_h_coll = sigmoid((log_t - 4.18) * (1.0 / 0.045));
     let f_he1_coll = sigmoid((log_t - 4.48) * (1.0 / 0.06));
     let f_he2_coll = sigmoid((log_t - 4.92) * (1.0 / 0.07));
 
-    // Optional HM12 metagalactic UV photoionization at low density (n_H < 0.01 cm^-3)
-    let f_uv = if env.uv_active {
-        let r = nh * 100.0;
-        let n_self_shield = 1.0 / (1.0 + r * r.sqrt());
-        env.z_att_uv * n_self_shield
-    } else {
-        0.0
-    };
-
-    // Residual freeze-out electron fraction from recombination (Peebles / Galli & Palla 1998)
-    let x_e_freeze = (env.x_e_freeze_z_pref / (1.0 + (nh * 1.0e-3).powf(0.45))).clamp(1.0e-9, 5.0e-4);
+    let f_uv = dens.f_uv;
+    let x_e_freeze = dens.x_e_freeze;
 
     let x_hii = (f_h_coll + f_uv * (1.0 - f_h_coll)).clamp(x_e_freeze, 0.999_999);
     let x_heiii = (Y_HE_NUMBER_RATIO * f_he2_coll).clamp(0.0, Y_HE_NUMBER_RATIO);
@@ -665,13 +743,11 @@ fn solve_primordial_9species_cached(
     let (x_h2, x_hm, x_h2p) = if primordial_chemistry >= 2 && x_h_neutral_pool > 1.0e-9 {
         const LN_300: f64 = 5.703_782_474_656_201;
         const INV_16200: f64 = 1.0 / 16200.0;
-        const T_FF_PREF_SQ: f64 = (3.0 * PI * X_H_PRIMORDIAL) / (32.0 * G_CGS * M_P_CGS);
         const LAMBDA_J_PREF_SQ: f64 =
             (15.0 * K_B_CGS * X_H_PRIMORDIAL) / (4.0 * PI * G_CGS * 1.22 * M_P_CGS * M_P_CGS);
-        const B5_PREF: f64 = 1.0e-5; // * sqrt(K_B_CGS / M_P_CGS)
 
-        let inv_t = 1.0 / t;
-        let sqrt_t = t.sqrt();
+        let inv_t = th.inv_t;
+        let sqrt_t = th.sqrt_t;
         // H- associative detachment formation rate (Abel+97): k_Hm ~ 1.4e-18 T^0.928 exp(-T/16200)
         let k_hm = 1.4e-18 * (0.928 * ln_t - t * INV_16200).exp();
         // H- branching ratio: associative detachment (1.3e-9 n_H) vs Pop II/III photodetachment (Shang+10)
@@ -688,7 +764,7 @@ fn solve_primordial_9species_cached(
         let k_coll_diss = 1.0e-8 * (-52_000.0 / t.max(50.0)).exp();
 
         // Formation via H- channel + 3-body channel over free-fall timescale
-        let t_ff_s = (T_FF_PREF_SQ / nh).sqrt();
+        let t_ff_s = dens.t_ff_s;
         let x_e_approx = (x_hii + x_heii + 2.0 * x_heiii).max(x_e_freeze);
         let form_rate_hm = k_hm * nh * x_e_approx * x_h_neutral_pool * (r_ad / k_det_eff);
         let x_neut3 = x_h_neutral_pool * x_h_neutral_pool * x_h_neutral_pool;
@@ -709,14 +785,14 @@ fn solve_primordial_9species_cached(
             .clamp(1.0e-9, 0.499 * x_h_neutral_pool);
 
             // Wolcott-Green+11 Lyman-Werner self-shielding factor f_shield(N_H2)
-            let lambda_j_approx_cm = (LAMBDA_J_PREF_SQ * t / nh).sqrt().max(1.0e14);
+            let lambda_j_approx_cm = (LAMBDA_J_PREF_SQ * t * dens.inv_nh).sqrt().max(1.0e14);
             let n_h2_col_est = (x_h2_est * nh * lambda_j_approx_cm).max(1.0e10);
             let x_col = n_h2_col_est * (1.0 / 5.0e14);
-            let b5 = (K_B_CGS / M_P_CGS).sqrt() * sqrt_t * B5_PREF;
+            let b5 = env.b5_scale * sqrt_t;
             let sqrt_1px = (1.0 + x_col).sqrt();
             let f_shield = 0.965 / (1.0 + x_col / b5.max(0.5)).powf(1.1)
                 + (0.035 / sqrt_1px) * (-8.5e-4 * sqrt_1px).exp();
-            let k_lw = 1.38e-12 * j21 * f_shield.clamp(1.0e-6, 1.0);
+            let k_lw = k_lw_unshielded * f_shield.clamp(1.0e-6, 1.0);
             coll_dest + k_lw
         } else {
             coll_dest
@@ -785,12 +861,14 @@ pub fn evaluate_grackle_rates(
     species: &PrimordialSpeciesFractions,
 ) -> (f64, f64, f64, f64, f64) {
     let env = GrackleEnvCache::new(redshift, uv_background);
-    evaluate_grackle_rates_cached(t_k, nh_cm3, z_solar, &env, metal_cooling, species)
+    let th = ThermalCache::new(t_k);
+    let dens = DensityCache::new(nh_cm3, &env);
+    evaluate_grackle_rates_precomputed(&th, &dens, z_solar, &env, metal_cooling, species)
 }
 
-fn evaluate_grackle_rates_cached(
-    t_k: f64,
-    nh_cm3: f64,
+fn evaluate_grackle_rates_precomputed(
+    th: &ThermalCache,
+    dens: &DensityCache,
     z_solar: f64,
     env: &GrackleEnvCache,
     metal_cooling: bool,
@@ -799,13 +877,13 @@ fn evaluate_grackle_rates_cached(
     const INV_SQRT_1E5: f64 = 0.003_162_277_660_168_379_5; // 1 / sqrt(1e5)
     const LN_1E3: f64 = 3.0 * LN_10;
     const LN_1E6: f64 = 6.0 * LN_10;
+    const LN_2E4: f64 = 9.903_487_552_536_127; // ln(20000.0)
 
-    let t = t_k.clamp(10.0, 1.0e8);
-    let nh = nh_cm3.clamp(1.0e-8, 1.0e12);
-    let inv_t = 1.0 / t;
-    let sqrt_t = t.sqrt();
-    let ln_t = t.ln();
-    let log_t = ln_t * LOG10_E;
+    let t = th.t;
+    let inv_t = th.inv_t;
+    let sqrt_t = th.sqrt_t;
+    let ln_t = th.ln_t;
+    let log_t = th.log_t;
 
     // 1. Primordial H / He atomic collisional excitation + ionization + recombination + bremsstrahlung
     // Cen (1992) / Black (1981) / Bryan+14 calibrated expressions
@@ -843,7 +921,7 @@ fn evaluate_grackle_rates_cached(
             * (-(r_rot * r_rot * r_rot)).exp()
             + 3.0e-24 * (-0.51 * inv_t3).exp();
         let l_vib = 6.7e-19 * (-5.86 * inv_t3).exp() + 1.6e-18 * (-11.7 * inv_t3).exp();
-        let l_lte_per_nh = (l_rot + l_vib) / nh.max(1.0e-8);
+        let l_lte_per_nh = (l_rot + l_vib) * dens.inv_nh;
 
         // Harmonic blend: 1 / Lambda_eff = 1 / Lambda_0 + 1 / Lambda_LTE
         let l_eff = (l0 * l_lte_per_nh) / (l0 + l_lte_per_nh).max(1.0e-45);
@@ -855,7 +933,7 @@ fn evaluate_grackle_rates_cached(
     };
 
     // 3. CMB inverse Compton cooling (cooling when T > T_CMB, heating when T < T_CMB)
-    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * species.x_e / nh;
+    let compton_raw = env.compton_z_pref * (t - env.t_cmb) * species.x_e * dens.inv_nh;
     let lambda_compton = compton_raw.max(0.0);
     let gamma_compton = (-compton_raw).max(0.0);
 
@@ -864,7 +942,7 @@ fn evaluate_grackle_rates_cached(
         // Fine-structure [C II] 158um & [O I] 63um cooling at T ~ 30 - 8000 K
         let fine_struct = 2.8e-24
             * (-91.2 * inv_t).exp()
-            * (1.0 / (1.0 + nh * (1.0 / 3.0e3)))
+            * dens.fine_struct_nh
             * sigmoid((4.1 - log_t) * 4.0);
         // C/N/O/Ne resonance lines peak near log T ~ 5.25 (Wiersma+09 / Smith+17 CIE)
         let d_cno = (log_t - 5.25) * (1.0 / 0.42);
@@ -883,14 +961,12 @@ fn evaluate_grackle_rates_cached(
 
     // 5. Heating: HM12 UV background photoheating + dust photoelectric heating + CMB Compton heating
     let gamma_uv = if env.uv_active {
-        let self_shield = 1.0 / (1.0 + (nh * 100.0).powf(1.4));
-        // Photoheating per n_H^2 scales as ~1/n_H * x_HI
-        2.5e-24 * env.uv_z_peak * self_shield * (species.x_hi + 0.02) / nh.max(1.0e-4)
+        dens.uv_gamma_pref * (species.x_hi + 0.02)
     } else {
         0.0
     };
     let gamma_pe = if metal_cooling && z_solar > 1.0e-4 && env.uv_background {
-        3.0e-26 * z_solar / (1.0 + (t * (1.0 / 2.0e4)).powf(0.8)) / nh.max(1.0e-2)
+        3.0e-26 * z_solar * dens.inv_nh_pe / (1.0 + (0.8 * (ln_t - LN_2E4)).exp())
     } else {
         0.0
     };
@@ -926,12 +1002,13 @@ pub fn free_fall_time_myr(nh_cm3: f64) -> f64 {
 }
 
 /// Cooling timescale in Myr: `t_cool = (3/2) n_tot k_B T / (n_H^2 |Lambda_net|)`.
+#[inline]
 fn cooling_time_myr(t_k: f64, nh_cm3: f64, mu: f64, lambda_net_abs: f64) -> f64 {
-    let rho = nh_cm3.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
-    let n_tot = rho / (mu * M_P_CGS);
-    let e_th = 1.5 * n_tot * K_B_CGS * t_k;
-    let rate = nh_cm3 * nh_cm3 * lambda_net_abs.max(1.0e-45);
-    (e_th / rate / MYR_S).clamp(1.0e-9, 1.0e9)
+    // M_P_CGS cancels between rho = n_H * m_p / X_H and n_tot = rho / (mu * m_p)
+    const COOL_PREF: f64 = 1.5 * K_B_CGS / (X_H_PRIMORDIAL * MYR_S);
+    let nh_clamped = nh_cm3.clamp(1.0e-8, 1.0e14);
+    let denom = mu * nh_cm3 * nh_cm3 * lambda_net_abs.max(1.0e-45);
+    ((COOL_PREF * nh_clamped * t_k) / denom).clamp(1.0e-9, 1.0e9)
 }
 
 /// Integrate the one-zone Pop III / enriched minihalo Jeans collapse track (`T` vs `n_H`)
@@ -964,17 +1041,20 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
 
     for i in 0..COLLAPSE_GRID_N {
         let log10_nh = i as f64 * D_LOG_N;
-        let nh = (log10_nh * LN_10).exp();
-        let sp = solve_primordial_9species_cached(
-            t_curr,
-            nh,
+        let ln_nh = log10_nh * LN_10;
+        let nh = ln_nh.exp();
+        let th = ThermalCache::new(t_curr);
+        let dens = DensityCache::new(nh, env);
+        let sp = solve_primordial_9species_precomputed(
+            &th,
+            &dens,
             env,
             req.j21_lw,
             req.primordial_chemistry,
         );
-        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_cached(
-            t_curr,
-            nh,
+        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_precomputed(
+            &th,
+            &dens,
             z_solar,
             env,
             req.metal_cooling,
@@ -1017,20 +1097,23 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
         // Reuse the already-computed (sp, l_net, t_ff, t_cool) at substep 0.
         if i + 1 < COLLAPSE_GRID_N {
             let mut n_sub = nh;
+            let mut ln_n_sub = ln_nh;
             for sub in 0..SUBSTEPS {
                 let (gamma_eff_s, l_net_s, t_ff_s, t_cool_s) = if sub == 0 {
                     (sp.gamma_eff, l_net, t_ff, t_cool)
                 } else {
-                    let sp_s = solve_primordial_9species_cached(
-                        t_curr,
-                        n_sub,
+                    let th_s = ThermalCache::new(t_curr);
+                    let dens_s = DensityCache::new(n_sub, env);
+                    let sp_s = solve_primordial_9species_precomputed(
+                        &th_s,
+                        &dens_s,
                         env,
                         req.j21_lw,
                         req.primordial_chemistry,
                     );
-                    let (lh_s, l2_s, lc_s, lm_s, gh_s) = evaluate_grackle_rates_cached(
-                        t_curr,
-                        n_sub,
+                    let (lh_s, l2_s, lc_s, lm_s, gh_s) = evaluate_grackle_rates_precomputed(
+                        &th_s,
+                        &dens_s,
                         z_solar,
                         env,
                         req.metal_cooling,
@@ -1049,13 +1132,14 @@ fn integrate_collapse_track(req: &EnzoGrackleRequest, env: &GrackleEnvCache) -> 
                 };
                 // 3-body H2 chemical formation heating at n_H > 1e7 cm^-3 (4.48 eV per H2)
                 let chem_heat = if chem_heat_enabled && n_sub > 3.0e6 {
-                    0.18 * sigmoid((n_sub.log10() - 7.3) * (1.0 / 0.45))
+                    0.18 * sigmoid((ln_n_sub * LOG10_E - 7.3) * (1.0 / 0.45))
                 } else {
                     0.0
                 };
                 let d_ln_t = ((gamma_eff_s - 1.0) + chem_heat - cool_term).clamp(-1.6, 0.9) * H_STEP;
                 t_curr = (t_curr * d_ln_t.exp()).clamp(t_floor, 1.0e5);
                 n_sub *= n_sub_mul;
+                ln_n_sub += H_STEP;
             }
         }
     }
@@ -1322,19 +1406,21 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
     };
     let nh_ref = 10.0_f64.powf(clean.log10_nh_cm3);
     let env = GrackleEnvCache::new(clean.redshift, clean.uv_background);
+    let dens_ref = DensityCache::new(nh_ref, &env);
     let t_cmb = env.t_cmb;
 
     // 1. Reference point 9-species chemistry & cooling
-    let species_at_ref = solve_primordial_9species_cached(
-        clean.temperature_k,
-        nh_ref,
+    let th_ref = ThermalCache::new(clean.temperature_k);
+    let species_at_ref = solve_primordial_9species_precomputed(
+        &th_ref,
+        &dens_ref,
         &env,
         clean.j21_lw,
         clean.primordial_chemistry,
     );
-    let (l_hh_ref, l_h2_ref, l_comp_ref, l_met_ref, g_heat_ref) = evaluate_grackle_rates_cached(
-        clean.temperature_k,
-        nh_ref,
+    let (l_hh_ref, l_h2_ref, l_comp_ref, l_met_ref, g_heat_ref) = evaluate_grackle_rates_precomputed(
+        &th_ref,
+        &dens_ref,
         z_solar,
         &env,
         clean.metal_cooling,
@@ -1346,22 +1432,23 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
     let t_ff_ref = free_fall_time_myr(nh_ref);
     let (m_j_ref, l_j_ref) = jeans_mass_and_length(clean.temperature_k, nh_ref, species_at_ref.mu);
 
-    // 2. Cooling / heating curve across T = 10 K .. 1e8 K
+    // 2. Cooling / heating curve across T = 10 K .. 1e8 K (reusing hoisted DensityCache)
     let mut cooling_curve = Vec::with_capacity(COOLING_GRID_N);
     const COOL_D_LOG_T: f64 = 7.0 / (COOLING_GRID_N as f64 - 1.0);
     for i in 0..COOLING_GRID_N {
         let log10_t = 1.0 + (i as f64) * COOL_D_LOG_T;
-        let t_k = (log10_t * LN_10).exp();
-        let sp = solve_primordial_9species_cached(
-            t_k,
-            nh_ref,
+        let th = ThermalCache::from_log10_t(log10_t);
+        let t_k = th.t;
+        let sp = solve_primordial_9species_precomputed(
+            &th,
+            &dens_ref,
             &env,
             clean.j21_lw,
             clean.primordial_chemistry,
         );
-        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_cached(
-            t_k,
-            nh_ref,
+        let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates_precomputed(
+            &th,
+            &dens_ref,
             z_solar,
             &env,
             clean.metal_cooling,
@@ -2010,6 +2097,62 @@ mod tests {
                 "AMR Jeans cells mismatch at level {}",
                 lvl.level
             );
+        }
+    }
+
+    #[test]
+    fn wave106a_enzo_grackle_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        for preset in [
+            EnzoGracklePreset::Pop3Minihalo,
+            EnzoGracklePreset::DcbhLwHalo,
+            EnzoGracklePreset::FirstGalaxyEnriched,
+            EnzoGracklePreset::CgmMilkyWayAmr,
+            EnzoGracklePreset::ClusterCoolCore,
+        ] {
+            let req = preset.default_request();
+            let res = run_enzo_grackle_toolkit(&req).expect("preset run should succeed");
+            let nh_ref = 10.0_f64.powf(req.log10_nh_cm3);
+            let z_solar = if req.metal_cooling && req.log10_z_solar > -5.9 {
+                10.0_f64.powf(req.log10_z_solar)
+            } else {
+                0.0
+            };
+
+            // Verify every 8th cooling-curve point matches uncached public APIs to <= 1e-12
+            for pt in res.cooling_curve.iter().step_by(8) {
+                let sp_ref = solve_primordial_9species(
+                    pt.temperature_k,
+                    nh_ref,
+                    req.redshift,
+                    req.j21_lw,
+                    req.uv_background,
+                    req.primordial_chemistry,
+                );
+                let (l_hh, l_h2, l_comp, l_met, g_heat) = evaluate_grackle_rates(
+                    pt.temperature_k,
+                    nh_ref,
+                    z_solar,
+                    req.redshift,
+                    req.uv_background,
+                    req.metal_cooling,
+                    &sp_ref,
+                );
+                assert!(rel(pt.lambda_h_he_atomic, l_hh) <= 1.0e-12, "l_hh mismatch");
+                assert!(rel(pt.lambda_h2, l_h2) <= 1.0e-12, "l_h2 mismatch");
+                assert!(rel(pt.lambda_compton, l_comp) <= 1.0e-12, "l_comp mismatch");
+                assert!(rel(pt.lambda_metals, l_met) <= 1.0e-12, "l_met mismatch");
+                assert!(rel(pt.gamma_heating, g_heat) <= 1.0e-12, "g_heat mismatch");
+                assert!(rel(pt.mu, sp_ref.mu) <= 1.0e-12, "mu mismatch");
+                // Verify simplified cooling_time_myr against full rho/n_tot derivation
+                let rho = nh_ref.clamp(1.0e-8, 1.0e14) * M_P_CGS / X_H_PRIMORDIAL;
+                let n_tot = rho / (sp_ref.mu * M_P_CGS);
+                let t_cool_ref = (1.5 * n_tot * K_B_CGS * pt.temperature_k
+                    / (nh_ref * nh_ref * pt.lambda_net.abs().max(1.0e-45))
+                    / MYR_S)
+                    .clamp(1.0e-9, 1.0e9);
+                assert!(rel(pt.t_cool_myr, t_cool_ref) <= 1.0e-12, "t_cool mismatch");
+            }
         }
     }
 }

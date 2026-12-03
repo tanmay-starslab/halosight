@@ -1,0 +1,308 @@
+/* Lazy-loaded by SpectraPane.ts for Observatory Presets, Redshift z_obs Simulator & Detectability Ion Rail (Wave-107G) */
+
+.spectra-root .obs-controls-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.spectra-root .obs-controls-left,
+.spectra-root .obs-controls-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.spectra-root .obs-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.spectra-root .obs-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-select {
+  height: 28px;
+  max-width: 210px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition:
+    border-color 140ms var(--ease-flow),
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.spectra-root .obs-select:hover {
+  border-color: var(--border-strong);
+}
+
+.spectra-root .obs-select:focus-visible,
+.spectra-root .obs-redshift-range:focus-visible,
+.spectra-root .obs-ion-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
+}
+
+.spectra-root .obs-redshift-range {
+  width: 108px !important;
+  flex-shrink: 0;
+}
+
+.spectra-root .obs-redshift-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-text);
+  min-width: 68px;
+  white-space: nowrap;
+}
+
+.spectra-root .obs-window-summary {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-inband-count {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(74, 222, 128, 0.13);
+  border: 1px solid rgba(74, 222, 128, 0.44);
+  color: var(--emerald);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-inband-count.is-empty {
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+}
+
+.spectra-root .obs-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.spectra-root .obs-popover-row .obs-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.spectra-root .obs-popover-window {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.spectra-root .detect-ion-rail {
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-float), var(--glass-specular);
+}
+
+.spectra-root .detect-ion-rail-head {
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  color: var(--text-secondary);
+}
+
+.spectra-root .obs-ion-row {
+  border-radius: 6px;
+}
+
+.spectra-root .obs-ion-row.is-out {
+  color: var(--text-muted);
+}
+
+.spectra-root .obs-ion-row.is-out:hover,
+.spectra-root .obs-ion-row.is-out.is-selected {
+  color: var(--text-primary);
+}
+
+.spectra-root .obs-band-badge.is-in {
+  background: rgba(74, 222, 128, 0.15);
+  border-color: rgba(74, 222, 128, 0.46);
+  color: var(--emerald);
+}
+
+.spectra-root .obs-band-badge.is-out {
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+}
+
+/* Light Alabaster Glass Parity — Observatory & Redshift Simulator */
+[data-theme='light'] .spectra-root .obs-controls-strip {
+  background: rgba(252, 252, 249, 0.94);
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .spectra-root .obs-select {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.20);
+  color: #111318;
+}
+
+[data-theme='light'] .spectra-root .obs-select:hover {
+  border-color: rgba(17, 19, 24, 0.36);
+}
+
+[data-theme='light'] .spectra-root .obs-window-summary,
+[data-theme='light'] .spectra-root .obs-popover-window {
+  background: rgba(17, 19, 24, 0.055);
+  border-color: rgba(17, 19, 24, 0.15);
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-inband-count,
+[data-theme='light'] .spectra-root .obs-band-badge.is-in {
+  background: rgba(21, 128, 61, 0.12);
+  border-color: rgba(21, 128, 61, 0.42);
+  color: #14532d;
+}
+
+[data-theme='light'] .spectra-root .obs-inband-count.is-empty,
+[data-theme='light'] .spectra-root .obs-band-badge.is-out {
+  background: rgba(17, 19, 24, 0.055);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #4f5561;
+}
+
+[data-theme='light'] .spectra-root .detect-ion-rail {
+  background: rgba(255, 255, 253, 0.95);
+  border-color: rgba(17, 19, 24, 0.18);
+  box-shadow: 0 10px 24px rgba(15, 18, 26, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+[data-theme='light'] .spectra-root .detect-ion-rail-head {
+  background: rgba(244, 244, 238, 0.94);
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+  color: #3b404c;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-selected {
+  background: rgba(154, 101, 8, 0.12);
+  border-color: rgba(154, 101, 8, 0.44);
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-selected .obs-ion-name {
+  color: #5c3b00;
+}
+
+
+/* Compact 1024×700 Viewport Responsiveness for Wave 8 Controls */
+@media (max-width: 1180px) {
+  .spectra-root .obs-controls-strip {
+    padding: 5px 0 0;
+    gap: 5px 8px;
+    font-size: 12px;
+  }
+
+  .spectra-root .obs-controls-left,
+  .spectra-root .obs-controls-right {
+    gap: 5px 7px;
+  }
+
+  .spectra-root .obs-select {
+    height: 26px;
+    max-width: 165px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
+  .spectra-root .obs-redshift-range {
+    width: 84px !important;
+  }
+
+  .spectra-root .obs-redshift-val {
+    font-size: 12px;
+    min-width: 62px;
+  }
+
+  .spectra-root .obs-window-summary,
+  .spectra-root .obs-inband-count {
+    font-size: 11.5px;
+    padding: 2px 7px;
+  }
+}
+
+/* Light Alabaster Detectability Contrast & Badge Polish (>= 4.5:1 WCAG) */
+[data-theme='light'] .spectra-root .obs-ion-row {
+  color: #111318;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-out {
+  opacity: 1;
+  color: #3f4450;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-lam {
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-band-badge.is-out {
+  background: rgba(17, 19, 24, 0.065);
+  border-color: rgba(17, 19, 24, 0.20);
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-band-badge.is-in,
+[data-theme='light'] .spectra-root .obs-inband-count {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: rgba(21, 128, 61, 0.48);
+  color: #14532d;
+}
+
+[data-theme='light'] .spectra-root .obs-field-label {
+  color: #3b404c;
+}
+
+[data-theme='light'] .spectra-root .obs-redshift-val {
+  color: #6b4200;
+}
