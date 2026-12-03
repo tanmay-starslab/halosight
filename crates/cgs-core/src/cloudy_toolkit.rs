@@ -639,9 +639,9 @@ fn evaluate_studio_ions(
     for (idx, &ion) in STUDIO_IONS.iter().enumerate() {
         let ion_shift = match req.sed {
             CloudySedKind::AgnPowerLaw => {
-                // Harder EUV/soft-X-ray continuum shifts high ions to slightly lower effective n_H
-                // (higher effective U) in the photoionized regime.
-                let hardness = (-1.4 - alpha_ox).clamp(-0.6, 0.6);
+                // Harder EUV/soft-X-ray continuum (less negative alpha_ox, e.g. -0.8 vs -2.2)
+                // shifts high ions to lower effective n_H (higher effective U) in the PIE regime.
+                let hardness = (alpha_ox + 1.4).clamp(-0.6, 0.6);
                 match ion {
                     IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
                         -(0.35 + 0.35 * hardness) * pie_weight
@@ -1268,6 +1268,44 @@ mod tests {
         assert!(
             resp.cooling_curve.iter().all(|pt| pt.gamma_heat <= 1.0e-30),
             "CIE without CR/CMB must have zero photoheating across the grid"
+        );
+    }
+
+    #[test]
+    fn test_harder_agn_alpha_ox_boosts_high_ions_in_photoionized_regime() {
+        // Convention: alpha_ox = 0.3838 * log10[f_nu(2 keV)/f_nu(2500 A)] is negative;
+        // a harder (more X-ray-luminous) AGN has a LESS negative alpha_ox (e.g. -1.0 vs -1.9)
+        // and must boost high-IP photoionized ions (O VI, C IV).
+        let base = CloudyToolkitRequest {
+            sed: CloudySedKind::AgnPowerLaw,
+            redshift: 0.2,
+            log_nh: -3.5,
+            log_t_eval: 4.3,
+            log_u: Some(-1.5),
+            ..Default::default()
+        };
+        let hard_req = CloudyToolkitRequest {
+            agn_alpha_ox: -0.9,
+            ..base.clone()
+        };
+        let soft_req = CloudyToolkitRequest {
+            agn_alpha_ox: -2.0,
+            ..base
+        };
+        let hard = run_cloudy_toolkit(&hard_req);
+        let soft = run_cloudy_toolkit(&soft_req);
+        let find_frac = |resp: &CloudyToolkitResponse, name: &str| -> f64 {
+            resp.ions_at_eval
+                .iter()
+                .find(|i| i.label == name)
+                .map(|i| i.fraction)
+                .unwrap_or(0.0)
+        };
+        let ovi_hard = find_frac(&hard, "O VI");
+        let ovi_soft = find_frac(&soft, "O VI");
+        assert!(
+            ovi_hard > ovi_soft,
+            "Harder AGN (alpha_ox=-0.9) must yield higher O VI fraction than softer AGN (alpha_ox=-2.0): {ovi_hard:.4e} vs {ovi_soft:.4e}"
         );
     }
 }

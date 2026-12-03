@@ -142,7 +142,7 @@ const PRESET_DEFAULTS: Record<XspecPresetId, { label: string; instrument: XspecI
       pl_gamma: 2.35,
       pl_norm: 0.015,
       diskbb_tin_kev: 1.15,
-      diskbb_norm: 0.08,
+      diskbb_norm: 25.0,
     },
   },
   obscured_agn: {
@@ -676,7 +676,7 @@ export class XspecToolkitModal {
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-disknorm">diskbb norm</label>
-                  <input id="xspec-disknorm" type="number" min="0" max="50" step="any" value="0" />
+                  <input id="xspec-disknorm" type="number" min="0" max="100000" step="any" value="0" />
                 </div>
               </div>
               <div class="xspec-actions">
