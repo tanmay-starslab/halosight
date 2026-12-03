@@ -185,6 +185,7 @@ export function createAuthenticatedFetchEventSource(
 ): TerminalEventSourceLike {
   const listeners = new Map<string, Array<(ev: MessageEvent | Event) => void>>();
   const abortCtrl = new AbortController();
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let closed = false;
   let readyState = 0; // CONNECTING
 
@@ -229,6 +230,7 @@ export function createAuthenticatedFetchEventSource(
       }
       readyState = 1; // OPEN
       const reader = resp.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder();
       let buffer = '';
       let eventType = 'message';
@@ -248,37 +250,48 @@ export function createAuthenticatedFetchEventSource(
         emit(type, payload, id);
       };
 
-      while (!closed) {
-        const { done, value } = await reader.read();
-        if (done) {
-          if (buffer.length > 0) {
-            const trailing = buffer.replace(/\r$/, '');
-            if (trailing.startsWith('data:')) {
-              dataLines.push(trailing.slice(5).replace(/^ /, ''));
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) {
+            if (buffer.length > 0) {
+              const trailing = buffer.replace(/\r$/, '');
+              if (trailing.startsWith('data:')) {
+                dataLines.push(trailing.slice(5).replace(/^ /, ''));
+              }
+              buffer = '';
             }
-            buffer = '';
-          }
-          flushFrame();
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        let nlIdx = buffer.indexOf('\n');
-        while (nlIdx >= 0) {
-          const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
-          buffer = buffer.slice(nlIdx + 1);
-          if (rawLine === '') {
             flushFrame();
-          } else if (rawLine.startsWith(':')) {
-            // SSE comment / keepalive
-          } else {
-            const colon = rawLine.indexOf(':');
-            const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
-            const val = colon >= 0 ? rawLine.slice(colon + 1).replace(/^ /, '') : '';
-            if (field === 'event') eventType = val;
-            else if (field === 'data') dataLines.push(val);
-            else if (field === 'id') eventId = val;
+            break;
           }
-          nlIdx = buffer.indexOf('\n');
+          buffer += decoder.decode(value, { stream: true });
+          let nlIdx = buffer.indexOf('\n');
+          while (nlIdx >= 0) {
+            const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
+            buffer = buffer.slice(nlIdx + 1);
+            if (rawLine === '') {
+              flushFrame();
+            } else if (rawLine.startsWith(':')) {
+              // SSE comment / keepalive
+            } else {
+              const colon = rawLine.indexOf(':');
+              const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
+              const val = colon >= 0 ? rawLine.slice(colon + 1).replace(/^ /, '') : '';
+              if (field === 'event') eventType = val;
+              else if (field === 'data') dataLines.push(val);
+              else if (field === 'id') eventId = val;
+            }
+            nlIdx = buffer.indexOf('\n');
+          }
+        }
+      } finally {
+        if (activeReader === reader) {
+          activeReader = null;
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Stream may already be unlocked/errored
         }
       }
       if (!closed) {
@@ -313,6 +326,12 @@ export function createAuthenticatedFetchEventSource(
       closed = true;
       readyState = 2;
       abortCtrl.abort();
+      const reader = activeReader;
+      activeReader = null;
+      if (reader) {
+        void reader.cancel().catch(() => {});
+      }
+      listeners.clear();
     },
   };
 }
@@ -1042,7 +1061,14 @@ export class TerminalWorkbenchPanel {
 
   private connectSessionStream(sessionId: string): void {
     if (this.destroyed || !this.enabled || !this.eventSourceFactory) return;
-    if (this.streams.has(sessionId)) return;
+    const existing = this.streams.get(sessionId);
+    if (existing) {
+      if (existing.readyState === 2) {
+        this.disconnectSessionStream(sessionId);
+      } else {
+        return;
+      }
+    }
     const tab = this.tabs.get(sessionId);
     if (!tab) return;
 
@@ -1138,7 +1164,7 @@ export class TerminalWorkbenchPanel {
     });
 
     es.addEventListener('error', () => {
-      this.streamConnected.delete(sessionId);
+      this.disconnectSessionStream(sessionId);
       this.syncPolling();
     });
   }

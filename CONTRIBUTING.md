@@ -2,6 +2,8 @@
 
 Thank you for contributing to **HaloSight**. We welcome bug reports, astrophysics engine improvements, new simulation format adapters, UI accessibility refinements, and documentation fixes.
 
+**AI-Assisted Contributions Welcome:** Pull requests crafted with AI coding assistants (Claude, Antigravity, Codex, or any other tool) are warmly welcome alongside hand-written contributions. Our primary requirement is **scientific accuracy and reproducible verification** — physically sound calculations, honest provenance, and passing local checks (`make check`, unit tests, and visual QA where applicable).
+
 ---
 
 ## 1. Local Development Workflow

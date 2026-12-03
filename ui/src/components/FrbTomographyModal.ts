@@ -819,8 +819,25 @@ export class FrbTomographyModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private macquartAbortController: AbortController | null = null;
+  private haloAbortController: AbortController | null = null;
+  private exportAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.fetchSeqMacquart += 1;
+    this.fetchSeqHalo += 1;
+    this.macquartAbortController?.abort();
+    this.macquartAbortController = null;
+    this.haloAbortController?.abort();
+    this.haloAbortController = null;
+    this.exportAbortController?.abort();
+    this.exportAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -1294,7 +1311,11 @@ export class FrbTomographyModal {
   }
 
   private async fetchMacquart(): Promise<void> {
+    if (this.destroyed) return;
     this.dirtyMacquart = false;
+    this.macquartAbortController?.abort();
+    const controller = new AbortController();
+    this.macquartAbortController = controller;
     const seq = ++this.fetchSeqMacquart;
     this.setStatus('Solving Planck18 Macquart relation and 2D (f_IGM, f_CGM) posterior...');
     try {
@@ -1309,10 +1330,12 @@ export class FrbTomographyModal {
           n_z: 64,
           pdf_z: 0.5,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as MacquartAnalysisResult;
-      if (seq !== this.fetchSeqMacquart) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       this.macquartData = data;
       this.renderMacquartKpis();
       this.renderPartitionKpis();
@@ -1323,12 +1346,21 @@ export class FrbTomographyModal {
         `DM(z=1) = ${data.dm_cosmic_z1.toFixed(0)} pc cm⁻³`,
       );
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       this.setStatus(`FRB Macquart request error: ${String(err)}`);
+    } finally {
+      if (this.macquartAbortController === controller) {
+        this.macquartAbortController = null;
+      }
     }
   }
 
   private async fetchHaloProfile(): Promise<void> {
+    if (this.destroyed) return;
     this.dirtyHalo = false;
+    this.haloAbortController?.abort();
+    const controller = new AbortController();
+    this.haloAbortController = controller;
     const seq = ++this.fetchSeqHalo;
     this.setStatus('Ray-tracing free-electron CGM halo profiles across 5 feedback regimes...');
     try {
@@ -1342,10 +1374,12 @@ export class FrbTomographyModal {
           n_bins: 22,
           n_azimuth: 12,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as HaloProfileResult;
-      if (seq !== this.fetchSeqHalo) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       this.haloData = data;
       this.renderHaloKpisAndTable();
       this.redrawActiveTab();
@@ -1354,12 +1388,21 @@ export class FrbTomographyModal {
         `R₂₀₀c = ${data.r200c_kpc.toFixed(0)} kpc`,
       );
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       this.setStatus(`FRB halo profile request error: ${String(err)}`);
+    } finally {
+      if (this.haloAbortController === controller) {
+        this.haloAbortController = null;
+      }
     }
   }
 
   private async handleExport(kind: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
     uisfx.play('click');
+    this.exportAbortController?.abort();
+    const controller = new AbortController();
+    this.exportAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/frb/export`, {
         method: 'POST',
@@ -1370,9 +1413,12 @@ export class FrbTomographyModal {
           dm_host_rest: this.dmHostRest,
           surveys: this.surveyFilter === 'ALL' ? [] : [this.surveyFilter],
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as FrbExportResponse;
+      if (this.destroyed || controller.signal.aborted) return;
       this.bibtexCache = data.bibtex;
       if (kind === 'csv') {
         downloadTextFile(data.csv, 'halosight_frb_tomography_catalog.csv', 'text/csv;charset=utf-8');
@@ -1390,7 +1436,12 @@ export class FrbTomographyModal {
         }
       }
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       this.opts.onNotify?.('FRB export failed', String(err));
+    } finally {
+      if (this.exportAbortController === controller) {
+        this.exportAbortController = null;
+      }
     }
   }
 
@@ -2543,8 +2594,10 @@ export class FrbTomographyModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this.abortPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
