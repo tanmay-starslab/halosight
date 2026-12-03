@@ -1180,14 +1180,14 @@ export class Observatory2DInspector {
       const bh = 16;
       const bx = x + w - bw - 8;
       const by = y + (this.showWcsGrid ? 20 : 8);
-      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(15, 23, 42, 0.88)';
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
       ctx.beginPath();
       ctx.roundRect(bx, by, bw, bh, 4);
       ctx.fill();
       ctx.strokeStyle = blinkFrame === 0 ? '#38bdf8' : '#f5b841';
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+      ctx.fillStyle = isLight ? '#171717' : '#ececec';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(badgeLabel, bx + 6, by + bh * 0.5 + 0.5);
@@ -1240,7 +1240,7 @@ export class Observatory2DInspector {
       by = Math.max(mapRect.y + topReserve, cy - rOuterPx - boxH - 5);
     }
 
-    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(7, 10, 17, 0.86)';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
     ctx.beginPath();
     ctx.roundRect(bx, by, boxW, boxH, 4);
     ctx.fill();
@@ -1248,7 +1248,7 @@ export class Observatory2DInspector {
     ctx.lineWidth = 0.9;
     ctx.stroke();
 
-    ctx.fillStyle = isLight ? '#0f172a' : '#ecfdf5';
+    ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(label, bx + padX, by + boxH * 0.5 + 0.5);
@@ -1261,6 +1261,7 @@ export class Observatory2DInspector {
     map: Map2DDescriptor,
   ): void {
     const { x, y, w, h } = mapRect;
+    const isLight = store.get().theme === 'light';
     const halfKpc = Math.max(1e-3, map.halfExtentKpc);
     const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
     const wcs = this.resolveMapWcs(map);
@@ -1315,9 +1316,9 @@ export class Observatory2DInspector {
       const padX = 2.5;
       const bx = align === 'center' ? tx - m.width * 0.5 - padX : align === 'right' ? tx - m.width - padX : tx - padX;
       const by = base === 'top' ? ty : base === 'middle' ? ty - 5.5 : ty - 11;
-      ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
       ctx.fillRect(bx, by, m.width + padX * 2, 11);
-      ctx.fillStyle = '#f1f5f9';
+      ctx.fillStyle = isLight ? '#171717' : '#ececec';
       ctx.textAlign = align;
       ctx.textBaseline = base;
       ctx.fillText(txt, tx, ty);
@@ -1343,12 +1344,12 @@ export class Observatory2DInspector {
     const compX = x + w - 16;
     const compY = y + 30;
     const arm = 12;
-    ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
     ctx.beginPath();
     ctx.roundRect(compX - arm - 10, compY - arm - 10, arm + 18, arm + 18, 4);
     ctx.fill();
 
-    ctx.strokeStyle = '#f8fafc';
+    ctx.strokeStyle = isLight ? '#171717' : '#ececec';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
     // North (up)
@@ -1359,7 +1360,7 @@ export class Observatory2DInspector {
     ctx.lineTo(compX - arm, compY);
     ctx.stroke();
 
-    ctx.fillStyle = '#f5b841';
+    ctx.fillStyle = isLight ? '#855505' : '#f2cf80';
     ctx.font = `700 8.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
@@ -1368,52 +1369,54 @@ export class Observatory2DInspector {
     ctx.textBaseline = 'middle';
     ctx.fillText('E', compX - arm - 2, compY);
 
-    // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with existing bottom-left beam/scalebar)
+    // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with bottom-left kpc scalebar)
     const fovKpc = 2 * halfKpc;
     const targetKpc = fovKpc * 0.25;
     const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1e-3, targetKpc))));
     const normStep = targetKpc / mag;
     const niceStep = normStep >= 5 ? 5 * mag : normStep >= 2 ? 2 * mag : mag;
-    const barPx = Math.max(24, Math.min(w * 0.38, (niceStep / fovKpc) * w));
+    const maxWcsBoxW = Math.max(64, Math.floor(w * 0.42));
+    const barPx = Math.max(24, Math.min(maxWcsBoxW - 12, (niceStep / fovKpc) * w));
     const barArcsec = niceStep / Math.max(1e-6, kpcPerArcsec);
     const label = `${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc | ${formatAngularSpan(barArcsec)}`;
     const zTag = map.redshift > 1e-4 ? `z=${map.redshift.toFixed(2)}` : `D=${(map.distanceMpc ?? 20).toFixed(0)}Mpc`;
 
     ctx.font = `600 8.5px ${UI_MONO}`;
     const txtW = Math.max(barPx, ctx.measureText(label).width, ctx.measureText(zTag).width);
-    const boxW = txtW + 10;
+    const boxW = Math.min(maxWcsBoxW, txtW + 10);
     const boxH = 26;
     const bx = x + w - boxW - 6;
     const by = y + h - boxH - 6;
-    ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
     ctx.beginPath();
     ctx.roundRect(bx, by, boxW, boxH, 4);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(245, 184, 65, 0.45)';
+    ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.24)' : 'rgba(242, 207, 128, 0.45)';
     ctx.lineWidth = 0.8;
     ctx.stroke();
 
-    const barX0 = bx + boxW - 5 - barPx;
+    const clampedBarPx = Math.min(barPx, Math.max(18, boxW - 10));
+    const barX0 = bx + boxW - 5 - clampedBarPx;
     const barY = by + boxH - 5;
-    ctx.strokeStyle = '#f5b841';
+    ctx.strokeStyle = isLight ? '#855505' : '#f2cf80';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(barX0, barY);
-    ctx.lineTo(barX0 + barPx, barY);
+    ctx.lineTo(barX0 + clampedBarPx, barY);
     ctx.moveTo(barX0, barY - 2.5);
     ctx.lineTo(barX0, barY + 2.5);
-    ctx.moveTo(barX0 + barPx, barY - 2.5);
-    ctx.lineTo(barX0 + barPx, barY + 2.5);
+    ctx.moveTo(barX0 + clampedBarPx, barY - 2.5);
+    ctx.lineTo(barX0 + clampedBarPx, barY + 2.5);
     ctx.stroke();
 
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(label, bx + boxW - 5, barY - 3);
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(label, bx + boxW - 5, barY - 3, boxW - 10);
+    ctx.fillStyle = isLight ? '#4b4b4b' : '#b4b4b4';
     ctx.font = `500 7.5px ${UI_MONO}`;
     ctx.textBaseline = 'top';
-    ctx.fillText(`Planck18 ${zTag}`, bx + boxW - 5, by + 2);
+    ctx.fillText(`Planck18 ${zTag}`, bx + boxW - 5, by + 2, boxW - 10);
 
     ctx.restore();
   }
@@ -1435,7 +1438,7 @@ export class Observatory2DInspector {
       return [cx, cy];
     };
 
-    const haloColor = isLight ? 'rgba(255, 255, 255, 0.82)' : 'rgba(7, 10, 17, 0.78)';
+    const haloColor = isLight ? 'rgba(255, 255, 255, 0.82)' : 'rgba(23, 23, 23, 0.82)';
     const paletteDark = ['#38bdf8', '#f8fafc', '#fde047', '#fb923c', '#f472b6'];
     const paletteLight = ['#0369a1', '#0f172a', '#b45309', '#be123c', '#6d28d9'];
     const palette = isLight ? paletteLight : paletteDark;
@@ -1488,14 +1491,14 @@ export class Observatory2DInspector {
       const tw = ctx.measureText(txt).width;
       const bx = x + 6;
       const by = y + (this.showWcsGrid ? 18 : 6);
-      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(7, 10, 17, 0.82)';
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
       ctx.beginPath();
       ctx.roundRect(bx, by, tw + 12, 16, 4);
       ctx.fill();
-      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.25)' : 'rgba(248, 250, 252, 0.28)';
+      ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.24)' : 'rgba(255, 255, 255, 0.24)';
       ctx.lineWidth = 0.8;
       ctx.stroke();
-      ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+      ctx.fillStyle = isLight ? '#171717' : '#ececec';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(txt, bx + 6, by + 8.5);
@@ -1619,7 +1622,7 @@ export class Observatory2DInspector {
         ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45));
         ctx.stroke();
 
-        ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
+        ctx.fillStyle = 'rgba(23, 23, 23, 0.86)';
         ctx.fillRect(x1 + 3, y1 - 11, 20, 11);
         ctx.fillStyle = '#fef08a';
         ctx.font = `700 8.5px ${UI_MONO}`;
@@ -2171,9 +2174,9 @@ export class Observatory2DInspector {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = store.get().theme === 'light';
-    ctx.fillStyle = isLight ? '#faf9f5' : '#0b0e15';
+    ctx.fillStyle = isLight ? '#f9f9f9' : '#171717';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.10)' : 'rgba(255, 255, 255, 0.10)';
     ctx.lineWidth = 1;
     ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
 
@@ -2275,7 +2278,7 @@ export class Observatory2DInspector {
     }
 
     // Compact corner label + peak range
-    ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
+    ctx.fillStyle = isLight ? '#4b4b4b' : '#b4b4b4';
     ctx.font = `600 8.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
@@ -2382,13 +2385,13 @@ export class Observatory2DInspector {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = store.get().theme === 'light';
-    ctx.fillStyle = isLight ? '#faf9f5' : '#0b0e15';
+    ctx.fillStyle = isLight ? '#f9f9f9' : '#171717';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.10)' : 'rgba(255, 255, 255, 0.10)';
     ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
 
     if (!st || !st.histogram_64.length) {
-      ctx.fillStyle = isLight ? '#64748b' : '#64748b';
+      ctx.fillStyle = isLight ? '#4b4b4b' : '#b4b4b4';
       ctx.font = `500 9px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -2415,7 +2418,7 @@ export class Observatory2DInspector {
       ctx.fillRect(padX + i * bw, padT + ph - bh, Math.max(1.2, bw - 0.35), bh);
     }
 
-    ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
+    ctx.fillStyle = isLight ? '#4b4b4b' : '#b4b4b4';
     ctx.font = `600 8px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
@@ -2532,7 +2535,7 @@ export class Observatory2DInspector {
     const isCvd = st.colorblindSafe;
     const cmapName = isCvd ? 'cividis' : st.transfer.colormap || 'magma';
 
-    ctx.fillStyle = isLight ? '#ffffff' : '#0a0d14';
+    ctx.fillStyle = isLight ? '#ffffff' : '#171717';
     ctx.fillRect(0, 0, W, H);
 
     const padL = 52;
@@ -2694,9 +2697,9 @@ export class Observatory2DInspector {
     ctx.restore();
 
     // Legend badge
-    ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
     ctx.fillRect(padL + 6, padT + 5, 118, 15);
-    ctx.fillStyle = isCvd ? '#7ee8fa' : '#38bdf8';
+    ctx.fillStyle = isLight ? '#0f4c81' : (isCvd ? '#7ee8fa' : '#38bdf8');
     ctx.font = `600 8.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';

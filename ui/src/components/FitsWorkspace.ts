@@ -71,6 +71,142 @@ export interface FitsWorkspaceStatusSnapshot {
   pvSlitActive: boolean;
 }
 
+export interface FitsCanvasRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface FitsCanvasHudLayout {
+  compact: boolean;
+  mapRect: FitsCanvasRect;
+  provenanceRect: FitsCanvasRect;
+  colorbarBarRect: FitsCanvasRect;
+  colorbarGroupRect: FitsCanvasRect;
+  scalebarRect: FitsCanvasRect;
+}
+
+export interface PhysicalScalebarMetrics {
+  valueKpc: number;
+  label: string;
+  barPx: number;
+}
+
+/**
+ * Compute crisp, mutually non-overlapping canvas zones for the 2D map image,
+ * dedicated top-lane provenance badge, right-gutter quantitative colorbar,
+ * and bottom-left physical kpc scalebar across desktop (1280x720) and
+ * compact (900x600) viewports.
+ */
+export function computeFitsCanvasHudLayout(
+  cssW: number,
+  cssH: number,
+  aspect = 1,
+): FitsCanvasHudLayout {
+  const safeW = Math.max(200, Math.floor(cssW));
+  const safeH = Math.max(180, Math.floor(cssH));
+  const compact = safeW < 680 || safeH < 360;
+  const padL = compact ? 12 : 18;
+  const padR = compact ? 82 : 102;
+  const padT = compact ? 28 : 30;
+  const padB = compact ? 12 : 16;
+
+  const availW = Math.max(48, safeW - padL - padR);
+  const availH = Math.max(48, safeH - padT - padB);
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? Math.max(0.25, Math.min(4, aspect)) : 1;
+
+  let rw = availW;
+  let rh = rw / safeAspect;
+  if (rh > availH) {
+    rh = availH;
+    rw = rh * safeAspect;
+  }
+
+  const mapW = Math.max(32, Math.floor(rw));
+  const mapH = Math.max(32, Math.floor(rh));
+  const mapX = Math.max(padL, Math.floor(padL + (availW - mapW) * 0.5));
+  const mapY = Math.max(padT, Math.floor(padT + (availH - mapH) * 0.5));
+  const mapRect: FitsCanvasRect = { x: mapX, y: mapY, w: mapW, h: mapH };
+
+  const provH = compact ? 18 : 20;
+  const provGap = 5;
+  const provY = Math.max(4, mapY - provH - provGap);
+  const provW = Math.max(48, Math.min(mapW, compact ? 210 : 280));
+  const provenanceRect: FitsCanvasRect = {
+    x: mapX,
+    y: provY,
+    w: provW,
+    h: provH,
+  };
+
+  const cbGap = compact ? 10 : 14;
+  const cbW = compact ? 10 : 12;
+  const cbX = mapX + mapW + cbGap;
+  const colorbarBarRect: FitsCanvasRect = { x: cbX, y: mapY, w: cbW, h: mapH };
+  const colorbarGroupRect: FitsCanvasRect = {
+    x: cbX,
+    y: mapY,
+    w: Math.max(cbW + 32, Math.min(padR - cbGap - 4, safeW - cbX - 4)),
+    h: mapH,
+  };
+
+  const sbInset = compact ? 6 : 8;
+  const sbH = compact ? 22 : 24;
+  const sbW = Math.max(56, Math.min(compact ? 116 : 142, Math.floor(mapW * 0.44)));
+  const scalebarRect: FitsCanvasRect = {
+    x: mapX + sbInset,
+    y: Math.max(mapY + 4, mapY + mapH - sbH - sbInset),
+    w: sbW,
+    h: sbH,
+  };
+
+  return {
+    compact,
+    mapRect,
+    provenanceRect,
+    colorbarBarRect,
+    colorbarGroupRect,
+    scalebarRect,
+  };
+}
+
+/** Compute a clean 1-2-5 physical scalebar length and pixel span clamped to the scalebar box. */
+export function computeNicePhysicalScalebar(
+  halfExtentKpc: number,
+  mapWidthPx: number,
+  maxBarPx: number,
+): PhysicalScalebarMetrics | null {
+  if (!Number.isFinite(halfExtentKpc) || halfExtentKpc <= 0 || mapWidthPx <= 0 || maxBarPx < 16) {
+    return null;
+  }
+  const fovKpc = 2 * halfExtentKpc;
+  const targetFrac = Math.min(0.24, maxBarPx / Math.max(1, mapWidthPx));
+  const targetKpc = fovKpc * targetFrac;
+  const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, targetKpc))));
+  const norm = targetKpc / mag;
+  let niceKpc = norm >= 5 ? 5 * mag : norm >= 2 ? 2 * mag : mag;
+  let barPx = (niceKpc / fovKpc) * mapWidthPx;
+  if (barPx > maxBarPx) {
+    niceKpc = norm >= 5 ? 2 * mag : norm >= 2 ? mag : 0.5 * mag;
+    barPx = (niceKpc / fovKpc) * mapWidthPx;
+  }
+  barPx = Math.max(18, Math.min(maxBarPx, barPx));
+
+  let label: string;
+  if (niceKpc >= 1000) {
+    const mpc = niceKpc / 1000;
+    label = `${mpc >= 10 ? mpc.toFixed(0) : mpc.toFixed(1)} Mpc`;
+  } else if (niceKpc >= 1) {
+    label = `${niceKpc >= 10 ? niceKpc.toFixed(0) : Number(niceKpc.toFixed(1))} kpc`;
+  } else {
+    const pc = niceKpc * 1000;
+    label = `${pc >= 10 ? pc.toFixed(0) : pc.toFixed(1)} pc`;
+  }
+
+  return { valueKpc: niceKpc, label, barPx };
+}
+
 export interface FitsWorkspaceOptions {
   onOpenIfuViewer?: (initialPath?: string) => void;
   onNotify?: (message: string, sub?: string) => void;
@@ -118,8 +254,9 @@ function ensureFitsWorkspaceStyles(): void {
       justify-content: space-between;
       gap: 8px 12px;
       padding: 6px 12px;
-      background: var(--bg-surface);
+      background: var(--bg-surface, #212121);
       border-bottom: 1px solid var(--border-hairline);
+      box-shadow: none;
       flex-shrink: 0;
       flex-wrap: wrap;
     }
@@ -154,13 +291,12 @@ function ensureFitsWorkspaceStyles(): void {
       justify-content: flex-end;
     }
     .cgs-fits-select,
-    .cgs-fits-btn,
     .cgs-fits-sync-pill {
       height: 26px;
       padding: 0 9px;
-      border-radius: 5px;
+      border-radius: 6px;
       border: 1px solid var(--border-hairline);
-      background: var(--bg-canvas);
+      background: var(--bg-surface-2, #2a2a2a);
       color: var(--text-primary);
       font-family: inherit;
       font-size: 11.5px;
@@ -170,9 +306,38 @@ function ensureFitsWorkspaceStyles(): void {
       align-items: center;
       gap: 6px;
       white-space: nowrap;
+      box-shadow: none;
       transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
-    .cgs-fits-btn:hover,
+    .cgs-fits-btn {
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      box-shadow: none;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    [data-theme='light'] .cgs-fits-select,
+    [data-theme='light'] .cgs-fits-sync-pill {
+      background: var(--bg-surface, #ffffff);
+      border-color: var(--border-strong, rgba(0, 0, 0, 0.16));
+      color: var(--text-primary, #171717);
+    }
+    .cgs-fits-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+      color: var(--text-primary);
+    }
     .cgs-fits-select:hover,
     .cgs-fits-sync-pill:hover {
       background: var(--bg-hover);
@@ -181,7 +346,7 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-btn:focus-visible,
     .cgs-fits-select:focus-visible,
     .cgs-fits-sync-pill:focus-visible {
-      outline: 2px solid var(--accent, #38bdf8);
+      outline: 2px solid var(--focus-ring, rgba(220, 168, 67, 0.78));
       outline-offset: 1px;
     }
     .cgs-fits-sync-dot {
@@ -192,22 +357,20 @@ function ensureFitsWorkspaceStyles(): void {
       flex-shrink: 0;
     }
     .cgs-fits-sync-pill.is-synced {
-      border-color: rgba(34, 197, 94, 0.45);
-      background: rgba(34, 197, 94, 0.12);
+      border-color: rgba(74, 222, 128, 0.42);
+      background: rgba(74, 222, 128, 0.12);
       color: var(--text-primary);
     }
     .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
-      background: #22c55e;
-      box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.24);
+      background: #4ade80;
     }
     [data-theme='light'] .cgs-fits-sync-pill.is-synced {
-      border-color: rgba(21, 128, 61, 0.45);
-      background: rgba(21, 128, 61, 0.10);
-      color: #0f172a;
+      border-color: rgba(18, 110, 52, 0.42);
+      background: rgba(18, 110, 52, 0.10);
+      color: var(--text-primary, #171717);
     }
     [data-theme='light'] .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
-      background: #15803d;
-      box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.20);
+      background: #126e34;
     }
     .cgs-fits-sync-pill.is-loading .cgs-fits-sync-dot {
       background: #38bdf8;
@@ -230,13 +393,18 @@ function ensureFitsWorkspaceStyles(): void {
       gap: 6px;
       height: 26px;
       padding: 0 8px;
-      border-radius: 5px;
+      border-radius: 6px;
       border: 1px solid var(--border-hairline);
-      background: var(--bg-canvas);
+      background: var(--bg-surface-2, #2a2a2a);
       color: var(--text-secondary);
       font-size: 11px;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
+      box-shadow: none;
+    }
+    [data-theme='light'] .cgs-fits-slice-group {
+      background: var(--bg-card, #f4f4f4);
+      border-color: var(--border-subtle, rgba(0, 0, 0, 0.08));
     }
     .cgs-fits-slice-group[hidden] {
       display: none;
@@ -308,12 +476,13 @@ function ensureFitsWorkspaceStyles(): void {
       display: block;
       width: 100%;
       height: 100%;
-      border-radius: 6px;
+      border-radius: 8px;
       border: 1px solid var(--border-hairline);
-      background: #060911;
+      background: var(--canvas-bg, #171717);
+      box-shadow: none;
     }
     [data-theme='light'] .cgs-fits-canvas {
-      background: #0d1522;
+      background: var(--canvas-bg, #f4f4f4);
     }
     .cgs-fits-workspace.is-loading .cgs-fits-canvas {
       opacity: 0.72;
@@ -336,6 +505,25 @@ function ensureFitsWorkspaceStyles(): void {
       }
       .cgs-fits-body > .obs2d-drawer {
         margin: 0 8px 8px;
+      }
+    }
+    @media (max-width: 960px) {
+      .cgs-fits-header {
+        padding: 4px 8px;
+        gap: 4px 6px;
+      }
+      .cgs-fits-actions {
+        gap: 4px;
+      }
+      .cgs-fits-select,
+      .cgs-fits-btn,
+      .cgs-fits-sync-pill {
+        height: 23px;
+        padding: 0 6px;
+        font-size: 10.5px;
+      }
+      .cgs-fits-canvas-stage {
+        padding: 4px 6px;
       }
     }
   
@@ -1686,26 +1874,32 @@ export class FitsWorkspace {
     return this.currentMap;
   }
 
+  private getProvenanceBadgeText(desc: Map2DDescriptor): string {
+    const snap = this.syncCtrl?.getSnapshot();
+    if (!snap) return desc.volumeProvenance ?? '';
+    if (snap.dataSource === 'local-fits') {
+      return `FITS: ${snap.loadedFitsPath ?? 'local'}`;
+    }
+    if (snap.dataSource === 'volume-cube') {
+      return (
+        desc.volumeProvenance ??
+        formatVolume2DProvenance(
+          this.activeVolumeMeta?.dim ?? 256,
+          this.ytMode,
+          this.activeVolumeMeta?.source ?? 'hf-cloud',
+        )
+      );
+    }
+    if (snap.dataSource === 'live-backend') return 'Live Backend Projection';
+    if (snap.dataSource === 'backend-demo') return 'Backend Demo Projection';
+    return 'Procedural Projection';
+  }
+
   private updateHeaderMeta(): void {
     const desc = this.getDisplayMap();
     if (!desc) return;
-    const snap = this.syncCtrl.getSnapshot();
     this.titleEl.textContent = desc.label;
-    const sourceBadge =
-      snap.dataSource === 'local-fits'
-        ? `FITS: ${snap.loadedFitsPath ?? 'local'}`
-        : snap.dataSource === 'volume-cube'
-          ? (desc.volumeProvenance ??
-              formatVolume2DProvenance(
-                this.activeVolumeMeta?.dim ?? 256,
-                this.ytMode,
-                this.activeVolumeMeta?.source ?? 'hf-cloud',
-              ))
-          : snap.dataSource === 'live-backend'
-            ? 'Live Backend Projection'
-            : snap.dataSource === 'backend-demo'
-              ? 'Backend Demo Projection'
-              : 'Procedural Projection';
+    const sourceBadge = this.getProvenanceBadgeText(desc);
     const metaParts = [
       sourceBadge,
       `${desc.width} x ${desc.height}`,
@@ -1718,23 +1912,170 @@ export class FitsWorkspace {
   }
 
   private computeMapRect(w: number, h: number): { x: number; y: number; w: number; h: number } {
-    const pad = 20;
-    const availW = Math.max(32, w - pad * 2);
-    const availH = Math.max(32, h - pad * 2);
     const desc = this.getDisplayMap();
     const aspect = desc ? desc.width / Math.max(1, desc.height) : 1;
-    let rw = availW;
-    let rh = rw / aspect;
-    if (rh > availH) {
-      rh = availH;
-      rw = rh * aspect;
+    return computeFitsCanvasHudLayout(w, h, aspect).mapRect;
+  }
+
+  private drawCanvasProvenanceBadge(
+    ctx: CanvasRenderingContext2D,
+    layout: FitsCanvasHudLayout,
+    provenanceText: string,
+    isLight: boolean,
+  ): void {
+    if (!provenanceText || typeof ctx.fillText !== 'function' || typeof ctx.measureText !== 'function') return;
+    const { provenanceRect, compact } = layout;
+    ctx.save();
+    ctx.font = `600 ${compact ? 9.5 : 10}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const padX = compact ? 6 : 8;
+    const maxTextW = Math.max(24, provenanceRect.w - padX * 2);
+    let label = provenanceText;
+    if (ctx.measureText(label).width > maxTextW) {
+      while (label.length > 4 && ctx.measureText(`${label}...`).width > maxTextW) {
+        label = label.slice(0, -1);
+      }
+      label = `${label.trimEnd()}...`;
     }
-    return {
-      x: Math.floor((w - rw) * 0.5),
-      y: Math.floor((h - rh) * 0.5),
-      w: Math.max(16, Math.floor(rw)),
-      h: Math.max(16, Math.floor(rh)),
-    };
+    const measuredW = Math.min(provenanceRect.w, Math.ceil(ctx.measureText(label).width) + padX * 2);
+    const bx = provenanceRect.x;
+    const by = provenanceRect.y;
+    const bh = provenanceRect.h;
+
+    ctx.fillStyle = isLight ? '#ffffff' : '#212121';
+    ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.16)' : 'rgba(255, 255, 255, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(bx + 0.5, by + 0.5, measuredW - 1, bh - 1, 5);
+    } else {
+      ctx.rect(bx + 0.5, by + 0.5, measuredW - 1, bh - 1);
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isLight ? '#171717' : '#ececec';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + padX, by + bh * 0.5 + 0.5, maxTextW);
+    ctx.restore();
+  }
+
+  private drawCanvasColorbar(
+    ctx: CanvasRenderingContext2D,
+    layout: FitsCanvasHudLayout,
+    cmapName: string,
+    vLo: number,
+    vHi: number,
+    unit: string,
+    isLight: boolean,
+  ): void {
+    const { colorbarBarRect, colorbarGroupRect, compact } = layout;
+    const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
+    if (cbH < 24 || cbW < 6 || typeof ctx.fillText !== 'function') return;
+
+    const table = lut(cmapName);
+    ctx.save();
+    for (let i = 0; i < cbH; i++) {
+      const u = 1 - i / Math.max(1, cbH - 1);
+      const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+      ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
+      ctx.fillRect(cbX, cbY + i, cbW, 1);
+    }
+
+    ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.28)' : 'rgba(255, 255, 255, 0.24)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
+
+    const fmtTick = (v: number): string =>
+      Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
+        ? formatSciUnicode(v, 1)
+        : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+
+    const labelX = cbX + cbW + (compact ? 5 : 6);
+    const maxTickW = Math.max(24, colorbarGroupRect.x + colorbarGroupRect.w - labelX - (compact ? 2 : 16));
+    ctx.fillStyle = isLight ? '#171717' : '#e2e8f0';
+    ctx.font = `600 ${compact ? 9 : 10}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = 'left';
+
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmtTick(vHi), labelX, cbY, maxTickW);
+    if (cbH >= 64) {
+      ctx.textBaseline = 'middle';
+      ctx.fillText(fmtTick((vLo + vHi) * 0.5), labelX, cbY + cbH * 0.5, maxTickW);
+    }
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(fmtTick(vLo), labelX, cbY + cbH, maxTickW);
+
+    if (unit && !compact && cbH >= 90) {
+      const unitX = colorbarGroupRect.x + colorbarGroupRect.w - 6;
+      ctx.save();
+      ctx.fillStyle = isLight ? '#171717' : '#ececec';
+      ctx.font = '600 9.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      ctx.translate(unitX, cbY + cbH * 0.5);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(unit, 0, 0, cbH - 12);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  private drawCanvasScalebar(
+    ctx: CanvasRenderingContext2D,
+    layout: FitsCanvasHudLayout,
+    desc: Map2DDescriptor,
+    isLight: boolean,
+  ): void {
+    if (typeof ctx.fillText !== 'function' || typeof ctx.measureText !== 'function') return;
+    const { scalebarRect, mapRect, compact } = layout;
+    const metrics = computeNicePhysicalScalebar(
+      desc.halfExtentKpc,
+      mapRect.w,
+      Math.max(20, scalebarRect.w - 14),
+    );
+    if (!metrics) return;
+
+    ctx.save();
+    ctx.font = `600 ${compact ? 8.5 : 9.5}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const padX = 7;
+    const contentW = Math.max(metrics.barPx, ctx.measureText(metrics.label).width);
+    const boxW = Math.min(scalebarRect.w, Math.ceil(contentW) + padX * 2);
+    const boxH = scalebarRect.h;
+    const bx = scalebarRect.x;
+    const by = scalebarRect.y;
+
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(23, 23, 23, 0.88)';
+    ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.24)' : 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1, 5);
+    } else {
+      ctx.rect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    const clampedBarPx = Math.min(metrics.barPx, Math.max(16, boxW - padX * 2));
+    const barX0 = bx + padX;
+    const barY = by + boxH - 5.5;
+    ctx.strokeStyle = isLight ? '#171717' : '#f2cf80';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(barX0, barY);
+    ctx.lineTo(barX0 + clampedBarPx, barY);
+    ctx.moveTo(barX0, barY - 2.5);
+    ctx.lineTo(barX0, barY + 2.5);
+    ctx.moveTo(barX0 + clampedBarPx, barY - 2.5);
+    ctx.lineTo(barX0 + clampedBarPx, barY + 2.5);
+    ctx.stroke();
+
+    ctx.fillStyle = isLight ? '#171717' : '#ececec';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(metrics.label, barX0, barY - 3, boxW - padX * 2);
+    ctx.restore();
   }
 
   private drawSightlineOverlay(
@@ -1855,10 +2196,13 @@ export class FitsWorkspace {
     if (tx + boxW > mapRect.x + mapRect.w - 6) tx = rx - boxW - 12;
     if (tx < mapRect.x + 6) tx = mapRect.x + 6;
     if (ty < mapRect.y + 6) ty = proj.inBounds ? ry + 10 : mapRect.y + 8;
-    if (ty + boxH > mapRect.y + mapRect.h - 6) ty = mapRect.y + mapRect.h - boxH - 6;
+    const bottomReserve = tx < mapRect.x + mapRect.w * 0.52 ? 36 : 6;
+    if (ty + boxH > mapRect.y + mapRect.h - bottomReserve) {
+      ty = Math.max(mapRect.y + 6, mapRect.y + mapRect.h - boxH - bottomReserve);
+    }
 
     const isLight = st.theme === 'light';
-    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(6, 11, 20, 0.82)';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.88)';
     ctx.strokeStyle = isLight ? 'rgba(3, 105, 161, 0.72)' : 'rgba(56, 189, 248, 0.65)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -1866,7 +2210,7 @@ export class FitsWorkspace {
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = isLight ? '#0f172a' : '#e0f2fe';
+    ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(tag, tx + padX, ty + boxH * 0.5);
@@ -1895,9 +2239,10 @@ export class FitsWorkspace {
       ctx.fillStyle = isLight ? '#f4f5f7' : '#060911';
       ctx.fillRect(0, 0, cssW, cssH);
 
-      const mapRect = this.computeMapRect(cssW, cssH);
       const { width, height, values } = desc;
       if (!isValidImageDataDimensions(width, height)) return;
+      const hudLayout = computeFitsCanvasHudLayout(cssW, cssH, width / Math.max(1, height));
+      const mapRect = hudLayout.mapRect;
 
       const cmapName = st.colorblindSafe
         ? 'cividis'
@@ -1990,6 +2335,12 @@ export class FitsWorkspace {
 
       this.drawSightlineOverlay(ctx, mapRect);
       this.inspector.drawMapOverlays(ctx, mapRect, desc);
+
+      const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
+      const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
+      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight);
+      this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
+      this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight);
     } finally {
       ctx.restore();
     }
