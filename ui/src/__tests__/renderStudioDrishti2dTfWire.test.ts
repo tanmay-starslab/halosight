@@ -571,4 +571,148 @@ describe('Wave 93A Drishti 2D Transfer Function Render Studio Integration', () =
       env.cleanup();
     }
   });
+
+  it('preserves pending 2D transfer function across applyRenderStudio before iframe ready and across iframe reloads', () => {
+    const env = installFakeBrowserEnv();
+    const prevAutoOrbit = store.get().autoOrbit;
+    const prevLayers = { ...store.get().layers };
+    try {
+      const viewport = new Viewport3D();
+      const iframe = viewport.el.querySelector('iframe') as unknown as FakeElement | null;
+      assert.ok(iframe && iframe.contentWindow, 'Viewport3D must mount an iframe');
+
+      const panel = new RenderStudioPanel(viewport, { storage: null });
+
+      // Select preset BEFORE iframe ready: triggers both applyRenderStudio and applyStudioTransferFunction2D
+      panel.applyTransferFunction2DPreset('filament-shock-boundaries');
+      // Also simulate an extra applyRenderStudio call before ready (e.g. slider nudge)
+      viewport.applyRenderStudio(panel.getState());
+      assert.equal(
+        env.postedMessages.some((m) => m.type === 'cgs:set-transfer-function-2d'),
+        false,
+        'pre-ready messages must remain buffered',
+      );
+
+      // Signal first iframe ready -> must replay cgs:set-transfer-function-2d with LUT
+      env.dispatchWindowMessage({ type: 'cgs-unified3d-ready', loadId: 1 }, iframe.contentWindow);
+      const firstReplay = env.postedMessages.find((m) => m.type === 'cgs:set-transfer-function-2d');
+      assert.ok(firstReplay, 'first ready must replay buffered 2D TF payload');
+      assert.equal(firstReplay.enabled, true);
+      assert.equal(firstReplay.presetId, 'filament-shock-boundaries');
+      assert.ok(
+        (firstReplay.lut as { rgba: Uint8Array }).rgba.length ===
+          DEFAULT_TF2D_VALUE_BINS * DEFAULT_TF2D_GRADIENT_BINS * 4,
+      );
+
+      // Signal subsequent iframe ready (same active load / re-sync) -> active 2D TF preset must replay again
+      env.postedMessages.length = 0;
+      env.dispatchWindowMessage({ type: 'cgs-unified3d-ready', loadId: 1 }, iframe.contentWindow);
+      const reloadReplay = env.postedMessages.find((m) => m.type === 'cgs:set-transfer-function-2d');
+      assert.ok(reloadReplay, 'subsequent ready (reload/object switch) must replay active 2D TF preset');
+      assert.equal(reloadReplay.enabled, true);
+      assert.equal(reloadReplay.presetId, 'filament-shock-boundaries');
+
+      panel.dispose();
+      viewport.dispose();
+    } finally {
+      store.patch({ autoOrbit: prevAutoOrbit, layers: prevLayers });
+      env.cleanup();
+    }
+  });
+
+  it('implements and exports setTransferFunction2D in CGM viewer3d.js and renderStudioCompat.js (ICM/IGM/ISM)', async () => {
+    const cgmSrc = readFileSync(resolve(process.cwd(), '../portals/cgm/js/viewer3d.js'), 'utf8');
+    assert.ok(
+      cgmSrc.includes('function setTransferFunction2D('),
+      'portals/cgm/js/viewer3d.js must define setTransferFunction2D',
+    );
+    assert.ok(
+      cgmSrc.includes('setClipPlanes, setTransferFunction2D,'),
+      'portals/cgm/js/viewer3d.js must export setTransferFunction2D on viewer',
+    );
+
+    const compatMod = await import(
+      resolve(process.cwd(), '../portals/cgm/js/renderStudioCompat.js')
+    );
+    const tfData = new Uint8Array(DEFAULT_TF2D_VALUE_BINS * DEFAULT_TF2D_GRADIENT_BINS * 4);
+    const fakeTfTex = { image: { data: tfData }, needsUpdate: false };
+    const fakeU = {
+      uTF: { value: fakeTfTex },
+      uTFOn: { value: 0 },
+      uTF2D: { value: 0 },
+      uTFWin: { value: { x: 0, y: 1, set(a: number, b: number) { this.x = a; this.y = b; } } },
+      uWin: { value: { x: -4.2, y: 0.4 } },
+      uGradMax: { value: 0.5 },
+      uShade: { value: 0 },
+      uTFW: { value: 1 },
+      uGamma: { value: 0.5 },
+      uClipMin: { value: { set() {} } },
+      uClipMax: { value: { set() {} } },
+    };
+    let renderCalls = 0;
+    const parity = compatMod.attachRenderStudioParity({
+      T: {
+        Vector3: class { constructor(public x = 0, public y = 0, public z = 0) {} set() {} crossVectors() {} lengthSq() { return 0; } normalize() {} },
+        Vector2: class { constructor(public x = 0, public y = 0) {} set() {} },
+        LinearFilter: 1,
+        ClampToEdgeWrapping: 1,
+        RGBAFormat: 1,
+        UnsignedByteType: 1,
+      },
+      RM: { tfTex: fakeTfTex },
+      U: fakeU,
+      layer: {},
+      STAR_DEFAULT: { mu0: 21 },
+      CMAPS: ['inferno'],
+      lut: () => new Uint8Array(256 * 4),
+      setTransfer: () => {},
+      baseSetStars: () => ({}),
+      setGuides: () => {},
+      setLines: () => {},
+      setProjectionMode: () => {},
+      setFov: () => {},
+      setOrbit: () => {},
+      getFullOrbit: () => false,
+      getOrbitDeg: () => 0,
+      setOrbitDeg: () => {},
+      getMode: () => 'volume',
+      render: () => { renderCalls += 1; },
+    });
+
+    assert.equal(typeof parity.setTransferFunction2D, 'function');
+
+    const { applyTransferFunction2DPresetToState } = await import('../lib/transferFunction2d');
+    const applied = applyTransferFunction2DPresetToState({}, 'filament-shock-boundaries');
+    const res = parity.setTransferFunction2D({
+      enabled: true,
+      presetId: 'filament-shock-boundaries',
+      config: applied.config,
+      lut: applied.lut,
+    });
+    assert.equal(res.enabled, true);
+    assert.equal(res.presetId, 'filament-shock-boundaries');
+    assert.equal(fakeTfTex.needsUpdate, true);
+    assert.equal(fakeU.uTFOn.value, 1);
+    assert.equal(fakeU.uTF2D.value, 1);
+    assert.equal(fakeU.uTFWin.value.x, -4.2);
+    assert.equal(fakeU.uTFWin.value.y, 0.4);
+    assert.ok(fakeU.uGradMax.value > 0 && fakeU.uGradMax.value < 0.5);
+    assert.ok(fakeU.uShade.value > 0);
+    assert.equal(fakeU.uTFW.value, 0);
+    assert.equal(fakeU.uGamma.value, 0);
+    assert.ok(renderCalls >= 1);
+
+    // Subsequent applyRenderStudio must not clear active 2D TF uniforms
+    parity.applyRenderStudio({ volume: { isoEnabled: false } });
+    assert.equal(fakeU.uTFOn.value, 1);
+    assert.equal(fakeU.uTF2D.value, 1);
+    assert.ok(fakeU.uShade.value > 0);
+
+    // Disabling 2D TF resets uniforms cleanly
+    const offRes = parity.setTransferFunction2D({ enabled: false, presetId: null, config: null, lut: null });
+    assert.equal(offRes.enabled, false);
+    assert.equal(fakeU.uTFOn.value, 0);
+    assert.equal(fakeU.uTF2D.value, 0);
+    assert.equal(fakeU.uShade.value, 0);
+  });
 });

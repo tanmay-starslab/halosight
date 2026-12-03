@@ -1568,7 +1568,33 @@ export class Viewport3D {
     this.pendingRenderStudio = nextState;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
-    this.pendingTransferFunction2D = null;
+    const tf2dPreset = nextState.volume.transferFunction2dPreset;
+    if (tf2dPreset) {
+      if (
+        !this.pendingTransferFunction2D ||
+        !this.pendingTransferFunction2D.enabled ||
+        this.pendingTransferFunction2D.presetId !== tf2dPreset ||
+        !this.pendingTransferFunction2D.lut
+      ) {
+        const applied = applyTransferFunction2DPresetToState(
+          nextState as unknown as Record<string, unknown>,
+          tf2dPreset,
+        );
+        this.pendingTransferFunction2D = {
+          enabled: true,
+          presetId: tf2dPreset,
+          config: applied.config,
+          lut: applied.lut,
+        };
+      }
+    } else if (this.pendingTransferFunction2D?.enabled) {
+      this.pendingTransferFunction2D = {
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      };
+    }
     if (
       st.layers.virialShell !== nextState.overlays.showVirialSphere ||
       st.layers.sightline !== nextState.overlays.showSightlines

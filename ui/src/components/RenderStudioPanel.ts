@@ -1644,8 +1644,8 @@ export class RenderStudioPanel {
       this.activeTf2dConfig = null;
       this.activeTf2dLut = null;
       this.syncTf2dDom();
-      this.emitTransferFunction2D();
       this.emitRenderStudio();
+      this.emitTransferFunction2D();
       return null;
     }
     if (!isTransferFunction2DPresetId(presetId)) {
@@ -1660,8 +1660,8 @@ export class RenderStudioPanel {
     this.activeTf2dConfig = applied.config;
     this.activeTf2dLut = applied.lut;
     this.syncTf2dDom();
-    this.emitTransferFunction2D();
     this.emitRenderStudio();
+    this.emitTransferFunction2D();
     return applied.lut;
   }
 
