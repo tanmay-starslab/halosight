@@ -164,29 +164,33 @@ a:active > .hs-glass-icon,
 [data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-base,
 [data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-sheen,
 [data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-rim,
-[data-icon-style='monochrome-integrated'] .hs-glass-icon > rect[x='0'][y='0'],
+[data-icon-style='monochrome-integrated'] .hs-glass-icon rect[x='0'][y='0'],
+[data-icon-style='monochrome-integrated'] .hs-glass-icon circle[fill*='-glow'],
 [data-icon-style='monochrome-integrated'] .hs-lab-glass-icon .hs-glass-base,
 [data-icon-style='monochrome-integrated'] .hs-lab-glass-icon .hs-glass-sheen,
 [data-icon-style='monochrome-integrated'] .hs-lab-glass-icon .hs-glass-rim,
-[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon > rect[width='44'][height='44'],
-[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon > rect[width='46'][height='46'],
+[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon rect[x='0'][y='0'],
+[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon rect[fill*='-glow'],
 [data-icon-style='monochrome-integrated'] .hs-tk-glass-svg .hs-glass-base,
 [data-icon-style='monochrome-integrated'] .hs-tk-glass-svg .hs-glass-sheen,
 [data-icon-style='monochrome-integrated'] .hs-tk-glass-svg .hs-glass-rim,
-[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg > rect[x='0'][y='0'],
+[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg rect[x='0'][y='0'],
+[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg rect[fill*='-glow'],
+[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg ellipse[fill*='-bounce'],
 .settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-base,
 .settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-sheen,
 .settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon .hs-glass-rim,
-.settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon > rect[x='0'][y='0'] {
+.settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon rect[x='0'][y='0'],
+.settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon circle[fill*='-glow'] {
   opacity: 0;
   fill: none;
   stroke: none;
 }
 
-[data-icon-style='monochrome-integrated'] .hs-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0'])),
-[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon),
-[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon),
-.settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0'])) {
+[data-icon-style='monochrome-integrated'] .hs-glass-icon :is(path:not(.hs-glass-sheen), circle:not([fill*='-glow']), ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow'])),
+[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow'])),
+[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is(path:not(.hs-glass-sheen), circle, ellipse:not([fill*='-bounce']), line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow'])),
+.settings-icon-style-preview[data-icon-style='monochrome-integrated'] .hs-glass-icon :is(path:not(.hs-glass-sheen), circle:not([fill*='-glow']), ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow'])) {
   stroke: currentColor;
   stroke-width: 1.6px;
   stroke-linecap: round;

@@ -74,7 +74,7 @@ describe('Wave-83A Calm Graphite Surfaces, Quiet Chrome & Surface-Integrated Def
     assert.equal(getVarValue(darkThemeBlock, '--border-hairline'), 'rgba(255, 255, 255, 0.08)');
     assert.equal(getVarValue(darkThemeBlock, '--text-primary'), '#ececec');
     assert.equal(getVarValue(darkThemeBlock, '--text-secondary'), '#b4b4b4');
-    assert.equal(getVarValue(darkThemeBlock, '--text-muted'), '#8e8e8e');
+    assert.equal(getVarValue(darkThemeBlock, '--text-muted'), '#9a9a9a');
 
     for (const surfaceVar of [
       '--bg-rail',
@@ -123,17 +123,9 @@ describe('Wave-83A Calm Graphite Surfaces, Quiet Chrome & Surface-Integrated Def
       assert.ok(pRatio >= 4.5, `Dark --text-primary on ${bgName} must be >= 4.5:1, got ${pRatio.toFixed(2)}:1`);
       const sRatio = contrastRatio(darkSecondary, bg);
       assert.ok(sRatio >= 4.5, `Dark --text-secondary on ${bgName} must be >= 4.5:1, got ${sRatio.toFixed(2)}:1`);
+      const mRatio = contrastRatio(darkMuted, bg);
+      assert.ok(mRatio >= 4.5, `Dark --text-muted on ${bgName} must be >= 4.5:1, got ${mRatio.toFixed(2)}:1`);
     }
-    const darkMutedCanvasRatio = contrastRatio(darkMuted, darkCanvas);
-    assert.ok(
-      darkMutedCanvasRatio >= 4.5,
-      `Dark --text-muted on --bg-canvas must be >= 4.5:1, got ${darkMutedCanvasRatio.toFixed(2)}:1`,
-    );
-    const darkMutedRailRatio = contrastRatio(darkMuted, darkRail);
-    assert.ok(
-      darkMutedRailRatio >= 4.5,
-      `Dark --text-muted on --bg-rail must be >= 4.5:1, got ${darkMutedRailRatio.toFixed(2)}:1`,
-    );
 
     const lightRail = parseHexRgb(getVarValue(lightThemeBlock, '--bg-rail'));
     const lightCanvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
@@ -202,6 +194,26 @@ describe('Wave-83A Calm Graphite Surfaces, Quiet Chrome & Surface-Integrated Def
     assert.ok(
       glassIconsCss.includes("[data-icon-style='monochrome-integrated']"),
       'glass-icons.css must define [data-icon-style="monochrome-integrated"]',
+    );
+    assert.ok(
+      glassIconsCss.includes(
+        "[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon :is(path:not(.hs-glass-sheen), circle, ellipse, line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow']))",
+      ),
+      'glass-icons.css must convert foreground rect artwork in lab icons to monochrome hairlines',
+    );
+    assert.ok(
+      glassIconsCss.includes(
+        "[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg :is(path:not(.hs-glass-sheen), circle, ellipse:not([fill*='-bounce']), line, polyline, polygon, rect:not(.hs-glass-base):not(.hs-glass-rim):not([x='0'][y='0']):not([fill*='-glow']))",
+      ),
+      'glass-icons.css must convert foreground rect artwork in toolkit icons to monochrome hairlines',
+    );
+    assert.ok(
+      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-lab-glass-icon rect[fill*='-glow']"),
+      'glass-icons.css must hide nested glow rectangles in lab icons under monochrome-integrated',
+    );
+    assert.ok(
+      glassIconsCss.includes("[data-icon-style='monochrome-integrated'] .hs-tk-glass-svg ellipse[fill*='-bounce']"),
+      'glass-icons.css must hide bounce glow ellipses in toolkit icons under monochrome-integrated',
     );
     assert.match(glassIconsCss, /stroke:\s*currentColor;/);
     assert.match(glassIconsCss, /stroke-width:\s*1\.6px;/);
