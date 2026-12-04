@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shell in the Terminal workbench:** a real pseudo-terminal (`portable-pty` on the server, xterm.js in the UI) at `GET /api/terminal/pty`, behind the same opt-in, loopback and token gates as the command workbench.
+- **Install from Settings > Backends:** `POST /api/backends/install` runs `pip install --require-virtualenv --isolated` for a catalog package in the server's venv and streams pip's output.
+
 ### Changed
 
 - Re-opening a native HDF5 snapshot with the same file, selection and bridge reuses the cached bridge output (`<cache_dir>/snapcache`, own LRU budget `CGS_SNAP_CACHE_MAX_MB`, default 8192, `0` disables). It does not rerun the Python bridge: a 1.18M-cell TNG50 cutout re-opens in 2.4-4 s instead of 19 s. Any change to a shard's size or mtime, or to the bridge code, misses the cache. Output larger than the whole budget is not cached.
