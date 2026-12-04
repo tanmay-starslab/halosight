@@ -48,7 +48,20 @@ pub async fn morphology_analysis_handler(
     State(state): State<AppState>,
     Json(req): Json<MorphologyAnalysisRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    let mut loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    // Same test as `analyze_optical_morphology`: the "active" preset images the loaded stars.
+    let uses_snapshot = req
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|p| p.eq_ignore_ascii_case("active"));
+    if let (true, Some(l)) = (uses_snapshot, loaded.take()) {
+        match crate::star_hsml::ensure(&state, l).await {
+            Ok(l) => loaded = Some(l),
+            Err(resp) => return *resp,
+        }
+    }
     let catalog_arc = state.catalog_store.clone();
     let view = OpticalView::from_str_loose(req.view.as_deref());
     let preset = req.preset;
