@@ -283,7 +283,7 @@ fn detect_local_cloudy_bridge_uncached() -> CloudyExternalBridgeStatus {
         Some(path) => CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some(path.to_string_lossy().into_owned()),
-            engine_mode: "Native Rust + Local CLOUDY Bridge".to_string(),
+            engine_mode: "Native Rust, CLOUDY detected".to_string(),
             install_hint: "Local CLOUDY binary detected; export halosight_cloudy.in + run_cloudy.sh for full 1D radiative transfer.".to_string(),
         },
         None => CloudyExternalBridgeStatus {

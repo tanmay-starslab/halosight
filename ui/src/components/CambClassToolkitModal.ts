@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type CambClassPresetId =
   | 'planck18_lcdm'
   | 'desi_dr1_w0wa'
@@ -1013,11 +1014,11 @@ export class CambClassToolkitModal {
       const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
       if (pill) {
         if (data.camb_available && data.classy_available) {
-          pill.textContent = `Native Rust + CAMB ${data.camb_version ?? ''} / CLASS ${data.classy_version ?? ''}`.trim();
+          setDetectedOnlyBadge(pill, `CAMB ${data.camb_version ?? ''}, CLASS ${data.classy_version ?? ''}`);
         } else if (data.camb_available) {
-          pill.textContent = `Native Rust + CAMB ${data.camb_version ?? ''}`.trim();
+          setDetectedOnlyBadge(pill, `CAMB ${data.camb_version ?? ''}`);
         } else if (data.classy_available) {
-          pill.textContent = `Native Rust + CLASS ${data.classy_version ?? ''}`.trim();
+          setDetectedOnlyBadge(pill, `CLASS ${data.classy_version ?? ''}`);
         } else {
           pill.textContent = 'Native Rust Boltzmann Solver';
         }

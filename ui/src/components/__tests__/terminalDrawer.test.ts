@@ -99,7 +99,8 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
     const palette = readSrc('components/CommandPalette.ts');
     const hub = readSrc('data/labsHubCatalog.ts');
 
-    assert.ok(main.includes("e.code === 'Backquote'"), 'main.ts must wire Ctrl+` shortcut');
+    assert.ok(main.includes("case 'terminal':"), 'main.ts must wire Ctrl+` shortcut');
+    assert.ok(readSrc('lib/shortcutKeys.ts').includes("e.code === 'Backquote'"), 'Ctrl+` must match the physical key');
     assert.ok(main.includes('toggleTerminalDrawer'), 'main.ts must define toggleTerminalDrawer');
     assert.ok(palette.includes("'Local Terminal'"), 'CommandPalette must expose Local Terminal');
     assert.ok(hub.includes("title: 'Local Terminal'"), 'LabsHubModal must expose Local Terminal');

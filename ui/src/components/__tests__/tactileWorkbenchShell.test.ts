@@ -181,9 +181,23 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.ok(!/[\u00b7\u2022]/.test(statusBarSrc), 'StatusBar must contain zero dot separators');
   });
 
-  it('loads Plus Jakarta Sans + JetBrains Mono and defines tactile tokens, sliding tab indicator, and reduced-motion rules', () => {
-    assert.match(indexHtml, /Plus\+Jakarta\+Sans/);
-    assert.match(indexHtml, /JetBrains\+Mono/);
+  it('self-hosts Plus Jakarta Sans + JetBrains Mono and defines tactile tokens, sliding tab indicator, and reduced-motion rules', () => {
+    // No request to Google on launch (privacy, offline first paint): the faces ship as woff2 next to the UI.
+    assert.doesNotMatch(indexHtml, /fonts\.(googleapis|gstatic)\.com/);
+    const fontsCss = readUi('src/styles/fonts.css');
+    assert.match(readUi('src/main.ts'), /^import '\.\/styles\/fonts\.css';/m);
+    assert.doesNotMatch(fontsCss, /https?:\/\//);
+    for (const family of ['Plus Jakarta Sans', 'JetBrains Mono']) {
+      assert.match(fontsCss, new RegExp(`font-family: '${family}';`));
+    }
+    const fontUrls = [...fontsCss.matchAll(/url\('\.\.\/assets\/fonts\/([\w-]+\.woff2)'\)/g)].map((m) => m[1]);
+    assert.ok(fontUrls.length >= 4, 'fonts.css references the self-hosted woff2 files');
+    for (const file of fontUrls) {
+      const head = readFileSync(resolve(uiRoot, 'src/assets/fonts', file), 'utf8').slice(0, 4);
+      assert.equal(head, 'wOF2', `${file} is a woff2 file`);
+    }
+    assert.match(readUi('src/assets/fonts/OFL.txt'), /Plus Jakarta Sans Project Authors[\s\S]*SIL OPEN FONT LICENSE/);
+    assert.match(readUi('src/assets/fonts/OFL.txt'), /JetBrains Mono Project Authors/);
 
     const darkBlock = extractRuleBody(studioCss, ":root,\n[data-theme='dark']");
     const lightBlock = extractRuleBody(studioCss, "[data-theme='light']");
@@ -251,7 +265,7 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     );
   });
 
-  it('wires StatusBar 2D map state, spectra velocityFrame, ref-counted telemetry, and Tauri font CSP cleanly', () => {
+  it('wires StatusBar 2D map state, spectra velocityFrame, ref-counted telemetry, and a Tauri CSP without Google font hosts', () => {
     const mainSrc = readUi('src/main.ts');
     const fitsSrc = readUi('src/components/FitsWorkspace.ts');
     const viewportSrc = readUi('src/components/Viewport3D.ts');
@@ -277,8 +291,7 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.match(mainSrc, /viewport\.setTelemetrySubscribed\(true,\s*'status-bar'\)/);
     assert.match(mainSrc, /viewport\.setTelemetrySubscribed\(visible,\s*'perf-hud'\)/);
 
-    // P2: Desktop CSP allows Google Fonts stylesheet + font files
-    assert.match(tauriConf, /style-src[^"]*https:\/\/fonts\.googleapis\.com/);
-    assert.match(tauriConf, /font-src[^"]*https:\/\/fonts\.gstatic\.com/);
+    // Desktop CSP no longer admits Google Fonts: the faces are self-hosted (src/styles/fonts.css)
+    assert.doesNotMatch(tauriConf, /fonts\.(googleapis|gstatic)\.com/);
   });
 });
