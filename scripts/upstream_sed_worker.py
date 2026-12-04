@@ -1260,7 +1260,9 @@ def run_msaexp_upstream(
     grating_hdr = "/".join(MSAEXP_GRATINGS[gkey])
     note = (
         f"Executed upstream msaexp {engine_version} spectrum.fit_redshift on a temporary "
-        f"{grating_hdr} SPEC1D file over z = {z_lo:g}..{z_hi:g}."
+        f"{grating_hdr} SPEC1D file over z = {z_lo:g}..{z_hi:g}: {len(clean_pts)} pixels, "
+        f"{n_par} fitted coefficients (msaexp defaults to 41 continuum splines for PRISM and 23 "
+        f"for gratings, sized for native NIRSpec sampling)."
     )
     if inferred:
         note += f" Disperser {grating_hdr} inferred from the pixel sampling and coverage."
