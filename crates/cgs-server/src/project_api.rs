@@ -249,7 +249,7 @@ mod tests {
 
         // 4. POST /api/project/export-citation (markdown + bibtex)
         for (fmt, expected_ext, marker) in [
-            ("markdown", ".md", "# Cosmic Gas Studio Reproducibility Card"),
+            ("markdown", ".md", "# HaloSight Reproducibility Card"),
             ("bibtex", ".bib", "@software{HaloSight_v"),
         ] {
             let body = serde_json::json!({

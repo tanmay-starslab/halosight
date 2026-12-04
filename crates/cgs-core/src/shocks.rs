@@ -853,7 +853,7 @@ fn empty_shock_result(
 
 fn format_shocks_csv(r: &ShockAnalysisResult) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str("# Cosmic Gas Studio - 3D Rankine-Hugoniot Shock Finder (Kang+07 Dissipation)\n");
+    out.push_str("# HaloSight - 3D Rankine-Hugoniot Shock Finder (Kang+07 Dissipation)\n");
     out.push_str(&format!("# snapshot,{}\n", r.snapshot_name.replace(',', ";")));
     out.push_str(&format!("# e_diss_total_erg_s,{:.6e}\n", r.e_diss_total_erg_s));
     out.push_str(&format!("# f_internal,{:.4}\n", r.f_internal));
@@ -878,7 +878,7 @@ fn format_shocks_csv(r: &ShockAnalysisResult) -> String {
 
 fn format_shocks_latex(r: &ShockAnalysisResult) -> String {
     let mut out = String::with_capacity(1536);
-    out.push_str("% Cosmic Gas Studio - 3D Shock Dissipation Spectrum (ApJ deluxetable)\n");
+    out.push_str("% HaloSight - 3D Shock Dissipation Spectrum (ApJ deluxetable)\n");
     out.push_str("\\begin{deluxetable}{ccccc}\n");
     out.push_str("\\tablecaption{3D Rankine-Hugoniot Shock Energy Dissipation Spectrum}\n");
     out.push_str("\\tablehead{\\colhead{$\\mathcal{M}_s$} & \\colhead{$dE_{\\rm diss}/d\\log_{10}\\mathcal{M}_s$} & \\colhead{$N_{\\rm cells}$} & \\colhead{$A_s$} & \\colhead{Regime} \\\\\n");
@@ -1744,7 +1744,7 @@ fn find_rps_crossing(bins: &[&RpsRadialBin], p_ram: f64, r_max: f64) -> f64 {
 
 fn format_rps_csv(r: &RpsAnalysisResult) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str("# Cosmic Gas Studio - Gunn & Gott (1972) Ram-Pressure Stripping Lab\n");
+    out.push_str("# HaloSight - Gunn & Gott (1972) Ram-Pressure Stripping Lab\n");
     out.push_str(&format!("# snapshot,{}\n", r.snapshot_name.replace(',', ";")));
     out.push_str(&format!("# n_env_cm3,{:.6e}\n", r.n_env_cm3));
     out.push_str(&format!("# v_rel_kms,{:.2}\n", r.v_rel_kms));
@@ -1770,7 +1770,7 @@ fn format_rps_csv(r: &RpsAnalysisResult) -> String {
 
 fn format_rps_latex(r: &RpsAnalysisResult) -> String {
     let mut out = String::with_capacity(1536);
-    out.push_str("% Cosmic Gas Studio - Gunn & Gott (1972) RPS Profile (ApJ deluxetable)\n");
+    out.push_str("% HaloSight - Gunn & Gott (1972) RPS Profile (ApJ deluxetable)\n");
     out.push_str("\\begin{deluxetable}{ccccc}\n");
     out.push_str("\\tablecaption{Gunn \\& Gott (1972) Ram-Pressure Stripping Radial Profile}\n");
     out.push_str("\\tablehead{\\colhead{$R$} & \\colhead{$\\Sigma_\\star$} & \\colhead{$\\Sigma_{\\rm gas}$} & \\colhead{$P_{\\rm rest}$} & \\colhead{$P_{\\rm ram}/P_{\\rm rest}$} \\\\\n");
@@ -2781,7 +2781,7 @@ fn gaussian_blur_2d(img: &[f32], size: usize, sigma_pix: f64) -> Vec<f32> {
 
 fn format_cavities_csv(r: &XrayCavityResult) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str("# Cosmic Gas Studio - AGN X-Ray Cavity & Bubble Significance Detector\n");
+    out.push_str("# HaloSight - AGN X-Ray Cavity & Bubble Significance Detector\n");
     out.push_str(&format!("# snapshot,{}\n", r.snapshot_name.replace(',', ";")));
     out.push_str(&format!("# beta_s0_sb,{:.6e}\n", r.beta_fit.s0_sb));
     out.push_str(&format!("# beta_rc_kpc,{:.4}\n", r.beta_fit.rc_kpc));
@@ -2813,7 +2813,7 @@ fn format_cavities_csv(r: &XrayCavityResult) -> String {
 
 fn format_cavities_latex(r: &XrayCavityResult) -> String {
     let mut out = String::with_capacity(1536);
-    out.push_str("% Cosmic Gas Studio - AGN X-Ray Cavity Energetics (ApJ deluxetable)\n");
+    out.push_str("% HaloSight - AGN X-Ray Cavity Energetics (ApJ deluxetable)\n");
     out.push_str("\\begin{deluxetable}{ccccccc}\n");
     out.push_str("\\tablecaption{Detected AGN X-Ray Cavities and Mechanical Jet Power}\n");
     out.push_str("\\tablehead{\\colhead{ID} & \\colhead{$R_{\\rm cav}$} & \\colhead{$(a, b)$} & \\colhead{$E_{\\rm cav}=4PV$} & \\colhead{$t_{\\rm age}$} & \\colhead{$P_{\\rm cav}$} & \\colhead{$\\sigma_{\\rm peak}$} \\\\\n");

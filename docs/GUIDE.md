@@ -19,7 +19,7 @@ Shared chrome and controls across workspaces:
 - **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **120 astrophysics tools** (including **46/46 Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Inside the 3D View workspace, switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`22%–72%`, persisted across sessions; double-click the divider, press `0`/`Home`/`Enter` while focused, or press `Alt+0` to reset to `42/58`).
-- **Tactile Elevated Design System &amp; Atomic Themes (`T`):** Elevated layered workbench chrome with tactile bevels and synchronized **Atomic Obsidian Dark &amp; Alabaster Light Themes** across the host shell, all four workspace tabs, Spectra/Analysis canvases, all 120 Labs Hub tools, and the 3D stage in one paint.
+- **Tactile Elevated Design System &amp; Themes (`T`):** Elevated layered workbench chrome with tactile bevels and synchronized **Calm Graphite Dark &amp; Warm-Neutral Light Themes** across the host shell, all four workspace tabs, Spectra/Analysis canvases, all 120 Labs Hub tools, and the 3D stage in one paint.
 - **7-Style Live-Switchable Icon System (`⌘,` Studio Settings):** Defaults to **Monochrome Integrated** (clean `1.6px` `currentColor` hairline icons that blend natively into the calm graphite/warm-neutral UI), with 6 expressive material finishes selectable live without reloading: **Liquid Crystal** (refractive prismatic glass), **Obsidian Titanium** (machined bevel &amp; sapphire), **Tactile 3D** (soft-bevel 3D studio depth), **Enamel Cloisonne** (fired enamel &amp; gold bezel), **Spatial Frosted** (frosted acrylic ambient glow), and **Satin Vibrant** (high-contrast satin gloss).
 
 ---
@@ -66,7 +66,7 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 - **Covering Fraction &amp; Ion-Ion (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{th}})$ with 68% ($1\sigma$) Wilson score confidence intervals paired with multi-ion `Ion X` vs. `Ion Y` scatter plots overlaid with exact CLOUDY c17.03 CIE/PIE ion-ratio bands.
 - **1D LOS Physical Profile (`LOS`):** Stacked $\log_{10} n_{\mathrm{H}}(s)$, $\log_{10} T(s)$, $\log_{10}(Z/Z_\odot)(s)$, and $v_{\mathrm{LOS}}(s)$ profiles centered at closest approach ($s = 0\,\mathrm{kpc}$) with synchronized dual-canvas hover crosshairs.
 - **Multi-Galaxy Comparison:** Click **Pin as Reference** in Analysis, then select a second galaxy to overlay Reference radial profiles and absorption spectra simultaneously.
-- **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in Obsidian Dark or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.
+- **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in **Dark Observatory** or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.
 - **Ask HaloSight (`A`) &amp; 5-Case Spectrum Explainer:** Open the offline-capable Ask Chat drawer grounded in your active halo, $b$, $z$, and detected ions, or launch **How Was This Spectrum Made?** for a 5-stage interactive radiative-transfer laboratory across `ISM`, `CGM`, `ICM`, `IGM`, and `Local Sim (SALSA Voronoi)`.
 
 ---
@@ -93,7 +93,7 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | :--- | :--- |
 | `?` | Toggle Keyboard Shortcuts Overlay |
 | `⌘K` / `Ctrl+K` | Open Fuzzy Command Palette |
-| `⌘,` / `Ctrl+,` | Open Studio Settings (6-Style Icon System, Tooltips, Publication Math, Accessibility, Audio) |
+| `⌘,` / `Ctrl+,` | Open Studio Settings (7-Style Icon System, Tooltips, Publication Math, Accessibility, Audio) |
 | `⌘O` / `Ctrl+O` | Open Local Simulation / IllustrisTNG 39-Field Search |
 | `⌘B` / `\` | Toggle Left Object Rail |
 | `Alt+Shift+1` / `2` / `3` / `4` | Switch Workspace Tab (`3D View` / `2D Maps` / `Spectra` / `Studio`) |
@@ -111,6 +111,6 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ &amp; $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` / `H` | Toggle Auto-Orbit / Hands-Free Webcam Tracking |
 | `Space` | Re-cast 16-Ion Sightline Ray |
-| `T` | Toggle Dark Obsidian / Light Alabaster Theme |
+| `T` | Toggle Calm Graphite Dark / Warm-Neutral Light Theme |
 | `A` | Toggle Ask HaloSight Chat Drawer |
 | `Esc` | Close Open Modal / Drawer |
