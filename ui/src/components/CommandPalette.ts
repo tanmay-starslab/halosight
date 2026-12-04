@@ -2133,7 +2133,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Open Documentation Portal (/docs)',
-      'Full searchable docs — Install, 3D Studio, 46 Toolkits, SDK, CLI, MCP & API',
+      'Full searchable docs — Install, 3D Studio, Toolkits, SDK, CLI, MCP & API',
       'docs documentation portal guide api reference cli sdk mcp benchmarks search /docs',
       21,
       () => {
