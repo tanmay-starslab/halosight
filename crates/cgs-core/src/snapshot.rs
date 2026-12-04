@@ -1275,29 +1275,32 @@ impl GasSnapshot {
     /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
     /// poison downstream SVO, voxelization, or bounding-box kernels.
     pub fn sanitize_particles(&mut self) {
+        use rayon::prelude::*;
+        // Element-wise and order-independent, so the rayon split is bit-identical to a serial pass.
+        const MIN_LEN: usize = 1 << 15;
         #[inline]
         fn sanitize_finite(slice: &mut [f32]) {
-            for v in slice.iter_mut() {
+            slice.par_iter_mut().with_min_len(MIN_LEN).for_each(|v| {
                 if !v.is_finite() {
                     *v = 0.0;
                 }
-            }
+            });
         }
         #[inline]
         fn sanitize_non_neg(slice: &mut [f32]) {
-            for v in slice.iter_mut() {
+            slice.par_iter_mut().with_min_len(MIN_LEN).for_each(|v| {
                 if !v.is_finite() || *v < 0.0 {
                     *v = 0.0;
                 }
-            }
+            });
         }
         #[inline]
         fn sanitize_positive(slice: &mut [f32], fallback: f32) {
-            for v in slice.iter_mut() {
+            slice.par_iter_mut().with_min_len(MIN_LEN).for_each(|v| {
                 if !v.is_finite() || *v <= 0.0 {
                     *v = fallback;
                 }
-            }
+            });
         }
 
         sanitize_finite(&mut self.x_kpc);
@@ -1311,9 +1314,9 @@ impl GasSnapshot {
         sanitize_non_neg(&mut self.metallicity_zsun);
         sanitize_positive(&mut self.hsml_kpc, 1.0e-3);
         sanitize_positive(&mut self.mass_msun, 1.0);
-        for v in self.x_hi.iter_mut() {
+        self.x_hi.par_iter_mut().with_min_len(MIN_LEN).for_each(|v| {
             *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        }
+        });
         sanitize_finite(&mut self.bx_ug);
         sanitize_finite(&mut self.by_ug);
         sanitize_finite(&mut self.bz_ug);

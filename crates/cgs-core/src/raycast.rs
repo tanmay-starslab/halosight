@@ -78,35 +78,53 @@ impl SpatialIndex {
     pub fn build(snapshot: &GasSnapshot) -> Self {
         let t0 = Instant::now();
         let n = snapshot.len();
-        let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
-        let mut max_hsml = 0.0_f32;
-        let mut support_min = [f64::INFINITY; 3];
-        let mut support_max = [f64::NEG_INFINITY; 3];
-        for i in 0..n {
-            let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
-            points.push(p);
-            if snapshot.hsml_kpc[i] > max_hsml {
-                max_hsml = snapshot.hsml_kpc[i];
-            }
-            let h = support_pad(snapshot.hsml_kpc[i]);
-            for a in 0..3 {
-                support_min[a] = support_min[a].min(p[a] as f64 - h);
-                support_max[a] = support_max[a].max(p[a] as f64 + h);
-            }
-        }
-        let support_center: [f64; 3] =
-            std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]));
-        let support_radius = points
-            .iter()
-            .zip(&snapshot.hsml_kpc)
-            .map(|(p, &h)| {
-                let d2: f64 = (0..3)
-                    .map(|a| (p[a] as f64 - support_center[a]).powi(2))
-                    .sum();
-                d2.sqrt() + support_pad(h)
-            })
-            .fold(0.0_f64, f64::max);
-        let tree = ImmutableKdTree::new_from_slice(&points);
+        let (xs, ys, zs) = (&snapshot.x_kpc[..n], &snapshot.y_kpc[..n], &snapshot.z_kpc[..n]);
+        let hsml = &snapshot.hsml_kpc[..n];
+        let points: Vec<[f32; 3]> = (0..n).into_par_iter().map(|i| [xs[i], ys[i], zs[i]]).collect();
+        // kiddo builds the tree serially; overlap it with the support reductions. min/max are
+        // order-independent, so the parallel reductions equal the old serial loop bit for bit.
+        type Bounds = (f32, [f64; 3], [f64; 3]);
+        let empty = || -> Bounds { (0.0_f32, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]) };
+        let (tree, (max_hsml, support_min, support_max, support_center, support_radius)) =
+            rayon::join(
+                || ImmutableKdTree::new_from_slice(&points),
+                || {
+                    let (max_hsml, support_min, support_max) = points
+                        .par_iter()
+                        .zip(hsml.par_iter())
+                        .fold(empty, |(mut m, mut lo, mut hi), (p, &h_raw)| {
+                            if h_raw > m {
+                                m = h_raw;
+                            }
+                            let h = support_pad(h_raw);
+                            for a in 0..3 {
+                                lo[a] = lo[a].min(p[a] as f64 - h);
+                                hi[a] = hi[a].max(p[a] as f64 + h);
+                            }
+                            (m, lo, hi)
+                        })
+                        .reduce(empty, |(m1, lo1, hi1), (m2, lo2, hi2)| {
+                            (
+                                if m2 > m1 { m2 } else { m1 },
+                                std::array::from_fn(|a| lo1[a].min(lo2[a])),
+                                std::array::from_fn(|a| hi1[a].max(hi2[a])),
+                            )
+                        });
+                    let support_center: [f64; 3] =
+                        std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]));
+                    let support_radius = points
+                        .par_iter()
+                        .zip(hsml.par_iter())
+                        .map(|(p, &h)| {
+                            let d2: f64 = (0..3)
+                                .map(|a| (p[a] as f64 - support_center[a]).powi(2))
+                                .sum();
+                            d2.sqrt() + support_pad(h)
+                        })
+                        .reduce(|| 0.0_f64, f64::max);
+                    (max_hsml, support_min, support_max, support_center, support_radius)
+                },
+            );
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Self {
             tree,
@@ -1827,6 +1845,46 @@ mod tests {
     use crate::cosmo_evolution::{cosmo_e_z, COSMO_H0_KMS_MPC};
     const P18: FlatLcdmCosmology = FlatLcdmCosmology::PLANCK18;
     use crate::ionization::IonId;
+
+    #[test]
+    fn test_parallel_index_support_matches_serial_loop() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(200_000, 9);
+        for (i, h) in snap.hsml_kpc.iter_mut().enumerate().step_by(997) {
+            *h = [f32::NAN, f32::INFINITY, 0.0, -1.0, 1.0e3][i % 5];
+        }
+        // The pre-rayon serial loop, kept verbatim as the reference.
+        let mut max_hsml = 0.0_f32;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for i in 0..snap.len() {
+            let p = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+            if snap.hsml_kpc[i] > max_hsml {
+                max_hsml = snap.hsml_kpc[i];
+            }
+            let h = support_pad(snap.hsml_kpc[i]);
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a] as f64 - h);
+                hi[a] = hi[a].max(p[a] as f64 + h);
+            }
+        }
+        let c: [f64; 3] = std::array::from_fn(|a| 0.5 * (lo[a] + hi[a]));
+        let r = (0..snap.len())
+            .map(|i| {
+                let p = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+                let d2: f64 = (0..3).map(|a| (p[a] as f64 - c[a]).powi(2)).sum();
+                d2.sqrt() + support_pad(snap.hsml_kpc[i])
+            })
+            .fold(0.0_f64, f64::max);
+
+        let idx = SpatialIndex::build(&snap);
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
+        assert_eq!(idx.max_hsml_kpc.to_bits(), max_hsml.to_bits());
+        assert_eq!(bits(idx.support_min), bits(lo));
+        assert_eq!(bits(idx.support_max), bits(hi));
+        assert_eq!(bits(idx.support_center), bits(c));
+        assert_eq!(idx.support_radius.to_bits(), r.to_bits());
+        assert_eq!(idx.num_cells, snap.len());
+    }
 
     #[test]
     fn test_kdtree_raycast_through_synthetic_cgm() {

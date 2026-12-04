@@ -26,6 +26,7 @@ Stage: rust-builder
 
 %files
     Cargo.toml /build/Cargo.toml
+    .cargo /build/.cargo
     crates /build/crates
     scripts/cgs_backends_probe.py /build/scripts/cgs_backends_probe.py
 
