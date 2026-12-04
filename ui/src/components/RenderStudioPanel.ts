@@ -1338,6 +1338,9 @@ function ensureRenderStudioStyles(): void {
 [data-theme="light"] .cgs-rs-star-empty {
   color: #52525b;
 }
+[data-rs-export-status] {
+  overflow-wrap: anywhere;
+}
 [data-rs-export-status]:empty {
   display: none;
 }
@@ -3259,7 +3262,7 @@ export class RenderStudioPanel {
         dur.className = 'cgs-rs-input cgs-rs-campath-dur';
         dur.min = '0.1';
         dur.max = '600';
-        dur.step = '0.5';
+        dur.step = '0.1';
         dur.value = String(key.duration);
         dur.setAttribute('aria-label', `Seconds from key ${i + 1} to key ${i + 2}`);
         dur.setAttribute('data-tooltip', 'Seconds to the next key');
@@ -3752,6 +3755,7 @@ export class RenderStudioPanel {
     this.movieCancel = false;
     btn.textContent = 'Cancel';
     const n = frameCount(keys, fps);
+    const dropped = new Set<string>();
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const errorOf = async (res: Response) => {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -3768,6 +3772,7 @@ export class RenderStudioPanel {
         if (!r) throw new Error('the 3D view did not answer');
         if (typeof r.error === 'string') throw new Error(r.error);
         if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
+        if (Array.isArray(r.dropped)) for (const L of r.dropped) dropped.add(String(L));
         const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
           method: 'POST',
           headers: { 'Content-Type': 'image/png' },
@@ -3784,15 +3789,17 @@ export class RenderStudioPanel {
       });
       if (!fin.ok) throw new Error(await errorOf(fin));
       const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
+      if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
+      const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
       if (out.mp4) {
         const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`);
         if (!mp4.ok) throw new Error(await errorOf(mp4));
         triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
-        status.textContent = `Saved MP4, ${out.frames} PNG frames in ${out.dir}`;
+        status.textContent = `Saved MP4, ${out.frames} PNG frames in ${out.dir}${budget}`;
       } else if (!out.ffmpeg) {
-        status.textContent = `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)`;
+        status.textContent = `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`;
       } else {
-        status.textContent = `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}`;
+        status.textContent = `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`;
       }
     } catch (err) {
       status.textContent = `Movie stopped: ${err instanceof Error ? err.message : String(err)}`;

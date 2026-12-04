@@ -9152,11 +9152,11 @@ async function renderMovieFrameToParent(msg) {
     if (!viewer?.renderMovieFrame) throw new Error("Not available for this scale");
     const w = Math.round(Number(msg.width)), h = Math.round(Number(msg.height));
     if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) throw new Error("Frame size must be within 3840x2160");
-    const out = viewer.renderMovieFrame(msg.pose, w, h);
+    const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
     const blob = await new Promise((resolve, reject) => {
       out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
     });
-    postToParent({ type: "cgs:movie-frame-result", requestId, png: await blob.arrayBuffer(), width: w, height: h });
+    postToParent({ type: "cgs:movie-frame-result", requestId, png: await blob.arrayBuffer(), width: w, height: h, dropped });
   } catch (err) {
     postToParent({ type: "cgs:movie-frame-result", requestId, error: String(err?.message || err) });
   }

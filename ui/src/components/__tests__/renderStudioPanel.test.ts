@@ -754,4 +754,68 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       dom.cleanup();
     }
   });
+
+  it('c5: renders the camera path frame by frame, streams each PNG to the server and always ends the movie', async () => {
+    const dom = installFakeDom();
+    const prevFetch = globalThis.fetch;
+    try {
+      const poses = [
+        { position: [300, 0, 0], target: [0, 0, 0], up: [0, 0, 1], fov: 40, projection: 'persp' },
+        { position: [0, 300, 0], target: [0, 0, 0], up: [0, 0, 1], fov: 40, projection: 'persp' },
+      ];
+      const viewerCalls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      const posts: string[] = [];
+      let finishBody: Record<string, unknown> | null = null;
+      const host: RenderStudioHost = {
+        ...createMockHost().host,
+        requestViewer: async (type, payload = {}) => {
+          viewerCalls.push({ type, payload });
+          if (type === 'cgs:camera-pose') return { pose: poses.shift() };
+          if (type === 'cgs:movie-frame') return { png: new ArrayBuffer(8), dropped: ['L4'] };
+          return {};
+        },
+      };
+      globalThis.fetch = (async (url: string, init?: { body?: unknown }) => {
+        posts.push(String(url));
+        if (String(url).includes('/api/movie/finish')) {
+          finishBody = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ dir: '/tmp/m', frames: 25, ffmpeg: false, mp4: false, error: null }), { status: 200 });
+        }
+        return new Response('{"ok":true}', { status: 200 });
+      }) as typeof fetch;
+      const panel = new RenderStudioPanel(host, { storage: null, initialOpen: true });
+      const el = panel.el as unknown as FakeElement;
+      const add = el.querySelector('[data-rs-campath-add]')!;
+      add.click();
+      await new Promise((r) => setTimeout(r, 0));
+      add.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(panel.getCameraKeys().length, 2);
+      // the fake DOM keeps replaced rows (textContent does not clear children), so take the newest duration input
+      const dur = el.querySelectorAll('.cgs-rs-campath-dur').at(-1)!;
+      dur.value = '1';
+      dur.dispatchEvent({ type: 'change' });
+      el.querySelector('[data-rs-movie-fps]')!.value = '24';
+      el.querySelector('[data-rs-movie-size]')!.value = '1080p';
+      el.querySelector('[data-rs-movie-render]')!.click();
+      for (let i = 0; i < 200 && !finishBody; i++) await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      const frames = viewerCalls.filter((c) => c.type === 'cgs:movie-frame');
+      // 1 s at 24 fps: frames 0..24, each a fixed 1920x1080 render, the last one at the second key
+      assert.equal(frames.length, 25);
+      assert.ok(frames.every((f) => f.payload.width === 1920 && f.payload.height === 1080));
+      assert.deepEqual((frames[24].payload.pose as { position: number[] }).position, [0, 300, 0]);
+      assert.deepEqual(
+        posts.filter((u) => u.includes('/api/movie/frame')).map((u) => Number(new URL(u, 'http://x').searchParams.get('index'))),
+        Array.from({ length: 25 }, (_, i) => i),
+      );
+      assert.equal((finishBody as Record<string, unknown> | null)?.fps, 24);
+      assert.equal(viewerCalls.at(-1)?.type, 'cgs:movie-end');
+      const status = el.querySelectorAll('[data-rs-export-status]').map((s) => s.textContent).join(' ');
+      assert.match(status, /25 PNG frames in \/tmp\/m \(no ffmpeg for MP4\); GPU budget skipped L4/);
+    } finally {
+      globalThis.fetch = prevFetch;
+      dom.cleanup();
+    }
+  });
 });
