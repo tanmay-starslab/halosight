@@ -3406,6 +3406,43 @@ void main() {
   /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms,
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
      field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
+  /* c5 movie: the unrounded pose for camera-path keyframes, and one frame-exact offline render. Each frame uses a fixed
+     buffer size, a fixed sample count (ACC_N) and dither seed, the step size without the FPS governor cap, and settled
+     texture fades, so the same pose renders the same pixels however fast the display runs. endMovie restores the view. */
+  function getCameraPose() {
+    return {position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray(), fov: curFov, projection: projMode};
+  }
+  let movieSaved = null;
+  function renderMovieFrame(pose, w, h) {
+    if (disposed) throw new Error("The 3D view is closed");
+    if (!movieSaved) movieSaved = {spv: adaptiveSpvCap, fov: curFov, pos: camera.position.clone(), tgt: controls.target.clone(), up: camera.up.clone()};
+    if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
+    adaptiveSpvCap = null;
+    renderer.setPixelRatio(1); renderer.setSize(w, h, false); curPR = docked === "thumb" ? PR : exactPR;   // draw()'s setPR is then a no-op
+    const aspect = w / h;
+    if (Number.isFinite(+pose.fov)) perspCam.fov = Math.max(15, Math.min(90, +pose.fov));
+    perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
+    const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
+    controls.target.set(+pose.target[0], +pose.target[1], +pose.target[2]);
+    camera.position.set(+pose.position[0], +pose.position[1], +pose.position[2]);
+    camera.up.set(+pose.up[0], +pose.up[1], +pose.up[2]).normalize(); camera.lookAt(controls.target);
+    if (manifest && (species || mode === "emission")) bindAll(true, true);
+    stepFades(Infinity);
+    frameNo = 0;
+    draw(true);
+    if (!isSoftGL) for (let k = 1; k < ACC_N; k++) draw(true, true);
+    const gl = renderer.getContext();
+    if (canvas.width !== w || canvas.height !== h || gl.drawingBufferWidth !== w || gl.drawingBufferHeight !== h) {
+      throw new Error(`The GPU gave a ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} buffer, not ${w}x${h}`);
+    }
+    return compositePostFxToCanvas(canvas);
+  }
+  function endMovie() {
+    if (!movieSaved || disposed) { movieSaved = null; return; }
+    const s = movieSaved; movieSaved = null; adaptiveSpvCap = s.spv;
+    controls.target.copy(s.tgt); camera.position.copy(s.pos); camera.up.copy(s.up); camera.lookAt(controls.target);
+    perspCam.fov = s.fov; controls.update(); resize(); spinKick();
+  }
   function getExportCube(maxN = 128) {
     const k = species;
     if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) return {error: "No gas cube for this view"};
@@ -3831,7 +3868,7 @@ void main() {
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
-    availableCompareFields, captureCompareFrames, getExportCube,
+    availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
     get linesMode() { return linesMode; },
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,

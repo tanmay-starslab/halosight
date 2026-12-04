@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
@@ -114,5 +116,30 @@ describe('camera path keyframes', () => {
       up: [0, 0, 1],
       fov: 40,
     });
+  });
+});
+
+describe('camera path wiring', () => {
+  const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8');
+
+  it('connects the Render Studio, the 3D iframe and the movie server routes', () => {
+    const viewer = read('../portals/cgm/js/viewer3d.js');
+    assert.match(viewer, /getCameraPose, renderMovieFrame, endMovie/);
+    // fixed dither seed and full accumulation per movie frame
+    assert.match(viewer, /frameNo = 0;\s*draw\(true\);\s*if \(!isSoftGL\) for \(let k = 1; k < ACC_N; k\+\+\) draw\(true, true\);/);
+    const bridge = read('../portals/unified3d/index.html');
+    for (const t of ['cgs:camera-pose', 'cgs:movie-frame', 'cgs:movie-end']) {
+      assert.ok(bridge.includes(`msg.type === "${t}"`), t);
+      assert.ok(bridge.includes(`type: "${t}-result"`), `${t}-result`);
+    }
+    assert.match(read('src/components/Viewport3D.ts'), /requestViewer\(type: string/);
+    const panel = read('src/components/RenderStudioPanel.ts');
+    for (const a of ['data-rs-campath-add', 'data-rs-campath-list', 'data-rs-movie-render', 'data-rs-movie-size', 'data-rs-movie-fps']) {
+      assert.ok(panel.includes(a), a);
+    }
+    for (const r of ['/api/movie/frame', '/api/movie/finish', '/api/movie/mp4']) {
+      assert.ok(panel.includes(r), r);
+      assert.ok(read('../crates/cgs-server/src/routes_labs.rs').includes(`"${r}"`), r);
+    }
   });
 });

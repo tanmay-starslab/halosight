@@ -26,6 +26,13 @@ import {
   type TransferFunction2DPresetId,
   type TransferFunction2DPresetSummary,
 } from '../lib/transferFunction2d';
+import {
+  clampKeyDuration,
+  frameCount,
+  parseCameraPose,
+  poseAtFrame,
+  type CameraKeyframe,
+} from '../lib/cameraPath';
 
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
@@ -221,7 +228,17 @@ export interface RenderStudioHost {
   onRenderStudioOpenChange?(open: boolean): void;
   /** 88B export card: the shown gas cube for the offline HTML (Viewport3D.requestExportCube). */
   requestExportCube?(): Promise<Record<string, unknown> | null>;
+  /** c5 camera path and movie: request/response with the 3D view (Viewport3D.requestViewer). */
+  requestViewer?(type: string, payload?: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown> | null>;
 }
+
+/** Offline movie sizes (16:9); 3840x2160 is the cap the 3D view accepts. */
+export const MOVIE_SIZES: ReadonlyArray<{ id: string; w: number; h: number }> = [
+  { id: '1080p', w: 1920, h: 1080 },
+  { id: '1440p', w: 2560, h: 1440 },
+  { id: '4K', w: 3840, h: 2160 },
+];
+export const MOVIE_FPS: readonly number[] = [24, 30, 60];
 
 export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPresets.v1';
 const MAX_STARRED_PRESETS = 24;
@@ -1296,6 +1313,18 @@ function ensureRenderStudioStyles(): void {
   align-items: center;
   gap: 5px;
 }
+.cgs-rs-campath-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+}
+.cgs-rs-campath-dur {
+  width: 64px;
+}
+.cgs-rs-movie-btn {
+  height: 28px;
+  margin-left: auto;
+}
 .cgs-rs-star-restore {
   flex: 1;
   min-width: 0;
@@ -1698,6 +1727,11 @@ export class RenderStudioPanel {
   private panes = new Map<RenderStudioTabId, HTMLElement>();
   private starListEl!: HTMLElement;
   private starNameInput!: HTMLInputElement;
+  private cameraKeys: CameraKeyframe[] = [];
+  private keyListEl!: HTMLElement;
+  private keyStatusEl!: HTMLElement;
+  private movieBusy = false;
+  private movieCancel = false;
   private tfHistCanvas: HTMLCanvasElement | null = null;
   private tfHistBandEl: HTMLElement | null = null;
   private tfMinHandleEl: HTMLButtonElement | null = null;
@@ -3134,8 +3168,121 @@ export class RenderStudioPanel {
     }
     bookSec.appendChild(bookGrid);
 
-    pane.append(motionSec, bookSec);
+    pane.append(motionSec, bookSec, this.buildCameraPathSection());
     return pane;
+  }
+
+  /** c5: keyframes of an offline camera path; the Export card in Presets renders them as a movie. */
+  private buildCameraPathSection(): HTMLElement {
+    const sec = document.createElement('div');
+    sec.className = 'cgs-rs-section';
+    sec.setAttribute('data-rs-campath-section', '');
+    const head = document.createElement('div');
+    head.className = 'cgs-rs-sec-head';
+    head.innerHTML = '<span>Camera Path</span>';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'cgs-rs-btn-sm';
+    addBtn.textContent = 'Add Key';
+    addBtn.setAttribute('data-rs-campath-add', '');
+    addBtn.setAttribute('data-tooltip', 'Add the current view as a keyframe');
+    addBtn.addEventListener('click', () => void this.addCameraKey());
+    head.appendChild(addBtn);
+
+    const list = document.createElement('div');
+    list.className = 'cgs-rs-star-list';
+    list.setAttribute('data-rs-campath-list', '');
+    this.keyListEl = list;
+    const status = document.createElement('div');
+    status.className = 'cgs-rs-star-empty';
+    status.setAttribute('data-rs-export-status', '');
+    status.setAttribute('role', 'status');
+    this.keyStatusEl = status;
+    sec.append(head, list, status);
+    this.renderCameraKeys();
+    return sec;
+  }
+
+  private async addCameraKey(): Promise<void> {
+    const res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
+    const pose = parseCameraPose(res?.pose);
+    if (!pose) {
+      this.keyStatusEl.textContent = 'The 3D view is not ready';
+      return;
+    }
+    this.keyStatusEl.textContent = '';
+    this.cameraKeys.push({ ...pose, duration: 2 });
+    this.renderCameraKeys();
+  }
+
+  private renderCameraKeys(): void {
+    const list = this.keyListEl;
+    list.textContent = '';
+    if (this.cameraKeys.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cgs-rs-star-empty';
+      empty.textContent = 'No keyframes yet.';
+      list.appendChild(empty);
+      return;
+    }
+    const svg = (d: string) =>
+      `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+    const iconBtn = (attr: string, label: string, d: string, disabled: boolean, onClick: () => void) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cgs-rs-icon-btn';
+      b.setAttribute(attr, '');
+      b.setAttribute('aria-label', label);
+      b.setAttribute('data-tooltip', label);
+      b.disabled = disabled;
+      b.innerHTML = svg(d);
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    const move = (i: number, j: number) => {
+      const keys = this.cameraKeys;
+      [keys[i], keys[j]] = [keys[j], keys[i]];
+      this.renderCameraKeys();
+    };
+    const last = this.cameraKeys.length - 1;
+    this.cameraKeys.forEach((key, i) => {
+      const row = document.createElement('div');
+      row.className = 'cgs-rs-star-item';
+      row.setAttribute('data-rs-campath-key', String(i));
+      const name = document.createElement('span');
+      name.className = 'cgs-rs-campath-name';
+      name.textContent = `Key ${i + 1}`;
+      row.appendChild(name);
+      if (i < last) {
+        const dur = document.createElement('input');
+        dur.type = 'number';
+        dur.className = 'cgs-rs-input cgs-rs-campath-dur';
+        dur.min = '0.1';
+        dur.max = '600';
+        dur.step = '0.5';
+        dur.value = String(key.duration);
+        dur.setAttribute('aria-label', `Seconds from key ${i + 1} to key ${i + 2}`);
+        dur.setAttribute('data-tooltip', 'Seconds to the next key');
+        dur.addEventListener('change', () => {
+          key.duration = clampKeyDuration(Number(dur.value));
+          dur.value = String(key.duration);
+        });
+        row.appendChild(dur);
+      }
+      row.append(
+        iconBtn('data-rs-campath-up', `Move key ${i + 1} earlier`, 'M4 10l4-4 4 4', i === 0, () => move(i, i - 1)),
+        iconBtn('data-rs-campath-down', `Move key ${i + 1} later`, 'M4 6l4 4 4-4', i === last, () => move(i, i + 1)),
+        iconBtn('data-rs-campath-delete', `Delete key ${i + 1}`, 'M4 4l8 8M12 4l-8 8', false, () => {
+          this.cameraKeys.splice(i, 1);
+          this.renderCameraKeys();
+        }),
+      );
+      list.appendChild(row);
+    });
+  }
+
+  getCameraKeys(): CameraKeyframe[] {
+    return this.cameraKeys.map((k) => ({ ...k }));
   }
 
   private buildPostFxPane(): HTMLElement {
@@ -3544,8 +3691,116 @@ export class RenderStudioPanel {
     });
 
     grid.append(pngBtn, htmlBtn);
-    sec.append(grid, status);
+
+    const movieRow = document.createElement('div');
+    movieRow.className = 'cgs-rs-star-item';
+    const sizeSel = document.createElement('select');
+    sizeSel.className = 'cgs-rs-input';
+    sizeSel.setAttribute('data-rs-movie-size', '');
+    sizeSel.setAttribute('aria-label', 'Movie frame size');
+    sizeSel.setAttribute('data-tooltip', 'Movie frame size in pixels');
+    const option = (label: string, value: string, selected = false) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      o.selected = selected;
+      return o;
+    };
+    for (const sz of MOVIE_SIZES) sizeSel.appendChild(option(sz.id, sz.id));
+    const fpsSel = document.createElement('select');
+    fpsSel.className = 'cgs-rs-input';
+    fpsSel.setAttribute('data-rs-movie-fps', '');
+    fpsSel.setAttribute('aria-label', 'Movie frame rate');
+    fpsSel.setAttribute('data-tooltip', 'Frames per second of the movie');
+    for (const f of MOVIE_FPS) fpsSel.appendChild(option(`${f} fps`, String(f), f === 30));
+    const movieBtn = document.createElement('button');
+    movieBtn.type = 'button';
+    movieBtn.className = 'cgs-rs-btn-sm cgs-rs-movie-btn';
+    movieBtn.textContent = 'Render Movie';
+    movieBtn.setAttribute('data-rs-movie-render', '');
+    movieBtn.setAttribute(
+      'data-tooltip',
+      'Render the Camera Path frame by frame: PNG sequence, and MP4 when ffmpeg is installed',
+    );
+    movieBtn.addEventListener('click', () => {
+      const sz = MOVIE_SIZES.find((m) => m.id === sizeSel.value) ?? MOVIE_SIZES[0];
+      void this.renderMovie(movieBtn, status, sz.w, sz.h, Number(fpsSel.value));
+    });
+    movieRow.append(sizeSel, fpsSel, movieBtn);
+
+    sec.append(grid, movieRow, status);
     return sec;
+  }
+
+  /** c5: frame i of the path is rendered at t = i/fps by the 3D view and streamed to cgs-server (movie_api.rs). */
+  private async renderMovie(btn: HTMLButtonElement, status: HTMLElement, w: number, h: number, fps: number): Promise<void> {
+    if (this.movieBusy) {
+      this.movieCancel = true;
+      return;
+    }
+    const viewer = this.host.requestViewer?.bind(this.host);
+    if (!viewer) {
+      status.textContent = 'Not available in this view';
+      return;
+    }
+    const keys = this.getCameraKeys();
+    if (keys.length < 2) {
+      status.textContent = 'Add two or more keys in Camera';
+      return;
+    }
+    this.movieBusy = true;
+    this.movieCancel = false;
+    btn.textContent = 'Cancel';
+    const n = frameCount(keys, fps);
+    const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const errorOf = async (res: Response) => {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      return body?.error || `HTTP ${res.status}`;
+    };
+    try {
+      const [{ API_BASE }, { triggerBlobDownload }] = await Promise.all([
+        import('../api/coreClient'),
+        import('../lib/exportUtils'),
+      ]);
+      for (let i = 0; i < n; i++) {
+        if (this.movieCancel) throw new Error('cancelled');
+        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, fps, i), width: w, height: h }, 120000);
+        if (!r) throw new Error('the 3D view did not answer');
+        if (typeof r.error === 'string') throw new Error(r.error);
+        if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
+        const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/png' },
+          body: r.png,
+        });
+        if (!res.ok) throw new Error(await errorOf(res));
+        status.textContent = `Frame ${i + 1} of ${n}`;
+      }
+      status.textContent = 'Encoding';
+      const fin = await fetch(`${API_BASE}/api/movie/finish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job, fps }),
+      });
+      if (!fin.ok) throw new Error(await errorOf(fin));
+      const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
+      if (out.mp4) {
+        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`);
+        if (!mp4.ok) throw new Error(await errorOf(mp4));
+        triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
+        status.textContent = `Saved MP4, ${out.frames} PNG frames in ${out.dir}`;
+      } else if (!out.ffmpeg) {
+        status.textContent = `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)`;
+      } else {
+        status.textContent = `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}`;
+      }
+    } catch (err) {
+      status.textContent = `Movie stopped: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      await viewer('cgs:movie-end', {}, 5000);
+      this.movieBusy = false;
+      btn.textContent = 'Render Movie';
+    }
   }
 
   private async exportOfflineHtml(btn: HTMLButtonElement, status: HTMLElement): Promise<void> {

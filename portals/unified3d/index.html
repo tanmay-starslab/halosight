@@ -9145,6 +9145,23 @@ function setTelemetrySubscribed(enabled) {
   }
 }
 
+/* c5 movie: one offline frame of a camera path at a fixed size, returned as PNG bytes (viewer3d renderMovieFrame) */
+async function renderMovieFrameToParent(msg) {
+  const requestId = msg.requestId ?? null;
+  try {
+    if (!viewer?.renderMovieFrame) throw new Error("Not available for this scale");
+    const w = Math.round(Number(msg.width)), h = Math.round(Number(msg.height));
+    if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) throw new Error("Frame size must be within 3840x2160");
+    const out = viewer.renderMovieFrame(msg.pose, w, h);
+    const blob = await new Promise((resolve, reject) => {
+      out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+    });
+    postToParent({ type: "cgs:movie-frame-result", requestId, png: await blob.arrayBuffer(), width: w, height: h });
+  } catch (err) {
+    postToParent({ type: "cgs:movie-frame-result", requestId, error: String(err?.message || err) });
+  }
+}
+
 function capture3dFrameToParent(requestId) {
   if (cancelled) return;
   const runCapture = () => {
@@ -9843,6 +9860,15 @@ window.addEventListener("message", (ev) => {
       cube = { error: String(err?.message || err) };
     }
     postToParent({ type: "cgs:export-cube-result", requestId: msg.requestId ?? null, cube });
+  } else if (msg.type === "cgs:camera-pose") {
+    let pose = null;
+    try { pose = viewer?.getCameraPose ? viewer.getCameraPose() : null; } catch { pose = null; }
+    postToParent({ type: "cgs:camera-pose-result", requestId: msg.requestId ?? null, pose });
+  } else if (msg.type === "cgs:movie-frame") {
+    void renderMovieFrameToParent(msg);
+  } else if (msg.type === "cgs:movie-end") {
+    try { viewer?.endMovie?.(); } catch (err) { console.warn("[unified3d] cgs:movie-end failed:", err); }
+    postToParent({ type: "cgs:movie-end-result", requestId: msg.requestId ?? null });
   } else if (msg.type === "cgs:capture-frame") {
     capture3dFrameToParent(msg.requestId ?? null);
   } else if (msg.type === "cgs:telemetry-subscribe") {
