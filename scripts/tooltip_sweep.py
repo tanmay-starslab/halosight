@@ -16,8 +16,7 @@ More than one is a duplicate and fails the run. Zero is reported as missing (fai
   python scripts/tooltip_sweep.py --server-bin target/release/cgs-server --port 8800
 
 Needs: pip install playwright && playwright install chromium-headless-shell
-Requests to hosts other than the server are aborted, so the 3D volumes stay offline and the
-page stays responsive under software GL.
+Off-host requests are aborted unless --live-3d is given (then only Hugging Face volumes are).
 """
 
 from __future__ import annotations
@@ -45,6 +44,10 @@ PORTAL_PAGES = [
     "/docs/",
 ]
 WORKSPACES = ["cgm", "fits", "spectra", "studio"]
+# Off-host requests are aborted by default: the 3D frame then shows its controls without a live
+# WebGL scene, which keeps each hover fast. --live-3d only blocks the multi-GB Hugging Face volumes.
+OFFHOST = r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"
+HEAVY = r"^https?://([^/]*\.)?(huggingface\.co|hf\.co)/"
 
 # Injected into every frame. Elements are kept in window.__tsEls so the sweep never mutates the DOM.
 FRAME_JS = r"""
@@ -242,10 +245,17 @@ def open_page(ctx, base, path):
 
 
 def js_click(page, selector):
-    """Click without Playwright's rAF-based actionability wait (WebGL frames can starve rAF)."""
-    ok = page.evaluate("s => { const e = [...document.querySelectorAll(s)].find(x => x.offsetParent !== null) || document.querySelector(s); if (e) e.click(); return !!e; }", selector)
-    page.wait_for_timeout(1200)
-    return ok
+    """Click the first match in any frame, without Playwright's rAF-based actionability wait
+    (WebGL frames can starve rAF)."""
+    js = "s => { const e = [...document.querySelectorAll(s)].find(x => x.getBoundingClientRect().width > 0) || document.querySelector(s); if (e) e.click(); return !!e; }"
+    for f in page.frames:
+        try:
+            if f.evaluate(js, selector):
+                page.wait_for_timeout(1200)
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def build_states(ctx, base):
@@ -254,6 +264,9 @@ def build_states(ctx, base):
     states += [(f"menu:{m}", "/", [f'.menu-trigger[data-menu="{m}"]']) for m in ("file", "view", "help")]
     states += [("settings", "/", ['[data-rail-util="open-settings"]']), ("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"])]
     states.append(("ask", "/", ['[data-action="toggle-ask"]']))
+    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("render", "field", "overlays", "camera")]
+    states += [("render-studio", "/", ["[data-rs-toggle]"]), ("split-view", "/", ['[data-action="toggle-split-view"]']),
+               ("explorer-mode", "/", ['[data-ui-mode-btn="explorer"]'])]
     states.append(("popout:workspace", "/", ['[data-action="popout-workspace"]']))
     page = open_page(ctx, base, "/")
     js_click(page, ".menu-trigger[data-cmd=open-labs-hub]")
@@ -270,15 +283,14 @@ def build_states(ctx, base):
     return states
 
 
-def run(base, max_anchors, wait_ms, shard, only, report_path):
+def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False):
     from playwright.sync_api import sync_playwright
 
-    local = re.compile(r"^(?!" + re.escape(base) + r")https?://")
     all_dups, all_missing, total = [], [], 0
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-        ctx.route(local, lambda r: r.abort())
+        ctx.route(re.compile(HEAVY if live_3d else OFFHOST), lambda r: r.abort())
         states = build_states(ctx, base)
         if only:
             states = [s for s in states if re.search(only, s[0])]
@@ -328,6 +340,7 @@ def main() -> int:
     ap.add_argument("--only", help="regex on state names, e.g. 'tab:|page:'")
     ap.add_argument("--shard", default="0/1", help="k/n: run every n-th state starting at k")
     ap.add_argument("--report", help="write a JSON report here")
+    ap.add_argument("--live-3d", action="store_true", help="let three.js load so the 3D scene renders (slow under software GL)")
     ap.add_argument("--strict", action="store_true", help="also fail when a hovered anchor shows no tooltip")
     a = ap.parse_args()
     k, n = (int(x) for x in a.shard.split("/"))
@@ -345,7 +358,7 @@ def main() -> int:
             except Exception:
                 time.sleep(1)
     try:
-        dups, missing = run(base, a.max_anchors, a.wait_ms, (k, n), a.only, a.report)
+        dups, missing = run(base, a.max_anchors, a.wait_ms, (k, n), a.only, a.report, a.live_3d)
     finally:
         if server:
             server.terminate()
