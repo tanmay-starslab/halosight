@@ -11,6 +11,7 @@ import {
   projectHostedRayTo2D,
 } from '../hostedVizCube';
 import { computeVolumeProjection2D } from '../volume2dProjection';
+import { hostedEntryInclinationDeg, hostedSelectionRay, selectHostedSightlineEntry } from '../../api/client';
 import type { CosmicObject } from '../../types';
 
 // scripts/run-tests.mjs runs the bundled tests with cwd = ui/.
@@ -180,6 +181,17 @@ describe('one sightline for 2D Maps and Spectra', () => {
     assert.match(cast, /selectHostedSightlineEntry\(\s*catRes\.catalog,|selectHostedSightlineEntry\(catRes\.catalog/);
   });
 
+  it('an adopted ray is a fixed point of the nearest match (no b drift on re-match)', () => {
+    // TNG-Cluster: half-box 4 Mpc, R200c 1.88 Mpc, so a b / R200c match would halve b on every nudge.
+    const icm = json('../portals/icm/data/catalog.json');
+    const obj = { id: 'icm-tngc_h14258311', name: 'c', scale: 'ICM', boxSize: 8, unit: 'Mpc' } as unknown as CosmicObject;
+    for (const e of icm.entries.slice(0, 40)) {
+      const ray = hostedSelectionRay(obj, e.b_kpc, Number(e.azimuth_deg) || 0, hostedEntryInclinationDeg(e));
+      const picked = selectHostedSightlineEntry(icm, obj, ray, null, true);
+      assert.equal(picked?.entry.b_kpc, e.b_kpc, e.id);
+    }
+  });
+
   it('a cast that resolves a hosted ray on its own makes it the store selection', () => {
     const spectra = src('src/components/SpectraPane.ts');
     assert.match(spectra, /this\.activeHosted = res\.hosted;\s*this\.adoptHostedAsSelection\(res\.hosted, st\.activeObject\.id\);/);
@@ -196,6 +208,6 @@ describe('2D Maps never shows the server demo snapshot as a catalog object', () 
     assert.match(method(ws, 'applyVolumeCubeMap'), /2 \* cube\.halfExtent \* kpcScale/);
   });
   it('a backend-demo response becomes an empty state', () => {
-    assert.match(ws, /identity\.dataSource === 'backend-demo'\) \{[\s\S]{0,160}this\.showNoMap\(obj, meta\.label\);/);
+    assert.match(ws, /identity\.dataSource === 'backend-demo' && !isLocalSnapshot\) \{[\s\S]{0,160}this\.showNoMap\(obj, meta\.label\);/);
   });
 });

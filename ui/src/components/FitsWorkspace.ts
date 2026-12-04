@@ -1829,8 +1829,8 @@ export class FitsWorkspace {
           : Math.max(10, obj.boxSize * 0.5);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
       const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
-      if (identity.dataSource === 'backend-demo') {
-        // The server only has its built-in demo snapshot: never show it as this object.
+      if (identity.dataSource === 'backend-demo' && !isLocalSnapshot) {
+        // The server only has its built-in demo snapshot: never show it as this catalog object.
         this.showNoMap(obj, meta.label);
         return;
       }

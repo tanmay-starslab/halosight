@@ -1901,11 +1901,13 @@ export function selectHostedSightlineEntry(
     bounds.halfBox * bounds.toKpc;
 
   if (matchRayGeometry) {
+    // ray.impactB is a fraction of the object half-box everywhere in the store (slider, hostedSelectionRay).
+    const halfBoxKpc = bounds.halfBox * bounds.toKpc;
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
-      const rho = Number.isFinite(e.b_kpc) ? e.b_kpc / Math.max(1e-6, r200Kpc) : 0.25;
+      const rho = Number.isFinite(e.b_kpc) ? e.b_kpc / Math.max(1e-6, halfBoxKpc) : 0.25;
       const db = Math.abs(rho - ray.impactB) / 0.05;
       const az = Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0;
       const daz = Math.abs((((az - ray.azimuthDeg + 540) % 360) + 360) % 360 - 180) / 30;
