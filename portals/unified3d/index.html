@@ -10022,6 +10022,8 @@ window.addEventListener("message", (ev) => {
 });
 
 /* ===== Optional WebGPU Compute-Shader 3D Raymarcher (Progressive Enhancement) ===== */
+// Declared before the panel init below, which runs synchronously and sets it; a later initializer would reset it.
+var webgpuUsable = false;
 (function initOptionalWebGpuPanel() {
   const pill = document.getElementById("v3d-gpu-status-pill");
   const toggleRow = document.getElementById("v3d-gpu-toggle-row");
@@ -10313,7 +10315,6 @@ window.addEventListener("message", (ev) => {
 var view3dRulesNow = null;
 var view3dRulesPosted = "";
 var view3dRulesRaf = 0;
-var webgpuUsable = false;
 var studioBackdrop = DEFAULT_BACKDROP;
 var splatPackReady = null;
 

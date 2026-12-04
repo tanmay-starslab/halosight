@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   EXPLORER_LAYERS,
   firstExplorerField,
@@ -119,5 +121,15 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.equal(rules({ ...CGM, species: 'sigmalos', mode: 'emission' }).rangeSmooth, null);
     assert.equal(rules(CGM).compareWait, 'Pause orbit to compare');
     assert.equal(rules({ ...CGM, orbitOn: false }).compareWait, null);
+  });
+
+  it('unified3d keeps the WebGPU support flag the synchronous panel init sets (no later re-initialiser)', () => {
+    const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+    const decls = [...html.matchAll(/\bvar\s+webgpuUsable\s*=/g)].map((m) => m.index ?? -1);
+    const init = html.indexOf('(function initOptionalWebGpuPanel()');
+    const set = html.indexOf('webgpuUsable = true;');
+    assert.equal(decls.length, 1, 'exactly one webgpuUsable declaration');
+    assert.ok(init > 0 && set > init, 'panel init sets webgpuUsable');
+    assert.ok(decls[0] < init, 'declared before initOptionalWebGpuPanel runs, so its initializer cannot reset true to false');
   });
 });
