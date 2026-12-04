@@ -995,9 +995,8 @@ button {
   font-weight: 500;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* Wrap long suite names and masses (TNG-Cluster, M200c) instead of cutting them off. */
+  overflow-wrap: anywhere;
 }
 
 .rail-object-list.scale-enter {
@@ -1619,8 +1618,9 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   justify-content: space-between;
   gap: 6px;
   height: 26px;
-  width: auto;
-  max-width: 210px;
+  /* Fixed width: the centred view tabs must not move when the object name changes. */
+  width: 240px;
+  max-width: 240px;
   min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
@@ -1644,6 +1644,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
     display: none;
   }
   .header-breadcrumb {
+    width: auto;
     padding: 0 4px;
   }
 }
@@ -1751,19 +1752,6 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 .rail-scale-pill.active .scale-badge {
   color: var(--accent-text);
-}
-
-.rail-scale-count {
-  font-size: 11.5px;
-  font-weight: 450;
-  line-height: 1.1;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.rail-scale-pill.active .rail-scale-count {
-  color: var(--accent-text);
-  opacity: 0.9;
 }
 
 /* Custom slim scrollbars */

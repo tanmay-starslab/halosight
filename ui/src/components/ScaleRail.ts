@@ -5,6 +5,7 @@ import {
   SCALE_ORDER,
   SCALES,
   ensureFullCatalogLoaded,
+  scaleObjectLabel,
   subscribeCatalogLoaded,
 } from '../data/catalog';
 import {
@@ -324,10 +325,10 @@ export class ScaleRail {
             type="button"
             class="rail-activity-btn"
             data-activity="labs"
-            aria-label="Labs and 30 Toolkits"
+            aria-label="Labs and Toolkits"
             aria-pressed="false"
-            data-tip-title="Labs and 30 Toolkits"
-            data-tip="Open the Labs Hub and 30 astrophysics analysis toolkits."
+            data-tip-title="Labs and Toolkits"
+            data-tip="Open the Labs Hub and the astrophysics analysis toolkits."
             data-tip-shortcut="⌘⇧L"
             data-tip-placement="right"
           >
@@ -522,7 +523,7 @@ export class ScaleRail {
             </div>
 
             <div class="rail-objects-header">
-              <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
+              <span class="rail-object-count" data-slot="object-count"></span>
               <div class="rail-header-actions">
                 <button
                   type="button"
@@ -1105,7 +1106,7 @@ export class ScaleRail {
           <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
         </div>
         <div class="rail-metric">
-          <span class="rail-metric-label">Mass</span>
+          <span class="rail-metric-label">${obj.massLabel.startsWith('L =') ? 'Box' : 'Mass'}</span>
           <span class="rail-metric-val">${formattedMass}</span>
         </div>
       </div>
@@ -1134,15 +1135,14 @@ export class ScaleRail {
       this.massBand = 'ALL';
     }
 
-    // 4-column scale switcher: dynamic count includes loaded Local HDF5 snapshots
-    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
+    // 4-column scale switcher: counts come from the loaded catalog plus Local HDF5 snapshots
+    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${CATALOG_OBJECTS.length}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
     if (scalesKey !== this.lastScalesKey) {
       this.lastScalesKey = scalesKey;
       this.scalesWrap.innerHTML = '';
       for (const scaleId of SCALE_ORDER) {
         const meta = SCALES[scaleId];
-        const nativeCount = state.nativeSnapshots.filter((o) => o.scale === scaleId).length;
-        const scaleCount = meta.objectCount + nativeCount;
+        const scaleCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => o.scale === scaleId).length;
         const isActive = state.activeScale === scaleId;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1151,19 +1151,12 @@ export class ScaleRail {
         btn.setAttribute('aria-pressed', String(isActive));
         const tipInfo = SCALE_TOOLTIPS[scaleId];
         btn.dataset.tipTitle = tipInfo.title;
-        btn.dataset.tip = `${tipInfo.body} (${scaleCount} objects)`;
+        btn.dataset.tip = `${tipInfo.body} (${scaleObjectLabel(scaleId, scaleCount)})`;
         btn.dataset.tipPhysics = tipInfo.physics;
         btn.dataset.tipShortcut = tipInfo.shortcut;
         btn.dataset.tipPlacement = 'right';
 
-        if (state.railCollapsed) {
-          btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
-        } else {
-          btn.innerHTML = `
-            <span class="scale-badge">${meta.id}</span>
-            <span class="rail-scale-count">${scaleCount}</span>
-          `;
-        }
+        btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
 
         btn.addEventListener('click', () => this.selectScale(scaleId));
         this.scalesWrap.appendChild(btn);
@@ -1261,14 +1254,13 @@ export class ScaleRail {
       q.length > 0 || state.suiteFilter !== 'ALL' || this.massBand !== 'ALL' || state.sortBy !== 'default';
     this.resetFiltersBtn.hidden = !hasActiveFilter;
 
-    const scaleMeta = SCALES[state.activeScale];
     if (isSavedMode) {
       this.objectCountEl.textContent =
         q || this.massBand !== 'ALL'
           ? `${filtered.length} of ${savedCount} saved`
           : `${savedCount} saved`;
     } else if (filtered.length === allForScale.length) {
-      this.objectCountEl.textContent = `${allForScale.length} ${scaleMeta.pluralNoun}`;
+      this.objectCountEl.textContent = scaleObjectLabel(state.activeScale, allForScale.length);
     } else {
       this.objectCountEl.textContent = `${filtered.length} / ${allForScale.length}`;
     }
