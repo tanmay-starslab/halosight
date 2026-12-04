@@ -2439,7 +2439,7 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
 
 pub fn format_grb_csv(res: &GrbAfterglowResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Cosmic Gas Studio - GRB Relativistic Structured-Jet Afterglow Light Curves\n");
+    out.push_str("# HaloSight - GRB Relativistic Structured-Jet Afterglow Light Curves\n");
     let _ = writeln!(
         out,
         "# Preset: {} | Medium: {} | Structure: {} | z={:.4} (dL={:.2} Mpc)",
@@ -2513,7 +2513,7 @@ pub fn format_grb_apj_latex(res: &GrbAfterglowResult) -> String {
     out.push_str("\\enddata\n");
     let _ = writeln!(
         out,
-        "\\tablecomments{{Active model: {} ($p={:.2}$, $\\epsilon_e={:.3}$, $\\epsilon_B={:.1e}$, $\\Gamma_0={:.0}$, $\\Delta\\alpha_{{\\mathrm{{jb}}}}={:.2}$). Computed via Blandford--McKee blastwave dynamics and concentric-ring EATS relativistic Doppler integration in Cosmic Gas Studio.}}",
+        "\\tablecomments{{Active model: {} ($p={:.2}$, $\\epsilon_e={:.3}$, $\\epsilon_B={:.1e}$, $\\Gamma_0={:.0}$, $\\Delta\\alpha_{{\\mathrm{{jb}}}}={:.2}$). Computed via Blandford--McKee blastwave dynamics and concentric-ring EATS relativistic Doppler integration in HaloSight.}}",
         latex_escape(&res.preset_name),
         res.electron_p,
         res.eps_e,

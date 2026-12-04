@@ -287,7 +287,7 @@ describe('Guided Science Workflows v2 — 10 Scale-Ladder Pipelines & Integrity 
     assert.equal(script.includes('Cosmic Gas Studio'), false);
   });
 
-  it('covers all 4 Cosmic Gas Studio scales and key Wave 62A/62B/61A/61B labs across the 10 workflows', () => {
+  it('covers all 4 HaloSight scales and key Wave 62A/62B/61A/61B labs across the 10 workflows', () => {
     const scalesCovered = new Set(SCIENCE_WORKFLOWS.map((w) => w.targetScale));
     for (const requiredScale of ['ISM', 'CGM', 'ICM', 'IGM'] as const) {
       assert.ok(scalesCovered.has(requiredScale), `missing scale ${requiredScale} in SCIENCE_WORKFLOWS`);

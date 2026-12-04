@@ -2665,7 +2665,7 @@ pub fn format_xrism_sz_csv(
     sz: Option<&XrismSzHydrostaticResult>,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str("# Cosmic Gas Studio - Wave 51B XRISM Microcalorimeter, SZ & Hydrostatic Bias Export\n");
+    out.push_str("# HaloSight - Wave 51B XRISM Microcalorimeter, SZ & Hydrostatic Bias Export\n");
     if let Some(s) = spec {
         let _ = writeln!(
             out,
@@ -2726,7 +2726,7 @@ pub fn format_xrism_sz_apj_latex(
     sz: Option<&XrismSzHydrostaticResult>,
 ) -> String {
     let mut out = String::with_capacity(3072);
-    out.push_str("% Cosmic Gas Studio - Wave 51B XRISM Microcalorimeter, SZ & Hydrostatic Bias Table\n");
+    out.push_str("% HaloSight - Wave 51B XRISM Microcalorimeter, SZ & Hydrostatic Bias Table\n");
     out.push_str("\\begin{deluxetable*}{lcccccc}\n");
     out.push_str("\\tablecaption{XRISM Resolve Fe-K Microcalorimeter, SZ, and Hydrostatic Mass Bias Summary\\label{tab:xrism_sz}}\n");
     out.push_str("\\tablehead{\n");
@@ -2787,7 +2787,7 @@ pub fn format_xrism_sz_apj_latex(
     }
 
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Synthesized with Cosmic Gas Studio pure-Rust XRISM Resolve 5\\,eV microcalorimeter and SZ/HSE engine. $P_{\\rm NT}/P_{\\rm tot} = \\mu m_p \\sigma_{\\rm turb}^2 / (k_B T + \\mu m_p \\sigma_{\\rm turb}^2)$ and $1 - b = M_{\\rm HSE}/M_{\\rm true}$.}\n");
+    out.push_str("\\tablecomments{Synthesized with HaloSight pure-Rust XRISM Resolve 5\\,eV microcalorimeter and SZ/HSE engine. $P_{\\rm NT}/P_{\\rm tot} = \\mu m_p \\sigma_{\\rm turb}^2 / (k_B T + \\mu m_p \\sigma_{\\rm turb}^2)$ and $1 - b = M_{\\rm HSE}/M_{\\rm true}$.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

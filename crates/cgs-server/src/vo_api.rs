@@ -393,7 +393,7 @@ fn build_votable_for_request(
                         .clone()
                         .unwrap_or_else(|| format!("{obj_name} Sightline Catalog"));
                     let desc = format!(
-                        "Sightline & galaxy catalog ({} rows) exported by Cosmic Gas Studio v{ENGINE_VERSION} for {obj_name} ({suite}).",
+                        "Sightline & galaxy catalog ({} rows) exported by HaloSight v{ENGINE_VERSION} for {obj_name} ({suite}).",
                         rows.len()
                     );
                     let doc = try_build_dynamic_catalog_votable(&tname, &desc, rows)?;
@@ -424,7 +424,7 @@ fn build_votable_for_request(
                 .collect();
             let doc = build_dynamic_catalog_votable(
                 "CosmicGasStudio_AtlasCatalog",
-                &format!("Cosmic Gas Studio v{ENGINE_VERSION} Multi-Scale Atlas Catalog"),
+                &format!("HaloSight v{ENGINE_VERSION} Multi-Scale Atlas Catalog"),
                 &atlas_rows,
             );
             Ok((doc, "cgs-atlas-catalog.vot".to_string()))
@@ -771,7 +771,7 @@ async fn load_local_samp_lockfile(
 /// so the SAMP lockfile `secret` and `samp.private-key` can never leak off loopback.
 pub(crate) fn build_samp_loopback_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .user_agent(format!("halosight/{ENGINE_VERSION}"))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
@@ -1078,7 +1078,7 @@ pub async fn execute_samp_broadcast(
         .name
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Cosmic Gas Studio - {obj_name}"));
+        .unwrap_or_else(|| format!("HaloSight - {obj_name}"));
 
     // Verify local SAMP hub availability and register BEFORE staging any asset in memory
     let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
@@ -1378,10 +1378,10 @@ pub async fn execute_samp_broadcast(
     };
 
     let mut meta = BTreeMap::new();
-    meta.insert("samp.name".into(), XmlRpcValue::String("Cosmic Gas Studio".into()));
+    meta.insert("samp.name".into(), XmlRpcValue::String("HaloSight".into()));
     meta.insert(
         "samp.description.text".into(),
-        XmlRpcValue::String(format!("Cosmic Gas Studio v{ENGINE_VERSION} VO Bridge")),
+        XmlRpcValue::String(format!("HaloSight v{ENGINE_VERSION} VO Bridge")),
     );
     let _ = samp_xmlrpc_post(
         &state.samp_http_client,

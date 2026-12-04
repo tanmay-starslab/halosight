@@ -1791,6 +1791,11 @@ export class Viewport3D {
     });
   }
 
+  /** Wave 88C: walk the server's IGM-to-galaxy zoom ladder toward a loaded-frame target [kpc]. */
+  zoomToSvoTarget(targetKpc?: [number, number, number]): void {
+    this.post({ type: 'cgs:svo-zoom', targetKpc: targetKpc ?? null });
+  }
+
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
   }
@@ -2774,6 +2779,28 @@ export class Viewport3D {
       // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
       // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
       this.postRaw({ type: 'cgs:capture-frame', requestId });
+    });
+  }
+
+  /** 88B: the shown gas cube for the offline HTML export (getExportCube in portals/cgm/js/viewer3d.js). */
+  requestExportCube(timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    const win = this.iframe?.contentWindow;
+    if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
+    const requestId = `cgs-cube-${++this.captureSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      const done = (cube: Record<string, unknown> | null) => {
+        window.clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        resolve(cube);
+      };
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data as { type?: string; requestId?: string; cube?: unknown } | null;
+        if (ev.source !== win || d?.type !== 'cgs:export-cube-result' || d.requestId !== requestId) return;
+        done(d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null);
+      };
+      const timer = window.setTimeout(() => done(null), timeoutMs);
+      window.addEventListener('message', onMsg);
+      this.postRaw({ type: 'cgs:export-cube', requestId });
     });
   }
 

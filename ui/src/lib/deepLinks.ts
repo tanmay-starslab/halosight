@@ -1,5 +1,5 @@
 /**
- * Pure URL deep-link parameter validation and formatting helpers for Cosmic Gas Studio.
+ * Pure URL deep-link parameter validation and formatting helpers for HaloSight.
  *
  * Covers the Wave 60C query contract (`?mode=&theme=&dataset=&layer=&palette=&lab=&preset=`)
  * shared across studio hydration and reproducible `.cgsproj.json` project bundles.
