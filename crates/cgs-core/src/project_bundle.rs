@@ -62,11 +62,13 @@ pub const VALID_LAYERS: &[&str] = &[
 /// Active dataset specification within a `.cgsproj.json` project bundle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectDatasetSpec {
-    #[serde(default = "default_dataset_id")]
+    // No serde fallbacks here: a missing dataset must reach the validator's error path
+    // instead of silently becoming the TNG50 demo halo.
+    #[serde(default)]
     pub id: String,
-    #[serde(default = "default_sim_code")]
+    #[serde(default)]
     pub simulation_code: String,
-    #[serde(default = "default_halo_id")]
+    #[serde(default)]
     pub halo_id: String,
     #[serde(default)]
     pub redshift: f64,
@@ -203,7 +205,7 @@ pub struct ProjectActiveLabSpec {
 /// Versioned `.cgsproj.json` Studio Project Bundle (Schema v1.0).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CgsProjectBundle {
-    #[serde(default = "default_schema_version")]
+    #[serde(default)]
     pub schema_version: String,
     #[serde(default = "default_app_version")]
     pub app_version: String,
@@ -219,7 +221,7 @@ pub struct CgsProjectBundle {
     pub ui_mode: String,
     #[serde(default = "default_theme")]
     pub theme: String,
-    #[serde(default)]
+    #[serde(default = "empty_dataset_spec")]
     pub dataset: ProjectDatasetSpec,
     #[serde(default)]
     pub viewport: ProjectViewportSpec,
@@ -231,6 +233,15 @@ pub struct CgsProjectBundle {
     pub tags: Vec<String>,
     #[serde(default)]
     pub fingerprint: String,
+}
+
+fn empty_dataset_spec() -> ProjectDatasetSpec {
+    ProjectDatasetSpec {
+        id: String::new(),
+        simulation_code: String::new(),
+        halo_id: String::new(),
+        redshift: 0.0,
+    }
 }
 
 fn default_schema_version() -> String {
@@ -877,7 +888,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/stu2058}
 }"#,
         }
-    } else {
+    } else if matches_any(&[b"tng", b"illustris"]) {
         SuiteCitationSpec {
             key: "Nelson2019_TNG50",
             inline_cite: "Nelson et al. (2019, MNRAS, 490, 3234) and Pillepich et al. (2019, MNRAS, 490, 3196)",
@@ -891,6 +902,13 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   pages   = {3234-3261},
   doi     = {10.1093/mnras/stz2306}
 }"#,
+        }
+    } else {
+        // Unknown suite: cite nothing rather than fall back to TNG50.
+        SuiteCitationSpec {
+            key: "",
+            inline_cite: "",
+            bibtex: "",
         }
     }
 }
@@ -947,8 +965,14 @@ pub fn build_reproducibility_card(
         ""
     };
 
+    let suite_clause = if suite_cit.inline_cite.is_empty() {
+        String::new()
+    } else {
+        format!(" Simulation and benchmark data follow {}.", suite_cit.inline_cite)
+    };
+
     let methods_text = format!(
-        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}. Simulation and benchmark data follow {}.{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
+        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}.{}{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
         normalized.title,
         normalized.app_version,
         normalized.schema_version,
@@ -965,7 +989,7 @@ pub fn build_reproducibility_card(
         normalized.viewport.elevation_deg,
         normalized.viewport.zoom_kpc,
         svo_clause,
-        suite_cit.inline_cite,
+        suite_clause,
         ions_clause,
         lab_clause,
         deep_link_query,
@@ -1000,7 +1024,12 @@ pub fn build_reproducibility_card(
         ""
     };
 
-    let bibtex = format!("{cgs_bibtex}\n\n{}{cloudy_bibtex}", suite_cit.bibtex);
+    let suite_bibtex = if suite_cit.bibtex.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", suite_cit.bibtex)
+    };
+    let bibtex = format!("{cgs_bibtex}{suite_bibtex}{cloudy_bibtex}");
 
     let author_line = if normalized.author.is_empty() {
         "Unspecified".to_string()
@@ -1124,17 +1153,14 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     };
 
     // 3. Dataset validation & clamping
-    let norm_dataset_id = if bundle.dataset.id.trim().is_empty() {
-        warnings.push("Empty dataset.id; defaulted to 'cgm-488530'.".to_string());
-        default_dataset_id()
-    } else {
-        bundle.dataset.id.trim().to_string()
-    };
-    let norm_sim_code = if bundle.dataset.simulation_code.trim().is_empty() {
-        default_sim_code()
-    } else {
-        bundle.dataset.simulation_code.trim().to_string()
-    };
+    let norm_dataset_id = bundle.dataset.id.trim().to_string();
+    if norm_dataset_id.is_empty() {
+        errors.push("Missing dataset.id; a project bundle must name the dataset it was made from.".to_string());
+    }
+    let norm_sim_code = bundle.dataset.simulation_code.trim().to_string();
+    if norm_sim_code.is_empty() {
+        warnings.push("Missing dataset.simulation_code; no simulation suite is cited.".to_string());
+    }
     let norm_halo_id = if bundle.dataset.halo_id.trim().is_empty() {
         norm_dataset_id.clone()
     } else {
@@ -1338,7 +1364,10 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     let supplied_fp = bundle.fingerprint.trim();
 
     let (fingerprint_verified, fingerprint_status, tamper_detected) = if supplied_fp.is_empty() {
-        (true, "generated".to_string(), false)
+        warnings.push(
+            "No fingerprint supplied; contents were not checked against a recorded digest.".to_string(),
+        );
+        (false, "absent".to_string(), false)
     } else if supplied_fp.eq_ignore_ascii_case(&computed_fingerprint) {
         (true, "verified".to_string(), false)
     } else {
