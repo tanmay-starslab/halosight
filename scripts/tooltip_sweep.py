@@ -53,11 +53,11 @@ FRAME_JS = r"""
   const ANCHORS = '[data-tooltip],[data-tip],[data-tip-title],[data-cgs-title],[title]';
   const SURFACES = '[role="tooltip"],[data-cgs-tooltip],.tip,[class*="tooltip" i],[id*="tooltip" i]';
   const SKIP = new Set(['IFRAME', 'SCRIPT', 'STYLE', 'LINK', 'HTML', 'HEAD', 'BODY']);
-  const shown = (e) => {
+  const shown = (e, onScreen = true) => {
     if (!e.isConnected || e.closest('[hidden]')) return false;
     const r = e.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
-    if (r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight) return false;
+    if (onScreen && (r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight)) return false;
     for (let c = e; c && c.nodeType === 1; c = c.parentElement) {
       const s = getComputedStyle(c);
       if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) < 0.05) return false;
@@ -82,10 +82,24 @@ FRAME_JS = r"""
   };
   window.__ts = {
     collect() {
-      window.__tsEls = [...document.querySelectorAll(ANCHORS)].filter((e) => !SKIP.has(e.tagName) && shown(e) && text(e));
+      window.__tsEls = [...document.querySelectorAll(ANCHORS)].filter((e) => !SKIP.has(e.tagName) && shown(e, false) && text(e));
       return window.__tsEls.map(desc);
     },
+    // drop the focus a click left behind, so a focus tooltip is not mistaken for a static surface
+    blur() { const a = document.activeElement; if (a && a !== document.body && a.tagName !== 'IFRAME') a.blur(); },
     hovered(i) { const e = window.__tsEls[i]; return !!e && e.isConnected && e.matches(':hover'); },
+    // scroll an off-screen anchor (inside a scrolling lab or panel) into view; false when something else covers it
+    reach(i) {
+      const e = window.__tsEls[i];
+      if (!e || !e.isConnected) return false;
+      let r = e.getBoundingClientRect();
+      if (r.top < 0 || r.left < 0 || r.bottom > innerHeight || r.right > innerWidth) {
+        e.scrollIntoView({ block: 'center', inline: 'center' });
+        r = e.getBoundingClientRect();
+      }
+      const t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!t && (e === t || e.contains(t));
+    },
     baseline() { window.__tsBase = new Set(surfaces()); },
     neutral() {
       // a point whose hit chain has no tooltip anchor, no iframe and no canvas
@@ -144,39 +158,72 @@ def each_frame(page, expr):
     return res
 
 
+def baseline(fs):
+    for g in fs:
+        try:
+            g.evaluate("window.__ts.baseline()")
+        except Exception:
+            pass
+
+
+def anchor_box(f, i):
+    try:
+        handle = f.evaluate_handle("i => window.__tsEls[i]", i).as_element()
+        return handle.bounding_box() if handle else None
+    except Exception:
+        return None
+
+
 def sweep_state(page, name, max_anchors, wait_ms):
-    """Hover each anchor of the current page state. Returns (checked, duplicates, missing)."""
+    """Hover each anchor of the current page state. Returns (checked, duplicates, missing).
+
+    Anchors are visited in reading order straight from one to the next, the way a user moves, so
+    a tooltip left behind by the previous anchor (in this frame or another one) counts as a
+    duplicate. When the next anchor is covered (for example by the current tooltip), the pointer
+    rests on an empty spot first.
+    """
     fs = frames(page)
+    for f in fs:
+        try:
+            f.evaluate("window.__ts.blur()")
+        except Exception:
+            pass
+    page.wait_for_timeout(300)
     targets = []
     for f in fs:
         try:
             targets += [(f, i, d) for i, d in enumerate(f.evaluate("window.__ts.collect()"))]
         except Exception:
             pass
+    boxes = {(id(f), i): anchor_box(f, i) for f, i, _ in targets}
+    targets.sort(key=lambda t: (round((boxes[(id(t[0]), t[1])] or {"y": 1e9})["y"] / 8), (boxes[(id(t[0]), t[1])] or {"x": 0})["x"]))
     neutral = page.main_frame.evaluate("window.__ts.neutral()") or [2, page.viewport_size["height"] - 2]
+    page.mouse.move(*neutral)
+    page.wait_for_timeout(250)
+    baseline(fs)
     dups, missing, checked = [], [], 0
     for f, i, d in targets[:max_anchors] if max_anchors else targets:
-        page.mouse.move(*neutral)
-        page.wait_for_timeout(250)
-        for g in fs:
-            try:
-                g.evaluate("window.__ts.baseline()")
-            except Exception:
-                pass
         try:
-            handle = f.evaluate_handle("i => window.__tsEls[i]", i).as_element()
-            box = handle.bounding_box() if handle else None
+            reachable = f.evaluate("i => window.__ts.reach(i)", i)
+            if not reachable:
+                page.mouse.move(*neutral)
+                page.wait_for_timeout(250)
+                baseline(fs)
+                reachable = f.evaluate("i => window.__ts.reach(i)", i)
         except Exception:
-            box = None
+            continue
+        if not reachable:
+            continue  # covered by a modal or another panel at this state
+        box = anchor_box(f, i)
         if not box:
             continue
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-        page.wait_for_timeout(wait_ms)
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=4)
         try:
             if not f.evaluate("i => window.__ts.hovered(i)", i):
                 continue  # covered by another element: not reachable by a user's pointer here
         except Exception:
             continue
+        page.wait_for_timeout(wait_ms)
         found = each_frame(page, "window.__ts.count()")
         checked += 1
         if len(found) > 1:
@@ -206,6 +253,8 @@ def build_states(ctx, base):
     states = [(f"tab:{w}", "/", [f"#cgs-ws-tab-{w}"]) for w in WORKSPACES]
     states += [(f"menu:{m}", "/", [f'.menu-trigger[data-menu="{m}"]']) for m in ("file", "view", "help")]
     states += [("settings", "/", ['[data-rail-util="open-settings"]']), ("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"])]
+    states.append(("ask", "/", ['[data-action="toggle-ask"]']))
+    states.append(("popout:workspace", "/", ['[data-action="popout-workspace"]']))
     page = open_page(ctx, base, "/")
     js_click(page, ".menu-trigger[data-cmd=open-labs-hub]")
     labs = page.evaluate("() => [...new Set([...document.querySelectorAll('.labs-hub-window [data-lab-id][data-action-key]')].map(e => e.dataset.labId))]")
@@ -239,19 +288,29 @@ def run(base, max_anchors, wait_ms, shard, only, report_path):
         for name, path, clicks in states:
             t0 = time.time()
             page = open_page(ctx, base, path)
+            target = page
             try:
-                if not all(js_click(page, sel) for sel in clicks):
+                if name.startswith("popout:"):  # the pop-out window is a second page with its own tooltip engine
+                    with ctx.expect_page(timeout=15000) as popup:
+                        js_click(page, clicks[0])
+                    target = popup.value
+                    target.wait_for_load_state("domcontentloaded")
+                    target.wait_for_timeout(2500)
+                elif not all(js_click(page, sel) for sel in clicks):
                     print(f"SKIP {name}: control not found", flush=True)
                     continue
-                checked, dups, missing = sweep_state(page, name, max_anchors, wait_ms)
+                checked, dups, missing = sweep_state(target, name, max_anchors, wait_ms)
             finally:
-                page.close()
+                for pg in {page, target}:
+                    pg.close()
             total += checked
             all_dups += dups
             all_missing += missing
             print(f"{name}: {checked} hovered, {len(dups)} duplicate, {len(missing)} missing ({time.time() - t0:.0f}s)", flush=True)
             for d in dups:
                 print(f"  DUPLICATE {d['anchor']}: {d['tooltips']}", flush=True)
+            for m in missing:
+                print(f"  missing {m['anchor']}", flush=True)
         browser.close()
     if report_path:
         Path(report_path).write_text(json.dumps({"hovered": total, "duplicates": all_dups, "missing": all_missing}, indent=1, ensure_ascii=False))
