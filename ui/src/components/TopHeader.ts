@@ -259,13 +259,13 @@ function ensureTopHeaderStyles(): void {
     /* Phones and narrow tablets: two header rows instead of a hidden sideways scroller.
        Row 1: rail toggle, brand, menus, then the action buttons. Row 2: view tabs, object chip, Explorer/Research. */
     @media (max-width: 900px) {
-      :root:not([data-popout='true']) .studio-shell {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell {
         grid-template-rows: auto minmax(0, 1fr) auto !important;
       }
-      :root[data-perf-footer='false']:not([data-popout='true']) .studio-shell {
+      :root[data-perf-footer='false']:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell {
         grid-template-rows: auto minmax(0, 1fr) !important;
       }
-      :root:not([data-popout='true']) .studio-shell .top-header {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
@@ -275,31 +275,36 @@ function ensureTopHeaderStyles(): void {
         padding: 3px 6px;
         overflow: visible;
       }
-      :root:not([data-popout='true']) .studio-shell .top-header::after {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header::after {
         content: '';
         order: 2;
         flex-basis: 100%;
         height: 0;
       }
-      :root:not([data-popout='true']) .studio-shell .top-header .header-center,
-      :root:not([data-popout='true']) .studio-shell .top-header .header-right {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-center,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right {
         display: contents;
       }
-      .studio-shell .top-header .header-left {
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-left {
         order: 0;
       }
-      .studio-shell .top-header .header-right > * {
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > * {
         order: 1;
       }
-      .studio-shell .top-header .header-split-toggle {
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-split-toggle {
         margin-left: auto;
       }
-      .studio-shell .top-header .header-center > *,
-      .studio-shell .top-header .header-right > .ui-mode-segmented {
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-center > *,
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
         order: 3;
       }
-      .studio-shell .top-header .header-right > .ui-mode-segmented {
+      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
         margin-left: auto;
+      }
+      /* Fixed drawers sit 8px below the header, which is 69px tall here instead of 40px. */
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) #ask-chat-drawer,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .nb-drawer.nb-dock-side {
+        top: 77px;
       }
     }
   `;
