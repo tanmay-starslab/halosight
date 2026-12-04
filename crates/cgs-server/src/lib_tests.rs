@@ -5617,6 +5617,36 @@ use std::io::Read;
         for pair in z_samples.windows(2) {
             assert!(pair[1].as_f64().unwrap() > pair[0].as_f64().unwrap());
         }
+        // z = 0.25..0.6 sits inside the CLOUDY table, so no redshift clamp is reported.
+        assert_eq!(j["provenance"]["lut_z_clamped"], false);
+        assert!(j["provenance"]["lut_clamped_fraction"].is_number());
+        // The demo snapshot has no header cosmology: Planck 2018 fallback, reported as used.
+        assert_eq!(j["cosmology"]["h0_kms_mpc"].as_f64(), Some(67.36));
+
+        // 3b. z_start = 3.5 lies past the table's z = 3: reported, not silently clamped.
+        let resp_hi = app
+            .clone()
+            .oneshot(post(
+                "/api/raycast/compound",
+                serde_json::json!({
+                    "origin_kpc": [15.0, -20.0, 5.0],
+                    "direction": [0.8, 0.3, 0.52],
+                    "total_length_kpc": 500.0,
+                    "z_start": 3.5
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::OK);
+        let jh: serde_json::Value =
+            serde_json::from_slice(&resp_hi.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jh["provenance"]["lut_z_clamped"], true);
+        assert!(jh["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "LutBoundaryClamped"));
 
         // 4. Verify ?format=cddf_csv on /api/survey/absorber-catalog
         let resp_cddf_csv = app
