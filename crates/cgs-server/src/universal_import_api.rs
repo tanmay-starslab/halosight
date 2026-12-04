@@ -1277,4 +1277,25 @@ mod tests {
         super::load_blocking(&state, req, &live).unwrap();
         assert!(state.current_snapshot_version() > v0);
     }
+
+    #[tokio::test]
+    async fn test_inspect_waits_for_an_import_slot() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-sem"),
+        );
+        let app = build_router(state);
+        let sem = super::import_semaphore();
+        let held = sem.clone().acquire_many_owned(2).await.unwrap();
+        let body = r#"{"demo_id":"astropy_ecsv"}"#.to_string();
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            post_json(&app, "/api/import/inspect", body.clone()),
+        )
+        .await;
+        assert!(blocked.is_err(), "inspect must queue while both slots are taken");
+        drop(held);
+        let (st, _) = post_json(&app, "/api/import/inspect", body).await;
+        assert_eq!(st, StatusCode::OK);
+    }
 }
