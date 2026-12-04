@@ -159,6 +159,36 @@ use std::io::Read;
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.len(), 32 * 32 * 32 * 4);
 
+        // 5b. Exact (pixel-integrated) Wendland C2 deposition is selectable; unknown names are 400.
+        for (dep, status) in [("exact_wendland", StatusCode::OK), ("splash", StatusCode::BAD_REQUEST)] {
+            let body = serde_json::json!({
+                "center_kpc": [0.0, 0.0, 0.0],
+                "half_width_kpc": 150.0,
+                "resolution": 16,
+                "field": "nH",
+                "encoding": "f32",
+                "deposition": dep
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/voxelize")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status, "deposition {dep}");
+            if status == StatusCode::OK {
+                assert_eq!(resp.headers().get("x-cgs-deposition").unwrap(), "exact_wendland");
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(bytes.len(), 16 * 16 * 16 * 4);
+            }
+        }
+
         // 6. GET /api/emission-lines (12 CLOUDY c17.03 lines)
         let resp = app
             .clone()

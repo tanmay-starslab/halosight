@@ -22,11 +22,12 @@ use cgs_core::{
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode},
     volume::{
-        voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
+        voxelize_cube_raw, voxelize_cube_with, voxelize_multilevel_with_stretch,
         MultilevelVolumeRequest, VolumeField, VolumeRequest,
     },
     voronoi_render::{render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField},
 };
+use cgs_core::sph_deposit::Deposition;
 use serde::{Deserialize, Serialize};
 use std::sync::{atomic::Ordering, Arc, OnceLock};
 use std::time::Instant;
@@ -60,6 +61,9 @@ pub struct VolumeApiRequest {
     /// Auto-stretch mode: `manifest` | `minmax` | `zscale` | `asinh` | `percentile`.
     #[serde(default)]
     pub stretch: Option<String>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +96,8 @@ pub struct VolumeQueryRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub stretch: Option<String>,
+    #[serde(default)]
+    pub deposition: Option<String>,
 }
 
 fn default_resolution() -> usize {
@@ -164,8 +170,19 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .into_response();
     };
 
-    // Optional remote HF volume fetch when explicitly requested
-    if req.remote_hf.unwrap_or(false) {
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let Some(deposition) = Deposition::from_name(dep_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+            })),
+        )
+            .into_response();
+    };
+
+    // Optional remote HF volume fetch when explicitly requested (hosted cubes use fast deposition)
+    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast {
         if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
             if let Some(bytes) = try_fetch_remote_hf_bytes(
@@ -228,7 +245,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // Stretch limits and quantization are O(N log N) on up to 256^3 voxels, so they
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
-        let cube = voxelize_cube(&loaded.snapshot, &loaded.index, &vreq);
+        let cube = voxelize_cube_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
         let (z1, z2) = compute_stretch_limits(
@@ -293,6 +310,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let _ = HeaderValue::from_str(&cube.active_cells_used.to_string())
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
     if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -350,6 +368,7 @@ pub(crate) async fn volume_get_handler(
         box_size: q.box_size,
         remote_hf: q.remote_hf,
         stretch: q.stretch,
+        deposition: q.deposition,
     };
     execute_volume_request(state, req).await
 }
