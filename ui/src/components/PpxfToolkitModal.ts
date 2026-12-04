@@ -15,6 +15,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfPresetId =
   | 'early_type_elliptical'
@@ -872,9 +873,11 @@ export class PpxfToolkitModal {
       this.bridgeStatus = status;
       const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
       if (badge && this.bridgeStatus) {
-        badge.textContent = this.bridgeStatus.external_available
-          ? `Native Rust Engine + Python ppxf ${this.bridgeStatus.external_version ?? ''}`.trim()
-          : 'Native Rust Engine (External ppxf optional)';
+        if (this.bridgeStatus.external_available) {
+          setDetectedOnlyBadge(badge, `ppxf ${this.bridgeStatus.external_version ?? ''}`);
+        } else {
+          badge.textContent = 'Native Rust Engine (External ppxf optional)';
+        }
       }
       if (this.activeTab === 'export') {
         this.renderTabBody();

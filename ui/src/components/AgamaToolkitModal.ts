@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
 export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
 
@@ -998,9 +999,11 @@ export class AgamaToolkitModal {
       const status = (await resp.json()) as AgamaBridgeStatus;
       this.bridgeStatus = status;
       if (this.statusBadgeEl) {
-        this.statusBadgeEl.textContent = status.agama_available
-          ? `Rust + Python agama ${status.agama_version ?? ''}`.trim()
-          : 'Engine: Rust Native (Python fallback ready)';
+        if (status.agama_available) {
+          setDetectedOnlyBadge(this.statusBadgeEl, `agama ${status.agama_version ?? ''}`);
+        } else {
+          this.statusBadgeEl.textContent = 'Engine: Rust Native';
+        }
       }
     } catch {
       // Keep default native badge
@@ -1062,7 +1065,7 @@ export class AgamaToolkitModal {
       this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)} | ${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
     }
     if (this.footerInfoEl) {
-      const bridgeTxt = this.bridgeStatus?.agama_available ? 'Python agama detected' : 'Native Rust Staeckel-fudge';
+      const bridgeTxt = this.bridgeStatus?.agama_available ? 'Native Rust, agama detected' : 'Native Rust Staeckel-fudge';
       this.footerInfoEl.textContent = `${bridgeTxt} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
     }
   }

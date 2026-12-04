@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fe XVII 15.01 atomic data:** f = 2.31 and Gamma = 2.28e13 s^-1 from the NIST ASD (EBIT f = 2.32 +/- 0.17, Kuehn et al. 2022) in the synthesis, fitter and UI tables. The old pair (2.49, 2.70e13) matched no source.
 
 ### Added
+- **Any 3D Cartesian format yt reads now opens in the 3D view, maps and spectra**, not only RAMSES and Enzo: FLASH, Gadget binary, AMReX, Tipsy, ytdata and others go through `yt.load` in the bridge (grid leaf cells, or SPH gas particles with their smoothing lengths). The CGS1 code type is `YtGeneric` (11, FITS `SIMCODE = 'yt'`), not Athena++. Unrecognised files, 1D/2D or non-Cartesian data, missing gas density and particle data without SPH gas fail with a message that names the yt version and reader; fields filled with defaults are listed in `unit_warnings`.
 - `GET /api/splats/range?pack=&start=&count=` returns the pack header plus one record slice (at most 1,048,575 records, under the 64 MiB response cap). The Astro-3DGS stage controller streams packs through it, so packs whose prefix used to return HTTP 413 above about 29% now load to 100%.
 - `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal).
 - Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra: `scripts/build_salsa_compare_fixture.py`, `crates/cgs-core/tests/salsa_spectrum_compare.rs`, `docs/VALIDATION_SALSA_SPECTRA.md`.

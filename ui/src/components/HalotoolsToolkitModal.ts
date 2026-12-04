@@ -1073,10 +1073,10 @@ export class HalotoolsToolkitModal {
     }
     const parts: string[] = ['Native Rust'];
     if (this.engineStatus.halotools_available) {
-      parts.push(`halotools ${this.engineStatus.halotools_version ?? ''}`.trim());
+      parts.push(`halotools ${this.engineStatus.halotools_version ?? ''} detected`.replace(/\s+/g, ' '));
     }
     if (this.engineStatus.halomod_available) {
-      parts.push(`halomod ${this.engineStatus.halomod_version ?? ''}`.trim());
+      parts.push(`halomod ${this.engineStatus.halomod_version ?? ''} detected`.replace(/\s+/g, ' '));
     }
     if (!this.engineStatus.external_bridge_ready) {
       parts.push('Python Bridge Optional');
