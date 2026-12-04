@@ -17,6 +17,7 @@ import {
 } from '../lib/mapRequest';
 import { formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 /** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
 interface FieldMapResponse {
@@ -273,12 +274,12 @@ export class MapPanel {
     this.el.classList.add('is-loading');
     fetch(`${API_BASE}/api/maps/render`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     })
       .then(async (res) => {
-        const json = await res.json();
+        const json = await readPayload<FieldMapResponse & { error?: string }>(res);
         if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
         return json as FieldMapResponse;
       })
