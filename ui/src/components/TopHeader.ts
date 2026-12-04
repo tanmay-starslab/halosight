@@ -285,25 +285,26 @@ function ensureTopHeaderStyles(): void {
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right {
         display: contents;
       }
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-left {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-left {
         order: 0;
       }
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > * {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > * {
         order: 1;
       }
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-split-toggle {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-split-toggle {
         margin-left: auto;
       }
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-center > *,
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-center > *,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
         order: 3;
       }
-      :root:not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
         margin-left: auto;
       }
-      /* Fixed drawers sit 8px below the header, which is 69px tall here instead of 40px. */
+      /* Fixed drawers and toasts sit 8px below the header, which is 69px tall here instead of 40px. */
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) #ask-chat-drawer,
-      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .nb-drawer.nb-dock-side {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .nb-drawer.nb-dock-side,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .cgs-toast {
         top: 77px;
       }
     }
