@@ -1,4 +1,4 @@
-"""Contributor docs (ARCHITECTURE, CONTRIBUTING, GUIDE, QA, DEMO), container and CI parity with the code."""
+"""Contributor docs (ARCHITECTURE, CONTRIBUTING, GUIDE, QA, DEMO, JOSS paper), container and CI parity with the code."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-THEME_DOCS = ("ARCHITECTURE.md", "CONTRIBUTING.md", "DEMO.md", "docs/GUIDE.md", "docs/QA.md")
+THEME_DOCS = ("ARCHITECTURE.md", "CONTRIBUTING.md", "DEMO.md", "docs/GUIDE.md", "docs/QA.md", "paper/paper.md")
 
 
 def _read(rel: str) -> str:
