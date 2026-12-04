@@ -18,6 +18,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 import { escapeHtml } from '../utils/mathFormat';
+import { noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
 export type SpectraFrameMode = 'rest' | 'obs';
@@ -533,7 +534,7 @@ export class StatusBar {
       const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-sb-cmd]');
       if (!btn) return;
       const cmd = btn.dataset.sbCmd;
-      if (!cmd) return;
+      if (!cmd || btn.getAttribute('aria-disabled') === 'true') return;
       this.runContextCommand(cmd);
     });
   }
@@ -686,6 +687,7 @@ export class StatusBar {
           aria-pressed="${String(state.layers.virialShell)}"
           aria-label="Toggle Virial Ring and Grid"
           data-tip-title="Toggle Virial Ring and Grid"
+          ${scaleHasHostHalo(obj.scale) ? '' : `aria-disabled="true" data-tip="${escapeHtml(noHostHaloReason(obj.scale))}"`}
         >
           ${renderSbVirialIcon()}
           <span class="sb-btn-label">Virial Ring</span>

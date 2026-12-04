@@ -340,7 +340,7 @@ describe('Wave 92A: Volume-to-2D yt ProjectionPlot & SlicePlot Parity', () => {
 
   it('wires FitsWorkspace.ts for crisp non-smoothed rendering, volume 2D engine, and Calm Graphite hygiene', () => {
     const src = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
-    assert.ok(src.includes('computeVolumeProjection2D'), 'FitsWorkspace must call computeVolumeProjection2D');
+    assert.ok(src.includes('projectVolume2DOffThread'), 'FitsWorkspace must run computeVolumeProjection2D (in its worker)');
     assert.ok(src.includes('computeVolumeSlice2D'), 'FitsWorkspace must call computeVolumeSlice2D');
     assert.ok(src.includes('fetchVolumeCube'), 'FitsWorkspace must fetch real volume cubes via fetchVolumeCube');
     assert.ok(src.includes('ctx.imageSmoothingEnabled = false'), 'FitsWorkspace must draw crisp non-blurred pixels');

@@ -396,8 +396,8 @@ export class JwstAlmaModal {
             </select>
 
             <div class="ja-seg-group" role="group" aria-label="Dust attenuation law">
-              <button type="button" class="ja-seg-btn active" data-ja-dust="calzetti2000" aria-pressed="true" title="Calzetti et al. (2000) starburst attenuation curve (R_V = 4.05)">Calzetti</button>
-              <button type="button" class="ja-seg-btn" data-ja-dust="cardelli1989" aria-pressed="false" title="Cardelli, Clayton &amp; Mathis (1989) extinction curve (R_V = 3.10)">CCM89</button>
+              <button type="button" class="ja-seg-btn active" data-ja-dust="calzetti2000" aria-pressed="true" data-tooltip="Calzetti et al. (2000) starburst attenuation curve (R_V = 4.05)">Calzetti</button>
+              <button type="button" class="ja-seg-btn" data-ja-dust="cardelli1989" aria-pressed="false" data-tooltip="Cardelli, Clayton &amp; Mathis (1989) extinction curve (R_V = 3.10)">CCM89</button>
             </div>
 
             <div class="ja-seg-group" role="group" aria-label="Observatory workspace view">
@@ -407,17 +407,17 @@ export class JwstAlmaModal {
               <button type="button" class="ja-seg-btn" data-ja-tab="sed" aria-pressed="false">SED Table</button>
             </div>
 
-            <button type="button" class="ja-action-btn" data-ja-fits title="Download active 2D nebular/dust map as FITS/WCS">
+            <button type="button" class="ja-action-btn" data-ja-fits data-tooltip="Download active 2D nebular/dust map as FITS/WCS">
               ${iconSvg('download', 12)}
               <span>FITS</span>
             </button>
-            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-csv title="Export radial metallicity gradient and JWST/ALMA photometry as CSV">
+            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-csv data-tooltip="Export radial metallicity gradient and JWST/ALMA photometry as CSV">
               <span>CSV</span>
             </button>
-            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-latex title="Copy ApJ LaTeX deluxetable summary to clipboard">
+            <button type="button" class="ja-action-btn ja-action-secondary" data-ja-latex data-tooltip="Copy ApJ LaTeX deluxetable summary to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn" data-ja-close aria-label="Close JWST and ALMA Nebular Observatory" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-ja-close aria-label="Close JWST and ALMA Nebular Observatory" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -490,7 +490,7 @@ export class JwstAlmaModal {
                 </div>
               </div>
               <div class="ja-sed-controls">
-                <label class="ja-z-control" title="Shift galaxy SED from z = 0 to z = 10 across JWST NIRCam/MIRI and ALMA bands">
+                <label class="ja-z-control" data-tooltip="Shift galaxy SED from z = 0 to z = 10 across JWST NIRCam/MIRI and ALMA bands">
                   <span class="ja-z-label">${formatMathHtml('z')}</span>
                   <input
                     type="range"

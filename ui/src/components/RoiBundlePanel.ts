@@ -987,21 +987,21 @@ export class RoiBundlePanel {
             type="button"
             class="roi-icon-btn"
             data-action="toggle-dock"
-            title="Toggle floating or docked drawer"
+            data-tooltip="Toggle floating or docked drawer"
             aria-label="Toggle docked drawer"
           >◫</button>
           <button
             type="button"
             class="roi-icon-btn"
             data-action="toggle-collapse"
-            title="Collapse or expand ROI Probe"
+            data-tooltip="Collapse or expand ROI Probe"
             aria-label="Collapse ROI Probe"
           >–</button>
           <button
             type="button"
             class="roi-icon-btn"
             data-action="close-roi-panel"
-            title="Close ROI Probe"
+            data-tooltip="Close ROI Probe"
             aria-label="Close ROI Probe"
           >&times;</button>
         </div>

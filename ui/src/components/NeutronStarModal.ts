@@ -414,10 +414,10 @@ export class NeutronStarModal {
                 <option value="dd2">DD2 (RMF Stiff)</option>
               </select>
             </div>
-            <button class="ns-btn" type="button" data-action="export-csv" title="Download TOV M-R-Lambda table as RFC-4180 CSV">CSV</button>
-            <button class="ns-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX EoS scorecard">ApJ LaTeX</button>
-            <button class="ns-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="ns-btn" type="button" data-action="reset" title="Reset parameters to SLy4 fiducial & Crab pulsar">Reset</button>
+            <button class="ns-btn" type="button" data-action="export-csv" data-tooltip="Download TOV M-R-Lambda table as RFC-4180 CSV">CSV</button>
+            <button class="ns-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX EoS scorecard">ApJ LaTeX</button>
+            <button class="ns-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="ns-btn" type="button" data-action="reset" data-tooltip="Reset parameters to SLy4 fiducial & Crab pulsar">Reset</button>
             <button class="ns-close-btn" type="button" data-action="close" aria-label="Close Observatory">
               ${iconSvg('close', 14)}
             </button>

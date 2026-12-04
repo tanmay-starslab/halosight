@@ -59,7 +59,7 @@ describe('Wave 50E Remaining Non-Toolkit Science Modals — Security, Correctnes
 
     // Preset bar attributes and label
     assert.match(src, /data-preset="\$\{escapeHtml\(p\.id\)\}"/);
-    assert.match(src, /title="\$\{escapeHtml\(p\.description\)\}"/);
+    assert.match(src, /data-tooltip="\$\{escapeHtml\(p\.description\)\}"/);
     assert.match(src, />\$\{escapeHtml\(p\.short_label\)\}<\/button>/);
 
     // Predictive checks table

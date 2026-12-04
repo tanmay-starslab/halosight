@@ -452,10 +452,10 @@ export class XrismSzModal {
                 <option value="active_snapshot">TNG-Cluster Active Snapshot</option>
               </select>
             </label>
-            <button type="button" class="xrism-btn" data-action="export-csv" title="Export spectrum & radial profiles as CSV">
+            <button type="button" class="xrism-btn" data-action="export-csv" data-tooltip="Export spectrum & radial profiles as CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="xrism-btn" data-action="export-latex" title="Export ApJ deluxetable* LaTeX">
+            <button type="button" class="xrism-btn" data-action="export-latex" data-tooltip="Export ApJ deluxetable* LaTeX">
               ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
             </button>
             <button type="button" class="xrism-close-btn" data-action="close" aria-label="Close XRISM SZ Lab">

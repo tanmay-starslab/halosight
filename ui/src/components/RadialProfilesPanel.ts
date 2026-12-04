@@ -653,7 +653,7 @@ export class RadialProfilesPanel {
       <div class="rp-scorecard" data-rp-scorecard>
         <div class="rp-metrics-row" data-rp-metrics></div>
         <div class="obs-scorecard-pill is-inline" data-rp-obs-scorecard hidden></div>
-        <span class="rp-prov" title="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
+        <span class="rp-prov" data-tooltip="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
       </div>
     `;
 
@@ -895,13 +895,13 @@ export class RadialProfilesPanel {
     this.ccPillEl.innerHTML = formatMathHtml(
       `${code} | t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)} | K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
     );
-    this.ccPillEl.title = `${sc.classification} | min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)} | t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
+    this.ccPillEl.dataset.tooltip = `${sc.classification} | min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)} | t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
 
     const isLocal = res.source_kind.toLowerCase().includes('voronoi');
     const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
     const msStr = res.elapsed_ms < 10 ? res.elapsed_ms.toFixed(1) : Math.round(res.elapsed_ms).toString();
     this.sourceTagEl.textContent = `${shortSrc} | ${msStr} ms`;
-    this.sourceTagEl.title = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
+    this.sourceTagEl.dataset.tooltip = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
 
     const relaxCls = sc.relaxedness_label === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
     const bhseStr = sc.b_hse_median != null && Number.isFinite(sc.b_hse_median)
@@ -909,13 +909,13 @@ export class RadialProfilesPanel {
       : '--';
 
     this.scorecardMetricsEl.innerHTML = `
-      <span class="rp-metric" title="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
-      <span class="rp-metric" title="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
-      <span class="rp-metric" title="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
-      <span class="rp-metric" title="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
-      <span class="rp-metric" title="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
-      <span class="rp-metric" title="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
-      <span class="rp-metric" title="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
+      <span class="rp-metric" data-tooltip="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
+      <span class="rp-metric" data-tooltip="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
+      <span class="rp-metric" data-tooltip="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
+      <span class="rp-metric" data-tooltip="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
+      <span class="rp-metric" data-tooltip="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
+      <span class="rp-metric" data-tooltip="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
+      <span class="rp-metric" data-tooltip="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
     `;
   }
 

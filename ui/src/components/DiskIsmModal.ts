@@ -531,22 +531,22 @@ export class DiskIsmModal {
             <div class="diskism-seg" role="group" aria-label="H2 Partitioning Model">
               ${MODEL_META.map(
                 (m) =>
-                  `<button type="button" class="diskism-seg-btn${m.id === this.model ? ' active' : ''}" data-h2-model="${m.id}" title="${m.title}">${m.label}</button>`,
+                  `<button type="button" class="diskism-seg-btn${m.id === this.model ? ' active' : ''}" data-h2-model="${m.id}" data-tooltip="${m.title}">${m.label}</button>`,
               ).join('')}
             </div>
-            <button type="button" class="diskism-action-btn" data-action="export-csv" title="Export Disk Kinematics &amp; Circularities as CSV">
+            <button type="button" class="diskism-action-btn" data-action="export-csv" data-tooltip="Export Disk Kinematics &amp; Circularities as CSV">
               ${iconSvg('download', 13)}
               <span>Kinematics CSV</span>
             </button>
-            <button type="button" class="diskism-action-btn" data-action="export-hih2-csv" title="Export HI/H2 Radial Profiles &amp; Resolved KS Pixels as CSV">
+            <button type="button" class="diskism-action-btn" data-action="export-hih2-csv" data-tooltip="Export HI/H2 Radial Profiles &amp; Resolved KS Pixels as CSV">
               ${iconSvg('download', 13)}
               <span>HI/H2 CSV</span>
             </button>
-            <button type="button" class="diskism-action-btn" data-action="export-png" title="Export 4-Panel Publication Grid as HiDPI PNG">
+            <button type="button" class="diskism-action-btn" data-action="export-png" data-tooltip="Export 4-Panel Publication Grid as HiDPI PNG">
               ${iconSvg('download', 13)}
               <span>Export PNG</span>
             </button>
-            <button type="button" class="diskism-close-btn" data-action="close" aria-label="Close Disk &amp; ISM Lab" title="Close (Esc)">&times;</button>
+            <button type="button" class="diskism-close-btn" data-action="close" aria-label="Close Disk &amp; ISM Lab" data-tooltip="Close (Esc)">&times;</button>
           </div>
         </div>
 

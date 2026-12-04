@@ -687,10 +687,10 @@ export class MultiSimCompareModal {
               <button type="button" class="ms-seg-btn" data-view-mode="iso">Iso</button>
             </div>
 
-            <button type="button" class="ms-action-btn" data-action="export-csv" title="Download Comparison CSV">CSV</button>
-            <button type="button" class="ms-action-btn" data-action="copy-latex" title="Copy ApJ Deluxetable LaTeX">LaTeX</button>
-            <button type="button" class="ms-action-btn" data-action="export-png" title="Export Comparison Studio PNG">PNG</button>
-            <button type="button" class="ms-close-btn" data-action="close" aria-label="Close Multi-Sim Comparison Studio" title="Close (Esc)">
+            <button type="button" class="ms-action-btn" data-action="export-csv" data-tooltip="Download Comparison CSV">CSV</button>
+            <button type="button" class="ms-action-btn" data-action="copy-latex" data-tooltip="Copy ApJ Deluxetable LaTeX">LaTeX</button>
+            <button type="button" class="ms-action-btn" data-action="export-png" data-tooltip="Export Comparison Studio PNG">PNG</button>
+            <button type="button" class="ms-close-btn" data-action="close" aria-label="Close Multi-Sim Comparison Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -702,7 +702,7 @@ export class MultiSimCompareModal {
             <select class="ms-select ms-sim-select" data-slot="ms-sim-a" aria-label="Simulation A target">
               ${this.buildObjectOptionsHtml(this.simA.id)}
             </select>
-            <button type="button" class="ms-swap-btn" data-action="swap-sims" title="Swap Simulation A and B" aria-label="Swap A and B">⇄</button>
+            <button type="button" class="ms-swap-btn" data-action="swap-sims" data-tooltip="Swap Simulation A and B" aria-label="Swap A and B">⇄</button>
             <span class="ms-sim-badge ms-badge-b">B</span>
             <select class="ms-select ms-sim-select" data-slot="ms-sim-b" aria-label="Simulation B target">
               ${this.buildObjectOptionsHtml(this.simB.id)}
@@ -722,9 +722,9 @@ export class MultiSimCompareModal {
               <button type="button" class="ms-chip-btn" data-action="blink-flip">Flip A/B</button>
             </div>
 
-            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-cam" title="Synchronize zoom and pan across both viewports">Lock Cam</button>
-            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-bounds" title="Lock identical colormap limits across A and B">Lock Scale</button>
-            <button type="button" class="ms-chip-btn mono" data-action="reset-zoom" data-slot="ms-zoom-readout" title="Reset synchronized zoom and pan">1.0x</button>
+            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-cam" data-tooltip="Synchronize zoom and pan across both viewports">Lock Cam</button>
+            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-bounds" data-tooltip="Lock identical colormap limits across A and B">Lock Scale</button>
+            <button type="button" class="ms-chip-btn mono" data-action="reset-zoom" data-slot="ms-zoom-readout" data-tooltip="Reset synchronized zoom and pan">1.0x</button>
           </div>
         </div>
 

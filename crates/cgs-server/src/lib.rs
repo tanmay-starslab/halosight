@@ -31,6 +31,7 @@ pub mod emcee_dynesty_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
+pub mod movie_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
@@ -435,6 +436,8 @@ pub struct AppState {
     pub vo_staged: Arc<RwLock<vo_api::VoStagedStore>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
+    /// HDF5 bridge CGS1 output cache (`<cache_dir>/snapcache`); `None` when disabled.
+    pub snap_cache: Option<Arc<DerivedDiskCache>>,
     pub hf_downloads: routes_hosted::HfDownloadCoordinator,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -566,6 +569,7 @@ impl AppState {
             vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf.clone())),
+            snap_cache: cgs_core::io::multifile::bridge_snapshot_cache(&cache_dir_buf).map(Arc::new),
             hf_downloads: routes_hosted::HfDownloadCoordinator::new(),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -650,6 +654,7 @@ impl AppState {
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
         let derived_root = cache.root().to_path_buf();
         self.cache = Arc::new(cache);
+        self.snap_cache = cgs_core::io::multifile::bridge_snapshot_cache(&derived_root).map(Arc::new);
         self.derived_cache = Arc::new(DerivedDiskCache::new(derived_root));
         self
     }

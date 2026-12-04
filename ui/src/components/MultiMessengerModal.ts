@@ -435,7 +435,7 @@ export class MultiMessengerModal {
               type="button"
               class="mm-fits-btn"
               data-mm-download-fits
-              title="Download active 2D map as standards-compliant FITS with WCS headers"
+              data-tooltip="Download active 2D map as standards-compliant FITS with WCS headers"
             >
               ${iconSvg('download', 13)}
               <span>Download FITS</span>
@@ -446,7 +446,7 @@ export class MultiMessengerModal {
               class="icon-btn"
               data-mm-close
               aria-label="Close Multi-Messenger and X-Ray Studio"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
