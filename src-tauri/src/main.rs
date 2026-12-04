@@ -33,6 +33,18 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&quit_item)
         .build()?;
 
+    // macOS routes Cmd+C/V/X/A/Z in text fields through Edit menu key equivalents; without this
+    // submenu they do nothing. Same items as tauri's Menu::default.
+    let edit_menu = SubmenuBuilder::new(handle, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+
     let layout_split = MenuItemBuilder::with_id("menu:layout-split", "Split View").build(handle)?;
     let layout_3d = MenuItemBuilder::with_id("menu:layout-3d", "3D Volume").build(handle)?;
     let layout_spectra =
@@ -98,8 +110,15 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         builder.item(&app_menu)
     };
 
+    let builder = builder.item(&file_menu);
+    // Windows and Linux webviews handle clipboard keys themselves; tauri's default menu is macOS-only too.
+    let builder = if cfg!(target_os = "macos") {
+        builder.item(&edit_menu)
+    } else {
+        builder
+    };
+
     builder
-        .item(&file_menu)
         .item(&view_menu)
         .item(&scale_menu)
         .item(&help_menu)
