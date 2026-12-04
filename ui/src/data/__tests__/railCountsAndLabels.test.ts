@@ -29,7 +29,9 @@ test('box-length labels exist only for ISM/IGM volumes, which the rail card labe
     assert.equal(isLength, obj.scale === 'ISM' || obj.scale === 'IGM', `${obj.id}: ${obj.massLabel}`);
   }
   const rail = read('components/ScaleRail.ts');
-  assert.ok(rail.includes("obj.massLabel.startsWith('L =') ? 'Box' : 'Mass'"));
+  assert.ok(
+    rail.includes("obj.massLabel.startsWith('L =') ? 'Box' : Number.isFinite(objectLogMass(obj)) ? 'Mass' : 'Type'"),
+  );
 });
 
 test('scale rail has no count badges, static counts or stale toolkit numbers', () => {
