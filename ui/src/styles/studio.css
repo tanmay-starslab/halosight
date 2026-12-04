@@ -1589,6 +1589,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   font-weight: 500;
   color: var(--text-secondary);
   padding: 2px 7px;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
   border-radius: 5px;
   transition: background-color 150ms var(--ease-flow), color 140ms ease;
 }
@@ -3140,7 +3141,7 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .spectra-explainer-link {
-  height: 18px;
+  height: 24px;
   padding: 0 7px;
   border-radius: 5px;
   border: 1px solid var(--border-hairline);
@@ -3198,7 +3199,7 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .spectra-explainer-link {
-    height: 17px;
+    height: 24px;
     padding: 0 5px;
     font-size: 10px;
   }

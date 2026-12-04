@@ -111,6 +111,7 @@ export function ensureBrushStyles(): void {
     }
     .cgs-subset-seg-btn {
       height: 24px;
+      min-width: 24px;
       padding: 0 6px;
       border-radius: 4px;
       font-size: 10.5px;

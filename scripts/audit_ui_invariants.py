@@ -325,6 +325,10 @@ def check_no_count_badges(root: Path) -> Tuple[int, List[str]]:
 CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 # Embedded CSS in .ts templates: anchor on a button-like class so JS braces never match.
 TS_BTN_RULE_RE = re.compile(r"(\.[\w-]*(?:btn|button)[\w-]*(?:[:\[][^{};]*)?)\s*\{([^{}]*)\}")
+# <button style="height:22px"> or class="...btn..." style="height:22px"
+INLINE_BTN_HEIGHT_RE = re.compile(
+    r"""(?:<button\b|class=["'][^"']*(?:btn|button)[^"']*["'])[^>]*style=["'][^"']*(?<![\w-])height\s*:\s*([\d.]+)px"""
+)
 BTN_SELECTOR_RE = re.compile(r"(?:btn|button|-toggle)\b(?![\w-])|\[role=.?button|toggle\]")
 MIN_TARGET_PX = 24.0  # WCAG 2.2 SC 2.5.8 Target Size (Minimum)
 
@@ -358,6 +362,10 @@ def check_target_size(root: Path) -> Tuple[int, List[str]]:
                     line = text.count("\n", 0, m.end(1) - len(m.group(1).lstrip())) + 1
                     violations.append(f"{rel}:{line}: {m.group(1).strip()[:70]} {bad} < 24px")
         else:
+            for m in INLINE_BTN_HEIGHT_RE.finditer(text):
+                if float(m.group(1)) < MIN_TARGET_PX:
+                    line = text.count("\n", 0, m.start()) + 1
+                    violations.append(f"{rel}:{line}: inline button height {m.group(1)}px < 24px")
             for m in TS_BTN_RULE_RE.finditer(text):
                 bad = _undersized(m.group(2))
                 if bad:
