@@ -125,8 +125,11 @@ class FindAmrOutputTest(unittest.TestCase):
         self.assertNotEqual(bridge.detect_sim_code({"Grid": {}})[0], "Enzo")
         self.assertNotEqual(bridge.detect_sim_code({"GridData": {}})[0], "Enzo")
         self.assertNotEqual(bridge.detect_sim_code({"Grid0001_meta": {}})[0], "Enzo")
-        fake_athena = {"prim": {}}
-        self.assertEqual(bridge.detect_sim_code(fake_athena), ("Athena++", 5))
+        class _FakeAthena(dict):  # .athdf root attributes (outputs/athena_hdf5.cpp)
+            attrs = {k: 0 for k in bridge.ATHENA_ROOT_ATTRS}
+
+        self.assertEqual(bridge.detect_sim_code(_FakeAthena(prim={})), ("Athena++", 5))
+        self.assertNotEqual(bridge.detect_sim_code({"prim": {}})[0], "Athena++")
         fake_ramses = {"hydro": {}}
         self.assertEqual(bridge.detect_sim_code(fake_ramses), ("RAMSES", 6))
 
