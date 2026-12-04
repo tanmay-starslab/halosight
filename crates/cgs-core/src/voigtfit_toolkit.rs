@@ -21,7 +21,7 @@
 //!   reduced $\chi^2_\nu$, AIC/BIC, normalized residuals, and DLA/sub-DLA/LLS/CGM
 //!   column-density classification.
 
-use crate::cos_lsf::CosLsf;
+use crate::cos_lsf::{CosLsf, Radix2Plan};
 use crate::snapshot::SplitMix64;
 use crate::voigt::{faddeeva_voigt_h, AMU_G, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
@@ -44,8 +44,9 @@ pub const MAX_VOIGTFIT_PIXELS: usize = 1_200;
 pub const MAX_VOIGTFIT_ITER: usize = 80;
 /// Largest LSF kernel half-width in grid pixels; finer grids are rejected instead of truncating the kernel.
 pub const MAX_LSF_RADIUS_PIX: usize = 4_096;
-/// Largest per-line convolution work (model pixels x kernel taps). The LM evaluates one
-/// convolution per line per Jacobian column, so this bounds the run time of a request.
+/// Per-line direct convolution work (model pixels x kernel taps) above which the LSF
+/// convolution runs by FFT. The LM convolves once per line per Jacobian column, so this keeps
+/// broad kernels (low R or fine pixels) fast; below it the direct sum is used unchanged.
 pub const MAX_LSF_WORK_PER_LINE: usize = 1_500_000;
 /// Gaussian LSF half-width in units of sigma (the truncated tail holds < 6e-7 of the area).
 const GAUSS_LSF_HALF_WIDTH_SIGMA: f64 = 5.0;
@@ -1099,7 +1100,7 @@ fn build_lsf_kernel(
     let too_fine = |radius: usize| {
         format!(
             "LSF kernel needs more than {MAX_LSF_RADIUS_PIX} pixels per side on a {dv:.4} km/s grid \
-             (R = {resolving_power:.0}); use coarser pixels or a narrower LSF (got radius {radius})"
+             (R = {resolving_power:.0}); widen the velocity window, raise R or use coarser pixels (got radius {radius})"
         )
     };
     let cos = match lsf_mode {
@@ -1147,23 +1148,6 @@ fn build_lsf_kernel(
     Ok((kernel, false))
 }
 
-/// Reject a line whose LSF convolution (model pixels x kernel taps) exceeds `MAX_LSF_WORK_PER_LINE`.
-fn check_lsf_work(
-    line_tag: &str,
-    n_pix: usize,
-    kernel_len: usize,
-    dv_kms: f64,
-) -> Result<(), String> {
-    let work = (n_pix + kernel_len - 1) * kernel_len;
-    if work > MAX_LSF_WORK_PER_LINE {
-        return Err(format!(
-            "{line_tag}: {n_pix} pixels of {dv_kms:.3} km/s with a {kernel_len}-pixel LSF kernel oversample the LSF \
-             (work {work} > {MAX_LSF_WORK_PER_LINE}); use fewer, coarser pixels"
-        ));
-    }
-    Ok(())
-}
-
 /// Model grid for a data grid `vel_kms`: `radius` extra pixels of spacing `dv_kms` on each side,
 /// so the LSF convolution sees the true optical depth beyond the window instead of continuum.
 fn padded_model_grid(vel_kms: &[f64], dv_kms: f64, radius: usize) -> Vec<f64> {
@@ -1185,9 +1169,40 @@ fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
         out.copy_from_slice(&flux[..n]);
         return;
     }
+    if flux.len() * kernel.len() > MAX_LSF_WORK_PER_LINE {
+        convolve_flux_fft_into(flux, kernel, out);
+        return;
+    }
     for (i, slot) in out.iter_mut().enumerate() {
         let win = &flux[i..i + kernel.len()];
         *slot = win.iter().zip(kernel).map(|(&f, &w)| f * w).sum();
+    }
+}
+
+/// FFT form of [`convolve_flux_into`]: the same correlation `out[i] = sum_j flux[i + j] kernel[j]`
+/// (kernel order kept, so asymmetric COS kernels are exact). A circular length >= `flux.len()`
+/// only wraps into full-convolution indices below `kernel.len() - 1`, which are discarded.
+fn convolve_flux_fft_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
+    let (m, k) = (flux.len(), kernel.len());
+    let len = m.next_power_of_two().max(2);
+    let plan = Radix2Plan::new(len);
+    let (mut f_re, mut f_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
+    let (mut k_re, mut k_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
+    f_re[..m].copy_from_slice(flux);
+    for (j, &w) in kernel.iter().rev().enumerate() {
+        k_re[j] = w;
+    }
+    plan.fft_inplace::<false>(&mut f_re, &mut f_im);
+    plan.fft_inplace::<false>(&mut k_re, &mut k_im);
+    for i in 0..len {
+        let (a, b, c, d) = (f_re[i], f_im[i], k_re[i], k_im[i]);
+        f_re[i] = a * c - b * d;
+        f_im[i] = a * d + b * c;
+    }
+    plan.fft_inplace::<true>(&mut f_re, &mut f_im);
+    // Flux is >= 0 and the kernel is non-negative; clamp FFT round-off (~1e-16) below zero.
+    for (slot, &v) in out.iter_mut().zip(&f_re[k - 1..]) {
+        *slot = v.max(0.0);
     }
 }
 
@@ -2304,7 +2319,6 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
                 build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
-            check_lsf_work(&spec.line_tag, obs.vel_kms.len(), kernel.len(), dv)?;
             let vel_model = padded_model_grid(&obs.vel_kms, dv, (kernel.len() - 1) / 2);
             work_lines.push(LineWorkData {
                 spec: spec.clone(),
@@ -2339,7 +2353,6 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
                 build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
-            check_lsf_work(&spec.line_tag, n, kernel.len(), dv)?;
             let vel_model = padded_model_grid(&vel_kms, dv, (kernel.len() - 1) / 2);
 
             let truth_flux = evaluate_line_model(&vel_model, spec, &req.components, &kernel);
@@ -3250,16 +3263,57 @@ mod tests {
     }
 
     #[test]
-    fn r1_oversampled_lsf_work_is_rejected() {
-        // R = 2000 on 0.67 km/s pixels is ~220 pixels per resolution element: refuse it.
+    fn r1_fft_convolution_matches_the_direct_sum() {
+        // Asymmetric kernel (orientation), lengths on and off a power of two (wraparound).
+        for (m, k) in [(1_024, 301), (1_000, 7), (4_097, 1_501), (2_048, 2_048)] {
+            let flux: Vec<f64> = (0..m)
+                .map(|i| (-(3.0 * (i as f64 * 0.37).sin()).powi(2)).exp())
+                .collect();
+            let raw: Vec<f64> = (0..k)
+                .map(|j| 1.0 + (j as f64 * 0.11).cos() + j as f64 / k as f64)
+                .collect();
+            let sum: f64 = raw.iter().sum();
+            let kernel: Vec<f64> = raw.iter().map(|w| w / sum).collect();
+            let direct: Vec<f64> = (0..=m - k)
+                .map(|i| flux[i..i + k].iter().zip(&kernel).map(|(f, w)| f * w).sum())
+                .collect();
+            let mut fft = vec![0.0; m - k + 1];
+            convolve_flux_fft_into(&flux, &kernel, &mut fft);
+            for (i, (a, b)) in fft.iter().zip(&direct).enumerate() {
+                assert!((a - b).abs() < 1.0e-12, "m={m} k={k} pixel {i}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn r1_broad_lsf_on_fine_pixels_runs_with_the_full_kernel() {
+        // Shipped presets at low R used to need a truncated kernel: R = 500 on the DLA preset
+        // and R = 2000 on 0.67 km/s pixels now run by FFT with the full kernel.
+        for (id, r, v_half, n_pix) in [
+            ("dla_z25", 500.0, None, None),
+            ("sub_dla_z18", 500.0, None, None),
+            ("mgii_outflow", 2_000.0, Some(400.0), Some(1_200)),
+        ] {
+            let mut req = preset_request(id);
+            req.resolving_power = r;
+            if let Some(v) = v_half {
+                req.v_half_kms = v;
+            }
+            if let Some(n) = n_pix {
+                req.n_pixels = n;
+            }
+            let res = run_voigtfit_toolkit(&req).unwrap_or_else(|e| panic!("{id} R={r}: {e}"));
+            assert!(res.lines.iter().all(|l| l
+                .model_flux
+                .iter()
+                .all(|f| f.is_finite() && (0.0..=1.0 + 1e-9).contains(f))));
+        }
+        // A window far narrower than the LSF still needs too many pixels per side: rejected.
         let mut req = preset_request("mgii_outflow");
-        req.resolving_power = 2_000.0;
-        req.v_half_kms = 400.0;
-        req.n_pixels = 1_200;
+        req.resolving_power = 500.0;
+        req.v_half_kms = 30.0;
         let err = run_voigtfit_toolkit(&req).unwrap_err();
-        assert!(err.contains("oversample the LSF"), "{err}");
-        req.v_half_kms = 600.0;
-        assert!(run_voigtfit_toolkit(&req).is_ok());
+        assert!(err.contains("widen the velocity window"), "{err}");
     }
 
     #[test]
