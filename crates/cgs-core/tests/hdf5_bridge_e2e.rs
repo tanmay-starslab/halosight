@@ -150,3 +150,27 @@ fn hdf5_bridge_tng_cutout_units_end_to_end() {
 fn hdf5_bridge_fire_cutout_units_end_to_end() {
     check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
 }
+
+/// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
+/// coordinate used to make the bridge's argparse exit before reading any data.
+#[test]
+fn hdf5_bridge_negative_center_crop_end_to_end() {
+    let Some(path) = write_fixture("tng") else {
+        return;
+    };
+    // Cell 0 sits at 500 ckpc/h per axis; its periodic image one box (1000 ckpc/h) down is
+    // all-negative. A radius just above the 10 ckpc/h grid step keeps cell 0 and its 3 face
+    // neighbours; the next cells are sqrt(2) steps away.
+    let to_kpc = A / H;
+    let c = (500.0 - 1000.0) * to_kpc;
+    let filter = SubvolumeFilter {
+        center_kpc: Some([c, c, c]),
+        radius_kpc: Some(1.05 * 10.0 * to_kpc),
+        max_cells: None,
+    };
+    let result = load_hdf5_subvolume(&path, &filter);
+    let _ = std::fs::remove_file(&path);
+    let (snap, stats) = result.expect("bridge should accept a negative crop centre");
+    assert_eq!(snap.len(), 4);
+    assert_eq!(stats.cells_loaded, 4);
+}

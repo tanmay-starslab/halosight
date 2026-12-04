@@ -90,6 +90,52 @@ def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:
     assert b"cells_loaded" in proc.stderr
 
 
+
+def _cli_cells_loaded(path: Path, *opts: str) -> int:
+    import json
+
+    proc = subprocess.run(
+        [sys.executable, str(BRIDGE), "--emit-stats", *opts, "--", str(path)],
+        capture_output=True,
+        check=True,
+    )
+    line = next(ln for ln in proc.stderr.decode().splitlines() if ln.startswith("CGS_STREAM_STATS:"))
+    return json.loads(line.split(":", 1)[1])["cells_loaded"]
+
+
+def test_bridge_cli_accepts_negative_center_and_bbox_as_separate_tokens(tmp_path: Path) -> None:
+    # #1412: argparse read "--center -1,2,3" as an unknown option. Crops are in physical kpc.
+    path = tmp_path / "tng_cutout.hdf5"
+    fx.write_fixture(str(path), "tng")
+    exp = _expected("tng")
+    cell0 = exp["pos_kpc"][0]
+    box_kpc = fx.BOX_CKPC_H * exp["a"] / exp["h"]
+    step_kpc = 10.0 * exp["a"] / exp["h"]
+
+    # The periodic image of cell 0 one box length down is all-negative. A radius just above the
+    # grid step keeps cell 0 and its 3 face neighbours; the next cells are sqrt(2) steps away.
+    center = ",".join(repr(float(c)) for c in cell0 - box_kpc)
+    assert center.startswith("-")
+    assert _cli_cells_loaded(path, "--center", center, "--radius", repr(1.05 * step_kpc)) == 4
+
+    # A box from a negative minimum to just past cell 0 holds only cell 0.
+    hi = cell0 + 0.5 * step_kpc
+    bbox = f"-1,-1,-1,{hi[0]!r},{hi[1]!r},{hi[2]!r}"
+    assert _cli_cells_loaded(path, "--bbox", bbox) == 1
+
+
+def test_attach_signed_lists_only_rewrites_number_lists() -> None:
+    attach = _load_bridge()._attach_signed_lists
+    opts = ("--center", "--bbox")
+    assert attach(["--center", "-1,2,3", "--radius", "5"], opts) == ["--center=-1,2,3", "--radius", "5"]
+    assert attach(["--bbox", "-.5,-1e-3,-inf,1,2,3"], opts) == ["--bbox=-.5,-1e-3,-inf,1,2,3"]
+    # Positive values, a missing value followed by another flag, and anything after "--" are untouched.
+    assert attach(["--center", "1,2,3"], opts) == ["--center", "1,2,3"]
+    assert attach(["--center", "--radius", "5"], opts) == ["--center", "--radius", "5"]
+    assert attach(["--", "--center", "-1,2,3"], opts) == ["--", "--center", "-1,2,3"]
+    assert attach(["--max-cells", "-1,2,3"], opts) == ["--max-cells", "-1,2,3"]
+
+
 def test_bridge_fire_without_helium_falls_back_to_default_xh(tmp_path: Path) -> None:
     # A GIZMO file with an empty He column (Metallicity[:, 1] = 0) must not get X_H = 1 - Z ~ 0.99.
     import h5py
