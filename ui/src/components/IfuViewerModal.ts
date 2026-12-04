@@ -505,6 +505,13 @@ function ensureIfuStyles(): void {
     .ifu-status-line {
       font-size: 11px;
       color: var(--text-muted);
+      /* Shrink with an ellipsis instead of wrapping, so status text never shifts the layout. */
+      flex: 1 1 0;
+      min-width: 0;
+      text-align: right;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .ifu-status-line.error {
       color: #f87171;
@@ -929,7 +936,7 @@ export class IfuViewerModal {
               <option value="100000">100 ks</option>
             </select>
             <button type="button" class="mini-pill-btn" style="height:26px;padding:0 10px;font-size:11px;" data-ifu-observe data-tooltip="Synthesize the cube with this instrument's PSF, LSF, sampling and noise">Observe</button>
-            <button type="button" class="mini-pill-btn" style="height:26px;padding:0 10px;font-size:11px;" data-ifu-export-fits data-tooltip="Download the synthesized cube as FITS with WCS" disabled>FITS</button>
+            <button type="button" class="mini-pill-btn" style="height:26px;padding:0 10px;font-size:11px;" data-ifu-export-fits data-tooltip="Download the synthesized cube as FITS with WCS" disabled>Cube FITS</button>
           </div>
           <div class="ifu-status-line mono" data-ifu-status role="status" aria-live="polite">Ready</div>
         </div>

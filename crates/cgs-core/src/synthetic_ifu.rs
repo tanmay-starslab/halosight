@@ -1533,6 +1533,7 @@ pub fn synthesize_ifu_fits(req: &SyntheticIfuRequest) -> Result<(SyntheticIfuRes
         cunit: ["deg".to_string(), "deg".to_string(), "Angstrom".to_string()],
         redshift: Some(res.redshift),
         layer: Some(res.primary_line_name.clone()),
+        simcode: None,
         comments: vec![
             format!(
                 "Instrument {}: R = {}, spaxel = {} arcsec, PSF FWHM = {} arcsec",
