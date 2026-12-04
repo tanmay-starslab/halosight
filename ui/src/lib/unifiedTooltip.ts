@@ -115,14 +115,44 @@ export function promoteNativeTitle(el: Element): string | null {
   return null;
 }
 
+/**
+ * Give a control with a `data-tooltip` and no visible text or author ARIA name the tooltip text
+ * as its `aria-label`, the accessible name a native `title` used to provide (WCAG 4.1.2).
+ */
+export function syncTooltipAriaLabel(el: Element): void {
+  // a promoted native title owns the accessible name (promoteNativeTitle)
+  if (el.hasAttribute('data-cgs-title')) return;
+  const text = (el.getAttribute('data-tooltip') ?? '').trim();
+  const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
+  if (!isAutoAria && (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'))) return;
+  // a form control named by a <label> keeps that name; aria-label would override it
+  const labelled =
+    ((el as HTMLInputElement).labels?.length ?? 0) > 0 ||
+    (typeof el.closest === 'function' && el.closest('label') !== null);
+  if (!text || labelled || (el.textContent ?? '').trim().length > 0) {
+    if (isAutoAria) {
+      el.removeAttribute('aria-label');
+      el.removeAttribute(AUTO_ARIA_LABEL_ATTR);
+    }
+    return;
+  }
+  el.setAttribute('aria-label', text);
+  el.setAttribute(AUTO_ARIA_LABEL_ATTR, '1');
+}
+
 export function promoteSubtreeTitles(root: ParentNode): void {
   if (isElementLike(root)) {
     promoteNativeTitle(root);
+    syncTooltipAriaLabel(root);
   }
   if (typeof root.querySelectorAll !== 'function') return;
   const nodes = root.querySelectorAll('[title]');
   for (let i = 0; i < nodes.length; i++) {
     promoteNativeTitle(nodes[i]);
+  }
+  const tipped = root.querySelectorAll('[data-tooltip]');
+  for (let i = 0; i < tipped.length; i++) {
+    syncTooltipAriaLabel(tipped[i]);
   }
 }
 
@@ -501,6 +531,11 @@ export class UnifiedTooltipController {
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
             }
+          } else if (rec.type === 'attributes' && rec.attributeName === 'data-tooltip' && isElementLike(rec.target)) {
+            syncTooltipAriaLabel(rec.target);
+            if (this.visible && this.activeAnchor === rec.target) {
+              this.renderForAnchor(this.activeAnchor);
+            }
           } else if (rec.type === 'childList' && rec.addedNodes.length > 0) {
             for (let j = 0; j < rec.addedNodes.length; j++) {
               const node = rec.addedNodes[j];
@@ -515,7 +550,7 @@ export class UnifiedTooltipController {
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['title'],
+        attributeFilter: ['title', 'data-tooltip'],
       });
     }
 

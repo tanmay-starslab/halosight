@@ -1192,7 +1192,7 @@ export class Hdf5Modal {
             aria-label="Simulation file or snapshot directory path"
             placeholder="/scratch/.../snapdir_600 or cutout.hdf5 or cube.fits"
           />
-          <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="inspect-path" title="Inspect simulation header, shards, and particle counts">Inspect</button>
+          <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="inspect-path" data-tooltip="Inspect simulation header, shards, and particle counts">Inspect</button>
           <button type="button" class="primary-btn" style="height:32px;padding:0 14px;flex-shrink:0;" data-action="submit-path">Open Simulation</button>
         </div>
 
@@ -1264,20 +1264,20 @@ export class Hdf5Modal {
                 type="button"
                 class="hdf5-fs-pill"
                 data-action="fs-up"
-                title="Go to parent directory"
+                data-tooltip="Go to parent directory"
                 disabled
               >↑ Up</button>
               <button
                 type="button"
                 class="hdf5-fs-pill"
                 data-action="fs-refresh"
-                title="Refresh directory listing"
+                data-tooltip="Refresh directory listing"
                 aria-label="Refresh directory listing"
               >${iconSvg('refresh', 13)}</button>
             </div>
           </div>
           <div class="hdf5-fs-pathbar">
-            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir" title="">…</span>
+            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir">…</span>
           </div>
           <div class="hdf5-fs-list" data-slot="fs-entries" role="list" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
             <div class="hdf5-fs-empty">Scanning local filesystem…</div>
@@ -1307,7 +1307,7 @@ export class Hdf5Modal {
               aria-label="Supplementary catalog HDF5, CSV, or folder path"
               placeholder="/path/to/stellar_circs.hdf5 or /folder/of/tng_catalogs or simba.csv"
             />
-            <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="cat-inspect" title="Inspect HDF5/CSV catalog family, snapshots, and columns">Inspect</button>
+            <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="cat-inspect" data-tooltip="Inspect HDF5/CSV catalog family, snapshots, and columns">Inspect</button>
             <button type="button" class="primary-btn" style="height:32px;padding:0 13px;flex-shrink:0;" data-action="cat-attach">Attach &amp; Join</button>
           </div>
 
@@ -1330,7 +1330,7 @@ export class Hdf5Modal {
                 <button type="button" class="cat-join-pill" data-cat-join-mode="inner" aria-pressed="false">Inner Join</button>
               </div>
             </div>
-            <button type="button" class="cat-demo-btn" data-action="cat-load-demo" title="Load 500-subhalo TNG50-1 Snap 99 joined supplementary bundle (stellar_circs + hih2_galaxy + stellar_assembly + disperse)">
+            <button type="button" class="cat-demo-btn" data-action="cat-load-demo" data-tooltip="Load 500-subhalo TNG50-1 Snap 99 joined supplementary bundle (stellar_circs + hih2_galaxy + stellar_assembly + disperse)">
               ${iconSvg('scatter', 13)}
               <span>Load Demo TNG50 Supplementary Bundle</span>
             </button>
@@ -1625,7 +1625,7 @@ export class Hdf5Modal {
       this.currentDir = data.current_dir;
       this.parentDir = data.parent_dir ?? null;
       this.fsCurrentDirEl.textContent = data.current_dir;
-      this.fsCurrentDirEl.title = data.current_dir;
+      this.fsCurrentDirEl.dataset.tooltip = data.current_dir;
       this.fsUpBtn.disabled = !this.parentDir;
 
       this.renderShortcuts(data);
@@ -1655,7 +1655,7 @@ export class Hdf5Modal {
       btn.dataset.action = 'fs-shortcut';
       btn.dataset.fsShortcutPath = sc.path;
       btn.textContent = sc.label;
-      btn.title = `Jump to ${sc.path}`;
+      btn.dataset.tooltip = `Jump to ${sc.path}`;
       btn.addEventListener('click', () => {
         uisfx.play('click');
         void this.browseDir(sc.path);
@@ -1708,7 +1708,7 @@ export class Hdf5Modal {
       rowMain.type = 'button';
       rowMain.className = 'hdf5-fs-row-main';
       rowMain.setAttribute('aria-pressed', String(isSelected));
-      rowMain.title = entry.path;
+      rowMain.dataset.tooltip = entry.path;
 
       const left = document.createElement('span');
       left.className = 'hdf5-fs-row-left';
@@ -1759,7 +1759,7 @@ export class Hdf5Modal {
         browseBtn.type = 'button';
         browseBtn.className = 'hdf5-fs-inline-btn';
         browseBtn.dataset.action = 'browse-snapdir';
-        browseBtn.title = 'Open folder to view individual shards';
+        browseBtn.dataset.tooltip = 'Open folder to view individual shards';
         browseBtn.setAttribute('aria-label', `Browse shards in ${entry.name}`);
         browseBtn.textContent = 'Shards ›';
         browseBtn.addEventListener('click', (ev) => {
@@ -1786,7 +1786,7 @@ export class Hdf5Modal {
         openTag.className = 'hdf5-fs-inline-btn';
         openTag.style.color = 'var(--accent-text)';
         openTag.textContent = 'Open';
-        openTag.title = 'Load immediately';
+        openTag.dataset.tooltip = 'Load immediately';
         openTag.setAttribute('aria-label', `Open ${entry.name}`);
         openTag.addEventListener('click', (ev) => {
           ev.stopPropagation();
@@ -1948,7 +1948,7 @@ export class Hdf5Modal {
     const tilesHtml = tiles
       .map(
         (t) => `
-        <div class="sim-stat-tile" title="${escapeHtml(`${t.detail}: ${Math.round(t.count).toLocaleString('en-US')}`)}">
+        <div class="sim-stat-tile" data-tooltip="${escapeHtml(`${t.detail}: ${Math.round(t.count).toLocaleString('en-US')}`)}">
           <span class="sim-stat-label">${escapeHtml(t.label)}</span>
           <span class="sim-stat-val mono${t.count <= 0 ? ' is-zero' : ''}">${escapeHtml(formatCompactCount(t.count))}</span>
         </div>`,
@@ -1987,7 +1987,7 @@ export class Hdf5Modal {
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
           <span class="sim-code-badge" data-sim-code>${escapeHtml(info.code)}</span>
-          <span class="sim-inspect-name mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
+          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
           <span class="sim-meta-pill mono" data-sim-shards>${escapeHtml(shardText)}</span>
@@ -2010,7 +2010,7 @@ export class Hdf5Modal {
 
       ${warningsHtml}
 
-      <div class="sim-inspect-path mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
+      <div class="sim-inspect-path mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
     `;
   }
 
@@ -2400,7 +2400,7 @@ export class Hdf5Modal {
           <div class="cat-attached-chip" data-cat-family="${escapeHtml(cat.family)}">
             <div class="cat-chip-left">
               <span class="cat-chip-family">${escapeHtml(cat.family_label)}</span>
-              <span class="cat-chip-name mono" title="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
+              <span class="cat-chip-name mono" data-tooltip="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
             </div>
             <div class="cat-chip-right mono">
               <span>${escapeHtml(snapTag)}</span>
@@ -2474,7 +2474,7 @@ export class Hdf5Modal {
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
           <span class="sim-code-badge">${escapeHtml(info.family_label ?? info.family ?? 'Tabular Catalog')}</span>
-          <span class="sim-inspect-name mono" title="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
+          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
           <span class="sim-meta-pill mono">${(info.row_count ?? 0).toLocaleString('en-US')} rows</span>

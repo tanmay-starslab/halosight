@@ -556,11 +556,11 @@ export class AgnSmbhModal {
             <select class="agn-select" data-slot="preset-select" aria-label="AGN Benchmark Preset">
               ${PRESETS.map((p) => `<option value="${p.id}">${escapeHtml(p.label)}</option>`).join('')}
             </select>
-            <button type="button" class="agn-btn" data-action="export-csv" title="Download SED, ICCF & SMBH Scaling CSV">
+            <button type="button" class="agn-btn" data-action="export-csv" data-tooltip="Download SED, ICCF & SMBH Scaling CSV">
               ${iconSvg('download', 12)}
               <span>CSV</span>
             </button>
-            <button type="button" class="agn-btn" data-action="export-latex" title="Download ApJ deluxetable* LaTeX">
+            <button type="button" class="agn-btn" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX">
               ${iconSvg('file', 12)}
               <span>ApJ LaTeX</span>
             </button>
