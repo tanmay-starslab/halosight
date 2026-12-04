@@ -6,11 +6,15 @@
 //! integrated over every channel. Summing the cube over wavelength therefore gives the SB map.
 //!
 //! Spectral model per cell (optically thin, as the SB maps; see `USEOFDATA.md`):
-//! - centre: exact relativistic Doppler shift of the line-of-sight peculiar velocity in the halo
-//!   frame, `lambda = lambda_c sqrt((1 + beta) / (1 - beta))` with `lambda_c = lambda_vac (1 + z)`;
+//! - centre: relativistic Doppler shift of the peculiar velocity in the halo frame for an observer
+//!   at `-los` (so `+los` recedes), `lambda = lambda_c gamma (1 + beta . los)` with `gamma` from
+//!   the full speed (the transverse Doppler term is kept) and `lambda_c = lambda_vac (1 + z)`;
 //!   the axis is the optical velocity `v = c (lambda / lambda_c - 1)`, linear in wavelength;
-//! - width: thermal Doppler `sigma^2 = k_B T / m` of the emitting element, plus the instrument LSF
-//!   (Gaussian with FWHM `lambda_c / R`) in quadrature, which is exact for Gaussians.
+//! - width: thermal Doppler `sigma^2 = k_B T / m` of the emitting element in the cell frame,
+//!   stretched by the same Doppler factor, plus the instrument LSF (Gaussian with FWHM
+//!   `lambda_c / R`) in quadrature, which is exact for Gaussians.
+//!
+//! Intensity Doppler boosting (first order in beta) is not applied, as in the SB maps.
 //!
 //! Units: `10^-20 erg s^-1 cm^-2 arcsec^-2 A^-1` per observed Angstrom, with the `(1+z)^-4`
 //! surface-brightness dimming of [`crate::emissivity::surface_brightness_cgs`].
@@ -105,6 +109,9 @@ pub struct PpvCube {
     /// Fraction of the deposited line flux whose profile falls inside the velocity window.
     pub flux_in_window: f64,
     pub view: String,
+    /// True when sky East is the camera `right` (`right x up` points away from the observer).
+    #[serde(skip)]
+    pub east_is_right: bool,
     /// FITS order `ix + n * (iy + n * k)`, in [`PPV_BUNIT`]; `ix` along the camera `right`.
     #[serde(skip)]
     pub data: Vec<f64>,
@@ -296,11 +303,13 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
                 snap.vy_kms[i] as f64 - bulk[1],
                 snap.vz_kms[i] as f64 - bulk[2],
             ];
-            let beta = (vel[0] * los[0] + vel[1] * los[1] + vel[2] * los[2]) / C_KMS;
-            let dop = ((1.0 + beta) / (1.0 - beta)).sqrt();
+            let beta_los = (vel[0] * los[0] + vel[1] * los[1] + vel[2] * los[2]) / C_KMS;
+            let beta2 = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]) / (C_KMS * C_KMS);
+            // lambda_obs / lambda_emit = gamma (1 + beta . los) (Rybicki & Lightman 1979, Sec. 4.1).
+            let dop = (1.0 + beta_los) / (1.0 - beta2).sqrt();
             let mu = C_KMS * (dop - 1.0);
-            // d v_opt / d v_true = D / (1 - beta^2) maps the thermal width onto the axis.
-            let sig_th = (kt_over_m * (snap.temp_k[i] as f64).max(0.0)).sqrt() * dop / (1.0 - beta * beta);
+            // The cell-frame thermal profile is stretched by the same factor in wavelength.
+            let sig_th = (kt_over_m * (snap.temp_k[i] as f64).max(0.0)).sqrt() * dop;
             let sigma = (sig_th * sig_th + sigma_lsf2).sqrt();
             if !(mu.is_finite() && sigma.is_finite()) {
                 return g;
@@ -368,6 +377,14 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
         }
     }
     let kpc_per_arcsec = crate::regions::wcs_kpc_per_arcsec_or_distance(z, PPV_LOCAL_DISTANCE_MPC);
+    // East x North points away from the observer, i.e. along +los: East is +right when
+    // right x up = +los (every right-handed camera), -right otherwise.
+    let cross = [
+        right[1] * up[2] - right[2] * up[1],
+        right[2] * up[0] - right[0] * up[2],
+        right[0] * up[1] - right[1] * up[0],
+    ];
+    let east_is_right = cross[0] * los[0] + cross[1] * los[1] + cross[2] * los[2] > 0.0;
     Ok(PpvCube {
         snapshot_name: snap.meta.name.clone(),
         line_id: line.id.to_string(),
@@ -389,6 +406,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
         cells_used: acc.cells,
         flux_in_window: if acc.total > 0.0 { acc.inside / acc.total } else { 1.0 },
         view: req.camera.view_label.to_string(),
+        east_is_right,
         data,
     })
 }
@@ -414,7 +432,9 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
         ctype: ["RA---TAN".to_string(), "DEC--TAN".to_string(), "WAVE".to_string()],
         crpix: [0.5 * (n as f64 + 1.0), 0.5 * (n as f64 + 1.0), 1.0],
         crval: [0.0, 0.0, cube.lambda_center_a * (1.0 + cube.velocity_kms[0] / C_KMS)],
-        cdelt: [-pix_deg, pix_deg, cube.d_lambda_a],
+        // RA grows toward East; with East along +right that is CDELT1 > 0 (a mirrored layout
+        // that WCS viewers display East-left), so sky parity matches the velocity sign.
+        cdelt: [if cube.east_is_right { pix_deg } else { -pix_deg }, pix_deg, cube.d_lambda_a],
         cunit: ["deg".to_string(), "deg".to_string(), "Angstrom".to_string()],
         redshift: Some(cube.redshift),
         layer: Some(cube.line_id.clone()),
@@ -425,10 +445,11 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
                 cube.rest_wavelength_vac_a, cube.lambda_center_a
             ),
             "Optically thin intrinsic emission, no radiative transfer".to_string(),
-            "Thermal Doppler + relativistic LOS Doppler, halo frame".to_string(),
+            "Thermal + relativistic Doppler, halo frame, observer at -LOS".to_string(),
             lsf,
             format!("Pixel {:.4} kpc, {distance}", cube.pixel_scale_kpc),
             "Axis 1 along camera right; sky position arbitrary (RA = Dec = 0)".to_string(),
+            "No intensity Doppler boosting; 2D map FITS use CDELT1 < 0".to_string(),
             format!("Flux inside velocity window: {:.6}", cube.flux_in_window),
         ],
         history: vec![format!("HaloSight PPV: {} cells, view {}", cube.cells_used, cube.view)],
@@ -600,35 +621,90 @@ mod tests {
 
     #[test]
     fn single_cell_centroid_and_width() {
-        // One cell receding at +180 km/s along the face-on LOS (+z), T = 2e4 K, plus a heavy
-        // cell at rest outside the image that fixes the halo frame.
+        // One cell receding at +1200 km/s along the face-on LOS (+z) and moving 900 km/s across
+        // it, T = 2e4 K, plus a heavy cell at rest outside the image that fixes the halo frame.
         let mut snap = snapshot(
-            &[([0.0; 3], [0.0, 0.0, 180.0], 2.0e4), ([30.0, 30.0, 0.0], [0.0; 3], 2.0e4)],
+            &[([0.0; 3], [900.0, 0.0, 1200.0], 2.0e4), ([30.0, 30.0, 0.0], [0.0; 3], 2.0e4)],
             3.0,
             0.0,
         );
         snap.mass_msun[1] *= 1e6;
         let mut req = request(&snap, "Ha_6563", 16);
         req.half_extent_kpc = 20.0;
+        req.dv_kms = Some(15.0);
         let cube = render_ppv_cube(&snap, &req).unwrap();
         assert_eq!(cube.cells_used, 1);
+        assert!(cube.flux_in_window > 1.0 - 1e-12);
         let s = spectrum(&cube);
         let tot: f64 = s.iter().sum();
         let mean: f64 = s.iter().zip(&cube.velocity_kms).map(|(f, v)| f * v).sum::<f64>() / tot;
-        let beta = (180.0 - gas_bulk_velocity(&snap)[2]) / C_KMS;
-        let want = C_KMS * (((1.0 + beta) / (1.0 - beta)).sqrt() - 1.0);
+        let bulk = gas_bulk_velocity(&snap);
+        let b = [(900.0 - bulk[0]) / C_KMS, -bulk[1] / C_KMS, (1200.0 - bulk[2]) / C_KMS];
+        let gamma = 1.0 / (1.0 - (b[0] * b[0] + b[1] * b[1] + b[2] * b[2])).sqrt();
+        let dop = gamma * (1.0 + b[2]);
+        let want = C_KMS * (dop - 1.0);
         assert!((mean - want).abs() < 0.1, "centroid {mean} vs {want}");
+        // The beta^2 c / 2 terms (LOS and transverse) are ~4 km/s here, far above the tolerance.
+        assert!((mean - C_KMS * b[2]).abs() > 3.0, "classical shift {}", C_KMS * b[2]);
         assert!(mean > 0.0, "receding gas must be redshifted");
-        // Variance = (k T / m_H) mapped onto the axis + dv^2 / 12 from the channel binning.
+        // Variance = (k T / m_H) stretched by the Doppler factor + dv^2 / 12 from the binning.
         let var: f64 = s.iter().zip(&cube.velocity_kms).map(|(f, v)| f * (v - mean).powi(2)).sum::<f64>() / tot;
         let sig_th = (crate::profiles::K_B_ERG * 2.0e4
             / (IonId::HI.spec().mass_amu * crate::voigt::AMU_G)
             * 1e-10)
             .sqrt()
-            * (1.0 + want / C_KMS)
-            / (1.0 - beta * beta);
-        let want_var = sig_th * sig_th + 4.0 * 4.0 / 12.0;
+            * dop;
+        let want_var = sig_th * sig_th + 15.0 * 15.0 / 12.0;
         assert!(((var - want_var) / want_var).abs() < 1e-3, "variance {var} vs {want_var}");
+    }
+
+    #[test]
+    fn emitter_masses_are_the_element_masses() {
+        // Standard atomic weights (IUPAC) of the emitting element, not of the proxy ion.
+        for (line, amu) in [
+            ("Ha_6563", 1.00794),
+            ("Lya_1216", 1.00794),
+            ("OIII_5007", 15.9994),
+            ("NII_6583", 14.0067),
+            ("CIII_977", 12.0107),
+            ("OVII_21.6", 15.9994),
+            ("FeXXV_1.85", 55.845),
+        ] {
+            let m = emitter(line).unwrap().spec().mass_amu;
+            assert!((m - amu).abs() < 2e-3, "{line}: {m} vs {amu}");
+        }
+    }
+
+    #[test]
+    fn sky_parity_matches_the_velocity_sign() {
+        // Observer at -los: East x North must point along +los (away from the observer).
+        // A cell offset toward East (up x los) must land on the larger-RA side of the image.
+        let snap = snapshot(&[([0.0; 3], [0.0; 3], 1.0e4)], 3.0, 0.2);
+        for view in ["face", "edge", "xy", "xz", "yz"] {
+            let cam = ProjectionCamera::from_view_name(&snap, view);
+            let (u, l) = (cam.up, cam.los);
+            let east = [u[1] * l[2] - u[2] * l[1], u[2] * l[0] - u[0] * l[2], u[0] * l[1] - u[1] * l[0]];
+            let p = [12.0 * east[0], 12.0 * east[1], 12.0 * east[2]];
+            let mut req = request(&snap, "Ha_6563", 16);
+            req.camera = cam;
+            req.half_extent_kpc = 20.0;
+            // A near-empty mirror cell keeps the snapshot centre at the origin.
+            let q = [-p[0], -p[1], -p[2]];
+            let mut one = snapshot(&[(p, [0.0; 3], 1.0e4), (q, [0.0; 3], 1.0e4)], 2.0, 0.2);
+            one.nh_cm3[1] = 1e-9;
+            one.ne_cm3[1] = 1e-9;
+            let cube = render_ppv_cube(&one, &req).unwrap();
+            let (hdr, pix) = crate::fits_export::read_fits_f32_pixels(&ppv_cube_fits(&cube).unwrap()).unwrap();
+            let n = cube.n_pix;
+            let col = |ix: usize| -> f64 {
+                (0..n * cube.n_chan).map(|j| pix[ix + n * j] as f64).sum()
+            };
+            let (left, right_half): (f64, f64) = ((0..n / 2).map(col).sum(), (n / 2..n).map(col).sum());
+            assert!(right_half > 1e3 * left || left > 1e3 * right_half, "{view}: {left} {right_half}");
+            let east_px_higher = right_half > left;
+            // RA increases with pixel index iff CDELT1 > 0.
+            assert_eq!(east_px_higher, hdr.cdelt[0] > 0.0, "{view}: cdelt1 {}", hdr.cdelt[0]);
+        }
     }
 
     #[test]
@@ -710,7 +786,9 @@ mod tests {
         assert_eq!(hdr.bunit, PPV_BUNIT);
         let pix_deg = cube.pixel_scale_kpc / crate::regions::wcs_kpc_per_arcsec(0.2) / 3600.0;
         assert!((hdr.cdelt[1] - pix_deg).abs() < 1e-9 * pix_deg, "{:?} vs {pix_deg}", hdr.cdelt);
-        assert!(hdr.cdelt[0] < 0.0);
+        assert!((hdr.cdelt[0] - pix_deg).abs() < 1e-9 * pix_deg);
+        // Right-handed face camera: East is +right, so RA grows with the pixel index.
+        assert!(hdr.cdelt[0] > 0.0);
         assert!((hdr.cdelt[2] - cube.d_lambda_a).abs() < 1e-9);
         let lam0 = cube.lambda_center_a * (1.0 - 32.0 * 10.0 / C_KMS + 0.5 * 10.0 / C_KMS);
         assert!((hdr.crval[2] - lam0).abs() < 1e-6, "{} vs {lam0}", hdr.crval[2]);

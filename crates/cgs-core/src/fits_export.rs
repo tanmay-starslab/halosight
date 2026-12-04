@@ -1549,6 +1549,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_fits_f64_round_trips_within_20_chars_as_a_real() {
+        // WCS-like values with at most 17 significant digits must survive exactly.
+        for v in [1e20, 5e9, 0.1 + 0.2, 5.4128e-4, 1.25e-13, -6564.6170001, -1e-300, 2.0, 1e-4] {
+            let s = format_fits_f64(v);
+            assert!(s.len() <= 20, "{v}: '{s}'");
+            assert!(s.contains('.') || s.contains('E'), "{v}: '{s}' must parse as a real");
+            assert_eq!(s.parse::<f64>().unwrap(), v, "{v}: '{s}'");
+        }
+        // Longer mantissas are rounded, never overflow the 20-column field.
+        let s = format_fits_f64(-f64::MAX);
+        assert!(s.len() <= 20 && (s.parse::<f64>().unwrap() / -f64::MAX - 1.0).abs() < 1e-12, "{s}");
+        assert_eq!(format_fits_f64(f64::NAN), "0.0");
+    }
+
+    #[test]
     fn test_fits_2d_block_alignment_and_header_cards() {
         let nx = 32;
         let ny = 24;
