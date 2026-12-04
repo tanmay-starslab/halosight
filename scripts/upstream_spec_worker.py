@@ -70,14 +70,14 @@ UPSTREAM_PACKAGES: List[Dict[str, str]] = [
         "import_name": "rbcodes",
         "dist_name": "rbcodes",
         "role": "Interactive continuum normalization, AODM & kinematics (v90)",
-        "pip_install": "pip install rbcodes",
+        "pip_install": "pip install git+https://github.com/rongmon/rbcodes.git",
     },
     {
         "name": "pyigm",
         "import_name": "pyigm",
         "dist_name": "pyigm",
         "role": "IGM/CGM absorber catalogs, DLA/LLS surveys & ionization",
-        "pip_install": "pip install pyigm",
+        "pip_install": "pip install git+https://github.com/pyigm/pyigm.git",
     },
     {
         "name": "pianistpy",

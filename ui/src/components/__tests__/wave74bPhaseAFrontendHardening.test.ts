@@ -695,6 +695,19 @@ describe('Wave-74B Phase A: AstroOrcaPanel hardening', () => {
 });
 
 describe('Wave-74B Phase A: SettingsModal Scientific Backends & UX hardening', () => {
+  it('keeps source-build hints out of the bulk install command (89C)', () => {
+    const base = { toolkit_id: 'x', category: 'c', kind: 'python', import_name: 'x', installed: false, version: null, mode: 'auto' as const };
+    const pkgs = [
+      { ...base, id: 'rbcodes', name: 'rbcodes', pip_package: 'rbcodes', install_cmd: 'pip install git+https://github.com/rongmon/rbcodes.git' },
+      { ...base, id: 'rascas', name: 'RASCAS', pip_package: 'rascas', install_cmd: 'No pip package: build RASCAS from source' },
+      { ...base, id: 'emcee', name: 'emcee', pip_package: 'emcee', install_cmd: 'pip install emcee' },
+    ];
+    assert.equal(
+      buildBulkMissingBackendsCommand(pkgs, 'pip'),
+      'pip install git+https://github.com/rongmon/rbcodes.git emcee',
+    );
+  });
+
   it('handles missing install_cmd safely in buildBulkMissingBackendsCommand', () => {
     const pkgs = [
       {

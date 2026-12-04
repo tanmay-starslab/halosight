@@ -249,7 +249,8 @@ export function buildBulkMissingBackendsCommand(
       pushUnique(pipInstallPkgs, pipMatch[1].trim().split(/\s+/));
       continue;
     }
-    pushUnique(extraCmds, [raw]);
+    // Source-build hints ("No pip package: ...") are not shell commands; keep them out of the chain.
+    if (/^(pip|mamba|conda)\s/.test(raw)) pushUnique(extraCmds, [raw]);
   }
 
   const parts: string[] = [];
