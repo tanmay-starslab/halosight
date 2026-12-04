@@ -26,13 +26,19 @@ export function isFavoritesFilter(value: string): boolean {
   return value === SAVED_SUITE_FILTER || value === FAVORITES_DATA_SUITE;
 }
 
+/** Mass filters and mass sorts apply only to halo-centred scales; ISM/IGM entries are simulation boxes. */
+export function scaleHasMass(scale: ScaleId): boolean {
+  return scale === 'CGM' || scale === 'ICM';
+}
+
 /**
  * Canonical mass metric used for sorting and mass-band filtering.
- * ICM clusters sort/filter by M_200c; galaxies and ISM/IGM use M_* (falling back to M_200c or boxSize).
+ * ICM clusters sort/filter by M_200c; galaxies by M_* (falling back to M_200c).
+ * NaN when the object has no mass (local snapshots); a box size is never read as a mass.
  */
 export function objectMassMetric(obj: CosmicObject): number {
-  if (obj.scale === 'ICM') return obj.m200c ?? obj.mstar ?? 0;
-  return obj.mstar ?? obj.m200c ?? obj.boxSize ?? 0;
+  const m = obj.scale === 'ICM' ? (obj.m200c ?? obj.mstar) : (obj.mstar ?? obj.m200c);
+  return m ?? Number.NaN;
 }
 
 /**
@@ -49,25 +55,20 @@ export function objectLogMass(obj: CosmicObject): number {
 export function massBandThresholds(scale: ScaleId): { lowMax: number; midMax: number } {
   switch (scale) {
     case 'ISM':
-      return { lowMax: 5.0, midMax: 7.0 };
+    case 'IGM':
+      return { lowMax: Number.NaN, midMax: Number.NaN };
     case 'CGM':
       return { lowMax: 9.5, midMax: 11.0 };
     case 'ICM':
       return { lowMax: 14.0, midMax: 14.7 };
-    case 'IGM':
-      return { lowMax: 13.5, midMax: 14.5 };
   }
 }
 
 export function getMassBandOptions(scale: ScaleId): MassBandOption[] {
   switch (scale) {
     case 'ISM':
-      return [
-        { id: 'ALL', label: 'All Masses' },
-        { id: 'low', label: 'Cloud (< 5.0)' },
-        { id: 'mid', label: 'GMC (5.0–7.0)' },
-        { id: 'high', label: 'Disk (≥ 7.0)' },
-      ];
+    case 'IGM':
+      return [{ id: 'ALL', label: 'All Masses' }];
     case 'CGM':
       return [
         { id: 'ALL', label: 'All Masses' },
@@ -82,18 +83,12 @@ export function getMassBandOptions(scale: ScaleId): MassBandOption[] {
         { id: 'mid', label: 'Cluster (14.0–14.7)' },
         { id: 'high', label: 'Rich (≥ 14.7)' },
       ];
-    case 'IGM':
-      return [
-        { id: 'ALL', label: 'All Masses' },
-        { id: 'low', label: 'Low (< 13.5)' },
-        { id: 'mid', label: 'Mid (13.5–14.5)' },
-        { id: 'high', label: 'High (≥ 14.5)' },
-      ];
   }
 }
 
 export function matchesMassBand(obj: CosmicObject, band: MassBandId): boolean {
   if (band === 'ALL') return true;
+  if (!scaleHasMass(obj.scale)) return false;
   const logM = objectLogMass(obj);
   if (!Number.isFinite(logM)) return false;
   const { lowMax, midMax } = massBandThresholds(obj.scale);
@@ -137,22 +132,100 @@ export function collectSuiteKeys(objects: readonly CosmicObject[]): string[] {
     .map(([k]) => k);
 }
 
+export interface ControlRule {
+  enabled: boolean;
+  /** Tooltip text explaining why the control does not apply; empty when enabled. */
+  reason: string;
+}
+
+export interface PickerControlRules {
+  massFilter: ControlRule;
+  massSort: ControlRule;
+  redshiftSort: ControlRule;
+  suiteFilter: ControlRule;
+  savedToggle: ControlRule;
+}
+
+export interface PickerRuleInput {
+  scale: ScaleId;
+  isSavedMode: boolean;
+  savedCount: number;
+  /** Number of distinct redshifts in the pool being listed. */
+  distinctRedshifts: number;
+}
+
+const ON: ControlRule = { enabled: true, reason: '' };
+const off = (reason: string): ControlRule => ({ enabled: false, reason });
+
+/** Single source of truth for which object-picker controls apply in a given state. */
+export function pickerControlRules(input: PickerRuleInput): PickerControlRules {
+  const mass = input.isSavedMode
+    ? off('Mass bands differ per scale')
+    : scaleHasMass(input.scale)
+      ? ON
+      : off('Simulation boxes have no halo mass');
+  return {
+    massFilter: mass,
+    massSort: mass,
+    redshiftSort: input.distinctRedshifts >= 2 ? ON : off('All objects here share one redshift'),
+    suiteFilter: input.isSavedMode ? off('Showing saved objects across all scales') : ON,
+    savedToggle: input.savedCount > 0 || input.isSavedMode ? ON : off('Star an object to save it'),
+  };
+}
+
+/** The sort actually applied once the rules have dropped any inapplicable choice. */
+export function effectiveSort(sortBy: CatalogSortId, rules: PickerControlRules): CatalogSortId {
+  if ((sortBy === 'mass-desc' || sortBy === 'mass-asc') && !rules.massSort.enabled) return 'default';
+  if (sortBy === 'redshift-desc' && !rules.redshiftSort.enabled) return 'default';
+  return sortBy;
+}
+
+export interface PickerView {
+  objects: CosmicObject[];
+  rules: PickerControlRules;
+  savedCount: number;
+  /** Mass band and sort after the rules are applied (what the controls should show). */
+  massBand: MassBandId;
+  sortBy: CatalogSortId;
+}
+
+/** Known masses first, unknown (NaN) masses last, in either direction. */
+function byMass(dir: 1 | -1): (a: CosmicObject, b: CosmicObject) => number {
+  return (a, b) => {
+    const ma = objectMassMetric(a);
+    const mb = objectMassMetric(b);
+    const na = Number.isNaN(ma);
+    const nb = Number.isNaN(mb);
+    if (na || nb) return Number(na) - Number(nb);
+    return dir * (ma - mb);
+  };
+}
+
 /**
  * Filters and sorts catalog + native snapshot objects according to scale, suite,
- * search text, mass band, redshift band, favorites toggle, and sort order.
+ * search text, mass band, redshift band, favorites toggle, and sort order, after
+ * dropping any control the picker rules mark as not applicable.
  */
-export function filterCatalogObjects(
+export function resolvePickerView(
   allObjects: readonly CosmicObject[],
   criteria: ObjectFilterCriteria,
-): CosmicObject[] {
+): PickerView {
   const isSavedMode = Boolean(criteria.favoritesOnly) || isFavoritesFilter(criteria.suiteFilter);
   const favorites = criteria.favorites;
   const q = criteria.searchQuery.trim().toLowerCase();
   const redshiftBand: RedshiftBandId = criteria.redshiftBand ?? 'ALL';
 
-  const sourcePool = isSavedMode
-    ? allObjects.filter((obj) => (favorites ? favorites.has(obj.id) : false))
-    : allObjects.filter((obj) => obj.scale === criteria.scale);
+  const savedPool = allObjects.filter((obj) => (favorites ? favorites.has(obj.id) : false));
+  const sourcePool = isSavedMode ? savedPool : allObjects.filter((obj) => obj.scale === criteria.scale);
+
+  const rules = pickerControlRules({
+    scale: criteria.scale,
+    isSavedMode,
+    savedCount: savedPool.length,
+    distinctRedshifts: new Set(sourcePool.map((o) => o.redshift)).size,
+  });
+  const massBand: MassBandId = rules.massFilter.enabled ? criteria.massBand : 'ALL';
+  const sortBy = effectiveSort(criteria.sortBy, rules);
 
   let filtered = sourcePool.filter((obj) => {
     if (!isSavedMode && criteria.suiteFilter !== 'ALL') {
@@ -162,7 +235,7 @@ export function filterCatalogObjects(
         return false;
       }
     }
-    if (!matchesMassBand(obj, criteria.massBand)) return false;
+    if (!matchesMassBand(obj, massBand)) return false;
     if (!matchesRedshiftBand(obj, redshiftBand)) return false;
     if (!q) return true;
     return (
@@ -174,17 +247,24 @@ export function filterCatalogObjects(
     );
   });
 
-  if (criteria.sortBy === 'mass-desc') {
-    filtered = [...filtered].sort((a, b) => objectMassMetric(b) - objectMassMetric(a));
-  } else if (criteria.sortBy === 'mass-asc') {
-    filtered = [...filtered].sort((a, b) => objectMassMetric(a) - objectMassMetric(b));
-  } else if (criteria.sortBy === 'redshift-desc') {
-    filtered = [...filtered].sort((a, b) => b.redshift - a.redshift || objectMassMetric(b) - objectMassMetric(a));
-  } else if (criteria.sortBy === 'name-asc') {
-    filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+  if (sortBy === 'mass-desc') {
+    filtered = [...filtered].sort(byMass(-1));
+  } else if (sortBy === 'mass-asc') {
+    filtered = [...filtered].sort(byMass(1));
+  } else if (sortBy === 'redshift-desc') {
+    filtered = [...filtered].sort((a, b) => b.redshift - a.redshift || byMass(-1)(a, b));
+  } else if (sortBy === 'name-asc') {
+    filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
 
-  return filtered;
+  return { objects: filtered, rules, savedCount: savedPool.length, massBand, sortBy };
+}
+
+export function filterCatalogObjects(
+  allObjects: readonly CosmicObject[],
+  criteria: ObjectFilterCriteria,
+): CosmicObject[] {
+  return resolvePickerView(allObjects, criteria).objects;
 }
 
 /**
