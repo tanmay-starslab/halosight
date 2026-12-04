@@ -309,11 +309,12 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
     assert 'Legendre=int(cfg["poly_order"])' in rb_src and "redirect_stdout(sys.stderr)" in rb_src
     # rbcodes takes f from its own line list; its log N is used only when that f equals the request's.
-    assert "py_out.fval == Some(req.f_osc) && py_out.log_n_aodm > 0.0" in rb_src
-    # rbcodes measures around the closest line in its own list; a different line must not be reported as upstream.
+    assert "rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm)" in rb_src
+    # rbcodes measures around the closest line in its own list; a different line must not be reported as upstream
+    # (behaviour pinned by the Rust test rbcodes_bridge_gates_line_match_and_log_n).
     assert '"trans_wave": opt_finite(getattr(spec, "trans_wave", None))' in rb_src
-    assert "((w - req.rest_wavelength_a) / req.rest_wavelength_a).abs() * C_KMS\n" in rb_src
-    assert "<= dv_pix_kms" in rb_src
+    assert "rbcodes_line_matches(o.trans_wave, req.rest_wavelength_a, &velocity_kms)" in rb_src
+    assert "fn rbcodes_bridge_gates_line_match_and_log_n" in rb_src
 
 
 def test_backends_upstream_exec_list_matches_matrix() -> None:
