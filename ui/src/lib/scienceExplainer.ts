@@ -229,8 +229,9 @@ export function readShowExplanationsOverride(): ShowExplanationsOverride {
 
 export function readShowExplanationsPreference(
   uiMode: 'explorer' | 'research' = 'research',
+  experienceMode: 'guided' | 'advanced' = 'advanced',
 ): boolean {
-  return shouldDisplayPhysicalIntuition(uiMode, readShowExplanationsOverride());
+  return shouldDisplayPhysicalIntuition(uiMode, readShowExplanationsOverride(), experienceMode);
 }
 
 export function writeShowExplanationsPreference(enabled: ShowExplanationsOverride): void {
@@ -254,8 +255,13 @@ export function writeShowExplanationsPreference(enabled: ShowExplanationsOverrid
 
 export function toggleShowExplanationsPreference(
   uiMode: 'explorer' | 'research' = 'research',
+  experienceMode: 'guided' | 'advanced' = 'advanced',
 ): boolean {
-  const currentVisible = shouldDisplayPhysicalIntuition(uiMode, readShowExplanationsOverride());
+  const currentVisible = shouldDisplayPhysicalIntuition(
+    uiMode,
+    readShowExplanationsOverride(),
+    experienceMode,
+  );
   const next = !currentVisible;
   writeShowExplanationsPreference(next);
   return next;
@@ -299,9 +305,11 @@ export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed
 export function shouldDisplayPhysicalIntuition(
   uiMode: 'explorer' | 'research',
   showExplanationsOverride: ShowExplanationsOverride = null,
+  experienceMode: 'guided' | 'advanced' = 'advanced',
 ): boolean {
   if (showExplanationsOverride !== null) {
     return Boolean(showExplanationsOverride);
   }
-  return uiMode === 'explorer';
+  // Guided turns every explanation surface on; Explorer always explains.
+  return uiMode === 'explorer' || experienceMode === 'guided';
 }

@@ -782,6 +782,13 @@
   border-color: var(--accent-border);
 }
 
+.exp-layer-pill:disabled,
+.exp-cam-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: transparent;
+}
+
 .exp-legend-strip {
   display: flex;
   align-items: center;

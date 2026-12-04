@@ -479,13 +479,12 @@ export function attachRenderStudioParity(ctx) {
     if (typeof cam.turntableSweep === "boolean") {
       turntableSweepOn = cam.turntableSweep;
     }
+    /* The turntable sweep modulates a running orbit; it never starts or holds the orbit itself. */
     if (typeof cam.autoOrbit === "boolean") {
-      const wantOrbit = cam.autoOrbit || turntableSweepOn;
+      const wantOrbit = cam.autoOrbit;
       if (wantOrbit || cam.explicitOrbit !== false) {
         if (wantOrbit !== !!getFullOrbit?.()) setOrbit(wantOrbit);
       }
-    } else if (turntableSweepOn && !getFullOrbit?.()) {
-      setOrbit(true);
     }
     if (typeof cam.projection === "string") setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");
     if (Number.isFinite(+cam.fov)) setFov(+cam.fov);

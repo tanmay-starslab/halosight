@@ -810,8 +810,18 @@ export function createAstroSplatStageController(options = {}) {
   // Ensure overlay canvas starts hidden and inactive in default volume-raymarch mode
   applyCanvasPresentation();
 
+  // Whether a splat pack matches this dataset, without activating a splat engine (the UI disables splat modes if not).
+  async function probePack() {
+    try {
+      return await resolvePackName(undefined);
+    } catch {
+      return null;
+    }
+  }
+
   return {
     setRenderMode,
+    probePack,
     uploadSplats,
     attachViewer,
     scheduleRender,
