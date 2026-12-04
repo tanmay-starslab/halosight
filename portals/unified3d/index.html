@@ -7769,6 +7769,7 @@ const aimReticleEl = document.getElementById("v3d-aim-reticle");
 let homeCameraPose = null;
 let camAnimToken = 0;
 let explorerLayerSeq = 0;
+let explorerSavedGasMix = null;
 let camAnimRaf = 0;
 let pendingCameraPreset = null;
 let currentCameraPreset = null;
@@ -9691,6 +9692,10 @@ window.addEventListener("message", (ev) => {
     if (nextUiMode === "explorer" && drawerOpen) {
       setDrawerOpen(false, { silent: true });
     }
+    if (nextUiMode !== "explorer" && explorerSavedGasMix !== null) {
+      viewer?.setStars?.({ gasMix: explorerSavedGasMix });
+      explorerSavedGasMix = null;
+    }
     requestAnimationFrame(() => viewer?.resize?.());
   } else if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
     const sp = msg.species.trim();
@@ -9712,6 +9717,8 @@ window.addEventListener("message", (ev) => {
       magnetic: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
     };
     if (STAR_MIX[layerId] && firstExplorerField(layerId, view3dFacts().fields) && viewer?.setSpecies) {
+      // Explorer layers set their own gas/star mix; keep the research value to put back on exit.
+      if (explorerSavedGasMix === null) explorerSavedGasMix = viewer.getSceneSnapshot?.()?.layers?.gasMix ?? null;
       viewer?.setStars?.(STAR_MIX[layerId]);
       void (async () => {
         for (const cand of EXPLORER_LAYERS[layerId].fields) {

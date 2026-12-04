@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  beamCardState,
   buildBeamReadout,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
@@ -125,7 +126,13 @@ describe('Starlight beam readout', () => {
 
   it('fills only from a settled cast of the active object', () => {
     const hud = read('components/ExplorerHud.ts');
-    assert.match(hud, /if \(this\.beamPending \|\| !cast \|\| cast\.objectId !== obj\.id\)/);
+    // previous object's cast, a cast still in flight, or none yet: pending, never the old ions
+    assert.equal(beamCardState(false, cast({ objectId: 'old', spectra: [ion('HI_1216', 14)] }), 'new'), 'pending');
+    assert.equal(beamCardState(true, cast({ spectra: [ion('HI_1216', 14)] }), 'obj'), 'pending');
+    assert.equal(beamCardState(false, null, 'obj'), 'pending');
+    assert.equal(beamCardState(false, cast({ error: 'server down' }), 'obj'), 'error');
+    assert.equal(beamCardState(false, cast({ error: 'partial', spectra: [ion('HI_1216', 14)] }), 'obj'), 'ready');
+    assert.match(hud, /const cardState = beamCardState\(this\.beamPending, cast, obj\.id\);/);
     assert.match(hud, /changed\.has\('ray'\) \|\| changed\.has\('activeObject'\)/);
     assert.doesNotMatch(hud, /scheduleBeamRefresh/, 'no timer-based refresh');
     assert.doesNotMatch(hud, /traveled/, 'the box size is not the beam path');
@@ -188,6 +195,9 @@ describe('Explorer entry paths', () => {
     );
     const u3d = read('../../portals/unified3d/index.html');
     assert.match(u3d, /msg\.type === "cgs:set-species"[\s\S]{0,200}explorerLayerSeq\+\+;/);
+    // gasMix is iframe-only state (STAR_MIX sets 0.14 for starlight): saved on first layer, restored on exit.
+    assert.match(u3d, /if \(explorerSavedGasMix === null\) explorerSavedGasMix = viewer\.getSceneSnapshot\?\.\(\)\?\.layers\?\.gasMix \?\? null;\s*viewer\?\.setStars\?\.\(STAR_MIX\[layerId\]\);/);
+    assert.match(u3d, /if \(nextUiMode !== "explorer" && explorerSavedGasMix !== null\) \{\s*viewer\?\.setStars\?\.\(\{ gasMix: explorerSavedGasMix \}\);\s*explorerSavedGasMix = null;/);
   });
 
   it('3D errors stay visible in explorer', () => {
@@ -210,6 +220,6 @@ describe('Explorer HUD layout and tour', () => {
     assert.doesNotMatch(hud, /about a million kelvin/);
     assert.match(hud, /if \(!layerGated\) this\.selectLayer\(step\.layer\);/);
     assert.match(hud, /if \(!cameraGated\) \{/);
-    assert.match(hud, /Guided Tour of the \$\{tourStop\.title\}/);
+    assert.match(hud, /Tour the \$\{tourStop\.title\}/);
   });
 });

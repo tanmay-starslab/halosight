@@ -153,3 +153,13 @@ export function wireExplorerEntry(deps: {
 export function dispatchSpectraCast(detail: SpectraCastDetail): void {
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<SpectraCastDetail>(SPECTRA_CAST_EVENT, { detail }));
 }
+
+/** What the beam card may show: only a settled cast of the active object counts. */
+export function beamCardState(
+  pending: boolean,
+  cast: SpectraCastDetail | null,
+  activeObjectId: string,
+): 'pending' | 'error' | 'ready' {
+  if (pending || !cast || cast.objectId !== activeObjectId) return 'pending';
+  return cast.error && cast.spectra.length === 0 ? 'error' : 'ready';
+}

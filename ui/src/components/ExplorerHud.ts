@@ -9,6 +9,7 @@ import { gateControl, latestView3dRules, VIEW3D_RULES_EVENT, type View3dRulesMes
 import { uisfx } from '../utils/uisfx';
 import type { CameraPreset, ExplorerLayerId } from './Viewport3D';
 import {
+  beamCardState,
   buildBeamReadout,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
@@ -865,14 +866,15 @@ export class ExplorerHud {
     const stop = findStopForObject(obj);
     const friendlyName = stop ? stop.title : obj.name;
     // Only a settled cast of this object fills the card; anything else is the previous sightline.
-    if (this.beamPending || !cast || cast.objectId !== obj.id) {
+    const cardState = beamCardState(this.beamPending, cast, obj.id);
+    if (cardState === 'pending' || !cast) {
       this.beamSummaryEl.textContent = 'Casting the beam…';
       this.beamTempEl.hidden = true;
       this.beamElementsEl.innerHTML = '';
       this.beamSourceEl.textContent = '';
       return;
     }
-    if (cast.error && cast.spectra.length === 0) {
+    if (cardState === 'error') {
       this.beamSummaryEl.textContent = `No spectrum for this beam: ${cast.error}`.slice(0, 120);
       this.beamTempEl.hidden = true;
       this.beamElementsEl.innerHTML = '';
@@ -928,7 +930,7 @@ export class ExplorerHud {
     const tourLabel = this.el.querySelector<HTMLElement>('[data-slot="tour-start-label"]');
     const tourStop = CURATED_STOPS.find((s) => s.key === TOUR_STEPS[0].stopKey);
     if (tourLabel && tourStop) {
-      tourLabel.textContent = obj.id === tourStop.objectId ? 'Take a 60s Guided Tour' : `Guided Tour of the ${tourStop.title}`;
+      tourLabel.textContent = obj.id === tourStop.objectId ? 'Take a 60s Guided Tour' : `Tour the ${tourStop.title}`;
     }
   }
 
