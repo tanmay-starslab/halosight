@@ -148,9 +148,9 @@ const MODEL_SPECS: Record<CloudyModelId, CloudyModelSpec> = {
   },
   'c23-fg20': {
     id: 'c23-fg20',
-    selectLabel: 'FG20 approx.',
-    badgeLong: 'FG20 approx. (c17.03 + offsets)',
-    badgeShort: 'FG20 approx.',
+    selectLabel: 'c23.01 FG20',
+    badgeLong: 'CLOUDY c23.01 FG20',
+    badgeShort: 'CLOUDY c23.01',
   },
 };
 
