@@ -3,10 +3,11 @@
 
 The deck follows Dylan Nelson's temet ``cosmo/cloudyGrid.py`` (MIT licence, commit
 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8) with ``uvb="FG20"``: the embedded c17.03 / FG11
-table carries the same temet-deck provenance string, axes and u8 encoding. Direct c23.01 runs
-in hot dense (CIE) gas, where the UVB is irrelevant, agree with the c17.03 table to within one
-u8 step for O VI and O VII and within 0.1 dex at the CIE peaks tested in ``ionization.rs``;
-O VIII differs by up to 9 steps (0.42 dex) at log T 5.6-5.7, log nH >= 1.
+table carries the same temet-deck provenance string, axes and u8 encoding. In hot dense (CIE)
+gas (log nH >= 1, log T >= 5), where the UVB is irrelevant, the shipped c23.01 and c17.03 LUTs
+agree to within one u8 step for 15 of the 16 ions wherever both are above the floor; O VIII
+differs by up to 9 steps (0.42 dex) in 46 cells at log T 5.6-5.7. Cells where only one table
+is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
 
 * single zone (``stop zone 1``, ``set dr 0``), ``iterate to convergence``,
   ``no induced processes``, ``abundances GASS10``, ``metals <[Z]> log``,
@@ -256,8 +257,11 @@ def cmd_run(a: argparse.Namespace) -> None:
     ids = np.arange(a.shard, N_MODELS, a.nshards) if a.ids is None else np.array(a.ids)
     path = out / f"shard_{a.shard:04d}.npz"
     done: dict[int, tuple] = {}
-    if path.exists():
-        prev = np.load(path)
+    prev = np.load(path) if path.exists() else None
+    if prev is not None and str(prev.get("trim", "")) != TRIM:
+        print(f"shard {a.shard}: discarding models run without {TRIM!r}", flush=True)
+        prev = None
+    if prev is not None:
         for i, m in enumerate(prev["ids"]):
             done[int(m)] = (prev["ions"][i], prev["em"][i], float(prev["cpu"][i]))
     tmp = Path(tempfile.mkdtemp(prefix="c23fg20_", dir=os.environ.get("TMPDIR", "/tmp")))
@@ -269,7 +273,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             str(path) + ".tmp.npz", ids=np.array(ks, dtype=np.int64),
             ions=np.array([done[k][0] for k in ks], dtype=np.float32).reshape(len(ks), len(ELEMENTS), MAX_STAGES),
             em=np.array([done[k][1] for k in ks], dtype=np.float64).reshape(len(ks), len(EMISSION_LABELS)),
-            cpu=np.array([done[k][2] for k in ks], dtype=np.float32),
+            cpu=np.array([done[k][2] for k in ks], dtype=np.float32), trim=np.array(TRIM),
         )
         os.replace(str(path) + ".tmp.npz", path)
 
@@ -300,6 +304,8 @@ def cmd_gather(a: argparse.Namespace) -> None:
     cpu = np.zeros(N_MODELS, dtype=np.float32)
     for p in sorted(Path(a.out).glob("shard_*.npz")):
         d = np.load(p)
+        if str(d.get("trim", "")) != TRIM:
+            sys.exit(f"{p.name} was run without {TRIM!r}; re-run that shard")
         ions[d["ids"]] = d["ions"]
         em[d["ids"]] = d["em"]
         cpu[d["ids"]] = d["cpu"]

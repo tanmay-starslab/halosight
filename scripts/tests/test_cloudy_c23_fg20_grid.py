@@ -133,3 +133,25 @@ def test_shipped_lut_matches_meta_and_generator():
     assert meta["ions"] == [x[0] for x in g.IONS_16]
     assert meta["provenance"]["uvb_sha256"] == g.FG20_SHA256
     assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # built before 'set trim -20'
+
+
+def test_gather_and_resume_reject_shards_run_without_trim(tmp_path, monkeypatch):
+    import argparse
+
+    import pytest
+    old = tmp_path / "shard_0000.npz"
+    np.savez_compressed(  # a shard from the old deck: no 'trim' key
+        old, ids=np.array([0]), ions=np.zeros((1, len(g.ELEMENTS), g.MAX_STAGES), np.float32),
+        em=np.zeros((1, len(g.EMISSION_LABELS))), cpu=np.zeros(1, np.float32),
+    )
+    with pytest.raises(SystemExit, match="without"):
+        g.cmd_gather(argparse.Namespace(out=str(tmp_path), h5=str(tmp_path / "x.h5"), allow_missing=True))
+
+    calls = []
+    fake = (np.zeros((len(g.ELEMENTS), g.MAX_STAGES)), np.zeros(len(g.EMISSION_LABELS)), 1.0)
+    monkeypatch.setattr(g, "run_model", lambda mid, wd: calls.append(mid) or fake)
+    g.cmd_run(argparse.Namespace(out=str(tmp_path), shard=0, nshards=1, ids=[0]))
+    assert calls == [0]  # the untagged model was re-run, not reused
+    assert str(np.load(old)["trim"]) == g.TRIM
+    g.cmd_run(argparse.Namespace(out=str(tmp_path), shard=0, nshards=1, ids=[0]))
+    assert calls == [0]  # a tagged shard resumes
