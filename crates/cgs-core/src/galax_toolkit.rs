@@ -1441,7 +1441,7 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
     let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Ok(GalaxToolkitResult {
-        engine: "cgs-core::galax-symplectic-dual".to_string(),
+        engine: "cgs-core::galax-symplectic".to_string(),
         preset_id: req.preset_id.clone(),
         integrator: req.integrator,
         stream_method: req.stream.method,
@@ -1553,7 +1553,7 @@ fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
 
     GalaxBridgeStatus {
         native_available: true,
-        native_engine: "cgs-core::galax-symplectic-dual".to_string(),
+        native_engine: "cgs-core::galax-symplectic".to_string(),
         python_available,
         python_version,
         galax_installed,

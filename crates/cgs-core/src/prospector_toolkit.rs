@@ -2462,7 +2462,7 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
 
     ProspectorRunResponse {
         toolkit_id: "prospector".to_string(),
-        engine_mode: "dual_engine_native_fsps_plus_prospector_py".to_string(),
+        engine_mode: "native_rust_fsps".to_string(),
         sfh_model: req.sfh_model,
         config: req.clone(),
         derived: ProspectorDerivedProperties {

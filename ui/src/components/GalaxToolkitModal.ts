@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
 
@@ -1253,12 +1254,10 @@ export class GalaxToolkitModal {
     if (!badge || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.galax_installed && s.jax_installed) {
-      badge.textContent = `Rust + JAX galax ${s.galax_version ?? ''} (Py ${s.python_version ?? ''})`.trim();
+      setDetectedOnlyBadge(badge, `galax ${s.galax_version ?? ''}`);
       badge.classList.add('bridge-ready');
     } else {
-      badge.textContent = s.python_version
-        ? `Rust Symplectic Dual Engine (Python ${s.python_version})`
-        : 'Rust Symplectic Dual Engine';
+      badge.textContent = 'Native Rust Symplectic';
       badge.classList.remove('bridge-ready');
     }
   }

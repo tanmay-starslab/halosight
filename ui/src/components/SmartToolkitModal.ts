@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export interface SmartPhotometryInput {
   band: string;
   flux_ujy: number;
@@ -809,10 +810,9 @@ export class SmartToolkitModal {
       this.bridgeStatus = st;
       const badge = this.dialog?.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
       if (badge) {
-        badge.textContent = st.python_bridge_available
-          ? 'Dual-Engine: Rust + Python SMART'
-          : 'Native Rust SMART Engine';
+        badge.textContent = 'Native Rust SMART Engine';
         badge.setAttribute('data-tooltip', st.probe_note);
+        if (st.python_bridge_available) setDetectedOnlyBadge(badge, 'SMART');
       }
     } catch {
       // Ignore abort or offline status probe

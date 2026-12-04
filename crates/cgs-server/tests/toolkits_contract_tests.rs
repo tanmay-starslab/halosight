@@ -567,6 +567,21 @@ async fn toolkits_default_run_endpoints_return_200_with_valid_finite_scientific_
             tk.run_route
         );
 
+        // Every run states which engine produced the numbers. Only pyneb and rbcodes can run the
+        // upstream package, and only when asked to, so a default run is never upstream.
+        let engine_used = parsed["engine_used"].as_str().unwrap_or_default();
+        assert!(
+            !engine_used.is_empty(),
+            "toolkit '{}' run route {} has no engine_used string",
+            tk.name,
+            tk.run_route
+        );
+        assert!(
+            !matches!(engine_used, "external_pyneb" | "python_rbcodes_bridge"),
+            "toolkit '{}' default run reported upstream engine {engine_used}",
+            tk.name
+        );
+
         let numeric_count = audit_finite_scientific_json(tk.run_route, &parsed, "$");
         assert!(
             numeric_count > 0,

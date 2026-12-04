@@ -1062,7 +1062,7 @@ export class AgamaToolkitModal {
       this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)} | ${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
     }
     if (this.footerInfoEl) {
-      const bridgeTxt = this.bridgeStatus?.agama_available ? 'Python agama detected' : 'Native Rust Staeckel-fudge';
+      const bridgeTxt = this.bridgeStatus?.agama_available ? 'Native Rust, agama detected' : 'Native Rust Staeckel-fudge';
       this.footerInfoEl.textContent = `${bridgeTxt} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
     }
   }

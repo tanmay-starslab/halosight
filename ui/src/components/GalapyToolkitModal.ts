@@ -9,6 +9,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type GalapySfhKind = 'in_situ' | 'delayed_exponential' | 'log_normal';
 
 export interface GalapyToolkitRequest {
@@ -1192,9 +1193,11 @@ export class GalapyToolkitModal {
 
       const badge = this.backdrop.querySelector<HTMLElement>('[data-slot="engine-badge"]');
       if (badge) {
-        badge.textContent = data.python_galapy_available
-          ? `Dual-Engine (Rust + galapy ${data.python_galapy_version ?? ''})`
-          : 'Dual-Engine Native Rust';
+        if (data.python_galapy_available) {
+          setDetectedOnlyBadge(badge, `galapy ${data.python_galapy_version ?? ''}`);
+        } else {
+          badge.textContent = 'Native Rust';
+        }
       }
       const bridgeEl = this.backdrop.querySelector<HTMLElement>('[data-slot="bridge-text"]');
       if (bridgeEl) {
