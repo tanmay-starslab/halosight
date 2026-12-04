@@ -5,6 +5,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, IonSpectrum, StudioState } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
+import { gateControl, latestView3dRules, VIEW3D_RULES_EVENT, type View3dRulesMessage } from '../lib/controlGate';
 import { uisfx } from '../utils/uisfx';
 import type { CameraPreset, ExplorerLayerId } from './Viewport3D';
 
@@ -357,6 +358,14 @@ export class ExplorerHud {
   private layerButtons = new Map<ExplorerLayerId, HTMLButtonElement>();
   private unsubStore: (() => void) | null = null;
   private beamRefreshTimer: number | null = null;
+  /** Disable layers whose quantity this dataset lacks (view3d_rules "explorer:<layer>"); none is shown as another. */
+  private readonly onView3dRules = (ev: Event): void => {
+    const rules = (ev as CustomEvent<View3dRulesMessage>).detail?.rules;
+    if (!rules) return;
+    for (const [id, btn] of this.layerButtons) gateControl(btn, rules[`explorer:${id}`]);
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => gateControl(btn, rules.halo));
+  };
+
   private readonly onWindowClick = (ev: MouseEvent): void => {
     if (!this.pickerOpen) return;
     const target = ev.target as Node | null;
@@ -387,6 +396,9 @@ export class ExplorerHud {
     });
 
     window.addEventListener('click', this.onWindowClick);
+    window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
+    const rules = latestView3dRules();
+    if (rules) this.onView3dRules(new CustomEvent(VIEW3D_RULES_EVENT, { detail: rules }));
   }
 
   private scheduleBeamRefresh(delayMs: number): void {
@@ -469,7 +481,7 @@ export class ExplorerHud {
         <div class="exp-story-body" data-slot="story-body">
           <div class="exp-story-world-name" data-slot="story-heading">Milky Way Analog</div>
           <p class="exp-story-text" data-slot="story-text"></p>
-          <p class="exp-story-layer-note beginner-callout" data-slot="story-layer-blurb" data-beginner-callout="explorer-layer"></p>
+          <p class="exp-story-layer-note" data-slot="story-layer-blurb"></p>
 
           <div class="exp-scale-box" aria-label="Physical scale">
             <div class="exp-scale-labels">
@@ -945,6 +957,7 @@ export class ExplorerHud {
     this.unsubStore?.();
     this.unsubStore = null;
     window.removeEventListener('click', this.onWindowClick);
+    window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.el.remove();
   }
 }

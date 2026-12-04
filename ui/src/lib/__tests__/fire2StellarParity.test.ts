@@ -102,7 +102,7 @@ test('Unified 3D portal preserves crisp CGM Atlas star mix and exposes cgs:set-s
   // Explorer layer presets must not dim stars below 0.88
   assert.match(
     html,
-    /layerId === "density"[\s\S]{0,120}mix: 0\.90/,
+    /density:\s*\{[^}]*mix: 0\.90/,
     'Density explorer preset must preserve CGM Atlas 0.90 starMix',
   );
   assert.doesNotMatch(

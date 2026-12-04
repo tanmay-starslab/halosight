@@ -3870,7 +3870,7 @@ export class SpectraPane {
       e.stopPropagation();
       uisfx.play('select');
       const uiMode = store.get().uiMode;
-      toggleShowExplanationsPreference(uiMode);
+      toggleShowExplanationsPreference(uiMode, store.get().experienceMode);
       this.syncPhysicalIntuition(uiMode);
     });
 
@@ -3897,7 +3897,7 @@ export class SpectraPane {
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
     if (!this.intuitionStripEl) return;
     const showOverride = readShowExplanationsOverride();
-    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride, store.get().experienceMode);
     if (visible && !this.physicalIntuitionCssLoaded) {
       this.physicalIntuitionCssLoaded = true;
       void import('../styles/physical-intuition-strip.css').catch(() => {
