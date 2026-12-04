@@ -1863,8 +1863,8 @@ mod tests {
         let side = m as f64 * h as f64;
         GasSnapshot {
             meta: SnapshotMeta {
-                // Full cubic lattice on [0, side)^3: a genuine periodic box when no cells are dropped.
-                periodic: true,
+                // Full cubic lattice on [0, side)^3 is a genuine periodic box; a filtered one is not.
+                periodic: n == m * m * m,
                 name: "lattice".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
