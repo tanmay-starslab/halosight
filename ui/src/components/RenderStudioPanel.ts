@@ -1316,9 +1316,9 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-campath-name {
   flex: 1;
   min-width: 0;
-  font-size: 11.5px;
 }
-.cgs-rs-campath-dur {
+.cgs-rs-input.cgs-rs-campath-dur {
+  flex: 0 0 64px;
   width: 64px;
 }
 .cgs-rs-movie-btn {
@@ -3250,7 +3250,7 @@ export class RenderStudioPanel {
       row.className = 'cgs-rs-star-item';
       row.setAttribute('data-rs-campath-key', String(i));
       const name = document.createElement('span');
-      name.className = 'cgs-rs-campath-name';
+      name.className = 'cgs-rs-label cgs-rs-campath-name';
       name.textContent = `Key ${i + 1}`;
       row.appendChild(name);
       if (i < last) {
