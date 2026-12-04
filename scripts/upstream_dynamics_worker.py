@@ -1619,14 +1619,19 @@ def _try_run_upstream_galpy(
         try:
             from galpy.actionAngle import actionAngleStaeckel  # type: ignore
 
+            # galpy 1.12 actionAngle ignores quantity=True and its physical frequencies are in 1/Gyr,
+            # so take natural units and scale by the orbit's own ro [kpc] and vo [km/s] explicitly.
+            phys = get_physical(o)
+            j_unit = phys["ro"] * phys["vo"]  # kpc km/s
+            om_unit = phys["vo"] / phys["ro"]  # km/s/kpc
             aas = actionAngleStaeckel(pot=pots, delta=0.45)
-            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o, quantity=True)
-            jr_val = float(np.asarray(jr_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            lz_val = float(np.asarray(lz_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            jz_val = float(np.asarray(jz_s.to_value(u.kpc * u.km / u.s)).flat[0])
-            omr_val = float(np.asarray(omr_s.to_value(u.km / u.s / u.kpc)).flat[0])
-            omp_val = float(np.asarray(omp_s.to_value(u.km / u.s / u.kpc)).flat[0])
-            omz_val = float(np.asarray(omz_s.to_value(u.km / u.s / u.kpc)).flat[0])
+            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o, use_physical=False)
+            jr_val = float(np.asarray(jr_s).flat[0]) * j_unit
+            lz_val = float(np.asarray(lz_s).flat[0]) * j_unit
+            jz_val = float(np.asarray(jz_s).flat[0]) * j_unit
+            omr_val = float(np.asarray(omr_s).flat[0]) * om_unit
+            omp_val = float(np.asarray(omp_s).flat[0]) * om_unit
+            omz_val = float(np.asarray(omz_s).flat[0]) * om_unit
             if all(math.isfinite(val) for val in (jr_val, lz_val, jz_val, omr_val, omp_val, omz_val)):
                 staeckel_kwargs = {
                     "j_r": max(0.0, jr_val),

@@ -326,3 +326,30 @@ def test_galpy_orbit_executes_upstream_when_installed() -> None:
     orb = res["orbits"][0]
     lz = ic["x_kpc"] * ic["vy_kms"] - ic["y_kpc"] * ic["vx_kms"]
     assert orb["lz_kpc_kms"] == pytest.approx(lz, rel=1e-3)
+
+
+def test_galpy_orbit_actions_come_from_staeckel_in_kpc_kms() -> None:
+    """89C: actionsFreqs ignores quantity=True, so the Staeckel block raised inside its try and the
+    route silently reported HaloSight's own action estimate. Pin it to galpy's Staeckel result."""
+    pytest.importorskip("galpy")
+    import importlib.util
+
+    import astropy.units as u
+    from galpy.actionAngle import actionAngleStaeckel
+    from galpy.orbit import Orbit
+    from galpy.potential import PlummerPotential
+
+    spec = importlib.util.spec_from_file_location("upstream_dynamics_worker", WORKER)
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    comp = {"kind": "plummer", "mass_msun": 1.0e11, "scale_a_kpc": 3.0}
+    ic = {"label": "p", "x_kpc": 8.0, "y_kpc": 0.0, "z_kpc": 0.5, "vx_kms": 20.0, "vy_kms": 180.0, "vz_kms": 15.0}
+    _, actions, _ = worker._try_run_upstream_galpy([comp], [ic], 0.2, 32)
+
+    pot = PlummerPotential(amp=1.0e11 * u.Msun, b=3.0 * u.kpc)
+    o = Orbit([8.0 * u.kpc, 20.0 * u.km / u.s, 180.0 * u.km / u.s, 0.5 * u.kpc, 15.0 * u.km / u.s, 0.0 * u.rad])
+    jr, lz, jz, omr, _, _ = actionAngleStaeckel(pot=[pot], delta=0.45).actionsFreqs(o, use_physical=False)
+    ro, vo = 8.0, 220.0  # galpy defaults, used by the worker's Orbit
+    assert actions[0]["j_r_kpc_kms"] == pytest.approx(float(jr[0]) * ro * vo, rel=1e-3)
+    assert actions[0]["j_z_kpc_kms"] == pytest.approx(float(jz[0]) * ro * vo, rel=1e-3)
+    assert actions[0]["omega_r_kms_kpc"] == pytest.approx(abs(float(omr[0])) * vo / ro, rel=1e-3)
