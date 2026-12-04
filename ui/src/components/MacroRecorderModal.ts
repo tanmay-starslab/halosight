@@ -1322,14 +1322,14 @@ export class MacroRecorderModal {
                 <div class="mrm-step-top">
                   <span class="mrm-step-idx">#${idx + 1}</span>
                   <span class="mrm-kind-pill">${escapeHtml(stepKindBadge(step.kind.type))}</span>
-                  <span class="mrm-step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
+                  <span class="mrm-step-label" data-tooltip="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
                 </div>
-                <div class="mrm-step-meta" title="${escapeHtml(describeMacroStep(step))}">${escapeHtml(describeMacroStep(step))}</div>
+                <div class="mrm-step-meta" data-tooltip="${escapeHtml(describeMacroStep(step))}">${escapeHtml(describeMacroStep(step))}</div>
               </div>
               <div class="mrm-step-actions">
-                <button type="button" class="mrm-step-icon-btn" data-step-up="${escapeHtml(step.id)}" ${idx === 0 ? 'disabled' : ''} aria-label="Move step up" title="Move up">↑</button>
-                <button type="button" class="mrm-step-icon-btn" data-step-down="${escapeHtml(step.id)}" ${idx === state.steps.length - 1 ? 'disabled' : ''} aria-label="Move step down" title="Move down">↓</button>
-                <button type="button" class="mrm-step-icon-btn" data-step-del="${escapeHtml(step.id)}" aria-label="Delete step" title="Delete step">✕</button>
+                <button type="button" class="mrm-step-icon-btn" data-step-up="${escapeHtml(step.id)}" ${idx === 0 ? 'disabled' : ''} aria-label="Move step up" data-tooltip="Move up">↑</button>
+                <button type="button" class="mrm-step-icon-btn" data-step-down="${escapeHtml(step.id)}" ${idx === state.steps.length - 1 ? 'disabled' : ''} aria-label="Move step down" data-tooltip="Move down">↓</button>
+                <button type="button" class="mrm-step-icon-btn" data-step-del="${escapeHtml(step.id)}" aria-label="Delete step" data-tooltip="Delete step">✕</button>
               </div>
             </div>
           `;
@@ -1375,7 +1375,7 @@ export class MacroRecorderModal {
         const valStr = String(p.value ?? '');
         const unitHtml = p.unit ? `<span class="mrm-param-unit">[${escapeHtml(p.unit)}]</span>` : '';
         return `
-          <label class="mrm-param-row" title="${escapeHtml(p.description || p.label)}">
+          <label class="mrm-param-row" data-tooltip="${escapeHtml(p.description || p.label)}">
             <span class="mrm-param-name">${escapeHtml(p.name)}${unitHtml}</span>
             <input
               type="text"
@@ -1479,7 +1479,7 @@ export class MacroRecorderModal {
       const sha = this.validationReport.computed_sha256;
       macroStore.setLastSha256(sha);
       this.shaPillEl.textContent = `SHA-256 ${sha.slice(0, 12)}`;
-      this.shaPillEl.title = `Canonical pipeline SHA-256: ${sha}`;
+      this.shaPillEl.dataset.tooltip = `Canonical pipeline SHA-256: ${sha}`;
       this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells | ${this.compiledPython.line_count} py lines`;
       this.renderLiftedParams();
     } catch (err) {

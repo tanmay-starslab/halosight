@@ -851,13 +851,13 @@ export class ShocksCavitiesModal {
               <button type="button" class="sc-seg-btn" role="tab" data-sc-tab="rps">Jellyfish / RPS</button>
               <button type="button" class="sc-seg-btn" role="tab" data-sc-tab="cavities">X-Ray Cavities</button>
             </div>
-            <button type="button" class="sc-btn" data-action="export-csv" title="Download active tab table as CSV">
+            <button type="button" class="sc-btn" data-action="export-csv" data-tooltip="Download active tab table as CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="sc-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable to clipboard">
+            <button type="button" class="sc-btn" data-action="export-latex" data-tooltip="Copy ApJ LaTeX deluxetable to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close" title="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

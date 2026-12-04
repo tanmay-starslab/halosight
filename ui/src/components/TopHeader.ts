@@ -14,6 +14,7 @@ import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 import { WorkspaceBar } from './WorkspaceBar';
 
 let menuDropdownCssReady = false;
@@ -188,9 +189,8 @@ function ensureTopHeaderStyles(): void {
     }
     [data-theme='light'] .header-split-toggle.active,
     [data-theme='light'] .header-split-toggle[aria-pressed='true'] {
-      background: #0f4c81;
-      color: #ffffff;
-      border-color: #0f4c81;
+      background: var(--bg-active);
+      border-color: rgba(0, 0, 0, 0.42);
     }
     .header-split-toggle:focus-visible {
       outline: 2px solid var(--accent-border, var(--gold));
@@ -870,6 +870,7 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (btn.getAttribute('aria-disabled') === 'true') return;
         const cmd = btn.dataset.cmd!;
         this.setMenu(null, false);
         this.runCommand(cmd);
@@ -1386,6 +1387,19 @@ export class TopHeader {
       const active = state.uiMode === mode;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
+    }
+    const viewTips = headerViewTooltips(activeWs);
+    if (this.splitToggleBtn) this.splitToggleBtn.dataset.tooltip = viewTips.split;
+    const explorerBtn = this.uiModeBtns.get('explorer');
+    if (explorerBtn) explorerBtn.dataset.tip = viewTips.explorer;
+
+    // Virial R200c needs a host halo (CGM / ICM only).
+    const virialItem = this.el.querySelector<HTMLElement>('[data-cmd="toggle-virial"]');
+    if (virialItem) {
+      const hasHalo = scaleHasHostHalo(state.activeObject.scale);
+      virialItem.setAttribute('aria-disabled', String(!hasHalo));
+      if (hasHalo) delete virialItem.dataset.tooltip;
+      else virialItem.dataset.tooltip = noHostHaloReason(state.activeObject.scale);
     }
 
     const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');

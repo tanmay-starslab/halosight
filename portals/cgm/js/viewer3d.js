@@ -870,6 +870,10 @@ async function create(app, opts = {}) {
   const RM = makeMaterial(T, {n: nCube}), U = RM.uniforms;
   RM.uniforms.uEmisOffset = {value: cloudySbOffset(0)};
   RM.uniforms.uDust = {value: 1.0};
+  /* #1436: 1 once the object's star cubes carry deposited dust (any level, or a cgs-core stars_gri vizpack, which never
+     writes the a = 255 sentinel). A level without dust codes then means "no dust there", not "draw the analytic disk",
+     so one edge-on ray can never mix the analytic sheet of one level with the deposited dust of another (two sheets) */
+  RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.uniforms.uStarCrisp = {value: 1.0};
@@ -879,7 +883,7 @@ async function create(app, opts = {}) {
   /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; in vec3 vPos;")
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
        that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
     .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
@@ -920,6 +924,7 @@ float starDustAt(vec3 p, int l) {
   return decDust(sa * 255.0); }
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
+  if (uDustObj == 1) return 0.0;
   float rDisk = length(p.xy);
   if (rDisk > 22.0 || abs(p.z) > 0.6) return 0.0;
   float mid = exp(-0.5 * (p.z / 0.12) * (p.z / 0.12));
@@ -1431,6 +1436,7 @@ void main() {
     if (r.kind === "stars" && r.data) {
       const d = r.data; let hasDust = false;
       for (let i = 3; i < d.length; i += 4) if (d[i] > 0 && d[i] < 255) { hasDust = true; break; }
+      if (hasDust) U.uDustObj.value = 1;
       for (let i = 3; i < d.length; i += 4) if (!hasDust || d[i] === 255) d[i] = hasDust ? 0 : 255;
     }
     const n = r.n, tex = new T.Data3DTexture(r.data, n, n, n);
@@ -3682,13 +3688,12 @@ void main() {
     if (typeof cam.turntableSweep === "boolean") {
       turntableSweepOn = cam.turntableSweep;
     }
+    /* The turntable sweep modulates a running orbit; it never starts or holds the orbit itself. */
     if (typeof cam.autoOrbit === "boolean") {
-      const wantOrbit = cam.autoOrbit || turntableSweepOn;
+      const wantOrbit = cam.autoOrbit;
       if (wantOrbit || cam.explicitOrbit !== false) {
         if (wantOrbit !== fullOrbit) setOrbit(wantOrbit);
       }
-    } else if (turntableSweepOn && !fullOrbit) {
-      setOrbit(true);
     }
     if (typeof cam.projection === "string") {
       setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");

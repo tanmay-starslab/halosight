@@ -76,8 +76,8 @@ function ensureWorkspaceBarStyles(): void {
         opacity 140ms ease;
     }
     [data-theme='light'] .cgs-ws-tab-indicator {
-      background: var(--accent-primary, #0f4c81);
-      box-shadow: 0 1px 4px rgba(15, 76, 129, 0.26);
+      background: var(--bg-active);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.42);
     }
     .cgs-ws-tab {
       position: relative;
@@ -116,13 +116,12 @@ function ensureWorkspaceBarStyles(): void {
       box-shadow: none;
     }
     [data-theme='light'] .cgs-ws-tab[aria-selected='true'] {
-      background: #0f4c81;
-      color: #ffffff;
-      box-shadow: 0 1px 2px rgba(15, 76, 129, 0.22);
+      background: var(--bg-active);
+      color: var(--text-primary);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.42);
     }
     [data-theme='light'] .cgs-ws-tabs.has-indicator .cgs-ws-tab[aria-selected='true'] {
       background: transparent;
-      color: #ffffff;
       box-shadow: none;
     }
     .cgs-ws-tab:focus-visible,

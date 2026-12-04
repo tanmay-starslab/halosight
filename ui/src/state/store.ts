@@ -21,6 +21,8 @@ import type {
   UiMode,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
+import { isFavoritesFilter } from '../lib/objectFilter';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
@@ -729,6 +731,8 @@ export class StudioStore {
     if (changed.has('experienceMode')) {
       this.hasExplicitExperienceMode = true;
       document.documentElement.dataset.experienceMode = this.state.experienceMode;
+      // An explicit Guided/Advanced choice resets per-surface overrides so every surface follows it.
+      writeShowExplanationsPreference(null);
     }
 
     if (
@@ -813,6 +817,7 @@ export class StudioStore {
     this.pendingCatalogObject = null;
     this.pendingCatalogToken++;
     const scaleChanged = obj.scale !== this.state.activeScale;
+    const keepSaved = isFavoritesFilter(this.state.suiteFilter);
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     this.selectedSightlineId = null;
     this.customRayActive = isLocal;
@@ -834,7 +839,9 @@ export class StudioStore {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       activeScale: obj.scale,
       activeObject: obj,
-      suiteFilter: scaleChanged ? 'ALL' : this.state.suiteFilter,
+      // Saved is a cross-scale view: picking a saved object of another scale stays in it.
+      suiteFilter: scaleChanged && !keepSaved ? 'ALL' : this.state.suiteFilter,
+      searchQuery: scaleChanged && !keepSaved ? '' : this.state.searchQuery,
       ray: nextRay,
       spectraControls: nextSpectraControls,
       zoomCenter: [0, 0, 0],

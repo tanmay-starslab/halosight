@@ -914,7 +914,7 @@ export class IfuViewerModal {
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-load-demo>Demo MUSE Hα Disk</button>
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-export-csv>Export CSV</button>
             <button type="button" class="mini-pill-btn" style="height:29px;padding:0 10px;font-size:12px;" data-ifu-export-png>PNG</button>
-            <button type="button" class="icon-btn" data-ifu-close aria-label="Close IFU Viewer" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-ifu-close aria-label="Close IFU Viewer" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

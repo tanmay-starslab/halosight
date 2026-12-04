@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type AthenaPresetId =
   | 'sod_shock_tube'
   | 'brio_wu_mhd'
@@ -904,11 +905,11 @@ export class AthenaToolkitModal {
     if (!this.bridgeBadgeEl || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.athena_available && s.pluto_available) {
-      this.bridgeBadgeEl.textContent = 'Native Rust + Athena++ + PLUTO Ready';
+      setDetectedOnlyBadge(this.bridgeBadgeEl, 'Athena++, PLUTO');
     } else if (s.athena_available) {
-      this.bridgeBadgeEl.textContent = `Native Rust + Athena++ ${s.athena_version ?? ''}`.trim();
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `Athena++ ${s.athena_version ?? ''}`);
     } else if (s.pluto_available) {
-      this.bridgeBadgeEl.textContent = `Native Rust + PLUTO ${s.pluto_version ?? ''}`.trim();
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `PLUTO ${s.pluto_version ?? ''}`);
     } else {
       this.bridgeBadgeEl.textContent = 'Native Rust FV-MHD (Deck Export Ready)';
     }

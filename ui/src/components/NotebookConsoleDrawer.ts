@@ -323,14 +323,14 @@ export class NotebookConsoleDrawer {
               type="button"
               class="nb-btn nb-btn-subtle"
               data-action="toggle-dock"
-              title="Toggle Side or Bottom Console Dock"
+              data-tooltip="Toggle Side or Bottom Console Dock"
             >Dock: Bottom</button>
             <button
               type="button"
               class="nb-icon-close"
               data-action="close"
               aria-label="Close Python Console"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -352,7 +352,7 @@ export class NotebookConsoleDrawer {
             type="button"
             class="nb-btn nb-btn-ghost"
             data-action="copy-connect"
-            title="Copy ready-to-paste JupyterLab CgsClient connection snippet"
+            data-tooltip="Copy ready-to-paste JupyterLab CgsClient connection snippet"
           >Copy Jupyter Connect Snippet</button>
         </div>
         <div class="nb-snippet-strip" data-slot="snippet-strip"></div>
@@ -370,19 +370,19 @@ export class NotebookConsoleDrawer {
               type="button"
               class="nb-btn nb-btn-subtle"
               data-action="insert-ctx"
-              title="Insert active galaxy and sightline context variables into editor"
+              data-tooltip="Insert active galaxy and sightline context variables into editor"
             >Insert Context</button>
             <button
               type="button"
               class="nb-btn nb-btn-subtle"
               data-action="clear-output"
-              title="Clear console output"
+              data-tooltip="Clear console output"
             >Clear</button>
             <button
               type="button"
               class="nb-btn nb-btn-primary"
               data-action="run-cell"
-              title="Execute Python cell (Shift+Enter)"
+              data-tooltip="Execute Python cell (Shift+Enter)"
             >Run Cell (Shift+Enter)</button>
           </div>
         </div>

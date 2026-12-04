@@ -5,6 +5,7 @@ import {
   SCALE_ORDER,
   SCALES,
   ensureFullCatalogLoaded,
+  isFullCatalogLoaded,
   scaleObjectLabel,
   subscribeCatalogLoaded,
 } from '../data/catalog';
@@ -12,11 +13,15 @@ import {
   FAVORITES_DATA_SUITE,
   SAVED_SUITE_FILTER,
   collectSuiteKeys,
-  filterCatalogObjects,
   formatObjectOptionLabel,
   getMassBandOptions,
   isFavoritesFilter,
+  objectLogMass,
+  pickerControlRules,
+  resolvePickerView,
+  scaleHasMass,
   shortSuiteLabel,
+  type ControlRule,
   type MassBandId,
 } from '../lib/objectFilter';
 import {
@@ -46,7 +51,6 @@ const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 16);
 const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 16);
 const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 16);
-const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 16, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
 const renderHexLocalSvg = () => renderShellGlassIcon('object-local-hdf5', 16, 'obj-local-icon');
@@ -78,7 +82,6 @@ function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
 const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 24);
 const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 24);
 const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 24);
-const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 24);
 const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 24);
 const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('rail-shortcuts', 24);
 const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 22);
@@ -164,6 +167,18 @@ function writeSavedFavorites(favs: Set<string>): void {
   } catch {
     // ignore storage quota/privacy errors
   }
+}
+
+/**
+ * Reflect a picker rule on a control: grey it out with the reason as the tooltip title
+ * (the body is hidden unless tooltip details are on), or restore its normal title and tip.
+ */
+function applyControlRule(el: HTMLElement, rule: ControlRule, title: string, tip: string): void {
+  el.classList.toggle('is-disabled', !rule.enabled);
+  if (rule.enabled) el.removeAttribute('aria-disabled');
+  else el.setAttribute('aria-disabled', 'true');
+  el.dataset.tipTitle = rule.enabled ? title : rule.reason;
+  el.dataset.tip = rule.enabled ? tip : '';
 }
 
 export class ScaleRail {
@@ -259,6 +274,10 @@ export class ScaleRail {
     this.unsubWorkspace = workspaceRouter.subscribe((ws) =>
       this.syncActivityHighlight(ws, store.get()),
     );
+    const idle = window.requestIdleCallback ?? ((fn: () => void) => window.setTimeout(fn, 300));
+    idle(() => {
+      if (!this.destroyed) void ensureFullCatalogLoaded().catch(() => undefined);
+    });
     this.unsubCatalog = subscribeCatalogLoaded(() => {
       this.lastListKey = '';
       this.lastSuitesKey = '';
@@ -324,25 +343,11 @@ export class ScaleRail {
           <button
             type="button"
             class="rail-activity-btn"
-            data-activity="labs"
-            aria-label="Labs and Toolkits"
-            aria-pressed="false"
-            data-tip-title="Labs and Toolkits"
-            data-tip="Open the Labs Hub and the astrophysics analysis toolkits."
-            data-tip-shortcut="⌘⇧L"
-            data-tip-placement="right"
-          >
-            ${ACTIVITY_LABS_SVG}
-          </button>
-          <button
-            type="button"
-            class="rail-activity-btn"
             data-activity="favorites"
             aria-label="Starred Favorites"
             aria-pressed="false"
             data-tip-title="Starred Favorites"
             data-tip="Filter the catalog to your bookmarked objects."
-            data-tip-shortcut="F"
             data-tip-placement="right"
           >
             ${ACTIVITY_FAVORITES_SVG}
@@ -483,7 +488,6 @@ export class ScaleRail {
                 aria-pressed="false"
                 data-tip-title="Bookmarked Saved Objects"
                 data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
-                data-tip-shortcut="F"
                 data-tip-placement="right"
               >${renderRailFavoritesSvg()}<span>Saved (0)</span></button>
             </div>
@@ -720,17 +724,26 @@ export class ScaleRail {
     });
 
     this.suiteSelect.addEventListener('change', () => {
+      if (this.suiteSelect.getAttribute('aria-disabled') === 'true') {
+        this.suiteSelect.value = 'ALL';
+        return;
+      }
       uisfx.play('select');
       store.patch({ suiteFilter: this.suiteSelect.value });
     });
 
     this.massSelect.addEventListener('change', () => {
+      if (this.massSelect.getAttribute('aria-disabled') === 'true') {
+        this.massSelect.value = 'ALL';
+        return;
+      }
       uisfx.play('select');
       this.massBand = this.massSelect.value as MassBandId;
       this.sync(store.get());
     });
 
     this.savedToggleBtn.addEventListener('click', () => {
+      if (this.savedToggleBtn.getAttribute('aria-disabled') === 'true') return;
       const current = store.get();
       const nextFilter = isFavoritesFilter(current.suiteFilter) ? 'ALL' : SAVED_SUITE_FILTER;
       uisfx.play('select');
@@ -748,7 +761,9 @@ export class ScaleRail {
     this.resetFiltersBtn.addEventListener('click', () => {
       uisfx.play('click');
       this.massBand = 'ALL';
-      store.patch({ searchQuery: '', suiteFilter: 'ALL', sortBy: 'default' });
+      // Reset clears filters inside the current view; Saved stays on.
+      const keepSaved = isFavoritesFilter(store.get().suiteFilter);
+      store.patch({ searchQuery: '', suiteFilter: keepSaved ? store.get().suiteFilter : 'ALL', sortBy: 'default' });
       this.sync(store.get());
     });
 
@@ -824,14 +839,8 @@ export class ScaleRail {
           store.updateLayers({ sightline: !st.layers.sightline });
         }
         break;
-      case 'labs':
-        if (this.opts.onSelectWorkspace) {
-          this.opts.onSelectWorkspace('studio');
-        } else {
-          this.opts.onOpenLabsHub?.();
-        }
-        break;
       case 'favorites': {
+        if (!this.savedToggleRule(st).enabled) break;
         if (st.railCollapsed) {
           store.patch({ railCollapsed: false });
         }
@@ -941,21 +950,6 @@ export class ScaleRail {
   private renderShortcuts(): void {
     const pinnedEntries = shortcutsStore.getEntries();
     const frag = document.createDocumentFragment();
-
-    const allLabsBtn = document.createElement('button');
-    allLabsBtn.type = 'button';
-    allLabsBtn.className = 'rail-shortcut-btn rail-shortcut-primary';
-    allLabsBtn.dataset.shortcut = 'labs-hub';
-    allLabsBtn.dataset.tipTitle = 'All Labs';
-    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_COUNT} tools).`;
-    allLabsBtn.dataset.tipShortcut = '⌘⇧L';
-    allLabsBtn.dataset.tipPlacement = 'right';
-    allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
-    allLabsBtn.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      this.opts.onOpenLabsHub?.();
-    });
-    frag.appendChild(allLabsBtn);
 
     const getToolkitGlassIcon = this.lazyToolkitIconsMod?.getToolkitGlassIcon;
     const hasToolkitGlassIcon = this.lazyToolkitIconsMod?.hasToolkitGlassIcon;
@@ -1094,6 +1088,7 @@ export class ScaleRail {
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
           data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+          data-tip-shortcut="F"
         >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
       </div>
       <div class="rail-active-metrics">
@@ -1106,7 +1101,7 @@ export class ScaleRail {
           <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
         </div>
         <div class="rail-metric">
-          <span class="rail-metric-label">${obj.massLabel.startsWith('L =') ? 'Box' : 'Mass'}</span>
+          <span class="rail-metric-label">${obj.massLabel.startsWith('L =') ? 'Box' : Number.isFinite(objectLogMass(obj)) ? 'Mass' : 'Type'}</span>
           <span class="rail-metric-val">${formattedMass}</span>
         </div>
       </div>
@@ -1119,15 +1114,23 @@ export class ScaleRail {
       });
   }
 
+  /** Saved-toggle rule for controls synced outside the list view (the activity rail shows when collapsed). */
+  private savedToggleRule(state: StudioState): ControlRule {
+    const savedCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => this.favorites.has(o.id)).length;
+    return pickerControlRules({
+      scale: state.activeScale,
+      isSavedMode: isFavoritesFilter(state.suiteFilter),
+      savedCount,
+      distinctRedshifts: 0,
+    }).savedToggle;
+  }
+
   private sync(state: StudioState): void {
     this.el.classList.toggle('collapsed', state.railCollapsed);
     this.syncThemeButton(state.theme);
     this.syncActivityHighlight(workspaceRouter.getActive(), state);
     if (this.searchInput.value !== state.searchQuery) {
       this.searchInput.value = state.searchQuery;
-    }
-    if (this.sortSelect.value !== state.sortBy) {
-      this.sortSelect.value = state.sortBy;
     }
 
     // Reset mass band when switching scale
@@ -1151,7 +1154,9 @@ export class ScaleRail {
         btn.setAttribute('aria-pressed', String(isActive));
         const tipInfo = SCALE_TOOLTIPS[scaleId];
         btn.dataset.tipTitle = tipInfo.title;
-        btn.dataset.tip = `${tipInfo.body} (${scaleObjectLabel(scaleId, scaleCount)})`;
+        btn.dataset.tip = isFullCatalogLoaded()
+          ? `${tipInfo.body} (${scaleObjectLabel(scaleId, scaleCount)})`
+          : tipInfo.body;
         btn.dataset.tipPhysics = tipInfo.physics;
         btn.dataset.tipShortcut = tipInfo.shortcut;
         btn.dataset.tipPlacement = 'right';
@@ -1163,12 +1168,20 @@ export class ScaleRail {
       }
     }
 
+    const favActivityBtn = this.activityBtns.get('favorites');
+    if (favActivityBtn) {
+      applyControlRule(
+        favActivityBtn,
+        this.savedToggleRule(state),
+        'Starred Favorites',
+        'Filter the catalog to your bookmarked objects.',
+      );
+    }
+
     if (state.railCollapsed) return;
 
     const allObjects = [...state.nativeSnapshots, ...CATALOG_OBJECTS];
     const allForScale = allObjects.filter((obj) => obj.scale === state.activeScale);
-    const savedAll = allObjects.filter((obj) => this.favorites.has(obj.id));
-    const savedCount = savedAll.length;
     const isSavedMode = isFavoritesFilter(state.suiteFilter);
 
     const suiteKeys = collectSuiteKeys(allForScale);
@@ -1180,6 +1193,25 @@ export class ScaleRail {
     const prevScrollTop = preserveScroll ? this.objectListEl.scrollTop : 0;
     this.lastListKey = listKey;
     this.lastViewKey = viewKey;
+
+    const view = resolvePickerView(allObjects, {
+      scale: state.activeScale,
+      suiteFilter: state.suiteFilter,
+      searchQuery: state.searchQuery,
+      massBand: this.massBand,
+      sortBy: state.sortBy,
+      favoritesOnly: isSavedMode,
+      favorites: this.favorites,
+    });
+    const { rules, savedCount } = view;
+    const filtered = view.objects;
+    this.filteredObjects = filtered;
+
+    const hasMass = scaleHasMass(state.activeScale);
+    this.searchInput.placeholder = hasMass ? 'Search halo, suite, cluster…' : 'Search box, suite…';
+    this.searchInput.dataset.tip = hasMass
+      ? 'Filter objects by subhalo ID, simulation suite, name, or mass. Press Esc to clear.'
+      : 'Filter simulation boxes by name, suite, or ID. Press Esc to clear.';
 
     // Sync scale-aware Mass <select> options
     if (this.lastMassScale !== state.activeScale) {
@@ -1194,9 +1226,39 @@ export class ScaleRail {
       this.massSelect.innerHTML = '';
       this.massSelect.appendChild(massFrag);
     }
-    if (this.massSelect.value !== this.massBand) {
-      this.massSelect.value = this.massBand;
+    if (this.massSelect.value !== view.massBand) {
+      this.massSelect.value = view.massBand;
     }
+    applyControlRule(
+      this.massSelect,
+      rules.massFilter,
+      state.activeScale === 'ICM' ? 'Filter by Halo Mass $M_{200c}$' : 'Filter by Stellar Mass $M_\\star$',
+      state.activeScale === 'ICM'
+        ? 'Bands in $\\log M_{200c}/M_\\odot$.'
+        : 'Bands in $\\log M_\\star/M_\\odot$.',
+    );
+    for (const opt of Array.from(this.massSelect.options)) {
+      opt.disabled = !rules.massFilter.enabled && opt.value !== 'ALL';
+    }
+
+    const sortDisabled: string[] = [];
+    for (const opt of Array.from(this.sortSelect.options)) {
+      const rule: ControlRule | null =
+        opt.value === 'mass-desc' || opt.value === 'mass-asc'
+          ? rules.massSort
+          : opt.value === 'redshift-desc'
+            ? rules.redshiftSort
+            : null;
+      opt.disabled = rule ? !rule.enabled : false;
+      if (rule && !rule.enabled && !sortDisabled.includes(rule.reason)) sortDisabled.push(rule.reason);
+    }
+    if (this.sortSelect.value !== view.sortBy) {
+      this.sortSelect.value = view.sortBy;
+    }
+    // A native <option> cannot carry a tooltip, so the select explains disabled sorts.
+    this.sortSelect.dataset.tip = sortDisabled.length
+      ? `Order catalog objects. ${sortDisabled.join('. ')}.`
+      : 'Order catalog objects by default curated sequence, mass, redshift, or name.';
 
     // Sync native Suite <select> without clobbering options unnecessarily
     const suitesKey = `${state.activeScale}|${suiteKeys.join(',')}`;
@@ -1225,40 +1287,43 @@ export class ScaleRail {
       this.suiteSelect.value = selectTargetValue;
     }
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
+    applyControlRule(
+      this.suiteSelect,
+      rules.suiteFilter,
+      'Filter by Simulation Suite',
+      'Restrict objects to a specific hydrodynamic suite.',
+    );
+    for (const opt of Array.from(this.suiteSelect.options)) {
+      opt.disabled = !rules.suiteFilter.enabled && opt.value !== 'ALL';
+    }
 
     // Sync Saved toggle button
     this.savedToggleBtn.innerHTML = `${renderRailFavoritesSvg()}<span>Saved (${savedCount})</span>`;
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
-    this.savedToggleBtn.dataset.tipTitle = isSavedMode
-      ? 'Viewing Saved Bookmarks'
-      : `Bookmarked Saved Objects (${savedCount})`;
-    this.savedToggleBtn.dataset.tip = isSavedMode
-      ? 'Click to return to all objects in the active cosmic scale.'
-      : `Show ${savedCount} bookmarked objects across all scales.`;
-
-    const filtered = filterCatalogObjects(allObjects, {
-      scale: state.activeScale,
-      suiteFilter: state.suiteFilter,
-      searchQuery: state.searchQuery,
-      massBand: this.massBand,
-      sortBy: state.sortBy,
-      favoritesOnly: isSavedMode,
-      favorites: this.favorites,
-    });
-    this.filteredObjects = filtered;
+    applyControlRule(
+      this.savedToggleBtn,
+      rules.savedToggle,
+      isSavedMode ? 'Viewing Saved Bookmarks' : `Bookmarked Saved Objects (${savedCount})`,
+      isSavedMode
+        ? 'Click to return to all objects in the active cosmic scale.'
+        : `Show ${savedCount} bookmarked ${savedCount === 1 ? 'object' : 'objects'} across all scales.`,
+    );
 
     const q = state.searchQuery.trim();
+    // Saved is a view, not a filter: Reset clears filters inside it and keeps Saved on.
     const hasActiveFilter =
-      q.length > 0 || state.suiteFilter !== 'ALL' || this.massBand !== 'ALL' || state.sortBy !== 'default';
+      q.length > 0 ||
+      (!isSavedMode && state.suiteFilter !== 'ALL') ||
+      view.massBand !== 'ALL' ||
+      view.sortBy !== 'default';
     this.resetFiltersBtn.hidden = !hasActiveFilter;
 
     if (isSavedMode) {
-      this.objectCountEl.textContent =
-        q || this.massBand !== 'ALL'
-          ? `${filtered.length} of ${savedCount} saved`
-          : `${savedCount} saved`;
+      this.objectCountEl.textContent = q ? `${filtered.length} of ${savedCount} saved` : `${savedCount} saved`;
+    } else if (!isFullCatalogLoaded()) {
+      this.objectCountEl.textContent = 'Loading catalog';
     } else if (filtered.length === allForScale.length) {
       this.objectCountEl.textContent = scaleObjectLabel(state.activeScale, allForScale.length);
     } else {
@@ -1271,7 +1336,7 @@ export class ScaleRail {
     if (filtered.length === 0) {
       const emptyOpt = document.createElement('option');
       emptyOpt.value = '';
-      emptyOpt.textContent = 'No matching objects';
+      emptyOpt.textContent = isSavedMode && savedCount === 0 ? 'No saved objects' : 'No matching objects';
       emptyOpt.disabled = true;
       emptyOpt.selected = true;
       pickerFrag.appendChild(emptyOpt);
@@ -1279,7 +1344,7 @@ export class ScaleRail {
       if (!activeInFiltered) {
         const placeholder = document.createElement('option');
         placeholder.value = '';
-        placeholder.textContent = `Choose from ${filtered.length} matches…`;
+        placeholder.textContent = `Choose from ${filtered.length} ${filtered.length === 1 ? 'match' : 'matches'}…`;
         placeholder.disabled = true;
         placeholder.selected = true;
         pickerFrag.appendChild(placeholder);
@@ -1433,14 +1498,20 @@ export class ScaleRail {
 
   private selectScale(scaleId: ScaleId): void {
     const current = store.get();
-    if (current.activeScale === scaleId) return;
+    if (current.activeScale === scaleId) {
+      if (isFavoritesFilter(current.suiteFilter)) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
+      return;
+    }
     uisfx.play('scale');
+    void ensureFullCatalogLoaded();
     this.massBand = 'ALL';
     const first = [...current.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scaleId);
+    // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
+    store.patch({ suiteFilter: 'ALL', searchQuery: '' });
     if (first) {
       store.selectObject(first);
     } else {
-      store.patch({ activeScale: scaleId, suiteFilter: 'ALL' });
+      store.patch({ activeScale: scaleId });
     }
   }
 

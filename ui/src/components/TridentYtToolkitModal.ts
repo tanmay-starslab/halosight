@@ -785,11 +785,11 @@ export class TridentYtToolkitModal {
       return;
     }
     const extLabel = this.engineStatus.external_bridge_ready
-      ? `Local yt ${this.engineStatus.yt_version ?? ''} / Trident ${this.engineStatus.trident_version ?? ''}`.trim()
+      ? `yt ${this.engineStatus.yt_version ?? ''}, Trident ${this.engineStatus.trident_version ?? ''} detected`.replace(/\s+/g, ' ').replace(/ ,/g, ',')
       : 'Local yt/Trident: Script Export';
     badge.textContent = `Native Rust | ${extLabel}`;
     badge.dataset.tooltip = this.engineStatus.external_bridge_ready
-      ? `Python bridge detected at ${this.engineStatus.python_executable ?? 'python3'}`
+      ? `Detected at ${this.engineStatus.python_executable ?? 'python3'}; Run still uses the built-in Rust engine`
       : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
   }
 

@@ -27,6 +27,12 @@ export const ASTRO_SPLAT_SCOPE = "3d-2d-rendering-only";
 
 export const DEFAULT_PROGRESSIVE_FRACTIONS = Object.freeze([0.1, 0.35, 1.0]);
 
+// Records per `/api/splats/range` request; mirrors `MAX_RANGE_RECORDS` in
+// crates/cgs-server/src/splats_api.rs (64 MiB response cap minus the 40-byte header).
+export const MAX_RANGE_RECORDS = 1048575;
+const PACK_HEADER_BYTES = 40;
+const PACK_RECORD_BYTES = 64;
+
 const MIN_VIEWPORT_DIM = 1;
 const MAX_DPR = 2.0;
 
@@ -241,6 +247,7 @@ export function selectDatasetPack(files, datasetContext) {
  * @param {WebGL2RenderingContext|null} [options.gl] Optional injected WebGL2 context for testing
  * @param {boolean} [options.preferWebGPU=true]
  * @param {number[]} [options.progressiveFractions] Prefix fractions to stream (default `[0.1, 0.35, 1.0]`)
+ * @param {number} [options.maxRangeRecords] Records per range request (default `MAX_RANGE_RECORDS`)
  * @param {string|null} [options.pack] Optional explicit `.cgs-splat` pack filename
  * @param {(state: object) => void} [options.onStateChange] Called whenever controller state updates
  * @param {(ms: number, result: object) => void} [options.onRender] Optional render timing callback
@@ -291,6 +298,11 @@ export function createAstroSplatStageController(options = {}) {
           .map((v) => Number(v))
           .filter((v) => Number.isFinite(v) && v >= 0.05 && v <= 1.0)
       : [...DEFAULT_PROGRESSIVE_FRACTIONS];
+
+  const maxRangeRecords =
+    Number.isInteger(options.maxRangeRecords) && options.maxRangeRecords > 0
+      ? Math.min(options.maxRangeRecords, MAX_RANGE_RECORDS)
+      : MAX_RANGE_RECORDS;
 
   let engineMode = "volume-raymarch";
   let radiativeTransfer = "optically-thin";
@@ -538,27 +550,63 @@ export function createAstroSplatStageController(options = {}) {
       }
 
       const base = String(getApiBase() || "").replace(/\/+$/, "");
-      for (const frac of progressiveFractions) {
-        if (disposed || gen !== activationGen || !backend) return;
-        const url = `${base}/api/splats/prefix?pack=${encodeURIComponent(packName)}&fraction=${frac}`;
-        const resp = await fetchFn(url, { signal });
-        if (disposed || gen !== activationGen || !backend) return;
+      const rangeUrl = `${base}/api/splats/range?pack=${encodeURIComponent(packName)}`;
+      const stale = () => disposed || gen !== activationGen || !backend;
+      // Each response is the pack's verbatim header plus records [start, start + count).
+      const fetchRange = async (start, count) => {
+        const resp = await fetchFn(`${rangeUrl}&start=${start}&count=${count}`, { signal });
         if (!resp || !resp.ok) {
-          throw new Error(`Splat prefix request failed (${resp?.status ?? "network"})`);
+          throw new Error(`Splat range request failed (${resp?.status ?? "network"})`);
         }
-        const buf = await resp.arrayBuffer();
-        if (disposed || gen !== activationGen || !backend) return;
+        return new Uint8Array(await resp.arrayBuffer());
+      };
 
-        // Server returns a valid CGSSPLT1 prefix already trimmed to `frac`,
-        // so decode 100% of the received buffer.
-        const decoded = backend.uploadProgressivePrefix(buf, 1.0);
+      const head = await fetchRange(0, 0);
+      if (stale()) return;
+      if (head.byteLength !== PACK_HEADER_BYTES) {
+        throw new Error(`Splat range header has ${head.byteLength} bytes, expected ${PACK_HEADER_BYTES}`);
+      }
+      const total = new DataView(head.buffer, head.byteOffset, PACK_HEADER_BYTES).getUint32(12, true);
+      // Slices are written behind the original header, so the buffer grows into the exact
+      // pack file and the decoder checks the header's payload CRC32 once it is complete.
+      const packBytes = new Uint8Array(PACK_HEADER_BYTES + total * PACK_RECORD_BYTES);
+      packBytes.set(head);
+      let loaded = 0;
+      const publish = () => {
+        const decoded = backend.uploadProgressivePrefix(
+          packBytes.subarray(0, PACK_HEADER_BYTES + loaded * PACK_RECORD_BYTES),
+          1.0,
+        );
         loadedPack = packName;
         splatCount = Number(decoded?.count) || backend.getSplatCount?.() || 0;
-        progressiveFraction = frac;
-        status = frac >= 1.0 ? "ready" : "loading";
+        progressiveFraction = total > 0 ? loaded / total : 1.0;
+        status = loaded >= total ? "ready" : "loading";
         applyCanvasPresentation();
         renderNow();
         emitState();
+      };
+      if (total === 0) {
+        publish();
+        return;
+      }
+
+      for (const frac of progressiveFractions) {
+        const target = frac >= 1.0 ? total : Math.min(total, Math.max(1, Math.ceil(total * frac)));
+        while (loaded < target) {
+          if (stale()) return;
+          const count = Math.min(target - loaded, maxRangeRecords);
+          const chunk = await fetchRange(loaded, count);
+          if (stale()) return;
+          if (chunk.byteLength !== PACK_HEADER_BYTES + count * PACK_RECORD_BYTES) {
+            throw new Error(`Splat range ${loaded}+${count} returned ${chunk.byteLength} bytes`);
+          }
+          for (let i = 0; i < PACK_HEADER_BYTES; i++) {
+            if (chunk[i] !== head[i]) throw new Error("Splat pack changed while streaming");
+          }
+          packBytes.set(chunk.subarray(PACK_HEADER_BYTES), PACK_HEADER_BYTES + loaded * PACK_RECORD_BYTES);
+          loaded += count;
+          publish();
+        }
       }
     } catch (err) {
       if (disposed || gen !== activationGen) return;
@@ -762,8 +810,18 @@ export function createAstroSplatStageController(options = {}) {
   // Ensure overlay canvas starts hidden and inactive in default volume-raymarch mode
   applyCanvasPresentation();
 
+  // Whether a splat pack matches this dataset, without activating a splat engine (the UI disables splat modes if not).
+  async function probePack() {
+    try {
+      return await resolvePackName(undefined);
+    } catch {
+      return null;
+    }
+  }
+
   return {
     setRenderMode,
+    probePack,
     uploadSplats,
     attachViewer,
     scheduleRender,
