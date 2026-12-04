@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import unittest
@@ -14,6 +15,8 @@ CITATION_PATH = ROOT / "CITATION.cff"
 CARGO_TOML_PATH = ROOT / "Cargo.toml"
 PAPER_MD_PATH = ROOT / "paper" / "paper.md"
 PAPER_BIB_PATH = ROOT / "paper" / "paper.bib"
+README_PATH = ROOT / "README.md"
+API_MD_PATH = ROOT / "docs" / "API.md"
 
 VALID_ZENODO_RELATIONS = {
     "isCitedBy",
@@ -290,6 +293,55 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         unused = sorted(seen_keys - cited_keys)
         self.assertEqual(unresolved, [], f"Unresolved citations in paper.md: {unresolved}")
         self.assertEqual(unused, [], f"Unused BibTeX entries in paper.bib: {unused}")
+
+    def test_published_counts_match_code(self) -> None:
+        """Every MCP tool, SDK method and icon style count in the citation-facing docs matches the code."""
+        mcp_src = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
+        mcp_count = len(set(re.findall(r'^\s{8}"name": "(halosight_[^"]+)"', mcp_src, re.MULTILINE)))
+
+        client_src = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
+        client_cls = next(
+            n for n in ast.parse(client_src).body if isinstance(n, ast.ClassDef) and n.name == "CgsClient"
+        )
+        sdk_count = sum(
+            isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and not f.name.startswith("_")
+            for f in client_cls.body
+        )
+
+        settings_src = (ROOT / "ui" / "src" / "state" / "settingsStore.ts").read_text(encoding="utf-8")
+        icon_m = re.search(r"ICON_STYLE_OPTIONS.*?=\s*\[(.*?)\];", settings_src, re.S)
+        self.assertIsNotNone(icon_m)
+        icon_count = len(re.findall(r"label:\s*'", icon_m.group(1)))
+
+        claims = {
+            r"(\d+)-tool (?:MCP|Model Context Protocol)": mcp_count,
+            r"(\d+) MCP tools": mcp_count,
+            r"(\d+)-method Python SDK": sdk_count,
+            r"(\d+) public methods": sdk_count,
+            r"(\d+)-Style live-switchable Icon System": icon_count,
+        }
+        seen = set()
+        for path in (README_PATH, API_MD_PATH, PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH):
+            text = path.read_text(encoding="utf-8")
+            for pattern, expected in claims.items():
+                for found in re.findall(pattern, text, re.IGNORECASE):
+                    seen.add(pattern)
+                    self.assertEqual(int(found), expected, f"{path.name}: '{pattern}' says {found}, code has {expected}")
+        self.assertEqual(seen, set(claims), "a count pattern no longer appears in any doc; update this test")
+
+    def test_readme_bibtex_title_matches_citation_cff(self) -> None:
+        cff = _parse_cff_scalars(CITATION_PATH.read_text(encoding="utf-8"))
+        readme = README_PATH.read_text(encoding="utf-8")
+        m = re.search(r"@software\{[^,]+,.*?title\s*=\s*\{\{(.*?)\}\}", readme, re.S)
+        self.assertIsNotNone(m, "README must carry a @software BibTeX entry")
+        self.assertEqual(m.group(1), cff["title"])
+
+    def test_paper_benchmark_version_matches_summary(self) -> None:
+        summary = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+        paper = PAPER_MD_PATH.read_text(encoding="utf-8")
+        m = re.search(r"metrics produced by this suite on HaloSight v(\d+\.\d+\.\d+)", paper)
+        self.assertIsNotNone(m, "paper Table 1 must state the version the benchmarks ran on")
+        self.assertEqual(m.group(1), summary["software_version"])
 
 
 if __name__ == "__main__":
