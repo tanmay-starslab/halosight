@@ -1277,7 +1277,7 @@ export class Hdf5Modal {
             </div>
           </div>
           <div class="hdf5-fs-pathbar">
-            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir" data-tooltip="">…</span>
+            <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir">…</span>
           </div>
           <div class="hdf5-fs-list" data-slot="fs-entries" role="list" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
             <div class="hdf5-fs-empty">Scanning local filesystem…</div>

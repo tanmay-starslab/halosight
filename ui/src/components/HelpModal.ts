@@ -487,7 +487,8 @@ export class HelpModal {
 
       this.cacheSummaryEl.classList.remove('is-muted');
       this.cacheSummaryEl.innerHTML = `<span>${stats.cache_files} cached assets</span><span class="sep-rule" aria-hidden="true"></span><span>${formatCacheMb(stats.cache_mb)} MB on SSD</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(stats.core_version)}</span>`;
-      this.cacheSummaryEl.dataset.tooltip = stats.cache_dir ?? '';
+      if (stats.cache_dir) this.cacheSummaryEl.dataset.tooltip = stats.cache_dir;
+      else delete this.cacheSummaryEl.dataset.tooltip;
 
       const breakdown = extractScaleBreakdown(stats.scales);
       if (breakdown.length > 0) {
