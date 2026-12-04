@@ -3403,6 +3403,26 @@ void main() {
     };
   }
 
+  /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms (outermost level first),
+     reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
+     field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
+  function getExportCube(maxN = 128) {
+    const k = species;
+    if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) return {error: "No gas cube for this view"};
+    const L = ["L0", "L1"].find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
+      return it?.sub && it.sub.length === m * m * m; });
+    if (!L) return {error: "The cube is still loading"};
+    const src = TEX.get(keyOf("gas", k, L)).sub;
+    let data = src, n = Math.round(Math.cbrt(src.length));
+    while (n > maxN) { data = half2(data, n); n >>= 1; }
+    if (data === src) data = src.slice();   // a copy: the histogram and picking keep using the original
+    const f = fld(k), s = fieldTf(k, "volume"), g = app?.config?.galaxy || manifest?.galaxy || {};
+    return {n, half: half(L), level: L, data, field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
+      lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap, lut: lut(s.cmap),
+      camera: {pos: toDisk(camera.position), target: toDisk(controls.target), up: toDisk(camera.up), fov: perspCam.fov},
+      galaxy: {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}};
+  }
+
   function sampleRayVelocityProfile(p0, p1, nSamples = 72) {
     if (!Array.isArray(p0) || !Array.isArray(p1) || p0.length !== 3 || p1.length !== 3) return null;
     const aD = toDisk(V3(p0)), bD = toDisk(V3(p1));
@@ -3805,7 +3825,7 @@ void main() {
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
-    availableCompareFields, captureCompareFrames,
+    availableCompareFields, captureCompareFrames, getExportCube,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
     get linesMode() { return linesMode; },
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,

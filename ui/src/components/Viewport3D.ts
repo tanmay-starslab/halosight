@@ -2777,6 +2777,28 @@ export class Viewport3D {
     });
   }
 
+  /** 88B: the shown gas cube for the offline HTML export (getExportCube in portals/cgm/js/viewer3d.js). */
+  requestExportCube(timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    const win = this.iframe?.contentWindow;
+    if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
+    const requestId = `cgs-cube-${++this.captureSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      const done = (cube: Record<string, unknown> | null) => {
+        window.clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        resolve(cube);
+      };
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data as { type?: string; requestId?: string; cube?: unknown } | null;
+        if (ev.source !== win || d?.type !== 'cgs:export-cube-result' || d.requestId !== requestId) return;
+        done(d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null);
+      };
+      const timer = window.setTimeout(() => done(null), timeoutMs);
+      window.addEventListener('message', onMsg);
+      this.postRaw({ type: 'cgs:export-cube', requestId });
+    });
+  }
+
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
     if (enabled) {
       this.telemetryConsumerKeys.add(consumerKey);

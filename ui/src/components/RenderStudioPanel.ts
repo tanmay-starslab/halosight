@@ -219,6 +219,8 @@ export interface RenderStudioHost {
   applySplatRenderMode?(config: SplatRenderModeConfig): void;
   applyStudioTransferFunction2D?(payload: RenderStudioTransferFunction2DPayload): void;
   onRenderStudioOpenChange?(open: boolean): void;
+  /** 88B export card: the shown gas cube for the offline HTML (Viewport3D.requestExportCube). */
+  requestExportCube?(): Promise<Record<string, unknown> | null>;
 }
 
 export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPresets.v1';
@@ -1306,6 +1308,9 @@ function ensureRenderStudioStyles(): void {
 }
 [data-theme="light"] .cgs-rs-star-empty {
   color: #52525b;
+}
+[data-rs-export-status]:empty {
+  display: none;
 }
 .cgs-rs-btn-sm {
   appearance: none;
@@ -3501,8 +3506,71 @@ export class RenderStudioPanel {
     this.starListEl = list;
 
     starSec.append(form, list);
-    pane.append(proSec, starSec);
+    pane.append(proSec, starSec, this.buildExportSection());
     return pane;
+  }
+
+  /** 88B: publication PNG through the existing Export Studio, and a self-contained offline HTML of the 3D view. */
+  private buildExportSection(): HTMLElement {
+    const sec = document.createElement('div');
+    sec.className = 'cgs-rs-section';
+    sec.setAttribute('data-rs-export-section', '');
+    sec.innerHTML = '<div class="cgs-rs-sec-head"><span>Export</span></div>';
+    const grid = document.createElement('div');
+    grid.className = 'cgs-rs-chip-grid';
+    const status = document.createElement('div');
+    status.className = 'cgs-rs-star-empty';
+    status.setAttribute('data-rs-export-status', '');
+    status.setAttribute('role', 'status');
+
+    const pngBtn = document.createElement('button');
+    pngBtn.type = 'button';
+    pngBtn.className = 'cgs-rs-chip-btn';
+    pngBtn.setAttribute('data-rs-export-png', '');
+    pngBtn.setAttribute('data-tooltip', 'Publication figure at 300 or 450 DPI in Export Studio');
+    pngBtn.innerHTML = `${renderControlGlassIcon('export-png', 20)}<span>Figure PNG</span>`;
+    pngBtn.addEventListener('click', () => {
+      window.dispatchEvent(new CustomEvent('cgs:open-export-studio', { detail: { mode: 'figure' } }));
+    });
+
+    const htmlBtn = document.createElement('button');
+    htmlBtn.type = 'button';
+    htmlBtn.className = 'cgs-rs-chip-btn';
+    htmlBtn.setAttribute('data-rs-export-html', '');
+    htmlBtn.setAttribute('data-tooltip', 'Interactive 3D view in one HTML file that opens offline (gas cube, downsampled)');
+    htmlBtn.innerHTML = `${renderControlGlassIcon('ctrl-volume', 20)}<span>Offline HTML</span>`;
+    htmlBtn.addEventListener('click', () => {
+      void this.exportOfflineHtml(htmlBtn, status);
+    });
+
+    grid.append(pngBtn, htmlBtn);
+    sec.append(grid, status);
+    return sec;
+  }
+
+  private async exportOfflineHtml(btn: HTMLButtonElement, status: HTMLElement): Promise<void> {
+    if (!this.host.requestExportCube) {
+      status.textContent = 'Not available in this view';
+      return;
+    }
+    btn.disabled = true;
+    status.textContent = 'Preparing';
+    try {
+      const [{ parseExportCube, buildOfflineVolumeHtml, offlineVolumeFilename }, { triggerBlobDownload }] =
+        await Promise.all([import('../lib/offlineVolumeHtml'), import('../lib/exportUtils')]);
+      const cube = parseExportCube(await this.host.requestExportCube());
+      if (typeof cube === 'string') {
+        status.textContent = cube;
+        return;
+      }
+      const name = offlineVolumeFilename(cube);
+      triggerBlobDownload(new Blob([buildOfflineVolumeHtml(cube)], { type: 'text/html;charset=utf-8' }), name, 5000);
+      status.textContent = `Saved ${name}`;
+    } catch (err) {
+      status.textContent = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   private renderStarredList(): void {
