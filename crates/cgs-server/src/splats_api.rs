@@ -1,6 +1,6 @@
 //! Wave 96A & Wave 102C: Progressive `.cgs-splat` (`CGSSPLT1`) Prefix-Streaming
 //! & Benchmark-Summary HTTP API (`GET /api/splats/status`, `GET /api/splats/prefix`,
-//! `GET /api/splats/benchmark-summary`).
+//! `GET /api/splats/range`, `GET /api/splats/benchmark-summary`).
 //!
 //! Serves importance-sorted Astro-3DGS `.cgs-splat` files from an optional local
 //! `CGS_SPLAT_DIR` with `O_NOFOLLOW` symlink defense, strict filename validation,
@@ -18,13 +18,13 @@ use axum::{
 };
 use cgs_core::gaussian_splat::{
     decode_splat_record_bytes, encode_splat_pack_header, read_splat_pack_header, SplatError,
-    SplatPackLimits, SPLAT_PACK_HEADER_SIZE, SPLAT_RECORD_BYTES,
+    SplatPackHeader, SplatPackLimits, SPLAT_PACK_HEADER_SIZE, SPLAT_RECORD_BYTES,
 };
 use cgs_core::packfile::{crc32_ieee, crc32_ieee_update};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -98,6 +98,13 @@ impl SplatStatusCache {
 pub const HEADER_SPLAT_TOTAL: &str = "x-cgs-splat-total";
 pub const HEADER_SPLAT_RETURNED: &str = "x-cgs-splat-returned";
 pub const HEADER_SPLAT_FRACTION: &str = "x-cgs-splat-fraction";
+/// First record index of a `GET /api/splats/range` slice.
+pub const HEADER_SPLAT_START: &str = "x-cgs-splat-start";
+
+/// Largest record count one `GET /api/splats/range` response may carry under
+/// [`MAX_PREFIX_RESPONSE_BYTES`] (1,048,575). `astroSplatStageController.js` mirrors it.
+pub const MAX_RANGE_RECORDS: u64 =
+    ((MAX_PREFIX_RESPONSE_BYTES - SPLAT_PACK_HEADER_SIZE) / SPLAT_RECORD_BYTES as usize) as u64;
 
 #[cfg(all(
     target_os = "linux",
@@ -569,18 +576,22 @@ struct PrefixStreamOutcome {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum PrefixReadError {
     NotFound(String),
     TraversalRejected,
+    BadRange(String),
     PayloadTooLarge(String),
     CorruptOrIo(String),
 }
 
-fn read_splat_prefix_blocking(
+/// Open `<splat_dir>/<filename>` without following symlinks, validate its `CGSSPLT1`
+/// header and exact file length, and return the file positioned at the first record
+/// together with the parsed header and its verbatim 40 bytes.
+fn open_validated_pack(
     splat_dir: Option<PathBuf>,
-    filename: String,
-    fraction: f64,
-) -> Result<PrefixStreamOutcome, PrefixReadError> {
+    filename: &str,
+) -> Result<(File, SplatPackHeader, [u8; SPLAT_PACK_HEADER_SIZE]), PrefixReadError> {
     let Some(dir) = splat_dir else {
         return Err(PrefixReadError::NotFound(
             "splat pack directory (CGS_SPLAT_DIR) is not configured".to_string(),
@@ -595,7 +606,7 @@ fn read_splat_prefix_blocking(
         ));
     }
 
-    let candidate = canonical_dir.join(&filename);
+    let candidate = canonical_dir.join(filename);
     let mut file = open_file_nofollow(&candidate).map_err(|err| match err {
         OpenNoFollowError::NotFound => {
             PrefixReadError::NotFound(format!("splat pack '{filename}' not found"))
@@ -611,7 +622,10 @@ fn read_splat_prefix_blocking(
         .map_err(|err| PrefixReadError::CorruptOrIo(format!("failed to stat splat pack: {err}")))?
         .len();
 
-    let header = read_splat_pack_header(&mut file, SplatPackLimits::default())
+    let mut header_bytes = [0u8; SPLAT_PACK_HEADER_SIZE];
+    file.read_exact(&mut header_bytes)
+        .map_err(|err| PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 header: {err}")))?;
+    let header = read_splat_pack_header(&mut &header_bytes[..], SplatPackLimits::default())
         .map_err(|err| PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 header: {err}")))?;
 
     let expected_full_len = expected_pack_file_bytes(header.splat_count).ok_or_else(|| {
@@ -623,6 +637,15 @@ fn read_splat_prefix_blocking(
             header.splat_count
         )));
     }
+    Ok((file, header, header_bytes))
+}
+
+fn read_splat_prefix_blocking(
+    splat_dir: Option<PathBuf>,
+    filename: String,
+    fraction: f64,
+) -> Result<PrefixStreamOutcome, PrefixReadError> {
+    let (mut file, header, _) = open_validated_pack(splat_dir, &filename)?;
 
     let total = header.splat_count as usize;
     let returned = if total == 0 {
@@ -755,21 +778,192 @@ pub async fn splats_prefix_handler(
             }
             (StatusCode::OK, headers, outcome.bytes).into_response()
         }
-        Ok(Err(PrefixReadError::NotFound(msg))) => json_error(StatusCode::NOT_FOUND, msg),
-        Ok(Err(PrefixReadError::TraversalRejected)) => {
+        Ok(Err(err)) => read_error_response(err),
+        Err(err) => internal_error(format!("splats prefix task failed: {err}")),
+    }
+}
+
+fn read_error_response(err: PrefixReadError) -> Response {
+    match err {
+        PrefixReadError::NotFound(msg) => json_error(StatusCode::NOT_FOUND, msg),
+        PrefixReadError::TraversalRejected => {
             bad_request("splat pack filename resolves to a symlink or outside configured directory")
         }
-        Ok(Err(PrefixReadError::PayloadTooLarge(msg))) => {
-            json_error(StatusCode::PAYLOAD_TOO_LARGE, msg)
+        PrefixReadError::BadRange(msg) => bad_request(msg),
+        PrefixReadError::PayloadTooLarge(msg) => json_error(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        PrefixReadError::CorruptOrIo(msg) => internal_error(msg),
+    }
+}
+
+/// Query parameters for `GET /api/splats/range`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplatsRangeQuery {
+    pub pack: String,
+    pub start: u64,
+    pub count: u64,
+}
+
+/// Resolve the record slice `[start, end)` served for `start`/`count` on a pack of
+/// `total` records. `end` is clamped to `total`; `start > total` is a bad request and a
+/// clamped slice above [`MAX_RANGE_RECORDS`] is too large (HTTP 413).
+fn range_bounds(total: u64, start: u64, count: u64) -> Result<(u64, u64), PrefixReadError> {
+    if start > total {
+        return Err(PrefixReadError::BadRange(format!(
+            "query parameter 'start' ({start}) is beyond the end of the pack ({total} splats)"
+        )));
+    }
+    let end = start.saturating_add(count).min(total);
+    if end - start > MAX_RANGE_RECORDS {
+        return Err(PrefixReadError::PayloadTooLarge(format!(
+            "requested range ({} splats) exceeds the maximum of {MAX_RANGE_RECORDS} splats per response; request a smaller count",
+            end - start
+        )));
+    }
+    Ok((start, end))
+}
+
+struct RangeOutcome {
+    total_splats: u32,
+    start: u64,
+    returned_splats: u64,
+    bytes: Vec<u8>,
+}
+
+fn read_splat_range_blocking(
+    splat_dir: Option<PathBuf>,
+    filename: String,
+    start: u64,
+    count: u64,
+) -> Result<RangeOutcome, PrefixReadError> {
+    let (mut file, header, header_bytes) = open_validated_pack(splat_dir, &filename)?;
+    let total = u64::from(header.splat_count);
+    let (start, end) = range_bounds(total, start, count)?;
+    let records = (end - start) as usize;
+
+    let mut out = vec![0u8; SPLAT_PACK_HEADER_SIZE + records * SPLAT_RECORD_BYTES as usize];
+    out[..SPLAT_PACK_HEADER_SIZE].copy_from_slice(&header_bytes);
+    file.seek(SeekFrom::Start(
+        SPLAT_PACK_HEADER_SIZE as u64 + start * u64::from(SPLAT_RECORD_BYTES),
+    ))
+    .and_then(|_| file.read_exact(&mut out[SPLAT_PACK_HEADER_SIZE..]))
+    .map_err(|err| PrefixReadError::CorruptOrIo(format!("truncated CGSSPLT1 range payload: {err}")))?;
+
+    let payload = &out[SPLAT_PACK_HEADER_SIZE..];
+    let (record_chunks, _) = payload.as_chunks::<{ SPLAT_RECORD_BYTES as usize }>();
+    for rec_bytes in record_chunks {
+        decode_splat_record_bytes(rec_bytes).map_err(|err| {
+            PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 record in range: {err}"))
+        })?;
+    }
+    if start == 0 && end == total && crc32_ieee(payload) != header.payload_crc32 {
+        return Err(PrefixReadError::CorruptOrIo(
+            SplatError::PayloadCrcMismatch {
+                expected: header.payload_crc32,
+                actual: crc32_ieee(payload),
+            }
+            .to_string(),
+        ));
+    }
+
+    Ok(RangeOutcome {
+        total_splats: header.splat_count,
+        start,
+        returned_splats: end - start,
+        bytes: out,
+    })
+}
+
+/// `GET /api/splats/range?pack=<filename>&start=<index>&count=<n>`
+///
+/// Returns the pack's verbatim 40-byte `CGSSPLT1` header followed by records
+/// `[start, min(start + count, N))`. Packs are importance-sorted, so a client that writes
+/// successive slices behind that header rebuilds the original file byte for byte and can
+/// check the header's payload CRC32 once complete. This loads full packs whose prefix
+/// would exceed [`MAX_PREFIX_RESPONSE_BYTES`]. `count=0` returns the header alone.
+pub async fn splats_range_handler(
+    State(state): State<AppState>,
+    Query(query): Query<SplatsRangeQuery>,
+) -> Response {
+    if let Err(msg) = validate_splat_filename(&query.pack) {
+        return bad_request(msg);
+    }
+
+    let permit = match Arc::clone(&state.splats_stream_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return internal_error("splats range stream semaphore closed"),
+    };
+
+    let splat_dir = state.splat_dir.clone();
+    let task_result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_splat_range_blocking(splat_dir, query.pack, query.start, query.count)
+    })
+    .await;
+
+    match task_result {
+        Ok(Ok(outcome)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            for (name, value) in [
+                (HEADER_SPLAT_TOTAL, u64::from(outcome.total_splats)),
+                (HEADER_SPLAT_START, outcome.start),
+                (HEADER_SPLAT_RETURNED, outcome.returned_splats),
+            ] {
+                headers.insert(HeaderName::from_static(name), HeaderValue::from(value));
+            }
+            (StatusCode::OK, headers, outcome.bytes).into_response()
         }
-        Ok(Err(PrefixReadError::CorruptOrIo(msg))) => internal_error(msg),
-        Err(err) => internal_error(format!("splats prefix task failed: {err}")),
+        Ok(Err(err)) => read_error_response(err),
+        Err(err) => internal_error(format!("splats range task failed: {err}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_cap_is_the_largest_slice_under_the_response_limit() {
+        assert_eq!(MAX_RANGE_RECORDS, 1_048_575);
+        let bytes = |n: u64| SPLAT_PACK_HEADER_SIZE as u64 + n * u64::from(SPLAT_RECORD_BYTES);
+        assert!(bytes(MAX_RANGE_RECORDS) <= MAX_PREFIX_RESPONSE_BYTES as u64);
+        assert!(bytes(MAX_RANGE_RECORDS + 1) > MAX_PREFIX_RESPONSE_BYTES as u64);
+    }
+
+    #[test]
+    fn range_bounds_clamp_reject_and_cap() {
+        // The 3.58M-splat pack from perf-scaling.md: 29.3 % is the most one prefix can carry.
+        let total = 3_580_000;
+        let ok = |s, c| range_bounds(total, s, c).ok();
+        assert_eq!(ok(0, 0), Some((0, 0)));
+        assert_eq!(ok(0, MAX_RANGE_RECORDS), Some((0, MAX_RANGE_RECORDS)));
+        assert_eq!(ok(total - 10, 1_000), Some((total - 10, total)));
+        assert_eq!(ok(total - 10, u64::MAX), Some((total - 10, total)));
+        assert_eq!(ok(total, 5), Some((total, total)));
+        assert!(matches!(range_bounds(total, total + 1, 1), Err(PrefixReadError::BadRange(_))));
+        assert!(matches!(
+            range_bounds(total, 0, MAX_RANGE_RECORDS + 1),
+            Err(PrefixReadError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            range_bounds(total, 7, u64::MAX),
+            Err(PrefixReadError::PayloadTooLarge(_))
+        ));
+
+        // Slicing the whole pack at the cap needs ceil(3.58M / 1,048,575) = 4 requests.
+        let mut start = 0;
+        let mut slices = 0;
+        while start < total {
+            let (_, end) = range_bounds(total, start, MAX_RANGE_RECORDS).unwrap();
+            assert!(end > start);
+            start = end;
+            slices += 1;
+        }
+        assert_eq!((start, slices), (total, 4));
+    }
 
     #[test]
     fn loaded_packfiles_summary_counts_only_valid_packs() {
