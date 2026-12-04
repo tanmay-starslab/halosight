@@ -1791,6 +1791,11 @@ export class Viewport3D {
     });
   }
 
+  /** Wave 88C: walk the server's IGM-to-galaxy zoom ladder toward a loaded-frame target [kpc]. */
+  zoomToSvoTarget(targetKpc?: [number, number, number]): void {
+    this.post({ type: 'cgs:svo-zoom', targetKpc: targetKpc ?? null });
+  }
+
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
   }

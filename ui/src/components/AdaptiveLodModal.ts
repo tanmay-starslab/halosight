@@ -1124,8 +1124,11 @@ export class AdaptiveLodModal {
 
   private buildSnapshotQueryBase(): Record<string, unknown> {
     const obj = store.get().activeObject;
+    // Same rule as Viewport3D.buildParams: local HDF5 objects use the server's loaded snapshot, so the
+    // hotspots share the frame of the 3D view and of the zoom planner.
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     return {
-      object_id: obj.id,
+      object_id: isLocal ? null : obj.id,
       scale: obj.scale,
       suite: obj.suite,
       box_size_kpc: obj.boxSize,
