@@ -285,10 +285,13 @@ impl AdaptiveClipmapBrick {
                 // classify_cell accepts a cell whose centre lies in the brick grown by its deposit
                 // radius max(h, GAS_H_MIN_VOX voxels) on every axis, i.e. within sqrt(3)(hw + rad)
                 // of the centre; one extra voxel absorbs f32 rounding. Over-inclusion is harmless
-                // because classify_cell re-tests every candidate.
+                // because classify_cell re-tests every candidate. The query centre is rounded to f32,
+                // so far from the origin also add that rounding (|c| * f32::EPSILON per axis).
                 let max_rad = idx.max_kernel_kpc.max(GAS_H_MIN_VOX as f64 * voxel_size_kpc);
-                let cull_r =
-                    (3.0_f64.sqrt() * (hw + max_rad) * (1.0 + 1e-5) + voxel_size_kpc) as f32;
+                let c_abs = center_kpc.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
+                let cull_r = (3.0_f64.sqrt() * (hw + max_rad + c_abs * f32::EPSILON as f64)
+                    * (1.0 + 1e-5)
+                    + voxel_size_kpc) as f32;
                 let candidate_ids = idx.within_radius(
                     [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
                     cull_r,
@@ -966,7 +969,7 @@ fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Opti
         } else {
             None
         };
-        let h_gas = 2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt();
+        let h_gas = gas_kernel_kpc(vol_kpc3);
         if h_gas.is_finite() && h_gas > 0.0 {
             let h = if hsml.is_finite() && hsml > 0.0 {
                 h_gas.max(hsml)
@@ -980,25 +983,26 @@ fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Opti
     (None, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 })
 }
 
-/// `mass / rho` [Msun / (g cm^-3)] with the same validity checks and density floor as
-/// `cell_volume_and_hsml_kpc`, or `0` for a cell without a gas-derived kernel.
+/// Cell volume `m / rho` [kpc^3], evaluated exactly as in `cell_volume_and_hsml_kpc` (same
+/// validity checks, density floor and operation order), or `0` for a cell without a gas kernel.
+/// Rounding is monotone, so `gas_kernel_kpc` of the maximum bounds every cell's `h_gas` exactly.
 #[inline]
-pub(crate) fn cell_mass_over_rho(mass_msun: f32, nh_cm3: f32) -> f64 {
+pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let r = m / (nh * PROTON_OVER_XH).max(1e-40);
-        if r.is_finite() {
-            return r;
+        let vol_kpc3 = (m * MSUN_OVER_KPC3) / (nh * PROTON_OVER_XH).max(1e-40);
+        if vol_kpc3.is_finite() {
+            return vol_kpc3;
         }
     }
     0.0
 }
 
-/// Gas kernel radius `2 r_eq` [kpc] for a cell with `mass / rho = m_over_rho`; monotone in its argument.
+/// Gas kernel radius `2 r_eq` [kpc] of a cell with volume `vol_kpc3`; monotone in its argument.
 #[inline]
-pub(crate) fn gas_kernel_kpc(m_over_rho: f64) -> f64 {
-    2.0 * (m_over_rho * MSUN_OVER_KPC3 * THREE_OVER_FOUR_PI).cbrt()
+pub(crate) fn gas_kernel_kpc(vol_kpc3: f64) -> f64 {
+    2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt()
 }
 
 #[cfg(test)]
@@ -1528,7 +1532,11 @@ mod tests {
 
     #[test]
     fn index_kernel_bound_covers_every_cell() {
-        for snap in [make_mixed_fine_coarse_snapshot(), diffuse_cell_snapshot()] {
+        for snap in [
+            make_mixed_fine_coarse_snapshot(),
+            diffuse_cell_snapshot(),
+            GasSnapshot::generate_synthetic_cgm(4096, 11),
+        ] {
             let idx = SpatialIndex::build(&snap);
             for i in 0..snap.len() {
                 let (_, h) =
@@ -1657,6 +1665,30 @@ mod tests {
             assert!(brick.quantized_u8.iter().all(|&q| q == 0));
             assert_eq!((brick.min_val, brick.max_val), (0.0, 1.0));
         }
+    }
+
+    #[test]
+    fn index_path_keeps_cells_when_far_centre_rounds_in_f32() {
+        // Box coordinates near 25 Mpc: the f32 spacing there (1.95e-3 kpc) exceeds a 1 pc brick.
+        // The f64 centre sits 0.98e-3 kpc off the cells on every axis and rounds to the next f32
+        // value, so the kd-tree query centre lands sqrt(3) * 1.95e-3 kpc from the cells.
+        let mut snap = uniform_snapshot(4);
+        for i in 0..4 {
+            snap.x_kpc[i] = 25_000.0;
+            snap.y_kpc[i] = 25_000.0;
+            snap.z_kpc[i] = 25_000.0;
+            snap.nh_cm3[i] = 1e3;
+            snap.mass_msun[i] = 1.0;
+            snap.hsml_kpc[i] = 1e-4;
+        }
+        let c = 25_000.000_98_f64;
+        assert_eq!(c as f32, 25_000.002_f32);
+        let idx = SpatialIndex::build(&snap);
+        let a = AdaptiveClipmapBrick::build(&snap, Some(&idx), [c; 3], 1e-3, 16, VolumeField::NH, None);
+        let b = AdaptiveClipmapBrick::build(&snap, None, [c; 3], 1e-3, 16, VolumeField::NH, None);
+        assert_eq!(b.active_cells_used, 4);
+        assert_eq!(a.active_cells_used, b.active_cells_used);
+        assert!(a.values.iter().zip(&b.values).all(|(x, y)| x.to_bits() == y.to_bits()));
     }
 
     #[test]
