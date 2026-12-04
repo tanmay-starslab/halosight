@@ -525,11 +525,12 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = if let Some(ref lut) = cloudy_lut {
+                let mut ion_densities = if let Some(ref lut) = cloudy_lut {
                     lut.all_16_ion_densities(nh, temp, z_met)
                 } else {
                     all_16_ion_densities(nh, temp, z_met, z_red)
                 };
+                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
 
                 RayCellSample {
                     s_kpc: s_mid,
@@ -1712,7 +1713,8 @@ pub fn cast_compound_periodic_ray_cancellable(
             let vz = snapshot.vz_kms[cell_idx] as f64;
             let v_pec = vx * dir[0] + vy * dir[1] + vz * dir[2];
             let z_cell = z_lut.eval(s_mid);
-            let ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
+            let mut ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
+            snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
 
             (
                 RayCellSample {
