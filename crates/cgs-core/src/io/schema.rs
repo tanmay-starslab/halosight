@@ -9,6 +9,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Gas fields written only by SIMBA/MUFASA-style GIZMO runs (Grackle, dust, decoupled winds,
+/// H2-based star formation). Two or more of them identify SIMBA.
+const SIMBA_GAS_FIELDS: [&str; 5] = [
+    "GrackleHI",
+    "Dust_Masses",
+    "NWindLaunches",
+    "FractionH2",
+    "DelayTime",
+];
+
 /// Canonical simulation family or dataset container kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SimCodeKind {
@@ -72,8 +82,10 @@ impl SimCodeKind {
             return Self::Swift;
         }
 
-        // SIMBA: Grackle ion fractions, dust masses, or AGS-Softening
-        if has_field("GrackleHI") || has_field("Dust_Masses") || has_field("AGS-Softening") {
+        // SIMBA / MUFASA: two or more SIMBA-specific gas fields, the same rule as the Python
+        // bridge (`SIMBA_GAS_FIELDS`); cases shared in scripts/tests/simba_detection_cases.json.
+        // AGS-Softening alone is generic GIZMO adaptive softening, not SIMBA.
+        if SIMBA_GAS_FIELDS.iter().filter(|f| has_field(f)).count() >= 2 {
             return Self::Simba;
         }
 
@@ -821,6 +833,32 @@ mod tests {
             SimCodeKind::detect_from_hdf5_schema(&[], &["Grid", "GridData", "Grid0001_meta"], &[]),
             SimCodeKind::GenericHdf5
         );
+    }
+
+    /// Same cases as the Python bridge test (scripts/tests/test_hdf5_bridge_simba.py).
+    #[test]
+    fn test_simba_detection_matches_shared_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../scripts/tests/simba_detection_cases.json"
+        ))
+        .expect("valid shared SIMBA detection table");
+        let cases = table["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 6);
+        for case in cases {
+            let fields: Vec<&str> = case["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let got = SimCodeKind::detect_from_hdf5_schema(&fields, &["Header", "PartType0"], &[]);
+            assert_eq!(
+                got == SimCodeKind::Simba,
+                case["simba"].as_bool().unwrap(),
+                "{}: got {got:?}",
+                case["name"]
+            );
+        }
     }
 
     #[test]

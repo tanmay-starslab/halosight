@@ -1,0 +1,35 @@
+{
+  "_comment": "SIMBA detection from PartType0 field names, shared by scripts/tests/test_hdf5_bridge_simba.py (Python bridge) and crates/cgs-core/src/io/schema.rs (Rust). Rule: two or more of GrackleHI, Dust_Masses, NWindLaunches, FractionH2, DelayTime.",
+  "cases": [
+    {
+      "name": "real SIMBA m50n512 snapshot field list",
+      "fields": ["AGS-Softening", "Coordinates", "DelayTime", "Density", "Dust_Masses", "Dust_Metallicity", "ElectronAbundance", "FractionH2", "GrackleHI", "GrackleHII", "GrackleHM", "GrackleHeI", "GrackleHeII", "GrackleHeIII", "HaloID", "ID_Generations", "InternalEnergy", "Masses", "Metallicity", "NWindLaunches", "NeutralHydrogenAbundance", "ParticleIDs", "Potential", "Sigma", "SmoothingLength", "StarFormationRate", "Velocities"],
+      "simba": true
+    },
+    {
+      "name": "Grackle HI plus dust",
+      "fields": ["Coordinates", "Density", "InternalEnergy", "GrackleHI", "Dust_Masses", "AGS-Softening"],
+      "simba": true
+    },
+    {
+      "name": "decoupled winds only (two wind fields)",
+      "fields": ["Coordinates", "Density", "InternalEnergy", "SmoothingLength", "Metallicity", "NWindLaunches", "DelayTime"],
+      "simba": true
+    },
+    {
+      "name": "GIZMO with AGS-Softening only",
+      "fields": ["Coordinates", "Density", "InternalEnergy", "SmoothingLength", "Metallicity", "AGS-Softening"],
+      "simba": false
+    },
+    {
+      "name": "GIZMO with FractionH2 only",
+      "fields": ["Coordinates", "Density", "InternalEnergy", "SmoothingLength", "Metallicity", "FractionH2"],
+      "simba": false
+    },
+    {
+      "name": "GIZMO with AGS-Softening and DelayTime",
+      "fields": ["Coordinates", "Density", "InternalEnergy", "SmoothingLength", "Metallicity", "AGS-Softening", "DelayTime"],
+      "simba": false
+    }
+  ]
+}
