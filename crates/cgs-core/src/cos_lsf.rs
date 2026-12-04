@@ -444,7 +444,7 @@ fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> V
 }
 
 /// Precomputed radix-2 Cooley-Tukey FFT plan with exact per-stage trig twiddles.
-struct Radix2Plan {
+pub(crate) struct Radix2Plan {
     n: usize,
     bit_rev: Vec<usize>,
     tw_re: Vec<f64>,
@@ -452,7 +452,7 @@ struct Radix2Plan {
 }
 
 impl Radix2Plan {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         debug_assert!(n.is_power_of_two() && n >= 2);
         let shift = n.trailing_zeros();
         let mut bit_rev = vec![0usize; n];
@@ -480,7 +480,7 @@ impl Radix2Plan {
         }
     }
 
-    fn fft_inplace<const INVERSE: bool>(&self, re: &mut [f64], im: &mut [f64]) {
+    pub(crate) fn fft_inplace<const INVERSE: bool>(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.n;
         debug_assert_eq!(re.len(), n);
         debug_assert_eq!(im.len(), n);

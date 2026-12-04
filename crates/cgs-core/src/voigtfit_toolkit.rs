@@ -21,7 +21,7 @@
 //!   reduced $\chi^2_\nu$, AIC/BIC, normalized residuals, and DLA/sub-DLA/LLS/CGM
 //!   column-density classification.
 
-use crate::cos_lsf::CosLsf;
+use crate::cos_lsf::{CosLsf, Radix2Plan};
 use crate::snapshot::SplitMix64;
 use crate::voigt::{faddeeva_voigt_h, AMU_G, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,16 @@ pub const MAX_VOIGTFIT_LINES: usize = 10;
 pub const MIN_VOIGTFIT_PIXELS: usize = 40;
 pub const MAX_VOIGTFIT_PIXELS: usize = 1_200;
 pub const MAX_VOIGTFIT_ITER: usize = 80;
+/// Largest LSF kernel half-width in grid pixels; finer grids are rejected instead of truncating the kernel.
+pub const MAX_LSF_RADIUS_PIX: usize = 4_096;
+/// Per-line direct convolution work (model pixels x kernel taps) above which the LSF
+/// convolution runs by FFT. The LM convolves once per line per Jacobian column, so this keeps
+/// broad kernels (low R or fine pixels) fast; below it the direct sum is used unchanged.
+pub const MAX_LSF_WORK_PER_LINE: usize = 1_500_000;
+/// Gaussian LSF half-width in units of sigma (the truncated tail holds < 6e-7 of the area).
+const GAUSS_LSF_HALF_WIDTH_SIGMA: f64 = 5.0;
+/// Pixel cap for the widened synthetic H I damping-wing window.
+const MAX_HI_MOCK_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -362,9 +372,9 @@ impl<'de> Deserialize<'de> for VoigtfitToolkitRequest {
     {
         let raw = RawVoigtfitToolkitRequest::deserialize(deserializer)?;
         let mut req = match raw.preset_id.as_deref() {
-            Some(id @ ("dla_z25" | "sub_dla_z18" | "cgm_civ_siiv" | "mgii_outflow")) => {
-                preset_request(id)
-            }
+            Some(id) if VOIGTFIT_PRESET_IDS.contains(&id) => preset_request(id),
+            // `custom` (and an unknown id, which validation then rejects with a 400) keeps
+            // the DLA defaults for any field the caller leaves out.
             Some(id) => {
                 let mut base = preset_request("dla_z25");
                 base.preset_id = id.to_string();
@@ -420,6 +430,10 @@ impl Default for VoigtfitToolkitRequest {
         preset_request("dla_z25")
     }
 }
+
+/// Preset identifiers accepted by [`preset_request`] and the JSON `preset_id` field.
+pub const VOIGTFIT_PRESET_IDS: &[&str] =
+    &["dla_z25", "sub_dla_z18", "cgm_civ_siiv", "mgii_outflow"];
 
 /// Construct a canonical astrophysical preset request.
 pub fn preset_request(preset_id: &str) -> VoigtfitToolkitRequest {
@@ -477,7 +491,9 @@ pub fn preset_request(preset_id: &str) -> VoigtfitToolkitRequest {
                 ],
                 components: vec![c1, c2, c3],
                 run_lm_fit: true,
-                fit_temperature: true,
+                // H I is damped, so its b (the only light-ion lever on T) is not measured:
+                // a free T runs to the bound or drifts several sigma.
+                fit_temperature: false,
                 max_iter: 35,
                 seed: 202502,
                 observed_lines: Vec::new(),
@@ -644,7 +660,9 @@ pub fn preset_request(preset_id: &str) -> VoigtfitToolkitRequest {
                 ],
                 components: vec![c1, c2],
                 run_lm_fit: true,
-                fit_temperature: true,
+                // H I is damped, so its b (the only light-ion lever on T) is not measured:
+                // a free T runs to the bound or drifts several sigma.
+                fit_temperature: false,
                 max_iter: 35,
                 seed: 202501,
                 observed_lines: Vec::new(),
@@ -679,6 +697,13 @@ pub struct VoigtfitComponentResult {
     pub b_turb_err_kms: f64,
     pub tie_kinematics: bool,
     pub ions: Vec<VoigtfitIonComponentResult>,
+    /// Fitted parameters that ended on their fit bound (`v_kms`, `b_turb_kms`, `log_t_k`,
+    /// `log_n_<ion>`). Their values are limits set by the bound, not measurements, and their errors are 0.
+    #[serde(default)]
+    pub at_bound: Vec<String>,
+    /// `log_t_k` was held at its input value (not fitted), so `log_t_err_k` is not an error bar.
+    #[serde(default)]
+    pub log_t_fixed: bool,
 }
 
 /// Synthesized & fitted spectrum for a single transition.
@@ -713,6 +738,10 @@ pub struct VoigtfitLineResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtfitFitSummary {
     pub converged: bool,
+    /// Why the optimizer stopped: `converged` (relative chi2 change < 1e-5), `stalled` (no
+    /// downhill step found), `max_iter`, or `not_run`.
+    #[serde(default)]
+    pub termination: String,
     pub iterations: usize,
     pub n_pixels_total: usize,
     pub n_free_params: usize,
@@ -789,14 +818,25 @@ pub fn total_b_kms(log_t_k: f64, b_turb_kms: f64, atomic_mass_amu: f64) -> f64 {
 }
 
 /// Validate a `VoigtfitToolkitRequest` for strict finite inputs and physical bounds.
-pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<VoigtfitLineSpec>, String> {
+pub fn validate_voigtfit_request(
+    req: &VoigtfitToolkitRequest,
+) -> Result<Vec<VoigtfitLineSpec>, String> {
     if req.preset_id.len() > MAX_PRESET_ID_LEN
         || !req
             .preset_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err("preset_id must be <= 64 ASCII alphanumeric, '_' or '-' characters".to_string());
+        return Err(
+            "preset_id must be <= 64 ASCII alphanumeric, '_' or '-' characters".to_string(),
+        );
+    }
+    if req.preset_id != "custom" && !VOIGTFIT_PRESET_IDS.contains(&req.preset_id.as_str()) {
+        return Err(format!(
+            "unknown VoigtFit preset_id '{}'; expected one of {}, or custom",
+            req.preset_id,
+            VOIGTFIT_PRESET_IDS.join(", ")
+        ));
     }
     if !req.z_sys.is_finite() || !(0.0..=15.0).contains(&req.z_sys) {
         return Err("z_sys must be finite and within [0.0, 15.0]".to_string());
@@ -839,7 +879,22 @@ pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<Voi
         }
     }
 
+    let known_ions: BTreeSet<String> = supported_voigtfit_lines()
+        .into_iter()
+        .map(|l| l.ion)
+        .collect();
     for (idx, comp) in req.components.iter().enumerate() {
+        if !comp.tie_kinematics {
+            return Err(format!(
+                "component[{idx}].tie_kinematics = false is not supported: every ion in a component shares v, b_turb and T; put untied ions in separate components"
+            ));
+        }
+        if let Some(ion) = comp.log_n_by_ion.keys().find(|k| !known_ions.contains(*k)) {
+            return Err(format!(
+                "component[{idx}].log_n_by_ion has unknown ion '{ion}'; expected one of {}",
+                known_ions.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
         if !comp.v_kms.is_finite() || !(-5_000.0..=5_000.0).contains(&comp.v_kms) {
             return Err(format!(
                 "component[{idx}].v_kms must be finite and within [-5000, 5000] km/s"
@@ -861,6 +916,19 @@ pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<Voi
                     "component[{idx}].log_n_by_ion['{ion}'] must be finite and within [8.0, 23.5]"
                 ));
             }
+        }
+    }
+
+    for spec in &specs {
+        if !req
+            .components
+            .iter()
+            .any(|c| c.log_n_by_ion.contains_key(&spec.ion))
+        {
+            return Err(format!(
+                "transition '{}' has no component with a {} column density; add log_n_by_ion['{}'] or drop the line",
+                spec.line_tag, spec.ion, spec.ion
+            ));
         }
     }
 
@@ -1020,33 +1088,47 @@ fn component_tau_profile(
 ///
 /// `lambda_obs_a` is the observed-frame wavelength `lambda_rest_a * (1 + z_sys)` in Angstroms,
 /// used to check HST/COS FUV coverage and interpolate the tabulated COS LP4 LSF pixel scale.
+/// The kernel spans the full LSF (5 sigma for the Gaussian, the whole tabulated COS profile);
+/// grids so fine that this needs more than `MAX_LSF_RADIUS_PIX` pixels are an error.
 fn build_lsf_kernel(
     lambda_obs_a: f64,
     dv_kms: f64,
     resolving_power: f64,
     lsf_mode: VoigtfitLsfMode,
-    max_radius: usize,
-) -> (Vec<f64>, bool) {
+) -> Result<(Vec<f64>, bool), String> {
     let dv = dv_kms.abs().max(1.0e-3);
-    match lsf_mode {
-        VoigtfitLsfMode::CosG130mLp4 if CosLsf::covers(lambda_obs_a) => {
-            let k = CosLsf::CosG130mLp4.kernel(lambda_obs_a, dv, max_radius);
-            return (k, true);
+    let too_fine = |radius: usize| {
+        format!(
+            "LSF kernel needs more than {MAX_LSF_RADIUS_PIX} pixels per side on a {dv:.4} km/s grid \
+             (R = {resolving_power:.0}); widen the velocity window, raise R or use coarser pixels (got radius {radius})"
+        )
+    };
+    let cos = match lsf_mode {
+        VoigtfitLsfMode::CosG130mLp4 if CosLsf::covers(lambda_obs_a) => Some(CosLsf::CosG130mLp4),
+        VoigtfitLsfMode::CosG160mLp4 if CosLsf::covers(lambda_obs_a) => Some(CosLsf::CosG160mLp4),
+        _ => None,
+    };
+    if let Some(cos) = cos {
+        // Ask for one pixel more than the cap: a kernel that reaches it was truncated.
+        let k = cos.kernel(lambda_obs_a, dv, MAX_LSF_RADIUS_PIX + 1);
+        let radius = (k.len() - 1) / 2;
+        if radius > MAX_LSF_RADIUS_PIX {
+            return Err(too_fine(radius));
         }
-        VoigtfitLsfMode::CosG160mLp4 if CosLsf::covers(lambda_obs_a) => {
-            let k = CosLsf::CosG160mLp4.kernel(lambda_obs_a, dv, max_radius);
-            return (k, true);
-        }
-        _ => {}
+        return Ok((k, true));
     }
 
     let fwhm_kms = C_KMS / resolving_power.max(500.0);
     let sigma_kms = fwhm_kms / FWHM_TO_SIGMA;
     let sigma_pix = sigma_kms / dv;
     if sigma_pix < 0.15 {
-        return (vec![1.0], false);
+        // The first off-centre weight would be exp(-0.5 / 0.15^2) < 3e-10.
+        return Ok((vec![1.0], false));
     }
-    let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, max_radius);
+    let radius = ((GAUSS_LSF_HALF_WIDTH_SIGMA * sigma_pix).ceil() as usize).max(1);
+    if radius > MAX_LSF_RADIUS_PIX {
+        return Err(too_fine(radius));
+    }
     let len = 2 * radius + 1;
     let mut kernel = vec![0.0_f64; len];
     let inv_sigma_pix = 1.0 / sigma_pix;
@@ -1059,101 +1141,97 @@ fn build_lsf_kernel(
         kernel[radius + k] = w;
         sum += 2.0 * w;
     }
-    if sum > 0.0 {
-        let inv_sum = 1.0 / sum;
-        for w in &mut kernel {
-            *w *= inv_sum;
-        }
+    let inv_sum = 1.0 / sum;
+    for w in &mut kernel {
+        *w *= inv_sum;
     }
-    (kernel, false)
+    Ok((kernel, false))
 }
 
-/// Convolve transmission spectrum `flux` with symmetric normalized kernel (edge-clamped to continuum 1.0) into `out`.
+/// Model grid for a data grid `vel_kms`: `radius` extra pixels of spacing `dv_kms` on each side,
+/// so the LSF convolution sees the true optical depth beyond the window instead of continuum.
+fn padded_model_grid(vel_kms: &[f64], dv_kms: f64, radius: usize) -> Vec<f64> {
+    let n = vel_kms.len();
+    let mut out = Vec::with_capacity(n + 2 * radius);
+    let (first, last) = (vel_kms[0], vel_kms[n - 1]);
+    out.extend((1..=radius).rev().map(|k| first - (k as f64) * dv_kms));
+    out.extend_from_slice(vel_kms);
+    out.extend((1..=radius).map(|k| last + (k as f64) * dv_kms));
+    out
+}
+
+/// Valid-mode convolution: `flux` lives on the padded model grid (`out.len() + kernel.len() - 1`
+/// pixels) and `out[i]` is the kernel-weighted sum centred on padded pixel `i + radius`.
 fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
-    let n = flux.len();
-    if n == 0 {
+    let n = out.len();
+    debug_assert_eq!(flux.len(), n + kernel.len() - 1);
+    if kernel.len() <= 1 {
+        out.copy_from_slice(&flux[..n]);
         return;
     }
-    let k_len = kernel.len();
-    if k_len <= 1 {
-        out[..n].copy_from_slice(flux);
+    if flux.len() * kernel.len() > MAX_LSF_WORK_PER_LINE {
+        convolve_flux_fft_into(flux, kernel, out);
         return;
     }
-    let radius = (k_len - 1) / 2;
-    let r_isize = radius as isize;
-    let n_isize = n as isize;
-    let left_end = radius.min(n);
-    let right_start = n.saturating_sub(radius).max(left_end);
-
-    for (i, slot) in out[..left_end].iter_mut().enumerate() {
-        let i_isize = i as isize;
-        let mut acc = 0.0;
-        for (k, &w) in kernel.iter().enumerate() {
-            let idx = i_isize + (k as isize - r_isize);
-            let val = if idx < 0 || idx >= n_isize {
-                1.0
-            } else {
-                flux[idx as usize]
-            };
-            acc += val * w;
-        }
-        *slot = acc.clamp(0.0, 1.5);
-    }
-
-    for (offset, slot) in out[left_end..right_start].iter_mut().enumerate() {
-        let base = left_end + offset - radius;
-        let win = &flux[base..base + k_len];
-        let mut acc = 0.0;
-        for (&f, &w) in win.iter().zip(kernel.iter()) {
-            acc += f * w;
-        }
-        *slot = acc.clamp(0.0, 1.5);
-    }
-
-    for (offset, slot) in out[right_start..n].iter_mut().enumerate() {
-        let i_isize = (right_start + offset) as isize;
-        let mut acc = 0.0;
-        for (k, &w) in kernel.iter().enumerate() {
-            let idx = i_isize + (k as isize - r_isize);
-            let val = if idx < 0 || idx >= n_isize {
-                1.0
-            } else {
-                flux[idx as usize]
-            };
-            acc += val * w;
-        }
-        *slot = acc.clamp(0.0, 1.5);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let win = &flux[i..i + kernel.len()];
+        *slot = win.iter().zip(kernel).map(|(&f, &w)| f * w).sum();
     }
 }
 
-/// Convolve transmission spectrum `flux` with symmetric normalized kernel (edge-clamped to continuum 1.0).
+/// FFT form of [`convolve_flux_into`]: the same correlation `out[i] = sum_j flux[i + j] kernel[j]`
+/// (kernel order kept, so asymmetric COS kernels are exact). A circular length >= `flux.len()`
+/// only wraps into full-convolution indices below `kernel.len() - 1`, which are discarded.
+fn convolve_flux_fft_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
+    let (m, k) = (flux.len(), kernel.len());
+    let len = m.next_power_of_two().max(2);
+    let plan = Radix2Plan::new(len);
+    let (mut f_re, mut f_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
+    let (mut k_re, mut k_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
+    f_re[..m].copy_from_slice(flux);
+    for (j, &w) in kernel.iter().rev().enumerate() {
+        k_re[j] = w;
+    }
+    plan.fft_inplace::<false>(&mut f_re, &mut f_im);
+    plan.fft_inplace::<false>(&mut k_re, &mut k_im);
+    for i in 0..len {
+        let (a, b, c, d) = (f_re[i], f_im[i], k_re[i], k_im[i]);
+        f_re[i] = a * c - b * d;
+        f_im[i] = a * d + b * c;
+    }
+    plan.fft_inplace::<true>(&mut f_re, &mut f_im);
+    // Flux is >= 0 and the kernel is non-negative; clamp FFT round-off (~1e-16) below zero.
+    for (slot, &v) in out.iter_mut().zip(&f_re[k - 1..]) {
+        *slot = v.max(0.0);
+    }
+}
+
+/// Valid-mode convolution returning `flux.len() - kernel.len() + 1` pixels.
 fn convolve_flux(flux: &[f64], kernel: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; flux.len()];
+    let mut out = vec![0.0; flux.len() + 1 - kernel.len()];
     convolve_flux_into(flux, kernel, &mut out);
     out
 }
 
 /// Evaluate convolved total flux for one transition across all components.
+/// `vel_model` is the padded model grid; the result has `vel_model.len() - kernel.len() + 1` pixels.
 fn evaluate_line_model(
-    vel_kms: &[f64],
+    vel_model: &[f64],
     line: &VoigtfitLineSpec,
     components: &[VoigtfitComponentInput],
     kernel: &[f64],
 ) -> Vec<f64> {
-    let n = vel_kms.len();
-    let mut buf = vec![0.0_f64; n];
+    let mut buf = vec![0.0_f64; vel_model.len()];
     for comp in components {
         if let Some(&log_n) = comp.log_n_by_ion.get(&line.ion) {
             let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.atomic_mass_amu);
-            component_tau_profile_add_into(vel_kms, line, comp.v_kms, b_tot, log_n, &mut buf);
+            component_tau_profile_add_into(vel_model, line, comp.v_kms, b_tot, log_n, &mut buf);
         }
     }
     for v in &mut buf {
         *v = (-*v).exp();
     }
-    let mut out = vec![0.0_f64; n];
-    convolve_flux_into(&buf, kernel, &mut out);
-    out
+    convolve_flux(&buf, kernel)
 }
 
 /// In-place LU factorization with partial pivoting on a row-major flat `n x n` matrix.
@@ -1329,7 +1407,10 @@ fn unpack_params(
 
 struct LineWorkData {
     spec: VoigtfitLineSpec,
+    /// Data pixel grid (`n` pixels).
     vel_kms: Vec<f64>,
+    /// Model grid: `vel_kms` padded by the kernel half-width on each side (`n + kernel.len() - 1`).
+    vel_model: Vec<f64>,
     obs_flux: Vec<f64>,
     err_flux: Vec<f64>,
     kernel: Vec<f64>,
@@ -1385,15 +1466,17 @@ fn evaluate_state_into(
     let mut chi2 = 0.0;
     for (l_idx, line) in work_lines.iter().enumerate() {
         let n = line.vel_kms.len();
+        let n_model = line.vel_model.len();
         let t_tot = &mut tau_total[l_idx];
         t_tot.fill(0.0);
         if let Some(ion_idx) = line_ion_idx[l_idx] {
             for (c_idx, comp) in state.iter().enumerate() {
                 if let Some(log_n) = comp.log_n[ion_idx] {
-                    let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.spec.atomic_mass_amu);
+                    let b_tot =
+                        total_b_kms(comp.log_t_k, comp.b_turb_kms, line.spec.atomic_mass_amu);
                     let tc = &mut tau_comp[l_idx * n_comps + c_idx];
                     component_tau_profile_into(
-                        &line.vel_kms,
+                        &line.vel_model,
                         &line.spec,
                         comp.v_kms,
                         b_tot,
@@ -1406,7 +1489,7 @@ fn evaluate_state_into(
                 }
             }
         }
-        let raw = &mut scratch_raw[..n];
+        let raw = &mut scratch_raw[..n_model];
         for (dst, &t) in raw.iter_mut().zip(t_tot.iter()) {
             *dst = (-t).exp();
         }
@@ -1423,6 +1506,47 @@ fn evaluate_state_into(
     chi2
 }
 
+/// Classify an LM pass in which no damped step lowered chi2. If the predicted Gauss-Newton
+/// decrease `sum_p g_p^2 / H_pp` is below the same 1e-5 relative tolerance used for accepted
+/// steps, theta is at the minimum (`converged`); otherwise the optimizer is `stalled`.
+/// A parameter on a bound whose step (`+jtr`) points out of the box cannot move, so it is left out.
+fn failed_step_termination(
+    jtr: &[f64],
+    jtj: &[f64],
+    theta: &[f64],
+    bounds: &[(f64, f64)],
+    chi2: f64,
+) -> &'static str {
+    let n = jtr.len();
+    let blocked = |p: usize| {
+        let (lo, hi) = bounds[p];
+        let tol = 1.0e-9 * (hi - lo);
+        (theta[p] <= lo + tol && jtr[p] < 0.0) || (theta[p] >= hi - tol && jtr[p] > 0.0)
+    };
+    let predicted: f64 = (0..n)
+        .filter(|&p| jtj[p * n + p] > 0.0 && !blocked(p))
+        .map(|p| jtr[p] * jtr[p] / jtj[p * n + p])
+        .sum();
+    if predicted.is_finite() && predicted < 1.0e-5 * chi2.max(1.0) {
+        "converged"
+    } else {
+        "stalled"
+    }
+}
+
+/// Outcome of [`run_lm_optimizer`].
+struct LmOutcome {
+    components: Vec<VoigtfitComponentInput>,
+    /// 1-sigma errors from the covariance at the returned optimum; 0 for parameters at a bound.
+    errs: Vec<f64>,
+    kinds: Vec<FitParamKind>,
+    /// Whether each parameter ended on its fit bound (left out of the covariance).
+    at_bound: Vec<bool>,
+    /// `converged`, `stalled` (no downhill step found), `max_iter` or `not_run`.
+    termination: &'static str,
+    iters: usize,
+}
+
 /// Damped Levenberg-Marquardt nonlinear least-squares multi-ion Voigt fitter.
 fn run_lm_optimizer(
     work_lines: &[LineWorkData],
@@ -1430,18 +1554,19 @@ fn run_lm_optimizer(
     active_ions: &[String],
     fit_temperature: bool,
     max_iter: usize,
-) -> (Vec<VoigtfitComponentInput>, Vec<f64>, Vec<FitParamKind>, bool, usize) {
+) -> LmOutcome {
     let (mut theta, kinds, bounds, steps) =
         pack_params(initial_components, active_ions, fit_temperature);
     let n_params = theta.len();
     if n_params == 0 || max_iter == 0 {
-        return (
-            initial_components.to_vec(),
-            vec![0.0; n_params],
+        return LmOutcome {
+            components: initial_components.to_vec(),
+            errs: vec![0.0; n_params],
             kinds,
-            false,
-            0,
-        );
+            at_bound: vec![false; n_params],
+            termination: "not_run",
+            iters: 0,
+        };
     }
 
     let n_lines = work_lines.len();
@@ -1461,10 +1586,7 @@ fn run_lm_optimizer(
             FitParamKind::BTurb { comp } => FlatParamKind::BTurb { comp: *comp },
             FitParamKind::LogT { comp } => FlatParamKind::LogT { comp: *comp },
             FitParamKind::LogN { comp, ion } => {
-                let ion_idx = active_ions
-                    .iter()
-                    .position(|a| a == ion)
-                    .unwrap_or(0);
+                let ion_idx = active_ions.iter().position(|a| a == ion).unwrap_or(0);
                 FlatParamKind::LogN {
                     comp: *comp,
                     ion_idx,
@@ -1513,11 +1635,8 @@ fn run_lm_optimizer(
     let mut max_line_pix = 0usize;
     for line in work_lines {
         line_offsets.push(total_pix);
-        let n = line.vel_kms.len();
-        total_pix += n;
-        if n > max_line_pix {
-            max_line_pix = n;
-        }
+        total_pix += line.vel_kms.len();
+        max_line_pix = max_line_pix.max(line.vel_model.len());
     }
     let m = total_pix;
 
@@ -1529,7 +1648,7 @@ fn run_lm_optimizer(
             for comp in &cur_state {
                 let has_ion = opt_ion.is_some_and(|i| comp.log_n[i].is_some());
                 if has_ion {
-                    v.push(vec![0.0_f64; line.vel_kms.len()]);
+                    v.push(vec![0.0_f64; line.vel_model.len()]);
                 } else {
                     v.push(Vec::new());
                 }
@@ -1540,7 +1659,7 @@ fn run_lm_optimizer(
     let alloc_tau_total = || -> Vec<Vec<f64>> {
         work_lines
             .iter()
-            .map(|l| vec![0.0_f64; l.vel_kms.len()])
+            .map(|l| vec![0.0_f64; l.vel_model.len()])
             .collect()
     };
 
@@ -1580,7 +1699,6 @@ fn run_lm_optimizer(
     // Reusable flat linear-algebra buffers
     let mut jac = vec![0.0_f64; n_params * m];
     let mut jtj = vec![0.0_f64; n_params * n_params];
-    let mut last_jtj = vec![0.0_f64; n_params * n_params];
     let mut jtr = vec![0.0_f64; n_params];
     let mut a_buf = vec![0.0_f64; n_params * n_params];
     let mut piv = vec![0usize; n_params];
@@ -1599,11 +1717,12 @@ fn run_lm_optimizer(
     let mut param_active = vec![false; n_params];
 
     let mut lambda = 1.0e-2_f64;
-    let mut converged = false;
+    let mut stop: Option<&'static str> = None;
     let mut iters = 0usize;
 
-    for iter in 0..max_iter {
-        iters = iter + 1;
+    // Each pass first builds J at the current theta, so after the loop `jtj` belongs to the
+    // returned optimum; the last pass (stop set or max_iter reached) only does that.
+    for iter in 0..=max_iter {
         // Numerical Jacobian of model residuals: J_{i,p} = d(model_i / err_i) / d(theta_p) = -d(r_i) / d(theta_p)
         // Perturbing parameter p affects only 1 component and only its associated lines.
         param_active.fill(false);
@@ -1666,15 +1785,16 @@ fn run_lm_optimizer(
                 };
                 let line = &work_lines[l_idx];
                 let n = line.vel_kms.len();
+                let n_model = line.vel_model.len();
                 let old_tc = &cur_tau_comp[l_idx * n_comps + c_idx];
                 let base_tot = &cur_tau_total[l_idx];
-                let raw = &mut scratch_raw[..n];
+                let raw = &mut scratch_raw[..n_model];
 
                 // For LogN perturbations, Voigt profile H(a, u) is invariant: scale cached tau directly
                 // whenever clamping at 1e6 cannot unclamp (monotone increase or strictly unsaturated).
                 let can_scale_cached = if let Some(scale) = log_n_scale {
                     if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
-                        for i in 0..n {
+                        for i in 0..n_model {
                             let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
                             let t_pert = base_tot[i] - old_tc[i] + new_t;
                             raw[i] = (-t_pert).exp();
@@ -1689,16 +1809,16 @@ fn run_lm_optimizer(
 
                 if !can_scale_cached {
                     let b_tot = total_b_kms(log_t_k, b_turb_kms, line.spec.atomic_mass_amu);
-                    let new_tc = &mut scratch_tau_c[..n];
+                    let new_tc = &mut scratch_tau_c[..n_model];
                     component_tau_profile_into(
-                        &line.vel_kms,
+                        &line.vel_model,
                         &line.spec,
                         v_kms,
                         b_tot,
                         log_n,
                         new_tc,
                     );
-                    for i in 0..n {
+                    for i in 0..n_model {
                         let t_pert = base_tot[i] - old_tc[i] + new_tc[i];
                         raw[i] = (-t_pert).exp();
                     }
@@ -1767,7 +1887,10 @@ fn run_lm_optimizer(
                 jtj[q * n_params + p] = s;
             }
         }
-        last_jtj.copy_from_slice(&jtj);
+        if stop.is_some() || iter == max_iter {
+            break;
+        }
+        iters = iter + 1;
 
         // Try damped LM step
         let mut accepted = false;
@@ -1816,39 +1939,57 @@ fn run_lm_optimizer(
                     lambda = (lambda * 0.35).max(1.0e-6);
                     accepted = true;
                     if rel_improv < 1.0e-5 {
-                        converged = true;
+                        stop = Some("converged");
                     }
                     break;
                 }
             }
             lambda = (lambda * 4.0).min(1.0e6);
         }
-
-        if converged || !accepted {
-            if !accepted {
-                converged = true;
-            }
-            break;
+        if !accepted {
+            stop = Some(failed_step_termination(
+                &jtr, &jtj, &theta, &bounds, cur_chi2,
+            ));
         }
     }
 
     let current_comps = unpack_params(initial_components, &theta, &kinds);
     let dof = total_pix.saturating_sub(n_params).max(1);
     let red_chi2 = (cur_chi2 / (dof as f64)).max(1.0);
-    let cov_diag = approx_covariance_diag_flat(&last_jtj, n_params);
-    let errs: Vec<f64> = cov_diag
-        .into_iter()
-        .map(|v| {
-            let e = (v * red_chi2).sqrt();
-            if e.is_finite() {
-                e
-            } else {
-                0.0
-            }
+    let at_bound: Vec<bool> = (0..n_params)
+        .map(|p| {
+            let (lo, hi) = bounds[p];
+            let tol = 1.0e-9 * (hi - lo);
+            theta[p] <= lo + tol || theta[p] >= hi - tol
         })
         .collect();
+    // Parameters on a bound are held fixed for the covariance: their curvature is one-sided
+    // and their formal error is meaningless.
+    let free: Vec<usize> = (0..n_params)
+        .filter(|&p| param_active[p] && !at_bound[p])
+        .collect();
+    let nf = free.len();
+    let mut jtj_free = vec![0.0_f64; nf * nf];
+    for (a, &p) in free.iter().enumerate() {
+        for (b, &q) in free.iter().enumerate() {
+            jtj_free[a * nf + b] = jtj[p * n_params + q];
+        }
+    }
+    let cov_free = approx_covariance_diag_flat(&jtj_free, nf);
+    let mut errs = vec![0.0_f64; n_params];
+    for (a, &p) in free.iter().enumerate() {
+        let e = (cov_free[a] * red_chi2).sqrt();
+        errs[p] = if e.is_finite() { e } else { 0.0 };
+    }
 
-    (current_comps, errs, kinds, converged, iters)
+    LmOutcome {
+        components: current_comps,
+        errs,
+        kinds,
+        at_bound,
+        termination: stop.unwrap_or("max_iter"),
+        iters,
+    }
 }
 
 /// Classify absorber system from total H I column density (Wolfe+2005; Péroux+2003).
@@ -1909,33 +2050,59 @@ pub fn format_voigtfit_latex_table(
     out.push_str("\\hline\\hline\n");
     out.push_str("Comp & $v\\,(\\mathrm{km\\,s^{-1}})$ & $z$ & $\\log(T/\\mathrm{K})$ & $b_{\\rm turb}\\,(\\mathrm{km\\,s^{-1}})$ & Ion & $\\log(N/\\mathrm{cm^{-2}})$ \\\\\n");
     out.push_str("\\hline\n");
+    // A parameter on its fit bound has no error bar: print the bound value with a dagger.
+    let mut any_bound = false;
+    let mut any_fixed = false;
+    let mut cell = |c: &VoigtfitComponentResult, name: &str, sign: bool, val: f64, err: f64| {
+        let v = if sign {
+            format!("{val:+.2}")
+        } else {
+            format!("{val:.2}")
+        };
+        if c.at_bound.iter().any(|b| b == name) {
+            any_bound = true;
+            format!("${v}^{{\\dagger}}$")
+        } else {
+            format!("${v} \\pm {err:.2}$")
+        }
+    };
     for c in components {
         for (k, ion) in c.ions.iter().enumerate() {
+            let n_cell = cell(
+                c,
+                &format!("log_n_{}", ion.ion),
+                false,
+                ion.log_n,
+                ion.log_n_err,
+            );
             if k == 0 {
+                let v_cell = cell(c, "v_kms", true, c.v_kms, c.v_err_kms);
+                let t_cell = if c.log_t_fixed {
+                    any_fixed = true;
+                    format!("${:.2}^{{\\ddagger}}$", c.log_t_k)
+                } else {
+                    cell(c, "log_t_k", false, c.log_t_k, c.log_t_err_k)
+                };
+                let b_cell = cell(c, "b_turb_kms", false, c.b_turb_kms, c.b_turb_err_kms);
                 out.push_str(&format!(
-                    "{} & ${:+.2} \\pm {:.2}$ & ${:.6}$ & ${:.2} \\pm {:.2}$ & ${:.2} \\pm {:.2}$ & {} & ${:.2} \\pm {:.2}$ \\\\\n",
+                    "{} & {v_cell} & ${:.6}$ & {t_cell} & {b_cell} & {} & {n_cell} \\\\\n",
                     c.index + 1,
-                    c.v_kms,
-                    c.v_err_kms,
                     c.z_comp,
-                    c.log_t_k,
-                    c.log_t_err_k,
-                    c.b_turb_kms,
-                    c.b_turb_err_kms,
                     ion.ion,
-                    ion.log_n,
-                    ion.log_n_err,
                 ));
             } else {
-                out.push_str(&format!(
-                    " & & & & & {} & ${:.2} \\pm {:.2}$ \\\\\n",
-                    ion.ion, ion.log_n, ion.log_n_err,
-                ));
+                out.push_str(&format!(" & & & & & {} & {n_cell} \\\\\n", ion.ion));
             }
         }
     }
     out.push_str("\\hline\n");
     out.push_str("\\end{tabular}\n");
+    if any_bound {
+        out.push_str("\\par\\smallskip $^{\\dagger}$ At the fit bound: a limit set by the bound, not a measurement.\n");
+    }
+    if any_fixed {
+        out.push_str("\\par\\smallskip $^{\\ddagger}$ Held fixed, not fitted.\n");
+    }
     out.push_str("\\end{table*}\n");
     out
 }
@@ -1943,12 +2110,12 @@ pub fn format_voigtfit_latex_table(
 /// Format machine-readable CSV parameter table.
 pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> String {
     let mut out = String::from(
-        "component,v_kms,v_err_kms,z_comp,log_t_k,log_t_err_k,b_turb_kms,b_turb_err_kms,ion,b_thermal_kms,b_total_kms,thermal_fraction,log_n,log_n_err\n",
+        "component,v_kms,v_err_kms,z_comp,log_t_k,log_t_err_k,b_turb_kms,b_turb_err_kms,ion,b_thermal_kms,b_total_kms,thermal_fraction,log_n,log_n_err,at_bound,log_t_fixed\n",
     );
     for c in components {
         for ion in &c.ions {
             out.push_str(&format!(
-                "{},{:.4},{:.4},{:.7},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+                "{},{:.4},{:.4},{:.7},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{},{}\n",
                 c.index + 1,
                 c.v_kms,
                 c.v_err_kms,
@@ -1963,6 +2130,8 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
                 ion.thermal_fraction,
                 ion.log_n,
                 ion.log_n_err,
+                c.at_bound.join(";"),
+                c.log_t_fixed,
             ));
         }
     }
@@ -1991,7 +2160,9 @@ pub fn format_voigtfit_python_script(
     ));
     out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
     out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
-    out.push_str("# Load observed QSO spectrum (wavelength [A], normalized flux, 1-sigma error):\n");
+    out.push_str(
+        "# Load observed QSO spectrum (wavelength [A], normalized flux, 1-sigma error):\n",
+    );
     out.push_str("# wl, flux, err = np.loadtxt('qso_spectrum.dat', unpack=True)\n");
     out.push_str("# dataset.add_data(wl, flux, res_kms, err=err, normalized=True)\n\n");
     out.push_str("# Register absorption transitions:\n");
@@ -2002,13 +2173,18 @@ pub fn format_voigtfit_python_script(
         ));
     }
     out.push_str("\n# Add multi-component tied-kinematics structure:\n");
+    // VoigtFit numbers components per ion (z0_FeII, z1_FeII, ...), in the order they are added.
+    let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
     for c in components {
-        let mut anchor_ion: Option<&str> = None;
+        let mut anchor: Option<(&str, usize)> = None;
         for ion in &c.ions {
-            let tie_z = match anchor_ion {
-                Some(anchor) if c.tie_kinematics => format!(", tie_z='z{}_{}'", c.index, anchor),
+            let slot = per_ion_count.entry(ion.ion.as_str()).or_insert(0);
+            let ion_idx = *slot;
+            *slot += 1;
+            let tie_z = match anchor {
+                Some((a_ion, a_idx)) if c.tie_kinematics => format!(", tie_z='z{a_idx}_{a_ion}'"),
                 _ => {
-                    anchor_ion = Some(ion.ion.as_str());
+                    anchor = Some((ion.ion.as_str(), ion_idx));
                     String::new()
                 }
             };
@@ -2086,12 +2262,14 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
         python_voigtfit_available: python_available,
         python_voigtfit_version: python_version,
         install_command: "pip install VoigtFit".to_string(),
-        recommended_mode: if python_available {
-            "dual_engine_native_plus_python".to_string()
+        // The run endpoint always uses the native engine; a detected Python VoigtFit is only
+        // a target for the exported run_voigtfit.py.
+        recommended_mode: "native_rust_engine".to_string(),
+        workflow_note: if python_available {
+            "Fits run in the native Rust engine. Python VoigtFit is installed locally: run the exported run_voigtfit.py with it to cross-check.".to_string()
         } else {
-            "native_rust_engine".to_string()
+            "Fits run in the native Rust engine. Install Python VoigtFit to run the exported run_voigtfit.py.".to_string()
         },
-        workflow_note: "Fit multi-component tied-kinematics QSO/CGM/DLA profiles interactively in native Rust, then export run_voigtfit.py, LaTeX, or CSV tables for publication.".to_string(),
     };
 
     if let Ok(mut guard) = cache.lock() {
@@ -2140,10 +2318,12 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             };
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
-                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode, 48);
+                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
+            let vel_model = padded_model_grid(&obs.vel_kms, dv, (kernel.len() - 1) / 2);
             work_lines.push(LineWorkData {
                 spec: spec.clone(),
                 vel_kms: obs.vel_kms.clone(),
+                vel_model,
                 obs_flux: obs.flux.clone(),
                 err_flux: obs.err.clone(),
                 kernel,
@@ -2160,14 +2340,22 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             } else {
                 req.v_half_kms
             };
-            let n = req.n_pixels;
+            // A widened H I window keeps the metal-line pixel size (up to MAX_HI_MOCK_PIXELS)
+            // so the damped core and the LSF stay sampled.
+            let dv_req = (2.0 * req.v_half_kms) / ((req.n_pixels - 1) as f64);
+            let n = if half_v > req.v_half_kms {
+                (((2.0 * half_v) / dv_req).ceil() as usize + 1).min(MAX_HI_MOCK_PIXELS)
+            } else {
+                req.n_pixels
+            };
             let dv = (2.0 * half_v) / ((n - 1) as f64);
             let vel_kms: Vec<f64> = (0..n).map(|i| -half_v + (i as f64) * dv).collect();
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
-                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode, 48);
+                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
+            let vel_model = padded_model_grid(&vel_kms, dv, (kernel.len() - 1) / 2);
 
-            let truth_flux = evaluate_line_model(&vel_kms, spec, &req.components, &kernel);
+            let truth_flux = evaluate_line_model(&vel_model, spec, &req.components, &kernel);
             let sigma = 1.0 / req.snr;
             let mut obs_flux = Vec::with_capacity(n);
             let mut err_flux = Vec::with_capacity(n);
@@ -2183,6 +2371,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             work_lines.push(LineWorkData {
                 spec: spec.clone(),
                 vel_kms,
+                vel_model,
                 obs_flux,
                 err_flux,
                 kernel,
@@ -2210,7 +2399,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         }
     }
 
-    let (fitted_comps, param_errs, param_kinds, converged, iterations) = if req.run_lm_fit {
+    let lm = if req.run_lm_fit {
         run_lm_optimizer(
             &work_lines,
             &start_components,
@@ -2219,15 +2408,45 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             req.max_iter,
         )
     } else {
-        (req.components.clone(), Vec::new(), Vec::new(), false, 0)
+        LmOutcome {
+            components: req.components.clone(),
+            errs: Vec::new(),
+            kinds: Vec::new(),
+            at_bound: Vec::new(),
+            termination: "not_run",
+            iters: 0,
+        }
     };
+    let LmOutcome {
+        components: fitted_comps,
+        errs: param_errs,
+        kinds: param_kinds,
+        at_bound: param_at_bound,
+        termination,
+        iters: iterations,
+    } = lm;
+    let converged = termination == "converged";
 
     // Map parameter errors back to component fields
     let mut v_errs = vec![0.0_f64; fitted_comps.len()];
     let mut b_errs = vec![0.0_f64; fitted_comps.len()];
     let mut t_errs = vec![0.0_f64; fitted_comps.len()];
     let mut n_errs: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); fitted_comps.len()];
-    for (kind, &err) in param_kinds.iter().zip(param_errs.iter()) {
+    let mut bound_names: Vec<Vec<String>> = vec![Vec::new(); fitted_comps.len()];
+    for ((kind, &err), &at_bound) in param_kinds
+        .iter()
+        .zip(param_errs.iter())
+        .zip(param_at_bound.iter())
+    {
+        if at_bound {
+            let (comp, name) = match kind {
+                FitParamKind::Velocity { comp } => (*comp, "v_kms".to_string()),
+                FitParamKind::BTurb { comp } => (*comp, "b_turb_kms".to_string()),
+                FitParamKind::LogT { comp } => (*comp, "log_t_k".to_string()),
+                FitParamKind::LogN { comp, ion } => (*comp, format!("log_n_{ion}")),
+            };
+            bound_names[comp].push(name);
+        }
         match kind {
             FitParamKind::Velocity { comp } => v_errs[*comp] = err,
             FitParamKind::BTurb { comp } => b_errs[*comp] = err,
@@ -2281,6 +2500,10 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             b_turb_err_kms: b_errs[idx],
             tie_kinematics: comp.tie_kinematics,
             ions: ion_results,
+            at_bound: std::mem::take(&mut bound_names[idx]),
+            log_t_fixed: !param_kinds
+                .iter()
+                .any(|k| matches!(k, FitParamKind::LogT { comp } if *comp == idx)),
         });
     }
 
@@ -2296,14 +2519,16 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
     let mut metal_dv90: Option<f64> = None;
 
     for wl in &work_lines {
-        let model_flux = evaluate_line_model(&wl.vel_kms, &wl.spec, &fitted_comps, &wl.kernel);
+        let model_flux = evaluate_line_model(&wl.vel_model, &wl.spec, &fitted_comps, &wl.kernel);
         let mut comp_fluxes = Vec::with_capacity(fitted_comps.len());
+        let pad = (wl.kernel.len() - 1) / 2;
         let mut tau_total = vec![0.0_f64; wl.vel_kms.len()];
         for comp in &fitted_comps {
             if let Some(&log_n) = comp.log_n_by_ion.get(&wl.spec.ion) {
                 let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, wl.spec.atomic_mass_amu);
-                let tau_c = component_tau_profile(&wl.vel_kms, &wl.spec, comp.v_kms, b_tot, log_n);
-                for (tt, &t) in tau_total.iter_mut().zip(tau_c.iter()) {
+                let tau_c =
+                    component_tau_profile(&wl.vel_model, &wl.spec, comp.v_kms, b_tot, log_n);
+                for (tt, &t) in tau_total.iter_mut().zip(tau_c[pad..].iter()) {
                     *tt += t;
                 }
                 let raw_c: Vec<f64> = tau_c.iter().map(|&t| (-t).exp()).collect();
@@ -2382,6 +2607,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
 
     let summary = VoigtfitFitSummary {
         converged,
+        termination: termination.to_string(),
         iterations,
         n_pixels_total: total_pixels,
         n_free_params,
@@ -2598,14 +2824,14 @@ mod tests {
         let hi_1215 = 1215.6701_f64;
         // At z = 0.0, lambda_obs = 1215.67 A -> covered by COS FUV G130M
         let (k_z0, used_z0) =
-            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG130mLp4, 48);
+            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG130mLp4).unwrap();
         assert!(used_z0, "HI 1215 at z=0 must use COS G130M LSF");
 
         // At z = 0.3, lambda_obs = 1580.37 A -> covered by COS FUV G160M, narrower pix_kms than z=0
         let (k_z0_160, used_z0_160) =
-            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4, 48);
+            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
         let (k_z03_160, used_z03_160) =
-            build_lsf_kernel(hi_1215 * 1.3, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4, 48);
+            build_lsf_kernel(hi_1215 * 1.3, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
         assert!(used_z0_160 && used_z03_160);
         // Peak weight increases as velocity pixel scale narrows with (1 + z)
         let peak_z0 = k_z0_160.iter().copied().fold(0.0_f64, f64::max);
@@ -2618,7 +2844,7 @@ mod tests {
 
         // At z = 2.5, HI 1215 is at 4254.8 A (optical) -> must NOT use COS FUV LSF
         let (_k_z25, used_z25) =
-            build_lsf_kernel(hi_1215 * 3.5, 2.0, 45_000.0, VoigtfitLsfMode::CosG130mLp4, 48);
+            build_lsf_kernel(hi_1215 * 3.5, 2.0, 45_000.0, VoigtfitLsfMode::CosG130mLp4).unwrap();
         assert!(
             !used_z25,
             "HI 1215 at z=2.5 (4255 A) must fall back to Gaussian LSF, not COS FUV"
@@ -2647,7 +2873,7 @@ mod tests {
         let mut log_n_map = BTreeMap::new();
         log_n_map.insert("HI".to_string(), 23.15);
         let req = VoigtfitToolkitRequest {
-            preset_id: "outer_margin_dla".to_string(),
+            preset_id: "custom".to_string(),
             z_sys: 2.5,
             resolving_power: 45_000.0,
             snr: 40.0,
@@ -2691,7 +2917,7 @@ mod tests {
         let z_sys = 2.5;
         let v_kms = 5_000.0;
         let req = VoigtfitToolkitRequest {
-            preset_id: "rel_doppler_check".to_string(),
+            preset_id: "custom".to_string(),
             z_sys,
             resolving_power: 45_000.0,
             snr: 40.0,
@@ -2735,10 +2961,11 @@ mod tests {
     #[test]
     fn perf_b53_voigtfit_symmetric_lsf_linear_logn_and_sparse_jtj_parity() {
         // 1. Symmetric Gaussian LSF kernel matches direct -radius..=radius construction to <= 1e-14
-        let (k_opt, is_cos) = build_lsf_kernel(5000.0, 2.0, 45_000.0, VoigtfitLsfMode::Gaussian, 64);
+        let (k_opt, is_cos) =
+            build_lsf_kernel(5000.0, 2.0, 45_000.0, VoigtfitLsfMode::Gaussian).unwrap();
         assert!(!is_cos);
         let sigma_pix = (C_KMS / 45_000.0) / FWHM_TO_SIGMA / 2.0;
-        let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, 64);
+        let radius = (5.0 * sigma_pix).ceil() as usize;
         let mut k_ref = Vec::with_capacity(2 * radius + 1);
         let mut sum = 0.0;
         for k in -(radius as isize)..=(radius as isize) {
@@ -2772,7 +2999,7 @@ mod tests {
         }
 
         // 3. Multi-ion LM fit converges cleanly with finite parameters & reduced chi2
-        let req = preset_request("cgm_multiphase_cos");
+        let req = preset_request("cgm_civ_siiv");
         let res = run_voigtfit_toolkit(&req).expect("voigtfit batch53 multi-ion LM parity");
         assert!(res.summary.converged);
         assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 > 0.0);
@@ -2787,27 +3014,22 @@ mod tests {
 
     #[test]
     fn wave104c_voigtfit_convolution_logn_scaling_and_lm_golden_parity() {
-        // 1. Split-region convolution parity vs naive branchy reference
-        let n = 64usize;
-        let flux: Vec<f64> = (0..n)
-            .map(|i| 1.0 - 0.7 * (-((i as f64 - 28.0) / 5.0).powi(2)).exp())
-            .collect();
-        let (kernel, _) = build_lsf_kernel(1550.0, 2.5, 20_000.0, VoigtfitLsfMode::Gaussian, 24);
-        let fast_conv = convolve_flux(&flux, &kernel);
+        // 1. Valid-mode convolution parity vs a naive reference on the padded grid
+        let (kernel, _) =
+            build_lsf_kernel(1550.0, 2.5, 20_000.0, VoigtfitLsfMode::Gaussian).unwrap();
         let radius = (kernel.len() - 1) / 2;
+        let n = 64usize;
+        let flux: Vec<f64> = (0..n + 2 * radius)
+            .map(|i| 1.0 - 0.7 * (-((i as f64 - 28.0 - radius as f64) / 5.0).powi(2)).exp())
+            .collect();
+        let fast_conv = convolve_flux(&flux, &kernel);
+        assert_eq!(fast_conv.len(), n);
         for (i, &got) in fast_conv.iter().enumerate() {
             let mut acc = 0.0;
             for (k, &w) in kernel.iter().enumerate() {
-                let idx = i as isize + (k as isize - radius as isize);
-                let val = if idx < 0 || idx >= n as isize {
-                    1.0
-                } else {
-                    flux[idx as usize]
-                };
-                acc += val * w;
+                acc += flux[i + k] * w;
             }
-            let ref_v = acc.clamp(0.0, 1.5);
-            let rel = (got - ref_v).abs() / ref_v.abs().max(1e-12);
+            let rel = (got - acc).abs() / acc.abs().max(1e-12);
             assert!(rel <= 1e-12, "convolve_flux[{i}] rel={rel:.3e}");
         }
 
@@ -2824,9 +3046,446 @@ mod tests {
         }
 
         // 3. Single-buffer evaluate_line_model parity vs two-buffer reference
-        let req = preset_request("cgm_multiphase");
+        let req = preset_request("mgii_outflow");
         let res = run_voigtfit_toolkit(&req).expect("cgm_multiphase LM fit");
         assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 < 3.0);
         assert!(!res.components.is_empty() && !res.lines.is_empty());
+    }
+
+    fn kernel_sigma_kms(kernel: &[f64], dv: f64) -> f64 {
+        let r = ((kernel.len() - 1) / 2) as f64;
+        let var: f64 = kernel
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| w * ((i as f64 - r) * dv).powi(2))
+            .sum();
+        var.sqrt()
+    }
+
+    #[test]
+    fn r1_gaussian_lsf_second_moment_matches_c_over_r_at_low_and_high_r() {
+        // sigma_LSF = (c / R) / (2 sqrt(2 ln 2)); the old 48-pixel cap gave 48.4 km/s at R = 2000.
+        for (r, dv) in [(2_000.0, 2.0), (20_000.0, 2.0), (500.0, 5.0)] {
+            let (k, cos) = build_lsf_kernel(1550.0, dv, r, VoigtfitLsfMode::Gaussian).unwrap();
+            assert!(!cos);
+            let want = C_KMS / r / FWHM_TO_SIGMA;
+            let got = kernel_sigma_kms(&k, dv);
+            assert!(
+                (got / want - 1.0).abs() < 2.0e-3,
+                "R={r}: sigma {got} vs {want}"
+            );
+            assert!((k.iter().sum::<f64>() - 1.0).abs() < 1.0e-12);
+        }
+        // A grid too fine for the kernel is rejected, not truncated.
+        assert!(build_lsf_kernel(1550.0, 0.05, 500.0, VoigtfitLsfMode::Gaussian).is_err());
+    }
+
+    #[test]
+    fn r1_cos_lsf_kernel_is_not_truncated_at_48_pixels() {
+        // At 2 km/s pixels the tabulated G130M profile spans far more than 48 pixels per side.
+        let (k, cos) =
+            build_lsf_kernel(1215.67, 2.0, 18_000.0, VoigtfitLsfMode::CosG130mLp4).unwrap();
+        assert!(cos);
+        assert!((k.len() - 1) / 2 > 48, "radius {}", (k.len() - 1) / 2);
+        assert!((k.iter().sum::<f64>() - 1.0).abs() < 1.0e-9);
+    }
+
+    /// Brute-force reference: tau on a window `margin_kms` wider on each side, edge-clamped
+    /// convolution (continuum outside), then crop to the data pixels.
+    fn brute_force_model(
+        vel: &[f64],
+        line: &VoigtfitLineSpec,
+        comps: &[VoigtfitComponentInput],
+        kernel: &[f64],
+        margin_pix: usize,
+    ) -> Vec<f64> {
+        let dv = vel[1] - vel[0];
+        let wide = padded_model_grid(vel, dv, margin_pix);
+        let mut tau = vec![0.0; wide.len()];
+        for c in comps {
+            let b = total_b_kms(c.log_t_k, c.b_turb_kms, line.atomic_mass_amu);
+            let t = component_tau_profile(&wide, line, c.v_kms, b, c.log_n_by_ion[&line.ion]);
+            for (a, x) in tau.iter_mut().zip(t) {
+                *a += x;
+            }
+        }
+        let flux: Vec<f64> = tau.iter().map(|t| (-t).exp()).collect();
+        let r = (kernel.len() - 1) / 2;
+        (0..vel.len())
+            .map(|i| {
+                let centre = i + margin_pix;
+                kernel
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &w)| {
+                        let idx = centre as isize + k as isize - r as isize;
+                        let f = if idx < 0 || idx >= flux.len() as isize {
+                            1.0
+                        } else {
+                            flux[idx as usize]
+                        };
+                        f * w
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r1_observed_window_edges_use_true_optical_depth_not_continuum() {
+        // DLA log N = 20.5 on a +-300 km/s observed window: the true flux at the edges is ~0,
+        // the old continuum padding gave 0.49 (Gaussian R = 2000) and 0.46 (COS G130M).
+        let line = find_line_spec("HI_1215").unwrap();
+        let vel: Vec<f64> = (0..301).map(|i| -300.0 + 2.0 * i as f64).collect();
+        let comps = vec![VoigtfitComponentInput {
+            v_kms: 0.0,
+            log_t_k: 4.0,
+            b_turb_kms: 10.0,
+            log_n_by_ion: BTreeMap::from([("HI".to_string(), 20.5)]),
+            tie_kinematics: true,
+        }];
+        for (z, mode) in [
+            (2.5, VoigtfitLsfMode::Gaussian),
+            (0.0, VoigtfitLsfMode::CosG130mLp4),
+        ] {
+            let (kernel, _) = build_lsf_kernel(1215.6701 * (1.0 + z), 2.0, 2_000.0, mode).unwrap();
+            let r = (kernel.len() - 1) / 2;
+            let model =
+                evaluate_line_model(&padded_model_grid(&vel, 2.0, r), &line, &comps, &kernel);
+            let reference = brute_force_model(&vel, &line, &comps, &kernel, r + 2_000);
+            assert_eq!(model.len(), vel.len());
+            for (i, (m, f)) in model.iter().zip(&reference).enumerate() {
+                assert!((m - f).abs() < 1.0e-12, "{mode:?} pixel {i}: {m} vs {f}");
+            }
+            assert!(
+                model[0] < 0.01 && model[300] < 0.01,
+                "{mode:?} edges {} {}",
+                model[0],
+                model[300]
+            );
+
+            // Exact data through the public entry point: chi2 ~ 0, edge flux ~ 0.
+            let req = VoigtfitToolkitRequest {
+                preset_id: "custom".to_string(),
+                z_sys: z,
+                resolving_power: 2_000.0,
+                lsf_mode: mode,
+                line_tags: vec!["HI_1215".to_string()],
+                components: comps.clone(),
+                run_lm_fit: false,
+                observed_lines: vec![VoigtfitObservedLine {
+                    line_tag: "HI_1215".to_string(),
+                    vel_kms: vel.clone(),
+                    flux: model.clone(),
+                    err: vec![0.01; vel.len()],
+                }],
+                ..Default::default()
+            };
+            let res = run_voigtfit_toolkit(&req).unwrap();
+            assert!(
+                res.summary.chi2 < 1.0e-12,
+                "{mode:?} chi2 {}",
+                res.summary.chi2
+            );
+        }
+    }
+
+    #[test]
+    fn r1_observed_dla_fit_from_a_displaced_start_recovers_truth_on_a_narrow_window() {
+        // Exact data for a DLA (log N = 20.5) plus unsaturated Si II on a +-300 km/s observed
+        // window at R = 6000. The fit starts displaced in v, b and log N and must land on the truth,
+        // which needs the padded model grid in both the residuals and the Jacobian.
+        let truth = vec![VoigtfitComponentInput {
+            v_kms: 0.0,
+            log_t_k: 4.0,
+            b_turb_kms: 10.0,
+            log_n_by_ion: BTreeMap::from([("HI".to_string(), 20.5), ("SiII".to_string(), 13.5)]),
+            tie_kinematics: true,
+        }];
+        let vel: Vec<f64> = (0..301).map(|i| -300.0 + 2.0 * i as f64).collect();
+        let mut req = VoigtfitToolkitRequest {
+            preset_id: "custom".to_string(),
+            z_sys: 2.5,
+            resolving_power: 6_000.0,
+            lsf_mode: VoigtfitLsfMode::Gaussian,
+            line_tags: vec!["HI_1215".to_string(), "SiII_1526".to_string()],
+            components: truth.clone(),
+            fit_temperature: false,
+            max_iter: 80,
+            ..Default::default()
+        };
+        req.observed_lines = req
+            .line_tags
+            .iter()
+            .map(|tag| {
+                let line = find_line_spec(tag).unwrap();
+                let (k, _) = build_lsf_kernel(
+                    line.lambda_rest_a * 3.5,
+                    2.0,
+                    6_000.0,
+                    VoigtfitLsfMode::Gaussian,
+                )
+                .unwrap();
+                let grid = padded_model_grid(&vel, 2.0, (k.len() - 1) / 2);
+                VoigtfitObservedLine {
+                    line_tag: tag.clone(),
+                    vel_kms: vel.clone(),
+                    flux: evaluate_line_model(&grid, &line, &truth, &k),
+                    err: vec![0.01; vel.len()],
+                }
+            })
+            .collect();
+        let c = &mut req.components[0];
+        c.v_kms = 12.0;
+        c.b_turb_kms = 14.0;
+        *c.log_n_by_ion.get_mut("HI").unwrap() = 20.3;
+        *c.log_n_by_ion.get_mut("SiII").unwrap() = 13.2;
+
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let fit = &res.components[0];
+        let ion = |name: &str| fit.ions.iter().find(|i| i.ion == name).unwrap();
+        let (hi, si) = (ion("HI"), ion("SiII"));
+        assert_eq!(res.summary.termination, "converged");
+        // From 12 km/s, 4 km/s and 0.2-0.3 dex away, every parameter lands within 1 sigma of the
+        // truth, and the sigmas are tight enough to make that a real check.
+        assert!(fit.v_kms.abs() < fit.v_err_kms, "v");
+        assert!((fit.b_turb_kms - 10.0).abs() < fit.b_turb_err_kms, "b");
+        assert!((hi.log_n - 20.5).abs() < hi.log_n_err.max(1.0e-3), "N(HI)");
+        assert!((si.log_n - 13.5).abs() < si.log_n_err, "N(SiII)");
+        assert!(
+            fit.b_turb_err_kms < 2.0 && si.log_n_err < 0.05,
+            "errors too wide to test"
+        );
+        // Exact data: the optimum is the truth to well below the error bars.
+        assert!(fit.v_kms.abs() < 0.01 && (fit.b_turb_kms - 10.0).abs() < 0.01);
+        assert!((hi.log_n - 20.5).abs() < 1.0e-3 && (si.log_n - 13.5).abs() < 1.0e-3);
+        assert!(res.summary.chi2 < 1.0e-2, "chi2 = {}", res.summary.chi2);
+    }
+
+    #[test]
+    fn r1_fft_convolution_matches_the_direct_sum() {
+        // Asymmetric kernel (orientation), lengths on and off a power of two (wraparound).
+        for (m, k) in [(1_024, 301), (1_000, 7), (4_097, 1_501), (2_048, 2_048)] {
+            let flux: Vec<f64> = (0..m)
+                .map(|i| (-(3.0 * (i as f64 * 0.37).sin()).powi(2)).exp())
+                .collect();
+            let raw: Vec<f64> = (0..k)
+                .map(|j| 1.0 + (j as f64 * 0.11).cos() + j as f64 / k as f64)
+                .collect();
+            let sum: f64 = raw.iter().sum();
+            let kernel: Vec<f64> = raw.iter().map(|w| w / sum).collect();
+            let direct: Vec<f64> = (0..=m - k)
+                .map(|i| flux[i..i + k].iter().zip(&kernel).map(|(f, w)| f * w).sum())
+                .collect();
+            let mut fft = vec![0.0; m - k + 1];
+            convolve_flux_fft_into(&flux, &kernel, &mut fft);
+            for (i, (a, b)) in fft.iter().zip(&direct).enumerate() {
+                assert!((a - b).abs() < 1.0e-12, "m={m} k={k} pixel {i}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn r1_broad_lsf_on_fine_pixels_runs_with_the_full_kernel() {
+        // Shipped presets at low R used to need a truncated kernel: R = 500 on the DLA preset
+        // and R = 2000 on 0.67 km/s pixels now run by FFT with the full kernel.
+        for (id, r, v_half, n_pix) in [
+            ("dla_z25", 500.0, None, None),
+            ("sub_dla_z18", 500.0, None, None),
+            ("mgii_outflow", 2_000.0, Some(400.0), Some(1_200)),
+        ] {
+            let mut req = preset_request(id);
+            req.resolving_power = r;
+            if let Some(v) = v_half {
+                req.v_half_kms = v;
+            }
+            if let Some(n) = n_pix {
+                req.n_pixels = n;
+            }
+            let res = run_voigtfit_toolkit(&req).unwrap_or_else(|e| panic!("{id} R={r}: {e}"));
+            assert!(res.lines.iter().all(|l| l
+                .model_flux
+                .iter()
+                .all(|f| f.is_finite() && (0.0..=1.0 + 1e-9).contains(f))));
+        }
+        // A window far narrower than the LSF still needs too many pixels per side: rejected.
+        let mut req = preset_request("mgii_outflow");
+        req.resolving_power = 500.0;
+        req.v_half_kms = 30.0;
+        let err = run_voigtfit_toolkit(&req).unwrap_err();
+        assert!(err.contains("widen the velocity window"), "{err}");
+    }
+
+    #[test]
+    fn r1_dla_mock_hi_window_keeps_metal_pixel_size_and_lsf() {
+        let req = VoigtfitToolkitRequest::default();
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let dv = |l: &VoigtfitLineResult| l.vel_kms[1] - l.vel_kms[0];
+        let hi = res.lines.iter().find(|l| l.ion == "HI").unwrap();
+        let metal = res.lines.iter().find(|l| l.ion != "HI").unwrap();
+        assert!(
+            hi.vel_kms[hi.vel_kms.len() - 1] >= 3_499.0,
+            "H I window must reach the damping wings"
+        );
+        assert!(
+            dv(hi) <= dv(metal) * 1.001,
+            "H I dv {} vs metal dv {}",
+            dv(hi),
+            dv(metal)
+        );
+        // At this dv the R = 45000 LSF spans several pixels, so it is applied (not a delta kernel).
+        let (k, _) = build_lsf_kernel(
+            1215.67 * 3.5018,
+            dv(hi),
+            45_000.0,
+            VoigtfitLsfMode::Gaussian,
+        )
+        .unwrap();
+        assert!(k.len() > 1);
+    }
+
+    #[test]
+    fn r1_parameters_on_bounds_are_flagged_and_excluded_from_errors() {
+        // sub_dla_z18 with a free T: component 1 runs to log T = 2 (H I b is not measured).
+        let mut req = preset_request("sub_dla_z18");
+        req.fit_temperature = true;
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let pinned: Vec<_> = res
+            .components
+            .iter()
+            .filter(|c| c.at_bound.iter().any(|b| b == "log_t_k"))
+            .collect();
+        assert!(!pinned.is_empty(), "expected a log T pinned at its bound");
+        for c in &pinned {
+            assert!(c.log_t_k <= 2.0 + 1.0e-6 || c.log_t_k >= 7.0 - 1.0e-6);
+            assert_eq!(c.log_t_err_k, 0.0);
+            assert!(!c.log_t_fixed);
+        }
+        assert!(res.latex_table.contains("\\dagger"));
+        assert!(res
+            .csv_table
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(",at_bound,log_t_fixed"));
+        assert!(res.csv_table.contains(",log_t_k,false"));
+
+        // The shipped presets fix T where it is unconstrained, and say so in the table.
+        for id in ["dla_z25", "sub_dla_z18"] {
+            let res = run_voigtfit_toolkit(&preset_request(id)).unwrap();
+            assert!(
+                res.components
+                    .iter()
+                    .all(|c| c.log_t_fixed && c.at_bound.is_empty()),
+                "{id}"
+            );
+            assert!(res.latex_table.contains("\\ddagger"), "{id}");
+        }
+    }
+
+    #[test]
+    fn r1_failed_step_is_converged_only_at_a_stationary_point() {
+        let jtj = vec![4.0, 0.0, 0.0, 9.0];
+        assert_eq!(
+            failed_step_termination(&[1.0e-4, 0.0], &jtj, &[0.5, 0.5], &[(0.0, 1.0); 2], 100.0),
+            "converged"
+        );
+        assert_eq!(
+            failed_step_termination(&[5.0, 3.0], &jtj, &[0.5, 0.5], &[(0.0, 1.0); 2], 100.0),
+            "stalled"
+        );
+
+        // Exact data, start at the truth: zero gradient, so it is a converged fit, and the
+        // errors come from the Jacobian at that optimum.
+        let mut req = preset_request("mgii_outflow");
+        let truth = run_voigtfit_toolkit(&VoigtfitToolkitRequest {
+            run_lm_fit: false,
+            ..req.clone()
+        })
+        .unwrap();
+        req.observed_lines = truth
+            .lines
+            .iter()
+            .map(|l| VoigtfitObservedLine {
+                line_tag: l.line_tag.clone(),
+                vel_kms: l.vel_kms.clone(),
+                flux: l.model_flux.clone(),
+                err: vec![1.0 / req.snr; l.vel_kms.len()],
+            })
+            .collect();
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        assert_eq!(res.summary.termination, "converged");
+        assert!(res.summary.converged);
+        for c in &res.components {
+            assert!(c.v_err_kms > 0.0 && c.b_turb_err_kms > 0.0);
+            assert!(c.ions.iter().all(|i| i.log_n_err > 0.0));
+        }
+    }
+
+    #[test]
+    fn r1_unknown_presets_ion_keys_and_untied_components_are_rejected() {
+        for id in ["cgm_multiphase", "cgm_multiphase_cos", "DLA"] {
+            let body = format!(r#"{{"preset_id":"{id}"}}"#);
+            let req: VoigtfitToolkitRequest = serde_json::from_str(&body).unwrap();
+            let err = validate_voigtfit_request(&req).unwrap_err();
+            assert!(err.contains("unknown VoigtFit preset_id"), "{id}: {err}");
+        }
+        let custom: VoigtfitToolkitRequest =
+            serde_json::from_str(r#"{"preset_id":"custom","snr":20.0}"#).unwrap();
+        assert_eq!(custom.preset_id, "custom");
+        assert!(validate_voigtfit_request(&custom).is_ok());
+
+        let mut typo = preset_request("mgii_outflow");
+        let n = typo.components[0].log_n_by_ion.remove("FeII").unwrap();
+        typo.components[0]
+            .log_n_by_ion
+            .insert("Fe II".to_string(), n);
+        let err = validate_voigtfit_request(&typo).unwrap_err();
+        assert!(err.contains("unknown ion 'Fe II'"), "{err}");
+
+        let mut orphan = preset_request("mgii_outflow");
+        for c in &mut orphan.components {
+            c.log_n_by_ion.remove("FeII");
+        }
+        let err = validate_voigtfit_request(&orphan).unwrap_err();
+        assert!(
+            err.contains("no component with a FeII column density"),
+            "{err}"
+        );
+
+        let mut untied = preset_request("mgii_outflow");
+        untied.components[1].tie_kinematics = false;
+        assert!(validate_voigtfit_request(&untied)
+            .unwrap_err()
+            .contains("tie_kinematics"));
+    }
+
+    #[test]
+    fn r1_export_ties_use_voigtfit_per_ion_component_indices() {
+        // Component 0 has only Fe II, component 1 has Mg II and Fe II. VoigtFit names the
+        // Mg II of component 1 z0_MgII, so its Fe II must tie to z0_MgII (not z1_MgII).
+        let mut req = preset_request("mgii_outflow");
+        req.components.truncate(2);
+        req.components[0].log_n_by_ion.remove("MgII");
+        req.run_lm_fit = false;
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let py = &res.run_voigtfit_py;
+        let fe_lines: Vec<&str> = py
+            .lines()
+            .filter(|l| l.contains("add_component_velocity('FeII'"))
+            .collect();
+        assert_eq!(fe_lines.len(), 2);
+        assert!(!fe_lines[0].contains("tie_z"), "{}", fe_lines[0]);
+        assert!(fe_lines[1].contains("tie_z='z0_MgII'"), "{}", fe_lines[1]);
+        assert!(!py.contains("z1_MgII"));
+    }
+
+    #[test]
+    fn r1_status_does_not_claim_a_python_engine_run() {
+        let s = detect_local_voigtfit_bridge();
+        assert_eq!(s.recommended_mode, "native_rust_engine");
+        assert!(s
+            .workflow_note
+            .starts_with("Fits run in the native Rust engine"));
     }
 }

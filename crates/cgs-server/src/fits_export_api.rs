@@ -234,6 +234,10 @@ pub struct FitsExport2DRequest {
     /// Optional celestial Declination [deg] for TAN WCS export of client-supplied 2D arrays.
     #[serde(default)]
     pub dec_deg: Option<f64>,
+    /// Write `CDELT1 > 0` (RA grows with pixel x), keeping the parity of a source cube that
+    /// has it, such as a PPV cube; default `false` writes the usual East-left `CDELT1 < 0`.
+    #[serde(default)]
+    pub ra_increases_with_x: bool,
 }
 
 /// Request payload for `POST /api/export/fits-cube`.
@@ -409,6 +413,7 @@ pub async fn export_fits_2d_handler(
         };
         let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
         let redshift = req.redshift.unwrap_or(0.0);
+        let ra_increases_with_x = req.ra_increases_with_x;
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
         let axis_label = req
             .axis
@@ -447,7 +452,8 @@ pub async fn export_fits_2d_handler(
                     "Z-KPC".to_string(),
                 ];
                 meta.crval = [ra_deg, dec_deg, 0.0];
-                meta.cdelt = [-deg_per_px_x, deg_per_px_y, 1.0];
+                let sign_x = if ra_increases_with_x { 1.0 } else { -1.0 };
+                meta.cdelt = [sign_x * deg_per_px_x, deg_per_px_y, 1.0];
                 meta.cunit = ["deg".to_string(), "deg".to_string(), "kpc".to_string()];
                 meta.comments.push(format!(
                     "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg (half_extent={half_kpc:.2} kpc)"
@@ -1126,6 +1132,7 @@ mod tests {
 
         // 2. Celestial RA/Dec must emit RA---TAN / DEC--TAN WCS
         let resp_sky = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1158,6 +1165,36 @@ mod tests {
         assert_eq!(hdr_sky.ctype[1], "DEC--TAN");
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
         assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
+        assert!(hdr_sky.cdelt[0] < 0.0, "default East-left parity");
+
+        // 3. A source cube with RA growing along x (PPV) keeps that parity on export.
+        let resp_ppv = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nx": 8,
+                            "ny": 8,
+                            "half_extent_kpc": 50.0,
+                            "redshift": 0.01,
+                            "ra_deg": 0.0,
+                            "dec_deg": 0.0,
+                            "ra_increases_with_x": true,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ppv.status(), StatusCode::OK);
+        let bytes_ppv = resp_ppv.into_body().collect().await.unwrap().to_bytes();
+        let hdr_ppv = inspect_fits_header(&bytes_ppv).expect("valid celestial direct FITS");
+        assert!((hdr_ppv.cdelt[0] + hdr_sky.cdelt[0]).abs() < 1e-15, "{:?}", hdr_ppv.cdelt);
     }
 
     #[tokio::test]
