@@ -35,12 +35,13 @@ def _load_bridge():
 def _expected(flavor: str):
     f = fx.fixture_fields()
     x_h = fx.x_h(flavor)
+    u_len, u_mass, u_vel = fx.units(flavor)
     a = 1.0 / (1.0 + fx.REDSHIFT)
     h = fx.HUBBLE
     pos_kpc = f["Coordinates"] * a / h
-    rho_cgs = f["Density"] * fx.UNIT_MASS_G / fx.UNIT_LENGTH_CM**3 * h**2 / a**3
+    rho_cgs = f["Density"] * u_mass / u_len**3 * h**2 / a**3
     mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * f["ElectronAbundance"])
-    temp = (2.0 / 3.0) * f["InternalEnergy"] * fx.UNIT_VEL_CMS**2 * mu * M_P / K_B
+    temp = (2.0 / 3.0) * f["InternalEnergy"] * u_vel**2 * mu * M_P / K_B
     return {
         "pos_kpc": pos_kpc,
         "nh": rho_cgs * x_h / M_P,
@@ -51,7 +52,7 @@ def _expected(flavor: str):
     }
 
 
-@pytest.mark.parametrize("flavor,code_type", [("tng", 0), ("fire", 2)])
+@pytest.mark.parametrize("flavor,code_type", [("tng", 0), ("fire", 2), ("simba", 3)])
 def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> None:
     path = tmp_path / f"{flavor}_cutout.hdf5"
     fx.write_fixture(str(path), flavor)
@@ -74,8 +75,19 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
     np.testing.assert_allclose(arrays["temp_k"], exp["temp"], rtol=1e-5)
     np.testing.assert_allclose(arrays["z_zsun"], exp["zsun"], rtol=1e-5)
     np.testing.assert_allclose(arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5)
-    if flavor == "fire":
+    if flavor in ("fire", "simba"):
+        # SmoothingLength wins over SIMBA's AGS-Softening (0.5 ckpc/h).
         np.testing.assert_allclose(arrays["hsml_kpc"], 5.0 * exp["a"] / exp["h"], rtol=1e-5)
+    if flavor == "simba":
+        # x_HI from NeutralHydrogenAbundance, not GrackleHI (0.5 in the fixture).
+        np.testing.assert_allclose(arrays["x_hi"], 0.01 * (1.0 + np.arange(fx.N_CELLS)), rtol=1e-6)
+        # Dust_Masses in 1e10 Msun/h code units, default GIZMO mass unit.
+        # 1.98847e33 g is the bridge's MSUN_G; the code mass unit is 1.989e43 g = 1e10 Msun/h.
+        want_dust = fx.SIMBA_DUST_CODE * fx.GIZMO_DEFAULT_UNITS[1] / 1.98847e33 / exp["h"]
+        np.testing.assert_allclose(arrays["dust_msun"], want_dust, rtol=1e-5)
+        c, n, o, ne, mg, si, _s, _ca, fe = fx.SIMBA_ELEMENTS
+        for key, want in (("c", c), ("n", n), ("o", o), ("ne", ne), ("mg", mg), ("si", si), ("fe", fe)):
+            np.testing.assert_allclose(arrays[f"elem_{key}_frac"], want, rtol=1e-6)
 
 
 def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:

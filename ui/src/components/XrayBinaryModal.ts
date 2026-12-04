@@ -341,10 +341,10 @@ export class XrayBinaryModal {
                 <option value="lmc_x1">LMC X-1 (Persistent High/Soft)</option>
               </select>
             </div>
-            <button class="xrb-btn" type="button" data-action="export-csv" title="Download broadband X-ray SED and Fe K-alpha line profile as CSV">CSV</button>
-            <button class="xrb-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX spin scorecard">ApJ LaTeX</button>
-            <button class="xrb-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="xrb-btn" type="button" data-action="reset" title="Reset sliders to active preset values">Reset</button>
+            <button class="xrb-btn" type="button" data-action="export-csv" data-tooltip="Download broadband X-ray SED and Fe K-alpha line profile as CSV">CSV</button>
+            <button class="xrb-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX spin scorecard">ApJ LaTeX</button>
+            <button class="xrb-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="xrb-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active preset values">Reset</button>
             <button class="xrb-close-btn" type="button" data-action="close" aria-label="Close Observatory">
               ${iconSvg('close', 14)}
             </button>

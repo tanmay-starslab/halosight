@@ -313,16 +313,16 @@ export class DmHaloLabModal {
             </div>
 
             <input type="file" accept=".dat,.txt,.csv" data-slot="dmh-file-input" hidden />
-            <button type="button" class="dmh-action-btn dmh-action-secondary" data-dmh-upload title="Upload a SPARC _rotmod.dat or CSV rotation curve">
+            <button type="button" class="dmh-action-btn dmh-action-secondary" data-dmh-upload data-tooltip="Upload a SPARC _rotmod.dat or CSV rotation curve">
               <span>SPARC File</span>
             </button>
-            <button type="button" class="dmh-action-btn dmh-action-secondary" data-dmh-csv title="Export halo model scorecard, rotation curve and RAR as CSV">
+            <button type="button" class="dmh-action-btn dmh-action-secondary" data-dmh-csv data-tooltip="Export halo model scorecard, rotation curve and RAR as CSV">
               <span>CSV</span>
             </button>
-            <button type="button" class="dmh-action-btn" data-dmh-latex title="Copy ApJ LaTeX deluxetable comparison to clipboard">
+            <button type="button" class="dmh-action-btn" data-dmh-latex data-tooltip="Copy ApJ LaTeX deluxetable comparison to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn" data-dmh-close aria-label="Close Dark Matter Halo and SPARC Lab" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-dmh-close aria-label="Close Dark Matter Halo and SPARC Lab" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -330,7 +330,7 @@ export class DmHaloLabModal {
 
         <div class="dmh-control-strip">
           <div class="dmh-ml-controls" role="group" aria-label="Stellar mass-to-light ratio controls">
-            <label class="dmh-slider-wrap" title="3.6 micron stellar disk mass-to-light ratio (default 0.50 Msun/Lsun, Lelli+16)">
+            <label class="dmh-slider-wrap" data-tooltip="3.6 micron stellar disk mass-to-light ratio (default 0.50 Msun/Lsun, Lelli+16)">
               <span class="dmh-slider-label">${formatMathHtml('$Υ_{\\mathrm{disk}}$')}</span>
               <input
                 type="range"
@@ -344,7 +344,7 @@ export class DmHaloLabModal {
               />
               <span class="dmh-slider-val mono" data-slot="dmh-udisk-val">0.50</span>
             </label>
-            <label class="dmh-slider-wrap" title="3.6 micron stellar bulge mass-to-light ratio (default 0.70 Msun/Lsun, Lelli+16)">
+            <label class="dmh-slider-wrap" data-tooltip="3.6 micron stellar bulge mass-to-light ratio (default 0.70 Msun/Lsun, Lelli+16)">
               <span class="dmh-slider-label">${formatMathHtml('$Υ_{\\mathrm{bulge}}$')}</span>
               <input
                 type="range"
@@ -952,7 +952,7 @@ export class DmHaloLabModal {
               ? `Preferred (${m.delta_bic_vs_nfw.toFixed(1)})`
               : `Disfavored (+${m.delta_bic_vs_nfw.toFixed(1)})`;
         return `
-          <div class="dmh-bar-item" title="${escapeHtml(m.label)}: ${escapeHtml(dir)}">
+          <div class="dmh-bar-item" data-tooltip="${escapeHtml(m.label)}: ${escapeHtml(dir)}">
             <span class="dmh-bar-name">${escapeHtml(m.short_label)}</span>
             <div class="dmh-bar-track">
               <div class="dmh-bar-fill" style="width:${Math.max(4, pct).toFixed(1)}%;background:${col}"></div>

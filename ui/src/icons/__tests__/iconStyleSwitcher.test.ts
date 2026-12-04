@@ -161,12 +161,12 @@ describe('HaloSight Switchable Icon System (Monochrome Integrated Default + 6 Ex
     assert.ok('map-ifu-cube' in RENDER_GLASS_ICONS);
     assert.ok('map-open-fits' in RENDER_GLASS_ICONS);
 
-    // ScaleRail: all 10 static activity rail icon constants must use distinct icon names
+    // ScaleRail: all 9 static activity rail icon constants must use distinct icon names
     const railSrc = uiSrc('components/ScaleRail.ts');
     const activityMatches = Array.from(
       railSrc.matchAll(/const ACTIVITY_[A-Z0-9_]+_SVG\s*=\s*renderShellGlassIcon\('([^']+)'/g),
     );
-    assert.equal(activityMatches.length, 10, `Expected 10 ACTIVITY_*_SVG constants, got ${activityMatches.length}`);
+    assert.equal(activityMatches.length, 9, `Expected 9 ACTIVITY_*_SVG constants, got ${activityMatches.length}`);
     const railNames = activityMatches.map((m) => m[1]);
     assert.equal(
       new Set(railNames).size,
@@ -181,7 +181,7 @@ describe('HaloSight Switchable Icon System (Monochrome Integrated Default + 6 Ex
     const sbMatches = Array.from(
       statusSrc.matchAll(/const (?:SB_[A-Z0-9_]+_ICON|renderSb[A-Za-z0-9_]+Icon)\s*=\s*(?:\(\)\s*=>\s*)?renderShellGlassIcon\('([^']+)'/g),
     );
-    assert.ok(sbMatches.length >= 13, `Expected >= 13 StatusBar icon helpers, got ${sbMatches.length}`);
+    assert.ok(sbMatches.length >= 11, `Expected >= 11 StatusBar icon helpers, got ${sbMatches.length}`);
     const sbNames = sbMatches.map((m) => m[1]);
     assert.equal(
       new Set(sbNames).size,

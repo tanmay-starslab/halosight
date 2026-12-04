@@ -139,6 +139,13 @@ impl DerivedDiskCache {
         }
     }
 
+    /// Cache rooted exactly at `dir` (no `derived/` suffix), e.g. a separate budget per product.
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        let mut cache = Self::new("");
+        cache.dir = dir.into();
+        cache
+    }
+
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes.max(1024);
         self
@@ -203,6 +210,20 @@ impl DerivedDiskCache {
 
     /// Atomically persist `bytes` under `key` (`tmp + rename`) and enforce LRU disk quota.
     pub fn put(&self, key: &DerivedCacheKey, bytes: &[u8]) -> io::Result<()> {
+        self.put_parts(key, &[bytes])
+    }
+
+    /// Remove the entry for `key`, if any (e.g. after it failed validation on read).
+    pub fn remove(&self, key: &DerivedCacheKey) {
+        let digest = key.digest_hex();
+        let _ = fs::remove_file(self.entry_path(&digest));
+        if let Ok(mut map) = self.lru_lock.lock() {
+            map.remove(&digest);
+        }
+    }
+
+    /// Like [`Self::put`], but writes the concatenation of `parts` without building it in memory.
+    pub fn put_parts(&self, key: &DerivedCacheKey, parts: &[&[u8]]) -> io::Result<()> {
         let digest = key.digest_hex();
         let target = self.entry_path(&digest);
         if let Some(parent) = target.parent() {
@@ -213,10 +234,17 @@ impl DerivedDiskCache {
         let pid = std::process::id();
         let tmp_path = target.with_extension(format!("cgsbin.tmp.{pid}.{seq}"));
 
-        {
+        let written = (|| {
             let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(bytes)?;
-            file.flush()?;
+            for part in parts {
+                file.write_all(part)?;
+            }
+            file.flush()
+        })();
+        // A failed write (e.g. disk full) must not leave a tmp file the LRU scan never counts.
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
         if let Err(err) = fs::rename(&tmp_path, &target) {

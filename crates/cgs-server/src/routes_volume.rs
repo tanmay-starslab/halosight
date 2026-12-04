@@ -13,7 +13,7 @@ use axum::{
     Json,
 };
 use cgs_core::{
-    clipmap::AdaptiveClipmapBrick,
+    clipmap::{AdaptiveClipmapBrick, MIN_HALF_SIZE_KPC},
     compare::{
         compare_cubes_with_units, estimate_subpixel_shift_2d, CompareMode, CompareUnitFamily,
         SubpixelShift2D,
@@ -1554,6 +1554,8 @@ pub struct LocalVizClipmapResponse {
     pub max_val: f32,
     pub vram_bytes: usize,
     pub elapsed_ms: f64,
+    /// Snapshot the brick was built from (`demo-*` when the synthetic fallback was used).
+    pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantized_u8_b64: Option<String>,
 }
@@ -1573,12 +1575,14 @@ pub(crate) async fn local_viz_clipmap_handler(
         .is_some_and(|a| a.to_ascii_lowercase().contains("application/octet-stream"));
     if !vec3_is_finite(req.center_kpc)
         || !req.half_size_kpc.is_finite()
-        || req.half_size_kpc <= 0.0
+        || req.half_size_kpc < MIN_HALF_SIZE_KPC
     {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "center_kpc must be finite and half_size_kpc must be a positive finite number"
+                "error": format!(
+                    "center_kpc must be finite and half_size_kpc must be a finite number >= {MIN_HALF_SIZE_KPC:e} kpc"
+                )
             })),
         )
             .into_response();
@@ -1652,6 +1656,7 @@ pub(crate) async fn local_viz_clipmap_handler(
     let include_data = req.include_data;
     let field_label = field.canonical_name();
     let counters = state.counters.clone();
+    let source = loaded.source.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let brick = AdaptiveClipmapBrick::build(
@@ -1686,6 +1691,7 @@ pub(crate) async fn local_viz_clipmap_handler(
             max_val: brick.max_val,
             vram_bytes,
             elapsed_ms: brick.elapsed_ms,
+            source,
             quantized_u8_b64,
         };
         (payload, raw_bytes)
@@ -1696,7 +1702,11 @@ pub(crate) async fn local_viz_clipmap_handler(
         Ok((payload, raw_bytes)) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            let _ = HeaderValue::from_str(&format!("{:.3}", payload.voxel_size_pc))
+            // `{}` is Rust's shortest round-trip float form, so headers parse back to the JSON values
+            // even for pc-scale bricks where fixed decimals lose every significant digit.
+            let _ = HeaderValue::from_str(&payload.source)
+                .map(|v| headers.insert("x-cgs-source", v));
+            let _ = HeaderValue::from_str(&payload.voxel_size_pc.to_string())
                 .map(|v| headers.insert("x-cgs-voxel-size-pc", v));
             let _ = HeaderValue::from_str(&payload.cells_in_frustum.to_string())
                 .map(|v| headers.insert("x-cgs-cells-in-frustum", v));
@@ -1715,12 +1725,12 @@ pub(crate) async fn local_viz_clipmap_handler(
                     .map(|v| headers.insert("x-cgs-non-empty-voxels", v));
                 let _ = HeaderValue::from_str(&payload.vram_bytes.to_string())
                     .map(|v| headers.insert("x-cgs-vram-bytes", v));
-                let _ = HeaderValue::from_str(&format!("{:.6}", payload.voxel_size_kpc))
+                let _ = HeaderValue::from_str(&payload.voxel_size_kpc.to_string())
                     .map(|v| headers.insert("x-cgs-voxel-size-kpc", v));
-                let _ = HeaderValue::from_str(&format!("{:.6}", payload.half_size_kpc))
+                let _ = HeaderValue::from_str(&payload.half_size_kpc.to_string())
                     .map(|v| headers.insert("x-cgs-half-size-kpc", v));
                 let _ = HeaderValue::from_str(&format!(
-                    "{:.6},{:.6},{:.6}",
+                    "{},{},{}",
                     payload.center_kpc[0], payload.center_kpc[1], payload.center_kpc[2]
                 ))
                 .map(|v| headers.insert("x-cgs-center-kpc", v));

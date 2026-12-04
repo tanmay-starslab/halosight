@@ -597,6 +597,19 @@ function buildSampleSplatBuffer(count = 12): ArrayBuffer {
 // Wave 103B: Astro-3DGS Scientific Boundary End-to-End Test Suite
 // ---------------------------------------------------------------------------
 
+
+/** Mock `/api/splats/range`: the pack's 40-byte header plus records [start, start + count). */
+function rangeResponse(pack: ArrayBuffer, url: string): ArrayBuffer {
+  const q = new URL(url, 'http://localhost').searchParams;
+  const total = new DataView(pack).getUint32(12, true);
+  const start = Number(q.get('start'));
+  const end = Math.min(total, start + Number(q.get('count')));
+  const out = new Uint8Array(40 + (end - start) * 64);
+  out.set(new Uint8Array(pack, 0, 40));
+  out.set(new Uint8Array(pack, 40 + start * 64, (end - start) * 64), 40);
+  return out.buffer;
+}
+
 describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
   test('1. Render Studio clearly exposes 3D / 2D Only scientific scope and never advertises 1D splatted spectroscopy', () => {
     const dom = installFakeDom();
@@ -742,7 +755,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
             }),
           };
         }
-        if (url.includes('/api/splats/prefix')) {
+        if (url.includes('/api/splats/range')) {
           if (hangNextPrefix) {
             hangNextPrefix = false;
             inFlightPrefixSignal = init?.signal ?? null;
@@ -763,7 +776,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
           return {
             ok: true,
             status: 200,
-            arrayBuffer: async () => sampleBuf.slice(0),
+            arrayBuffer: async () => rangeResponse(sampleBuf, url),
           };
         }
         throw new Error(`Unexpected fetch URL: ${url}`);
@@ -962,7 +975,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
         return {
           ok: true,
           status: 200,
-          arrayBuffer: async () => sampleBuf.slice(0),
+          arrayBuffer: async () => rangeResponse(sampleBuf, url),
         };
       };
 
@@ -1070,10 +1083,10 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
       const pack = parsed.searchParams.get('pack') ?? '';
       requestedPacks.push(pack);
       if (pack === 'tng50_488530.cgs-splat') {
-        return { ok: true, status: 200, arrayBuffer: async () => bufA.slice(0) };
+        return { ok: true, status: 200, arrayBuffer: async () => rangeResponse(bufA, url) };
       }
       if (pack === 'fire2_m12i.cgs-splat') {
-        return { ok: true, status: 200, arrayBuffer: async () => bufB.slice(0) };
+        return { ok: true, status: 200, arrayBuffer: async () => rangeResponse(bufB, url) };
       }
       return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
     };
@@ -1094,7 +1107,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
     assert.equal(stateA.pack, 'tng50_488530.cgs-splat');
     assert.equal(stateA.splatCount, 16);
     assert.equal(stateA.status, 'ready');
-    assert.deepEqual(requestedPacks, ['tng50_488530.cgs-splat']);
+    assert.deepEqual(requestedPacks, ['tng50_488530.cgs-splat', 'tng50_488530.cgs-splat'], 'header + one slice');
 
     // Step 2: Switch active dataset to an unrelated object with no splat pack on disk.
     // Leaving splats (or re-mounting stage on object change) invalidates stale pack selection.
@@ -1119,7 +1132,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
     assert.equal(stateB.pack, 'fire2_m12i.cgs-splat');
     assert.equal(stateB.splatCount, 24);
     assert.equal(stateB.status, 'ready');
-    assert.deepEqual(requestedPacks, ['fire2_m12i.cgs-splat']);
+    assert.deepEqual(requestedPacks, ['fire2_m12i.cgs-splat', 'fire2_m12i.cgs-splat'], 'header + one slice');
 
     controller.dispose();
     mockGl.assertZeroLeaks();

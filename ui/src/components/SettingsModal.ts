@@ -73,11 +73,23 @@ import {
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
-import { SHORTCUT_GROUPS } from './ShortcutsModal';
+import { SHORTCUT_GROUPS, shortcutScope } from './ShortcutsModal';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
+import {
+  FPS_CAP_OPTIONS,
+  IONIZATION_TABLE_OPTIONS,
+  RENDERER_OPTIONS,
+  activeLayoutPresetId,
+  backendUpstreamState,
+  controlState,
+  effectiveBackendMode,
+  effectiveFpsCap,
+  effectiveRendererPreference,
+  settingsControlRules,
+} from '../lib/controlRules';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import {
@@ -385,7 +397,11 @@ function renderShortcutTableRows(): string {
         return `
           <tr class="settings-shortcut-row" data-shortcut-item data-search-text="${escapeHtml(keywords)}">
             <td class="settings-shortcut-cat">${escapeHtml(group.title)}</td>
-            <td class="settings-shortcut-desc">${escapeHtml(item.description)}</td>
+            <td class="settings-shortcut-desc">${escapeHtml(item.description)}${
+              shortcutScope(group, item)
+                ? ` <span class="shortcuts-scope">${escapeHtml(shortcutScope(group, item))}</span>`
+                : ''
+            }</td>
             <td class="settings-shortcut-keys">${keysHtml}</td>
           </tr>
         `;
@@ -1067,21 +1083,6 @@ export class SettingsModal {
                     aria-label="Show Physics Equations and Units in Tooltips"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
-
-                <div class="settings-row" data-search-row data-search-keywords="beginner explanations scientific intuition callouts progressive disclosure">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Beginner Explanations</div>
-                    <div class="settings-row-sub">Show progressive-disclosure scientific intuition callouts.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="showBeginnerExplanations"
-                    aria-label="Show Beginner Scientific Explanations"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
               </div>
 
               <div class="settings-group" data-slot="terminal-developer-group">
@@ -1226,10 +1227,10 @@ export class SettingsModal {
                     <div class="settings-row-sub">Preferred 3D volume raymarcher backend.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Renderer preference">
-                    <button type="button" class="segmented-btn active" data-setting-seg="rendererPreference" data-value="auto">Auto WebGPU</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgpu">WebGPU</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgl2">WebGL2</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="cpu">CPU</button>
+                    ${RENDERER_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 'auto' ? ' active' : ''}" data-setting-seg="rendererPreference" data-value="${o.value}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1267,10 +1268,10 @@ export class SettingsModal {
                     <div class="settings-row-sub">Maximum 3D viewport frames per second.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Frame rate cap">
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="30">30 FPS</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="fpsCap" data-value="60">60 FPS</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="120">120 FPS</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="0">Uncapped</button>
+                    ${FPS_CAP_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 60 ? ' active' : ''}" data-setting-seg="fpsCap" data-value="${o.value}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1336,12 +1337,13 @@ export class SettingsModal {
                 <div class="settings-row" data-search-row data-search-keywords="ionization table hm12 fg20 cie cloudy uvb">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Ionization Table Default</div>
-                    <div class="settings-row-sub">Photoionization / collisional equilibrium table for ion fractions.</div>
+                    <div class="settings-row-sub">Ion-fraction table for spectra and the CLOUDY toolkit background.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Ionization table">
-                    <button type="button" class="segmented-btn active" data-setting-seg="ionizationTable" data-value="hm12">HM12</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="fg20">FG20</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="cie">CIE</button>
+                    ${IONIZATION_TABLE_OPTIONS.map(
+                      (o) =>
+                        `<button type="button" class="segmented-btn${o.value === 'hm12' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1974,6 +1976,17 @@ export class SettingsModal {
   }
 
   private bindEvents(): void {
+    // Capture phase: a control marked aria-disabled by applyControlRules never acts.
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if ((e.target as Element | null)?.closest?.('[aria-disabled="true"]')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      },
+      true,
+    );
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         this.close();
@@ -3320,8 +3333,11 @@ export class SettingsModal {
     listEl.innerHTML = filtered
       .map((pkg) => {
         const normKey = pkg.id.trim().toLowerCase();
-        const activeMode: BackendExecutionMode =
-          localModes[normKey] ?? pkg.mode ?? 'auto';
+        const upstreamState = backendUpstreamState(pkg);
+        const activeMode: BackendExecutionMode = effectiveBackendMode(
+          localModes[normKey] ?? pkg.mode ?? 'auto',
+          pkg,
+        );
         const runsUpstream = pkg.installed && pkg.upstream_exec !== false;
         const verText = pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed';
         const statusText = runsUpstream
@@ -3373,7 +3389,8 @@ export class SettingsModal {
                   data-backend-id="${escapeHtml(pkg.id)}"
                   data-backend-mode="upstream"
                   aria-pressed="${activeMode === 'upstream' ? 'true' : 'false'}"
-                  data-tooltip="Prefer real upstream Python or CLI backend"
+                  ${upstreamState.disabled ? 'aria-disabled="true"' : ''}
+                  data-tooltip="${escapeHtml(upstreamState.disabled ? upstreamState.reason : 'Prefer real upstream Python or CLI backend')}"
                 >Real Upstream</button>
                 <button
                   type="button"
@@ -3410,13 +3427,54 @@ export class SettingsModal {
     }
   }
 
+  /** Disable (with a reason) every control that cannot take effect in the current state. */
+  private applyControlRules(settings: StudioSettings): void {
+    const rules = settingsControlRules({
+      tooltipsEnabled: settings.tooltipsEnabled,
+      powerSaveMode: settings.powerSaveMode,
+      hasWebGpu: typeof navigator !== 'undefined' && 'gpu' in navigator,
+    });
+    this.el
+      .querySelectorAll<HTMLButtonElement>('[data-setting], [data-setting-seg]')
+      .forEach((btn) => {
+        const key = btn.dataset.setting ?? btn.dataset.settingSeg ?? '';
+        const st = controlState(rules, key, btn.dataset.settingSeg ? btn.dataset.value : undefined);
+        if (st.disabled) {
+          btn.setAttribute('aria-disabled', 'true');
+          btn.dataset.tooltip = st.reason;
+        } else if (btn.getAttribute('aria-disabled') === 'true') {
+          btn.removeAttribute('aria-disabled');
+          delete btn.dataset.tooltip;
+        }
+      });
+    this.el.querySelectorAll<HTMLElement>('.settings-row').forEach((row) => {
+      const ctrls = row.querySelectorAll('[data-setting], [data-setting-seg]');
+      const allOff =
+        ctrls.length > 0 &&
+        Array.from(ctrls).every((c) => c.getAttribute('aria-disabled') === 'true');
+      row.classList.toggle('is-dependent-off', allOff);
+      // Inline reason: a data-tooltip cannot show when the row is off because tooltips are off.
+      const title = row.querySelector<HTMLElement>('.settings-row-title');
+      let note = row.querySelector<HTMLElement>('.settings-row-off-reason');
+      if (allOff && title) {
+        if (!note) {
+          note = document.createElement('span');
+          note.className = 'settings-row-off-reason';
+          title.appendChild(note);
+        }
+        note.textContent = (ctrls[0] as HTMLElement).dataset.tooltip ?? '';
+      } else {
+        note?.remove();
+      }
+    });
+  }
+
   private syncUI(settings: StudioSettings): void {
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
       'tooltipShowShortcuts',
       'tooltipShowPhysics',
       'tooltipShowDetails',
-      'showBeginnerExplanations',
       'colorblindSafe',
       'reducedMotion',
       'showPerfFooter',
@@ -3453,16 +3511,16 @@ export class SettingsModal {
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
     syncSeg('themePreference', settings.themePreference);
     syncSeg('accentTheme', settings.accentTheme);
-    syncSeg('workspaceLayoutPreset', settings.workspaceLayoutPreset);
+    syncSeg('workspaceLayoutPreset', activeLayoutPresetId(WORKSPACE_LAYOUT_PRESETS, settings));
     syncSeg('brandLogo', settings.brandLogo);
     syncSeg('iconStyle', settings.iconStyle);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));
     syncSeg('defaultScale', settings.defaultScale);
-    syncSeg('rendererPreference', settings.rendererPreference);
+    syncSeg('rendererPreference', effectiveRendererPreference(settings.rendererPreference, settings.powerSaveMode));
     syncSeg('svoBrickBudgetMb', String(settings.svoBrickBudgetMb));
-    syncSeg('fpsCap', String(settings.fpsCap));
+    syncSeg('fpsCap', String(effectiveFpsCap(settings.fpsCap, settings.powerSaveMode)));
     syncSeg('defaultCameraProjection', settings.defaultCameraProjection);
     syncSeg('lsfMode', settings.lsfMode);
     syncSeg('velocityFrame', settings.velocityFrame);
@@ -3472,6 +3530,7 @@ export class SettingsModal {
     syncSeg('cacheQuotaMb', String(settings.cacheQuotaMb));
     syncSeg('aiProvider', settings.aiProvider);
     syncSeg('aiToolPolicy', settings.aiToolPolicy);
+    this.applyControlRules(settings);
 
     // Range sliders
     const splitRange = this.el.querySelector<HTMLInputElement>(
