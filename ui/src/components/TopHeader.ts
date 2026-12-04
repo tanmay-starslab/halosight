@@ -16,6 +16,7 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 import { WorkspaceBar } from './WorkspaceBar';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 let menuDropdownCssReady = false;
 let menuDropdownCssPromise: Promise<boolean> | null = null;
@@ -406,7 +407,7 @@ export class TopHeader {
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
-                <span class="menu-kbd">⌘O</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
                 <span>Universal Multi-Code Importer…</span>
@@ -433,7 +434,7 @@ export class TopHeader {
                 <span>Python Console</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-check="notebook"></span>
-                  <span class="menu-kbd">⇧⌘J</span>
+                  <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+J')}</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
@@ -442,7 +443,7 @@ export class TopHeader {
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Settings…</span>
-                <span class="menu-kbd">⌘,</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+,')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
@@ -464,7 +465,7 @@ export class TopHeader {
                 <span>Atlas Sidebar</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-check="railVisible"></span>
-                  <span class="menu-kbd">\\ / ⌘B</span>
+                  <span class="menu-kbd">${formatShortcutLabel('\\ / Mod+B')}</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-3d-pane">
@@ -552,7 +553,7 @@ export class TopHeader {
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Studio Settings…</span>
-                <span class="menu-kbd">⌘,</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+,')}</span>
               </button>
             </div>
           </div>

@@ -125,3 +125,18 @@ export function primaryShortcutAction(
       return null;
   }
 }
+
+const MOD_CHORD = /Mod\+(Shift\+)?(\S)|([⇧⌘]*⌘[⇧⌘]*)(\S)/g;
+
+/**
+ * Render a shortcut label for this platform. `Mod+K` / `Mod+Shift+Z` (and legacy `⌘K`, `⌘⇧Z`,
+ * `⇧⌘J` glyph labels) become `⌘K` / `⌘⇧Z` on macOS and `Ctrl+K` / `Ctrl+Shift+Z` elsewhere,
+ * matching the Cmd-only (macOS) and Ctrl-only (other) rule in `primaryShortcutAction`.
+ */
+export function formatShortcutLabel(label: string, mac: boolean = isMacPlatform()): string {
+  return label.replace(MOD_CHORD, (_m, modShift: string | undefined, modKey: string | undefined, glyphs: string | undefined, glyphKey: string | undefined) => {
+    const shift = Boolean(modShift) || Boolean(glyphs?.includes('⇧'));
+    const key = modKey ?? glyphKey ?? '';
+    return mac ? `⌘${shift ? '⇧' : ''}${key}` : `Ctrl+${shift ? 'Shift+' : ''}${key}`;
+  });
+}
