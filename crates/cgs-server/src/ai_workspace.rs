@@ -8166,7 +8166,11 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // Minimal PATH as inherited by a Finder-launched macOS app.
-        let first = if cfg!(windows) { "C:\\Windows\\System32" } else { "/usr/bin" };
+        let first = if cfg!(windows) {
+            "C:\\Windows\\System32"
+        } else {
+            "/usr/bin"
+        };
         let minimal = std::ffi::OsString::from(if cfg!(windows) {
             "C:\\Windows\\System32"
         } else {
