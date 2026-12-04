@@ -47,6 +47,7 @@ pub mod habitability_api;
 pub mod halox_toolkit_api;
 pub mod powderday_toolkit_api;
 pub mod history_api;
+pub mod hybrid_zoom;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
@@ -1721,6 +1722,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/local-viz/clipmap",
             post(routes_volume::local_viz_clipmap_handler),
+        )
+        .route(
+            "/api/hybrid-zoom/{dataset}/meta",
+            get(hybrid_zoom::meta_handler),
+        )
+        .route(
+            "/api/hybrid-zoom/{dataset}/brick",
+            post(hybrid_zoom::brick_handler),
         )
         // Remote SSH HPC Cluster & Jupyter Notebook Bridge
         .route(
