@@ -10356,6 +10356,12 @@ const VIEW3D_RULE_TARGETS = {
   webgpu: ['[data-v3d-gpu-mode="webgpu"]', "#pill-gpu-toggle"],
 };
 
+// True unless the frame basis is absent or the identity (xhat, yhat, Lhat = box x, y, z).
+function diskFrameRotated(F) {
+  if (!F?.xhat || !F?.yhat || !F?.Lhat) return false;
+  return ![F.xhat, F.yhat, F.Lhat].every((a, i) => a.every((c, j) => Math.abs(c / (Math.hypot(...a) || 1) - (i === j ? 1 : 0)) < 1e-6));
+}
+
 function view3dFacts() {
   const el = (sel) => document.querySelector(sel);
   const pressed = (sel) => el(sel)?.getAttribute("aria-pressed") === "true";
@@ -10391,6 +10397,8 @@ function view3dFacts() {
     backdrop: studioBackdrop,
     webgpuSupported: webgpuUsable,
     webgpuBricks: Boolean(adaptiveLodState.wireframeEnabled) || (adaptiveLodState.bricks?.length || 0) > 0,
+    // Bricks sit in the loaded (disk) frame like the cube (rebuildSvoWireframe3D); the WGSL camera does not rotate into it yet (#1446)
+    webgpuFrameRotated: diskFrameRotated(isLocalViz ? viewer?.frame : null),
     fields,
   };
 }
