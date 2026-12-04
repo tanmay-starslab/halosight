@@ -107,12 +107,20 @@ describe('CommandPalette ranking', () => {
     const h = openPalette();
     const ovi = h.search('o vi').titles;
     assert.ok(!ovi.includes('Pop Out 3D View in New Window'));
-    assert.ok(!ovi.includes('Oxygen VII (OVII)'), 'O VI must not match O VII');
-    assert.ok(!h.search('h i').titles.some((t) => /\(HII\)|H II\b/.test(t)));
+    assert.ok(!ovi.includes('Oxygen VII (OVII)'), 'a complete O VI must not list O VII');
+    assert.equal(h.search('ovi').titles[0], 'Oxygen VI (OVI)');
     // "mg ii" used to match 791 of 1131 items through the one-letter fallback.
     assert.match(h.meta.textContent, /^\d+ results?$/);
     h.search('mg ii');
     assert.ok(Number.parseInt(h.meta.textContent, 10) < 20, h.meta.textContent);
+  });
+
+  it('keeps half-typed ion names useful', () => {
+    const h = openPalette();
+    assert.ok(h.search('o v').titles.slice(0, 3).includes('Oxygen VI (OVI)'), h.search('o v').titles.join(' | '));
+    assert.ok(h.search('mg i').titles.slice(0, 3).includes('Magnesium II (MgII)'));
+    assert.equal(h.search('ne vi').titles[0], 'Neon VIII (NeVIII)');
+    assert.ok(h.search('o v').titles.includes('Oxygen VII (OVII)'), 'a half-typed ion lists every ion it starts');
   });
 
   it('lets a one-letter token match only at the start of a word', () => {

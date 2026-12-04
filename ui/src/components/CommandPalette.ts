@@ -84,10 +84,21 @@ export const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible
 
 const isWordChar = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
 
-/** First index where `token` starts a word (and also ends one when `whole`), else -1. */
-function wordIndex(text: string, token: string, whole: boolean): number {
+/**
+ * How a match must end: anywhere, at a word end, or after more roman-numeral letters
+ * (so a half-typed "o v" or "ne vi" still reaches "o vi" / "ne viii").
+ */
+type WordEnd = 'any' | 'word' | 'numeral';
+const NUMERAL_TAIL = /^[ivx]+(?![\p{L}\p{N}])/u;
+
+/** First index where `token` starts a word and ends as `end` requires, else -1. */
+function wordIndex(text: string, token: string, end: WordEnd): number {
   for (let i = text.indexOf(token); i >= 0; i = text.indexOf(token, i + 1)) {
-    if (!isWordChar(text[i - 1]) && (!whole || !isWordChar(text[i + token.length]))) return i;
+    if (isWordChar(text[i - 1])) continue;
+    const j = i + token.length;
+    if (end === 'any' || (end === 'word' ? !isWordChar(text[j]) : NUMERAL_TAIL.test(text.slice(j, j + 6)))) {
+      return i;
+    }
   }
   return -1;
 }
@@ -134,20 +145,20 @@ function fuzzyTokenScore(
   titleLower: string,
   subtitleLower: string,
   haystack: string,
-  whole: boolean,
+  end: WordEnd,
 ): number {
-  const titleWord = wordIndex(titleLower, token, whole);
-  const subLead = wordIndex(subtitleLower, token, whole) === 0;
+  const titleWord = wordIndex(titleLower, token, end);
+  const subLead = wordIndex(subtitleLower, token, end) === 0;
   // A title match whose subtitle also leads with the term is about that term ("Neutral Hydrogen (HI)", "HI ...").
   const lead = subLead ? 6 : 0;
   if (titleWord === 0) return 120 - Math.min(18, titleLower.length - token.length) + lead;
   // Within a title tier, a match covering more of a shorter title ranks higher.
   if (titleWord > 0) return 100 - Math.min(12, (titleLower.length - token.length) * 0.25) + lead;
   // One letter, or a whole-word term, never matches inside a word: "o" would hit nearly every item.
-  const partial = !whole && token.length > 1;
+  const partial = end === 'any' && token.length > 1;
   if (partial && titleLower.includes(token)) return 80;
   if (subLead) return 70;
-  if (wordIndex(haystack, token, whole) >= 0) return 64;
+  if (wordIndex(haystack, token, end) >= 0) return 64;
   if (!partial) return -1;
   if (haystack.includes(token)) return 50;
 
@@ -187,12 +198,8 @@ export function benchmarkSubtitle(obj: CosmicObject): string {
   return `${name}, ${obj.scale}, z=${obj.redshift.toFixed(1)}`;
 }
 
-function termScore(term: PaletteQueryTerm, it: PaletteItem): number {
-  let best = -1;
-  for (const alt of term.alts) {
-    best = Math.max(best, fuzzyTokenScore(alt, it.titleLower, it.subtitleLower, it.haystack, term.whole));
-  }
-  return best;
+function termScore(term: PaletteQueryTerm, it: PaletteItem, end: WordEnd): number {
+  return Math.max(...term.alts.map((alt) => fuzzyTokenScore(alt, it.titleLower, it.subtitleLower, it.haystack, end)));
 }
 
 export interface CommandPaletteActions {
@@ -2377,14 +2384,18 @@ export class CommandPalette {
       this.totalMatches = shown.length;
       this.metaEl.textContent = `${totalCatalog} objects, ${FIELDS.length} fields, ${EMISSION_LINES_12.length} lines`;
     } else {
-      const terms = paletteQueryTerms(q);
+      const terms = paletteQueryTerms(q).map((t) => ({
+        ...t,
+        // A complete ion that exists lists only that ion; a half-typed one ("o v", "ne vi") lists the ions it starts.
+        end: (!t.whole ? 'any' : shown.some((it) => termScore(t, it, 'word') >= 0) ? 'word' : 'numeral') as WordEnd,
+      }));
       const scored: Array<{ item: PaletteItem; score: number }> = [];
 
       for (const it of shown) {
         let totalScore = it.priority * 0.25;
         let matchedAll = true;
         for (const term of terms) {
-          const s = termScore(term, it);
+          const s = termScore(term, it, term.end);
           if (s < 0) {
             matchedAll = false;
             break;
