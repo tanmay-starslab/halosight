@@ -15,6 +15,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
 export type RascasIfuInstrument = 'muse_wide' | 'muse_deep' | 'kcwi_medium' | 'kcwi_small';
 
@@ -1014,11 +1015,13 @@ export class RascasToolkitModal {
       this.bridgeStatus = (await resp.json()) as RascasBridgeStatus;
       const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
       if (badge && this.bridgeStatus) {
-        badge.textContent = this.bridgeStatus.rascas_binary_available
-          ? 'Rust + Native RASCAS'
-          : this.bridgeStatus.python_bridge_available
-            ? 'Rust + Python Bridge'
-            : 'Rust MCRT Ready';
+        if (this.bridgeStatus.rascas_binary_available) {
+          setDetectedOnlyBadge(badge, 'RASCAS');
+        } else if (this.bridgeStatus.python_bridge_available) {
+          setDetectedOnlyBadge(badge, 'RASCAS Python tools');
+        } else {
+          badge.textContent = 'Rust MCRT Ready';
+        }
       }
     } catch {
       // Ignore abort / network errors on passive status probe
