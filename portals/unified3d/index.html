@@ -324,14 +324,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* Stages >= 820px: the star stretch caption (Q, mu0,eff) wraps to a second line instead of being cut off.
-     Narrower stages keep one line because the Voronoi badge and scale bar are lifted to a fixed legend height there. */
-  @media (min-width: 820px) {
-    #v3d-stage .v3d-leg .st {
-      white-space: normal;
-      overflow: visible;
-    }
-  }
+  /* The star line is a short "Stars g r i" swatch; the full asinh stretch is in its tip, so it stays on one line. */
   #v3d-stage .v3d-leg .v3d-tag {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
     font-size: 12.5px !important;
