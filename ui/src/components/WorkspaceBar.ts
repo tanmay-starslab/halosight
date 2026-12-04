@@ -206,6 +206,15 @@ function ensureWorkspaceBarStyles(): void {
         padding: 0 6px;
         font-size: 11px;
       }
+      /* Icon-only view tabs on phones; the label stays in the accessible name. */
+      .cgs-ws-tab > span {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+      }
       .cgs-ws-popout-btn {
         display: none;
       }

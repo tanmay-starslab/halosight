@@ -3450,6 +3450,7 @@ pub fn build_demo_outflow_snapshot(preset: OutflowDemoPreset, num_cells: usize) 
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: name.to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -3462,6 +3463,7 @@ pub fn build_demo_outflow_snapshot(preset: OutflowDemoPreset, num_cells: usize) 
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -3556,6 +3558,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Analytical Uniform Spherical Wind".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,
@@ -3568,6 +3571,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -3871,6 +3875,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Analytical Uniform Foreground Slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,
@@ -3883,6 +3888,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

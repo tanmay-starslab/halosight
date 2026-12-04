@@ -2024,6 +2024,7 @@ mod tests {
 
     fn make_test_snapshot_meta(name: &str, rvir_kpc: f64, num_cells: usize) -> crate::snapshot::SnapshotMeta {
         crate::snapshot::SnapshotMeta {
+            periodic: false,
             name: name.into(),
             format: crate::snapshot::SimFormat::ArepoTng,
             num_cells,
@@ -2036,6 +2037,7 @@ mod tests {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         }
     }
 

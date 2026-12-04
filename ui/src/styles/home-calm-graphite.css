@@ -146,6 +146,8 @@
 }
 
 .scale-rail .rail-shortcuts-grid {
+  /* One column so shortcut labels show in full in the 238px rail. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
 

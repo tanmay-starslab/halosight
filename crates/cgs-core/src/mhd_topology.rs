@@ -611,6 +611,7 @@ pub fn generate_demo_mhd_dynamo(num_cells: usize) -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "TNG50-like Turbulent MHD Dynamo Disk".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -623,6 +624,7 @@ pub fn generate_demo_mhd_dynamo(num_cells: usize) -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -769,6 +771,7 @@ pub fn generate_demo_mhd_cluster(num_cells: usize) -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "TNG-Cluster Magnetized Cool-Core ICM Halo".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -781,6 +784,7 @@ pub fn generate_demo_mhd_cluster(num_cells: usize) -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,

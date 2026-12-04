@@ -998,6 +998,7 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "Demo ICM Cluster Merger (Bow + Virial Accretion Shocks)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1010,6 +1011,7 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -1123,6 +1125,7 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "Demo CGM Bipolar Outflow & Virial Shock".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1135,6 +1138,7 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -1898,6 +1902,7 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "Demo Cluster Jellyfish Galaxy (GASP / TNG50 RPS)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n_total,
@@ -1910,6 +1915,7 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -2910,6 +2916,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: format!("Planar Shock Tube M={mach_true:.1}"),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2922,6 +2929,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -3009,6 +3017,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Uniform-Pressure Pure Shear Flow".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3021,6 +3030,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -3120,6 +3130,7 @@ mod tests {
         };
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Analytic Exponential Disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3132,6 +3143,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: gx,
             y_kpc: gy,
@@ -3379,6 +3391,7 @@ mod tests {
         };
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Consistent T-Cut RPS Test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n_gas,
@@ -3391,6 +3404,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: gx,
             y_kpc: gy,
@@ -3489,6 +3503,7 @@ mod tests {
             let n = gx.len();
             GasSnapshot {
                 meta: SnapshotMeta {
+                    periodic: false,
                     name: "Gas-Only Disk".to_string(),
                     format: SimFormat::Synthetic,
                     num_cells: n,
@@ -3501,6 +3516,7 @@ mod tests {
                     xhat: xh,
                     yhat: yh,
                     lhat: lh,
+                    cosmology: None,
                 },
                 x_kpc: gx,
                 y_kpc: gy,

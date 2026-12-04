@@ -2193,7 +2193,12 @@ export class Observatory2DInspector {
   private redrawProfiler(): void {
     if (this.drawerCollapsed) return;
     const map = this.opts.getActiveMap();
-    if (!map) return;
+    if (!map) {
+      // No map for this object/field: never leave the previous map's cuts on screen.
+      this.profMetaEl.textContent = '';
+      for (const c of [this.xSparkCanvas, this.ySparkCanvas]) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+      return;
+    }
 
     const target = this.hoverPix ?? this.frozenPix ?? {
       ix: Math.floor(map.width * 0.5),

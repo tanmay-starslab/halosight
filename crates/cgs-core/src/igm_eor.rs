@@ -3927,6 +3927,7 @@ mod tests {
         }
         GasSnapshot {
             meta: crate::snapshot::SnapshotMeta {
+                periodic: false,
                 name: "test_uniform_igm".to_string(),
                 format: crate::snapshot::SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -3939,6 +3940,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

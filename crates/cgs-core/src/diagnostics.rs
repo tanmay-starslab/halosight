@@ -30,6 +30,10 @@ pub struct ProvenanceCapsule {
     pub eeos_sightline_fraction: f32,
     /// Fraction of intersected sightline cells whose `(z, nH, Z, T)` fell outside CLOUDY c17.03 LUT bounds.
     pub lut_clamped_fraction: f32,
+    /// True when the UV-background redshift of any cell lay outside the table's `REDSHIFT_GRID`
+    /// and was clamped to its edge (no extrapolation).
+    #[serde(default)]
+    pub lut_z_clamped: bool,
     /// Median `log10(n_H / cm^-3)` along the sightline (`None` if no valid gas cells intersected).
     pub median_log_nh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,11 +172,37 @@ pub fn flag_sightline_anomalies(
     kinematics: Option<&[&SpectrumKinematics]>,
     redshift_override: Option<f64>,
 ) -> SightlineDiagnostics {
+    flag_anomalies_impl(snapshot, samples, None, spectra, kinematics, redshift_override)
+}
+
+/// [`flag_sightline_anomalies`] for a compound light-ray whose ions were evaluated at each
+/// sample's own `z(s)` (`sample_redshifts`, 1:1 with `samples`); `z_start` labels the capsule.
+pub fn flag_compound_ray_anomalies(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: &[f64],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    z_start: f64,
+) -> SightlineDiagnostics {
+    flag_anomalies_impl(snapshot, samples, Some(sample_redshifts), spectra, kinematics, Some(z_start))
+}
+
+fn flag_anomalies_impl(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: Option<&[f64]>,
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    redshift_override: Option<f64>,
+) -> SightlineDiagnostics {
     let t0 = Instant::now();
     let z_eval = redshift_override.unwrap_or(snapshot.meta.redshift);
     let z_min = REDSHIFT_GRID[0];
     let z_max = REDSHIFT_GRID[REDSHIFT_GRID.len() - 1];
-    let z_clamped = z_eval < z_min - 1e-6 || z_eval > z_max + 1e-6;
+    let z_outside = |z: f64| z < z_min - 1e-6 || z > z_max + 1e-6;
+    let z_clamped = z_outside(z_eval);
+    let mut lut_z_clamped = samples.is_empty() && z_clamped;
 
     let stars_source = if snapshot.stars.as_ref().is_some_and(|s| !s.is_empty()) {
         "parttype4".to_string()
@@ -203,7 +233,11 @@ pub fn flag_sightline_anomalies(
     let mut lut_clamped_cells = 0usize;
     let mut max_hvc_cell_v = 0.0_f64;
 
-    for cell in samples {
+    for (i, cell) in samples.iter().enumerate() {
+        let z_cell_clamped = sample_redshifts
+            .and_then(|zs| zs.get(i))
+            .map_or(z_clamped, |&z| z_outside(z));
+        lut_z_clamped |= z_cell_clamped;
         let dl_cm = cell.dl_kpc.max(0.0) * KPC_TO_CM;
         let nh = cell.nh_cm3;
         let temp = cell.temp_k;
@@ -246,7 +280,7 @@ pub fn flag_sightline_anomalies(
             true
         };
 
-        if z_clamped
+        if z_cell_clamped
             || nh_clamped
             || t_clamped
             || !z_met.is_finite()
@@ -266,7 +300,7 @@ pub fn flag_sightline_anomalies(
     };
     let lut_clamped_fraction = if n_cells > 0 {
         (lut_clamped_cells as f32) / (n_cells as f32)
-    } else if z_clamped {
+    } else if lut_z_clamped {
         1.0
     } else {
         0.0
@@ -301,6 +335,7 @@ pub fn flag_sightline_anomalies(
         eeos_applied,
         eeos_sightline_fraction,
         lut_clamped_fraction,
+        lut_z_clamped,
         median_log_nh,
         median_log_nh_reason,
         median_log_t,
@@ -337,21 +372,26 @@ pub fn flag_sightline_anomalies(
         });
     }
 
-    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY c17.03 LUT grid
-    if lut_clamped_fraction > 0.05 {
+    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY c17.03 LUT grid, or any cell
+    //    whose UV background was taken at the table's edge redshift.
+    if lut_clamped_fraction > 0.05 || lut_z_clamped {
         let pct = (lut_clamped_fraction as f64) * 100.0;
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::LutBoundaryClamped,
-            severity: if lut_clamped_fraction > 0.25 {
+            severity: if lut_clamped_fraction > 0.25 || lut_z_clamped {
                 AnomalySeverity::Warning
             } else {
                 AnomalySeverity::Info
             },
             ion: None,
             metric_value: Some(pct),
-            summary: format!(
-                "{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary"
-            ),
+            summary: if lut_z_clamped {
+                format!(
+                    "{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
+                )
+            } else {
+                format!("{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary")
+            },
         });
     }
 
@@ -592,6 +632,57 @@ mod tests {
         for a in &diag.anomalies {
             assert!(!a.summary.contains('·') && !a.summary.contains('•'));
         }
+    }
+
+    #[test]
+    fn test_compound_ray_reports_per_sample_redshift_clamping() {
+        // The CLOUDY c17.03 table spans z = 0..3 (ionization::REDSHIFT_GRID); a compound ray whose
+        // far end passes z = 3 gets the z = 3 UV background there, and the response must say so.
+        let snap = GasSnapshot::generate_synthetic_cgm(50, 3);
+        let cell = |i: usize| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: 1e-3,
+            temp_k: 1e5,
+            z_zsun: 0.3,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let samples: Vec<RayCellSample> = (0..40).map(cell).collect();
+        // 1 of 40 cells beyond z = 3: below the 5% cell threshold, still flagged.
+        let mut zs: Vec<f64> = (0..40).map(|i| 2.9 + 0.0025 * i as f64).collect();
+        zs[39] = 3.05;
+        let diag = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 2.9);
+        assert!(diag.provenance.lut_z_clamped);
+        assert!((diag.provenance.lut_clamped_fraction - 1.0 / 40.0).abs() < 1e-6);
+        let flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("z clamp must be flagged");
+        assert_eq!(flag.severity, AnomalySeverity::Warning);
+        assert!(flag.summary.contains("redshift"));
+
+        // All samples inside the table: nothing clamped, nothing flagged.
+        zs[39] = 2.99;
+        let ok = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 2.9);
+        assert!(!ok.provenance.lut_z_clamped);
+        assert_eq!(ok.provenance.lut_clamped_fraction, 0.0);
+        assert!(ok.anomalies.iter().all(|a| a.kind != AnomalyKind::LutBoundaryClamped));
+
+        // n_H below the table floor (log n_H = -7, ionization::NH_MIN) counts as clamped, apart
+        // from the redshift flag.
+        let mut low = samples.clone();
+        low[5].nh_cm3 = 1e-8;
+        let lo = flag_compound_ray_anomalies(&snap, &low, &zs, &[], None, 2.9);
+        assert!(!lo.provenance.lut_z_clamped);
+        assert!((lo.provenance.lut_clamped_fraction - 1.0 / 40.0).abs() < 1e-6);
+
+        // Single-redshift path: z = 4 clamps every cell.
+        let hi = flag_sightline_anomalies(&snap, &samples, &[], None, Some(4.0));
+        assert!(hi.provenance.lut_z_clamped);
+        assert_eq!(hi.provenance.lut_clamped_fraction, 1.0);
     }
 
     #[test]

@@ -35,6 +35,7 @@ import {
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  hostedSelectionRay,
   type VelocityXcorrResult,
 } from '../api/coreClient';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
@@ -165,6 +166,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 
 const C_KMS = 299792.458;
 
@@ -2851,7 +2853,7 @@ export class SpectraPane {
               data-view="analysis"
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
-              data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
+              data-tip-physics="CLOUDY c17.03 / c23.01  |  Wilson 68% CI  |  Obs Crossmatch"
             >${renderControlGlassIcon('spec-voigt', 14)}<span>Analysis</span></button>
           </div>
 
@@ -5057,7 +5059,7 @@ export class SpectraPane {
           data-action="expand-ion"
           data-tip-title="Expand &amp; Voigt Fit"
           data-tip="Open high-res single-ion velocity zoom, Voigt decomposition &amp; O−C residuals (or double-click subplot)."
-          style="height:22px;padding:0 9px;font-size:10.5px;gap:4px;"
+          style="height:24px;padding:0 9px;font-size:10.5px;gap:4px;"
         >
           <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M10 2h4v4M6 14H2v-4M14 2L9.5 6.5M2 14l4.5-4.5"/>
@@ -5990,11 +5992,23 @@ export class SpectraPane {
     });
   }
 
+  /**
+   * One active sightline for every tab: when a cast resolved a hosted ray on its own (opening default or
+   * nearest match), make it the store selection so 2D Maps and 3D View draw the ray shown here.
+   */
+  private adoptHostedAsSelection(hosted: HostedSightlineMeta, castObjectId: string): void {
+    const st = store.get();
+    // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
+    if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
+    if (store.getSelectedSightlineId() === hosted.sid) return;
+    store.selectSightline(
+      hosted.sid,
+      hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),
+    );
+  }
+
   private formatHostedImpact(bKpc: number, state: StudioState, compact = false): string {
-    const bounds = getPhysicalRayBounds(state.activeObject);
-    const toKpc = unitToKpcFactor(bounds.unit);
-    const bInUnit = toKpc > 0 ? bKpc / toKpc : bKpc;
-    return formatPhysicalLength(bInUnit, bounds.unit, compact);
+    return formatHostedImpactKpc(bKpc, state.activeObject, compact);
   }
 
   private setLocalSurveyMenuOpen(open: boolean): void {
@@ -6787,6 +6801,7 @@ export class SpectraPane {
       }
       if (res.hosted) {
         this.activeHosted = res.hosted;
+        this.adoptHostedAsSelection(res.hosted, st.activeObject.id);
       } else if (hasLocalSurvey) {
         const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];

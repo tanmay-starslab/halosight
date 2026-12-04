@@ -16,9 +16,9 @@ and run in CI with the rest of the `cgs-core` suite.
 
 The tests compare HaloSight with closed-form solutions of the same equations SALSA and THOR solve
 (Voronoi line-of-sight integration, the Voigt optical depth of SALSA Sect. 2.4, and the curve of
-growth). They do **not** run the THOR or SALSA codes, and they do not compare against SALSA's
-published spectra. A spectrum-by-spectrum comparison on the same TNG50 cells is still open (see
-"Not covered yet").
+growth). They do **not** run the THOR or SALSA codes. The spectrum-by-spectrum comparison
+against SALSA's published TNG50-1 spectra, on the same cells, is in
+[VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md).
 
 | Test | Reference solution | Tolerance |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ returns 0 when neither input is a usable length.
 
 ## Not covered yet
 
-- No direct comparison with SALSA's published spectra or with THOR output on the same cells.
+- No comparison with THOR output on the same cells. Published SALSA spectra: see [VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md) (three TNG50-1 sightlines, no star-forming gas).
 - No test of the Fe XVII 15.26 A (3D) line; it is not in the line tables.
 
 ## Run it

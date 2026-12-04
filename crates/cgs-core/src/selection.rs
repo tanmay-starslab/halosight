@@ -1608,6 +1608,7 @@ mod tests {
         // 8 cells spanning distinct phase-space & radial regimes with non-uniform masses
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-selection-halo".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 8,
@@ -1620,6 +1621,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: vec![-50.0, -20.0, -5.0, 5.0, 20.0, 45.0, 60.0, 80.0],
             y_kpc: vec![0.0, 10.0, 0.0, 0.0, -10.0, 15.0, -25.0, 30.0],

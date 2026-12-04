@@ -76,8 +76,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         snap.meta.format
     );
     assert!((snap.meta.redshift - 1.0).abs() < 1e-9);
+    // Header cosmology (fixture: HubbleParam 0.7, Omega0 0.3089, OmegaLambda 0.6911) must reach
+    // SnapshotMeta through the bridge's stats line, not fall back to Planck 2018.
+    let cosmo = snap.meta.cosmology.expect("comoving header cosmology lost in the bridge");
+    assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
-    let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;

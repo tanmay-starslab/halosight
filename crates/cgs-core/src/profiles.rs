@@ -2030,6 +2030,7 @@ mod tests {
     fn make_empty_snapshot(name: &str, rvir_kpc: f64) -> GasSnapshot {
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: name.to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 0,
@@ -2042,6 +2043,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: Vec::new(),
             y_kpc: Vec::new(),

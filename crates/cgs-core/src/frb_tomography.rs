@@ -1645,6 +1645,7 @@ pub fn synthesize_demo_frb_cgm_snapshot(m200c_msun: f64, n_cells: usize) -> GasS
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: format!("Synthetic TNG-like CGM (log M200c = {:.2})", m200c_msun.log10()),
             format: SimFormat::Synthetic,
             num_cells: n_cells,
@@ -1657,6 +1658,7 @@ pub fn synthesize_demo_frb_cgm_snapshot(m200c_msun: f64, n_cells: usize) -> GasS
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -2617,6 +2619,7 @@ mod tests {
         let n = x.len();
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "UnitTestSphere".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2629,6 +2632,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: x,
             y_kpc: y,
