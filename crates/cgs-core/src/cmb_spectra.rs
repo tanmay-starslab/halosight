@@ -1860,7 +1860,7 @@ pub fn get_cmb_benchmarks() -> CmbBenchmarksBundle {
 /// Format RFC-4180 CSV table of the evaluated CMB angular power spectra.
 pub fn format_cmb_csv(res: &CmbSpectraResult) -> String {
     let mut out = String::with_capacity(res.spectra.len() * 128 + 256);
-    out.push_str("# Cosmic Gas Studio - CMB Temperature, Polarization & Lensing Spectra\r\n");
+    out.push_str("# HaloSight - CMB Temperature, Polarization & Lensing Spectra\r\n");
     out.push_str(&format!(
         "# preset={}, H0={:.2}, Omega_b_h2={:.5}, Omega_c_h2={:.4}, n_s={:.4}, ln10As={:.3}, tau={:.4}, r005={:.4}, Neff={:.3}, sum_mnu_eV={:.3}, A_L={:.2}\r\n",
         res.preset_id,
@@ -1965,7 +1965,7 @@ pub fn format_cmb_apj_latex(res: &CmbSpectraResult) -> String {
         res.chi2_red,
     ));
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with the Cosmic Gas Studio pure-Rust Hu \\& Sugiyama (1996) recombination and tight-coupling acoustic engine benchmarked against Planck 2018, ACT DR6, SPT-3G, and BICEP/Keck BK18.}\n");
+    out.push_str("\\tablecomments{Computed with the HaloSight pure-Rust Hu \\& Sugiyama (1996) recombination and tight-coupling acoustic engine benchmarked against Planck 2018, ACT DR6, SPT-3G, and BICEP/Keck BK18.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

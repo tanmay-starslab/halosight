@@ -1103,7 +1103,6 @@ export class XrayBinaryModal {
     this.refsCardEl.innerHTML = `
       <div class="xrb-diag-head">
         <span class="xrb-diag-title">Literature &amp; Relativistic Model Provenance</span>
-        <span class="xrb-badge mono">${refs.length || 10} ADS Refs</span>
       </div>
       <div class="xrb-refs-list">${items}</div>
     `;

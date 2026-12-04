@@ -132,7 +132,7 @@ impl GalaxyKinematicsResult {
         let mut out = String::with_capacity(
             1536 + self.circularity_hist.len() * 64 + self.rotation_curve.len() * 128,
         );
-        out.push_str("# Cosmic Gas Studio - On-the-Fly Galaxy Kinematics & Morphology\n");
+        out.push_str("# HaloSight - On-the-Fly Galaxy Kinematics & Morphology\n");
         let _ = writeln!(out, "# snapshot,{}", self.snapshot_name.replace(',', ";"));
         let _ = writeln!(out, "# redshift,{:.4}", self.redshift);
         let _ = writeln!(out, "# stars_synthesized,{}", self.stars_synthesized);
@@ -1433,6 +1433,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: Vec::new(),
             y_kpc: Vec::new(),

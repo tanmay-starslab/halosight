@@ -4753,9 +4753,9 @@ function bootstrap(): void {
     uisfx.play('select');
     showToast(
       model === 'c23-fg20'
-        ? 'Ionization Grid: FG20 approx.'
+        ? 'Ionization Grid: CLOUDY c23.01 / FG20'
         : 'Ionization Grid: CLOUDY c17.03 / FG11',
-      model === 'c23-fg20' ? 'c17.03 + offsets' : 'THOR / IllustrisTNG baseline',
+      model === 'c23-fg20' ? 'Faucher-Giguère 2020 UVB' : 'THOR / IllustrisTNG baseline',
     );
   };
 
@@ -6020,6 +6020,9 @@ function bootstrap(): void {
   window.addEventListener('resize', handleResize);
   window.addEventListener('hashchange', () => {
     store.applyHashNavigation();
+  });
+  window.addEventListener('cgs:open-export-studio', () => {
+    openExportStudio('figure');
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();

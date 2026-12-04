@@ -275,7 +275,7 @@ pub(crate) fn build_hosted_redirect_policy() -> reqwest::redirect::Policy {
 /// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
 pub(crate) fn build_hosted_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+        .user_agent(format!("halosight/{}", cgs_core::ENGINE_VERSION))
         .redirect(build_hosted_redirect_policy())
         .dns_resolver(crate::security::global_ip_dns_resolver())
         .connect_timeout(Duration::from_secs(10))

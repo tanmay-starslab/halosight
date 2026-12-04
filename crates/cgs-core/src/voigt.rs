@@ -1511,10 +1511,13 @@ pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f
     let mut rng = SplitMix64::new(seed);
     let inv_snr = 1.0 / snr.clamp(1e-3, 1e4);
     const SIGMA_BG_SQ: f64 = 0.15 * 0.15;
+    // Normalise so the continuum (F = 1) gets exactly sigma = 1/snr: S/N is defined on the
+    // continuum, and the background floor only shapes how sigma falls inside absorption.
+    let inv_norm = 1.0 / (1.0 + SIGMA_BG_SQ);
     let mut noisy = Vec::with_capacity(flux.len());
     let mut errs = Vec::with_capacity(flux.len());
     for &f in flux {
-        let sigma = (f.max(0.0) + SIGMA_BG_SQ).sqrt() * inv_snr;
+        let sigma = ((f.max(0.0) + SIGMA_BG_SQ) * inv_norm).sqrt() * inv_snr;
         let val = f + rng.next_gaussian() * sigma;
         noisy.push(val);
         errs.push(sigma);
@@ -2891,8 +2894,7 @@ mod tests {
     #[test]
     fn test_snr_is_per_resolution_element_independent_of_pixel_grid() {
         // R = 18000 (FWHM 16.7 km/s) sampled at 5, 2 and 0.3 km/s must all give S/N_res = 20.
-        // Continuum sigma carries the sqrt(1 + 0.15^2) = 1.011 readout floor of apply_photon_noise.
-        let want = 20.0 / (1.0_f64 + 0.15 * 0.15).sqrt();
+        let want = 20.0;
         for (v_half, n_pix) in [(1500.0, 601), (600.0, 601), (300.0, 2001)] {
             let got = measured_snr_per_resel(v_half, n_pix, 18_000.0);
             assert!(
@@ -2910,7 +2912,7 @@ mod tests {
     fn test_low_r_low_snr_is_not_clamped_per_pixel() {
         // Server grid (241 px over +/-600 km/s, dv = 5 km/s) at R = 300 and R = 2500 with
         // S/N_res = 3: per-pixel S/N is 0.21 and 0.61, both below the old floor of 1.
-        let want = 3.0 / (1.0_f64 + 0.15 * 0.15).sqrt();
+        let want = 3.0;
         for r in [300.0, 2500.0] {
             let cfg = SynthesisConfig {
                 v_min_kms: -600.0,
@@ -2931,9 +2933,25 @@ mod tests {
             let got = (C_KMS / r / dv).sqrt() / rms;
             assert!((got / want - 1.0).abs() < 0.15, "R={r}: S/N_res {got:.2} vs {want:.2}");
             let err_pix = sp.flux_err[0];
-            let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / snr_pix;
+            let want_err = 1.0 / snr_pix;
             assert!((err_pix / want_err - 1.0).abs() < 1e-9, "R={r}: err {err_pix} vs {want_err}");
         }
+    }
+
+    #[test]
+    fn test_photon_noise_delivers_requested_continuum_snr() {
+        // S/N is the continuum flux over its noise (SynthesisConfig::snr): at F = 1 the error
+        // must be exactly 1/snr, not sqrt(1 + 0.15^2)/snr (1.1% low S/N before this fix).
+        let snr = 25.0;
+        let n = 200_000;
+        let (noisy, errs) = apply_photon_noise(&vec![1.0; n], snr, 7);
+        assert!(errs.iter().all(|e| (e * snr - 1.0).abs() < 1e-12));
+        let rms = (noisy.iter().map(|f| (f - 1.0).powi(2)).sum::<f64>() / n as f64).sqrt();
+        // Sampling error of an RMS over n draws is 1/sqrt(2n) = 0.16%.
+        assert!((rms * snr - 1.0).abs() < 0.01, "measured S/N {:.3}", 1.0 / rms);
+        // Saturated pixels keep the background floor, scaled by the same normalisation.
+        let (_, e0) = apply_photon_noise(&[0.0], snr, 7);
+        assert!((e0[0] - 0.15 / (1.0_f64 + 0.15 * 0.15).sqrt() / snr).abs() < 1e-15);
     }
 
     #[test]
@@ -2951,7 +2969,7 @@ mod tests {
         assert_eq!(cfg.resel_resolving_power(lam), Some(C_KMS / fwhm));
         assert_eq!(cfg.resel_resolving_power(2796.4), Some(3000.0));
         let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
-        let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / (10.0 * (2.0 / fwhm).sqrt());
+        let want_err = 1.0 / (10.0 * (2.0 / fwhm).sqrt());
         let got = sp.flux_err[0];
         assert!((got / want_err - 1.0).abs() < 1e-9, "{got} vs {want_err}");
     }

@@ -3,7 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { formatSciUnicode } from '../utils/mathFormat';
+import { drawMathText, formatSciUnicode } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
@@ -1305,7 +1305,7 @@ export class AgamaToolkitModal {
 
     ctx.fillStyle = p.text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText('Circular Velocity Decomposition v_c(R) [km/s]', padL, 22);
+    drawMathText(ctx, 'Circular Velocity Decomposition v_{c}(R) [km s^{-1}]', padL, 22);
     ctx.fillStyle = p.muted;
     ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`Galactocentric Radius R [0 .. ${rMax.toFixed(1)} kpc]`, padL + pw / 2 - 110, h - 14);

@@ -2097,7 +2097,7 @@ pub fn analyze_pdr_astrochem(raw_req: &PdrAstrochemRequest) -> PdrAstrochemResul
 /// Format RFC-4180 CSV containing the depth stratification and non-LTE CO SLED table.
 pub fn format_pdr_csv(res: &PdrAstrochemResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Cosmic Gas Studio - PDR/XDR Astrochemistry & Non-LTE LVG CO SLED Export\n");
+    out.push_str("# HaloSight - PDR/XDR Astrochemistry & Non-LTE LVG CO SLED Export\n");
     out.push_str(&format!(
         "# Preset: {} | log10(n_H)={:.2} cm^-3 | log10(G0)={:.2} | Z={:.2} Zsun | log10(zeta_CR)={:.2} s^-1 | F_X={:.2} erg s^-1 cm^-2 | dv={:.2} km/s\n",
         res.preset_name,
@@ -2204,7 +2204,7 @@ pub fn format_pdr_apj_latex(res: &PdrAstrochemResult) -> String {
         res.hcn_over_co
     ));
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with Cosmic Gas Studio pure-Rust PDR/XDR thermal-chemical stratification (80 slabs, $A_V \\in [0.01, 20]$ mag) and 11-level RADEX-style escape-probability LVG CO excitation.}\n");
+    out.push_str("\\tablecomments{Computed with HaloSight pure-Rust PDR/XDR thermal-chemical stratification (80 slabs, $A_V \\in [0.01, 20]$ mag) and 11-level RADEX-style escape-probability LVG CO excitation.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

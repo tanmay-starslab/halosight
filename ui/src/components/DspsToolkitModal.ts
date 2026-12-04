@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
@@ -1249,7 +1250,7 @@ export class DspsToolkitModal {
       ctx.fillStyle = palette.c3;
       ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
-      ctx.fillText(`t_quench = ${res.t_quench_gyr.toFixed(1)} Gyr`, Math.min(qx + 5, pad.left + pw - 110), pad.top + 16);
+      drawMathText(ctx, `t_{quench} = ${res.t_quench_gyr.toFixed(1)} Gyr`, Math.min(qx + 5, pad.left + pw - 110), pad.top + 16);
     }
 
     // Legend

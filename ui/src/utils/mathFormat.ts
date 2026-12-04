@@ -660,7 +660,8 @@ type CanvasReplaceRule = [RegExp, string | ((...args: string[]) => string)];
 
 const CANVAS_MATH_PREPROCESS: CanvasReplaceRule[] = [
   [/\b(?:chi\^2_nu|chi2_nu|chi\^2_ν)\b|χ²_ν|χ\^2_ν|χ\^2_nu/g, 'χ^{2}_{ν}'],
-  [/\blog(?:_\{?10\}?|10|₁₀)\b/g, 'log_{10}'],
+  // Brace form first: the old `\}?…\b` pattern dropped `}` and left a literal one in `log_{10}(`.
+  [/\blog(?:_\{10\}|_?10|₁₀)(?!\d)/g, 'log_{10}'],
   [/\b(?:M_sun|Msun)\b|M[⊙☉]/g, `M_{${SUN}}`],
   [/\b(?:Z_sun|Zsun)\b|Z[⊙☉]/g, `Z_{${SUN}}`],
   [/\b(?:L_sun|Lsun)\b|L[⊙☉]/g, `L_{${SUN}}`],

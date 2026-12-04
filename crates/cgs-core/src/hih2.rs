@@ -372,7 +372,7 @@ impl HiH2Result {
         let mut out = String::with_capacity(
             2048 + self.radial_profile.len() * 128 + self.ks_pixels.len() * 96,
         );
-        out.push_str("# Cosmic Gas Studio - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
+        out.push_str("# HaloSight - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
         let _ = writeln!(out, "# snapshot,{}", self.snapshot_name.replace(',', ";"));
         let _ = writeln!(out, "# redshift,{:.4}", self.redshift);
         let _ = writeln!(out, "# model,{}", self.model.canonical_name());

@@ -2366,7 +2366,6 @@ export class HabitabilityEbmModal {
     this.refsCardEl.innerHTML = `
       <div class="hab-diag-head">
         <span class="hab-diag-title">Primary Astrophysical Literature (ADS BibTeX)</span>
-        <span class="hab-badge mono">${refs.length || 11} Refs</span>
       </div>
       <div class="hab-refs-list">
         ${

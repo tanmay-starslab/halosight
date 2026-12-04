@@ -42,6 +42,7 @@ const EXPECTED_ICONS: readonly RenderGlassIconName[] = [
   'spec-frame-rest',
   'export-fits',
   'export-png',
+  'export-html',
 ];
 
 function extractIds(svg: string): string[] {

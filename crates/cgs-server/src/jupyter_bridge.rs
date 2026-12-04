@@ -1,6 +1,6 @@
 //! Loopback-Only Live Python / Jupyter Kernel Bridge (`crates/cgs-server/src/jupyter_bridge.rs`).
 //!
-//! Wave 46B (GitHub Issue #185) — Enables Cosmic Gas Studio's interactive Python/Jupyter
+//! Wave 46B (GitHub Issue #185) — Enables HaloSight's interactive Python/Jupyter
 //! Console Drawer to execute local astrophysics analysis cells with `cgs = CgsClient(...)`
 //! pre-injected and automatic Matplotlib PNG capture.
 //!

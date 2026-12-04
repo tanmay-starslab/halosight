@@ -702,7 +702,7 @@ export function buildDemoCgmSteps(): MacroStep[] {
     },
     {
       id: 'step-3',
-      label: 'Configure O VI Volume Transfer & FG20 approx. (c23-fg20)',
+      label: 'Configure O VI Volume Transfer & CLOUDY c23.01 / FG20 (c23-fg20)',
       enabled: true,
       timestamp_iso: ts,
       kind: {

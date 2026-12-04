@@ -4,6 +4,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 
 export type PowderdaySnapshotSuite = 'fire2' | 'illustris_tng' | 'gizmo_simba' | 'custom';
@@ -1141,7 +1142,7 @@ export class PowderdayToolkitModal {
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log10(lambda L_lambda / Lsun)', 0, 0);
+    drawMathText(ctx, 'log_{10}(λ L_{λ} / L_{⊙})', 0, 0);
     ctx.restore();
 
     // Legend
@@ -1210,7 +1211,7 @@ export class PowderdayToolkitModal {
       ctx.fillStyle = subColor;
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
-      ctx.fillText(`m_AB = ${img.ab_mag.toFixed(1)} | ${img.flux_mjy.toFixed(2)} mJy`, x0 + imgSide / 2, y0 + imgSide + 18);
+      drawMathText(ctx, `m_{AB} = ${img.ab_mag.toFixed(1)} | ${img.flux_mjy.toFixed(2)} mJy`, x0 + imgSide / 2, y0 + imgSide + 18);
       ctx.fillText(`R50 = ${img.half_light_r_kpc.toFixed(2)} kpc | FoV ${img.fov_kpc.toFixed(1)} kpc`, x0 + imgSide / 2, y0 + imgSide + 34);
     });
   }
@@ -1280,9 +1281,9 @@ export class PowderdayToolkitModal {
     ctx.fillText('Galactocentric Radius (r / Reff)', pad.l + pw / 2, h - 10);
     ctx.fillStyle = light ? '#c2410c' : '#fb923c';
     ctx.textAlign = 'left';
-    ctx.fillText('Solid: Equilibrium T_dust(r) [K]', pad.l + 8, 18);
+    drawMathText(ctx, 'Solid: Equilibrium T_{dust}(r) [K]', pad.l + 8, 18);
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
-    ctx.fillText('Dashed: Dust Surface Density Sigma_dust(r) [log]', pad.l + 230, 18);
+    drawMathText(ctx, 'Dashed: Dust Surface Density Σ_{dust}(r) [log]', pad.l + 230, 18);
     ctx.fillStyle = subColor;
     for (let rt = 0; rt <= 5; rt++) {
       ctx.textAlign = 'center';
