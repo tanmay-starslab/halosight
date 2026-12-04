@@ -320,6 +320,45 @@ def check_readme_relative_links(root: Path) -> Tuple[int, List[str]]:
     return checked, violations
 
 
+# A CSS pseudo-element that prints a tooltip attribute is a second tooltip next to the unified engine.
+PSEUDO_TOOLTIP_RE = re.compile(
+    r"content\s*:\s*attr\(\s*(?:data-tooltip|data-tip|data-tip-title|data-cgs-title|title|aria-label)\s*\)",
+    re.IGNORECASE,
+)
+# SVG <title> children show a native tooltip that the engine's title promotion cannot strip.
+SVG_TITLE_RE = re.compile(r"<title>|createElementNS\([^)]*['\"]title['\"]")
+# Surfaces where the unified tooltip engine runs (ui/src/lib/unifiedTooltip.ts, the unified3d copy,
+# portals/shared/js/tips.js). The learn story under portals/learn has no engine, so its CSS tooltip is
+# its only one.
+TOOLTIP_SURFACE_DIRS = ("ui/src", "portals/unified3d", "portals/shared", "portals/cgm", "portals/icm", "portals/igm", "portals/ism")
+
+
+def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
+    targets = [root / "ui" / "index.html"]
+    for rel in TOOLTIP_SURFACE_DIRS:
+        base = root / rel
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("__tests__", "data", "node_modules", "vendor")]
+            targets += [Path(dirpath) / f for f in sorted(filenames) if f.endswith(UI_SOURCE_EXTS)]
+    violations: List[str] = []
+    checked = 0
+    for path in targets:
+        if not path.is_file():
+            continue
+        checked += 1
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        for lineno, line in enumerate(lines, 1):
+            if PSEUDO_TOOLTIP_RE.search(line):
+                violations.append(f"{rel}:{lineno}: CSS attr() pseudo-tooltip duplicates the unified tooltip")
+            # a document <title> inside a generated HTML page's <head> is not a tooltip
+            in_head = any("<head" in prev or "<meta" in prev for prev in lines[max(0, lineno - 6):lineno - 1])
+            if path.suffix != ".html" and SVG_TITLE_RE.search(line) and not in_head:
+                violations.append(f"{rel}:{lineno}: SVG <title> shows a native tooltip; use data-tooltip on the control")
+    return checked, violations
+
+
 def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
     try:
         proc = subprocess.run(
@@ -359,6 +398,7 @@ def main() -> int:
         ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
         ("Valid local relative links in README.md", check_readme_relative_links),
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
+        ("One tooltip system: no CSS attr() pseudo-tooltips or SVG <title>", check_single_tooltip_system),
     ]
 
     all_violations: List[str] = []
