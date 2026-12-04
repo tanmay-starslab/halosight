@@ -175,6 +175,27 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(tauriConf.bundle.resources['../portals'], 'portals');
     assert.equal(tauriConf.bundle.resources['../docs-site'], 'docs-site');
   });
+
+  it('desktop shell can get the camera for Hands-Free on macOS and Linux', () => {
+    const tauriDir = resolve(process.cwd(), '..', 'src-tauri');
+    // Tauri merges src-tauri/Info.plist into the .app; without this key macOS refuses the camera.
+    const infoPlist = readFileSync(join(tauriDir, 'Info.plist'), 'utf8');
+    assert.match(infoPlist, /<key>NSCameraUsageDescription<\/key>\s*<string>[^<]{20,}<\/string>/);
+    // Hardened-runtime (notarized) builds also need the camera entitlement.
+    const conf = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8')) as {
+      bundle: { macOS?: { entitlements?: string } };
+    };
+    const entitlementsFile = conf.bundle.macOS?.entitlements ?? '';
+    assert.ok(entitlementsFile, 'bundle.macOS.entitlements is set');
+    const entitlements = readFileSync(join(tauriDir, entitlementsFile), 'utf8');
+    assert.match(entitlements, /<key>com\.apple\.security\.device\.camera<\/key>\s*<true\/>/);
+    // WebKitGTK: MediaStream is off by default and permission requests are denied unless handled.
+    const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
+    assert.match(mainRs, /set_enable_media_stream\(true\)/);
+    assert.match(mainRs, /PermissionKind::Camera => tauri::webview::PermissionResponse::Allow/);
+    assert.doesNotMatch(mainRs, /PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow/);
+  });
+
   it('a stale stored live token cannot shadow the rotated desktop launch token on /ws/live', () => {
     (globalThis as Record<string, unknown>).window = {
       location: { href: 'tauri://localhost/', protocol: 'tauri:', host: 'localhost', search: '' },

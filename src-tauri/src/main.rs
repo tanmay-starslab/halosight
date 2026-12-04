@@ -507,13 +507,36 @@ fn main() {
         .manage(EmbeddedServerState {
             config: server_config_slot,
         })
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    // WebKitGTK has no permission prompt and denies unhandled requests, so Hands-Free (headctl.js) would never
+    // get the camera. Grant the camera only; macOS and Windows keep their native prompts.
+    #[cfg(target_os = "linux")]
+    let app = app.on_permission_request(|_, kind| match kind {
+        tauri::webview::PermissionKind::Camera => tauri::webview::PermissionResponse::Allow,
+        _ => tauri::webview::PermissionResponse::Default,
+    });
+
+    let app = app
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
             desktop_update_check,
             desktop_update_install
         ])
         .setup(move |app| {
+            // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.with_webview(|webview| {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        if let Some(settings) = webview.inner().settings() {
+                            settings.set_enable_media_stream(true);
+                        }
+                    });
+                }
+            }
+
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
