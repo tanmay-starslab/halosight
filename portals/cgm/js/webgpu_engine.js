@@ -10,7 +10,8 @@
  * - Live 64-bin transfer-function histogram compute pass (`@compute @workgroup_size(64)`)
  *   using workgroup-shared `var<workgroup> localHist: array<atomic<u32>, 64>` two-stage
  *   reduction with reusable GPU staging buffers (zero per-upload buffer allocation).
- * - Zero console errors and transparent WebGL2 fallback when `navigator.gpu` is unavailable.
+ * - Transparent WebGL2 fallback when `navigator.gpu` is unavailable, when shader or pipeline creation
+ *   fails validation (error scope in `create()`), and after any uncaptured GPU error.
  */
 
 import { macroMax } from "./raymarch.js";
@@ -145,10 +146,11 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
           s = max(s, u32(max(floor((tExit - hit.x) / dt - 0.5), 0.0)));
           continue;
         }
-        let meta = svoBrickMeta[slot];
-        let localUvw = clamp((uvw - meta.domainMinExtent.xyz) / max(meta.domainMinExtent.w, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
+        // named brick, not meta: meta is a WGSL reserved word (WGSL section 16.2) and fails shader creation
+        let brick = svoBrickMeta[slot];
+        let localUvw = clamp((uvw - brick.domainMinExtent.xyz) / max(brick.domainMinExtent.w, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
         // Ghost-apron offset: texel 0 and B+1 are 1-voxel aprons, so logical [0, 1] maps to [1.0, 1.0 + B]
-        let atlasTexel = meta.atlasOriginScale.xyz + vec3<f32>(1.0) + localUvw * logicalBrickF;
+        let atlasTexel = brick.atlasOriginScale.xyz + vec3<f32>(1.0) + localUvw * logicalBrickF;
         let atlasUvw = atlasTexel / atlasDims;
         raw = textureSampleLevel(svoAtlasTex, volSampler, atlasUvw, 0.0).r;
       } else {
@@ -286,6 +288,12 @@ export function computeHistogramCpu(u8Data) {
   return bins;
 }
 
+function finiteOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 /**
  * Pack frustum-culled SVO `(B+2)^3` ghost-apron bricks into a 2-level GPU brick-map atlas:
  * - `pageTable`: `Uint32Array(pageTableDim^3)` mapping coarse domain cells to atlas brick index
@@ -294,8 +302,10 @@ export function computeHistogramCpu(u8Data) {
  * - `brickMetaF32`: `Float32Array(brickCount * 8)` storing `SvoBrickMeta` (`domainMinExtent`,
  *   `atlasOriginScale`) for each brick.
  * - `atlasData`: `Uint8Array(atlasW * atlasH * atlasD)` packed 3D brick atlas (x-fastest).
- * - `interiorVoxels`: `Uint8Array(brickCount * B^3)` of logical interior voxels (excluding 1-voxel
- *   ghost aprons) for unbiased histogram calculation.
+ * - `valueRange`: `[lo, hi]` shared by every packed code when all bricks carry `min_val`/`max_val`
+ *   (codes re-encoded from each brick's own range), else `null` (codes packed as received).
+ * - `histogram`: `Float64Array(64)` of non-empty code bins, counting each page-table cell only from the
+ *   brick the raymarcher samples there (finest wins) and weighting voxels by volume in finest-voxel units.
  *
  * Returns `null` when no valid brick payloads with `quantized_u8` are provided.
  */
@@ -342,6 +352,8 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
       cy,
       cz,
       halfSize,
+      minVal: finiteOrNull(b.min_val),
+      maxVal: finiteOrNull(b.max_val),
       stepScale: Number.isFinite(Number(b.beer_lambert_step_scale))
         ? Math.max(0.25, Math.min(4.0, Number(b.beer_lambert_step_scale)))
         : 1.0,
@@ -382,8 +394,21 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
   const pageTable = new Uint32Array(pageTableDim * pageTableDim * pageTableDim);
   pageTable.fill(SVO_EMPTY_SLOT);
 
-  const interiorVoxels = new Uint8Array(brickCount * logicalDim * logicalDim * logicalDim);
-  let interiorCursor = 0;
+  // Server bricks are quantized each to its own [min_val, max_val] (volume.rs quantize_log10_raymarch):
+  // 0 = empty, q in 1..255 decodes to lo + (q - 1) (hi - lo) / 254. Re-encode every brick on the union
+  // range so one code is one value across the atlas. Velocity views use a symmetric cap instead; WebGPU
+  // is gated off for them (view3d_rules.js), so only the log10 scalar decode is needed here.
+  let valueRange = null;
+  if (selected.every((b) => b.minVal !== null && b.maxVal !== null)) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const b of selected) {
+      lo = Math.min(lo, b.minVal);
+      hi = Math.max(hi, b.maxVal);
+    }
+    valueRange = [lo, hi];
+  }
+  const recode = new Uint8Array(256);
 
   const invDomainSpan = 1.0 / (2.0 * domainHalfSizeKpc);
 
@@ -411,7 +436,17 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     brickMetaF32[mOff + 6] = oz;
     brickMetaF32[mOff + 7] = b.stepScale;
 
-    // Copy (B+2)^3 ghost-apron brick into 3D atlas slot (x-fastest)
+    for (let q = 0; q < 256; q++) recode[q] = q;
+    if (valueRange) {
+      const span = Math.max(b.maxVal - b.minVal, 1e-6);
+      const inv = 1 / Math.max(valueRange[1] - valueRange[0], 1e-6);
+      for (let q = 1; q < 256; q++) {
+        const v = b.minVal + ((q - 1) * span) / 254;
+        recode[q] = 1 + Math.round(Math.min(1, Math.max(0, (v - valueRange[0]) * inv)) * 254);
+      }
+    }
+
+    // Copy (B+2)^3 ghost-apron brick into 3D atlas slot (x-fastest), aprons re-encoded too
     const src = b.voxels;
     for (let z = 0; z < paddedDim; z++) {
       const dstZ = (oz + z) * atlasH;
@@ -420,15 +455,7 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
         const dstRow = (dstZ + oy + y) * atlasW + ox;
         const srcRow = (srcZ + y) * paddedDim;
         for (let x = 0; x < paddedDim; x++) {
-          const val = src[srcRow + x] & 0xff;
-          atlasData[dstRow + x] = val;
-          if (
-            x >= 1 && x <= logicalDim &&
-            y >= 1 && y <= logicalDim &&
-            z >= 1 && z <= logicalDim
-          ) {
-            interiorVoxels[interiorCursor++] = val;
-          }
+          atlasData[dstRow + x] = recode[src[srcRow + x] & 0xff];
         }
       }
     }
@@ -457,6 +484,36 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     if (pageTable[i] !== SVO_EMPTY_SLOT) occupiedCells++;
   }
 
+  // Histogram of what the raymarcher sees: a voxel counts only where its brick owns the page-table cell,
+  // weighted by its volume relative to the finest selected voxel (overlapping ancestors are not summed).
+  const histogram = new Float64Array(WEBGPU_HISTOGRAM_BINS);
+  let minExtent = Infinity;
+  for (let i = 0; i < brickCount; i++) minExtent = Math.min(minExtent, brickMetaF32[i * 8 + 3]);
+  for (let i = 0; i < brickCount; i++) {
+    const m = i * 8;
+    const extent = brickMetaF32[m + 3];
+    const weight = (extent / minExtent) ** 3;
+    const cellIndex = (u) => {
+      const c = Math.floor(u * pageTableDim);
+      return c >= 0 && c < pageTableDim ? c : -1;
+    };
+    for (let z = 1; z <= logicalDim; z++) {
+      const cz = cellIndex(brickMetaF32[m + 2] + ((z - 0.5) / logicalDim) * extent);
+      if (cz < 0) continue;
+      for (let y = 1; y <= logicalDim; y++) {
+        const cy = cellIndex(brickMetaF32[m + 1] + ((y - 0.5) / logicalDim) * extent);
+        if (cy < 0) continue;
+        const rowOff = ((brickMetaF32[m + 6] + z) * atlasH + brickMetaF32[m + 5] + y) * atlasW + brickMetaF32[m + 4];
+        for (let x = 1; x <= logicalDim; x++) {
+          const cx = cellIndex(brickMetaF32[m] + ((x - 0.5) / logicalDim) * extent);
+          if (cx < 0 || pageTable[(cz * pageTableDim + cy) * pageTableDim + cx] !== i) continue;
+          const code = atlasData[rowOff + x];
+          if (code > 0) histogram[code >> 2] += weight;
+        }
+      }
+    }
+  }
+
   return {
     pageTable,
     pageTableDim,
@@ -471,7 +528,8 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     occupiedCellCount: occupiedCells,
     emptyCellCount: pageTable.length - occupiedCells,
     occupancyFraction: pageTable.length > 0 ? occupiedCells / pageTable.length : 0,
-    interiorVoxels,
+    valueRange,
+    histogram,
   };
 }
 
@@ -710,7 +768,22 @@ export class WebGpuRaymarchEngine {
       const adapterName =
         (adapterInfo && (adapterInfo.description || adapterInfo.device || adapterInfo.vendor)) ||
         "WebGPU Compute Device";
-      return new WebGpuRaymarchEngine(canvas, device, context, format, adapterName, opts);
+      // Shader and pipeline validation errors arrive asynchronously; catch them here, not as a blank overlay.
+      const hasScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+      if (hasScope) device.pushErrorScope("validation");
+      let engine = null;
+      let scopeError = null;
+      try {
+        engine = new WebGpuRaymarchEngine(canvas, device, context, format, adapterName, opts);
+      } finally {
+        if (hasScope) scopeError = await device.popErrorScope().catch(() => null);
+      }
+      if (scopeError) {
+        console.warn(`WebGPU disabled, using WebGL2: ${scopeError.message || scopeError}`);
+        engine.destroy();
+        return null;
+      }
+      return engine;
     } catch {
       try { device?.destroy?.(); } catch {}
       return null;
@@ -742,6 +815,19 @@ export class WebGpuRaymarchEngine {
         .catch(() => {});
     }
 
+    // Any later uncaptured GPU error leaves the overlay undefined: stop and hand back to WebGL2.
+    if (device && typeof device.addEventListener === "function") {
+      device.addEventListener("uncapturederror", (ev) => {
+        if (this.destroyed) return;
+        this.destroy();
+        try {
+          this.onDeviceLost?.({ reason: "error", message: ev?.error?.message || "WebGPU error" });
+        } catch {
+          // ignore callback errors during error fallback
+        }
+      });
+    }
+
     this.width = Math.max(1, canvas.width || 640);
     this.height = Math.max(1, canvas.height || 480);
     this.volDim = [4, 4, 4];
@@ -760,7 +846,8 @@ export class WebGpuRaymarchEngine {
       gamma: 1.0,
       steps: 112,
       exposure: 1.15,
-      bgLuma: 0.02,
+      // 0, not 0.02: the overlay is screen-blended, so any background lifts the whole WebGL image (0.02 -> 0.126 after ACES and gamma)
+      bgLuma: 0,
     };
 
     // 7 x vec4 (112 bytes) matching RayUniforms in RAYMARCH_COMPUTE_WGSL
@@ -842,6 +929,7 @@ export class WebGpuRaymarchEngine {
 
     // 2-level SVO brick-map GPU resources (seeded with minimal dummy bindings for dense fallback)
     this.svoActive = false;
+    this.svoValueRange = null;
     this.svoParams = {
       pageTableDim: 1,
       logicalDim: 16,
@@ -1047,9 +1135,10 @@ export class WebGpuRaymarchEngine {
       this._rebuildRayBindGroup();
     }
 
-    const histogram = await this.computeHistogram(atlas.interiorVoxels);
+    this.svoValueRange = atlas.valueRange;
     return {
-      histogram,
+      histogram: atlas.histogram,
+      valueRange: atlas.valueRange,
       brickCount: atlas.brickCount,
       pageTableDim: atlas.pageTableDim,
       atlasDim: atlas.atlasDim,
@@ -1266,6 +1355,7 @@ export class WebGpuRaymarchEngine {
       svoBrickCount: this.svoActive ? this.svoParams.brickCount : 0,
       svoPageTableDim: this.svoActive ? this.svoParams.pageTableDim : 0,
       svoOccupancy: this.svoActive ? this.svoParams.occupancyFraction : 0,
+      svoValueRange: this.svoActive ? this.svoValueRange : null,
     };
   }
 

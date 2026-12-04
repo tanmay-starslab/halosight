@@ -335,8 +335,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     ):
         return "AREPO/TNG", 0
 
-    # Grid / AMR codes
-    if "prim" in f or "rho" in f:
+    # Grid / AMR codes. Athena++ .athdf files carry these root attributes (outputs/athena_hdf5.cpp).
+    if ATHENA_ROOT_ATTRS <= set(getattr(f, "attrs", {}).keys()):
         return "Athena++", 5
     if "hydro" in f:
         return "RAMSES", 6
@@ -351,6 +351,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
 
     return "Generic", 1
 
+
+ATHENA_ROOT_ATTRS = frozenset({"RootGridX1", "RootGridSize", "MeshBlockSize", "DatasetNames", "VariableNames"})
 
 MAX_NPY_HEADER_BYTES = 65536
 
@@ -654,6 +656,79 @@ def _extract_cosmology_and_box(
     return z, a, h, box_size_kpc, omega_m, omega_lambda
 
 
+def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
+    """Header-only manifest of an Athena++ dump: code-unit domain, mesh and variables.
+
+    No cosmology: Athena++ runs carry none, so redshift, hubble and the Omegas are null. The box
+    size in kpc is reported only when units are known (`_athena_options`).
+    """
+    lo = [float(attrs[f"RootGridX{d}"][0]) for d in (1, 2, 3)]
+    hi = [float(attrs[f"RootGridX{d}"][1]) for d in (1, 2, 3)]
+    mb = [int(v) for v in attrs["MeshBlockSize"]]
+    nblocks = int(attrs.get("NumMeshBlocks", 0))
+    variables = [_attr_str(v) for v in attrs["VariableNames"]]
+    box_size_kpc = units = None
+    units_error = None
+    try:
+        opts = _athena_options(path)
+        units = {k: list(v) for k, v in opts["units_override"].items()}
+        num, unit = opts["units_override"]["length_unit"]
+        try:
+            import unyt
+
+            box_size_kpc = float(max(h - l for l, h in zip(lo, hi)) * unyt.unyt_quantity(num, unit).to("kpc").v)
+        except ImportError:
+            pass
+    except ValueError as exc:
+        units_error = str(exc)
+    return {
+        "path": path,
+        "resolved_path": os.path.abspath(path),
+        "format": "athdf",
+        "sim_code": "Athena++",
+        "code_type_id": 5,
+        "shard_count": 1,
+        "num_files_header": 1,
+        "shards": [os.path.abspath(path)],
+        "total_bytes": int(os.path.getsize(path)),
+        "redshift": None,
+        "box_size_kpc": box_size_kpc,
+        "hubble": None,
+        "omega_m": None,
+        "omega_lambda": None,
+        "is_cutout": False,
+        "coordinates": _attr_str(attrs.get("Coordinates", b"")),
+        "time_code": float(attrs.get("Time", 0.0)),
+        "cycle": int(attrs.get("NumCycles", 0)),
+        "domain_left_code": lo,
+        "domain_right_code": hi,
+        "root_grid_size": [int(v) for v in attrs["RootGridSize"]],
+        "root_grid_ratio": [float(attrs[f"RootGridX{d}"][2]) for d in (1, 2, 3)],
+        "meshblock_size": mb,
+        "num_meshblocks": nblocks,
+        "max_level": int(attrs.get("MaxLevel", 0)),
+        "datasets": [_attr_str(v) for v in attrs["DatasetNames"]],
+        "gas_fields": variables,
+        "code_units": units,
+        "units_error": units_error,
+        "top_groups": [],
+        "header_attrs": sorted(str(k) for k in attrs),
+        "part_types_present": [],
+        "part_counts": {},
+        # Athena++ writes leaf MeshBlocks only, so every cell in the file is a leaf cell.
+        "gas_count": nblocks * mb[0] * mb[1] * mb[2],
+        "dm_count": 0,
+        "stars_count": 0,
+        "bh_count": 0,
+        "total_particles": 0,
+        "star_fields": [],
+        "dm_fields": [],
+        "bh_fields": [],
+        "inspect_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "total_wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
 def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     """
     Fast header-only inspection for HDF5 single files, multi-file shards, `snapdir_*`
@@ -666,6 +741,11 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     lower = path.lower()
     if os.path.isfile(path) and (lower.endswith(".npz") or lower.endswith(".npy")):
         return inspect_npz_or_npy(path, t0)
+    if os.path.isdir(path):
+        path = _latest_athena_dump(path) or path
+    athena = _athena_root_attrs(path)
+    if athena is not None:
+        return inspect_athena_pp(path, athena, t0)
 
     if primary_only and os.path.isfile(path):
         abs_p = os.path.abspath(path)
@@ -1107,11 +1187,31 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
+# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing: O(N^2) time,
+# about 15 s at 10,000 stars and 5 min at 50,000 on one HPC core.
+_NUMPY_KNN_MAX_STARS = 10_000
+
+
+def _knn16_numpy_exact(coords_rel, k_eff):
+    """Exact distance to the k_eff-th nearest other star, by chunked pairwise differences."""
+    import numpy as np
+
+    n = coords_rel.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    rows = max(1, (1 << 22) // max(n, 1))  # bounds each (rows, n, 3) block to ~100 MB
+    for s0 in range(0, n, rows):
+        diff = coords_rel[s0:s0 + rows, None, :] - coords_rel[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        out[s0:s0 + rows] = np.partition(d2, k_eff, axis=1)[:, k_eff]
+    return np.sqrt(np.maximum(out, 0.0))
+
+
 def _compute_adaptive_stellar_hsml(coords_rel):
     """
     Compute adaptive 16-NN stellar smoothing lengths [kpc] clamped to [0.02, 25.0] kpc
-    using scipy.spatial.cKDTree when PartType4 lacks an explicit StellarHsml dataset.
-    Falls back gracefully to exact pairwise / radial-shell scaling if scipy is absent or N < 17.
+    when PartType4 lacks an explicit StellarHsml dataset: scipy.spatial.cKDTree, or the same
+    exact distances from pairwise NumPy when SciPy is absent and N <= _NUMPY_KNN_MAX_STARS.
+    Raises RuntimeError rather than approximating when SciPy is absent for larger N.
     """
     import numpy as np
 
@@ -1121,10 +1221,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
     if n_stars == 1:
         return np.full(1, 0.35, dtype=np.float64)
 
+    coords_rel = np.asarray(coords_rel, dtype=np.float64)
     if n_stars >= 17:
         try:
             from scipy.spatial import cKDTree
-
+        except ImportError:
+            cKDTree = None
+        if cKDTree is not None:
             tree = cKDTree(coords_rel)
             try:
                 dists, _ = tree.query(coords_rel, k=17, workers=-1)
@@ -1132,21 +1235,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
                 # Older SciPy releases use n_jobs instead of workers
                 dists, _ = tree.query(coords_rel, k=17, n_jobs=-1)
             return np.clip(np.asarray(dists[:, -1], dtype=np.float64), 0.02, 25.0)
-        except Exception:
-            pass
 
-    if n_stars <= 512:
-        k_eff = min(n_stars - 1, 16)
-        diff = coords_rel[:, None, :] - coords_rel[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        part = np.partition(d2, k_eff, axis=1)[:, k_eff]
-        return np.clip(np.sqrt(np.maximum(part, 0.0)), 0.02, 25.0)
-
-    # Large-N pure-NumPy fallback when SciPy is unavailable: radial local density estimator
-    r = np.linalg.norm(coords_rel, axis=1)
-    r_med = max(float(np.median(r)), 0.5)
-    h_est = 0.12 * (r_med / max(n_stars ** (1.0 / 3.0), 1.0)) * (1.0 + 3.0 * (r / r_med) ** 1.35)
-    return np.clip(h_est, 0.02, 25.0)
+    if n_stars > _NUMPY_KNN_MAX_STARS:
+        raise RuntimeError(
+            f"{n_stars} stars have no StellarHsml dataset and SciPy is not installed: "
+            "16-NN smoothing lengths need scipy.spatial.cKDTree (pip install scipy)"
+        )
+    return np.clip(_knn16_numpy_exact(coords_rel, min(n_stars - 1, 16)), 0.02, 25.0)
 
 
 def _load_stars_multifile(
@@ -2383,6 +2478,10 @@ def _find_yt_output(path: str) -> Optional[str]:
     amr = _find_amr_output(path)
     if amr:
         return amr
+    if os.path.isdir(path):
+        athena = _latest_athena_dump(path)
+        if athena:
+            return athena
     if path.lower().endswith((".npz", ".npy")):
         return None
     probe = path
@@ -2391,6 +2490,8 @@ def _find_yt_output(path: str) -> Optional[str]:
         if not shards:
             return path
         probe = shards[0]
+    if _athena_root_attrs(probe) is not None:
+        return probe  # Athena++ under any name; the bridge opens it with AthenaPPDataset
     if not probe.lower().endswith((".hdf5", ".h5")):
         return probe
     try:
@@ -2425,10 +2526,182 @@ def _amr_code_type_from_yt_dataset(ds) -> int:
     return YT_GENERIC_CODE_TYPE
 
 
-def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
+# Athena++ (.athdf) ------------------------------------------------------------------------------
+# .athdf files store code units only, no boundary conditions and no thermodynamics. These are
+# taken from `--athena-units FILE`, else `athena_units.json` next to the dump, else (gamma and
+# periodicity only) the single `athinput.*` file in the same directory.
+ATHENA_UNITS_FILE = "athena_units.json"
+ATHENA_UNIT_KEYS = ("length_unit", "mass_unit", "time_unit")
+# Coordinates values Athena++ writes for Cartesian meshes (Minkowski is flat-space GR Cartesian).
+ATHENA_CARTESIAN = ("cartesian", "minkowski")
+
+
+def _athena_root_attrs(path: str) -> Optional[dict]:
+    """Root attributes of an Athena++ .athdf file (any extension), else None."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        import h5py
+
+        try:
+            with _open_h5(path) as f:
+                attrs = dict(f.attrs)
+        except OSError:
+            # Already open in this process (e.g. by yt) with HDF5 file locking on.
+            with h5py.File(path, "r") as f:
+                attrs = dict(f.attrs)
+    except Exception:
+        return None
+    return attrs if ATHENA_ROOT_ATTRS <= set(attrs) else None
+
+
+def _parse_athinput(path: str) -> dict:
+    """`<mesh>` boundary flags and `<hydro>` gamma from an Athena++ athinput file."""
+    block, out = "", {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("<") and line.endswith(">"):
+                block = line[1:-1].strip()
+            elif "=" in line:
+                key, val = (t.strip() for t in line.split("=", 1))
+                out[f"{block}/{key}"] = val
+    res: dict[str, Any] = {}
+    bcs = [(out.get(f"mesh/ix{d}_bc"), out.get(f"mesh/ox{d}_bc")) for d in (1, 2, 3)]
+    if all(ix and ox for ix, ox in bcs):
+        res["periodicity"] = [ix == "periodic" and ox == "periodic" for ix, ox in bcs]
+    for key in ("gamma", "iso_sound_speed"):
+        if f"hydro/{key}" in out:
+            res[key] = float(out[f"hydro/{key}"])
+    return res
+
+
+def _athena_unit(value) -> tuple[float, str]:
+    """`[1.0, "kpc"]` or `"1 kpc"` -> (1.0, "kpc")."""
+    if isinstance(value, str):
+        num, _, unit = value.strip().partition(" ")
+        value = (num, unit.strip())
+    try:
+        num, unit = value
+        num = float(num)
+    except (TypeError, ValueError):
+        raise ValueError(f"Athena++ unit must be [number, unit name], got {value!r}") from None
+    if not (math.isfinite(num) and num > 0.0) or not unit:
+        raise ValueError(f"Athena++ unit must be a positive number and a unit name, got {value!r}")
+    return num, str(unit)
+
+
+def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
+    """Units, mu, gamma and periodicity for an Athena++ dump, with where each came from."""
+    folder = os.path.dirname(os.path.abspath(path))
+    opts: dict[str, Any] = {}
+    src: dict[str, str] = {}
+    inputs = sorted(n for n in os.listdir(folder) if n.startswith("athinput"))
+    if len(inputs) == 1:
+        for k, v in _parse_athinput(os.path.join(folder, inputs[0])).items():
+            opts[k], src[k] = v, inputs[0]
+    side = units_file or os.path.join(folder, ATHENA_UNITS_FILE)
+    if units_file or os.path.isfile(side):
+        with open(side, encoding="utf-8") as fh:
+            user = json.load(fh)
+        unknown = set(user) - {*ATHENA_UNIT_KEYS, "mu", "gamma", "iso_sound_speed", "periodicity"}
+        if unknown:
+            raise ValueError(f"{side}: unknown keys {sorted(unknown)}")
+        for k, v in user.items():
+            opts[k], src[k] = v, os.path.basename(side)
+    missing = [k for k in ATHENA_UNIT_KEYS if k not in opts]
+    if missing:
+        raise ValueError(
+            f"{os.path.basename(path)} is an Athena++ dump in code units and no {', '.join(missing)} "
+            f"was given. Write {ATHENA_UNITS_FILE} next to it (or pass --athena-units FILE), e.g. "
+            '{"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], "time_unit": [1, "Myr"]} '
+            "(optional: mu, gamma, iso_sound_speed, periodicity)"
+        )
+    out = {
+        "units_override": {k: _athena_unit(opts[k]) for k in ATHENA_UNIT_KEYS},
+        "parameters": {},
+        "sources": src,
+    }
+    per = opts.get("periodicity")
+    if per is None:
+        per, src["periodicity"] = [False, False, False], "default (not periodic)"
+    # Strict bools: bool("false") is True, so a quoted value would silently wrap the box.
+    if not (isinstance(per, (list, tuple)) and len(per) == 3 and all(isinstance(p, bool) for p in per)):
+        raise ValueError(f"periodicity needs 3 booleans, got {per!r}")
+    out["parameters"]["periodicity"] = tuple(per)
+    for k in ("mu", "gamma", "iso_sound_speed"):
+        if k in opts:
+            val = float(opts[k])
+            if not (math.isfinite(val) and val > 0.0):
+                raise ValueError(f"Athena++ {k} must be positive, got {opts[k]!r}")
+            out["parameters"][k] = val
+    return out
+
+
+def _latest_athena_dump(folder: str) -> Optional[str]:
+    """Latest Athena++ dump (by Time, then NumCycles) among the .athdf files of a directory."""
+    best = None
+    for name in os.listdir(folder):
+        if not name.lower().endswith(".athdf"):
+            continue
+        p = os.path.join(folder, name)
+        attrs = _athena_root_attrs(p)
+        if attrs is not None:
+            key = (float(attrs.get("Time", 0.0)), int(attrs.get("NumCycles", 0)), name)
+            best = max(best, (key, p)) if best else (key, p)
+    return best[1] if best else None
+
+
+def _load_athena_pp(path: str, attrs: dict, units_file: Optional[str]):
+    """Open an Athena++ dump with explicit units; return (ds, notes for unit_warnings)."""
+    coords = _attr_str(attrs.get("Coordinates", b"")).lower()
+    if coords not in ATHENA_CARTESIAN:
+        raise ValueError(
+            f"{os.path.basename(path)} uses Athena++ {coords or 'unknown'} coordinates; "
+            "only cartesian and minkowski meshes are supported"
+        )
+    opts = _athena_options(path, units_file)
+    from yt.frontends.athena_pp.api import AthenaPPDataset
+
+    # Built directly, not through yt.load, so upper-case or renamed files open too (yt only
+    # recognises a lower-case .athdf suffix). yt's default "gaussian" magnetic normalisation is
+    # right here: Athena++ uses mu_0 = 1 with P* = P + B^2/2 (Stone et al. 2020, ApJS 249, 4,
+    # Sec. 3.1), so B_G = sqrt(4 pi P_unit) B_code.
+    ds = AthenaPPDataset(path, units_override=opts["units_override"], parameters=opts["parameters"])
+    src = opts["sources"]
+    iso = opts["parameters"].get("iso_sound_speed")
+    iso_note = []
+    if iso is not None and ("gas", "temperature") not in ds.derived_field_list:
+        # Isothermal EOS P = rho c_s^2 (no pressure in the dump), so T = mu m_H c_s^2 / k_B.
+        from yt.units import kboltz, mh
+
+        t_iso = (ds.mu * mh * ds.quan(iso, "code_velocity") ** 2 / kboltz).to("K")
+        ds.add_field(
+            ("gas", "temperature"),
+            function=lambda field, data: data["index", "ones"] * t_iso,
+            sampling_type="cell",
+            units="K",
+            force_override=True,
+        )
+        iso_note = [f"Athena++ isothermal: c_s {iso:g} code units ({src['iso_sound_speed']}), T {float(t_iso):.4g} K"]
+    units = ", ".join(f"{k.split('_')[0]} {v[0]:g} {v[1]}" for k, v in opts["units_override"].items())
+    per = "".join(ax for ax, p in zip("xyz", ds.periodicity) if p) or "none"
+    notes = [
+        f"Athena++ code units: {units} ({src['length_unit']})",
+        f"Athena++ periodic axes: {per} ({src['periodicity']})",
+        f"Athena++ mu {float(ds.mu):.4g} ({src.get('mu', 'yt default')}), "
+        f"gamma {float(ds.gamma):.4g} ({src.get('gamma', 'yt default')})",
+    ] + iso_note
+    return ds, notes
+
+
+def load_amr_via_yt(
+    path: str, athena_units: Optional[str] = None, **kwargs
+) -> tuple[dict, dict, None, dict]:
     """Open any 3D Cartesian output yt reads and return its gas as CGS1.
 
     Grid and AMR codes give their leaf cells; particle codes give their SPH gas particles.
+    Athena++ dumps need explicit units (`_athena_options`).
     """
     try:
         import yt
@@ -2440,8 +2713,16 @@ def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
     from yt.utilities.exceptions import YTAmbiguousDataType, YTUnidentifiedDataType
 
     yt.set_log_level(40)
+    athena = _athena_root_attrs(path)
+    notes: list[str] = []
     try:
-        ds = yt.load(path)
+        if athena is not None:
+            ds, notes = _load_athena_pp(path, athena, athena_units)
+        else:
+            ds = yt.load(path)
+            if str(getattr(ds, "dataset_type", "")).startswith("athena_pp"):
+                # Root attributes unreadable, so yt would load it in its cgs default units.
+                raise ValueError(f"cannot read the Athena++ root attributes of {path}; refusing cgs code units")
     except YTUnidentifiedDataType as exc:
         raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
     except YTAmbiguousDataType as exc:
@@ -2472,6 +2753,7 @@ def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
         ds, _amr_code_type_from_yt_dataset(ds), ptype=ptype, **kwargs
     )
     stats["reader"] = reader
+    stats["unit_warnings"] = notes + stats.get("unit_warnings", [])
     return meta, arrays, stars, stats
 
 
@@ -2550,6 +2832,14 @@ def amr_cells_from_yt(
         raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
+    # Cell-centred B in uG. shortcut: only Athena++ (code_type 5) is checked against a known field
+    # (scripts/tests/test_athena_pp_bridge.py); add other yt frontends with their own B test.
+    bfield = code_type == 5 and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
+    if bfield:
+        for ax in "xyz":
+            specs[f"magnetic_field_{ax}"] = ("uG", None)
+            names[f"magnetic_field_{ax}"] = ("gas", f"magnetic_field_{ax}")
+            present.add(f"magnetic_field_{ax}")
     parts: dict[str, list] = {k: [] for k in specs}
     seen = 0
     for chunk in region.chunks([], "io"):
@@ -2568,6 +2858,7 @@ def amr_cells_from_yt(
     coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
     vels = np.stack([cols[f"velocity_{ax}"] for ax in "xyz"], axis=1)
     nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+    n_tclip = int(np.count_nonzero((cols["temperature"] < 10.0) | (cols["temperature"] > 1e10)))
     temp_k = np.clip(cols["temperature"], 10.0, 1e10)
     z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
     if ptype is None:
@@ -2600,6 +2891,9 @@ def amr_cells_from_yt(
         "mass_msun": f4(masses_msun),
         "x_hi": f4(np.zeros(n)),
     }
+    if bfield:
+        for ax in "xyz":
+            arrays[f"b{ax}_ug"] = f4(cols[f"magnetic_field_{ax}"])
     meta = {
         "num_cells": n,
         "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
@@ -2620,11 +2914,13 @@ def amr_cells_from_yt(
         "cropped_by_radius": bool(radius_kpc),
         "strided_by_budget": step > 1,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "periodicity": [bool(p) for p in per],
         # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
         "unit_warnings": [
             f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
             for k, d in defaulted
-        ],
+        ]
+        + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else []),
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
@@ -2840,6 +3136,13 @@ def main() -> int:
         help="Emit CGS_STREAM_STATS JSON telemetry line to stderr",
     )
     parser.add_argument(
+        "--athena-units",
+        type=str,
+        default=None,
+        help=f"JSON file with Athena++ length_unit, mass_unit, time_unit (and mu, gamma, periodicity); "
+        f"default: {ATHENA_UNITS_FILE} next to the dump",
+    )
+    parser.add_argument(
         "--unix-socket",
         type=str,
         default=None,
@@ -2911,6 +3214,7 @@ def main() -> int:
         if amr_target:
             meta, arrays, stars, stats = load_amr_via_yt(
                 amr_target,
+                athena_units=args.athena_units,
                 max_cells=args.max_cells,
                 bbox=bbox,
                 center_kpc=center_kpc,
