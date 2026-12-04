@@ -1,0 +1,469 @@
+{
+ "source_label": "native-tng50-472 (CGM / TNG50-1)",
+ "field": "nH",
+ "refinement_mode": "simulation_driven",
+ "cache_hit": false,
+ "domain_center_kpc": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "domain_half_size_kpc": 160.0,
+ "target_kpc": [
+  10.0,
+  -30.0,
+  10.0
+ ],
+ "target_source": "hotspot",
+ "loaded_cells": 24000,
+ "source_shard_count": 0,
+ "steps": [
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 160.0,
+   "regime": "galaxy_halo_cgm",
+   "target_lod_depth": 1,
+   "finest_selected_depth": 1,
+   "target_brick_depth": 1,
+   "target_voxel_size_kpc": 10.0,
+   "frustum_visible_nodes": 2462,
+   "frustum_culled_nodes": 31,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 0,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 209952,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 0.21547414627068306,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 0.14272113919119547,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 9,
+   "view_radius_kpc": 326.35661778997013,
+   "loaded_cells_in_view": 24000,
+   "mean_cell_spacing_kpc": 18.238322023050692,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  },
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 110.37837291689719,
+   "regime": "galaxy_halo_cgm",
+   "target_lod_depth": 1,
+   "finest_selected_depth": 1,
+   "target_brick_depth": 1,
+   "target_voxel_size_kpc": 10.0,
+   "frustum_visible_nodes": 2247,
+   "frustum_culled_nodes": 246,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 0,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 209952,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 0.6281651392458264,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 0.5093199616792707,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 9,
+   "view_radius_kpc": 225.14195288949128,
+   "loaded_cells_in_view": 24000,
+   "mean_cell_spacing_kpc": 12.581976935242174,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  },
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 76.14615754863513,
+   "regime": "galaxy_halo_cgm",
+   "target_lod_depth": 2,
+   "finest_selected_depth": 2,
+   "target_brick_depth": 2,
+   "target_voxel_size_kpc": 5.0,
+   "frustum_visible_nodes": 1785,
+   "frustum_culled_nodes": 708,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 54,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 1469664,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 1.7869891433630256,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 1.1533993866420802,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1745,
+     "depth": 2,
+     "tier": "fine_target",
+     "morton_key": 144115188075855914,
+     "center_kpc": [
+      40.0,
+      -40.0,
+      40.0
+     ],
+     "half_size_kpc": 40.0,
+     "voxel_size_kpc": 5.0,
+     "priority_score": 0.3191451084575042,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 4.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 63,
+   "view_radius_kpc": 155.31751522046727,
+   "loaded_cells_in_view": 23178,
+   "mean_cell_spacing_kpc": 8.781283215396773,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  },
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 52.53055608807535,
+   "regime": "galaxy_halo_cgm",
+   "target_lod_depth": 2,
+   "finest_selected_depth": 2,
+   "target_brick_depth": 2,
+   "target_voxel_size_kpc": 5.0,
+   "frustum_visible_nodes": 1292,
+   "frustum_culled_nodes": 1201,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 34,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 1003104,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 2.5842597750272716,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 3.0575451407687613,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1745,
+     "depth": 2,
+     "tier": "fine_target",
+     "morton_key": 144115188075855914,
+     "center_kpc": [
+      40.0,
+      -40.0,
+      40.0
+     ],
+     "half_size_kpc": 40.0,
+     "voxel_size_kpc": 5.0,
+     "priority_score": 1.1699669730056164,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 4.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 43,
+   "view_radius_kpc": 107.14809134706621,
+   "loaded_cells_in_view": 17044,
+   "mean_cell_spacing_kpc": 6.711559847624998,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  },
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 36.23898318388478,
+   "regime": "galaxy_disk_core",
+   "target_lod_depth": 3,
+   "finest_selected_depth": 3,
+   "target_brick_depth": 3,
+   "target_voxel_size_kpc": 2.5,
+   "frustum_visible_nodes": 959,
+   "frustum_culled_nodes": 1534,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 84,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 2169504,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 3.540856293010068,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 4.092604387621343,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1764,
+     "depth": 3,
+     "tier": "fine_target",
+     "morton_key": 216172782113784146,
+     "center_kpc": [
+      20.0,
+      -20.0,
+      20.0
+     ],
+     "half_size_kpc": 20.0,
+     "voxel_size_kpc": 2.5,
+     "priority_score": 0.606704107897441,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 2.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 93,
+   "view_radius_kpc": 73.91769990025149,
+   "loaded_cells_in_view": 11108,
+   "mean_cell_spacing_kpc": 5.340304536961085,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  },
+  {
+   "target_kpc": [
+    10.0,
+    -30.0,
+    10.0
+   ],
+   "zoom_scale_kpc": 25.0,
+   "regime": "galaxy_disk_core",
+   "target_lod_depth": 4,
+   "finest_selected_depth": 4,
+   "target_brick_depth": 4,
+   "target_voxel_size_kpc": 1.25,
+   "frustum_visible_nodes": 778,
+   "frustum_culled_nodes": 1715,
+   "progressive_coarse_count": 9,
+   "fine_target_count": 159,
+   "vram_budget_bytes": 268435456,
+   "resident_vram_bytes": 3919104,
+   "evicted_count": 0,
+   "selected": [
+    {
+     "node_id": 0,
+     "depth": 0,
+     "tier": "coarse_fallback",
+     "morton_key": 0,
+     "center_kpc": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "half_size_kpc": 160.0,
+     "voxel_size_kpc": 20.0,
+     "priority_score": 4.70470637538185,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 16.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1654,
+     "depth": 1,
+     "tier": "coarse_fallback",
+     "morton_key": 72057594037927941,
+     "center_kpc": [
+      80.0,
+      -80.0,
+      80.0
+     ],
+     "half_size_kpc": 80.0,
+     "voxel_size_kpc": 10.0,
+     "priority_score": 4.150320981473997,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 8.0,
+     "vram_bytes": 23328
+    },
+    {
+     "node_id": 1765,
+     "depth": 4,
+     "tier": "fine_target",
+     "morton_key": 288230376151714448,
+     "center_kpc": [
+      10.0,
+      -30.0,
+      10.0
+     ],
+     "half_size_kpc": 10.0,
+     "voxel_size_kpc": 1.25,
+     "priority_score": 0.2864161613055548,
+     "intersects_sightline": false,
+     "beer_lambert_step_scale": 1.0,
+     "vram_bytes": 23328
+    }
+   ],
+   "selected_count": 168,
+   "view_radius_kpc": 50.99322152968283,
+   "loaded_cells_in_view": 7192,
+   "mean_cell_spacing_kpc": 4.258520672906085,
+   "sample_too_sparse": true,
+   "shards": null,
+   "crop_request": null
+  }
+ ],
+ "elapsed_ms": 0
+}
