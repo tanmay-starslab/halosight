@@ -1740,7 +1740,7 @@ void main() {
     let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
       `\ngrid ${nCube}^3  GPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
-    if (t && HZ?.state === "loading") t += "\nnative detail …"; else if (t && HZ?.state === "shown" && HZ.cur) t += `\nnative detail ${HZ.cur.n}^3`;
+    if (t && HZ?.state === "loading") t += "\nnative detail …"; else if (t && HZ?.state === "shown" && HZ.cur) t += `\nnative detail ${HZ.cur.n}^3 ${HZ.cur.deposition}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
     if ((species || mode === "emission") && (!wanted || wanted === species)) {
@@ -2488,14 +2488,17 @@ void main() {
     const same = HZ.cur && HZ.cur.half === req.half_kpc && HZ.cur.center.every((c, k) => c === req.center_kpc[k]);
     const old = HZ.tex; HZ.tex = tex; U.uDet.value = tex; old?.dispose();
     U.uDetC.value.set(...req.center_kpc); U.uDetH.value = req.half_kpc; U.uDetN.value = n; U.uDetW.value = req.weight ? 1 : 0;
-    HZ.cur = {center: req.center_kpc, half: req.half_kpc, n, field: req.field, weight: req.weight};
+    HZ.cur = {center: req.center_kpc, half: req.half_kpc, n, field: req.field, weight: req.weight, deposition: req.deposition};
     if (same) render();                          /* 64 -> 128 upgrade: same box and physics, no fade */
     else { U.uDetHave.value = 0; hzFade(1); }   /* a new region fades in over the hosted levels */
   }
   async function hzFetch(req, nTarget) {
     HZ.abort?.abort(); const ac = new AbortController(); HZ.abort = ac;
-    for (const n of [...new Set([Math.min(64, nTarget), nTarget])]) {
-      const body = {...req, n, budget_ms: n <= 64 ? 8000 : 30000}, key = JSON.stringify(body);
+    /* ladder: centre-sampled 64^3 and target n first (well under a second), then the exact kernel integral at the target n,
+       which replaces it in place (same box, same totals); an exact build over budget just leaves the fast one */
+    const steps = [...new Set([Math.min(64, nTarget), nTarget])].map(n => [n, "fast"]).concat([[nTarget, "exact"]]);
+    for (const [n, deposition] of steps) {
+      const body = {...req, n, deposition, budget_ms: deposition === "fast" ? 8000 : 60000}, key = JSON.stringify(body);
       let buf = HZ.lru.get(key);
       if (!buf) {
         HZ.state = "loading"; lodStatus();
@@ -2503,10 +2506,10 @@ void main() {
           const t0 = performance.now();
           const r = await fetch(`/api/hybrid-zoom/${hzDataset()}/brick`, {method: "POST", signal: ac.signal,
             headers: {"Content-Type": "application/json", Accept: "application/octet-stream"}, body: JSON.stringify(body)});
-          if (!r.ok) { if (!ac.signal.aborted) { HZ.state = HZ.cur ? "shown" : ""; HZ.want = ""; lodStatus(); } return; }
+          if (!r.ok) { if (!ac.signal.aborted) { HZ.state = HZ.cur ? "shown" : ""; if (!HZ.cur) HZ.want = ""; lodStatus(); } return; }
           buf = await r.arrayBuffer();
           if (buf.byteLength !== 2 * n * n * n) throw new Error("hybrid zoom: bad brick size");
-          HZ.last = {n, ms: Math.round(performance.now() - t0), serverMs: +r.headers.get("x-cgs-elapsed-ms"), fetchMs: +r.headers.get("x-cgs-fetch-ms"),
+          HZ.last = {n, deposition, ms: Math.round(performance.now() - t0), serverMs: +r.headers.get("x-cgs-elapsed-ms"), fetchMs: +r.headers.get("x-cgs-fetch-ms"),
             cells: +r.headers.get("x-cgs-cells"), bytesRead: +r.headers.get("x-cgs-bytes-read")};
           HZ.lru.set(key, buf);
         } catch { if (!ac.signal.aborted) { HZ.state = HZ.cur ? "shown" : ""; HZ.want = ""; lodStatus(); } return; }
@@ -2528,7 +2531,7 @@ void main() {
     const req = {field: species, weight, center_kpc: plan.center, half_kpc: plan.half};
     const want = JSON.stringify({...req, n: plan.n});
     if (want === HZ.want) return;
-    if (HZ.cur && !needsRebuild(HZ.cur, plan) && HZ.cur.field === req.field && HZ.cur.weight === req.weight && HZ.cur.n >= plan.n) return;
+    if (HZ.cur && !needsRebuild(HZ.cur, plan) && HZ.cur.field === req.field && HZ.cur.weight === req.weight && HZ.cur.n >= plan.n && !HZ.abort) return;
     HZ.want = want; hzFetch(req, plan.n);
   }
 

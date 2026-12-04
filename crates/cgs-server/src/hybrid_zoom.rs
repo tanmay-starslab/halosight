@@ -51,7 +51,13 @@ fn packs() -> &'static Mutex<HashMap<String, Arc<Pack>>> {
 }
 fn record_cache() -> &'static RecordCache {
     static C: OnceLock<RecordCache> = OnceLock::new();
-    C.get_or_init(|| RwLock::new(LruTtlCache::new(65_536, 256 << 20, Duration::from_secs(900))))
+    C.get_or_init(|| {
+        RwLock::new(LruTtlCache::new(
+            65_536,
+            256 << 20,
+            Duration::from_secs(900),
+        ))
+    })
 }
 fn brick_cache() -> &'static BrickCache {
     static C: OnceLock<BrickCache> = OnceLock::new();
@@ -71,8 +77,15 @@ fn http() -> &'static reqwest::Client {
 pub fn env_key(dataset: &str) -> Option<String> {
     let ok = !dataset.is_empty()
         && dataset.len() <= 64
-        && dataset.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    ok.then(|| format!("CGS_HYBRID_ZOOM_SRC_{}", dataset.to_ascii_uppercase().replace('-', "_")))
+        && dataset
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| {
+        format!(
+            "CGS_HYBRID_ZOOM_SRC_{}",
+            dataset.to_ascii_uppercase().replace('-', "_")
+        )
+    })
 }
 
 pub fn source_from(value: &str) -> Result<RangeSource, String> {
@@ -91,7 +104,11 @@ async fn fetch_whole(src: &RangeSource, name: &str) -> Result<Vec<u8>, String> {
     match src {
         RangeSource::File(d) => std::fs::read(d.join(name)).map_err(|e| format!("{name}: {e}")),
         RangeSource::Http(base) => {
-            let r = http().get(format!("{base}/{name}")).send().await.map_err(|e| e.to_string())?;
+            let r = http()
+                .get(format!("{base}/{name}"))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
             if !r.status().is_success() {
                 return Err(format!("{name}: HTTP {}", r.status()));
             }
@@ -120,8 +137,13 @@ pub async fn fetch_range(src: &RangeSource, a: u64, b: u64) -> Result<Vec<u8>, S
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            if r.status() != StatusCode::PARTIAL_CONTENT || !cr.starts_with(&format!("bytes {}-{}/", a, b - 1)) {
-                return Err(format!("range request not honoured (status {}, content-range {cr:?})", r.status()));
+            if r.status() != StatusCode::PARTIAL_CONTENT
+                || !cr.starts_with(&format!("bytes {}-{}/", a, b - 1))
+            {
+                return Err(format!(
+                    "range request not honoured (status {}, content-range {cr:?})",
+                    r.status()
+                ));
             }
             let body = r.bytes().await.map_err(|e| e.to_string())?;
             if body.len() as u64 != b - a {
@@ -144,17 +166,28 @@ pub async fn load_pack(dataset: &str) -> Result<Option<Arc<Pack>>, String> {
     };
     let src = source_from(&value)?;
     let meta_bytes = fetch_whole(&src, "pack.json").await?;
-    let meta: PackMeta = serde_json::from_slice(&meta_bytes).map_err(|e| format!("pack.json: {e}"))?;
+    let meta: PackMeta =
+        serde_json::from_slice(&meta_bytes).map_err(|e| format!("pack.json: {e}"))?;
     if meta.schema != "cgs-native-pack/1" {
         return Err(format!("unsupported pack schema {:?}", meta.schema));
     }
-    let meta_json: serde_json::Value = serde_json::from_slice(&meta_bytes).map_err(|e| e.to_string())?;
-    let dir = BrickDirectory::from_bytes(&fetch_whole(&src, "gas.cgs-idx").await?).map_err(|e| e.to_string())?;
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&meta_bytes).map_err(|e| e.to_string())?;
+    let dir = BrickDirectory::from_bytes(&fetch_whole(&src, "gas.cgs-idx").await?)
+        .map_err(|e| e.to_string())?;
     if dir.total_cells != meta.n_cells {
         return Err("gas.cgs-idx and pack.json disagree on the cell count".into());
     }
-    let p = Arc::new(Pack { meta, meta_json, dir, src });
-    packs().lock().unwrap().insert(dataset.to_string(), p.clone());
+    let p = Arc::new(Pack {
+        meta,
+        meta_json,
+        dir,
+        src,
+    });
+    packs()
+        .lock()
+        .unwrap()
+        .insert(dataset.to_string(), p.clone());
     Ok(Some(p))
 }
 
@@ -185,7 +218,11 @@ pub async fn region_records(
             }
         }
     }
-    let missing: Vec<usize> = hits.iter().copied().filter(|i| !have.contains_key(i)).collect();
+    let missing: Vec<usize> = hits
+        .iter()
+        .copied()
+        .filter(|i| !have.contains_key(i))
+        .collect();
     let span = |i: usize| {
         let b = &pack.dir.bricks[i];
         let a = b.cell_offset * RECORD_BYTES as u64;
@@ -193,7 +230,9 @@ pub async fn region_records(
     };
     let total: u64 = missing.iter().map(|&i| span(i).1 - span(i).0).sum();
     if total > MAX_REGION_BYTES {
-        return Err(format!("region needs {total} bytes, above the {MAX_REGION_BYTES} cap"));
+        return Err(format!(
+            "region needs {total} bytes, above the {MAX_REGION_BYTES} cap"
+        ));
     }
     // merge missing bricks (Morton order -> mostly contiguous) into few range reads
     let mut groups: Vec<(u64, u64, Vec<usize>)> = Vec::new();
@@ -239,7 +278,14 @@ pub async fn meta_handler(Path(dataset): Path<String>) -> Response {
                 .dir
                 .bricks
                 .iter()
-                .map(|b| [b.bbox_min[0], b.bbox_min[1], b.bbox_min[2], b.bbox_max[0], b.bbox_max[1], b.bbox_max[2]])
+                .map(|b| [
+                    b.bbox_min[0],
+                    b.bbox_min[1],
+                    b.bbox_min[2],
+                    b.bbox_max[0],
+                    b.bbox_max[1],
+                    b.bbox_max[2]
+                ])
                 .collect::<Vec<_>>());
             v["source_kind"] = serde_json::json!(match p.src {
                 RangeSource::File(_) => "file",
@@ -247,7 +293,10 @@ pub async fn meta_handler(Path(dataset): Path<String>) -> Response {
             });
             Json(v).into_response()
         }
-        Ok(None) => err(StatusCode::NOT_FOUND, "no hybrid-zoom source configured for this dataset"),
+        Ok(None) => err(
+            StatusCode::NOT_FOUND,
+            "no hybrid-zoom source configured for this dataset",
+        ),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -279,11 +328,21 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
     let req = body.req;
     if !(req.n.is_power_of_two() && (8..=256).contains(&req.n))
         || !(req.half_kpc.is_finite() && req.half_kpc > 0.0 && req.half_kpc <= 100.0)
-        || req.center_kpc.iter().any(|c| !c.is_finite() || c.abs() > 1000.0)
+        || req
+            .center_kpc
+            .iter()
+            .any(|c| !c.is_finite() || c.abs() > 1000.0)
     {
-        return err(StatusCode::BAD_REQUEST, "n must be a power of two in [8, 256], half_kpc in (0, 100]");
+        return err(
+            StatusCode::BAD_REQUEST,
+            "n must be a power of two in [8, 256], half_kpc in (0, 100]",
+        );
     }
-    let budget = Duration::from_millis(body.budget_ms.unwrap_or(DEFAULT_BUDGET_MS).clamp(100, MAX_BUDGET_MS));
+    let budget = Duration::from_millis(
+        body.budget_ms
+            .unwrap_or(DEFAULT_BUDGET_MS)
+            .clamp(100, MAX_BUDGET_MS),
+    );
     let key = format!(
         "{dataset}|{}|{}|{:?}|{}|{}",
         req.field,
@@ -300,10 +359,11 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
         (v, 0, 0, 0.0)
     } else {
         let tf = Instant::now();
-        let (bytes, read, ranges) = match region_records(&dataset, &pack, req.center_kpc, req.half_kpc).await {
-            Ok(r) => r,
-            Err(e) => return err(StatusCode::BAD_GATEWAY, e),
-        };
+        let (bytes, read, ranges) =
+            match region_records(&dataset, &pack, req.center_kpc, req.half_kpc).await {
+                Ok(r) => r,
+                Err(e) => return err(StatusCode::BAD_GATEWAY, e),
+            };
         let fetch_ms = tf.elapsed().as_secs_f64() * 1e3;
         let cancel = Arc::new(AtomicBool::new(false));
         let _guard = CancelOnDrop(cancel.clone());
@@ -318,13 +378,21 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
         match job.await {
             Ok(Ok(b)) => {
                 let v = Arc::new((b.rg, b.cells, read));
-                brick_cache().write().unwrap().insert(key, v.clone(), v.0.len());
+                brick_cache()
+                    .write()
+                    .unwrap()
+                    .insert(key, v.clone(), v.0.len());
                 (v, read, ranges, fetch_ms)
             }
             Ok(Err(BuildError::BadRequest(m))) => return err(StatusCode::BAD_REQUEST, m),
-            Ok(Err(BuildError::Budget)) => return err(StatusCode::GATEWAY_TIMEOUT, "time budget exceeded"),
+            Ok(Err(BuildError::Budget)) => {
+                return err(StatusCode::GATEWAY_TIMEOUT, "time budget exceeded")
+            }
             Ok(Err(BuildError::Cancelled)) => {
-                return err(StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT), "cancelled")
+                return err(
+                    StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+                    "cancelled",
+                )
             }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
@@ -338,13 +406,22 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
     };
     put("content-type", "application/octet-stream".into());
     put("x-cgs-n", req.n.to_string());
-    put("x-cgs-center", format!("{},{},{}", req.center_kpc[0], req.center_kpc[1], req.center_kpc[2]));
+    put(
+        "x-cgs-center",
+        format!(
+            "{},{},{}",
+            req.center_kpc[0], req.center_kpc[1], req.center_kpc[2]
+        ),
+    );
     put("x-cgs-half", req.half_kpc.to_string());
     put("x-cgs-cells", built.1.to_string());
     put("x-cgs-bytes-read", read.to_string());
     put("x-cgs-ranges", ranges.to_string());
     put("x-cgs-fetch-ms", format!("{fetch_ms:.1}"));
-    put("x-cgs-elapsed-ms", format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3));
+    put(
+        "x-cgs-elapsed-ms",
+        format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+    );
     put("x-cgs-deposition", "exact_cubic".into());
     put("access-control-expose-headers", "x-cgs-n,x-cgs-center,x-cgs-half,x-cgs-cells,x-cgs-bytes-read,x-cgs-ranges,x-cgs-fetch-ms,x-cgs-elapsed-ms,x-cgs-deposition".into());
     resp
@@ -356,12 +433,16 @@ mod tests {
     use axum::routing::get;
 
     fn fixture_dir() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cgs-core/tests/data/native_pack")
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../cgs-core/tests/data/native_pack")
     }
 
     #[test]
     fn dataset_names_are_sanitised() {
-        assert_eq!(env_key("tng50-488530").as_deref(), Some("CGS_HYBRID_ZOOM_SRC_TNG50_488530"));
+        assert_eq!(
+            env_key("tng50-488530").as_deref(),
+            Some("CGS_HYBRID_ZOOM_SRC_TNG50_488530")
+        );
         assert!(env_key("../etc").is_none());
         assert!(env_key("a b").is_none());
         assert!(env_key("").is_none());
@@ -384,27 +465,38 @@ mod tests {
                 get(move |headers: axum::http::HeaderMap| {
                     let data = d2.clone();
                     async move {
-                        let r = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let r = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
                         let (a, b) = r.trim_start_matches("bytes=").split_once('-').unwrap();
                         let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
                         let mut resp = Response::new(Body::from(data[a..=b].to_vec()));
                         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                         resp.headers_mut().insert(
                             header::CONTENT_RANGE,
-                            HeaderValue::from_str(&format!("bytes {a}-{b}/{}", data.len())).unwrap(),
+                            HeaderValue::from_str(&format!("bytes {a}-{b}/{}", data.len()))
+                                .unwrap(),
                         );
                         resp
                     }
                 }),
             )
-            .route("/datasets/tanmay-starslab/bad/gas.cgsn", get(|| async { "whole file" }));
+            .route(
+                "/datasets/tanmay-starslab/bad/gas.cgsn",
+                get(|| async { "whole file" }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http_src = RangeSource::Http(format!("http://{addr}/datasets/tanmay-starslab/t"));
         let file_src = RangeSource::File(fixture_dir());
         for (a, b) in [(0u64, 56u64), (560, 5600), (55_944, 56_000)] {
-            assert_eq!(fetch_range(&http_src, a, b).await.unwrap(), fetch_range(&file_src, a, b).await.unwrap());
+            assert_eq!(
+                fetch_range(&http_src, a, b).await.unwrap(),
+                fetch_range(&file_src, a, b).await.unwrap()
+            );
         }
         let bad = RangeSource::Http(format!("http://{addr}/datasets/tanmay-starslab/bad"));
         assert!(fetch_range(&bad, 0, 56).await.is_err());
@@ -420,15 +512,21 @@ mod tests {
                 center_kpc: [60.0, -30.0, 10.0],
                 half_kpc: 4.0,
                 n,
+                deposition: None,
             },
             budget_ms: Some(30_000),
         };
         let r = brick_handler(Path("fixture-t".into()), Json(ok(16, "T"))).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()["x-cgs-n"], "16");
-        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(body.len(), 2 * 16 * 16 * 16);
-        assert!(body.iter().step_by(2).any(|q| *q > 0), "clump should deposit something");
+        assert!(
+            body.iter().step_by(2).any(|q| *q > 0),
+            "clump should deposit something"
+        );
         let r = brick_handler(Path("fixture-t".into()), Json(ok(12, "T"))).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = brick_handler(Path("fixture-t".into()), Json(ok(16, "vx"))).await;
