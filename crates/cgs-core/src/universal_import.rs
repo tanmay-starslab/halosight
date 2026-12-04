@@ -4040,7 +4040,8 @@ pub fn convert_to_gas_snapshot(
         }
     }
 
-    // Every value the importer changed is reported; nothing is altered silently.
+    // Dropped gas cells and every n_H, T and Z clamp or replacement are reported. Not yet counted:
+    // non-finite velocities and B (set to 0), non-positive mass/hsml (estimated), star positions.
     let n_total = n;
     let n = x_kpc.len();
     if n == 0 {

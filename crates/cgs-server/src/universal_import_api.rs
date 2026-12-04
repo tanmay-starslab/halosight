@@ -40,9 +40,11 @@ const MAX_IMPORT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// `ui/src/components/UniversalImporterModal.ts`.
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
-/// Request body ceiling for `/api/import/inspect` and `/api/import/load`: a base64 upload of
-/// `MAX_UPLOAD_BYTES` (4/3 expansion) plus 1 MiB for the JSON mapping and units.
-pub const MAX_IMPORT_BODY_BYTES: usize = MAX_UPLOAD_BYTES / 3 * 4 + 1024 * 1024;
+/// Request body ceiling for `/api/import/inspect` and `/api/import/load`: an upload of
+/// `MAX_UPLOAD_BYTES` after encoding, plus 1 MiB for the JSON mapping and units. Text uploads
+/// travel as a JSON string, where every tab, newline, quote and backslash doubles (a TSV of short
+/// numbers grows ~1.5x), so the allowance is 2x rather than the 4/3 base64 needs.
+pub const MAX_IMPORT_BODY_BYTES: usize = 2 * MAX_UPLOAD_BYTES + 1024 * 1024;
 
 /// Inspect and load each parse up to 128 MiB and run a full conversion; two at a time at most.
 /// The permit is held inside the blocking task, so an aborted request keeps its slot until the
@@ -1117,6 +1119,11 @@ mod tests {
         assert!(super::check_upload_size(super::MAX_UPLOAD_BYTES).is_ok());
         let err = super::check_upload_size(super::MAX_UPLOAD_BYTES + 1).unwrap_err();
         assert!(err.to_string().contains("Enter the file path instead"));
+        // A TSV at the upload cap must still fit the body limit once JSON-escaped (~1.5x).
+        let tsv = "1\t2\t3\n".repeat(super::MAX_UPLOAD_BYTES / 6);
+        let body = serde_json::json!({ "filename": "t.tsv", "content_text": tsv }).to_string();
+        assert!(body.len() > super::MAX_UPLOAD_BYTES / 3 * 4, "escaping must exceed the base64 size");
+        assert!(body.len() <= super::MAX_IMPORT_BODY_BYTES, "{} bytes", body.len());
 
         assert_eq!(super::decode_base64_payload("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(super::decode_base64_payload("aGVsbG8").unwrap(), b"hello");
@@ -1303,5 +1310,54 @@ mod tests {
         drop(held);
         let (st, _) = post_json(&app, "/api/import/inspect", body).await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    /// A real TCP client that disconnects while its load is queued must not swap the snapshot
+    /// later: hyper drops the handler future, so the queued work never runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_disconnected_load_never_swaps_snapshot() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-disconnect"),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let body = r#"{"demo_id":"swift_eagle"}"#;
+        let request = format!(
+            "POST /api/import/load HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        let held = super::import_semaphore().acquire_many_owned(2).await.unwrap();
+        let v0 = state.current_snapshot_version();
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(sock);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(state.current_snapshot_version(), v0, "disconnected load swapped the snapshot");
+        }
+
+        // Control: the same request on a connection that stays open does swap.
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(120), sock.read_to_end(&mut resp))
+            .await
+            .expect("load response")
+            .unwrap();
+        let head = String::from_utf8_lossy(&resp[..resp.len().min(64)]).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(state.current_snapshot_version() > v0);
+        server.abort();
     }
 }
