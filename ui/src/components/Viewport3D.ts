@@ -972,6 +972,16 @@ export class Viewport3D {
         this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
+        if (state.uiMode !== 'explorer') {
+          // Leaving explorer: the iframe shows the last explorer layer's quantity (vmag, Bmag, ...); show research's.
+          this.pendingExplorerLayer = null;
+          this.setSpecies(state.activeField);
+          // Explorer layers also force stars and dust on (STAR_MIX in unified3d); put research's choices back.
+          for (const k of ['stars', 'dust'] as const) {
+            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
+          }
+          this.setStarRender({ mix: state.layers.starMix, mu0: state.layers.starMu0, dustStrength: state.layers.dustOpacity });
+        }
       }
 
       if (

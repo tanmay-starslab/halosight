@@ -1193,11 +1193,31 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
+# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing: O(N^2) time,
+# about 15 s at 10,000 stars and 5 min at 50,000 on one HPC core.
+_NUMPY_KNN_MAX_STARS = 10_000
+
+
+def _knn16_numpy_exact(coords_rel, k_eff):
+    """Exact distance to the k_eff-th nearest other star, by chunked pairwise differences."""
+    import numpy as np
+
+    n = coords_rel.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    rows = max(1, (1 << 22) // max(n, 1))  # bounds each (rows, n, 3) block to ~100 MB
+    for s0 in range(0, n, rows):
+        diff = coords_rel[s0:s0 + rows, None, :] - coords_rel[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        out[s0:s0 + rows] = np.partition(d2, k_eff, axis=1)[:, k_eff]
+    return np.sqrt(np.maximum(out, 0.0))
+
+
 def _compute_adaptive_stellar_hsml(coords_rel):
     """
     Compute adaptive 16-NN stellar smoothing lengths [kpc] clamped to [0.02, 25.0] kpc
-    using scipy.spatial.cKDTree when PartType4 lacks an explicit StellarHsml dataset.
-    Falls back gracefully to exact pairwise / radial-shell scaling if scipy is absent or N < 17.
+    when PartType4 lacks an explicit StellarHsml dataset: scipy.spatial.cKDTree, or the same
+    exact distances from pairwise NumPy when SciPy is absent and N <= _NUMPY_KNN_MAX_STARS.
+    Raises RuntimeError rather than approximating when SciPy is absent for larger N.
     """
     import numpy as np
 
@@ -1207,10 +1227,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
     if n_stars == 1:
         return np.full(1, 0.35, dtype=np.float64)
 
+    coords_rel = np.asarray(coords_rel, dtype=np.float64)
     if n_stars >= 17:
         try:
             from scipy.spatial import cKDTree
-
+        except ImportError:
+            cKDTree = None
+        if cKDTree is not None:
             tree = cKDTree(coords_rel)
             try:
                 dists, _ = tree.query(coords_rel, k=17, workers=-1)
@@ -1218,21 +1241,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
                 # Older SciPy releases use n_jobs instead of workers
                 dists, _ = tree.query(coords_rel, k=17, n_jobs=-1)
             return np.clip(np.asarray(dists[:, -1], dtype=np.float64), 0.02, 25.0)
-        except Exception:
-            pass
 
-    if n_stars <= 512:
-        k_eff = min(n_stars - 1, 16)
-        diff = coords_rel[:, None, :] - coords_rel[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        part = np.partition(d2, k_eff, axis=1)[:, k_eff]
-        return np.clip(np.sqrt(np.maximum(part, 0.0)), 0.02, 25.0)
-
-    # Large-N pure-NumPy fallback when SciPy is unavailable: radial local density estimator
-    r = np.linalg.norm(coords_rel, axis=1)
-    r_med = max(float(np.median(r)), 0.5)
-    h_est = 0.12 * (r_med / max(n_stars ** (1.0 / 3.0), 1.0)) * (1.0 + 3.0 * (r / r_med) ** 1.35)
-    return np.clip(h_est, 0.02, 25.0)
+    if n_stars > _NUMPY_KNN_MAX_STARS:
+        raise RuntimeError(
+            f"{n_stars} stars have no StellarHsml dataset and SciPy is not installed: "
+            "16-NN smoothing lengths need scipy.spatial.cKDTree (pip install scipy)"
+        )
+    return np.clip(_knn16_numpy_exact(coords_rel, min(n_stars - 1, 16)), 0.02, 25.0)
 
 
 def _load_stars_multifile(
@@ -1254,8 +1269,14 @@ def _load_stars_multifile(
     active_shard_indices: Optional[list[int]] = None,
     chunk_rows: int = SLAB_ROWS,
     code_age: Optional[tuple[float, float]] = None,
+    defer_hsml_path: Optional[str] = None,
 ) -> Optional[dict]:
-    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards."""
+    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards.
+
+    With `defer_hsml_path`, stars without an explicit smoothing length keep the 0.35 kpc
+    placeholder and their f64 halo-relative coordinates are saved there (`.npy`), so
+    `--star-hsml-from` can run the same 16-NN computation later, only when stars are rendered.
+    """
     import numpy as np
 
     indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
@@ -1466,7 +1487,12 @@ def _load_stars_multifile(
         met_all = met_all[::sub]
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
-    if not has_explicit_hsml:
+    hsml_deferred = False
+    if not has_explicit_hsml and defer_hsml_path:
+        np.save(defer_hsml_path, coords_rel, allow_pickle=False)
+        hsml_all = np.clip(hsml_all, 0.02, 25.0)
+        hsml_deferred = True
+    elif not has_explicit_hsml:
         hsml_all = _compute_adaptive_stellar_hsml(coords_rel)
     else:
         hsml_all = np.clip(hsml_all, 0.02, 25.0)
@@ -1481,6 +1507,7 @@ def _load_stars_multifile(
         "lum_r": np.ascontiguousarray(lr_all, dtype="<f4"),
         "lum_i": np.ascontiguousarray(li_all, dtype="<f4"),
         "has_kinematics": bool(has_star_kinematics),
+        "hsml_deferred": hsml_deferred,
     }
     if has_star_kinematics:
         out.update({
@@ -1615,6 +1642,7 @@ def load_parttype0_multifile(
     selected_shards: Optional[set[int]] = None,
     brick_ranges: Optional[dict[int, list[tuple[int, int]]]] = None,
     chunk_rows: int = SLAB_ROWS,
+    defer_star_hsml_path: Optional[str] = None,
 ) -> tuple[dict, dict, Optional[dict], dict]:
     """
     Memory-safe, schema-agnostic single-file & multi-file HDF5 subvolume streamer.
@@ -2314,6 +2342,7 @@ def load_parttype0_multifile(
         active_shard_indices=active_shard_indices,
         chunk_rows=chunk_rows,
         code_age=star_code_age,
+        defer_hsml_path=defer_star_hsml_path,
     )
 
     black_holes = _load_black_holes_multifile(
@@ -2391,6 +2420,7 @@ def load_parttype0_multifile(
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
         "unit_notes": list(units_info["notes"]),
+        "star_hsml_deferred": bool(stars is not None and stars.get("hsml_deferred")),
     }
     return meta, arrays, stars, stats
 
@@ -3137,6 +3167,22 @@ def main() -> int:
         help="Emit CGS_STREAM_STATS JSON telemetry line to stderr",
     )
     parser.add_argument(
+        "--defer-star-hsml",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Skip the stellar 16-NN smoothing lengths (0.35 kpc placeholder) and save the star "
+        "coordinates to NPY for a later --star-hsml-from call",
+    )
+    parser.add_argument(
+        "--star-hsml-from",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Compute the deferred stellar 16-NN smoothing lengths from NPY; writes little-endian "
+        "float32 [kpc] to stdout",
+    )
+    parser.add_argument(
         "--athena-units",
         type=str,
         default=None,
@@ -3178,6 +3224,19 @@ def main() -> int:
                 resp = {"ok": False, "error": _describe_error(exc, req_path)}
             sys.stdout.write(_dumps_strict_json(resp) + "\n")
             sys.stdout.flush()
+        return 0
+
+    if args.star_hsml_from:
+        try:
+            import numpy as np
+
+            coords_rel = np.load(args.star_hsml_from, allow_pickle=False)
+            hsml = _compute_adaptive_stellar_hsml(coords_rel)
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: deferred star hsml failed for {args.star_hsml_from}: {exc}\n")
+            return 1
+        sys.stdout.buffer.write(np.ascontiguousarray(hsml, dtype="<f4").tobytes())
+        sys.stdout.buffer.flush()
         return 0
 
     # Resolve target path (supports both `--inspect <path>` and `<path> --inspect`)
@@ -3231,6 +3290,7 @@ def main() -> int:
                 selected_shards=selected_shards,
                 brick_ranges=brick_ranges,
                 chunk_rows=args.chunk_rows,
+                defer_star_hsml_path=args.defer_star_hsml,
             )
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a tiny synthetic TNG (Arepo), FIRE (GIZMO) or SIMBA (GIZMO) gas cutout for bridge tests.
 
-Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba]
+Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba] [N_STARS]
 
 Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i so the Python
 and Rust tests can recompute the expected physical values by hand:
@@ -22,6 +22,8 @@ Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h. UnitMass_in_g an
 UnitVelocity_in_cm_per_s are deliberately 2x the Gadget defaults, so a bridge that ignored the
 header units would fail the density and temperature checks.
 No Velocities, so the bridge's disk-frame rotation is the identity.
+N_STARS > 0 adds that many PartType4 stars (seeded Gaussian around the gas, no StellarHsml, so
+the bridge computes 16-NN smoothing lengths).
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ def fixture_fields():
     }
 
 
-def write_fixture(path: str, flavor: str = "tng") -> None:
+def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
     import h5py
     import numpy as np
 
@@ -117,9 +119,22 @@ def write_fixture(path: str, flavor: str = "tng") -> None:
             pt0.create_dataset("NeutralHydrogenAbundance", data=0.01 * (1.0 + i))
             pt0.create_dataset("GrackleHI", data=np.full(N_CELLS, 0.5, dtype=np.float32))
             pt0.create_dataset("Dust_Masses", data=np.full(N_CELLS, SIMBA_DUST_CODE, dtype=np.float32))
+        if n_stars > 0:
+            rng = np.random.default_rng(7)
+            centre = fields["Coordinates"].mean(axis=0)
+            pt4 = f.create_group("PartType4")
+            pt4.create_dataset("Coordinates", data=(centre + rng.normal(0.0, 20.0, (n_stars, 3))).astype(np.float32))
+            pt4.create_dataset("Velocities", data=rng.normal(0.0, 50.0, (n_stars, 3)).astype(np.float32))
+            pt4.create_dataset("Masses", data=np.full(n_stars, 1e-5, dtype=np.float32))
+            pt4.create_dataset("GFM_StellarFormationTime", data=rng.uniform(0.2, 0.9, n_stars).astype(np.float32))
+            pt4.create_dataset("GFM_Metallicity", data=np.full(n_stars, 0.0127, dtype=np.float32))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) not in (2, 3, 4):
         sys.exit(__doc__)
-    write_fixture(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "tng")
+    write_fixture(
+        sys.argv[1],
+        sys.argv[2] if len(sys.argv) >= 3 else "tng",
+        int(sys.argv[3]) if len(sys.argv) == 4 else 0,
+    )

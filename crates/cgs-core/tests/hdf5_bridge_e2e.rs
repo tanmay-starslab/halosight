@@ -4,6 +4,10 @@
 //! Without them the test prints a skip notice and returns, unless `CGS_REQUIRE_H5` is set (CI),
 //! in which case the missing toolchain is a failure.
 
+use cgs_core::io::multifile::{
+    compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
+    store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+};
 use cgs_core::{load_hdf5_subvolume, SimFormat, SubvolumeFilter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +39,11 @@ fn repo_root() -> PathBuf {
 /// Write the fixture, or return `None` (skip) when python3/h5py is unavailable.
 /// `tag` keeps the file name unique per test, since tests run in parallel and delete their file.
 fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
+    write_fixture_with_stars(flavor, tag, 0)
+}
+
+/// [`write_fixture`] plus `n_stars` PartType4 stars without `StellarHsml`.
+fn write_fixture_with_stars(flavor: &str, tag: &str, n_stars: usize) -> Option<PathBuf> {
     let out = std::env::temp_dir().join(format!(
         "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
         std::process::id()
@@ -45,6 +54,7 @@ fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
         .arg(&script)
         .arg(&out)
         .arg(flavor)
+        .arg(n_stars.to_string())
         .output();
     match status {
         Ok(o) if o.status.success() => Some(out),
@@ -202,6 +212,54 @@ fn hdf5_bridge_negative_center_crop_end_to_end() {
     assert_eq!(stats.cells_loaded, 4);
 }
 
+/// Deferring the stellar 16-NN smoothing lengths and filling them later must reproduce the eager
+/// load exactly: same CGS1 bytes for every gas, star and frame field.
+#[test]
+fn deferred_star_hsml_fill_matches_eager_load_bit_for_bit() {
+    const N_STARS: usize = 600; // >= 17, so the bridge takes the scipy cKDTree branch
+    let Some(path) = write_fixture_with_stars("tng", "starhsml", N_STARS) else {
+        return;
+    };
+    let npy = std::env::temp_dir().join(format!(
+        "cgs_bridge_e2e_{}_starhsml.npy",
+        std::process::id()
+    ));
+    let filter = SubvolumeFilter::default();
+    let eager = load_hdf5_subvolume(&path, &filter);
+    let deferred = load_hdf5_subvolume_deferring_star_hsml(&path, &filter, None, &npy);
+    let _ = std::fs::remove_file(&path);
+    let (eager, _) = eager.expect("eager bridge load");
+    let (mut snap, _, was_deferred, slot) = deferred.expect("deferred bridge load");
+    assert!(slot.is_none(), "no cache, no slot");
+    assert!(was_deferred, "fixture stars have no StellarHsml, so the kNN must be deferred");
+
+    let stars = snap.stars.as_mut().expect("fixture has stars");
+    assert_eq!(stars.len(), N_STARS);
+    assert!(stars
+        .hsml_kpc
+        .iter()
+        .all(|&h| h == DEFERRED_STAR_HSML_PLACEHOLDER_KPC));
+    let filled = compute_deferred_star_hsml(&npy, stars.len());
+    // A star-count mismatch is an error, never a silent partial fill.
+    let mismatch = compute_deferred_star_hsml(&npy, N_STARS + 1);
+    let _ = std::fs::remove_file(&npy);
+    assert!(mismatch.unwrap_err().to_string().contains("bytes for"));
+    stars.hsml_kpc = filled.expect("deferred star hsml");
+
+    let eager_h = &eager.stars.as_ref().unwrap().hsml_kpc;
+    assert!(eager_h.iter().any(|&h| h != DEFERRED_STAR_HSML_PLACEHOLDER_KPC));
+    assert_eq!(
+        snap.stars.as_ref().unwrap().hsml_kpc.iter().map(|h| h.to_bits()).collect::<Vec<_>>(),
+        eager_h.iter().map(|h| h.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(snap.meta.cosmology, eager.meta.cosmology);
+    assert_eq!(snap.to_cgs1_bytes().unwrap(), eager.to_cgs1_bytes().unwrap());
+
+    // So is a missing coordinates file.
+    let err = compute_deferred_star_hsml(&npy, N_STARS).unwrap_err();
+    assert!(err.to_string().contains("deferred star hsml"), "{err}");
+}
+
 /// Bridge snapshot cache parity: the second open is served from the cache and gives the same
 /// snapshot bytes, meta and stats as the bridge run; touching the source makes it miss again.
 #[test]
@@ -247,5 +305,78 @@ fn hdf5_bridge_snapshot_cache_parity() {
     assert_eq!(cache.stats().writes, 2, "touched source must not be served from the cache");
 
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A deferred open served from the snapshot cache must restore the star coordinates under the
+/// new per-open path, so the fill still gives the eager values; losing them forces a bridge run.
+/// Once a fill is stored in its slot, later opens come back filled and skip the kNN.
+#[test]
+fn deferred_star_hsml_survives_the_snapshot_cache() {
+    use cgs_core::derived_cache::DerivedDiskCache;
+    const N_STARS: usize = 600;
+    let Some(path) = write_fixture_with_stars("tng", "starcache", N_STARS) else {
+        return;
+    };
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let root = tmp.join(format!("cgs_bridge_starcache_{pid}"));
+    let cache = DerivedDiskCache::in_dir(&root).with_max_mb(64);
+    let filter = SubvolumeFilter::default();
+    let npy1 = tmp.join(format!("cgs_bridge_starcache_{pid}_1.npy"));
+    let npy2 = tmp.join(format!("cgs_bridge_starcache_{pid}_2.npy"));
+
+    let (fresh, _, d1, slot1) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy1).unwrap();
+    assert!(d1);
+    assert_eq!(cache.stats().writes, 2, "CGS1 entry plus star-coordinates entry");
+    let (mut hit, _, d2, slot2) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy2).unwrap();
+    assert!(d2, "a cache hit must write the coordinates to the new path");
+    let slot = slot1.expect("a stored deferred run has a slot");
+    assert_eq!(slot2.as_ref(), Some(&slot), "per-open coordinate paths share one slot");
+    assert_eq!(cache.stats().hits, 2, "per-open coordinate paths must share one entry");
+    assert_eq!(fresh.to_cgs1_bytes().unwrap(), hit.to_cgs1_bytes().unwrap());
+    assert_eq!(std::fs::read(&npy1).unwrap(), std::fs::read(&npy2).unwrap());
+
+    let stars = hit.stars.as_mut().unwrap();
+    stars.hsml_kpc = compute_deferred_star_hsml(&npy2, N_STARS).unwrap();
+    let (eager, _) = load_hdf5_subvolume(&path, &filter).unwrap();
+    assert_eq!(hit.to_cgs1_bytes().unwrap(), eager.to_cgs1_bytes().unwrap());
+
+    // Drop only the coordinates entry: the next deferred open must rerun the bridge.
+    let coords = std::fs::read(&npy1).unwrap();
+    let mut removed = 0;
+    for sub in std::fs::read_dir(&root).unwrap().flatten() {
+        for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+            if std::fs::read(e.path()).is_ok_and(|b| b == coords) {
+                std::fs::remove_file(e.path()).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!(removed, 1);
+    let writes = cache.stats().writes;
+    let (_, _, d3, slot3) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy2).unwrap();
+    assert!(d3 && npy2.is_file());
+    assert!(cache.stats().writes > writes, "a hit without coordinates must be a miss");
+    assert_eq!(slot3.as_ref(), Some(&slot));
+
+    // After the first fill is stored, the next open is a hit with the stars already filled:
+    // no coordinates file, no slot, eager bytes.
+    let filled = &hit.stars.as_ref().unwrap().hsml_kpc;
+    store_deferred_star_hsml(&cache, &slot, filled).unwrap();
+    let npy3 = tmp.join(format!("cgs_bridge_starcache_{pid}_3.npy"));
+    let writes = cache.stats().writes;
+    let (warm, _, d4, slot4) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy3).unwrap();
+    assert!(!d4 && slot4.is_none() && !npy3.exists(), "a stored fill must not defer again");
+    assert_eq!(cache.stats().writes, writes, "served from the cache, no bridge run");
+    assert_eq!(warm.to_cgs1_bytes().unwrap(), eager.to_cgs1_bytes().unwrap());
+
+    for p in [&path, &npy1, &npy2] {
+        let _ = std::fs::remove_file(p);
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

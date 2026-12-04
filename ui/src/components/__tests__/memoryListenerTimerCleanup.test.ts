@@ -125,9 +125,11 @@ describe('Wave 66D — Frontend Memory, Listener, Timer & Subscription Cleanup',
     const hud = readComponent('ExplorerHud.ts');
     assert.ok(!/window\.addEventListener\(\s*'click'\s*,\s*\(/.test(hud), 'ExplorerHud must not attach anonymous window click listener');
     assert.match(hud, /this\.unsubStore\s*=\s*store\.subscribe\(/);
-    assert.match(hud, /private beamRefreshTimer:\s*number\s*\|\s*null\s*=\s*null/);
+    // The beam card is event-driven (SPECTRA_CAST_EVENT) and has no refresh timer to clear.
+    assert.doesNotMatch(hud, /beamRefreshTimer/);
     assert.match(hud, /window\.addEventListener\('click',\s*this\.onWindowClick\)/);
-    assert.match(hud, /destroy\(\):\s*void\s*\{[\s\S]*?window\.clearTimeout\(this\.beamRefreshTimer\)[\s\S]*?this\.unsubStore\?\.\(\)[\s\S]*?window\.removeEventListener\('click',\s*this\.onWindowClick\)[\s\S]*?this\.el\.remove\(\)/);
+    assert.match(hud, /window\.addEventListener\(SPECTRA_CAST_EVENT,\s*this\.onSpectraCast\)/);
+    assert.match(hud, /destroy\(\):\s*void\s*\{[\s\S]*?window\.removeEventListener\(SPECTRA_CAST_EVENT,\s*this\.onSpectraCast\)[\s\S]*?this\.unsubStore\?\.\(\)[\s\S]*?window\.removeEventListener\('click',\s*this\.onWindowClick\)[\s\S]*?this\.el\.remove\(\)/);
 
     const rail = readComponent('ScaleRail.ts');
     assert.ok(!/window\.addEventListener\(\s*'storage'\s*,\s*\(/.test(rail), 'ScaleRail must not attach anonymous window storage listener');

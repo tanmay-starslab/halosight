@@ -42,6 +42,7 @@ import {
   type RayPickResult,
   type RoiSelectionResult,
 } from './components/Viewport3D';
+import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import {
   CATALOG_OBJECTS,
@@ -1333,7 +1334,6 @@ function bootstrap(): void {
           onOpenProjectBundler: () => {
             openProjectBundler();
           },
-          getActiveSpectra: () => spectra.getActiveSpectra(),
         });
         explorerHudInstance = inst;
         viewport.el.appendChild(inst.el);
@@ -1346,8 +1346,21 @@ function bootstrap(): void {
     return explorerHudPromise;
   };
   if (store.get().uiMode === 'explorer') {
-    void ensureExplorerHudMounted().catch(() => {});
+    void ensureExplorerHudMounted().catch(() => setUiMode('research', { silentToast: true }));
   }
+  // Every path into explorer (hash navigation, Labs mission, palette) gets the same entry work as setUiMode.
+  wireExplorerEntry({
+    subscribe: (fn) => store.subscribe(fn),
+    onEnter: () => {
+      modalManager.closeAll({ silent: true, includeNonExclusive: true });
+      if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
+    },
+    mount: ensureExplorerHudMounted,
+    fallback: () => {
+      setUiMode('research', { silentToast: true });
+      showToast('Explorer Mode unavailable', 'Could not load Explorer shell assets. Please try again.');
+    },
+  });
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
@@ -5326,8 +5339,7 @@ function bootstrap(): void {
       void upstreamDynamicsWorkbenchModal.open();
     },
     onStartMissionBeginnerHalo: () => {
-      activateWorkspace('cgm');
-      store.setUiMode('explorer');
+      setUiMode('explorer', { silentToast: true });
       showToast("Beginner Mission", "Orbit the 3D galaxy halo and inspect sightlines");
     },
     onStartMissionFitsGalaxy: () => {

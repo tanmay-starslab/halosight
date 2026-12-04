@@ -54,12 +54,12 @@ const cameraVisible = (): boolean =>
  * Context rules for Actions items, keyed by title (one table instead of per-call flags).
  * Objects and Cosmic Scales are Explorer-safe by group; everything else switches to Research first.
  */
-const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
-  'Switch to Guided / Beginner Mode': {
+export const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
+  'Switch to Guided Mode': {
     explorerSafe: true,
     visible: () => store.get().experienceMode !== 'guided',
   },
-  'Switch to Advanced Research Mode': {
+  'Switch to Advanced Mode': {
     explorerSafe: true,
     visible: () => store.get().experienceMode !== 'advanced',
   },
@@ -240,7 +240,6 @@ export interface CommandPaletteActions {
   onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
-  onSetExperienceMode?: (mode: 'guided' | 'advanced') => void;
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
@@ -513,33 +512,25 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch to Guided / Beginner Mode',
-      'Show plain-language scientific intuition hints across the workbench (all tools remain available)',
-      'experience mode guided beginner hints explanations callouts learning onboarding toggle',
+      'Switch to Guided Mode',
+      'Physical Intuition cards on by default in Spectra and the Labs Hub',
+      'experience mode guided beginner hints explanations intuition learning onboarding toggle',
       34,
       () => {
         uisfx.play('toggle-on');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('guided');
-        } else {
-          settingsStore.update({ experienceMode: 'guided' });
-        }
+        settingsStore.update({ experienceMode: 'guided' });
       },
     );
     this.pushItem(
       items,
       'Actions',
-      'Switch to Advanced Research Mode',
-      'Quiet scientific workbench with beginner hints hidden and full researcher controls',
-      'experience mode advanced expert research clean workbench hide hints toggle',
+      'Switch to Advanced Mode',
+      'Physical Intuition cards off by default in Spectra and the Labs Hub',
+      'experience mode advanced expert clean hide hints explanations intuition toggle',
       34,
       () => {
         uisfx.play('toggle-off');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('advanced');
-        } else {
-          settingsStore.update({ experienceMode: 'advanced' });
-        }
+        settingsStore.update({ experienceMode: 'advanced' });
       },
     );
     this.pushItem(
@@ -547,7 +538,7 @@ export class CommandPalette {
       'Actions',
       'Switch to Explorer Mode (3D Discovery)',
       'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
-      'explorer mode beginner outreach 3d tour discovery simple clean toggle shift+e',
+      'explorer mode outreach 3d tour discovery simple clean toggle shift+e',
       33,
       () => {
         if (this.extraActions.onSetUiMode) {
