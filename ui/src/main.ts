@@ -8,6 +8,7 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   initDesktopBackend,
+  installDesktopLinkRouting,
   isTauriRuntime,
   openNativeSnapshot,
   toServerAssetUrl,
@@ -6964,6 +6965,7 @@ function bootstrap(): void {
 }
 
 if (isTauriRuntime()) {
+  installDesktopLinkRouting();
   void initDesktopBackend().finally(() => {
     bootstrap();
   });
