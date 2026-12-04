@@ -1376,6 +1376,9 @@ pub fn effective_compound_ray_length_kpc(z_start: f64, total_length_kpc: f64) ->
 /// $dz / dl_{\mathrm{prop}} = (1 + z)\,H(z) / c$, computes the Planck 2018 absorption path length
 /// $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$ (Bahcall & Peebles 1969, ApJ, 156, L7),
 /// and optionally adds cosmological Hubble-flow recession velocity to `v_los_kms`.
+///
+/// Only snapshots with `meta.periodic` are wrapped. Any other snapshot (crop, cutout, NPZ,
+/// synthetic halo) gets one chord through its data support, with `s = 0` at the entry point.
 pub fn cast_compound_periodic_ray(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
