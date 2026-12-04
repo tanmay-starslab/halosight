@@ -3414,12 +3414,16 @@ void main() {
     const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
       return it?.sub && it.sub.length === m * m * m; });
     if (!L) return {error: "The cube is still loading"};
-    const src = TEX.get(keyOf("gas", k, L)).sub;
+    const it = TEX.get(keyOf("gas", k, L)), src = it.sub;
     let data = src, n = Math.round(Math.cbrt(src.length));
     while (n > maxN) { data = half2(data, n); n >>= 1; }
     if (data === src) data = src.slice();   // a copy: the histogram and picking keep using the original
     const f = fld(k), s = fieldTf(k, "volume"), g = app?.config?.galaxy || manifest?.galaxy || {};
-    return {n, half: half(L), level: L, data, field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
+    /* stride: full-level voxels per exported voxel (half2 keeps voxel 2j, so the exported centre sits 0.5/stride voxel in);
+       mask: the L0 sphere the live raymarcher zeroes gas beyond (gasVal, uMask0) */
+    return {n, half: half(L), level: L, data, stride: Math.max(1, Math.round((it.n || 2 * n) / n)),
+      mask: L === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 0,
+      field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
       lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap, lut: lut(s.cmap),
       camera: {pos: toDisk(camera.position), target: toDisk(controls.target), up: toDisk(camera.up), fov: perspCam.fov},
       galaxy: {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}};

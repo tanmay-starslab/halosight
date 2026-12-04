@@ -17,6 +17,8 @@ function rawCube(n = 8): Record<string, unknown> {
     half: 400,
     level: 'L0',
     data,
+    stride: 2,
+    mask: 400,
     field: 'nH',
     label: 'n<H>',
     units: 'cm^-3',
@@ -43,6 +45,8 @@ describe('88B offline HTML export of the 3D view', () => {
     assert.equal(parseExportCube({ ...rawCube(), data: new Uint8Array(10) }), 'Cube data does not match its size');
     assert.equal(parseExportCube({ ...rawCube(), lut: new Uint8Array(3) }), 'Colour map is missing');
     assert.equal(parseExportCube({ ...rawCube(), vmax: -9 }), 'Cube metadata is incomplete');
+    assert.equal(parseExportCube({ ...rawCube(), stride: 1.5 }), 'Cube metadata is incomplete');
+    assert.equal(parseExportCube({ ...rawCube(), mask: undefined }), 'Cube metadata is incomplete');
     assert.equal(parseExportCube({ ...rawCube(), camera: { pos: [0, 0], target: [0, 0, 0], up: [0, 1, 0], fov: 40 } }), 'Camera is missing');
     assert.equal(typeof parseExportCube(rawCube()), 'object');
   });
@@ -77,6 +81,37 @@ describe('88B offline HTML export of the 3D view', () => {
     assert.ok(html.includes('(uR.x+(float(q)-1.0)*(uR.y-uR.x)/254.0)'));
     assert.ok(html.includes('exp(-uK*x*x*dt)') && html.includes('M.volK * M.opacity * M.opacity'));
     assert.ok(html.includes('min(c*uG,vec3(1.0))'));
+  });
+
+  it('centres each exported voxel where half2 sampled it and keeps the L0 mask sphere', () => {
+    const viewer = read('../portals/cgm/js/viewer3d.js');
+    const src = viewer.match(/function half2\(a, n\) \{[\s\S]*?return o; \}/)?.[0];
+    assert.ok(src, 'half2 found in viewer3d.js');
+    const half2 = new Function(`${src}; return half2;`)() as (a: Uint8Array, n: number) => Uint8Array;
+    // full-level cube whose code is the x index: after k halvings exported voxel j holds full voxel x = 2^k j
+    const n0 = 32, H = 400, full: Uint8Array = new Uint8Array(n0 ** 3);
+    for (let i = 0; i < full.length; i++) full[i] = i % n0;
+    for (const stride of [2, 4]) {
+      let data = full, n = n0;
+      while (n > n0 / stride) { data = half2(data, n); n >>= 1; }
+      for (let j = 0; j < n; j++) {
+        const x0 = data[j];
+        assert.equal(x0, stride * j);
+        const p = -H + ((x0 + 0.5) * 2 * H) / n0;   // centre of the full-level voxel that was kept
+        const g = (p / (2 * H) + 0.5) * n - 0.5 / stride;   // the offline shader's texel coordinate (uO = 0.5 / stride)
+        assert.ok(Math.abs(g - j) < 1e-9, `stride ${stride}: voxel ${j} lands at ${g}`);
+      }
+    }
+    const cube = parseExportCube(rawCube());
+    assert.ok(typeof cube !== 'string');
+    const html = buildOfflineVolumeHtml(cube);
+    assert.ok(html.includes('*uN-uO;') && html.includes('gl.uniform1f(U("uO"), 0.5 / M.stride)'));
+    assert.ok(html.includes('if(uM>0.0&&length(p)>uM)return 0.0;'), 'gas beyond the L0 mask sphere is zero, as gasVal');
+    const rm = read('../portals/cgm/js/raymarch.js');
+    assert.ok(rm.includes('if (l == 0 && length(p) > uMask0) return 0.0;'), 'raymarch.js mask changed');
+    assert.ok(rm.includes('smoothstep(0.75 * uMask0, uMask0, bimp)') && html.includes('smoothstep(0.75*uM,uM,length(cross(uEye,rd)))'));
+    assert.ok(rm.includes('(clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0') && html.includes('(x*255.0+0.5)/256.0'), 'LUT texel centres as lutc');
+    assert.ok(viewer.includes('mask: L === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 0'));
   });
 
   it('wires the viewer, the iframe bridge, the Render Studio card and Export Studio', () => {

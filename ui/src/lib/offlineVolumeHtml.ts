@@ -7,7 +7,9 @@
  * raymarcher (no three.js, no network), decodes each of the 8 neighbouring voxels to linear values before
  * trilinear weighting (as the viewer's exact path does), and composites front to back with the viewer's default
  * volume ramp (raymarch.js: a = 1 - exp(-kappa x^2 h), kappa = volK opacity^2 per kpc, colour gain volGain) over the
- * field's volume window. Not included: a 2D/custom TF, the star layer and post-FX.
+ * field's volume window. Exported voxel j is centred where half2 sampled it (j + 0.5 / stride), and an L0 cube keeps the
+ * live view's r_mask sphere (gas beyond it is zero) and its limb vignette. Not included: a 2D/custom TF, the star layer
+ * and post-FX; an orthographic live view is exported as a perspective one.
  */
 
 export interface ExportCube {
@@ -15,6 +17,10 @@ export interface ExportCube {
   half: number;
   level: string;
   data: Uint8Array;
+  /** Full-level voxels per exported voxel: the point-sampled voxel j is centred at j + 0.5 / stride (half2 keeps voxel 2j). */
+  stride: number;
+  /** Radius (kpc) beyond which the live raymarcher zeroes L0 gas (uMask0); 0 for the L1 box. */
+  mask: number;
   field: string;
   label: string;
   units: string;
@@ -43,7 +49,8 @@ export function parseExportCube(raw: unknown): ExportCube | string {
   if (!finite(n) || !Number.isInteger(n) || n < 8 || n > 256) return 'Cube size is out of range';
   if (!(c.data instanceof Uint8Array) || c.data.length !== n * n * n) return 'Cube data does not match its size';
   if (!(c.lut instanceof Uint8Array) || c.lut.length !== 1024) return 'Colour map is missing';
-  if (![c.half, c.vmin, c.vmax, c.lo, c.hi, c.opacity, c.volK, c.volGain].every(finite)) return 'Cube metadata is incomplete';
+  if (![c.half, c.vmin, c.vmax, c.lo, c.hi, c.opacity, c.volK, c.volGain, c.stride, c.mask].every(finite)) return 'Cube metadata is incomplete';
+  if (!Number.isInteger(c.stride) || (c.stride as number) < 1 || (c.mask as number) < 0) return 'Cube metadata is incomplete';
   if (!((c.vmax as number) > (c.vmin as number)) || !((c.half as number) > 0)) return 'Cube metadata is incomplete';
   const cam = c.camera as ExportCube['camera'] | undefined;
   if (!cam || !vec3(cam.pos) || !vec3(cam.target) || !vec3(cam.up) || !finite(cam.fov)) return 'Camera is missing';
@@ -53,6 +60,8 @@ export function parseExportCube(raw: unknown): ExportCube | string {
     half: c.half as number,
     level: String(c.level ?? ''),
     data: c.data,
+    stride: c.stride as number,
+    mask: c.mask as number,
     field: String(c.field ?? ''),
     label: String(c.label ?? c.field ?? ''),
     units: String(c.units ?? ''),
@@ -100,6 +109,8 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
   const meta = {
     n: c.n,
     half: c.half,
+    stride: c.stride,
+    mask: c.mask,
     vmin: c.vmin,
     vmax: c.vmax,
     lo: c.lo,
@@ -150,9 +161,9 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
   var VS = "#version 300 es\\nout vec2 vUv;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
   var FS = "#version 300 es\\nprecision highp float;precision highp usampler3D;" +
     "uniform usampler3D uVol;uniform sampler2D uLut;uniform vec3 uEye,uFwd,uRight,uUp;uniform float uTanF,uAsp,uH,uN,uK,uG;" +
-    "uniform vec2 uR,uW;in vec2 vUv;out vec4 o;" +
+    "uniform vec2 uR,uW;uniform float uO,uM;in vec2 vUv;out vec4 o;" +
     "float dec(uint q){return q==0u?0.0:exp2(3.321928094887362*(uR.x+(float(q)-1.0)*(uR.y-uR.x)/254.0));}" +
-    "float samp(vec3 p){vec3 g=(p/(2.0*uH)+0.5)*uN-0.5;vec3 f=fract(g);ivec3 b=ivec3(floor(g)),hi=ivec3(int(uN)-1);float v=0.0;" +
+    "float samp(vec3 p){if(uM>0.0&&length(p)>uM)return 0.0;vec3 g=(p/(2.0*uH)+0.5)*uN-uO;vec3 f=fract(g);ivec3 b=ivec3(floor(g)),hi=ivec3(int(uN)-1);float v=0.0;" +
     "for(int i=0;i<8;i++){ivec3 d=ivec3(i&1,(i>>1)&1,(i>>2)&1);vec3 w=mix(1.0-f,f,vec3(d));" +
     "v+=w.x*w.y*w.z*dec(texelFetch(uVol,clamp(b+d,ivec3(0),hi),0).r);}return v;}" +
     "void main(){vec2 s=vUv*2.0-1.0;vec3 rd=normalize(uFwd+s.x*uTanF*uAsp*uRight+s.y*uTanF*uUp);" +
@@ -161,8 +172,8 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
     "float vox=2.0*uH/uN,dt=0.5*vox;vec3 c=vec3(0.0);float al=0.0;" +
     "for(int i=0;i<2048;i++){float t=a+(float(i)+0.5)*dt;if(t>e||al>0.995)break;float v=samp(uEye+t*rd);if(v<=0.0)continue;" +
     "float x=clamp((log2(v)*0.30102999566398120-uW.x)/(uW.y-uW.x),0.0,1.0);if(x<=0.0)continue;" +
-    "vec3 col=texture(uLut,vec2(x,0.5)).rgb;float sa=1.0-exp(-uK*x*x*dt);c+=(1.0-al)*sa*col;al+=(1.0-al)*sa;}" +
-    "o=vec4(min(c*uG,vec3(1.0))+(1.0-al)*bg,1.0);}";
+    "vec3 col=texture(uLut,vec2((x*255.0+0.5)/256.0,0.5)).rgb;float sa=1.0-exp(-uK*x*x*dt);c+=(1.0-al)*sa*col;al+=(1.0-al)*sa;}" +
+    "vec3 g=min(c*uG,vec3(1.0))+(1.0-al)*bg;if(uM>0.0)g=mix(bg,g,1.0-smoothstep(0.75*uM,uM,length(cross(uEye,rd))));o=vec4(g,1.0);}";
   function sh(t, src) { var s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
   var pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
@@ -179,6 +190,7 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
   var U = function (k) { return gl.getUniformLocation(pr, k); };
   gl.uniform1i(U("uVol"), 0); gl.uniform1i(U("uLut"), 1);
   gl.uniform1f(U("uH"), M.half); gl.uniform1f(U("uN"), n); gl.uniform1f(U("uK"), M.volK * M.opacity * M.opacity); gl.uniform1f(U("uG"), M.volGain);
+  gl.uniform1f(U("uO"), 0.5 / M.stride); gl.uniform1f(U("uM"), M.mask);
   gl.uniform2f(U("uR"), M.vmin, M.vmax); gl.uniform2f(U("uW"), M.lo, M.hi);
   var sub = function (a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; };
   var crs = function (a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; };
