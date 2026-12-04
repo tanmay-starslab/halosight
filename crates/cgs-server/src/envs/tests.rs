@@ -774,7 +774,10 @@ async fn real_uv_installs_colossus_and_rejects_a_tampered_hash() {
         )
         .with_uv(uv.clone()),
     );
-    let op = m.start("tiny", "install").await.unwrap();
+    let op = m
+        .start("tiny", "install")
+        .await
+        .unwrap_or_else(|e| panic!("start failed: {e:?}"));
     let done = fake_uv_free_wait(&m, &op).await;
     let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
     assert_eq!(done["ok"], true, "{log}");
@@ -818,7 +821,10 @@ async fn real_uv_installs_colossus_and_rejects_a_tampered_hash() {
         )
         .with_uv(uv),
     );
-    let op = m2.start("tiny", "install").await.unwrap();
+    let op = m2
+        .start("tiny", "install")
+        .await
+        .unwrap_or_else(|e| panic!("start failed: {e:?}"));
     let done = fake_uv_free_wait(&m2, &op).await;
     let log = std::fs::read_to_string(m2.op_log_path(&op).unwrap()).unwrap();
     assert_eq!(done["ok"], false, "a tampered hash must fail: {log}");

@@ -178,7 +178,7 @@ export class ManagedEnvsSection {
           ? 'Build the environment from this release’s lock; the current one stays until it passes its self-test'
           : primary === 'repair'
             ? 'Rebuild the environment from the bundled lock'
-            : `Install ${g.locked_packages} pinned packages with uv into an isolated environment`;
+            : `Install ${g.locked_packages} pinned packages with uv into an isolated environment. Labs do not run in it yet`;
       buttons.push(
         `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="${primary}" data-env-group="${id}" data-tooltip="${escapeHtml(uvMissing ? 'uv was not found on the server' : tip)}" ${uvMissing || busy ? 'disabled' : ''}>${ACTION_LABEL[primary]}</button>`,
       );
