@@ -126,6 +126,7 @@ describe('88B offline HTML export of the 3D view', () => {
     const panel = read('src/components/RenderStudioPanel.ts');
     assert.ok(panel.includes('pane.append(proSec, starSec, this.buildExportSection());'), 'card lives in the Presets tab, no new modal');
     assert.ok(panel.includes('data-rs-export-png') && panel.includes('data-rs-export-html'));
+    assert.ok(panel.includes("renderControlGlassIcon('export-html', 20)"), 'own icon, not the IFU cube of 2D Maps');
     assert.ok(!/\btitle=/.test(panel.slice(panel.indexOf('private buildExportSection'), panel.indexOf('private renderStarredList'))));
     const main = read('src/main.ts');
     assert.ok(/addEventListener\('cgs:open-export-studio', \(\) => \{\s*openExportStudio\('figure'\);/.test(main));

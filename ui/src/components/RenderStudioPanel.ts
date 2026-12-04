@@ -3538,7 +3538,7 @@ export class RenderStudioPanel {
     htmlBtn.className = 'cgs-rs-chip-btn';
     htmlBtn.setAttribute('data-rs-export-html', '');
     htmlBtn.setAttribute('data-tooltip', 'Interactive 3D volume render in one HTML file that opens offline (gas cube, downsampled)');
-    htmlBtn.innerHTML = `${renderControlGlassIcon('map-ifu-cube', 20)}<span>Offline HTML</span>`;
+    htmlBtn.innerHTML = `${renderControlGlassIcon('export-html', 20)}<span>Offline HTML</span>`;
     htmlBtn.addEventListener('click', () => {
       void this.exportOfflineHtml(htmlBtn, status);
     });
