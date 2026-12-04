@@ -282,11 +282,13 @@ impl AdaptiveClipmapBrick {
         // Vec allocation and zero duplicate cbrt() calls).
         let (mut fine_cells, mut coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
             if let Some(idx) = index {
-                // A cell touches the brick iff its centre lies within the half-diagonal plus its
-                // deposit radius max(h, GAS_H_MIN_VOX voxels); one extra voxel absorbs f32 rounding.
-                // Over-inclusion is harmless because classify_cell re-tests every candidate.
+                // classify_cell accepts a cell whose centre lies in the brick grown by its deposit
+                // radius max(h, GAS_H_MIN_VOX voxels) on every axis, i.e. within sqrt(3)(hw + rad)
+                // of the centre; one extra voxel absorbs f32 rounding. Over-inclusion is harmless
+                // because classify_cell re-tests every candidate.
                 let max_rad = idx.max_kernel_kpc.max(GAS_H_MIN_VOX as f64 * voxel_size_kpc);
-                let cull_r = (hw * 3.0_f64.sqrt() + max_rad * (1.0 + 1e-5) + voxel_size_kpc) as f32;
+                let cull_r =
+                    (3.0_f64.sqrt() * (hw + max_rad) * (1.0 + 1e-5) + voxel_size_kpc) as f32;
                 let candidate_ids = idx.within_radius(
                     [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
                     cull_r,
@@ -1491,12 +1493,13 @@ mod tests {
         snap
     }
 
-    /// Small dense cells near the origin plus one diffuse cell 30 kpc away whose gas kernel
-    /// `2 r_eq ~ 39 kpc` reaches the brick although its `hsml` is only 0.1 kpc.
+    /// Small dense cells near the origin, one diffuse cell 30 kpc away whose gas kernel
+    /// `2 r_eq ~ 39 kpc` reaches the brick although its `hsml` is only 0.1 kpc, and one in the
+    /// corner shell (`|x| = |y| = |z| = 40 kpc`) that `classify_cell`'s per-axis test accepts.
     fn diffuse_cell_snapshot() -> GasSnapshot {
-        let n = 64;
+        let n = 65;
         let mut snap = uniform_snapshot(n);
-        for i in 0..n - 1 {
+        for i in 0..n - 2 {
             let fi = i as f32;
             snap.x_kpc[i] = (fi * 1.7).sin() * 4.0;
             snap.y_kpc[i] = (fi * 2.3).cos() * 4.0;
@@ -1505,13 +1508,21 @@ mod tests {
             snap.temp_k[i] = 1e4 * (1.0 + (i % 5) as f32);
             snap.hsml_kpc[i] = 0.5;
         }
-        let d = n - 1;
+        let d = n - 2;
         snap.x_kpc[d] = 30.0;
         snap.nh_cm3[d] = 1e-6;
         snap.mass_msun[d] = 1e6;
         snap.temp_k[d] = 2e6;
         snap.vz_kms[d] = -150.0;
         snap.hsml_kpc[d] = 0.1;
+        let c = n - 1;
+        snap.x_kpc[c] = 40.0;
+        snap.y_kpc[c] = 40.0;
+        snap.z_kpc[c] = 40.0;
+        snap.nh_cm3[c] = 1e-6;
+        snap.mass_msun[c] = 1e6;
+        snap.temp_k[c] = 3e6;
+        snap.hsml_kpc[c] = 0.1;
         snap
     }
 
