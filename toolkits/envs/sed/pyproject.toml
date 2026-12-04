@@ -1,0 +1,22 @@
+# Managed environment "sed": Stellar population synthesis, SED fitting and photometry.
+# Relock with `scripts/lock_envs.sh sed` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-sed"
+version = "0"
+description = "Stellar population synthesis, SED fitting and photometry"
+requires-python = "==3.12.*"
+dependencies = [
+    "fsps",
+    "astro-sedpy",
+    "astro-prospector",
+    "bagpipes",
+    "nautilus-sampler",
+    "eazy",
+    "photutils",
+    "statmorph",
+    "sep",
+]
+
+[tool.halosight]
+# fsps is checked by version only: importing it needs the FSPS data files (SPS_HOME), installed by a later data-asset step.
+selftest-imports = ["sedpy", "prospect", "bagpipes", "nautilus", "eazy", "photutils", "statmorph", "sep"]

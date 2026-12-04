@@ -3,6 +3,7 @@ import '../styles/settings-accent-theme.css';
 import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
+import { ManagedEnvsSection } from './ManagedEnvsSection';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
@@ -443,6 +444,7 @@ export class SettingsModal {
   private backendsError: string | null = null;
   /** The running or last finished in-app install, shown under its row. */
   private backendInstall: { id: string; line: string; running: boolean } | null = null;
+  private managedEnvs: ManagedEnvsSection | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
@@ -505,6 +507,7 @@ export class SettingsModal {
       }
       if (this.activeTab === 'scientific_backends') {
         void this.refreshBackendsStatus(false);
+        void this.managedEnvs?.refresh();
       }
     }
       this._bindRovingTablists();
@@ -552,6 +555,7 @@ export class SettingsModal {
     }
     if (normalized === 'scientific_backends' && this.openState) {
       void this.refreshBackendsStatus(false);
+      void this.managedEnvs?.refresh();
     }
   }
 
@@ -1614,6 +1618,10 @@ export class SettingsModal {
                 <div class="settings-backends-error" data-slot="backends-error" role="alert" hidden></div>
               </div>
 
+              <div class="settings-diag-card settings-backends-env-card settings-envs-card" data-slot="managed-envs" data-search-row data-search-keywords="managed environments install update remove repair uv lock pinned disk cache">
+                <div class="settings-backends-empty">Loading environments...</div>
+              </div>
+
               <div class="settings-group settings-backends-toolbar" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
                 <div class="settings-backends-controls-row">
                   <input
@@ -2080,6 +2088,8 @@ export class SettingsModal {
     });
 
     this.bindBackendsEvents();
+    const envsHost = this.el.querySelector<HTMLElement>('[data-slot="managed-envs"]');
+    if (envsHost) this.managedEnvs = new ManagedEnvsSection(envsHost, (title, detail) => this.opts.onNotify?.(title, detail));
 
     // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
