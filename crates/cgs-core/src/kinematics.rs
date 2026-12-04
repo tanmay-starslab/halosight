@@ -1295,7 +1295,7 @@ pub fn curve_of_growth_ew_ma(
 }
 
 /// Compute exact Voigt Curves of Growth across $\log_{10} N \in [11.5, 21.5]$ (`61` points)
-/// for any of the 16 canonical Cosmic Gas Studio ions and a slice of Doppler parameters $b$ [km/s].
+/// for any of the 16 canonical HaloSight ions and a slice of Doppler parameters $b$ [km/s].
 ///
 /// Accepts flexible ion keys (e.g. `"HI"`, `"HI 1216"`, `"OVI"`, `"OVI 1032"`, `"O VI"`,
 /// `"MgII 2796"`), returning `None` for unrecognized ions. If `b_values_kms` contains no

@@ -1730,7 +1730,7 @@ pub fn format_lya_mcrt_csv(res: &LyaMcrtResult) -> String {
     let mut out = String::with_capacity(256 + res.velocity_kms.len() * 32);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}",
+        "# HaloSight Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}",
         res.source_label,
         res.log_nhi,
         res.temp_k,
@@ -2459,7 +2459,7 @@ mod tests {
         let res = run_lya_shell_mcrt(&req).expect("static dusty shell");
         assert!(res.f_esc_lya > 0.0 && res.f_esc_lya < 1.0);
         let csv = format_lya_mcrt_csv(&res);
-        assert!(csv.starts_with("# Cosmic Gas Studio Ly-alpha MCRT ("));
+        assert!(csv.starts_with("# HaloSight Ly-alpha MCRT ("));
         assert_eq!(csv.lines().count(), 2 + res.velocity_kms.len());
 
         // 2. Verify snapshot MCRT with radial r2 pre-culling matches exact 10^17.2..10^21 clamp.

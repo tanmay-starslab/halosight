@@ -2128,7 +2128,7 @@ impl Default for AiWorkspaceState {
 impl AiWorkspaceState {
     pub fn new(skills_dir: PathBuf) -> Self {
         let proxy_timeout = Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS);
-        let user_agent = format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION);
+        let user_agent = format!("halosight/{}", cgs_core::ENGINE_VERSION);
         let proxy_client = reqwest::Client::builder()
             .user_agent(&user_agent)
             .redirect(reqwest::redirect::Policy::none())

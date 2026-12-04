@@ -6,7 +6,7 @@
 //!
 //! Provides:
 //! - Complete static registry metadata for all 4 active SALSA simulations (`TNG50-1`,
-//!   `Eagle100-1`, `Simba100-1`, `TNG-Cluster`), 14 published redshifts/snapshots (`z = 0.0..6.0`),
+//!   `Eagle100-1`, `Simba100-1`, `TNG-Cluster`), 15 published redshifts/snapshots (`z = 0.0..7.0`; `z = 7.0` is TNG50-1 only),
 //!   9 instruments (`idealized`, `DESI`, `KECK-HIRES-B14`, `COS-G130M`, `COS-G160M`, `COS-G185M`,
 //!   `SDSS-BOSS`, `4MOST-HRS`, `XSHOOTER-NIR-04`), 22 ions, 3 sightline configs
 //!   (`n1000d2-fullbox`, `n2000d2-rndfullbox`, `n50d2-rndzoomhalos`), and `dm`/`frm` LOS integrals.
@@ -64,11 +64,12 @@ pub const SALSA_SIMULATIONS: &[SalsaSimulationSpec] = &[
         active: true,
         box_size_ckpc_h: 35_000.0,
         little_h: 0.6774,
-        spectra_file_count: 282,
+        // Live index 2026-12-04: 283 spectra files (z=7.0 adds XSHOOTER-NIR-04 MgII), see docs/SALSA_PARITY.md.
+        spectra_file_count: 283,
         integral_file_count: 26,
         sightline_configs: &["n1000d2-fullbox", "n2000d2-rndfullbox"],
         integral_fields: &["dm", "frm"],
-        max_redshift: 6.0,
+        max_redshift: 7.0,
     },
     SalsaSimulationSpec {
         name: "Eagle100-1",
@@ -111,11 +112,11 @@ pub struct SalsaEpochSpec {
     pub redshift: f64,
     /// Canonical redshift tag used in filenames (`"0.0"`, `"0.7"`, `"6.0"`, ...).
     pub z_tag: &'static str,
-    /// Standard TNG full-snapshot number (`99` at `z=0.0` down to `13` at `z=6.0`).
+    /// Standard TNG full-snapshot number (`99` at `z=0.0` down to `11` at `z=7.0`).
     pub tng_snapshot: u32,
 }
 
-/// All 14 published SALSA redshift epochs.
+/// All 15 published SALSA redshift epochs.
 pub const SALSA_REDSHIFTS: &[SalsaEpochSpec] = &[
     SalsaEpochSpec { redshift: 0.0, z_tag: "0.0", tng_snapshot: 99 },
     SalsaEpochSpec { redshift: 0.1, z_tag: "0.1", tng_snapshot: 91 },
@@ -131,6 +132,8 @@ pub const SALSA_REDSHIFTS: &[SalsaEpochSpec] = &[
     SalsaEpochSpec { redshift: 4.0, z_tag: "4.0", tng_snapshot: 21 },
     SalsaEpochSpec { redshift: 5.0, z_tag: "5.0", tng_snapshot: 17 },
     SalsaEpochSpec { redshift: 6.0, z_tag: "6.0", tng_snapshot: 13 },
+    // TNG snapshot 11 has z = 7.0054 (GET /api/TNG50-1/snapshots/11/).
+    SalsaEpochSpec { redshift: 7.0, z_tag: "7.0", tng_snapshot: 11 },
 ];
 
 /// Spectral configuration for a SALSA instrument preset.
@@ -1830,11 +1833,43 @@ pub fn temet_payload_to_ion_spectra(payload: &TemetSingleSpectrumPayload) -> Vec
 mod tests {
     use super::*;
 
+    /// Every file in the recorded live SALSA index must be reachable through the registry, and the
+    /// per-simulation file counts must match it (docs/SALSA_PARITY.md).
+    #[test]
+    fn registry_covers_live_salsa_index() {
+        let index = include_str!("../../tests/fixtures/salsa_live_index_2026-12-04.txt");
+        let mut spectra = std::collections::HashMap::<String, u32>::new();
+        let mut integrals = std::collections::HashMap::<String, u32>::new();
+        for name in index.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let p = parse_salsa_filename(name).unwrap_or_else(|| panic!("unparsed {name}"));
+            let sim = salsa_simulation_spec(&p.sim).unwrap_or_else(|| panic!("sim {name}"));
+            let ep = salsa_epoch_by_redshift(p.redshift).unwrap_or_else(|| panic!("z {name}"));
+            assert_eq!(ep.z_tag, p.z_tag, "{name}");
+            assert!(p.redshift <= sim.max_redshift, "{name}");
+            assert!(sim.sightline_configs.contains(&p.config.as_str()), "config {name}");
+            assert!(salsa_sightline_config_spec(&p.config).is_some(), "config {name}");
+            if p.is_integral {
+                assert!(sim.integral_fields.contains(&p.ion.as_str()), "field {name}");
+                *integrals.entry(p.sim).or_default() += 1;
+            } else {
+                assert!(salsa_instrument_spec(&p.instrument).is_some(), "instrument {name}");
+                assert!(salsa_ion_spec(&p.ion).is_some(), "ion {name}");
+                *spectra.entry(p.sim).or_default() += 1;
+            }
+        }
+        for sim in SALSA_SIMULATIONS {
+            let n_spec = spectra.get(sim.name).copied().unwrap_or(0);
+            let n_int = integrals.get(sim.name).copied().unwrap_or(0);
+            assert_eq!(n_spec, sim.spectra_file_count, "{}", sim.name);
+            assert_eq!(n_int, sim.integral_file_count, "{}", sim.name);
+        }
+    }
+
     #[test]
     fn test_registry_completeness() {
         let cat = salsa_registry_catalog();
         assert_eq!(cat.simulations.len(), 4);
-        assert_eq!(cat.redshifts.len(), 14);
+        assert_eq!(cat.redshifts.len(), 15);
         assert_eq!(cat.instruments.len(), 9);
         assert_eq!(cat.ions.len(), 22);
         assert_eq!(cat.sightline_configs.len(), 3);
@@ -1875,6 +1910,8 @@ mod tests {
         assert_eq!(salsa_epoch_by_redshift(0.0).unwrap().tng_snapshot, 99);
         assert_eq!(salsa_epoch_by_redshift(0.7).unwrap().tng_snapshot, 59);
         assert_eq!(salsa_epoch_by_tng_snapshot(13).unwrap().z_tag, "6.0");
+        assert_eq!(salsa_epoch_by_tng_snapshot(11).unwrap().z_tag, "7.0");
+        assert_eq!(salsa_epoch_by_redshift(7.0054).unwrap().tng_snapshot, 11);
 
         // Verify configs & integral fields
         assert!(salsa_sightline_config_spec("n1000d2-fullbox").unwrap().is_uniform_grid);

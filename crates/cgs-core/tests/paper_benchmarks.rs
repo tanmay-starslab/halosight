@@ -1,5 +1,5 @@
 //! Reproducible Scientific Verification & Performance Benchmarks for the
-//! Cosmic Gas Studio JOSS & ApJS Publication Package (GitHub Issue #222).
+//! HaloSight JOSS & ApJS Publication Package (GitHub Issue #222).
 //!
 //! Run directly with:
 //!   cargo test -p cgs-core --test paper_benchmarks -- --nocapture

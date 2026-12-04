@@ -145,7 +145,7 @@ async fn check_update_from_url(
         .http_client
         .get(releases_api_url)
         .timeout(Duration::from_secs(5))
-        .header(header::USER_AGENT, "Cosmic-Gas-Studio")
+        .header(header::USER_AGENT, "HaloSight")
         .header(header::ACCEPT, "application/vnd.github+json");
 
     if let Ok(token) = std::env::var("GITHUB_TOKEN") {

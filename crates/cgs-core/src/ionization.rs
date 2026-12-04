@@ -179,7 +179,7 @@ pub const T_MAX: f64 = 9.0;
 pub const LOGF_MIN: f64 = -12.0;
 pub const LOGF_MAX: f64 = 0.0;
 
-/// Canonical 16 astrophysical ions tracked by Cosmic Gas Studio.
+/// Canonical 16 astrophysical ions tracked by HaloSight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IonId {
     HI = 0,

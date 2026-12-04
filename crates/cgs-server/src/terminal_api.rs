@@ -3,7 +3,7 @@
 //! Phase B — Agentic Astrophysics Workbench:
 //! Provides a strictly opt-in, loopback- and token-gated local command execution endpoint
 //! so researchers can run `cgs` CLI commands, local Python scripts, and HPC job queries
-//! directly from the Cosmic Gas Studio Terminal Drawer and save outputs as artifacts.
+//! directly from the HaloSight Terminal Drawer and save outputs as artifacts.
 //!
 //! ## Security Invariants
 //! 1. **Disabled by default**: execution is refused with `403 Forbidden` unless

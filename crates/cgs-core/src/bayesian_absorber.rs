@@ -2,7 +2,7 @@
 //! Absorber Inference Engine (`bayesian_absorber.rs`).
 //!
 //! Pure-Rust, zero-C-dependency, `rayon`-parallelized Bayesian inverse-modeling engine
-//! operating directly on Cosmic Gas Studio's embedded 4D CLOUDY `c17.03 / FG11` and
+//! operating directly on HaloSight's embedded 4D CLOUDY `c17.03 / FG11` and
 //! `c23.01 / FG20` ionization grids (`crate::ionization`).
 //!
 //! Implements:
@@ -3262,7 +3262,7 @@ pub fn builtin_absorber_presets() -> Vec<AbsorberPreset> {
 /// Format publication-ready ApJ `deluxetable*` LaTeX summary of Bayesian absorber inference.
 pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str("% Cosmic Gas Studio — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
+    out.push_str("% HaloSight — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
     out.push_str("\\begin{deluxetable*}{lccccc}\n");
     let _ = writeln!(
         out,
@@ -3346,7 +3346,7 @@ pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(est_cap);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
+        "# HaloSight Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
         res.system_name,
         res.redshift,
         res.model_label,
@@ -4203,7 +4203,7 @@ mod tests {
             assert!(pair.level_68 >= pair.level_95 && pair.level_95 > 0.0);
         }
         let csv = format_bayesian_csv(&res);
-        assert!(csv.contains("# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference"));
+        assert!(csv.contains("# HaloSight Wave 43B Bayesian Absorber Inference"));
         assert_eq!(
             csv.lines().filter(|l| !l.starts_with('#')).count(),
             1 + res.scatter_samples.len()
