@@ -353,11 +353,6 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
-          <div class="beginner-callout labs-beginner-callout" data-beginner-callout="labs-intuition" role="note" aria-label="Beginner scientific intuition">
-            <span class="beginner-callout-badge">Guide</span>
-            <span class="beginner-callout-text">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</span>
-          </div>
-
           <section
             class="physical-intuition-strip"
             data-slot="physical-intuition-strip"
@@ -377,6 +372,7 @@ export class LabsHubModal {
               <span class="physical-intuition-chevron" aria-hidden="true"></span>
             </button>
             <div id="labs-hub-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
+              <p class="physical-intuition-text physical-intuition-lead" data-slot="intuition-lead">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</p>
               <p class="physical-intuition-text" data-slot="intuition-text"></p>
               <div class="physical-intuition-pills" data-slot="intuition-pills" role="group" aria-label="Core observables">
                 ${intuitionPillsHtml}

@@ -526,6 +526,20 @@
   flex-direction: column;
   gap: 8px;
   z-index: 28;
+  /* Stay between the story/picker band and the camera dock; scroll rather than collide. */
+  max-height: calc(100% - 102px - 120px);
+  overflow-y: auto;
+}
+
+.exp-beam-source {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.exp-beam-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .exp-beam-head {

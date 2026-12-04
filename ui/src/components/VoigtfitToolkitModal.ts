@@ -59,6 +59,10 @@ export interface VoigtfitComponentResult {
   b_turb_err_kms: number;
   tie_kinematics: boolean;
   ions: VoigtfitIonComponentResult[];
+  /** Parameters that ended on their fit bound (`v_kms`, `b_turb_kms`, `log_t_k`, `log_n_<ion>`). */
+  at_bound?: string[];
+  /** `log_t_k` was held at its input value, not fitted. */
+  log_t_fixed?: boolean;
 }
 
 export interface VoigtfitLineResult {
@@ -84,6 +88,8 @@ export interface VoigtfitLineResult {
 
 export interface VoigtfitFitSummary {
   converged: boolean;
+  /** `converged`, `stalled`, `max_iter` or `not_run`. */
+  termination?: string;
   iterations: number;
   n_pixels_total: number;
   n_free_params: number;
@@ -168,7 +174,7 @@ const PRESET_MAP: Record<VoigtfitPresetId, { label: string; summary: string; req
         },
       ],
       run_lm_fit: true,
-      fit_temperature: true,
+      fit_temperature: false,
       max_iter: 35,
       seed: 202501,
     },
@@ -209,7 +215,7 @@ const PRESET_MAP: Record<VoigtfitPresetId, { label: string; summary: string; req
         },
       ],
       run_lm_fit: true,
-      fit_temperature: true,
+      fit_temperature: false,
       max_iter: 35,
       seed: 202502,
     },
@@ -405,6 +411,10 @@ function ensureStyles(): void {
   background: rgba(16, 185, 129, 0.18);
   color: #a7f3d0;
   border-color: rgba(16, 185, 129, 0.42);
+}
+.vf-tk-flag {
+  font-size: 0.72rem;
+  color: var(--text-muted, #94a3b8);
 }
 .vf-tk-btn {
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
@@ -606,6 +616,8 @@ function ensureStyles(): void {
   display: block;
 }
 .vf-tk-table-wrap {
+  /* A shrinkable flex child with overflow collapses to its border (2px) in the results column. */
+  flex-shrink: 0;
   overflow-x: auto;
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   border-radius: 10px;
@@ -1297,7 +1309,9 @@ export class VoigtfitToolkitModal {
         ? 'No fit (0 iter)'
         : res.summary.converged
           ? `${res.summary.iterations} iter`
-          : `Max (${res.summary.iterations})`,
+          : res.summary.termination === 'stalled'
+            ? `Stalled (${res.summary.iterations})`
+            : `Max (${res.summary.iterations})`,
     );
 
     const pills = this.q<HTMLDivElement>('#vf-line-pills');
@@ -1325,20 +1339,28 @@ export class VoigtfitToolkitModal {
     const tbody = this.q<HTMLTableSectionElement>('#vf-comp-tbody');
     if (tbody) {
       const rows: string[] = [];
+      // A value on its fit bound or held fixed has no error bar.
+      const pm = (c: VoigtfitComponentResult, name: string, val: number, err: number, fixed = false): string => {
+        if (fixed) return `${fmtFinite(val, 2)} <span class="vf-tk-flag" data-tooltip="Held fixed, not fitted">fixed</span>`;
+        if (c.at_bound?.includes(name)) {
+          return `${fmtFinite(val, 2)} <span class="vf-tk-flag" data-tooltip="At the fit bound: a limit, not a measurement">bound</span>`;
+        }
+        return `${fmtFinite(val, 2)} &plusmn; ${fmtFinite(err, 2)}`;
+      };
       for (const c of res.components) {
         for (const ion of c.ions) {
           rows.push(`
             <tr>
               <td>C${c.index + 1}</td>
-              <td>${fmtFinite(c.v_kms, 2)} &plusmn; ${fmtFinite(c.v_err_kms, 2)}</td>
+              <td>${pm(c, 'v_kms', c.v_kms, c.v_err_kms)}</td>
               <td>${fmtFinite(c.z_comp, 6)}</td>
-              <td>${fmtFinite(c.log_t_k, 2)} &plusmn; ${fmtFinite(c.log_t_err_k, 2)}</td>
+              <td>${pm(c, 'log_t_k', c.log_t_k, c.log_t_err_k, c.log_t_fixed === true)}</td>
               <td>${fmtFinite(c.b_turb_kms, 2)}</td>
               <td>${escapeHtml(ion.ion)}</td>
               <td>${fmtFinite(ion.b_thermal_kms, 2)}</td>
               <td>${fmtFinite(ion.b_total_kms, 2)}</td>
               <td>${Math.round(ion.thermal_fraction * 100)}%</td>
-              <td>${fmtFinite(ion.log_n, 2)} &plusmn; ${fmtFinite(ion.log_n_err, 2)}</td>
+              <td>${pm(c, `log_n_${ion.ion}`, ion.log_n, ion.log_n_err)}</td>
             </tr>`);
         }
       }

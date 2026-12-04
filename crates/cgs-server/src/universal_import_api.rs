@@ -501,9 +501,15 @@ fn load_blocking(
 
     bail_if_cancelled(cancelled)?;
     let index = cgs_core::raycast::SpatialIndex::build(&snapshot);
-    // Last check right before the swap: the server must not change snapshots behind a closed UI.
-    bail_if_cancelled(cancelled)?;
-    let open_resp = state.install_indexed_snapshot(snapshot, index, source.clone());
+    // Same steps as `star_hsml.publish` (drop a deferred-stars entry from an earlier HDF5 open,
+    // under the fill lock), with the KD-tree built outside the lock and a last cancel check after
+    // taking it: the server must not change snapshots behind a closed UI.
+    let open_resp = {
+        let _no_fills = state.star_hsml.hold_fills();
+        bail_if_cancelled(cancelled)?;
+        state.star_hsml.set(None);
+        state.install_indexed_snapshot(snapshot, index, source.clone())
+    };
     let snapshot_version = state.current_snapshot_version();
 
     Ok(ImportLoadResponse {
