@@ -94,6 +94,12 @@ FRAME_JS = r"""
     },
     // drop the focus a click left behind, so a focus tooltip is not mistaken for a static surface
     blur() { const a = document.activeElement; if (a && a !== document.body && a.tagName !== 'IFRAME') a.blur(); },
+    // a menu is open (here or in the host page) and the anchor is not in it: the app shows no tooltip
+    menuOpenElsewhere(i) {
+      const e = window.__tsEls[i], sel = '[aria-haspopup="menu"][aria-expanded="true"]';
+      if (document.querySelector(sel) && !e.closest('[role="menu"]')) return true;
+      try { return window.parent !== window && !!window.parent.document.querySelector(sel); } catch { return false; }
+    },
     hovered(i) { const e = window.__tsEls[i]; return !!e && e.isConnected && e.matches(':hover'); },
     // scroll an off-screen anchor (inside a scrolling lab or panel) into view; false when something else covers it
     reach(i) {
@@ -119,7 +125,8 @@ FRAME_JS = r"""
     // tooltips visible now that were not visible at baseline, plus native and pseudo ones on the hover chain
     count() {
       const base = window.__tsBase || new Set();
-      const found = surfaces().filter((e) => !base.has(e)).map((e) => 'surface ' + desc(e) + ' ' + (e.textContent || '').trim().slice(0, 40));
+      const found = surfaces().filter((e) => !base.has(e)).map((e) =>
+        (e.matches('.menu-dropdown.open,[role="menu"]') ? 'menu ' : 'surface ') + desc(e) + ' ' + (e.textContent || '').trim().slice(0, 40));
       const hov = [...document.querySelectorAll(':hover')];
       const deepest = hov[hov.length - 1];
       if (deepest) {
@@ -233,7 +240,11 @@ def sweep_state(page, name, max_anchors, wait_ms):
         page.wait_for_timeout(wait_ms)
         found = each_frame(page, "window.__ts.count()")
         checked += 1
-        if len(found) > 1:
+        if f.evaluate("i => window.__ts.menuOpenElsewhere(i)", i):
+            # over an open menu the menu is the one popup: any tooltip on top of it is a duplicate
+            if any(not x.startswith("menu ") for x in found):
+                dups.append({"state": name, "anchor": d, "tooltips": found})
+        elif len(found) > 1:
             dups.append({"state": name, "anchor": d, "tooltips": found})
         elif not found:
             missing.append({"state": name, "anchor": d})
