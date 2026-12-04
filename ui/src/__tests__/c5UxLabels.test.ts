@@ -36,4 +36,13 @@ describe('c5 UX labels', () => {
     assert.match(explorer, /data-exp-cam="wide-halo"/);
     assert.match(explorer, /CAMERA_LABELS\[obj\.scale\]/);
   });
+
+  it('Explorer picker cannot sit on the 3D icon rail: the iframe hides the rail from first paint', () => {
+    // Checked in the browser on all four scales at 1440x900: no visible rail button under the picker.
+    const unified3d = repo('portals/unified3d/index.html');
+    const viewport = src('components/Viewport3D.ts');
+    assert.match(unified3d, /\[data-ui-mode="explorer"\] #v3d-left-rail,/);
+    assert.match(unified3d, /document\.documentElement\.dataset\.uiMode = uiModeParam === "explorer"/);
+    assert.match(viewport, /params\.set\('ui_mode', state\.uiMode\)/);
+  });
 });
