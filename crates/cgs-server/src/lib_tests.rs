@@ -8209,14 +8209,22 @@ use std::io::Read;
         assert_eq!(hs("x-cgs-source"), "unit-test-cgm");
         assert_eq!(hs("x-cgs-dim"), "17");
         assert_eq!(hs("x-cgs-field"), j.field);
-        assert_eq!(hf("x-cgs-voxel-size-kpc"), j.voxel_size_kpc);
-        assert_eq!(hf("x-cgs-voxel-size-pc"), j.voxel_size_pc);
-        assert_eq!(hf("x-cgs-half-size-kpc"), j.half_size_kpc);
+        // serde_json's default float parser can be 1 ulp off, so compare to 1e-14 relative
+        // (the old fixed-decimal headers were off by percent).
+        let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-14 * b.abs(), "{a} vs {b}");
+        close(hf("x-cgs-voxel-size-kpc"), j.voxel_size_kpc);
+        close(hf("x-cgs-voxel-size-pc"), j.voxel_size_pc);
+        close(hf("x-cgs-half-size-kpc"), j.half_size_kpc);
+        assert_eq!(hf("x-cgs-half-size-kpc"), 1.0e-3);
+        assert_eq!(hf("x-cgs-voxel-size-kpc"), 2.0e-3 / 17.0);
         let center: Vec<f64> = hs("x-cgs-center-kpc")
             .split(',')
             .map(|v| v.parse().unwrap())
             .collect();
-        assert_eq!(center, j.center_kpc.to_vec());
+        assert_eq!(center, vec![0.123456789, -1.0e-7, 2.5]);
+        for (a, b) in center.iter().zip(j.center_kpc) {
+            close(*a, b);
+        }
         assert_eq!(hs("x-cgs-min").parse::<f32>().unwrap(), j.min_val);
         assert_eq!(hs("x-cgs-max").parse::<f32>().unwrap(), j.max_val);
         assert_eq!(hs("x-cgs-non-empty-voxels"), j.non_empty_voxels.to_string());
