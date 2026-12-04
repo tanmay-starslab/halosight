@@ -22,16 +22,53 @@ use cgs_core::columnar_ipc::{
 use cgs_core::io::multifile::apply_eeos_unless_grid_code;
 use cgs_core::snapshot::{GasSnapshot, SnapshotMeta};
 use cgs_core::universal_import::{
-    convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
-    load_demo_raw_dataset, parse_dataset_bytes, parse_dataset_path, resolve_units_for_mapping,
-    suggest_schema_mapping, ImportDiagnostics, ParsedRawDataset, SchemaMapping, UnitConversionSpec,
-    UniversalImportError,
+    check_required_mapping_for_load, convert_to_gas_snapshot, ignored_units_override_warning,
+    import_formats_catalog, inspect_parsed_dataset, load_demo_raw_dataset, parse_dataset_bytes,
+    parse_dataset_path_with_sibling_check, resolve_units_for_mapping, suggest_schema_mapping,
+    ImportDiagnostics, ParsedRawDataset, SchemaMapping, UnitConversionSpec, UniversalImportError,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Maximum local file size (128 MiB) permitted by `/api/import/inspect` and `/api/import/load`.
 const MAX_IMPORT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum decoded size of an uploaded file (`content_text` / `content_base64`). Larger files
+/// are read from disk through `path`. Keep in sync with `MAX_UPLOAD_BYTES` in
+/// `ui/src/components/UniversalImporterModal.ts`.
+pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Request body ceiling for `/api/import/inspect` and `/api/import/load`: a base64 upload of
+/// `MAX_UPLOAD_BYTES` (4/3 expansion) plus 1 MiB for the JSON mapping and units.
+pub const MAX_IMPORT_BODY_BYTES: usize = MAX_UPLOAD_BYTES / 3 * 4 + 1024 * 1024;
+
+/// Inspect and load each parse up to 128 MiB and run a full conversion; two at a time at most.
+/// The permit is held inside the blocking task, so an aborted request keeps its slot until the
+/// work actually stops.
+fn import_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))))
+}
+
+/// Sets the flag when the handler future is dropped (client disconnect), so the blocking task
+/// can skip installing a snapshot the UI no longer expects.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn bail_if_cancelled(cancelled: &AtomicBool) -> Result<(), UniversalImportError> {
+    if cancelled.load(Ordering::SeqCst) {
+        Err(UniversalImportError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 
 /// Supported dataset file extensions for local path imports.
 const ALLOWED_IMPORT_EXTS: &[&str] = &[
@@ -59,6 +96,7 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
 /// target (including resolved symlinks) to allowed data roots, verifies a regular file,
 /// enforces the supported dataset extension allowlist and `MAX_IMPORT_FILE_BYTES` ceiling,
 /// and redacts filesystem paths to basename in error messages.
+#[cfg(test)]
 fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
     let allowed_roots = crate::security::allowed_data_roots(None, true);
     validate_import_path_with_roots(raw, &allowed_roots)
@@ -232,9 +270,24 @@ fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, UniversalImportError> {
     let mut out = Vec::with_capacity((b64.len() * 3) / 4);
     let mut buf = 0u32;
     let mut bits = 0u8;
+    let mut padding = 0usize;
     for b in b64.bytes() {
-        if b.is_ascii_whitespace() || b == b'=' {
+        if b.is_ascii_whitespace() {
             continue;
+        }
+        if b == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return Err(UniversalImportError::InvalidFormat(
+                    "Invalid base64: more than two '=' padding characters".into(),
+                ));
+            }
+            continue;
+        }
+        if padding > 0 {
+            return Err(UniversalImportError::InvalidFormat(
+                "Invalid base64: '=' padding is only allowed at the end".into(),
+            ));
         }
         let val: u32 = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -255,7 +308,22 @@ fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, UniversalImportError> {
             out.push(((buf >> bits) & 0xff) as u8);
         }
     }
+    // A single leftover sextet (6 bits) cannot encode a byte: the input was truncated.
+    if bits == 6 {
+        return Err(UniversalImportError::InvalidFormat(
+            "Invalid base64: truncated input".into(),
+        ));
+    }
     Ok(out)
+}
+
+fn check_upload_size(len: usize) -> Result<(), UniversalImportError> {
+    if len > MAX_UPLOAD_BYTES {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Uploaded file is {len} bytes; uploads are limited to {MAX_UPLOAD_BYTES} bytes. Enter the file path instead."
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_raw_dataset(
@@ -265,12 +333,32 @@ fn resolve_raw_dataset(
     content_text: Option<&str>,
     content_base64: Option<&str>,
 ) -> Result<(ParsedRawDataset, String), UniversalImportError> {
+    let allowed_roots = crate::security::allowed_data_roots(None, true);
+    resolve_raw_dataset_with_roots(
+        demo_id,
+        path,
+        filename,
+        content_text,
+        content_base64,
+        &allowed_roots,
+    )
+}
+
+fn resolve_raw_dataset_with_roots(
+    demo_id: Option<&str>,
+    path: Option<&str>,
+    filename: Option<&str>,
+    content_text: Option<&str>,
+    content_base64: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> Result<(ParsedRawDataset, String), UniversalImportError> {
     if let Some(demo) = demo_id.map(str::trim).filter(|s| !s.is_empty()) {
         let raw = load_demo_raw_dataset(demo)?;
         return Ok((raw, format!("universal-demo://{demo}")));
     }
     if let Some(b64) = content_base64.map(str::trim).filter(|s| !s.is_empty()) {
         let bytes = decode_base64_payload(b64)?;
+        check_upload_size(bytes.len())?;
         let fname = filename.map(str::trim).filter(|s| !s.is_empty());
         let raw = parse_dataset_bytes(&bytes, fname)?;
         return Ok((
@@ -279,6 +367,7 @@ fn resolve_raw_dataset(
         ));
     }
     if let Some(text) = content_text.filter(|s| !s.trim().is_empty()) {
+        check_upload_size(text.len())?;
         let fname = filename.map(str::trim).filter(|s| !s.is_empty());
         let raw = parse_dataset_bytes(text.as_bytes(), fname)?;
         return Ok((
@@ -287,8 +376,11 @@ fn resolve_raw_dataset(
         ));
     }
     if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = validate_import_path(p)?;
-        let raw = parse_dataset_path(&canonical)?;
+        let canonical = validate_import_path_with_roots(p, allowed_roots)?;
+        // Sibling files (RAMSES hydro table) get the same confinement, file-type and size checks.
+        let raw = parse_dataset_path_with_sibling_check(&canonical, &|sib: &Path| {
+            validate_import_path_with_roots(&sib.to_string_lossy(), allowed_roots)
+        })?;
         return Ok((raw, sanitized_file_label(&canonical)));
     }
     Err(UniversalImportError::InvalidFormat(
@@ -306,7 +398,13 @@ pub async fn import_formats_handler() -> Response {
 
 /// `POST /api/import/inspect`
 pub async fn import_inspect_handler(Json(req): Json<ImportInspectRequest>) -> Response {
+    let Ok(permit) = import_semaphore().acquire_owned().await else {
+        return busy_response();
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let (raw, _src) = resolve_raw_dataset(
             req.demo_id.as_deref(),
             req.path.as_deref(),
@@ -314,6 +412,7 @@ pub async fn import_inspect_handler(Json(req): Json<ImportInspectRequest>) -> Re
             req.content_text.as_deref(),
             req.content_base64.as_deref(),
         )?;
+        bail_if_cancelled(&cancelled)?;
         inspect_parsed_dataset(&raw, req.mapping_override.as_ref(), req.units_override.as_ref())
     })
     .await;
@@ -338,36 +437,14 @@ pub async fn import_load_handler(
     State(state): State<AppState>,
     Json(req): Json<ImportLoadRequest>,
 ) -> Response {
-    let res = tokio::task::spawn_blocking(move || -> Result<ImportLoadResponse, UniversalImportError> {
-        let (raw, source) = resolve_raw_dataset(
-            req.demo_id.as_deref(),
-            req.path.as_deref(),
-            req.filename.as_deref(),
-            req.content_text.as_deref(),
-            req.content_base64.as_deref(),
-        )?;
-        let mapping = req.mapping.unwrap_or_else(|| {
-            let col_names: Vec<String> = raw.columns.keys().cloned().collect();
-            suggest_schema_mapping(&col_names)
-        });
-        let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
-
-        let (mut snapshot, diagnostics) =
-            convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
-        apply_eeos_unless_grid_code(&mut snapshot);
-
-        let open_resp = state.load_snapshot_blocking(snapshot, source.clone());
-        let snapshot_version = state.current_snapshot_version();
-
-        Ok(ImportLoadResponse {
-            status: "ok".into(),
-            source,
-            snapshot_version,
-            kdtree_build_ms: open_resp.kdtree_build_ms,
-            inferred_scale: diagnostics.inferred_scale.clone(),
-            meta: open_resp.meta,
-            diagnostics,
-        })
+    let Ok(permit) = import_semaphore().acquire_owned().await else {
+        return busy_response();
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load_blocking(&state, req, &cancelled)
     })
     .await;
 
@@ -384,6 +461,60 @@ pub async fn import_load_handler(
         )
             .into_response(),
     }
+}
+
+fn busy_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "Importer is shutting down" })),
+    )
+        .into_response()
+}
+
+/// Parse, convert and install a snapshot. Refuses to load placeholder density/temperature, and
+/// skips the swap if the client disconnected while parsing or building the KD-tree.
+fn load_blocking(
+    state: &AppState,
+    req: ImportLoadRequest,
+    cancelled: &AtomicBool,
+) -> Result<ImportLoadResponse, UniversalImportError> {
+    let (raw, source) = resolve_raw_dataset(
+        req.demo_id.as_deref(),
+        req.path.as_deref(),
+        req.filename.as_deref(),
+        req.content_text.as_deref(),
+        req.content_base64.as_deref(),
+    )?;
+    let mapping = req.mapping.unwrap_or_else(|| {
+        let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+        suggest_schema_mapping(&col_names)
+    });
+    check_required_mapping_for_load(&raw, &mapping)?;
+    let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
+
+    let (mut snapshot, mut diagnostics) =
+        convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
+    diagnostics
+        .warnings
+        .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
+    apply_eeos_unless_grid_code(&mut snapshot);
+
+    bail_if_cancelled(cancelled)?;
+    let index = cgs_core::raycast::SpatialIndex::build(&snapshot);
+    // Last check right before the swap: the server must not change snapshots behind a closed UI.
+    bail_if_cancelled(cancelled)?;
+    let open_resp = state.install_indexed_snapshot(snapshot, index, source.clone());
+    let snapshot_version = state.current_snapshot_version();
+
+    Ok(ImportLoadResponse {
+        status: "ok".into(),
+        source,
+        snapshot_version,
+        kdtree_build_ms: open_resp.kdtree_build_ms,
+        inferred_scale: diagnostics.inferred_scale.clone(),
+        meta: open_resp.meta,
+        diagnostics,
+    })
 }
 
 /// Optional JSON request payload for `POST /api/import/columnar/export`.
@@ -926,5 +1057,224 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn post_json(app: &axum::Router, uri: &str, body: String) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn big_csv(min_bytes: usize) -> String {
+        let mut s = String::from("x,y,z,n_H,T_K\n");
+        let mut i = 0u64;
+        while s.len() < min_bytes {
+            s.push_str(&format!("{},{},{},0.01,15000\n", i % 97, (i * 7) % 89, (i * 13) % 83));
+            i += 1;
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn test_import_body_limit_accepts_uploads_over_axum_default_and_rejects_over_cap() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-body-limit"),
+        );
+        let app = build_router(state);
+        // 3 MB used to fail with axum's 2 MB default body limit.
+        let body = serde_json::json!({ "filename": "big.csv", "content_text": big_csv(3 * 1024 * 1024) });
+        let (st, json) = post_json(&app, "/api/import/inspect", body.to_string()).await;
+        assert_eq!(st, StatusCode::OK, "{json}");
+        assert!(json["row_count"].as_u64().unwrap() > 100_000);
+
+        let over = "a".repeat(super::MAX_IMPORT_BODY_BYTES + 1);
+        let body = format!(r#"{{"filename":"x.csv","content_text":"{over}"}}"#);
+        let (st, _) = post_json(&app, "/api/import/inspect", body).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn test_upload_size_cap_and_strict_base64() {
+        assert!(super::check_upload_size(super::MAX_UPLOAD_BYTES).is_ok());
+        let err = super::check_upload_size(super::MAX_UPLOAD_BYTES + 1).unwrap_err();
+        assert!(err.to_string().contains("Enter the file path instead"));
+
+        assert_eq!(super::decode_base64_payload("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(super::decode_base64_payload("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(super::decode_base64_payload("data:text/csv;base64,aGk=").unwrap(), b"hi");
+        assert!(super::decode_base64_payload("aGV=sbG8").is_err(), "'=' mid-string");
+        assert!(super::decode_base64_payload("aGk===").is_err(), "three pad chars");
+        assert!(super::decode_base64_payload("aGVsb").is_err(), "truncated sextet");
+        assert!(super::decode_base64_payload("aGk*").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_base64_upload_inspect_and_load_and_required_mapping() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-b64"),
+        );
+        let app = build_router(state.clone());
+        let csv = "x,y,z,n_H,T_K\n1,2,3,0.01,15000\n4,5,6,0.02,450000\n";
+        let b64 = {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in csv.as_bytes().chunks(3) {
+                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+                for k in 0..4 {
+                    if k <= chunk.len() {
+                        out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        };
+        let (st, json) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "filename": "c.csv", "content_base64": b64 }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{json}");
+        assert_eq!(json["row_count"].as_u64(), Some(2));
+        assert_eq!(json["units_locked"].as_bool(), Some(false));
+        let mut mapping = json["suggested_mapping"].clone();
+
+        // Load with density unmapped is refused and does not touch the active snapshot.
+        mapping["density"] = serde_json::Value::Null;
+        let v0 = state.current_snapshot_version();
+        let (st, err) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "filename": "c.csv", "content_base64": b64, "mapping": mapping }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(err["error"].as_str().unwrap().contains("density"), "{err}");
+        assert_eq!(state.current_snapshot_version(), v0);
+
+        // Remapped mapping is carried through to load.
+        mapping["density"] = serde_json::json!("n_H");
+        let (st, json) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "filename": "c.csv", "content_base64": b64, "mapping": mapping }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{json}");
+        assert_eq!(json["diagnostics"]["num_gas_cells"].as_u64(), Some(2));
+        assert!(state.current_snapshot_version() > v0);
+    }
+
+    #[tokio::test]
+    async fn test_native_path_reports_units_locked_and_ignores_override() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-native"),
+        );
+        let app = build_router(state);
+        let dir = std::env::temp_dir().join(format!("cgs-uimp-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.cgs-snap");
+        let snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(1024)).unwrap();
+        std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let (st, base) = post_json(&app, "/api/import/inspect", serde_json::json!({ "path": p }).to_string()).await;
+        assert_eq!(st, StatusCode::OK, "{base}");
+        assert_eq!(base["units_locked"].as_bool(), Some(true));
+        let gadget = cgs_core::universal_import::UnitConversionSpec::from_preset(
+            cgs_core::universal_import::UnitPreset::Gadget4,
+        );
+        let (st, over) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "path": p, "units_override": gadget }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        for key in ["log_nh_hist", "log_temp_hist"] {
+            assert_eq!(base["diagnostics"][key]["p50"], over["diagnostics"][key]["p50"], "{key}");
+        }
+        assert_eq!(base["diagnostics"]["total_gas_mass_msun"], over["diagnostics"]["total_gas_mass_msun"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ramses_sibling_symlink_outside_roots_is_rejected() {
+        let base = std::env::temp_dir().join(format!("cgs-uimp-sib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let allowed = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![allowed.clone()];
+
+        let fixture = String::from_utf8(
+            cgs_core::universal_import::generate_demo_fixture_bytes("ramses_disk").unwrap().1,
+        )
+        .unwrap();
+        let (info, table) = fixture.split_once("# HYDRO_TABLE").unwrap();
+        let info_path = allowed.join("info_00001.txt");
+        std::fs::write(&info_path, info).unwrap();
+        std::fs::write(outside.join("secret.csv"), table.trim_start()).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.csv"), allowed.join("hydro_cells.csv")).unwrap();
+
+        let p = info_path.to_string_lossy().to_string();
+        let err = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, &roots)
+            .unwrap_err();
+        assert!(err.to_string().contains("outside allowed data roots"), "{err}");
+
+        // The same table as a regular file inside the roots is accepted.
+        std::fs::remove_file(allowed.join("hydro_cells.csv")).unwrap();
+        std::fs::write(allowed.join("hydro_cells.csv"), table.trim_start()).unwrap();
+        let (raw, _) = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, &roots).unwrap();
+        assert!(!raw.columns.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cancelled_load_does_not_swap_snapshot() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-uimp-cancel"),
+        );
+        let req = super::ImportLoadRequest {
+            demo_id: Some("swift_eagle".into()),
+            ..Default::default()
+        };
+        let v0 = state.current_snapshot_version();
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let err = super::load_blocking(&state, req.clone(), &cancelled).unwrap_err();
+        assert!(matches!(err, cgs_core::universal_import::UniversalImportError::Cancelled));
+        assert_eq!(state.current_snapshot_version(), v0);
+        assert!(state.loaded.read().unwrap().is_none());
+
+        // Dropping the guard (what happens when axum drops a disconnected handler) sets the flag.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(super::CancelOnDrop(std::sync::Arc::clone(&flag)));
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let live = std::sync::atomic::AtomicBool::new(false);
+        super::load_blocking(&state, req, &live).unwrap();
+        assert!(state.current_snapshot_version() > v0);
     }
 }

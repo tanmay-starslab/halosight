@@ -1070,6 +1070,17 @@ impl AppState {
         source: String,
     ) -> SnapshotOpenResponse {
         let index = SpatialIndex::build(&snapshot);
+        self.install_indexed_snapshot(snapshot, index, source)
+    }
+
+    /// Install a snapshot whose KD-tree was already built, so a caller can check for
+    /// cancellation between the (slow) build and the swap.
+    pub fn install_indexed_snapshot(
+        &self,
+        snapshot: GasSnapshot,
+        index: SpatialIndex,
+        source: String,
+    ) -> SnapshotOpenResponse {
         let build_ms = index.build_ms;
         let meta = snapshot.meta.clone();
         let entry = Arc::new(LoadedSnapshot {
