@@ -274,8 +274,11 @@ async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStat
             notes: None,
         });
     }
+    // Bounded so the dialog never sits on "Checking" when the network stalls (no default timeout).
     let update = app
-        .updater()
+        .updater_builder()
+        .timeout(Duration::from_secs(15))
+        .build()
         .map_err(|e| e.to_string())?
         .check()
         .await
