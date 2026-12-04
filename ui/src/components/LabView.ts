@@ -222,7 +222,7 @@ export class LabView {
           steps.length ? steps.map((s) => `${s.step}: ${s.package} ${s.version}`).join('; ') : `Interpreter: ${this.engine?.python ?? 'unknown'}`,
         )}">${escapeHtml(badge)}</span>
         ${canInstall ? `<button type="button" class="lab-btn" data-lab-install ${this.installing ? 'disabled' : ''}>${this.installing ? 'Installing' : `Install ${escapeHtml(m.upstream.package)}`}</button>` : ''}
-        ${this.opts.onOpenBuiltin ? '<button type="button" class="lab-btn" data-lab-builtin data-tooltip="The built-in HaloSight kernel works on line ratios you type in; it does not run PyNeb">Built-in (HaloSight)</button>' : ''}
+        ${this.opts.onOpenBuiltin ? `<button type="button" class="lab-btn" data-lab-builtin data-tooltip="${escapeHtml(`Built-in HaloSight kernel, not ${m.upstream.package}`)}">Built-in (HaloSight)</button>` : ''}
         <span class="lab-spacer"></span>
         <label class="lab-field lab-check"><input type="checkbox" data-lab-advanced ${this.session.advanced ? 'checked' : ''}/> Advanced</label>
         <select class="lab-btn" data-lab-recent aria-label="Recent sessions">${recentOpts || `<option value="${escapeHtml(this.sid)}">This session</option>`}</select>

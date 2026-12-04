@@ -33,10 +33,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
+use crate::backends_api::resolve_python_executable;
 use crate::upstream_runner::{
     allowed_upstream_data_roots, configure_sanitized_python_env, validate_upstream_local_path,
 };
-use crate::{resolve_python_executable, security, AppState};
+use crate::{security, AppState};
 
 /// Hard cap on any uploaded input, whatever the manifest says.
 pub const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;

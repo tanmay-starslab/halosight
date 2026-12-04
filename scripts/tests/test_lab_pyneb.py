@@ -172,3 +172,39 @@ def test_unreadable_labels_and_missing_balmer_lines_fail_loudly(tmp_path):
     # already dereddened intensities need no Balmer pair
     res = mod.compute(str(no_balmer), defaults(figure=False, corrected=True), log=lambda m: None)
     assert res["extinction_law"] == "No correction"
+
+
+def _demo_table():
+    rows = [r.split() for r in DEMO.read_text().splitlines() if r.strip()]
+    names = rows[0][1:]
+    vals = {r[0]: r[1:] for r in rows[1:]}
+    return names, vals
+
+
+def _write_layout(path: Path, layout: str, sep: str):
+    names, vals = _demo_table()
+    lines_ = [k for k in vals if not k.endswith("e")]
+    j = sep.join
+    if layout == "lines_in_rows":
+        out = [j(["LINE", *names])] + [j([k, *v]) for k, v in vals.items()]
+    elif layout == "lines_in_cols":
+        head = ["NAME"] + [c for k in lines_ for c in (k, k + "e")]
+        out = [j(head)] + [
+            j([n] + [c for k in lines_ for c in (vals[k][i], vals[k + "e"][i])]) for i, n in enumerate(names)
+        ]
+    else:  # lines_in_rows_err_cols
+        head = ["LINE"] + [c for n in names for c in (n, "err" + n)]
+        out = [j(head)] + [j([k] + [c for i in range(len(names)) for c in (vals[k][i], vals[k + "e"][i])]) for k in lines_]
+    path.write_text("\n".join(out) + "\n")
+
+
+@needs_pyneb
+@pytest.mark.parametrize("layout", ["lines_in_rows", "lines_in_cols", "lines_in_rows_err_cols"])
+@pytest.mark.parametrize("delim", ["whitespace", "comma", "tab"])
+def test_every_offered_layout_and_delimiter_gives_the_same_answer(tmp_path, layout, delim):
+    f = tmp_path / "lines.dat"
+    _write_layout(f, layout, {"whitespace": " ", "comma": ",", "tab": "\t"}[delim])
+    res = load_adapter().compute(str(f), defaults(figure=False, file_format=layout, delimiter=delim), log=lambda m: None)
+    by = {o["name"]: o for o in res["objects"]}
+    assert by["DEMO_A"]["Te"] == pytest.approx(10000, rel=0.01)
+    assert by["DEMO_B"]["ne"] == pytest.approx(1000, rel=0.05)
