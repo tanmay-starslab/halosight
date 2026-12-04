@@ -1279,8 +1279,7 @@ fn open_simulation_blocking(
                     .to_string(),
             );
         }
-        state.star_hsml.set(None);
-        let base = state.load_snapshot_blocking(final_snap, clean);
+        let base = state.star_hsml.publish(state, None, final_snap, clean);
         return Ok(SimulationOpenResponse {
             status: base.status,
             source: base.source,
@@ -1387,8 +1386,7 @@ fn open_simulation_blocking(
         );
     }
 
-    state.star_hsml.set(deferred_star_hsml);
-    let base = state.load_snapshot_blocking(snap, clean);
+    let base = state.star_hsml.publish(state, deferred_star_hsml, snap, clean);
     Ok(SimulationOpenResponse {
         status: base.status,
         source: base.source,

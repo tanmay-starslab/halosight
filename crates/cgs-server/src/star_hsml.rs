@@ -101,8 +101,21 @@ pub struct DeferredStarHsml {
 }
 
 impl DeferredStarHsml {
-    /// Record the deferral for the snapshot about to be published (`None` clears it). Call it
-    /// before publishing, so no request can see the snapshot without its pending entry.
+    /// Record the deferral for `snapshot` (`None` clears it) and publish it, both under the
+    /// fill lock, so no fill ever sees the entry and the loaded snapshot out of step.
+    pub fn publish(
+        &self,
+        state: &AppState,
+        pending: Option<Pending>,
+        snapshot: GasSnapshot,
+        source: String,
+    ) -> crate::SnapshotOpenResponse {
+        let _no_fills = self.hold_fills();
+        self.set(pending);
+        state.load_snapshot_blocking(snapshot, source)
+    }
+
+    /// Replace the pending entry; it is the only way an entry is dropped unfilled.
     pub fn set(&self, pending: Option<Pending>) {
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.armed.store(pending.is_some(), Ordering::Release);
@@ -150,9 +163,22 @@ pub fn loaded_star_ptr(l: &LoadedSnapshot) -> Option<usize> {
     star_hsml_ptr(l)
 }
 
-/// Fill the loaded snapshot's deferred star smoothing lengths if they are pending. Blocking;
-/// concurrent callers wait for one computation.
-pub fn ensure_blocking(state: &AppState) -> Result<(), String> {
+/// `l` is the snapshot the pending entry was made for, before or after a recenter clone,
+/// and still unfilled.
+fn is_pending(me: &DeferredStarHsml, l: &LoadedSnapshot) -> bool {
+    let g = me.pending.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|p| {
+        star_hsml_ptr(l) == Some(p.hsml_ptr)
+            || l.snapshot
+                .stars
+                .as_ref()
+                .is_some_and(|s| s.len() == p.num_stars && all_placeholder(&s.hsml_kpc))
+    })
+}
+
+/// Fill the deferred star smoothing lengths of the loaded snapshot if it is still `version`
+/// and still pending. Blocking; concurrent callers wait for one computation.
+pub fn ensure_blocking(state: &AppState, version: u64) -> Result<(), String> {
     let me = &state.star_hsml;
     if !me.armed.load(Ordering::Acquire) {
         return Ok(());
@@ -168,9 +194,8 @@ pub fn ensure_blocking(state: &AppState) -> Result<(), String> {
     let Some(current) = state.loaded.read().ok().and_then(|g| g.clone()) else {
         return Ok(());
     };
-    if !matches(&current, num_stars, hsml_ptr) {
-        // Another snapshot is loaded; its stars are not ours to fill.
-        me.clear_if(hsml_ptr);
+    // A newer snapshot is loaded (the caller answers 409), or this one is not ours to fill.
+    if current.version != version || !matches(&current, num_stars, hsml_ptr) {
         return Ok(());
     }
     drop(current);
@@ -237,9 +262,9 @@ pub async fn ensure(
     state: &AppState,
     loaded: Arc<LoadedSnapshot>,
 ) -> Result<Arc<LoadedSnapshot>, Box<Response>> {
-    if !state.star_hsml.armed.load(Ordering::Acquire) {
-        return Ok(loaded);
-    }
+    let err = |code: StatusCode, msg: String| {
+        Box::new((code, Json(serde_json::json!({ "error": msg }))).into_response())
+    };
     let active = state
         .loaded
         .read()
@@ -247,17 +272,30 @@ pub async fn ensure(
         .and_then(|g| g.clone())
         .is_some_and(|l| Arc::ptr_eq(&l, &loaded));
     if !active {
-        // Catalog-object and demo snapshots are never deferred.
+        // A published snapshot replaced (re-open, recenter, fill swap) while this request ran
+        // must not render its placeholders. Catalog-object and demo snapshots have version 0.
+        let unfilled = loaded.version != 0
+            && loaded
+                .snapshot
+                .stars
+                .as_ref()
+                .is_some_and(|s| !s.is_empty() && all_placeholder(&s.hsml_kpc));
+        if unfilled {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "The snapshot changed; retry.".to_string(),
+            ));
+        }
+        return Ok(loaded);
+    }
+    if !state.star_hsml.armed.load(Ordering::Acquire) || !is_pending(&state.star_hsml, &loaded) {
         return Ok(loaded);
     }
     let version = loaded.version;
     // Drop our reference so the fill can write in place.
     drop(loaded);
     let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || ensure_blocking(&st)).await;
-    let err = |code: StatusCode, msg: String| {
-        Box::new((code, Json(serde_json::json!({ "error": msg }))).into_response())
-    };
+    let res = tokio::task::spawn_blocking(move || ensure_blocking(&st, version)).await;
     match res {
         Ok(Ok(())) => {}
         Ok(Err(msg)) => {
@@ -470,7 +508,66 @@ mod tests {
             "star cube differs from the eager open"
         );
 
-        // Opening another snapshot drops the pending entry and its coordinates file.
+        // Re-open race: the new entry is recorded while the old (filled) snapshot is still
+        // loaded. A star request in that window must neither fill nor drop the entry.
+        let coords = StarCoordsFile::new();
+        let (snap2, _, deferred2) =
+            cgs_core::io::multifile::load_hdf5_subvolume_deferring_star_hsml(
+                &path,
+                &Default::default(),
+                coords.path(),
+            )
+            .unwrap();
+        assert!(deferred2);
+        let npy = coords.path().to_path_buf();
+        state
+            .star_hsml
+            .set(Some(Pending::for_snapshot(coords, &snap2).unwrap()));
+        let (st, _) = call(
+            &app,
+            "GET",
+            "/api/local-viz/stars/S1/gri.rgba.gz?n=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.star_hsml.fills(), 1);
+        assert!(
+            npy.is_file(),
+            "a request for the old snapshot dropped the new entry"
+        );
+        state.load_snapshot_blocking(snap2, path.to_string_lossy().into_owned());
+
+        // A stars_gri panel fills the new snapshot, through the clone-and-swap fallback
+        // because a reader holds it.
+        let reader = state.loaded.read().unwrap().clone();
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/api/maps/panel-grid",
+            Some(serde_json::json!({ "panels": ["stars_gri"], "resolution": 32 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(state.star_hsml.fills(), 2);
+        let after = state.loaded.read().unwrap().clone().unwrap();
+        assert!(
+            !Arc::ptr_eq(reader.as_ref().unwrap(), &after),
+            "expected clone-and-swap"
+        );
+        assert_eq!(hsml_bits(&state), eager_bits);
+        assert!(!npy.exists(), "filled entry keeps its coordinates file");
+
+        // The stale reader is told to retry instead of rendering placeholders.
+        let stale = reader.unwrap();
+        let resp = ensure(&state, stale)
+            .await
+            .err()
+            .expect("stale unfilled snapshot");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        drop(after);
+
+        // A plain open after a deferring one removes the entry and its file.
         let (st, _) = call(
             &app,
             "POST",
@@ -488,6 +585,7 @@ mod tests {
             .map(|p| p.coords.path().to_path_buf());
         let npy = npy.expect("re-open defers again");
         assert!(npy.is_file());
+        let unfilled = state.loaded.read().unwrap().clone().unwrap();
         let (st, _) = call(
             &app,
             "POST",
@@ -497,7 +595,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(!npy.exists());
-        assert_eq!(state.star_hsml.fills(), 1);
+        assert_eq!(state.star_hsml.fills(), 2);
+        // A request still holding the replaced, unfilled snapshot answers 409 and fills nothing.
+        let resp = ensure(&state, unfilled)
+            .await
+            .err()
+            .expect("replaced unfilled snapshot");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.star_hsml.fills(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
