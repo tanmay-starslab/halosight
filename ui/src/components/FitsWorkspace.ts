@@ -761,6 +761,7 @@ export class FitsWorkspace {
     stretchHi: number;
     stretchCtx: StretchContext;
   } | null = null;
+  private frameALimits: { map: Map2DDescriptor; key: string; limits: [number, number] } | null = null;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
     ensureFitsWorkspaceStyles();
@@ -2288,6 +2289,49 @@ export class FitsWorkspace {
     ctx.restore();
   }
 
+  private buildStretchContext(
+    desc: Map2DDescriptor,
+    lockedLimits: readonly [number, number] | null,
+  ): StretchContext {
+    const { values } = desc;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v === null || !Number.isFinite(v)) continue;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+      lo = 0;
+      hi = 1;
+    }
+    return prepareStretchContext(
+      values,
+      lo,
+      hi,
+      this.inspector.getStretch(),
+      Boolean(desc.diverging),
+      false,
+      this.inspector.getContrast(),
+      this.inspector.getBias(),
+      lockedLimits,
+    );
+  }
+
+  /** DS9 Frame > Match > Scale Limits: blink frame B reuses frame A's stretch limits. */
+  private getBlinkMatchedLimits(desc: Map2DDescriptor): [number, number] | null {
+    const frameA = this.currentMap;
+    if (!frameA || desc === frameA) return null;
+    if (!this.inspector.isBlinking() || !this.inspector.isFrameScaleMatched()) return null;
+    const key = this.inspector.getStretchCacheKey();
+    if (this.frameALimits?.map !== frameA || this.frameALimits.key !== key) {
+      const sctx = this.buildStretchContext(frameA, null);
+      this.frameALimits = { map: frameA, key, limits: [sctx.lo, sctx.hi] };
+    }
+    return this.frameALimits.limits;
+  }
+
   redrawCanvas(): void {
     const desc = this.getDisplayMap();
     if (!desc) return;
@@ -2320,7 +2364,8 @@ export class FitsWorkspace {
         : desc.diverging
           ? 'coolwarm'
           : st.transfer.colormap || 'inferno';
-      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}`;
+      const locked = this.getBlinkMatchedLimits(desc);
+      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}|${locked ? locked.join(',') : ''}`;
 
       let offscreen: HTMLCanvasElement | null = null;
       if (
@@ -2330,29 +2375,7 @@ export class FitsWorkspace {
       ) {
         offscreen = this.rasterCache.canvas;
       } else {
-        let lo = Infinity;
-        let hi = -Infinity;
-        for (let i = 0; i < values.length; i++) {
-          const v = values[i];
-          if (v === null || !Number.isFinite(v)) continue;
-          if (v < lo) lo = v;
-          if (v > hi) hi = v;
-        }
-        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
-          lo = 0;
-          hi = 1;
-        }
-
-        const sctx = prepareStretchContext(
-          values,
-          lo,
-          hi,
-          this.inspector.getStretch(),
-          Boolean(desc.diverging),
-          false,
-          this.inspector.getContrast(),
-          this.inspector.getBias(),
-        );
+        const sctx = this.buildStretchContext(desc, locked);
 
         const table = lut(cmapName);
 
