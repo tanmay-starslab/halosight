@@ -211,6 +211,8 @@ pub struct MapRequest {
     /// Full LOS depth kept around the centre [kpc]; `None` = whole snapshot.
     pub depth_kpc: Option<f64>,
     pub n_pix: usize,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Alias for [`MapRequest`] matching the field-map API naming.
@@ -279,6 +281,11 @@ pub struct FieldMap {
     /// Row-major (`y * width + x`); NaN where no cell covers the pixel.
     pub values: Vec<f32>,
     pub elapsed_ms: f64,
+    /// CLOUDY grid used for ion fields (`c17-fg11` / `c23-fg20`) and its display label.
+    pub model: &'static str,
+    pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -455,13 +462,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let cloudy_lut = {
         let mut ions = Vec::with_capacity(2);
         if let MapField::Cell(VolumeField::Ion(ion)) = field {
-            if ion != crate::ionization::IonId::HI {
-                ions.push(ion);
-            }
+            ions.push(ion);
         }
         if weighted {
             if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
@@ -469,11 +474,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         if ions.is_empty() {
             None
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
         }
     };
 
@@ -804,6 +805,9 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         p99,
         values,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        model: req.model.id(),
+        model_label: req.model.label(),
+        hi_source: snap.hi_source(),
     })
 }
 
@@ -1286,6 +1290,8 @@ pub struct PanelGridRequest {
     pub depth_kpc: Option<f64>,
     /// Side length in pixels (`16..=512`); out-of-range values return an error.
     pub resolution: usize,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Single rendered panel inside a [`PanelGridResult`].
@@ -1567,6 +1573,7 @@ pub fn render_panel_grid(
     let depth_kpc = req.depth_kpc.filter(|d| d.is_finite() && *d > 0.0);
     let default_half_depth = depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d);
     let z = snap.meta.redshift.max(0.0);
+    let hi_source = snap.hi_source();
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let has_stars = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
@@ -1683,18 +1690,18 @@ pub fn render_panel_grid(
         [0.0; 3]
     };
 
-    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all non-HI ions across all panels.
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all ions across all panels.
     let cloudy_lut = {
         let mut ions = Vec::with_capacity(field_plans.len() * 2);
         for fp in &field_plans {
             if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
             if fp.acc == Acc::Sum && fp.column.is_none() {
                 if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
-                    if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    if !ions.contains(&ion) {
                         ions.push(ion);
                     }
                 }
@@ -1703,11 +1710,7 @@ pub fn render_panel_grid(
         if ions.is_empty() {
             None
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
         }
     };
 
@@ -2278,6 +2281,9 @@ pub fn render_panel_grid(
                     p99,
                     values,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    model: req.model.id(),
+                    model_label: req.model.label(),
+                    hi_source,
                 }));
             }
             PanelKind::StarsGri {
@@ -2570,6 +2576,7 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: 64,
+            model: Default::default(),
         }
     }
 
@@ -3041,6 +3048,7 @@ mod tests {
             box_rvir: Some(1.5),
             depth_kpc: None,
             resolution: 32,
+            model: Default::default(),
         };
         let grid = render_panel_grid(&snap, &greq).unwrap();
         assert_eq!(grid.panels.len(), 6);
@@ -3148,6 +3156,7 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: n,
+            model: Default::default(),
         };
 
         let col_map = render_field_map(&snap, &make_req("nh", MapMethod::Column)).unwrap();
@@ -3293,6 +3302,7 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: Some(80.0),
                 resolution: n,
+                model: Default::default(),
             };
             let grid = render_panel_grid(&snap, &greq).unwrap();
             assert_eq!(grid.panels.len(), panels.len());
@@ -3316,6 +3326,7 @@ mod tests {
                             box_rvir: None,
                             depth_kpc: Some(80.0),
                             n_pix: n,
+                            model: Default::default(),
                         };
                         let ref_m = render_field_map(&snap, &mreq).unwrap();
                         assert_eq!(gm.cells_used, ref_m.cells_used, "panel {idx} cells_used");
@@ -3547,6 +3558,7 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            model: Default::default(),
         };
         let req_t_ovi = MapRequest {
             field: MapField::Cell(VolumeField::T),
@@ -3557,6 +3569,7 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            model: Default::default(),
         };
         let req_civ = MapRequest {
             field: MapField::Cell(VolumeField::Ion(IonId::CIV)),
@@ -3567,6 +3580,7 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            model: Default::default(),
         };
 
         let single_ovi = render_field_map(&snap, &req_ovi).unwrap();
@@ -3598,6 +3612,7 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: None,
                 resolution: n_pix,
+                model: Default::default(),
             },
         )
         .unwrap();
@@ -3659,6 +3674,7 @@ mod tests {
                     box_rvir: None,
                     depth_kpc: None,
                     resolution: n_pix,
+                    model: Default::default(),
                 },
             )
             .unwrap();
