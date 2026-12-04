@@ -434,7 +434,8 @@ impl Default for VoigtfitToolkitRequest {
 }
 
 /// Preset identifiers accepted by [`preset_request`] and the JSON `preset_id` field.
-pub const VOIGTFIT_PRESET_IDS: &[&str] = &["dla_z25", "sub_dla_z18", "cgm_civ_siiv", "mgii_outflow"];
+pub const VOIGTFIT_PRESET_IDS: &[&str] =
+    &["dla_z25", "sub_dla_z18", "cgm_civ_siiv", "mgii_outflow"];
 
 /// Construct a canonical astrophysical preset request.
 pub fn preset_request(preset_id: &str) -> VoigtfitToolkitRequest {
@@ -819,14 +820,18 @@ pub fn total_b_kms(log_t_k: f64, b_turb_kms: f64, atomic_mass_amu: f64) -> f64 {
 }
 
 /// Validate a `VoigtfitToolkitRequest` for strict finite inputs and physical bounds.
-pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<VoigtfitLineSpec>, String> {
+pub fn validate_voigtfit_request(
+    req: &VoigtfitToolkitRequest,
+) -> Result<Vec<VoigtfitLineSpec>, String> {
     if req.preset_id.len() > MAX_PRESET_ID_LEN
         || !req
             .preset_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err("preset_id must be <= 64 ASCII alphanumeric, '_' or '-' characters".to_string());
+        return Err(
+            "preset_id must be <= 64 ASCII alphanumeric, '_' or '-' characters".to_string(),
+        );
     }
     if !req.z_sys.is_finite() || !(0.0..=15.0).contains(&req.z_sys) {
         return Err("z_sys must be finite and within [0.0, 15.0]".to_string());
@@ -1431,7 +1436,8 @@ fn evaluate_state_into(
         if let Some(ion_idx) = line_ion_idx[l_idx] {
             for (c_idx, comp) in state.iter().enumerate() {
                 if let Some(log_n) = comp.log_n[ion_idx] {
-                    let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.spec.atomic_mass_amu);
+                    let b_tot =
+                        total_b_kms(comp.log_t_k, comp.b_turb_kms, line.spec.atomic_mass_amu);
                     let tc = &mut tau_comp[l_idx * n_comps + c_idx];
                     component_tau_profile_into(
                         &line.vel_model,
@@ -1531,10 +1537,7 @@ fn run_lm_optimizer(
             FitParamKind::BTurb { comp } => FlatParamKind::BTurb { comp: *comp },
             FitParamKind::LogT { comp } => FlatParamKind::LogT { comp: *comp },
             FitParamKind::LogN { comp, ion } => {
-                let ion_idx = active_ions
-                    .iter()
-                    .position(|a| a == ion)
-                    .unwrap_or(0);
+                let ion_idx = active_ions.iter().position(|a| a == ion).unwrap_or(0);
                 FlatParamKind::LogN {
                     comp: *comp,
                     ion_idx,
@@ -2000,7 +2003,11 @@ pub fn format_voigtfit_latex_table(
     let mut any_bound = false;
     let mut any_fixed = false;
     let mut cell = |c: &VoigtfitComponentResult, name: &str, sign: bool, val: f64, err: f64| {
-        let v = if sign { format!("{val:+.2}") } else { format!("{val:.2}") };
+        let v = if sign {
+            format!("{val:+.2}")
+        } else {
+            format!("{val:.2}")
+        };
         if c.at_bound.iter().any(|b| b == name) {
             any_bound = true;
             format!("${v}^{{\\dagger}}$")
@@ -2010,7 +2017,13 @@ pub fn format_voigtfit_latex_table(
     };
     for c in components {
         for (k, ion) in c.ions.iter().enumerate() {
-            let n_cell = cell(c, &format!("log_n_{}", ion.ion), false, ion.log_n, ion.log_n_err);
+            let n_cell = cell(
+                c,
+                &format!("log_n_{}", ion.ion),
+                false,
+                ion.log_n,
+                ion.log_n_err,
+            );
             if k == 0 {
                 let v_cell = cell(c, "v_kms", true, c.v_kms, c.v_err_kms);
                 let t_cell = if c.log_t_fixed {
@@ -2096,7 +2109,9 @@ pub fn format_voigtfit_python_script(
     ));
     out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
     out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
-    out.push_str("# Load observed QSO spectrum (wavelength [A], normalized flux, 1-sigma error):\n");
+    out.push_str(
+        "# Load observed QSO spectrum (wavelength [A], normalized flux, 1-sigma error):\n",
+    );
     out.push_str("# wl, flux, err = np.loadtxt('qso_spectrum.dat', unpack=True)\n");
     out.push_str("# dataset.add_data(wl, flux, res_kms, err=err, normalized=True)\n\n");
     out.push_str("# Register absorption transitions:\n");
@@ -2895,7 +2910,8 @@ mod tests {
     #[test]
     fn perf_b53_voigtfit_symmetric_lsf_linear_logn_and_sparse_jtj_parity() {
         // 1. Symmetric Gaussian LSF kernel matches direct -radius..=radius construction to <= 1e-14
-        let (k_opt, is_cos) = build_lsf_kernel(5000.0, 2.0, 45_000.0, VoigtfitLsfMode::Gaussian).unwrap();
+        let (k_opt, is_cos) =
+            build_lsf_kernel(5000.0, 2.0, 45_000.0, VoigtfitLsfMode::Gaussian).unwrap();
         assert!(!is_cos);
         let sigma_pix = (C_KMS / 45_000.0) / FWHM_TO_SIGMA / 2.0;
         let radius = (5.0 * sigma_pix).ceil() as usize;
@@ -3003,7 +3019,10 @@ mod tests {
             assert!(!cos);
             let want = C_KMS / r / FWHM_TO_SIGMA;
             let got = kernel_sigma_kms(&k, dv);
-            assert!((got / want - 1.0).abs() < 2.0e-3, "R={r}: sigma {got} vs {want}");
+            assert!(
+                (got / want - 1.0).abs() < 2.0e-3,
+                "R={r}: sigma {got} vs {want}"
+            );
             assert!((k.iter().sum::<f64>() - 1.0).abs() < 1.0e-12);
         }
         // A grid too fine for the kernel is rejected, not truncated.
@@ -3049,7 +3068,11 @@ mod tests {
                     .enumerate()
                     .map(|(k, &w)| {
                         let idx = centre as isize + k as isize - r as isize;
-                        let f = if idx < 0 || idx >= flux.len() as isize { 1.0 } else { flux[idx as usize] };
+                        let f = if idx < 0 || idx >= flux.len() as isize {
+                            1.0
+                        } else {
+                            flux[idx as usize]
+                        };
                         f * w
                     })
                     .sum()
@@ -3070,16 +3093,25 @@ mod tests {
             log_n_by_ion: BTreeMap::from([("HI".to_string(), 20.5)]),
             tie_kinematics: true,
         }];
-        for (z, mode) in [(2.5, VoigtfitLsfMode::Gaussian), (0.0, VoigtfitLsfMode::CosG130mLp4)] {
+        for (z, mode) in [
+            (2.5, VoigtfitLsfMode::Gaussian),
+            (0.0, VoigtfitLsfMode::CosG130mLp4),
+        ] {
             let (kernel, _) = build_lsf_kernel(1215.6701 * (1.0 + z), 2.0, 2_000.0, mode).unwrap();
             let r = (kernel.len() - 1) / 2;
-            let model = evaluate_line_model(&padded_model_grid(&vel, 2.0, r), &line, &comps, &kernel);
+            let model =
+                evaluate_line_model(&padded_model_grid(&vel, 2.0, r), &line, &comps, &kernel);
             let reference = brute_force_model(&vel, &line, &comps, &kernel, r + 2_000);
             assert_eq!(model.len(), vel.len());
             for (i, (m, f)) in model.iter().zip(&reference).enumerate() {
                 assert!((m - f).abs() < 1.0e-12, "{mode:?} pixel {i}: {m} vs {f}");
             }
-            assert!(model[0] < 0.01 && model[300] < 0.01, "{mode:?} edges {} {}", model[0], model[300]);
+            assert!(
+                model[0] < 0.01 && model[300] < 0.01,
+                "{mode:?} edges {} {}",
+                model[0],
+                model[300]
+            );
 
             // Exact data through the public entry point: chi2 ~ 0, edge flux ~ 0.
             let req = VoigtfitToolkitRequest {
@@ -3099,7 +3131,11 @@ mod tests {
                 ..Default::default()
             };
             let res = run_voigtfit_toolkit(&req).unwrap();
-            assert!(res.summary.chi2 < 1.0e-12, "{mode:?} chi2 {}", res.summary.chi2);
+            assert!(
+                res.summary.chi2 < 1.0e-12,
+                "{mode:?} chi2 {}",
+                res.summary.chi2
+            );
         }
     }
 
@@ -3110,10 +3146,24 @@ mod tests {
         let dv = |l: &VoigtfitLineResult| l.vel_kms[1] - l.vel_kms[0];
         let hi = res.lines.iter().find(|l| l.ion == "HI").unwrap();
         let metal = res.lines.iter().find(|l| l.ion != "HI").unwrap();
-        assert!(hi.vel_kms[hi.vel_kms.len() - 1] >= 3_499.0, "H I window must reach the damping wings");
-        assert!(dv(hi) <= dv(metal) * 1.001, "H I dv {} vs metal dv {}", dv(hi), dv(metal));
+        assert!(
+            hi.vel_kms[hi.vel_kms.len() - 1] >= 3_499.0,
+            "H I window must reach the damping wings"
+        );
+        assert!(
+            dv(hi) <= dv(metal) * 1.001,
+            "H I dv {} vs metal dv {}",
+            dv(hi),
+            dv(metal)
+        );
         // At this dv the R = 45000 LSF spans several pixels, so it is applied (not a delta kernel).
-        let (k, _) = build_lsf_kernel(1215.67 * 3.5018, dv(hi), 45_000.0, VoigtfitLsfMode::Gaussian).unwrap();
+        let (k, _) = build_lsf_kernel(
+            1215.67 * 3.5018,
+            dv(hi),
+            45_000.0,
+            VoigtfitLsfMode::Gaussian,
+        )
+        .unwrap();
         assert!(k.len() > 1);
     }
 
@@ -3135,13 +3185,23 @@ mod tests {
             assert!(!c.log_t_fixed);
         }
         assert!(res.latex_table.contains("\\dagger"));
-        assert!(res.csv_table.lines().next().unwrap().ends_with(",at_bound,log_t_fixed"));
+        assert!(res
+            .csv_table
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(",at_bound,log_t_fixed"));
         assert!(res.csv_table.contains(",log_t_k,false"));
 
         // The shipped presets fix T where it is unconstrained, and say so in the table.
         for id in ["dla_z25", "sub_dla_z18"] {
             let res = run_voigtfit_toolkit(&preset_request(id)).unwrap();
-            assert!(res.components.iter().all(|c| c.log_t_fixed && c.at_bound.is_empty()), "{id}");
+            assert!(
+                res.components
+                    .iter()
+                    .all(|c| c.log_t_fixed && c.at_bound.is_empty()),
+                "{id}"
+            );
             assert!(res.latex_table.contains("\\ddagger"), "{id}");
         }
     }
@@ -3149,8 +3209,14 @@ mod tests {
     #[test]
     fn r1_failed_step_is_converged_only_at_a_stationary_point() {
         let jtj = vec![4.0, 0.0, 0.0, 9.0];
-        assert_eq!(failed_step_termination(&[1.0e-4, 0.0], &jtj, 2, 100.0), "converged");
-        assert_eq!(failed_step_termination(&[5.0, 3.0], &jtj, 2, 100.0), "stalled");
+        assert_eq!(
+            failed_step_termination(&[1.0e-4, 0.0], &jtj, 2, 100.0),
+            "converged"
+        );
+        assert_eq!(
+            failed_step_termination(&[5.0, 3.0], &jtj, 2, 100.0),
+            "stalled"
+        );
 
         // Exact data, start at the truth: zero gradient, so it is a converged fit, and the
         // errors come from the Jacobian at that optimum.
@@ -3183,7 +3249,10 @@ mod tests {
     fn r1_unknown_presets_ion_keys_and_untied_components_are_rejected() {
         for id in ["cgm_multiphase", "cgm_multiphase_cos", "DLA"] {
             let body = format!(r#"{{"preset_id":"{id}"}}"#);
-            assert!(serde_json::from_str::<VoigtfitToolkitRequest>(&body).is_err(), "{id}");
+            assert!(
+                serde_json::from_str::<VoigtfitToolkitRequest>(&body).is_err(),
+                "{id}"
+            );
         }
         let custom: VoigtfitToolkitRequest =
             serde_json::from_str(r#"{"preset_id":"custom","snr":20.0}"#).unwrap();
@@ -3192,7 +3261,9 @@ mod tests {
 
         let mut typo = preset_request("mgii_outflow");
         let n = typo.components[0].log_n_by_ion.remove("FeII").unwrap();
-        typo.components[0].log_n_by_ion.insert("Fe II".to_string(), n);
+        typo.components[0]
+            .log_n_by_ion
+            .insert("Fe II".to_string(), n);
         let err = validate_voigtfit_request(&typo).unwrap_err();
         assert!(err.contains("unknown ion 'Fe II'"), "{err}");
 
@@ -3201,7 +3272,10 @@ mod tests {
             c.log_n_by_ion.remove("FeII");
         }
         let err = validate_voigtfit_request(&orphan).unwrap_err();
-        assert!(err.contains("no component with a FeII column density"), "{err}");
+        assert!(
+            err.contains("no component with a FeII column density"),
+            "{err}"
+        );
 
         let mut untied = preset_request("mgii_outflow");
         untied.components[1].tie_kinematics = false;
@@ -3220,7 +3294,10 @@ mod tests {
         req.run_lm_fit = false;
         let res = run_voigtfit_toolkit(&req).unwrap();
         let py = &res.run_voigtfit_py;
-        let fe_lines: Vec<&str> = py.lines().filter(|l| l.contains("add_component_velocity('FeII'")).collect();
+        let fe_lines: Vec<&str> = py
+            .lines()
+            .filter(|l| l.contains("add_component_velocity('FeII'"))
+            .collect();
         assert_eq!(fe_lines.len(), 2);
         assert!(!fe_lines[0].contains("tie_z"), "{}", fe_lines[0]);
         assert!(fe_lines[1].contains("tie_z='z0_MgII'"), "{}", fe_lines[1]);
@@ -3231,7 +3308,8 @@ mod tests {
     fn r1_status_does_not_claim_a_python_engine_run() {
         let s = detect_local_voigtfit_bridge();
         assert_eq!(s.recommended_mode, "native_rust_engine");
-        assert!(s.workflow_note.starts_with("Fits run in the native Rust engine"));
+        assert!(s
+            .workflow_note
+            .starts_with("Fits run in the native Rust engine"));
     }
 }
-

@@ -31,6 +31,25 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.ok(req.line_tags.includes('HI_1215'));
   });
 
+  it('fixes T in the damped-H I presets, matching the Rust presets', () => {
+    // H I b is not measured in a DLA or sub-DLA, so a free T runs to its bound.
+    assert.equal(defaultVoigtfitRequest('dla_z25').fit_temperature, false);
+    assert.equal(defaultVoigtfitRequest('sub_dla_z18').fit_temperature, false);
+    assert.equal(defaultVoigtfitRequest('cgm_civ_siiv').fit_temperature, true);
+    assert.equal(defaultVoigtfitRequest('mgii_outflow').fit_temperature, false);
+  });
+
+  it('shows bound and fixed values without error bars, exports CSV, and does not claim a Python run', () => {
+    const modalSrc = src('components/VoigtfitToolkitModal.ts');
+    assert.match(modalSrc, /c\.at_bound\?\.includes\(name\)/);
+    assert.match(modalSrc, /c\.log_t_fixed === true/);
+    assert.match(modalSrc, /termination === 'stalled'/);
+    assert.match(modalSrc, /data-vf-tab="csv"/);
+    assert.match(modalSrc, /exportTab === 'csv'\) return this\.lastResult\.csv_table/);
+    assert.match(modalSrc, /voigtfit_components\.csv/);
+    assert.ok(!modalSrc.includes('Rust + Python VoigtFit'), 'badge must not claim the fit ran in Python');
+  });
+
   it('formats finite and non-finite KPI values safely', () => {
     assert.equal(fmtFinite(1.045, 2), '1.04');
     assert.equal(fmtFinite(-28.5, 1), '\u221228.5');
