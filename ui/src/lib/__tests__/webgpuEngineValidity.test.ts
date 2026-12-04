@@ -206,10 +206,11 @@ test('create() returns null when shader or pipeline creation fails validation, w
 test('create() returns an engine when the error scope is clean; an uncaptured error then stops it', async () => {
   const device = mockDevice(null);
   const infos: Array<{ reason: string; message: string }> = [];
-  const engine = await withNavigatorGpu(device, () =>
+  type Engine = { tfParams: { bgLuma: number }; destroyed: boolean; render: (c: object) => boolean };
+  const engine = await withNavigatorGpu<Engine | null>(device, () =>
     WebGpuRaymarchEngine.create(mockCanvas(), { onDeviceLost: (i: { reason: string; message: string }) => infos.push(i) }),
   );
-  assert.ok(engine);
+  if (!engine) throw new Error('engine expected');
   assert.equal(device.scopes.length, 0);
   assert.equal(engine.tfParams.bgLuma, 0, 'screen-blended overlay adds no background light');
   device.emit('uncapturederror', { error: { message: 'Invalid ComputePipeline' } });
