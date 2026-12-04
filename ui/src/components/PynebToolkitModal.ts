@@ -241,6 +241,26 @@ function injectPynebStyles(): void {
     @media (max-width: 860px) {
       .pyneb-layout { grid-template-columns: 1fr; }
     }
+    .pyneb-modal-dialog > .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px 0 16px;
+    }
+    .pyneb-modal-dialog > .modal-header .modal-close {
+      min-width: 28px;
+      min-height: 28px;
+      flex: none;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .pyneb-modal-dialog > .modal-header .modal-close:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.14)); }
     .pyneb-tabbar { padding: 10px 16px 0; }
     .pyneb-tabbar .pyneb-tabs { margin: 0; }
     .pyneb-layout.pyneb-layout-lab { grid-template-columns: 1fr; }
