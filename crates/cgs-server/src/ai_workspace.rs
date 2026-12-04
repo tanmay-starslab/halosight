@@ -1699,28 +1699,35 @@ fn is_executable_file(path: &FsPath) -> bool {
 
 /// Pure filesystem PATH lookup for strictly allowlisted CLI binary names.
 /// Never spawns subprocesses or executes arbitrary commands.
-fn find_cli_on_path(binary: &str, path_os: Option<&std::ffi::OsStr>) -> bool {
-    let Some(path_os) = path_os else {
-        return false;
-    };
-    for dir in std::env::split_paths(path_os) {
-        if dir.as_os_str().is_empty() {
+fn resolve_cli_on_path(
+    binary: &str,
+    path_os: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    for dir in std::env::split_paths(path_os?) {
+        // Relative entries (including empty) would resolve against an unknown cwd.
+        if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return true;
-        }
+        // Windows extensions first: npm also writes an extensionless sh shim next to `.cmd`.
         #[cfg(windows)]
         {
             for ext in ["exe", "cmd", "bat"] {
-                if is_executable_file(&dir.join(format!("{binary}.{ext}"))) {
-                    return true;
+                let candidate = dir.join(format!("{binary}.{ext}"));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
                 }
             }
         }
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
     }
-    false
+    None
+}
+
+fn find_cli_on_path(binary: &str, path_os: Option<&std::ffi::OsStr>) -> bool {
+    resolve_cli_on_path(binary, path_os).is_some()
 }
 
 /// Well-known per-user and package-manager CLI install directories.
@@ -1786,7 +1793,9 @@ fn cli_search_path(
     std::env::join_paths(dirs).ok()
 }
 
-fn detect_local_clis_blocking() -> Vec<DetectedLocalCli> {
+/// Inherited `PATH` plus the well-known install dirs, from this process's environment.
+/// Shared by Settings detection and the `CliAgent` worker launch (#1413).
+pub(crate) fn local_cli_search_path() -> Option<std::ffi::OsString> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from);
@@ -1797,7 +1806,16 @@ fn detect_local_clis_blocking() -> Vec<DetectedLocalCli> {
         local_app_data.as_deref(),
         app_data.as_deref(),
     );
-    let search = cli_search_path(std::env::var_os("PATH").as_deref(), &fallback);
+    cli_search_path(std::env::var_os("PATH").as_deref(), &fallback)
+}
+
+/// Absolute path of an allowlisted CLI on `local_cli_search_path()`.
+pub(crate) fn resolve_local_cli(binary: &str) -> Option<std::path::PathBuf> {
+    resolve_cli_on_path(binary, local_cli_search_path().as_deref())
+}
+
+fn detect_local_clis_blocking() -> Vec<DetectedLocalCli> {
+    let search = local_cli_search_path();
     ALLOWED_LOCAL_CLIS
         .iter()
         .map(|&id| DetectedLocalCli {
@@ -8180,11 +8198,52 @@ mod tests {
         let fallback = fallback_cli_dirs(Some(&root), None, None);
         let search = cli_search_path(Some(minimal.as_os_str()), &fallback).unwrap();
         assert!(find_cli_on_path("codex", Some(search.as_os_str())));
+        assert_eq!(resolve_cli_on_path("codex", Some(search.as_os_str())), Some(bin.clone()));
+        assert_eq!(resolve_cli_on_path("codex", Some(std::ffi::OsStr::new("."))), None);
         // Inherited PATH entries keep precedence and are not duplicated.
         let parts: Vec<_> = std::env::split_paths(&search).collect();
         assert_eq!(parts[0], std::path::PathBuf::from(first));
         let dup = cli_search_path(Some(search.as_os_str()), &fallback).unwrap();
         assert_eq!(std::env::split_paths(&dup).count(), parts.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1413: an npm-style CLI (`#!/usr/bin/env node`) in a fallback dir runs under a
+    /// minimal GUI PATH when launched by its resolved path with the search path as `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn resolved_cli_runs_with_search_path_under_minimal_desktop_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "cgs-cli-launch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let user_bin = root.join(".npm-global").join("bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        for (name, body) in [
+            ("fakenode", "#!/bin/sh\necho launched-ok\n"),
+            ("claude", "#!/usr/bin/env fakenode\n"),
+        ] {
+            let p = user_bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let minimal = std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let search =
+            cli_search_path(Some(minimal), &fallback_cli_dirs(Some(&root), None, None)).unwrap();
+        let program = resolve_cli_on_path("claude", Some(&search)).unwrap();
+        assert_eq!(program, user_bin.join("claude"));
+        let out = std::process::Command::new(&program)
+            .env_clear()
+            .env("PATH", &search)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "launched-ok");
         let _ = std::fs::remove_dir_all(&root);
     }
 
