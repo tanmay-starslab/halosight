@@ -535,6 +535,76 @@ mod tests {
         assert!(matches!(build_brick(&cells, &meta, &bad, &go, None), Err(BuildError::BadRequest(_))));
     }
 
+    /// Timings on a real pack: `CGS_NATIVE_PACK_DIR=<pack> cargo test --release -p cgs-core --lib
+    /// native_pack::tests::real_pack_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_pack_timings() {
+        let Ok(dir) = std::env::var("CGS_NATIVE_PACK_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let meta: PackMeta = serde_json::from_slice(&std::fs::read(dir.join("pack.json")).unwrap()).unwrap();
+        let idx = BrickDirectory::read_from_file(&dir.join("gas.cgs-idx")).unwrap();
+        let mut f = std::fs::File::open(dir.join("gas.cgsn")).unwrap();
+        let regions: [([f64; 3], f64, &str); 4] = [
+            ([94.8, 93.1, 74.7], 5.0, "satellite +-5"),
+            ([94.8, 93.1, 74.7], 20.0, "satellite +-20"),
+            ([150.0, 0.0, 0.0], 25.0, "(150,0,0) +-25"),
+            ([60.0, 0.0, 30.0], 10.0, "(60,0,30) +-10"),
+        ];
+        for (center, half, name) in regions {
+            let lo = center.map(|c| (c - half) as f32);
+            let hi = center.map(|c| (c + half) as f32);
+            let t = Instant::now();
+            let ranges = region_ranges(&idx, lo, hi, 64 * 1024);
+            let bytes = read_ranges(&mut f, &ranges).unwrap();
+            let cells = cells_in_region(&decode_records(&bytes).unwrap(), center, half);
+            let read_ms = t.elapsed().as_secs_f64() * 1e3;
+            for n in [64usize, 128] {
+                for (field, weight) in [("nH", None), ("T", Some("nH"))] {
+                    let req = BrickRequest {
+                        field: field.into(),
+                        weight: weight.map(String::from),
+                        center_kpc: center,
+                        half_kpc: half,
+                        n,
+                    };
+                    let t = Instant::now();
+                    let b = build_brick(&cells, &meta, &req, &AtomicBool::new(false), None).unwrap();
+                    let nz = b.rg.iter().step_by(2).filter(|q| **q > 0).count();
+                    println!(
+                        "{name}: ranges {} bytes {} cells {} read {read_ms:.1} ms | n {n} {field}{} build {:.0} ms nonempty {nz}",
+                        ranges.len(),
+                        bytes.len(),
+                        cells.len(),
+                        weight.map(|w| format!("/{w}")).unwrap_or_default(),
+                        t.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
+        // cancellation latency on the largest build: flip the flag from another thread after 200 ms
+        let (center, half) = ([94.8, 93.1, 74.7], 20.0);
+        let bytes = read_ranges(&mut f, &region_ranges(&idx, center.map(|c| (c - half) as f32), center.map(|c| (c + half) as f32), 65536)).unwrap();
+        let cells = cells_in_region(&decode_records(&bytes).unwrap(), center, half);
+        let req = BrickRequest { field: "T".into(), weight: Some("nH".into()), center_kpc: center, half_kpc: half, n: 128 };
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        let set_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s2 = set_at.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            *s2.lock().unwrap() = Some(Instant::now());
+            f2.store(true, Ordering::Relaxed);
+        });
+        let r = build_brick(&cells, &meta, &req, &flag, None);
+        let done = Instant::now();
+        if let Some(at) = *set_at.lock().unwrap() {
+            println!("cancel: {:?} {:.1} ms after the flag", r.as_ref().err(), (done - at).as_secs_f64() * 1e3);
+        } else {
+            println!("cancel: build finished before the flag ({:?})", r.is_ok());
+        }
+    }
+
     #[test]
     fn encode_u8_matches_hosted_convention() {
         assert_eq!(encode_u8(0.0, -6.0, 0.7), 0);
