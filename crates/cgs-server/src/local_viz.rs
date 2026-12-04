@@ -900,6 +900,7 @@ fn compute_single_level_gz(
         resolution: n,
         field,
         redshift: None,
+        model: Default::default(),
     };
     let (lvl, elapsed_ms) = voxelize_single_level_with_stretch(
         &loaded.snapshot,

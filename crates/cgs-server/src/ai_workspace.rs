@@ -3898,6 +3898,7 @@ pub async fn execute_scientific_tool(
                 let resp = crate::routes_spectra::ray_cast_handler(
                     State(state.clone()),
                     Query(query),
+                    axum::http::HeaderMap::new(),
                     Json(ray_req),
                 )
                 .await;

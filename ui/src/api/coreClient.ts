@@ -3,6 +3,7 @@ import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { snrPerPixel } from '../lib/kinematics';
+import { BINARY_ACCEPT, readPayload } from './binaryPayload';
 
 import type {
   CosmicObject,
@@ -2479,7 +2480,7 @@ export async function castSightlineRay(params: {
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify({
         ray: {
           origin_kpc: originKpc,
@@ -2518,7 +2519,7 @@ export async function castSightlineRay(params: {
     });
 
     if (res.ok) {
-      const json = await res.json();
+      const json = await readPayload<any>(res);
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
         const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
         const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));

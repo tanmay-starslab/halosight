@@ -792,6 +792,7 @@ pub async fn export_fits_cube_handler(
             resolution: grid_n,
             field: vfield,
             redshift: Some(redshift),
+            model: Default::default(),
         };
         let cube = voxelize_cube(snap, &loaded.index, &vreq);
 

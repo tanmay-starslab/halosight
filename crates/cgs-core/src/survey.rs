@@ -1209,7 +1209,8 @@ pub fn cast_sightline_survey(
                 covered_path_kpc += dl_kpc;
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
-                let dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
+                let mut dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
+                snapshot.apply_snapshot_hi(cell_idx, &mut dens);
                 for k in 0..NUM_IONS {
                     col_cm2[k] += dens[k] * dl_cm;
                 }
@@ -1366,7 +1367,8 @@ pub fn cast_survey_absorber_catalog(
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 covered_path_kpc += dl_kpc;
                 total_nh_cm2 += nh * dl_cm;
-                let ion_densities = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
+                let mut ion_densities = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
+                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
                 for k in 0..NUM_IONS {
                     col_cm2[k] += ion_densities[k] * dl_cm;
                 }

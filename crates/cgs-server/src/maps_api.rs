@@ -54,6 +54,9 @@ pub struct MapRenderRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn bad_request(msg: String) -> Box<Response> {
@@ -101,6 +104,7 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
         return Err(bad_request("width_rvir must be in [0.01, 20]".to_string()));
     }
+    let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
     let method_name = req.method.as_deref().unwrap_or("column");
     let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
@@ -128,6 +132,7 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             box_rvir,
             depth_kpc,
             n_pix,
+            model,
         };
         render_field_map(&loaded.snapshot, &map_req)
     })
@@ -148,10 +153,11 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
 /// `POST /api/maps/render` returns a [`FieldMap`] as JSON (NaN pixels serialise as `null`).
 pub async fn maps_render_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     match render(&state, req).await {
-        Ok(map) => Json(map).into_response(),
+        Ok(map) => crate::binary_payload::respond(&headers, map),
         Err(resp) => *resp,
     }
 }
@@ -245,6 +251,9 @@ pub struct PanelGridApiRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn is_stars_gri_name(name: &str) -> bool {
@@ -349,6 +358,10 @@ pub async fn maps_panel_grid_handler(
         }
     }
 
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let loaded = if parsed_panels
         .iter()
         .any(|p| matches!(p, PanelKind::StarsGri { .. }))
@@ -370,6 +383,7 @@ pub async fn maps_panel_grid_handler(
             box_rvir,
             depth_kpc,
             resolution,
+            model,
         };
         render_panel_grid(&loaded.snapshot, &grid_req)
     })
