@@ -576,6 +576,7 @@ struct PrefixStreamOutcome {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum PrefixReadError {
     NotFound(String),
     TraversalRejected,
@@ -848,7 +849,8 @@ fn read_splat_range_blocking(
     .map_err(|err| PrefixReadError::CorruptOrIo(format!("truncated CGSSPLT1 range payload: {err}")))?;
 
     let payload = &out[SPLAT_PACK_HEADER_SIZE..];
-    for rec_bytes in payload.chunks_exact(SPLAT_RECORD_BYTES as usize) {
+    let (record_chunks, _) = payload.as_chunks::<{ SPLAT_RECORD_BYTES as usize }>();
+    for rec_bytes in record_chunks {
         decode_splat_record_bytes(rec_bytes).map_err(|err| {
             PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 record in range: {err}"))
         })?;
