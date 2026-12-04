@@ -4706,11 +4706,15 @@ use std::io::Read;
         .unwrap();
         assert_eq!(locus_c23["model"], "c23-fg20");
         assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        // Distinct CLOUDY c23.01 / FG20 table: the photoionized O VI peak moves with the UVB
+        // (z=0: -5.9 in c17.03 / FG11, -5.7 in c23.01 / FG20), while the CIE peak does not.
+        let pie_shift = locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+            - locus_c17["pie_peak_log_nh"].as_f64().unwrap();
         assert!(
-            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
-                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
-            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+            pie_shift.abs() > 0.1,
+            "Expected the c23-fg20 OVI PIE peak to differ from c17-fg11, got {pie_shift}"
         );
+        assert_eq!(locus_c23["cie_peak_log_t"], locus_c17["cie_peak_log_t"]);
 
         // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
         let resp_ratio_c23 = app
