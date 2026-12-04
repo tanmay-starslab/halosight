@@ -126,7 +126,7 @@
 }
 
 .mhd-seg-compact .mhd-seg-btn {
-  height: 21px;
+  height: 24px;
   padding: 0 7px;
   font-size: 10.5px;
 }
@@ -142,7 +142,7 @@
 }
 
 .mhd-toggle-btn {
-  height: 23px;
+  height: 24px;
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--border-hairline);

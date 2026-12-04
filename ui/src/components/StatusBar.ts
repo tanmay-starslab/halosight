@@ -249,7 +249,7 @@ function ensureStatusBarStyles(): void {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      height: 22px;
+      height: 24px;
       padding: 0 4px;
       border-radius: 4px;
       border: 1px solid transparent;

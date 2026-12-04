@@ -537,8 +537,8 @@ function ensureMacroRecorderStyles(): void {
     }
     .mrm-step-icon-btn {
       appearance: none;
-      width: 22px;
-      height: 22px;
+      width: 24px;
+      height: 24px;
       border-radius: 5px;
       border: 1px solid transparent;
       background: transparent;

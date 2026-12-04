@@ -102,7 +102,7 @@ export function ensureBrushStyles(): void {
       display: inline-flex;
       align-items: center;
       gap: 1px;
-      height: 22px;
+      height: 30px;
       padding: 2px;
       border-radius: 6px;
       background: var(--bg-surface-2);
@@ -110,7 +110,8 @@ export function ensureBrushStyles(): void {
       flex-shrink: 0;
     }
     .cgs-subset-seg-btn {
-      height: 16px;
+      height: 24px;
+      min-width: 24px;
       padding: 0 6px;
       border-radius: 4px;
       font-size: 10.5px;
@@ -133,7 +134,7 @@ export function ensureBrushStyles(): void {
       box-shadow: inset 0 0 0 1px var(--accent-border);
     }
     .cgs-subset-mini-btn {
-      height: 22px;
+      height: 24px;
       padding: 0 7px;
       border-radius: 6px;
       border: 1px solid var(--border-hairline);
