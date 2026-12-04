@@ -497,6 +497,16 @@ fn start_embedded_server(
     }
 }
 
+/// The desktop UI (tauri://localhost) and the embedded server or Vite dev server on loopback.
+#[cfg(target_os = "linux")]
+fn is_app_origin(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    }
+}
+
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
     let server_handle_for_setup = Arc::clone(&server_handle_slot);
@@ -507,13 +517,45 @@ fn main() {
         .manage(EmbeddedServerState {
             config: server_config_slot,
         })
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    // WebKitGTK has no permission prompt and denies unhandled requests, so Hands-Free (headctl.js) would never
+    // get the camera. Grant the camera only, and only to the app's own pages (the webview can still navigate to
+    // external sites); macOS and Windows keep their native prompts.
+    #[cfg(target_os = "linux")]
+    let app = app.on_permission_request(|webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
+            PermissionKind::Microphone => PermissionResponse::Deny,
+            PermissionKind::Camera if webview.url().is_ok_and(|u| is_app_origin(&u)) => {
+                PermissionResponse::Allow
+            }
+            PermissionKind::Camera => PermissionResponse::Deny,
+            _ => PermissionResponse::Default,
+        }
+    });
+
+    let app = app
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
             desktop_update_check,
             desktop_update_install
         ])
         .setup(move |app| {
+            // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.with_webview(|webview| {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        if let Some(settings) = webview.inner().settings() {
+                            settings.set_enable_media_stream(true);
+                        }
+                    });
+                }
+            }
+
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -701,6 +743,19 @@ mod tests {
         h2.shutdown();
         assert!(h1.thread.is_none());
         assert!(h2.thread.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_camera_grant_only_for_app_origins() {
+        let ok = |u: &str| is_app_origin(&tauri::Url::parse(u).expect("url"));
+        assert!(ok("tauri://localhost/"));
+        assert!(ok("http://127.0.0.1:38241/portals/unified3d/index.html"));
+        assert!(ok("http://localhost:5173/"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://127.0.0.1.example.com/"));
+        assert!(!ok("tauri://evil.example/"));
+        assert!(!ok("file:///tmp/x.html"));
     }
 
     #[test]

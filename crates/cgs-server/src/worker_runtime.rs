@@ -729,6 +729,12 @@ impl WorkerRuntimeState {
                         cmd.env(var, val);
                     }
                 }
+                if req.kind == WorkerKind::CliAgent {
+                    // npm-installed CLIs run `#!/usr/bin/env node`; node sits in the same fallback dirs.
+                    if let Some(path) = crate::ai_workspace::local_cli_search_path() {
+                        cmd.env("PATH", path);
+                    }
+                }
                 cmd.env("HALOSIGHT_WORKER_ID", &worker_id);
                 cmd.env("HALOSIGHT_WORKER_WORKDIR", &workdir);
                 cmd.env("GIT_CONFIG_NOSYSTEM", "1");
@@ -2130,8 +2136,11 @@ fn validate_cli_agent_launch(req: &SpawnWorkerRequest) -> Result<ValidatedLaunch
     };
 
     let preview = format!("{bin} {}", validated_args.join(" ")).trim().to_string();
+    // Same lookup as Settings detection, so a minimal GUI PATH still finds the CLI (#1413).
+    let program =
+        crate::ai_workspace::resolve_local_cli(bin).unwrap_or_else(|| PathBuf::from(bin));
     Ok(ValidatedLaunchSpec {
-        program: PathBuf::from(bin),
+        program,
         args: validated_args,
         preview,
     })
@@ -2450,6 +2459,19 @@ mod tests {
             stall_threshold_ms: None,
         };
         assert!(validate_launch_spec(&git_inject, &roots).is_err());
+
+        // CLI agents launch from the absolute path Settings detection found (#1413)
+        let git_ok = SpawnWorkerRequest {
+            args: vec!["status".into()],
+            ..git_inject
+        };
+        let spec = validate_launch_spec(&git_ok, &roots).unwrap();
+        assert!(spec.program.is_absolute(), "{:?}", spec.program);
+        assert_eq!(
+            spec.program,
+            crate::ai_workspace::resolve_local_cli("git").unwrap()
+        );
+        assert_eq!(spec.preview, "git status");
 
         // Valid allowlisted Slurm & Python specs succeed
         let slurm_ok = SpawnWorkerRequest {
