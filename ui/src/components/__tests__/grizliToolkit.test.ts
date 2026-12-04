@@ -112,6 +112,9 @@ describe('grizli Dual-Engine Toolkit UI & wiring', () => {
     const src = readSrc('components/GrizliToolkitModal.ts');
     assert.ok(src.includes('zf.n_lines_detected > 0'), 'z_MAP KPI must be gated on a detected line');
     assert.ok(src.includes("'No line detected'"));
+    // The lazy-modal host attaches `el` before open(); the shell must still render.
+    assert.equal(src.includes('if (this.backdrop.parentElement) return;'), false);
+    assert.ok(src.includes("backdrop.querySelector('.hs-grizli-window')"));
     assert.ok(src.includes('Synthetic forward model'));
     assert.equal(src.includes('Rust Native Grism Engine'), false);
   });

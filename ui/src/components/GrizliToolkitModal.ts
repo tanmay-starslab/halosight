@@ -760,14 +760,15 @@ export class GrizliToolkitModal {
 
   private mountIfNeeded(): void {
     if (!this.backdrop || typeof document === 'undefined') return;
-    if (this.backdrop.parentElement) return;
     const backdrop = this.backdrop;
+    // createLazyModal attaches `el` before open(), so render the shell on first open
+    // whether or not the backdrop is already in the document.
+    if (!backdrop.parentElement) document.body.appendChild(backdrop);
+    if (backdrop.querySelector('.hs-grizli-window')) return;
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) this.close();
     });
-
-    document.body.appendChild(backdrop);
     this.renderShell();
   }
 
