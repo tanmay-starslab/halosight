@@ -10121,7 +10121,7 @@ var webgpuUsable = false;
     pill.dataset.gpuBackend = mode;
     const accel = mode === "webgpu" ? (engine?.getStatus?.().accelMode || "dense") : "webgl2";
     pill.dataset.gpuAccel = accel;
-    pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU HDR") : "WebGL2";
+    pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU") : "WebGL2";
     toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
       const isAct = btn.dataset.v3dGpuMode === mode;
       btn.classList.toggle("active", isAct);
@@ -10134,7 +10134,8 @@ var webgpuUsable = false;
       histCanvas.hidden = mode !== "webgpu";
       histCanvas.style.display = mode === "webgpu" ? "block" : "none";
     }
-    if (canvas) canvas.hidden = mode !== "webgpu";
+    // Draw only real bricks: without them the overlay holds the all-zero seed volume and adds nothing true.
+    if (canvas) canvas.hidden = mode !== "webgpu" || accel !== "svo";
   };
 
   let svoBricksAbort = null;
@@ -10264,12 +10265,10 @@ var webgpuUsable = false;
       webgpuUsable = false;
       scheduleView3dRules();
     },
-    onDeviceLost: () => {
-      pill.dataset.tip = "WebGPU device lost; fell back to WebGL2";
-      postToParent({
-        type: "cgs:webgpu-device-lost",
-        reason: "WebGPU device lost; fell back to WebGL2",
-      });
+    onDeviceLost: (info) => {
+      const reason = info?.reason === "error" ? "WebGPU error; fell back to WebGL2" : "WebGPU device lost; fell back to WebGL2";
+      pill.dataset.tip = reason;
+      postToParent({ type: "cgs:webgpu-device-lost", reason });
     },
     onRender: (renderMs) => {
       recordTelemetryFrame(renderMs);
@@ -10375,7 +10374,7 @@ function view3dFacts() {
     blackHole: resolveSmbhReadoutInfo() !== null,
     mode: renderMode,
     species: viewer?.species || fieldA,
-    projection: pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp",
+    projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
