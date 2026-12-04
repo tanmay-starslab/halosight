@@ -2964,7 +2964,7 @@ pub fn analyze_dm_halos(req: &DmHaloAnalysisRequest) -> Result<DmHaloAnalysisRes
 /// Export Dark Matter Halo Mass-Model Lab scorecard, rotation curve decomposition, and RAR as CSV.
 pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str("# Cosmic Gas Studio - Dark Matter Halo Mass-Model Lab\n");
+    out.push_str("# HaloSight - Dark Matter Halo Mass-Model Lab\n");
     let _ = writeln!(out, "# galaxy,{}", res.galaxy_name.replace(',', ";"));
     let _ = writeln!(out, "# source_id,{}", res.source_id);
     let _ = writeln!(out, "# redshift,{:.4}", res.redshift);

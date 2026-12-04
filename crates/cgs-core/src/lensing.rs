@@ -2107,7 +2107,7 @@ pub fn format_delta_sigma_csv(
     let mut out = String::with_capacity(512 + bins.len() * 96);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio -- Gravitational Lensing Weak-Lensing Profile (Planck 2018)"
+        "# HaloSight -- Gravitational Lensing Weak-Lensing Profile (Planck 2018)"
     );
     let _ = writeln!(
         out,

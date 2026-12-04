@@ -2472,7 +2472,7 @@ pub fn get_transients_benchmarks() -> TransientsBenchmarksBundle {
 
 pub fn format_transients_csv(lc: &TransientLightcurveResult, snr: &SnrFeedbackResult) -> String {
     let mut out = String::with_capacity(256 + lc.lightcurve.len() * 112);
-    out.push_str("# Cosmic Gas Studio Wave 57B Time-Domain Multi-Messenger Transient Export\n");
+    out.push_str("# HaloSight Wave 57B Time-Domain Multi-Messenger Transient Export\n");
     let _ = writeln!(
         out,
         "# Transient={}, z={:.4}, D_L_Mpc={:.2}, L_peak_erg_s={:.3e}, t_peak_d={:.2}, p_term_Msun_kms={:.3e}",
@@ -2981,7 +2981,7 @@ mod tests {
 
         // 5. CSV exporter parity
         let csv = format_transients_csv(&lc_kn, &snr);
-        assert!(csv.starts_with("# Cosmic Gas Studio Wave 57B"));
+        assert!(csv.starts_with("# HaloSight Wave 57B"));
         assert_eq!(csv.lines().count(), 3 + lc_kn.lightcurve.len());
     }
 

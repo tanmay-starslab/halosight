@@ -1,6 +1,6 @@
 /**
  * Lightweight browser WebSocket client syncing `/ws/live` JSON-RPC 2.0 commands
- * between external Python / Jupyter / MCP controllers and the open Cosmic Gas Studio UI.
+ * between external Python / Jupyter / MCP controllers and the open HaloSight UI.
  */
 
 import { API_BASE, getDesktopAuthToken } from './client';

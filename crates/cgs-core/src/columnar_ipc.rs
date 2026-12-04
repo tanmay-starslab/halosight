@@ -22,7 +22,7 @@ use std::io::Cursor;
 use std::time::Instant;
 use thiserror::Error;
 
-/// 8-byte file/stream signature identifying a Cosmic Gas Studio Arrow-framed columnar stream.
+/// 8-byte file/stream signature identifying a HaloSight Arrow-framed columnar stream.
 pub const CGS_ARROW_MAGIC: &[u8; 8] = b"CGSARROW";
 /// Current wire format version.
 pub const CGS_ARROW_VERSION: u16 = 1;
@@ -1484,7 +1484,7 @@ pub fn columnar_from_gas_snapshot(
     metadata.insert("box_size_kpc".into(), format!("{:.4}", snap.meta.box_size_kpc));
     metadata.insert("rvir_kpc".into(), format!("{:.4}", snap.meta.rvir_kpc));
     metadata.insert("units".into(), "kpc,km/s,cm^-3,K,Z_sun,Msun,uG".into());
-    metadata.insert("producer".into(), "Cosmic Gas Studio CGSARROW v1".into());
+    metadata.insert("producer".into(), "HaloSight CGSARROW v1".into());
 
     let num_gas_out = if cap == 0 || total_gas == 0 {
         0
