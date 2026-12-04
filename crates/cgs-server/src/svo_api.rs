@@ -829,9 +829,324 @@ pub async fn svo_benchmark_handler(
     }
 }
 
+/// Hard cap on ladder steps per `POST /api/volume/svo-zoom-plan` request.
+pub const MAX_ZOOM_PLAN_STEPS: usize = 16;
+/// Selected bricks echoed per step (the full count is still reported in `selected_count`).
+pub const MAX_ZOOM_PLAN_BRICKS_PER_STEP: usize = 32;
+/// Accepted zoom half-extent range [kpc]: the planner floor up to 100 Mpc.
+const ZOOM_SCALE_MIN_KPC: f64 = 0.25;
+const ZOOM_SCALE_MAX_KPC: f64 = 1.0e5;
+/// Accepted `|target_kpc|` component bound [kpc].
+const ZOOM_TARGET_MAX_ABS_KPC: f64 = 1.0e6;
+/// Default ladder end: individual-galaxy half-extent [kpc].
+const ZOOM_LADDER_END_KPC: f64 = 25.0;
+
+fn default_zoom_steps() -> usize {
+    6
+}
+
+/// Request payload for `POST /api/volume/svo-zoom-plan`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SvoZoomPlanRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size_kpc: Option<f64>,
+    #[serde(default = "default_field_name")]
+    pub field: String,
+    #[serde(default = "default_refinement_mode")]
+    pub refinement_mode: String,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u8,
+    #[serde(default = "default_brick_size")]
+    pub brick_size: usize,
+    #[serde(default = "default_h_alpha")]
+    pub h_alpha: f64,
+    #[serde(default = "default_grad_threshold")]
+    pub grad_threshold: f64,
+    #[serde(default = "default_vram_budget_mb")]
+    pub vram_budget_mb: f64,
+    /// Zoom target in the loaded snapshot frame [kpc]; default: densest off-center hotspot,
+    /// else the SVO domain center.
+    #[serde(default)]
+    pub target_kpc: Option<[f64; 3]>,
+    /// Explicit zoom half-extents [kpc]; default: log-spaced ladder from the domain half-size
+    /// down to 25 kpc with `steps` entries.
+    #[serde(default)]
+    pub zoom_scales_kpc: Option<Vec<f64>>,
+    #[serde(default = "default_zoom_steps")]
+    pub steps: usize,
+}
+
+/// Shards a `.cgs-idx` sidecar selects for one step's view sphere (multi-file HDF5 sources).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoomShardSelection {
+    pub total_shards: usize,
+    pub selected_shards: Vec<u32>,
+    pub skipped_shards: usize,
+    pub matching_bricks: usize,
+}
+
+/// Ready-to-send `POST /api/simulation/open` body re-loading the view sphere at higher density.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoomCropRequest {
+    pub path: String,
+    /// Crop center in the source file frame [kpc] (loaded frame mapped back through
+    /// `meta.center_kpc` and the `xhat/yhat/lhat` rotation applied at load).
+    pub center_kpc: [f64; 3],
+    pub radius_kpc: f64,
+    /// Keeps the re-load at the current cell budget, concentrated inside the view sphere.
+    pub max_cells: usize,
+}
+
+/// One rung of the IGM-to-galaxy ladder: planner stats plus loaded-sample and shard hints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvoZoomStep {
+    #[serde(flatten)]
+    pub plan: cgs_core::adaptive_svo::IgmZoomLodPlan,
+    /// Total bricks the planner selected (`plan.selected` is truncated to 32).
+    pub selected_count: usize,
+    /// Radius enclosing the visible rectangle at the target plane: `scale * sqrt(1 + aspect^2)`.
+    pub view_radius_kpc: f64,
+    pub loaded_cells_in_view: usize,
+    /// `(V_sphere / N)^(1/3)`; `None` when no loaded cell is inside the view sphere.
+    pub mean_cell_spacing_kpc: Option<f64>,
+    /// True when the loaded sample is coarser than the target brick voxel at this step.
+    pub sample_too_sparse: bool,
+    pub shards: Option<ZoomShardSelection>,
+    pub crop_request: Option<ZoomCropRequest>,
+}
+
+/// Response payload for `POST /api/volume/svo-zoom-plan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvoZoomPlanResponse {
+    pub source_label: String,
+    pub field: String,
+    pub refinement_mode: String,
+    pub cache_hit: bool,
+    pub domain_center_kpc: [f64; 3],
+    pub domain_half_size_kpc: f64,
+    pub target_kpc: [f64; 3],
+    /// `request`, `hotspot` or `domain_center`.
+    pub target_source: String,
+    pub loaded_cells: usize,
+    /// Shard count of the disk source (0 when the source is not a disk path).
+    pub source_shard_count: usize,
+    pub steps: Vec<SvoZoomStep>,
+    pub elapsed_ms: f64,
+}
+
+/// Map a loaded-frame position back to the source file frame (inverse of the bridge's
+/// `R * (x - center)` recentring, with `R` rows `xhat, yhat, lhat`).
+fn loaded_to_file_frame(meta: &cgs_core::snapshot::SnapshotMeta, p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| {
+        meta.center_kpc[i] + p[0] * meta.xhat[i] + p[1] * meta.yhat[i] + p[2] * meta.lhat[i]
+    })
+}
+
+/// `POST /api/volume/svo-zoom-plan` — plan an IGM (Mpc) to galaxy (kpc) zoom ladder on the
+/// cached SVO and report per-step LOD/VRAM stats, loaded-sample density and shard hints.
+pub async fn svo_zoom_plan_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SvoZoomPlanRequest>,
+) -> Response {
+    use crate::api_helpers::{bad_request, internal_error};
+    use cgs_core::adaptive_svo::IgmZoomRequest;
+    use cgs_core::io::multifile::{
+        plan_brick_index_culling, resolve_snapshot_shards, SubvolumeFilter,
+    };
+
+    let t0 = Instant::now();
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return bad_request(format!("Unknown SVO volume field '{}'", req.field));
+    };
+    if matches!(field, VolumeField::StarsGri) {
+        return bad_request("SVO zoom planning requires a scalar gas field");
+    }
+    if let Some(t) = req.target_kpc {
+        if !t.iter().all(|v| v.is_finite() && v.abs() <= ZOOM_TARGET_MAX_ABS_KPC) {
+            return bad_request(format!(
+                "target_kpc must be finite with |x| <= {ZOOM_TARGET_MAX_ABS_KPC} kpc"
+            ));
+        }
+    }
+    if let Some(scales) = &req.zoom_scales_kpc {
+        if scales.is_empty() || scales.len() > MAX_ZOOM_PLAN_STEPS {
+            return bad_request(format!(
+                "zoom_scales_kpc must have 1..={MAX_ZOOM_PLAN_STEPS} entries"
+            ));
+        }
+        if !scales
+            .iter()
+            .all(|s| s.is_finite() && (ZOOM_SCALE_MIN_KPC..=ZOOM_SCALE_MAX_KPC).contains(s))
+        {
+            return bad_request(format!(
+                "zoom_scales_kpc entries must be in [{ZOOM_SCALE_MIN_KPC}, {ZOOM_SCALE_MAX_KPC}] kpc"
+            ));
+        }
+    } else if !(2..=MAX_ZOOM_PLAN_STEPS).contains(&req.steps) {
+        return bad_request(format!("steps must be in 2..={MAX_ZOOM_PLAN_STEPS}"));
+    }
+
+    let vram_budget_mb = req.vram_budget_mb.clamp(0.05, 2048.0);
+    let cfg = AdaptiveSvoConfig {
+        field,
+        refinement_mode: RefinementMode::from_str_loose(&req.refinement_mode),
+        max_depth: req.max_depth.clamp(1, 5),
+        brick_size: if req.brick_size <= 8 { 8 } else { 16 },
+        h_alpha: req.h_alpha.clamp(0.1, 4.0),
+        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
+        vram_budget_mb,
+        ..Default::default()
+    };
+
+    let loaded = resolve_svo_snapshot(
+        &state,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
+
+    let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg).await {
+        Ok(pair) => pair,
+        Err(msg) => return internal_error(msg),
+    };
+
+    let (target_kpc, target_source) = if let Some(t) = req.target_kpc {
+        (t, "request")
+    } else if let Some(h) = svo
+        .hotspots
+        .iter()
+        .filter(|h| h.is_off_center)
+        .max_by(|a, b| a.peak_val.total_cmp(&b.peak_val))
+    {
+        (h.center_kpc, "hotspot")
+    } else {
+        (svo.domain_center_kpc, "domain_center")
+    };
+
+    let scales: Vec<f64> = match req.zoom_scales_kpc {
+        Some(s) => s,
+        None => {
+            let start = svo
+                .domain_half_size_kpc
+                .clamp(ZOOM_SCALE_MIN_KPC, ZOOM_SCALE_MAX_KPC);
+            let end = ZOOM_LADDER_END_KPC.min(0.5 * start).max(ZOOM_SCALE_MIN_KPC);
+            let n = req.steps;
+            (0..n)
+                .map(|i| start * (end / start).powf(i as f64 / (n - 1) as f64))
+                .collect()
+        }
+    };
+
+    let cache_root = state.cache.root().to_path_buf();
+    let loaded_worker = Arc::clone(&loaded);
+    let svo_worker = Arc::clone(&svo);
+    let planned = tokio::task::spawn_blocking(move || {
+        let snap = &loaded_worker.snapshot;
+        let source = loaded_worker.source.clone();
+        // Only disk-backed sources (same confinement as /api/simulation/open) get shard hints.
+        let shard_set = crate::tng_api::resolve_logical_tng_cutout_path(&cache_root, &source)
+            .or_else(|| {
+                let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
+                crate::security::validate_confined_local_path(&source, &roots, true).ok()
+            })
+            .and_then(|p| resolve_snapshot_shards(&p).ok());
+        let file_target = loaded_to_file_frame(&snap.meta, target_kpc);
+
+        let steps: Vec<SvoZoomStep> = scales
+            .iter()
+            .map(|&scale| {
+                let mut zreq = IgmZoomRequest::new(target_kpc, scale);
+                zreq.vram_budget_mb = Some(vram_budget_mb);
+                let mut plan = svo_worker.plan_igm_to_galaxy_zoom(&zreq);
+                let selected_count = plan.selected.len();
+                plan.selected.truncate(MAX_ZOOM_PLAN_BRICKS_PER_STEP);
+
+                let radius = plan.zoom_scale_kpc * (1.0 + zreq.aspect * zreq.aspect).sqrt();
+                // Euclidean, matching the planner's own AABB distances in the loaded frame.
+                let r2 = radius * radius;
+                let in_view = (0..snap.len())
+                    .filter(|&i| {
+                        let dx = snap.x_kpc[i] as f64 - target_kpc[0];
+                        let dy = snap.y_kpc[i] as f64 - target_kpc[1];
+                        let dz = snap.z_kpc[i] as f64 - target_kpc[2];
+                        dx * dx + dy * dy + dz * dz <= r2
+                    })
+                    .count();
+                let spacing = (in_view > 0).then(|| {
+                    (4.0 / 3.0 * std::f64::consts::PI * radius.powi(3) / in_view as f64).cbrt()
+                });
+                let sample_too_sparse = spacing.map_or(true, |s| s > plan.target_voxel_size_kpc);
+
+                let shards = shard_set.as_ref().and_then(|set| {
+                    let filter = SubvolumeFilter {
+                        center_kpc: Some(file_target),
+                        radius_kpc: Some(radius),
+                        max_cells: None,
+                    };
+                    plan_brick_index_culling(set, &filter, None).map(|c| ZoomShardSelection {
+                        total_shards: c.total_shards,
+                        selected_shards: c.selected_shards,
+                        skipped_shards: c.skipped_shards,
+                        matching_bricks: c.matching_bricks.len(),
+                    })
+                });
+                let crop_request =
+                    (sample_too_sparse && shard_set.is_some()).then(|| ZoomCropRequest {
+                        path: source.clone(),
+                        center_kpc: file_target,
+                        radius_kpc: radius,
+                        max_cells: snap.len().max(1),
+                    });
+
+                SvoZoomStep {
+                    plan,
+                    selected_count,
+                    view_radius_kpc: radius,
+                    loaded_cells_in_view: in_view,
+                    mean_cell_spacing_kpc: spacing,
+                    sample_too_sparse,
+                    shards,
+                    crop_request,
+                }
+            })
+            .collect();
+        (steps, shard_set.map_or(0, |s| s.shards.len()))
+    })
+    .await;
+
+    let (steps, source_shard_count) = match planned {
+        Ok(v) => v,
+        Err(e) => return internal_error(format!("SVO zoom planning task failed: {e}")),
+    };
+
+    let resp = SvoZoomPlanResponse {
+        source_label: loaded.snapshot.meta.name.clone(),
+        field: field.canonical_name(),
+        refinement_mode: svo.config.refinement_mode.as_str().to_string(),
+        cache_hit,
+        domain_center_kpc: svo.domain_center_kpc,
+        domain_half_size_kpc: svo.domain_half_size_kpc,
+        target_kpc,
+        target_source: target_source.to_string(),
+        loaded_cells: loaded.snapshot.len(),
+        source_shard_count,
+        steps,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SvoBricksResponse, SvoManifestResponse};
+    use super::{SvoBricksResponse, SvoManifestResponse, SvoZoomPlanResponse};
     use cgs_core::adaptive_svo::SvoBenchmarkReport;
     use crate::{build_router, AppState};
     use axum::{
@@ -1056,5 +1371,182 @@ mod tests {
         assert_eq!(report.ray_count, 16);
         assert!(report.sightline_traversal_us > 0.0);
         assert!(report.dense_traversal_us > 0.0);
+    }
+
+    async fn post_zoom_plan(app: axum::Router, body: Value) -> (StatusCode, Value) {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/svo-zoom-plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn svo_zoom_plan_default_ladder_and_input_caps() {
+        let app = build_router(test_state());
+        let base = json!({
+            "object_id": "native-tng50-472",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "max_depth": 4,
+            "brick_size": 8,
+            "vram_budget_mb": 64.0
+        });
+
+        let (status, val) = post_zoom_plan(app.clone(), base.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{val}");
+        assert_no_nan_or_inf(&val);
+        let plan: SvoZoomPlanResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(plan.steps.len(), 6);
+        assert_ne!(plan.target_source, "request");
+        // Not a disk source: no shard hints and no crop request.
+        assert_eq!(plan.source_shard_count, 0);
+        let mut prev_scale = f64::INFINITY;
+        let mut prev_depth = 0u8;
+        for step in &plan.steps {
+            assert!(step.plan.zoom_scale_kpc < prev_scale, "ladder must zoom in");
+            assert!(step.plan.target_lod_depth >= prev_depth, "LOD must not coarsen");
+            assert!(step.plan.resident_vram_bytes <= step.plan.vram_budget_bytes);
+            assert!(step.plan.selected.len() <= super::MAX_ZOOM_PLAN_BRICKS_PER_STEP);
+            assert!(step.selected_count >= step.plan.selected.len());
+            assert!(step.loaded_cells_in_view <= plan.loaded_cells);
+            assert!(step.shards.is_none() && step.crop_request.is_none());
+            prev_scale = step.plan.zoom_scale_kpc;
+            prev_depth = step.plan.target_lod_depth;
+        }
+        assert!((plan.steps[5].plan.zoom_scale_kpc - 25.0).abs() < 1e-9);
+        assert!(plan.steps[0].loaded_cells_in_view >= plan.steps[5].loaded_cells_in_view);
+
+        // Explicit target and scales are echoed.
+        let mut req = base.clone();
+        req["target_kpc"] = json!([10.0, -5.0, 2.0]);
+        req["zoom_scales_kpc"] = json!([400.0, 40.0]);
+        let (status, val) = post_zoom_plan(app.clone(), req).await;
+        assert_eq!(status, StatusCode::OK, "{val}");
+        let plan: SvoZoomPlanResponse = serde_json::from_value(val).unwrap();
+        assert!(plan.cache_hit, "second call must reuse the cached SVO");
+        assert_eq!(plan.target_source, "request");
+        assert_eq!(plan.target_kpc, [10.0, -5.0, 2.0]);
+        assert_eq!(plan.steps.len(), 2);
+
+        // Hard caps reject out-of-range input with 400.
+        for (key, bad) in [
+            ("steps", json!(1)),
+            ("steps", json!(17)),
+            ("target_kpc", json!([1.0e9, 0.0, 0.0])),
+            ("zoom_scales_kpc", json!([])),
+            ("zoom_scales_kpc", json!([0.0])),
+            ("zoom_scales_kpc", json!([2.0e5])),
+            ("zoom_scales_kpc", json!(vec![10.0; 17])),
+            ("field", json!("not-a-field")),
+        ] {
+            let mut req = base.clone();
+            req[key] = bad.clone();
+            let (status, val) = post_zoom_plan(app.clone(), req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key}={bad}: {val}");
+            assert!(val["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn svo_zoom_plan_selects_multifile_shards_via_cgs_idx_sidecar() {
+        use cgs_core::io::{morton3_from_pos, BrickDirectory, SpatialBrick, HDF5_SIGNATURE};
+        use cgs_core::snapshot::GasSnapshot;
+        use std::io::Write;
+
+        let state = test_state();
+        let dir = state.cache.root().join("zoom_multifile");
+        std::fs::create_dir_all(&dir).unwrap();
+        for idx in 0..2u32 {
+            let mut f = std::fs::File::create(dir.join(format!("snap_099.{idx}.hdf5"))).unwrap();
+            f.write_all(HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+
+        // Loaded frame = file frame shifted by meta.center_kpc (identity rotation).
+        let mut snap = GasSnapshot::load_preset("demo-igm", Some(20_000)).unwrap();
+        let offset = [5000.0, 5000.0, 5000.0];
+        snap.meta.center_kpc = offset;
+        snap.meta.xhat = [1.0, 0.0, 0.0];
+        snap.meta.yhat = [0.0, 1.0, 0.0];
+        snap.meta.lhat = [0.0, 0.0, 1.0];
+        let max_abs = snap
+            .x_kpc
+            .iter()
+            .chain(&snap.y_kpc)
+            .chain(&snap.z_kpc)
+            .fold(0.0f64, |m, &v| m.max((v as f64).abs()))
+            + 1.0;
+        // Shard 0 holds x < 0, shard 1 holds x >= 0 (in the file frame: x < / >= offset).
+        let lo = [offset[0] - max_abs, offset[1] - max_abs, offset[2] - max_abs];
+        let hi = [offset[0] + max_abs, offset[1] + max_abs, offset[2] + max_abs];
+        let f32s = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos(f32s([offset[0] - 1.0, offset[1], offset[2]]), f32s(lo), f32s(hi)),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 10_000,
+                bbox_min: f32s(lo),
+                bbox_max: f32s([offset[0], hi[1], hi[2]]),
+            },
+            SpatialBrick {
+                key: morton3_from_pos(f32s([offset[0] + 1.0, offset[1], offset[2]]), f32s(lo), f32s(hi)),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 10_000,
+                bbox_min: f32s([offset[0], lo[1], lo[2]]),
+                bbox_max: f32s(hi),
+            },
+        ];
+        BrickDirectory::new(f32s(lo), f32s(hi), 2, bricks)
+            .write_to_file(&dir.join("snap_099.cgs-idx"))
+            .unwrap();
+
+        let source = dir.to_string_lossy().to_string();
+        state.load_snapshot_blocking(snap, source.clone());
+        let app = build_router(state);
+
+        let target = [0.5 * max_abs, 0.0, 0.0];
+        let (status, val) = post_zoom_plan(
+            app,
+            json!({
+                "max_depth": 4,
+                "brick_size": 8,
+                "target_kpc": target,
+                "zoom_scales_kpc": [4.0 * max_abs, 0.1 * max_abs]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{val}");
+        assert_no_nan_or_inf(&val);
+        let plan: SvoZoomPlanResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(plan.source_shard_count, 2);
+
+        let wide = plan.steps[0].shards.as_ref().expect("sidecar must be consulted");
+        assert_eq!(wide.selected_shards, vec![0, 1]);
+        let deep = plan.steps[1].shards.as_ref().expect("sidecar must be consulted");
+        assert_eq!(deep.selected_shards, vec![1], "view sphere lies in the x >= 0 shard");
+        assert_eq!(deep.skipped_shards, 1);
+
+        for step in &plan.steps {
+            assert_eq!(step.crop_request.is_some(), step.sample_too_sparse);
+            if let Some(crop) = &step.crop_request {
+                assert_eq!(crop.path, source);
+                assert_eq!(crop.radius_kpc, step.view_radius_kpc);
+                for i in 0..3 {
+                    assert!((crop.center_kpc[i] - (target[i] + offset[i])).abs() < 1e-9);
+                }
+            }
+        }
     }
 }
