@@ -341,7 +341,7 @@ pub fn deposit_cube(
     let norm: Vec<f64> = parts
         .par_iter()
         .map(|p| {
-            if !(p.h > 1e-9) {
+            if p.h.is_nan() || p.h <= 1e-9 {
                 return 1.0;
             }
             let s = spans(p);
@@ -375,7 +375,7 @@ pub fn deposit_cube(
     let fill = |iz: usize, num_s: &mut [f64], mut den_s: Option<&mut [f64]>| {
         let izi = iz as i64;
         for (p, &nm) in parts.iter().zip(&norm) {
-            if !(p.h > 1e-9) {
+            if p.h.is_nan() || p.h <= 1e-9 {
                 let i: [i64; 3] = std::array::from_fn(|k| p.g[k].floor() as i64);
                 if i[2] == izi && (0..=last).contains(&i[0]) && (0..=last).contains(&i[1]) {
                     let v = i[0] as usize + n * i[1] as usize;
