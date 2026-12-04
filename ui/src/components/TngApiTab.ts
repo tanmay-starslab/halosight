@@ -2018,7 +2018,7 @@ export class TngApiTab {
 
   private populatePresetsSelect(): void {
     const currentSnap = Number(this.snapNumInput.value || 99);
-    // Merge all 14 SALSA published epochs with any additional TNG presets
+    // Merge all 15 SALSA published epochs with any additional TNG presets
     const bySnap = new Map<number, TngRedshiftPreset>();
     for (const ep of this.salsaCatalog.redshifts) {
       bySnap.set(ep.tng_snapshot, {

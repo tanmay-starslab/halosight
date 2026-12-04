@@ -878,7 +878,7 @@ fn resolve_epoch(
             return Ok((Some(s), z, tag));
         }
         return Err(ApiError::bad_request(format!(
-            "Snapshot {s} is not a standard SALSA epoch; provide `redshift` explicitly or use one of the 14 published SALSA snapshots"
+            "Snapshot {s} is not a standard SALSA epoch; provide `redshift` explicitly or use one of the 15 published SALSA snapshots"
         )));
     }
 
@@ -2336,8 +2336,26 @@ pub async fn tng_spectra_files_handler(
         )
         .await?;
 
-        let raw_entries = parse_tng_files_listing(&raw_json)?;
+        let mut raw_entries = parse_tng_files_listing(&raw_json)?;
+        if query.include_integrals {
+            // LOS integrals are listed under `/files/abs_integrals/`, not `/files/abs_spectra/`.
+            // Best effort: a missing or failing integrals listing must not break the spectra list.
+            let int_path = format!("/api/{sim}/files/abs_integrals/");
+            if let Ok(int_json) = fetch_tng_json_capped(
+                &state.tng_api,
+                &int_path,
+                api_key.as_deref(),
+                MAX_SPECTRUM_JSON_BYTES,
+            )
+            .await
+            {
+                raw_entries.extend(parse_tng_files_listing(&int_json).unwrap_or_default());
+            }
+        }
         for (fname, url, size_bytes) in raw_entries {
+            if seen_names.contains(&fname) {
+                continue;
+            }
             let Some(parsed) = parse_salsa_filename(&fname) else {
                 continue;
             };
@@ -4394,7 +4412,7 @@ mod tests {
         let (status, body) = read_json_body(resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["simulations"].as_array().unwrap().len(), 4);
-        assert_eq!(body["redshifts"].as_array().unwrap().len(), 14);
+        assert_eq!(body["redshifts"].as_array().unwrap().len(), 15);
         assert_eq!(body["instruments"].as_array().unwrap().len(), 9);
         assert_eq!(body["ions"].as_array().unwrap().len(), 22);
         assert_eq!(body["sightline_configs"].as_array().unwrap().len(), 3);
@@ -6302,6 +6320,62 @@ with h5py.File({:?}, "w") as f:
         assert!(files_arr.iter().any(|f| f["is_integral"] == true && f["ion"] == "dm"));
         assert!(files_arr.iter().any(|f| f["is_integral"] == true && f["ion"] == "frm"));
 
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn files_listing_reads_integrals_from_abs_integrals_endpoint() {
+        // Mirrors the live layout: integrals are only in `/files/abs_integrals/`.
+        let upstream = Router::new()
+            .route(
+                "/api/TNG50-1/files/abs_spectra/",
+                get(|| async {
+                    Json(json!({"files": [
+                        "https://www.tng-project.org/api/TNG50-1/files/abs_spectra_TNG50-1_z7.0_n1000d2-fullbox_XSHOOTER-NIR-04_MgII.hdf5"
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/abs_integrals/",
+                get(|| async {
+                    Json(json!({"files": [
+                        "https://www.tng-project.org/api/TNG50-1/files/integral_TNG50-1_z0.0_n1000d2-fullbox_dm.hdf5"
+                    ]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        for (include, expected) in [(false, 1), (true, 2)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/api/tng/spectra/files?sim=TNG50-1&source=remote&include_integrals={include}"
+                        ))
+                        .header("x-tng-api-key", "test-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (st, body) = read_json_body(resp).await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            assert_eq!(body["total_files"], expected, "include_integrals={include}: {body}");
+            let files = body["files"].as_array().unwrap();
+            let z7 = files.iter().find(|f| f["z_tag"] == "7.0").expect("z=7.0 file listed");
+            assert_eq!(z7["snapshot"], 11);
+            assert_eq!(
+                files.iter().any(|f| f["is_integral"] == true && f["ion"] == "dm"),
+                include
+            );
+        }
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
