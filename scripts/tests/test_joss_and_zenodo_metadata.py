@@ -210,6 +210,11 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
             full_name = f"{c_author['given-names']} {c_author['family-names']}"
             self.assertIn(full_name, fm_m.group(1))
 
+        # Software version named in the paper Summary must match the release
+        summary_ver_m = re.search(r"\*\*HaloSight\*\* \(v([0-9][^,]*), ", paper_text)
+        self.assertIsNotNone(summary_ver_m, "paper Summary must state the software version")
+        self.assertEqual(summary_ver_m.group(1), cargo_version)
+
     def test_joss_required_sections_present(self) -> None:
         paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
         self.assertNotIn("\u00b7", paper_text)
