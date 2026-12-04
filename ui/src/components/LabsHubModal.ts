@@ -679,7 +679,7 @@ export class LabsHubModal {
     this.showExplanationsBtn.addEventListener('click', () => {
       uisfx.play('select');
       const uiMode = store.get().uiMode;
-      toggleShowExplanationsPreference(uiMode);
+      toggleShowExplanationsPreference(uiMode, store.get().experienceMode);
       this.syncPhysicalIntuition(uiMode);
     });
 
@@ -706,7 +706,7 @@ export class LabsHubModal {
 
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
     const showOverride = readShowExplanationsOverride();
-    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride, store.get().experienceMode);
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -1074,7 +1074,7 @@ export class LabsHubModal {
       uisfx.play('popover-close');
     }
     if (opts?.restoreFocus !== false) {
-      const fallback = document.querySelector<HTMLElement>('[data-shortcut="labs-hub"]');
+      const fallback = document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]');
       const target = resolveLabsHubRestoreFocusTarget(
         this.previouslyFocused,
         fallback,

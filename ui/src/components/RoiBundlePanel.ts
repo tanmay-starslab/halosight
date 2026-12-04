@@ -6,6 +6,7 @@ import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 export type RoiTabId = '2d-pixels' | '3d-cells' | 'bundle';
 export type RoiFluxMode = 'flux' | 'tau';
@@ -986,21 +987,21 @@ export class RoiBundlePanel {
             type="button"
             class="roi-icon-btn"
             data-action="toggle-dock"
-            title="Toggle floating or docked drawer"
+            data-tooltip="Toggle floating or docked drawer"
             aria-label="Toggle docked drawer"
           >◫</button>
           <button
             type="button"
             class="roi-icon-btn"
             data-action="toggle-collapse"
-            title="Collapse or expand ROI Probe"
+            data-tooltip="Collapse or expand ROI Probe"
             aria-label="Collapse ROI Probe"
           >–</button>
           <button
             type="button"
             class="roi-icon-btn"
             data-action="close-roi-panel"
-            title="Close ROI Probe"
+            data-tooltip="Close ROI Probe"
             aria-label="Close ROI Probe"
           >&times;</button>
         </div>
@@ -1489,7 +1490,7 @@ export class RoiBundlePanel {
     try {
       const res = await fetch(`${this.apiBase}/api/ray/bundle`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         signal,
         body: JSON.stringify({
           roi: {
@@ -1508,7 +1509,7 @@ export class RoiBundlePanel {
         }),
       });
       if (!res.ok) return null;
-      const json = (await res.json()) as Partial<RoiBundleResponse>;
+      const json = await readPayload<Partial<RoiBundleResponse>>(res);
       if (!json.summary || !Array.isArray(json.summary.v_kms) || json.summary.v_kms.length === 0) {
         return null;
       }

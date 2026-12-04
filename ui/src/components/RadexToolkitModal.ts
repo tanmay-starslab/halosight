@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
 export type RadexPresetId =
@@ -768,7 +769,7 @@ export class RadexToolkitModal {
           if (data.radex_available) parts.push('RADEX');
           if (data.despotic_available) parts.push('DESPOTIC');
           if (data.spectralradex_available) parts.push('SpectralRadex');
-          this.bridgeBadgeEl.textContent = `Local Bridge: ${parts.join(', ')}`;
+          setDetectedOnlyBadge(this.bridgeBadgeEl, parts.join(', '));
         } else {
           this.bridgeBadgeEl.textContent = 'Native Analytic LAMDA Approx';
         }

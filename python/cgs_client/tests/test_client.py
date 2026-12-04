@@ -591,7 +591,7 @@ def test_galax_client_methods_route_correctly() -> None:
 
     def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
         calls.append((method, path, body))
-        return {"engine": "cgs-core::galax-symplectic-dual"}
+        return {"engine": "cgs-core::galax-symplectic"}
 
     with mock.patch.object(c, "_request_json", side_effect=fake_request):
         c.galax_status()
@@ -1212,3 +1212,67 @@ def test_splats_benchmark_summary_method() -> None:
     assert res["spectroscopy_1d_native_only"] is True
     assert res["supported_backends"] == ["webgpu_compute_ewa", "webgl2_instanced_fallback"]
     assert res["loaded_packfiles"]["count"] == 2
+
+
+def test_binary_payload_decodes_the_rust_fixture_bit_exactly_and_over_http() -> None:
+    """CGSBIN01 golden pair written by the Rust encoder (crates/cgs-server/src/binary_payload.rs)."""
+    import http.server
+    import pathlib
+    import struct as _struct
+    import threading
+
+    from cgs_client.client import BINARY_MIME, decode_binary_payload
+
+    fixture = pathlib.Path(__file__).resolve().parents[3] / "crates/cgs-server/tests/fixtures/binary_payload"
+    if not fixture.is_dir():
+        pytest.skip("repository fixture not available (installed package)")
+    raw = (fixture / "payload.bin").read_bytes()
+    expected = json.loads((fixture / "payload.json").read_text())
+
+    def bits(v: Any) -> Any:
+        if isinstance(v, float):
+            return ("f", _struct.pack("<d", v))
+        if isinstance(v, list):
+            return [bits(x) for x in v]
+        if isinstance(v, dict):
+            return {k: bits(x) for k, x in v.items()}
+        return v
+
+    decoded = decode_binary_payload(raw)
+    assert bits(decoded) == bits(expected)
+    assert decoded["values"][5] is None
+    assert decoded["counts"] == list(range(1, 17)) and all(type(x) is int for x in decoded["counts"])
+    with pytest.raises(ValueError, match="overruns"):
+        decode_binary_payload(raw[:-8])
+    with pytest.raises(ValueError):
+        decode_binary_payload(b'{"a": 1}')
+
+    seen_accept: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            accept = self.headers.get("Accept", "")
+            seen_accept.append(accept)
+            binary = BINARY_MIME in accept
+            body = raw if binary else (fixture / "payload.json").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", BINARY_MIME if binary else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        c = CgsClient(f"http://127.0.0.1:{httpd.server_address[1]}", timeout=5.0)
+        as_json = c.maps_render(field="T", n_pix=4)
+        as_bin = c.maps_render(field="T", n_pix=4, binary=True)
+        assert bits(dict(as_bin)) == bits(dict(as_json)) == bits(expected)
+        assert seen_accept[0] == "application/json" and seen_accept[1].startswith(BINARY_MIME)
+    finally:
+        httpd.shutdown()

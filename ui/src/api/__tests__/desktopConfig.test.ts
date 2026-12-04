@@ -196,6 +196,17 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.match(mainRs, /PermissionKind::Camera if webview\.url\(\)\.is_ok_and\(\|u\| is_app_origin\(&u\)\) => \{\s*PermissionResponse::Allow/);
     assert.match(mainRs, /PermissionKind::Microphone => PermissionResponse::Deny/);
     assert.doesNotMatch(mainRs, /PermissionKind::Microphone => (tauri::webview::)?PermissionResponse::Allow/);
+    // macOS too: with no handler, wry's WKUIDelegate grants camera and microphone to any origin or frame.
+    assert.match(
+      mainRs,
+      /#\[cfg\(any\(target_os = "linux", target_os = "macos"\)\)\]\s*let app = app\.on_permission_request\(/,
+    );
+    assert.match(mainRs, /#\[cfg\(any\(target_os = "linux", target_os = "macos"\)\)\]\s*fn is_app_origin\(/);
+    // Hands-Free asks for video only (headctl.js audio:false), so no iframe delegates the microphone.
+    const viewportSrc = readFileSync(resolve(process.cwd(), 'src/components/Viewport3D.ts'), 'utf8');
+    const allowLists = [...viewportSrc.matchAll(/\.allow = '([^']*)'/g)].map((m) => m[1]);
+    assert.ok(allowLists.some((a) => /\bcamera\b/.test(a)), '3D iframe still delegates the camera');
+    for (const allow of allowLists) assert.doesNotMatch(allow, /microphone/);
   });
 
   it('a stale stored live token cannot shadow the rotated desktop launch token on /ws/live', () => {
@@ -219,7 +230,7 @@ describe('Tauri desktop dynamic port & token discovery', () => {
   });
 
   it('ui/src opens no server request that bypasses the desktop base URL and token', () => {
-    // Only fetch (wrapped), resolveLiveWsUrl and toServerAssetUrl add the embedded base and token.
+    // Only fetch (wrapped), resolveLiveWsUrl, buildPtySocketUrl and toServerAssetUrl add the embedded base and token.
     const srcRoot = resolve(process.cwd(), 'src');
     const walk = (dir: string): string[] =>
       readdirSync(dir).flatMap((e) => {
@@ -233,7 +244,9 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
         const code = line.replace(/\/\/.*$/, '');
         if (/^\s*\*/.test(code)) return;
-        if (/new\s+WebSocket\s*\(/.test(code) && rel !== 'api/liveRpc.ts') offenders.push(`${rel}:${i + 1} WebSocket`);
+        // liveRpc and the PTY shell build their socket URL from API_BASE plus the desktop token.
+        const wsAllowed = rel === 'api/liveRpc.ts' || rel === 'lib/ptyTerminal.ts';
+        if (/new\s+WebSocket\s*\(/.test(code) && !wsAllowed) offenders.push(`${rel}:${i + 1} WebSocket`);
         // EventSource, XHR and sendBeacon cannot carry the Bearer header.
         if (/new\s+(EventSource|XMLHttpRequest)\s*\(|sendBeacon\s*\(/.test(code)) offenders.push(`${rel}:${i + 1} primitive`);
         // Root-relative server paths in element URLs resolve against tauri://localhost.

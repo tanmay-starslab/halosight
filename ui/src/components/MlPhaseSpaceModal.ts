@@ -436,11 +436,11 @@ export class MlPhaseSpaceModal {
               ${iconSvg('refresh', 13)}
               <span>Run ML</span>
             </button>
-            <button type="button" class="mlps-btn" data-action="export-csv" title="Download cluster assignments &amp; anomaly scores (CSV)">
+            <button type="button" class="mlps-btn" data-action="export-csv" data-tooltip="Download cluster assignments &amp; anomaly scores (CSV)">
               ${iconSvg('download', 13)}
               <span>CSV</span>
             </button>
-            <button type="button" class="mlps-btn" data-action="export-latex" title="Download ApJ deluxetable* LaTeX summary">
+            <button type="button" class="mlps-btn" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX summary">
               ${iconSvg('file', 13)}
               <span>ApJ LaTeX</span>
             </button>

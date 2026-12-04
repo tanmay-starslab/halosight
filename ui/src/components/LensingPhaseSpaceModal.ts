@@ -896,7 +896,7 @@ export class LensingPhaseSpaceModal {
               <button class="lp-seg-btn active" role="tab" data-tab="lensing">Gravitational Lensing</button>
               <button class="lp-seg-btn" role="tab" data-tab="phase-space">Cluster Phase-Space (Rhee+17)</button>
             </div>
-            <button class="lp-btn" data-action="close" title="Close (Esc)" aria-label="Close modal">
+            <button class="lp-btn" data-action="close" data-tooltip="Close (Esc)" aria-label="Close modal">
               ${iconSvg('close', 13)}
             </button>
           </div>
@@ -1315,9 +1315,9 @@ export class LensingPhaseSpaceModal {
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('2D Lensing Sky Plane ($\\kappa, |\\gamma|, |\\mu|$ & Mock JWST Arcs)')}</span>
             <div class="lp-controls-row">
-              <button class="lp-btn lp-btn-xs" data-src-jump="ring" title="Center source for Einstein ring">Ring (0,0)</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="arc" title="Place near tangential caustic for giant arc">Giant Arc</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="quad" title="Place inside diamond caustic for quad image">Quad</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="ring" data-tooltip="Center source for Einstein ring">Ring (0,0)</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="arc" data-tooltip="Place near tangential caustic for giant arc">Giant Arc</button>
+              <button class="lp-btn lp-btn-xs" data-src-jump="quad" data-tooltip="Place inside diamond caustic for quad image">Quad</button>
             </div>
           </div>
           <div class="lp-canvas-wrap">

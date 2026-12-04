@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type VoigtfitLsfMode = 'gaussian' | 'cos_g130m_lp4' | 'cos_g160m_lp4';
 
 export interface VoigtfitComponentInput {
@@ -1237,11 +1238,8 @@ export class VoigtfitToolkitModal {
       const badge = this.q<HTMLSpanElement>('#vf-tk-bridge-badge');
       if (badge) {
         if (data.python_voigtfit_available) {
-          // Fits always run in the native engine; Python VoigtFit only runs the exported script.
           badge.classList.add('bridge-ready');
-          const ver = data.python_voigtfit_version ? ` ${data.python_voigtfit_version}` : '';
-          badge.textContent = 'Native Rust Engine';
-          badge.setAttribute('data-tooltip', `Fits run in native Rust. VoigtFit${ver} is installed: run the exported run_voigtfit.py to cross-check`);
+          setDetectedOnlyBadge(badge, `VoigtFit ${data.python_voigtfit_version ?? ''}`);
         } else {
           badge.classList.remove('bridge-ready');
           badge.textContent = 'Native Rust Engine';

@@ -741,7 +741,7 @@ export class VoInteropModal {
               <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
               <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
             </div>
-            <button type="button" class="icon-btn" data-vo-close aria-label="Close Virtual Observatory Studio" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-vo-close aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -1559,7 +1559,7 @@ export class VoInteropModal {
       if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       this.lastSessionBundle = bundle;
       this.sessionHashEl.textContent = `SHA-256: ${bundle.sha256_fingerprint.slice(0, 16)}...`;
-      this.sessionHashEl.title = bundle.sha256_fingerprint;
+      this.sessionHashEl.dataset.tooltip = bundle.sha256_fingerprint;
       this.sessionPreviewEl.textContent = JSON.stringify(bundle, null, 2);
     } catch (err) {
       if (!this.isFetchCurrent('session-export', ctrl, seq)) return;

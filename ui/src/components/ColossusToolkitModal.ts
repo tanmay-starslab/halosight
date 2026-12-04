@@ -12,6 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
@@ -928,9 +929,7 @@ export class ColossusToolkitModal {
     if (!el || !this.bridgeStatus) return;
     if (this.bridgeStatus.colossus_available) {
       const ver = this.bridgeStatus.colossus_version ? ` v${this.bridgeStatus.colossus_version}` : '';
-      const pyVer = this.bridgeStatus.python_version ? `Python ${this.bridgeStatus.python_version}` : 'Python 3';
-      el.textContent = `Dual-Engine Ready (Rust + colossus${ver})`;
-      el.dataset.tooltip = `Dual-engine local bridge ready (${pyVer})`;
+      setDetectedOnlyBadge(el, `colossus${ver}`);
     } else {
       el.textContent = 'Native Rust Engine';
       el.dataset.tooltip = `Optional local bridge: ${this.bridgeStatus.install_command}`;

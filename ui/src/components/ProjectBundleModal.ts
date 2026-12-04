@@ -764,7 +764,7 @@ export class ProjectBundleModal {
         (it) => `
           <div class="pb-metric-card">
             <span class="pb-metric-label">${escapeHtml(it.label)}</span>
-            <span class="pb-metric-val" title="${escapeHtml(it.val)}">${escapeHtml(it.val)}</span>
+            <span class="pb-metric-val" data-tooltip="${escapeHtml(it.val)}">${escapeHtml(it.val)}</span>
           </div>
         `,
       )

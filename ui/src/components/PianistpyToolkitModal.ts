@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
 export type PianistpyAnisotropyModel = 'isotropic' | 'osipkov_merritt' | 'cuddeford';
 export type PianistpyTabId = 'density' | 'df' | 'los' | 'particles';
@@ -1019,7 +1020,7 @@ export class PianistpyToolkitModal {
       if (!resp.ok) return;
       const st = (await resp.json()) as PianistpyBridgeStatus;
       if (st.external_bridge_ready) {
-        this.bridgeBadgeEl.textContent = `Rust + PIANISTpy ${st.pianistpy_version ?? ''} / JAX`;
+        setDetectedOnlyBadge(this.bridgeBadgeEl, `PIANISTpy ${st.pianistpy_version ?? ''}`);
       } else {
         this.bridgeBadgeEl.textContent = 'Rust Native Engine Active';
       }

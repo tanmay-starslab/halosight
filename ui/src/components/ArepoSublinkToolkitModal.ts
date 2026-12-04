@@ -716,12 +716,12 @@ export class ArepoSublinkToolkitModal {
       const el = this.el.querySelector<HTMLElement>('[data-role="engine-status"]');
       if (el) {
         const arepoTag = data.arepo_available
-          ? `AREPO ${data.arepo_version ?? 'ready'}`
+          ? `AREPO${data.arepo_version ? ` ${data.arepo_version}` : ''} detected`
           : 'AREPO offline';
         const pyTag = data.illustris_python_available
-          ? `illustris_python ${data.illustris_python_version ?? 'ready'}`
+          ? `illustris_python${data.illustris_python_version ? ` ${data.illustris_python_version}` : ''} detected`
           : 'illustris_python offline';
-        el.textContent = `Native Rust Engine Active | ${arepoTag} | ${pyTag}`;
+        el.textContent = `Native Rust | ${arepoTag} | ${pyTag}`;
       }
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;

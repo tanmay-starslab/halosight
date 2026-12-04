@@ -455,7 +455,7 @@ export class ToolkitPopoutView {
           <div class="cgs-tk-kv-grid">
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Target</span>
-              <span class="cgs-tk-kv-val" data-slot="kv-target" title="${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
+              <span class="cgs-tk-kv-val" data-slot="kv-target" data-tooltip="${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
             </div>
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Scale</span>
@@ -584,7 +584,7 @@ export class ToolkitPopoutView {
     const targetEl = this.el.querySelector<HTMLElement>('[data-slot="kv-target"]');
     if (targetEl) {
       targetEl.textContent = obj.name;
-      targetEl.title = obj.name;
+      targetEl.dataset.tooltip = obj.name;
     }
     const scaleEl = this.el.querySelector<HTMLElement>('[data-slot="kv-scale"]');
     if (scaleEl) {

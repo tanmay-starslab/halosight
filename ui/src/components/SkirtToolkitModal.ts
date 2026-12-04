@@ -677,7 +677,7 @@ export class SkirtToolkitModal {
               </div>
             </div>
             <div class="skirt-pane" data-pane="export">
-              <div class="skirt-hover-bar" data-role="engine-status">Dual-Engine: Native Rust 3D RT preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
+              <div class="skirt-hover-bar" data-role="engine-status">Native Rust 3D RT preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="skirt-btn" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
@@ -1006,7 +1006,7 @@ export class SkirtToolkitModal {
       const skirtTag = eng.skirt_cli_detected ? 'SKIRT 9 CLI detected' : 'SKIRT 9 CLI not on PATH (export ready)';
       const radmcTag = eng.radmc3d_cli_detected ? 'RADMC-3D CLI detected' : 'RADMC-3D CLI not on PATH (export ready)';
       this.engineStatusEl.textContent =
-        `Dual-Engine: Native Rust RT active | ${skirtTag} | ${radmcTag}`;
+        `Native Rust RT active | ${skirtTag} | ${radmcTag}`;
     }
   }
 

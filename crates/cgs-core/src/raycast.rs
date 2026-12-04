@@ -49,6 +49,9 @@ pub struct MultiMessengerIntegrals {
 pub struct SpatialIndex {
     tree: ImmutableKdTree<f32, 3>,
     pub max_hsml_kpc: f32,
+    /// Upper bound on the clipmap/volume deposit kernel radius `max(2 r_eq, hsml)` over all cells [kpc].
+    /// Culling with `max_hsml_kpc` alone drops large diffuse cells whose `2 r_eq` exceeds `hsml`.
+    pub max_kernel_kpc: f64,
     pub num_cells: usize,
     pub build_ms: f64,
     /// `GasSnapshot::effective_center_kpc()` resolved once at build, reused by every ray.
@@ -80,6 +83,7 @@ impl SpatialIndex {
         let n = snapshot.len();
         let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
         let mut max_hsml = 0.0_f32;
+        let mut max_gas_vol = 0.0_f64;
         let mut support_min = [f64::INFINITY; 3];
         let mut support_max = [f64::NEG_INFINITY; 3];
         for i in 0..n {
@@ -88,6 +92,8 @@ impl SpatialIndex {
             if snapshot.hsml_kpc[i] > max_hsml {
                 max_hsml = snapshot.hsml_kpc[i];
             }
+            max_gas_vol = max_gas_vol
+                .max(crate::clipmap::cell_gas_volume_kpc3(snapshot.mass_msun[i], snapshot.nh_cm3[i]));
             let h = support_pad(snapshot.hsml_kpc[i]);
             for a in 0..3 {
                 support_min[a] = support_min[a].min(p[a] as f64 - h);
@@ -111,6 +117,7 @@ impl SpatialIndex {
         Self {
             tree,
             max_hsml_kpc: max_hsml,
+            max_kernel_kpc: (max_hsml as f64).max(crate::clipmap::gas_kernel_kpc(max_gas_vol)),
             num_cells: n,
             build_ms,
             support_min,
@@ -525,11 +532,12 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = if let Some(ref lut) = cloudy_lut {
+                let mut ion_densities = if let Some(ref lut) = cloudy_lut {
                     lut.all_16_ion_densities(nh, temp, z_met)
                 } else {
                     all_16_ion_densities(nh, temp, z_met, z_red)
                 };
+                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
 
                 RayCellSample {
                     s_kpc: s_mid,
@@ -1712,7 +1720,8 @@ pub fn cast_compound_periodic_ray_cancellable(
             let vz = snapshot.vz_kms[cell_idx] as f64;
             let v_pec = vx * dir[0] + vy * dir[1] + vz * dir[2];
             let z_cell = z_lut.eval(s_mid);
-            let ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
+            let mut ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
+            snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
 
             (
                 RayCellSample {

@@ -1,3 +1,4 @@
+import './styles/fonts.css';
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
@@ -70,6 +71,7 @@ import {
   VALID_FIELD_IDS,
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
+import { isResearchOnlyShortcut } from './lib/controlRules';
 import {
   buildMainWindowUrl,
   isPopoutSearch,
@@ -128,6 +130,12 @@ import type {
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
+import {
+  isMacPlatform,
+  isTypedCharChord,
+  primaryShortcutAction,
+  shortcutKey,
+} from './lib/shortcutKeys';
 
 const OPEN_MODAL_SELECTOR =
   '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open, .obs2d-ds9-overlay.open';
@@ -903,10 +911,12 @@ function jumpToScale(scale: ScaleId): void {
   uisfx.play('scale');
   const st = store.get();
   const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+  // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
+  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
   if (first) {
     store.selectObject(first);
   } else {
-    store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+    store.patch({ activeScale: scale });
   }
 }
 
@@ -1342,7 +1352,6 @@ function bootstrap(): void {
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar({
-    onSaveSnapshot: () => viewport.exportSnapshotPng(),
     onCycleProjectionAxis: (nextAxis) => {
       const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
         'select[data-slot="axis-select"], [data-fits-axis]',
@@ -4966,6 +4975,7 @@ function bootstrap(): void {
       onPinCompare: pinComparisonReference,
       onClearCompare: clearComparisonReference,
       onOpenExport: () => openExportStudio('figure'),
+      onSaveSnapshot: () => viewport.exportSnapshotPng(),
       onTogglePerfHud: togglePerfHud,
       onResetSplitRatio: () => split.resetRatio(),
       onCameraPreset: applyCameraPreset,
@@ -5793,6 +5803,11 @@ function bootstrap(): void {
 
   popOutToolkit = (toolkitId: string) => {
     const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
+    // Already this toolkit's own pop-out window: focus it instead of spawning a duplicate.
+    if (document.documentElement.dataset.toolkit === canonicalId) {
+      window.focus();
+      return;
+    }
     const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
       void ensureFloatingWindowManager();
@@ -6324,6 +6339,8 @@ function bootstrap(): void {
     stopImmediatePropagation?: () => void;
   }
 
+  const IS_MAC_PLATFORM = isMacPlatform();
+
   const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
     if (document.documentElement.dataset.toolkit) {
       if (shouldAllowKeyInToolkitPopout(e.key) && !e.defaultPrevented) {
@@ -6342,111 +6359,90 @@ function bootstrap(): void {
         target?.tagName === 'TEXTAREA' ||
         target?.tagName === 'SELECT' ||
         Boolean(target?.isContentEditable));
-    const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+    const lowerKey = shortcutKey(e);
+    const editable = isInput || isEditableShortcutTarget(e.target);
 
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
-      e.preventDefault();
-      openSettingsModal();
+    const primaryAction = primaryShortcutAction(e, {
+      mac: IS_MAC_PLATFORM,
+      editable,
+      cgm: isCgmWorkspace,
+    });
+    // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
+    if (
+      store.get().uiMode === 'explorer' &&
+      isResearchOnlyShortcut(e, primaryAction, { mac: IS_MAC_PLATFORM, editable })
+    ) {
+      // Chords Research claims stay prevented (browser Save, Open, history Back).
+      if (primaryAction || e.altKey) e.preventDefault();
       return;
     }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === 'z') {
-      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
+    switch (primaryAction) {
+      case null:
+        break;
+      case 'settings':
         e.preventDefault();
-        if (e.shiftKey) {
-          performRedo();
-        } else {
-          performUndo();
-        }
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'y') {
-      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
+        openSettingsModal();
+        return;
+      case 'undo':
+        e.preventDefault();
+        performUndo();
+        return;
+      case 'redo':
         e.preventDefault();
         performRedo();
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'k') {
-      e.preventDefault();
-      if (store.get().paletteOpen) {
-        modalManager.close('palette');
-      } else {
-        modalManager.open('palette', () => store.patch({ paletteOpen: true }));
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'l') {
-      e.preventDefault();
-      if (labsHubModal.isOpen()) {
-        modalManager.close('labsHub');
-      } else {
-        openLabsHub();
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'j') {
-      if (!isCgmWorkspace) return;
-      e.preventDefault();
-      modalManager.closeAll({ except: 'sightlineFinder', silent: true });
-      if (store.get().layoutMode === '3d') {
-        store.patch({ layoutMode: 'split' });
-      }
-      spectra.toggleSightlineFinder();
-      if (spectra.isSightlineFinderOpen()) {
-        modalManager.noteOpened('sightlineFinder');
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') {
-      e.preventDefault();
-      toggleNotebookConsole();
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'b') {
-      if (!isInput) {
+        return;
+      case 'palette':
+        e.preventDefault();
+        if (store.get().paletteOpen) {
+          modalManager.close('palette');
+        } else {
+          modalManager.open('palette', () => store.patch({ paletteOpen: true }));
+        }
+        return;
+      case 'labs':
+        e.preventDefault();
+        if (labsHubModal.isOpen()) {
+          modalManager.close('labsHub');
+        } else {
+          openLabsHub();
+        }
+        return;
+      case 'sightlineFinder':
+        e.preventDefault();
+        modalManager.closeAll({ except: 'sightlineFinder', silent: true });
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        spectra.toggleSightlineFinder();
+        if (spectra.isSightlineFinderOpen()) {
+          modalManager.noteOpened('sightlineFinder');
+        }
+        return;
+      case 'notebook':
+        e.preventDefault();
+        toggleNotebookConsole();
+        return;
+      case 'rail':
         e.preventDefault();
         uisfx.play('click');
         store.patch({ railCollapsed: !store.get().railCollapsed });
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'e') {
-      e.preventDefault();
-      openExportStudio('figure');
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 's') {
-      e.preventDefault();
-      openExportStudio('session');
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
-      e.preventDefault();
-      void hdf5Modal.open();
-      return;
-    }
-
-    if (
-      e.ctrlKey &&
-      !e.metaKey &&
-      !e.shiftKey &&
-      !e.altKey &&
-      (e.key === '`' || e.code === 'Backquote')
-    ) {
-      e.preventDefault();
-      toggleTerminalDrawer();
-      return;
+        return;
+      case 'exportFigure':
+        e.preventDefault();
+        openExportStudio('figure');
+        return;
+      case 'exportSession':
+        e.preventDefault();
+        openExportStudio('session');
+        return;
+      case 'openHdf5':
+        e.preventDefault();
+        void hdf5Modal.open();
+        return;
+      case 'terminal':
+        e.preventDefault();
+        toggleTerminalDrawer();
+        return;
     }
 
     if (e.key === 'Escape') {
@@ -6490,6 +6486,23 @@ function bootstrap(): void {
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
+      return;
+    }
+
+    // Before the Alt block: DE, FR, ES and Nordic layouts type [ ] \ with Option or AltGr.
+    if ((lowerKey === '\\' || lowerKey === '[' || lowerKey === ']') && isTypedCharChord(e, IS_MAC_PLATFORM)) {
+      if (lowerKey === '\\') {
+        e.preventDefault();
+        uisfx.play('click');
+        store.patch({ railCollapsed: !st.railCollapsed });
+        return;
+      }
+      if (!isCgmWorkspace) return;
+      e.preventDefault();
+      const delta: -1 | 1 = lowerKey === '[' ? -1 : 1;
+      window.dispatchEvent(
+        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+      );
       return;
     }
 
@@ -6574,16 +6587,32 @@ function bootstrap(): void {
 
     const noModifiers = !e.metaKey && !e.ctrlKey && !e.altKey;
 
-    if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
-      e.preventDefault();
-      uisfx.play('click');
-      store.patch({ railCollapsed: !st.railCollapsed });
-      return;
-    }
     if (noModifiers && !e.shiftKey && lowerKey === 't') {
       e.preventDefault();
       uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
+      return;
+    }
+    // Shift+E, A, E and L do what their header buttons do on every tab.
+    if (noModifiers && e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      uisfx.play('select');
+      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'a') {
+      e.preventDefault();
+      toggleAskDrawer();
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'l') {
+      e.preventDefault();
+      void copyShareableLink();
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      openExportStudio('figure');
       return;
     }
 
@@ -6601,12 +6630,6 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
-      window.dispatchEvent(
-        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
-      );
-    } else if (noModifiers && !e.shiftKey && (e.key === '[' || e.key === ']')) {
-      e.preventDefault();
-      const delta: -1 | 1 = e.key === '[' ? -1 : 1;
       window.dispatchEvent(
         new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
       );
@@ -6656,13 +6679,6 @@ function bootstrap(): void {
       } else {
         pinComparisonReference();
       }
-    } else if (noModifiers && e.shiftKey && lowerKey === 'e') {
-      e.preventDefault();
-      uisfx.play('select');
-      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
-      e.preventDefault();
-      openExportStudio('figure');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'o') {
       uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
@@ -6672,12 +6688,6 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'r') {
       uisfx.play('click');
       viewport.recenterCamera();
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
-      e.preventDefault();
-      void copyShareableLink();
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
-      e.preventDefault();
-      toggleAskDrawer();
     } else if (noModifiers && e.shiftKey && lowerKey === 'b') {
       if (getPinnedRef()) {
         e.preventDefault();

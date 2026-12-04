@@ -113,6 +113,7 @@ pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationMo
 /// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
 fn apply_ionization_model_to_raycast(
     rc: &mut RayCastResult,
+    snapshot: &GasSnapshot,
     redshift: f64,
     model: IonizationModel,
 ) {
@@ -129,6 +130,7 @@ fn apply_ionization_model_to_raycast(
             redshift,
             model,
         );
+        snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
             *col += sample.ion_densities[i] * dl_cm;
@@ -1389,6 +1391,8 @@ pub(crate) fn attach_kinematics(
 pub struct RayCastApiResponse {
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -1533,6 +1537,7 @@ fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String>
 pub(crate) async fn ray_cast_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<RayCastApiRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -1596,7 +1601,7 @@ pub(crate) async fn ray_cast_handler(
             return None;
         }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model);
         #[cfg(test)]
         if let Some(ref gate) = test_gate {
             gate.entered_before_synthesis.notify_one();
@@ -1647,6 +1652,7 @@ pub(crate) async fn ray_cast_handler(
         Some(RayCastApiResponse {
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -1671,7 +1677,7 @@ pub(crate) async fn ray_cast_handler(
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -1715,6 +1721,8 @@ pub struct CompoundRayCastApiRequest {
 pub struct CompoundRayCastApiResponse {
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
     pub z_start: f64,
     pub z_end: f64,
     pub delta_z: f64,
@@ -1862,13 +1870,14 @@ pub(crate) async fn compound_ray_cast_handler(
                 if cancelled.load(Ordering::Acquire) {
                     return None;
                 }
-                let dens = cgs_core::all_16_ion_densities_with_model(
+                let mut dens = cgs_core::all_16_ion_densities_with_model(
                     sample.nh_cm3,
                     sample.temp_k,
                     sample.z_zsun,
                     z_cell,
                     model,
                 );
+                loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
                 sample.ion_densities = dens;
                 let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
                 for i in 0..16 {
@@ -1922,6 +1931,7 @@ pub(crate) async fn compound_ray_cast_handler(
         Some(CompoundRayCastApiResponse {
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source(),
             z_start: compound.z_start,
             z_end: compound.z_end,
             delta_z: compound.delta_z,
@@ -2126,6 +2136,7 @@ pub struct RayBundleApiRequest {
 
 pub(crate) async fn ray_bundle_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RayBundleApiRequest>,
 ) -> Response {
     let Some(ion_id) = parse_ion_id(&req.ion) else {
@@ -2189,7 +2200,7 @@ pub(crate) async fn ray_bundle_handler(
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(payload) => crate::binary_payload::respond(&headers, payload),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
@@ -2298,6 +2309,8 @@ pub struct SpectrumApiResponse {
     pub source: String,
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2393,7 +2406,11 @@ fn build_ray_from_angles(
     }
 }
 
-async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+async fn execute_spectrum_request(
+    state: AppState,
+    headers: HeaderMap,
+    req: SpectrumPostRequest,
+) -> Response {
     let bad = |msg: String| {
         (
             StatusCode::BAD_REQUEST,
@@ -2477,7 +2494,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         .await
         {
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                return (StatusCode::OK, Json(json_val)).into_response();
+                return crate::binary_payload::respond(&headers, json_val);
             }
         }
     }
@@ -2526,7 +2543,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             return None;
         }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -2574,6 +2591,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             source,
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2597,7 +2615,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -2610,6 +2628,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
 
 pub(crate) async fn spectrum_get_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<SpectrumQueryRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -2690,18 +2709,19 @@ pub(crate) async fn spectrum_get_handler(
         include_absorbers: false,
         spice: None,
     };
-    execute_spectrum_request(state, req).await
+    execute_spectrum_request(state, headers, req).await
 }
 
 pub(crate) async fn spectrum_post_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<SpectrumPostRequest>,
 ) -> Response {
     if q.model.is_some() {
         req.model = q.model;
     }
-    execute_spectrum_request(state, req).await
+    execute_spectrum_request(state, headers, req).await
 }
 
 #[cfg(test)]
@@ -2810,5 +2830,42 @@ mod default_ray_length_tests {
             .map(|i| ray.origin_kpc[i] + 0.5 * ray.length_kpc * ray.direction[i])
             .collect();
         assert!(mid.iter().all(|m| m.abs() < 1e-9), "{mid:?}");
+    }
+}
+
+#[cfg(test)]
+mod ionization_model_tests {
+    use super::*;
+    use cgs_core::raycast::SpatialIndex;
+
+    /// Re-evaluating a ray under c23.01/FG20 keeps H I from the snapshot's own x_HI (the same
+    /// rule as maps and volumes) and still changes the metal ions.
+    #[test]
+    fn model_reevaluation_keeps_snapshot_hi() {
+        let mut snap = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
+        snap.meta.format = cgs_core::SimFormat::NumpyNpz;
+        snap.x_hi = vec![0.25; snap.len()];
+        snap.sfr_msun_yr = vec![0.0; snap.len()]; // no star-forming (cold-phase table) cells
+        let index = SpatialIndex::build(&snap);
+        let c = snap.effective_center_kpc();
+        let spec = RaySpec {
+            origin_kpc: [c[0] + 20.0, c[1], c[2] - 200.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 400.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let c17 = index.cast_ray(&snap, &spec);
+        let mut c23 = c17.clone();
+        apply_ionization_model_to_raycast(&mut c23, &snap, 0.0, IonizationModel::Cloudy23Fg20);
+        let (hi, ovi) = (IonId::HI.index(), IonId::OVI.index());
+        let (n23, n17) = (c23.column_densities_cm2[hi], c17.column_densities_cm2[hi]);
+        assert!(n17 > 0.0 && ((n23 - n17) / n17).abs() < 1e-12, "{n23} vs {n17}");
+        assert_ne!(c23.column_densities_cm2[ovi], c17.column_densities_cm2[ovi]);
+        for (a, b) in c17.samples.iter().zip(&c23.samples) {
+            assert_eq!(a.ion_densities[hi], b.ion_densities[hi]);
+        }
     }
 }

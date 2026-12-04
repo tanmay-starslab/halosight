@@ -42,11 +42,16 @@ import {
 } from '../lib/fitsWorkspaceSync';
 import {
   clampSliceIndex,
-  computeVolumeProjection2D,
   computeVolumeSlice2D,
   formatVolume2DProvenance,
   type Volume2DDisplayMode,
+  type Volume2DResult,
 } from '../lib/volume2dProjection';
+import {
+  cancelVolume2DProjection,
+  disposeVolume2DProjection,
+  projectVolume2DOffThread,
+} from '../workers/volume2dProjectionClient';
 import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   fetchHostedGasCube,
@@ -72,6 +77,7 @@ import {
   prepareStretchContext,
   type StretchContext,
 } from './Observatory2DInspector';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -720,6 +726,8 @@ function buildHaloProjectionMap(
   };
 }
 
+export const PV_NONE_HOSTED = 'No PV diagram for this object: its hosted pack has no cell-level velocities';
+
 export class FitsWorkspace {
   readonly el: HTMLElement;
   private readonly opts: FitsWorkspaceOptions;
@@ -765,6 +773,11 @@ export class FitsWorkspace {
   private unsubStore: (() => void) | null = null;
   private fetchAbort: AbortController | null = null;
   private fetchGen = 0;
+  /** Bumped by every volume-cube map request; a projection result is applied only if it is still the latest. */
+  private projGen = 0;
+  /** Projections running in the worker, and whether a fetch pipeline is running: loading = either. */
+  private projInFlight = 0;
+  private fetching = false;
   private loading = false;
   private needsRefresh = true;
   private rafId: number | null = null;
@@ -1076,13 +1089,13 @@ export class FitsWorkspace {
           : null;
       const needsWeight = nextMode === 'density_weighted' && effectiveWeight === null;
       if (hasCachedPrimary && !needsWeight && !this.loadedFits) {
-        this.applyVolumeCubeMap(
+        void this.applyVolumeCubeMap(
           st.activeObject,
           snapNow.field,
           snapNow.axis,
           this.activeVolumeCube!,
           effectiveWeight,
-        );
+        ).catch(() => {});
       } else {
         this.refreshFromActiveObject();
       }
@@ -1096,7 +1109,7 @@ export class FitsWorkspace {
       if (this.ytMode === 'slice' && this.activeVolumeCube && !this.loadedFits) {
         const st = store.get();
         const snapNow = this.syncCtrl.getSnapshot();
-        this.applyVolumeCubeMap(st.activeObject, snapNow.field, snapNow.axis, this.activeVolumeCube, null);
+        void this.applyVolumeCubeMap(st.activeObject, snapNow.field, snapNow.axis, this.activeVolumeCube, null);
       }
     });
 
@@ -1157,7 +1170,7 @@ export class FitsWorkspace {
       this.fetchAbort?.abort();
       this.fetchAbort = null;
       ++this.fetchGen;
-      this.setLoading(false);
+      this.stopLoading();
       if (this.active) {
         this.updateHeaderMeta();
         this.redrawCanvas();
@@ -1269,7 +1282,7 @@ export class FitsWorkspace {
         this.fetchAbort?.abort();
         this.fetchAbort = null;
         ++this.fetchGen;
-        this.setLoading(false);
+        this.stopLoading();
         this.needsRefresh = true;
       }
     }
@@ -1552,7 +1565,7 @@ export class FitsWorkspace {
         );
         return false;
       }
-      this.setLoading(false);
+      this.stopLoading();
       this.needsRefresh = false;
       this.loadedFits = parsed;
       this.syncCtrl.onFitsLoaded(file.name);
@@ -1622,6 +1635,18 @@ export class FitsWorkspace {
     }
   }
 
+  private syncLoading(): void {
+    this.setLoading(this.fetching || this.projInFlight > 0);
+  }
+
+  /** Cancel the fetch state and any projection (their results are dropped) and clear the indicator. */
+  private stopLoading(): void {
+    this.fetching = false;
+    ++this.projGen;
+    cancelVolume2DProjection();
+    this.setLoading(false);
+  }
+
   private setLoading(next: boolean): void {
     this.loading = next;
     this.el.classList.toggle('is-loading', next);
@@ -1664,13 +1689,16 @@ export class FitsWorkspace {
     return cube;
   }
 
-  private applyVolumeCubeMap(
+  /** Slices run inline (cheap, follows the slider); projections run in a worker (1.5 to 2.2 s at 256^3). */
+  private async applyVolumeCubeMap(
     obj: CosmicObject,
     field: Map2DFieldId,
     axis: Map2DAxisId,
     cube: VolumeCube,
     weightCube: VolumeCube | null,
-  ): void {
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const gen = ++this.projGen;
     const dim = cube.dim;
     const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
     // Geometry of the cube itself: a hosted cube spans its level's half_kpc, not the object's boxSize.
@@ -1680,27 +1708,52 @@ export class FitsWorkspace {
     const physicalRange: [number, number] = [cube.minVal, cube.maxVal];
     const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * (dim - 1)), dim);
 
-    const res =
-      this.ytMode === 'slice'
-        ? computeVolumeSlice2D(cube.data, dim, dim, dim, axis, sliceIdx, physicalRange)
-        : computeVolumeProjection2D(
+    const mode = this.ytMode;
+    let res: Volume2DResult;
+    if (mode === 'slice') {
+      cancelVolume2DProjection();
+      res = computeVolumeSlice2D(cube.data, dim, dim, dim, axis, sliceIdx, physicalRange);
+    } else {
+      this.projInFlight++;
+      this.syncLoading();
+      try {
+        res = await projectVolume2DOffThread(
+          [
             cube.data,
             dim,
             dim,
             dim,
             axis,
-            this.ytMode,
+            mode,
             voxelKpc,
             physicalRange,
-            this.ytMode === 'density_weighted' && weightCube ? weightCube.data : null,
+            mode === 'density_weighted' && weightCube ? weightCube.data : null,
             {
               sliceIndex: sliceIdx,
               weightPhysicalRange:
-                this.ytMode === 'density_weighted' && weightCube
-                  ? [weightCube.minVal, weightCube.maxVal]
-                  : physicalRange,
+                mode === 'density_weighted' && weightCube ? [weightCube.minVal, weightCube.maxVal] : physicalRange,
             },
-          );
+          ],
+          signal,
+        );
+      } finally {
+        this.projInFlight--;
+        this.syncLoading();
+      }
+      // Drop a result the user has already moved past (another field, axis, mode, object or a FITS file).
+      const snapNow = this.syncCtrl.getSnapshot();
+      if (
+        gen !== this.projGen ||
+        this.destroyed ||
+        this.loadedFits ||
+        this.ytMode !== mode ||
+        snapNow.field !== field ||
+        snapNow.axis !== axis ||
+        store.get().activeObject.id !== obj.id
+      ) {
+        return;
+      }
+    }
 
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
     const provenance = formatVolume2DProvenance(dim, this.ytMode, cube.source);
@@ -1730,14 +1783,9 @@ export class FitsWorkspace {
       volumeMode: this.ytMode,
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
-      pvSource: 'snapshot',
-      pvSnapshot: {
-        view: axis,
-        field,
-        scale: obj.scale,
-        demoScale: obj.scale === 'ICM' ? 'icm' : 'cgm',
-        halfExtentKpc,
-      },
+      // The server PV slit would cut its own (demo) snapshot, not this object; the pack has no cell velocities.
+      pvSource: 'none',
+      pvNoneReason: PV_NONE_HOSTED,
     });
     this.syncToolbarUi();
     this.updateHeaderMeta();
@@ -1781,7 +1829,8 @@ export class FitsWorkspace {
     this.fetchAbort?.abort();
     const ctrl = new AbortController();
     this.fetchAbort = ctrl;
-    this.setLoading(true);
+    this.fetching = true;
+    this.syncLoading();
 
     // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
     // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
@@ -1800,14 +1849,14 @@ export class FitsWorkspace {
       );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         body: JSON.stringify(reqBody),
         signal: ctrl.signal,
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const resp = (await res.json()) as BackendFieldMapResponse;
+      const resp = await readPayload<BackendFieldMapResponse>(res);
       if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
       const w = Number(resp.width);
       const h = Number(resp.height);
@@ -1896,12 +1945,12 @@ export class FitsWorkspace {
             if (isWeighted) {
               const weightCube = volField === 'nH' ? primaryCube : fetchedWeightCube;
               if (weightCube && weightCube.source !== 'synthetic') {
-                this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube);
+                await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal);
                 return;
               }
               // Required real nH weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
             } else {
-              this.applyVolumeCubeMap(obj, field, axis, primaryCube, null);
+              await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal);
               return;
             }
           }
@@ -1934,7 +1983,8 @@ export class FitsWorkspace {
       })
       .finally(() => {
         if (gen === this.fetchGen) {
-          this.setLoading(false);
+          this.fetching = false;
+          this.syncLoading();
         }
       });
   }
@@ -2571,6 +2621,8 @@ export class FitsWorkspace {
 
   destroy(): void {
     this.destroyed = true;
+    this.fetchAbort?.abort();
+    disposeVolume2DProjection();
     this.rasterCache = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;

@@ -8,7 +8,9 @@ pub mod api_helpers;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
+pub mod backends_install;
 pub mod bayesian_api;
+pub(crate) mod binary_payload;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod bounded_http;
@@ -30,6 +32,7 @@ pub mod emcee_dynesty_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
+pub mod movie_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
@@ -82,6 +85,7 @@ pub mod proto_disk_api;
 pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
+pub mod pty_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
@@ -434,6 +438,8 @@ pub struct AppState {
     pub vo_staged: Arc<RwLock<vo_api::VoStagedStore>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
+    /// HDF5 bridge CGS1 output cache (`<cache_dir>/snapcache`); `None` when disabled.
+    pub snap_cache: Option<Arc<DerivedDiskCache>>,
     pub hf_downloads: routes_hosted::HfDownloadCoordinator,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -565,6 +571,7 @@ impl AppState {
             vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf.clone())),
+            snap_cache: cgs_core::io::multifile::bridge_snapshot_cache(&cache_dir_buf).map(Arc::new),
             hf_downloads: routes_hosted::HfDownloadCoordinator::new(),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -649,6 +656,7 @@ impl AppState {
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
         let derived_root = cache.root().to_path_buf();
         self.cache = Arc::new(cache);
+        self.snap_cache = cgs_core::io::multifile::bridge_snapshot_cache(&derived_root).map(Arc::new);
         self.derived_cache = Arc::new(DerivedDiskCache::new(derived_root));
         self
     }
@@ -1538,6 +1546,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/packfile/entry", get(packfile_api::packfile_entry_handler))
         .route("/api/splats/status", get(splats_api::splats_status_handler))
         .route("/api/splats/prefix", get(splats_api::splats_prefix_handler))
+        .route("/api/splats/range", get(splats_api::splats_range_handler))
         .route(
             "/api/splats/benchmark-summary",
             get(splats_api::splats_benchmark_summary_handler),
@@ -1552,6 +1561,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
+        .route("/api/backends/install", post(backends_install::backends_install_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
@@ -1785,6 +1795,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/sessions/{id}/clear",
             post(terminal_api::session_clear_handler),
         )
+        .route("/api/terminal/pty", get(pty_api::pty_ws_handler))
         // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
         .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
         .route(
@@ -2258,6 +2269,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
+        .layer(axum::middleware::from_fn(toolkit_engine_used_middleware))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             remote_ssh::remote_tunnel_proxy_middleware,
@@ -2351,6 +2363,86 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
     } else {
         trimmed.to_string()
     }
+}
+
+/// Value of `engine_used` for a toolkit `/run` response whose handler did not set one.
+///
+/// Only the pyneb (`external_pyneb`) and rbcodes (`python_rbcodes_bridge`) handlers can hand a run
+/// to the upstream package, and both set `engine_used` themselves; every other `/run` handler
+/// computes in `cgs-core` (docs/TOOLKIT_UPSTREAM_MATRIX.md).
+pub const TOOLKIT_ENGINE_USED_BUILTIN: &str = "builtin_rust";
+
+/// Add `engine_used` to `POST /api/toolkits/<slug>/run` JSON object responses that lack it, so
+/// every toolkit run reports which engine produced the numbers.
+async fn toolkit_engine_used_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let is_run = req.method() == axum::http::Method::POST && {
+        let path = req.uri().path();
+        // Split prefix: scripts/tests/test_upstream_toolkit_contracts.py treats quoted toolkit paths here as routes.
+        path.strip_prefix("/api/")
+            .and_then(|rest| rest.strip_prefix("toolkits/"))
+            .and_then(|rest| rest.strip_suffix("/run"))
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
+    };
+    let resp = next.run(req).await;
+    if !is_run || !resp.status().is_success() {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+    if !is_json {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Toolkit response read failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    match with_default_engine_used(&bytes) {
+        Some(spliced) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            axum::response::Response::from_parts(parts, axum::body::Body::from(spliced))
+        }
+        None => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
+/// Return `body` with `"engine_used":"builtin_rust"` spliced in as the first key when `body` is a
+/// JSON object without a top-level `engine_used`; `None` leaves the response untouched. The bytes are
+/// spliced rather than re-serialized so floating-point output is not re-rounded.
+fn with_default_engine_used(body: &[u8]) -> Option<Vec<u8>> {
+    let keys: std::collections::HashMap<String, serde::de::IgnoredAny> =
+        serde_json::from_slice(body).ok()?;
+    if keys.contains_key("engine_used") {
+        return None;
+    }
+    let open = body.iter().position(|b| !b.is_ascii_whitespace())?;
+    let field = format!("\"engine_used\":\"{TOOLKIT_ENGINE_USED_BUILTIN}\"");
+    let sep = if keys.is_empty() { "" } else { "," };
+    let mut out = Vec::with_capacity(body.len() + field.len() + 1);
+    out.extend_from_slice(&body[..=open]);
+    out.extend_from_slice(field.as_bytes());
+    out.extend_from_slice(sep.as_bytes());
+    out.extend_from_slice(&body[open + 1..]);
+    Some(out)
 }
 
 /// Normalize all `/api/*` 4xx/5xx responses into a consistent `application/json`
@@ -4375,5 +4467,25 @@ pub(crate) mod test_temp {
 
         let resp = crate::serve_docs_file(dir.path(), "huge.bin", false).await;
         assert_eq!(resp.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn default_engine_used_is_spliced_without_touching_other_bytes() {
+        let body = br#" {"a":0.1000000000000000055511151231257827,"b":[1,2]}"#;
+        let out = crate::with_default_engine_used(body).expect("object without engine_used");
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#" {"engine_used":"builtin_rust","a":0.1000000000000000055511151231257827,"b":[1,2]}"#
+        );
+        assert_eq!(
+            crate::with_default_engine_used(b"{}").as_deref(),
+            Some(&br#"{"engine_used":"builtin_rust"}"#[..])
+        );
+        // A handler that reports its own engine (pyneb, rbcodes) keeps it; nested keys do not count.
+        assert!(crate::with_default_engine_used(br#"{"engine_used":"external_pyneb"}"#).is_none());
+        let nested = crate::with_default_engine_used(br#"{"x":{"engine_used":"y"}}"#).unwrap();
+        assert!(nested.starts_with(br#"{"engine_used":"builtin_rust","#));
+        assert!(crate::with_default_engine_used(b"[1,2]").is_none());
+        assert!(crate::with_default_engine_used(b"not json").is_none());
     }
 }

@@ -5,6 +5,7 @@ import {
   DEFAULT_MAP_STATE,
   buildMapFields,
   buildMapRequest,
+  ionSourceTag,
   lutOffset,
   mapErrorText,
   weightApplies,
@@ -16,6 +17,7 @@ import {
 } from '../lib/mapRequest';
 import { formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 /** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
 interface FieldMapResponse {
@@ -29,6 +31,10 @@ interface FieldMapResponse {
   p5: number;
   p99: number;
   values: Array<number | null>;
+  /** CLOUDY grid used for ion fields, e.g. `c23-fg20`. */
+  model?: string;
+  /** `snapshot_x_HI` when H I comes from the snapshot's own neutral fraction. */
+  hi_source?: string;
 }
 
 export interface MapPanelUpdate {
@@ -37,6 +43,8 @@ export interface MapPanelUpdate {
   scale: string;
   lastSource: string;
   theme: string;
+  /** Selected CLOUDY grid (`c17-fg11` or `c23-fg20`) for ion fields. */
+  model: string;
 }
 
 const FIELDS = buildMapFields(IONS_16.map((t) => t.ion));
@@ -223,7 +231,7 @@ export class MapPanel {
   }
 
   private body(): MapRenderBody {
-    return buildMapRequest(this.state, FIELDS, this.last?.scale);
+    return { ...buildMapRequest(this.state, FIELDS, this.last?.scale), model: this.last?.model };
   }
 
   private syncControls(): void {
@@ -266,12 +274,12 @@ export class MapPanel {
     this.el.classList.add('is-loading');
     fetch(`${API_BASE}/api/maps/render`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     })
       .then(async (res) => {
-        const json = await res.json();
+        const json = await readPayload<FieldMapResponse & { error?: string }>(res);
         if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
         return json as FieldMapResponse;
       })
@@ -421,7 +429,11 @@ export class MapPanel {
         : '— kpc';
     ctx.fillText(extentLabel, x0, y0 + side + 3);
     ctx.textAlign = 'right';
-    ctx.fillText(this.data.snapshot_name, x0 + side, y0 + side + 3);
+    ctx.fillText(
+      [this.data.snapshot_name, ionSourceTag(this.data)].filter(Boolean).join('  '),
+      x0 + side,
+      y0 + side + 3,
+    );
 
     // colorbar
     const cbX = x0 + side + 12;
