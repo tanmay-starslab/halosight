@@ -5,6 +5,8 @@ import { describe, it } from 'node:test';
 
 import {
   formatGrizliSpectrumCsv,
+  GRIZLI_GRISM_RANGE_UM,
+  grismCentreRedshift,
   GRIZLI_PRESET_IDS,
   GRIZLI_PRESET_REQUESTS,
   type GrizliToolkitResponse,
@@ -95,5 +97,22 @@ describe('grizli Dual-Engine Toolkit UI & wiring', () => {
     assert.ok(src.includes('#0369a1'), 'Must use WCAG AA #0369a1 primary button/tab contrast');
     assert.ok(src.includes('AbortController') && src.includes('this.runSeq'), 'Must guard against stale async solver responses');
     assert.ok(src.includes('[data-input="pa"]') && src.includes('position_angles_deg.map'), 'Must synchronize PA selector when presets change');
+  });
+
+  it('recentres the target redshift on the grism line coverage', () => {
+    for (const [grism, [lo, hi]] of Object.entries(GRIZLI_GRISM_RANGE_UM)) {
+      const z = grismCentreRedshift(grism as keyof typeof GRIZLI_GRISM_RANGE_UM);
+      const haObs = 0.6564697 * (1 + z);
+      assert.ok(haObs > lo && haObs < hi, `${grism}: H-alpha at ${haObs} um outside ${lo}-${hi}`);
+      assert.ok(z >= 0.4 && z <= 7, `${grism}: z=${z} outside the slider range`);
+    }
+  });
+
+  it('shows an empty state instead of z_MAP when no line is detected, and labels the engine honestly', () => {
+    const src = readSrc('components/GrizliToolkitModal.ts');
+    assert.ok(src.includes('zf.n_lines_detected > 0'), 'z_MAP KPI must be gated on a detected line');
+    assert.ok(src.includes("'No line detected'"));
+    assert.ok(src.includes('Synthetic forward model'));
+    assert.equal(src.includes('Rust Native Grism Engine'), false);
   });
 });

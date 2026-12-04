@@ -317,3 +317,52 @@ def test_b5_phys_03_preserves_far_ir_submm_micron_wavelengths(tmp_path: Path) ->
     data = json.loads(out)
     waves = [p["wave_um"] for p in data["points"]]
     assert waves == pytest.approx([4.421, 250.0, 500.0, 1200.0], rel=1e-5)
+
+
+def _grizli_calls(src: str) -> list:
+    """(dotted callee, kwarg names, n positional) for every call in an exported grizli script."""
+    import ast
+
+    calls = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            parts, f = [], node.func
+            while isinstance(f, ast.Attribute):
+                parts.append(f.attr)
+                f = f.value
+            if isinstance(f, ast.Name):
+                parts.append(f.id)
+            calls.append((".".join(reversed(parts)), [k.arg for k in node.keywords], len(node.args)))
+    return calls
+
+
+def test_grizli_export_targets_grizli_1_14_3_api_and_is_marked_export_only() -> None:
+    rc, out, err = _run_worker(
+        "run",
+        {"engine": "grizli", "sampler": "builtin_affine_mcmc", "n_walkers": 10, "n_steps": 40, "seed": 3},
+    )
+    assert rc == 0, err
+    data = json.loads(out)
+    script = data["reproducible_script"]
+    # fit_redshift returns (fit_data, fig) and stores the best redshift under 'zbest'.
+    assert "fit, fig = mb.fit_redshift(" in script
+    assert "fit['zbest']" in script and "fit['zmax']" not in script
+    assert "not executed" in data["provenance_note"] and "not photometry" in data["provenance_note"]
+
+    calls = {name: (kw, npos) for name, kw, npos in _grizli_calls(script)}
+    assert {"multifit.MultiBeam", "utils.load_templates", "mb.fit_redshift"} <= set(calls)
+
+    grizli = pytest.importorskip("grizli")
+    import inspect
+    from grizli import multifit, utils  # noqa: F401
+
+    targets = {
+        "multifit.MultiBeam": inspect.signature(multifit.MultiBeam.__init__),
+        "utils.load_templates": inspect.signature(utils.load_templates),
+        "mb.fit_redshift": inspect.signature(multifit.MultiBeam.fit_redshift),
+    }
+    for name, sig in targets.items():
+        kw, npos = calls[name]
+        args = [None] * (npos + (1 if "self" in sig.parameters else 0))
+        sig.bind(*args, **{k: None for k in kw})  # raises TypeError on a bad keyword
+    assert grizli.__version__

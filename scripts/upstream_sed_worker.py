@@ -971,12 +971,15 @@ def _generate_reproducible_script(
             ")\n"
         )
     elif engine == "grizli":
+        # grizli fits slitless grism beams, not photometry: this is an export for real beams
+        # (grizli 1.14.3 API: fit_redshift returns (fit_data, fig) and the key is 'zbest').
         body = (
-            "import grizli.fitting\n\n"
-            "# Fit JWST NIRISS / HST WFC3 slitless grism 1D/2D beams\n"
-            "mb = grizli.multifit.MultiBeam('beams.fits')\n"
-            f"fit = mb.fit_redshift(zr=[{priors['z'][0]:.3f}, {priors['z'][1]:.3f}], dz=[0.004, 0.0005])\n"
-            "print('Best-fit grism z:', fit['zmax'])\n"
+            "from grizli import multifit, utils\n\n"
+            "# Fit JWST NIRISS / NIRCam / HST WFC3 slitless grism beams\n"
+            "mb = multifit.MultiBeam('beams.fits', fcontam=0.2, psf=True)\n"
+            "t0 = utils.load_templates(fwhm=1200, line_complexes=True, stars=False)\n"
+            f"fit, fig = mb.fit_redshift(zr=[{priors['z'][0]:.3f}, {priors['z'][1]:.3f}], dz=[0.004, 0.0005], templates=t0)\n"
+            "print('Best-fit grism z:', fit['zbest'])\n"
         )
     elif engine == "bagpipes":
         body = (
@@ -1427,7 +1430,13 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     corner_marginals = _build_corner_marginals(samples, param_order)
 
-    if engine_installed:
+    if engine == "grizli":
+        provenance_note = (
+            "grizli fits slitless grism beams, not photometry, so this run is HaloSight's built-in "
+            f"photometric SED preview with the {sampler_used} sampler. The exported grizli script "
+            "is for real *.beams.fits files and was not executed."
+        )
+    elif engine_installed:
         provenance_note = (
             f"Detected installed {engine} ({engine_version}); executed HaloSight built-in physical "
             f"SED/JWST forward model with {sampler_used} posterior sampler and exported a "
