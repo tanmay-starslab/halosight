@@ -568,8 +568,11 @@ def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
 # Raw native titles: <x title="..">, el.title = .., setAttribute('title', ..). The engine promotes them at
 # runtime, but only data-tooltip is the house vocabulary. Exceptions: an <iframe> title is its accessible
 # name, document.title is the window title, and two non-DOM objects carry a .title field.
-RAW_TITLE_ATTR_RE = re.compile(r"(?<=\s)title=[\"'`$]")
-RAW_TITLE_PROP_RE = re.compile(r"([\w.]+)\.title\s*=(?!=)|setAttribute\(\s*['\"]title['\"]")
+RAW_TITLE_ATTR_RE = re.compile(r"(?<=[\s'\"`])title=[\"'`$]")
+# receiver may end in ] ) or ! (els[i].title, (el as HTMLElement).title, qs()!.title)
+RAW_TITLE_PROP_RE = re.compile(
+    r"([\w.\])!]+)\.title\s*=(?!=)|\[\s*['\"]title['\"]\s*\]\s*=(?!=)|setAttribute\(\s*['\"]title['\"]"
+)
 RAW_TITLE_PROP_ALLOWED = {"document", "frame", "iframe", "this.draftBundle", "this.state"}
 
 

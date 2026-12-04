@@ -34,6 +34,10 @@ BAD = {
         '<button type="button" class="x-close" title="Close (Esc)">x</button>\n'
         "this.closeBtnEl.title = 'Close (Esc)';\n"
         "el.setAttribute('title', label);\n"
+        "els[i].title = label;\n"
+        "(btn as HTMLElement).title = label;\n"
+        "el['title'] = label;\n"
+        "const frag = 'title=\"x\"';\n"
     ),
     "ui/src/styles/a.css": (
         ".ba-btn-primary { background: #0284c7; color: #ffffff; }\n"
@@ -103,7 +107,7 @@ def test_target_size_flags_css_embedded_and_inline(tmp_path: Path) -> None:
 
 def test_raw_title_flags_attribute_property_and_setattribute(tmp_path: Path) -> None:
     _, violations = audit.check_no_raw_title(_tree(tmp_path, BAD))
-    assert len(violations) == 3, violations
+    assert len(violations) == 7, violations
 
 
 def test_contrast_ratio_matches_wcag_reference() -> None:
