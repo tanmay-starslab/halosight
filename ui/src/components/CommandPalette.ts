@@ -1060,7 +1060,7 @@ export class CommandPalette {
       () => this.extraActions.onOpenLabsHub?.(),
     );
 
-    // SED Fitter, CAMELS Suite & all 30 Dual-Engine Toolkits
+    // SED Fitter, CAMELS Suite & all Dual-Engine Toolkits
     this.pushItem(
       items,
       'Actions',

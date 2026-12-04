@@ -423,6 +423,7 @@
 
 .labs-hub-toolkit-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
@@ -439,6 +440,8 @@
   flex-direction: row;
   align-items: center;
   gap: 10px;
+  /* Keep the title readable: the star and window actions wrap to their own row instead of squeezing it. */
+  flex: 1 1 200px;
   min-width: 0;
   color: inherit;
   font-family: inherit;

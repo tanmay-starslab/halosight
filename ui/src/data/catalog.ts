@@ -100,7 +100,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '31 AU – 1 kpc',
     statsLabel: '6 regimes, 720 rays',
     pluralNoun: 'regimes',
-    objectCount: 6,
+    singularNoun: 'regime',
     unit: 'pc',
     defaultBoxSize: 250,
     defaultImpactMax: 120,
@@ -112,7 +112,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '12 pc – 400 kpc',
     statsLabel: '507 galaxies, 9 suites',
     pluralNoun: 'galaxies',
-    objectCount: 507,
+    singularNoun: 'galaxy',
     unit: 'kpc',
     defaultBoxSize: 320,
     defaultImpactMax: 150,
@@ -124,7 +124,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '15 kpc – 4 Mpc',
     statsLabel: '382 clusters',
     pluralNoun: 'clusters',
-    objectCount: 382,
+    singularNoun: 'cluster',
     unit: 'Mpc',
     defaultBoxSize: 3.2,
     defaultImpactMax: 1.5,
@@ -136,7 +136,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     rangeLabel: '25 kpc – 303 Mpc',
     statsLabel: '6 whole-box volumes',
     pluralNoun: 'volumes',
-    objectCount: 6,
+    singularNoun: 'volume',
     unit: 'Mpc',
     defaultBoxSize: 100,
     defaultImpactMax: 45,
@@ -611,6 +611,12 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
 ];
 
 export const CATALOG_TOTAL_COUNT = 901;
+
+/** "1 cluster", "3 galaxies": count label for a scale, with the correct singular. */
+export function scaleObjectLabel(scale: ScaleId, n: number): string {
+  const meta = SCALES[scale];
+  return `${n} ${n === 1 ? meta.singularNoun : meta.pluralNoun}`;
+}
 
 export const CATALOG_OBJECTS: CosmicObject[] = SEED_CATALOG_RAW.map(normalizeEntry);
 

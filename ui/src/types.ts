@@ -77,7 +77,7 @@ export interface ScaleMeta {
   rangeLabel: string;
   statsLabel: string;
   pluralNoun: string;
-  objectCount: number;
+  singularNoun: string;
   unit: 'AU' | 'pc' | 'kpc' | 'Mpc';
   defaultBoxSize: number;
   defaultImpactMax: number;

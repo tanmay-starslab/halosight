@@ -139,7 +139,7 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'morph-env': 'morph-env',
   morph: 'morph-env',
   'gaia-cmd': 'stellar-evo',
-  // All 30 Dual-Engine Toolkits (canonical IDs + deep-link aliases)
+  // All Dual-Engine Toolkits (canonical IDs + deep-link aliases)
   prospector: 'prospector',
   'prospector-toolkit': 'prospector',
   cloudy: 'cloudy',
