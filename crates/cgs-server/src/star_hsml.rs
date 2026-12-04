@@ -6,7 +6,8 @@
 //! starts it.
 //!
 //! Readers that must call [`ensure`] first: star volumes (`local_viz` stars cubes and
-//! `/api/volume/multilevel` with `stars_gri`) and `stars_gri` panels in `/api/maps/panel-grid`.
+//! `/api/volume/multilevel` with `stars_gri`), `stars_gri` panels in `/api/maps/panel-grid`, and
+//! `/api/analysis/morphology` on the active snapshot.
 //! This list comes from marking `StarParticles::hsml_kpc` `#[deprecated]` and compiling
 //! cgs-server; repeat that check when a new star reader is added.
 
@@ -603,6 +604,26 @@ mod tests {
             .expect("replaced unfilled snapshot");
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(state.star_hsml.fills(), 2);
+
+        // Morphology of the active snapshot images its stars, so it fills too.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/simulation/open",
+            Some(serde_json::json!({ "path": path.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/api/analysis/morphology",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(state.star_hsml.fills(), 3);
+        assert_eq!(hsml_bits(&state), eager_bits);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
