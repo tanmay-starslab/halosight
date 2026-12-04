@@ -497,6 +497,11 @@ function ensureCameraPresetStyles(): void {
   background: rgba(24, 24, 27, 0.06);
   color: #18181b;
 }
+.cgs-cam-preset-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: transparent;
+}
 .cgs-cam-preset-btn:active {
   transform: scale(0.96);
 }

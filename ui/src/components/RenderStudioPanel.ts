@@ -1078,6 +1078,15 @@ function ensureRenderStudioStyles(): void {
   background: rgba(24, 24, 27, 0.06);
   border-color: rgba(24, 24, 27, 0.12);
 }
+/* Controls the shared view3d_rules turn off: dimmed, no hover, reason in the tooltip */
+.cgs-rs-panel button:disabled,
+.cgs-rs-panel input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.cgs-rs-panel button:disabled:hover {
+  background: transparent;
+}
 .cgs-rs-seg-btn {
   appearance: none;
   height: 24px;

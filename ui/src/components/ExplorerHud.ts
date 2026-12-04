@@ -363,6 +363,7 @@ export class ExplorerHud {
     const rules = (ev as CustomEvent<View3dRulesMessage>).detail?.rules;
     if (!rules) return;
     for (const [id, btn] of this.layerButtons) gateControl(btn, rules[`explorer:${id}`]);
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => gateControl(btn, rules.halo));
   };
 
   private readonly onWindowClick = (ev: MouseEvent): void => {
