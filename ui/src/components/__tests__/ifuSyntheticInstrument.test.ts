@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { REST_LINE_MARKERS, syntheticIfuFovSpaxels } from '../IfuViewerModal';
+import { PPV_LINES, REST_LINE_MARKERS, syntheticIfuFovSpaxels } from '../IfuViewerModal';
 
 const src = readFileSync(resolve(process.cwd(), 'src', 'components', 'IfuViewerModal.ts'), 'utf8');
 
@@ -19,6 +19,17 @@ describe('IFU viewer synthetic instrument mode (87C)', () => {
     assert.match(src, /synthetic: req\.synthetic/);
     assert.match(src, /fetchSyntheticIfuFits/);
     assert.doesNotMatch(src, /data-ifu-observe[^>]*\stitle=/);
+  });
+
+  it('simulation PPV cubes share the viewer: one source select, single-transition lines only', () => {
+    assert.match(src, /data-ifu-source/);
+    assert.match(src, /ppv: req\.ppv/);
+    assert.match(src, /fetchPpvFits/);
+    const ids = PPV_LINES.map(([id]) => id);
+    for (const doublet of ['OVI_1032', 'CIV_1548', 'MgII_2798', 'OII_3727', 'OVIII_18.97']) {
+      assert.ok(!ids.includes(doublet), doublet);
+    }
+    assert.ok(ids.includes('Ha_6563'));
   });
 
   it('rest-line markers are vacuum wavelengths (NIST ASD), matching the vacuum viewer axis', () => {

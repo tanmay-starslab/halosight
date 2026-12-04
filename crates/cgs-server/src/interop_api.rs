@@ -339,6 +339,9 @@ pub struct IfuLoadRequest {
     /// Synthesize an instrument cube (MUSE, KCWI, NIRSpec, XRISM) instead of loading a file.
     #[serde(default)]
     pub synthetic: Option<cgs_core::synthetic_ifu::SyntheticIfuRequest>,
+    /// Build a PPV emission cube from the active snapshot's cells.
+    #[serde(default)]
+    pub ppv: Option<crate::synthetic_ifu_api::PpvCubeRequest>,
 }
 
 #[derive(Debug, Serialize)]
@@ -360,7 +363,7 @@ pub async fn ifu_load_handler(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
     let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
-    let synth_permit = if req.synthetic.is_some() {
+    let synth_permit = if req.synthetic.is_some() || req.ppv.is_some() {
         match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
             Ok(p) => Some(p),
             Err(_) => {
@@ -378,6 +381,9 @@ pub async fn ifu_load_handler(
         let _synth_permit = synth_permit;
         let cube = if let Some(synth) = req.synthetic.as_ref() {
             cgs_core::synthetic_ifu::synthesize_ifu_viewer_cube(synth)?
+        } else if let Some(ppv) = req.ppv.as_ref() {
+            let (loaded, ppv) = ppv.resolve(&state_clone)?;
+            cgs_core::ppv::ppv_viewer_cube(&loaded.snapshot, &ppv)?
         } else if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canonical = validate_local_file_path(
                 raw_path,

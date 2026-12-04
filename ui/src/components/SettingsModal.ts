@@ -751,14 +751,14 @@ export class SettingsModal {
 
               <div class="settings-group" data-slot="experience-mode-group">
                 <div class="settings-group-heading">Experience Mode</div>
-                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced research hints callouts onboarding">
+                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced hints explanations physical intuition onboarding">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Workspace Experience</div>
-                    <div class="settings-row-sub">Guided mode shows plain-language scientific hints; Advanced mode keeps the full workbench quiet. All tools remain available in both modes.</div>
+                    <div class="settings-row-sub">Guided turns Physical Intuition cards on by default in Spectra and the Labs Hub. Every tool stays available in both modes.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Workspace experience mode">
-                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided / Beginner</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced Research</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced</button>
                   </div>
                 </div>
               </div>

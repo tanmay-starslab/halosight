@@ -188,7 +188,7 @@ test('RAYMARCH_COMPUTE_WGSL wires 2-level SVO page table, ghost-apron atlas, and
   assert.match(RAYMARCH_COMPUTE_WGSL, /@binding\(8\)\s+var<storage,\s*read>\s+svoBrickMeta\s*:\s*array<SvoBrickMeta>/);
   assert.match(RAYMARCH_COMPUTE_WGSL, /if\s*\(\s*accelMode\s*==\s*2u\s*\)/);
   assert.match(RAYMARCH_COMPUTE_WGSL, /if\s*\(\s*accelMode\s*==\s*1u\s*\)/, 'dense macroTex fallback preserved');
-  assert.match(RAYMARCH_COMPUTE_WGSL, /meta\.atlasOriginScale\.xyz\s*\+\s*vec3<f32>\(1\.0\)\s*\+\s*localUvw\s*\*\s*logicalBrickF/);
+  assert.match(RAYMARCH_COMPUTE_WGSL, /brick\.atlasOriginScale\.xyz\s*\+\s*vec3<f32>\(1\.0\)\s*\+\s*localUvw\s*\*\s*logicalBrickF/);
 });
 
 test('workgroup-shared histogram matches CPU reference bit-for-bit and cuts global atomics', () => {
@@ -268,7 +268,14 @@ test('buildSvoBrickAtlas packs coarse+fine (B+2)^3 ghost-apron bricks with exact
   assert.equal(atlas.pageTableDim, 4); // 2^maxDepth = 4
   assert.equal(atlas.logicalDim, B);
   assert.equal(atlas.paddedDim, P);
-  assert.equal(atlas.interiorVoxels.length, 2 * B * B * B);
+  // No min_val/max_val on these bricks: codes are packed as received
+  assert.equal(atlas.valueRange, null);
+  // Fine brick owns cell (2,2,2): its 8^3 voxels count once each (codes 100+15x, x=1..8), and the coarse
+  // brick counts only outside that cell, 7/8 of its 8^3 voxels at weight (100/50)^3 = 8 each
+  let total = 0;
+  for (const v of atlas.histogram) total += v;
+  assert.equal(total, B * B * B + (7 / 8) * B * B * B * 8);
+  assert.equal(atlas.histogram[80 >> 2], (7 / 8) * B * B * B * 8);
 
   // Empty octant [-200, 0]^3 must map to SVO_EMPTY_SLOT and sample as 0
   assert.equal(atlas.pageTable[0], SVO_EMPTY_SLOT);
