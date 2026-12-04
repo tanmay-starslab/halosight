@@ -38,11 +38,13 @@ describe('c5 UX labels', () => {
   });
 
   it('Explorer picker cannot sit on the 3D icon rail: the iframe hides the rail from first paint', () => {
-    // Checked in the browser on all four scales at 1440x900: no visible rail button under the picker.
+    // Browser check: URL entry on all four scales, and a Research -> Explorer click while the 3D view loads.
     const unified3d = repo('portals/unified3d/index.html');
     const viewport = src('components/Viewport3D.ts');
     assert.match(unified3d, /\[data-ui-mode="explorer"\] #v3d-left-rail,/);
     assert.match(unified3d, /document\.documentElement\.dataset\.uiMode = uiModeParam === "explorer"/);
     assert.match(viewport, /params\.set\('ui_mode', state\.uiMode\)/);
+    // Entering Explorer while the 3D view is still loading must not wait for the iframe's ready message.
+    assert.match(viewport, /this\.postRaw\(\{ type: 'cgs-set-ui-mode', mode: state\.uiMode \}\)/);
   });
 });
