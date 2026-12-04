@@ -22,6 +22,7 @@ Off-host requests are aborted unless --live-3d is given (then only Hugging Face 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -216,8 +217,33 @@ def sweep_state(page, name, max_anchors, wait_ms):
     page.wait_for_timeout(250)
     baseline(fs)
     dups, missing, checked = [], [], 0
-    for f, i, d in targets[:max_anchors] if max_anchors else targets:
+    todo = targets[:max_anchors] if max_anchors else targets
+    seen = collections.Counter()  # (frame, description) -> anchors with that description already visited
+    k = 0
+    while k < len(todo):
+        f, i, d = todo[k]
+        k += 1
         try:
+            if not f.evaluate("i => !!window.__tsEls[i] && window.__tsEls[i].isConnected", i):
+                # the panel re-rendered (the Labs Hub does): re-collect and remap the rest of this frame by description
+                fresh = collections.defaultdict(list)
+                for j, dd in enumerate(f.evaluate("window.__ts.collect()")):
+                    fresh[dd].append(j)
+                used = collections.Counter()
+                rest = []
+                for g, gi, gd in [todo[k - 1]] + todo[k:]:
+                    if g is f:
+                        n = seen[(id(f), gd)] + used[gd]
+                        used[gd] += 1
+                        if n < len(fresh[gd]):
+                            rest.append((g, fresh[gd][n], gd))
+                    else:
+                        rest.append((g, gi, gd))
+                todo = todo[:k - 1] + rest
+                if k - 1 >= len(todo):
+                    break
+                f, i, d = todo[k - 1]
+            seen[(id(f), d)] += 1
             reachable = f.evaluate("i => window.__ts.reach(i)", i)
             if not reachable:
                 page.mouse.move(*neutral)
