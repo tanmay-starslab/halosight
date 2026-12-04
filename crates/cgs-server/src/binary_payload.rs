@@ -63,7 +63,7 @@ pub(crate) fn encode(mut v: Value) -> Vec<u8> {
     let mut data = Vec::new();
     lift(&mut v, &mut data);
     let mut head = serde_json::to_vec(&v).unwrap_or_else(|_| b"null".to_vec());
-    while (12 + head.len()) % 8 != 0 {
+    while !(12 + head.len()).is_multiple_of(8) {
         head.push(b' ');
     }
     let mut out = Vec::with_capacity(12 + head.len() + data.len());
@@ -87,7 +87,7 @@ fn lift(v: &mut Value, data: &mut Vec<u8>) {
                         data.extend_from_slice(&f.to_le_bytes());
                     }
                 }
-                while data.len() % 8 != 0 {
+                while !data.len().is_multiple_of(8) {
                     data.push(0);
                 }
                 let dtype = if fits_f32 { "f32" } else { "f64" };
@@ -224,7 +224,7 @@ pub(crate) mod tests {
             "{head}"
         );
         assert!(head.contains(r#""origin_kpc":[0.1,0.2,0.3]"#), "{head}");
-        assert_eq!((12 + head.len()) % 8, 0);
+        assert!((12 + head.len()).is_multiple_of(8));
     }
 
     #[test]
