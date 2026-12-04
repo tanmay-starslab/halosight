@@ -2,12 +2,17 @@ import '../styles/fits-workspace-tactile.css';
 import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
+  fetchHostedCatalog,
   fetchVolumeCube,
+  hostedEntryInclinationDeg,
+  hostedSelectionRay,
+  selectHostedSightlineEntry,
   formatPhysicalLength,
   getCanonicalUnit,
   getPhysicalRayBounds,
   unitToKpcFactor,
 } from '../api/client';
+import type { HostedSightlineEntry } from '../api/client';
 import { lut } from '../engine/colormaps';
 import {
   decompressGzipBuffer,
@@ -33,6 +38,7 @@ import {
   resolveBackendMapIdentity,
   type Map2DAxisId,
   type Map2DFieldId,
+  type ProjectedRay2D,
 } from '../lib/fitsWorkspaceSync';
 import {
   clampSliceIndex,
@@ -42,6 +48,13 @@ import {
   type Volume2DDisplayMode,
 } from '../lib/volume2dProjection';
 import { syncSwipePillIndicator } from '../lib/swipePill';
+import {
+  fetchHostedGasCube,
+  formatHostedImpactKpc,
+  hasHostedVizPack,
+  hostedCubeFrame,
+  projectHostedRayTo2D,
+} from '../lib/hostedVizCube';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, VolumeCube } from '../types';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
@@ -743,6 +756,10 @@ export class FitsWorkspace {
     source: VolumeCube['source'];
   } | null = null;
   private readonly volumeCubeCache = new Map<string, VolumeCube>();
+  /** Catalog entry of the store's selected hosted sightline, resolved for the 2D overlay. */
+  private hostedRayEntry: { objId: string; sid: string; entry: HostedSightlineEntry | null } | null = null;
+  /** Shown instead of a map when the selected object has no map for this field. */
+  private noMapText: string | null = null;
   private detachCanvas: (() => void) | null = null;
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -1624,15 +1641,18 @@ export class FitsWorkspace {
       this.volumeCubeCache.set(cacheKey, cached);
       return cached;
     }
-    const cube = await fetchVolumeCube({
-      engineMode: 'hf-cloud',
-      object: obj,
-      field,
-      center: [0, 0, 0],
-      halfExtent: Math.max(1e-3, obj.boxSize * 0.5),
-      lodLevel: 4,
-      signal,
-    });
+    // Catalog objects: the object's own hosted viz pack (the cubes the 3D View renders).
+    const cube = hasHostedVizPack(obj)
+      ? await fetchHostedGasCube(obj, field, signal)
+      : await fetchVolumeCube({
+          engineMode: 'hf-cloud',
+          object: obj,
+          field,
+          center: [0, 0, 0],
+          halfExtent: Math.max(1e-3, obj.boxSize * 0.5),
+          lodLevel: 4,
+          signal,
+        });
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
       while (this.volumeCubeCache.size > 3) {
@@ -1653,7 +1673,8 @@ export class FitsWorkspace {
   ): void {
     const dim = cube.dim;
     const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
-    const boxKpc = Math.max(1e-3, obj.boxSize * kpcScale);
+    // Geometry of the cube itself: a hosted cube spans its level's half_kpc, not the object's boxSize.
+    const boxKpc = Math.max(1e-3, 2 * cube.halfExtent * kpcScale);
     const halfExtentKpc = boxKpc * 0.5;
     const voxelKpc = boxKpc / Math.max(1, dim);
     const physicalRange: [number, number] = [cube.minVal, cube.maxVal];
@@ -1808,6 +1829,11 @@ export class FitsWorkspace {
           : Math.max(10, obj.boxSize * 0.5);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
       const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
+      if (identity.dataSource === 'backend-demo' && !isLocalSnapshot) {
+        // The server only has its built-in demo snapshot: never show it as this catalog object.
+        this.showNoMap(obj, meta.label);
+        return;
+      }
       const backendModeTag =
         reqBody.method === 'slice'
           ? 'Slice'
@@ -1913,7 +1939,22 @@ export class FitsWorkspace {
       });
   }
 
+  private showNoMap(obj: CosmicObject, fieldLabel: string): void {
+    this.activeVolumeCube = null;
+    this.activeWeightCube = null;
+    this.activeVolumeMeta = null;
+    this.syncCtrl.setDataSource('backend-demo');
+    this.currentMap = null;
+    this.noMapText = `No ${fieldLabel} map for this object`;
+    this.titleEl.textContent = `${obj.name} | ${fieldLabel}`;
+    this.metaEl.textContent = '';
+    this.syncToolbarUi();
+    this.inspector.onMapDataUpdated();
+    if (this.active) this.redrawCanvas();
+  }
+
   private setActiveMap(next: Map2DDescriptor): void {
+    this.noMapText = null;
     if (this.currentMap && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }
@@ -2150,17 +2191,104 @@ export class FitsWorkspace {
     ctx.restore();
   }
 
+  private drawNoMap(text: string): void {
+    const rect = this.canvasEl.getBoundingClientRect();
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this.canvasEl.width = Math.round(cssW * dpr);
+    this.canvasEl.height = Math.round(cssH * dpr);
+    const ctx = this.canvasEl.getContext('2d');
+    if (!ctx) return;
+    const isLight = store.get().theme === 'light';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = isLight ? '#f4f5f7' : '#060911';
+    ctx.fillRect(0, 0, cssW, cssH);
+    if (typeof ctx.fillText !== 'function') return;
+    ctx.fillStyle = isLight ? '#4b5563' : '#9ca3af';
+    ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, cssW / 2, cssH / 2);
+  }
+
+  /**
+   * Catalog entry of the store's selected hosted sightline; resolves asynchronously, then redraws.
+   * With nothing selected yet (2D opened before Spectra cast), select the ray a cast would open with.
+   */
+  private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
+    const sid = store.getSelectedSightlineId();
+    if (!sid && store.isCustomRayActive()) return null;
+    const r = store.get().ray;
+    const key =
+      sid ??
+      (store.shouldMatchNearestSightline()
+        ? `~${r.impactB.toFixed(4)}|${Math.round(r.azimuthDeg)}|${Math.round(r.inclinationDeg)}`
+        : '');
+    const cur = this.hostedRayEntry;
+    if (cur && cur.objId === obj.id && cur.sid === key) return cur.entry;
+    const pending = { objId: obj.id, sid: key, entry: null as HostedSightlineEntry | null };
+    this.hostedRayEntry = pending;
+    void fetchHostedCatalog(obj)
+      .then((cat) => {
+        if (this.hostedRayEntry !== pending || !cat) return;
+        if (sid) {
+          pending.entry = cat.entries.find((e) => e.id === sid) ?? null;
+          if (pending.entry && this.active) this.redrawCanvas();
+          return;
+        }
+        const st = store.get();
+        if (st.activeObject.id !== obj.id || store.getSelectedSightlineId()) return;
+        const picked = selectHostedSightlineEntry(cat, obj, st.ray, null, store.shouldMatchNearestSightline());
+        if (!picked) return;
+        if (store.shouldMatchNearestSightline()) {
+          // Nearest-match mode: draw Spectra's pick for this geometry without pinning a sid (that would end the mode).
+          pending.entry = picked.entry;
+          if (this.active) this.redrawCanvas();
+          return;
+        }
+        const e = picked.entry;
+        // The store change notifies 'ray', which redraws and resolves this sid.
+        store.selectSightline(
+          e.id,
+          hostedSelectionRay(obj, e.b_kpc, Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0, hostedEntryInclinationDeg(e)),
+        );
+      })
+      .catch(() => {});
+    return null;
+  }
+
   private drawSightlineOverlay(
     ctx: CanvasRenderingContext2D,
     mapRect: { x: number; y: number; w: number; h: number },
   ): void {
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
+    const obj = st.activeObject;
     const axis = this.syncCtrl.getSnapshot().axis;
-    const bounds = getPhysicalRayBounds(st.activeObject);
-    const objectHalfBoxKpc = bounds.halfBox * bounds.toKpc;
+    const bounds = getPhysicalRayBounds(obj);
     const mapHalfExtentKpc = this.currentMap.halfExtentKpc;
-    const proj = projectRayTo2DMap(st.ray, axis, objectHalfBoxKpc, mapHalfExtentKpc);
+    let proj: ProjectedRay2D;
+    let bText: string;
+    let bProjText: string;
+    if (hasHostedVizPack(obj)) {
+      // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube, or nothing.
+      const rows =
+        this.activeVolumeCube && this.activeVolumeMeta?.objId === obj.id
+          ? hostedCubeFrame.get(this.activeVolumeCube)
+          : undefined;
+      const entry = rows ? this.resolveHostedRayEntry(obj) : null;
+      if (!rows || !entry?.p0 || !entry.p1) return;
+      proj = projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
+      bText = formatHostedImpactKpc(entry.b_kpc, obj);
+      bProjText = formatHostedImpactKpc(proj.bProjNorm * mapHalfExtentKpc, obj);
+    } else {
+      proj = projectRayTo2DMap(st.ray, axis, bounds.halfBox * bounds.toKpc, mapHalfExtentKpc);
+      const bPhys = st.ray.impactB * bounds.halfBox;
+      bText = formatPhysicalLength(bPhys, bounds.unit, true);
+      bProjText =
+        proj.bNorm > 1e-4 ? formatPhysicalLength(bPhys * (proj.bProjNorm / proj.bNorm), bounds.unit, true) : bText;
+    }
 
     const cx = mapRect.x + mapRect.w * 0.5;
     const cy = mapRect.y + mapRect.h * 0.5;
@@ -2251,12 +2379,8 @@ export class FitsWorkspace {
     }
 
     // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
-    const bPhys = st.ray.impactB * bounds.halfBox;
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
-    const bProjPhys = foreshortened ? bPhys * (proj.bProjNorm / proj.bNorm) : bPhys;
-    const baseTag = foreshortened
-      ? `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)} (b_proj = ${formatPhysicalLength(bProjPhys, bounds.unit, true)})`
-      : `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
+    const baseTag = foreshortened ? `Sightline b = ${bText} (b_proj = ${bProjText})` : `Sightline b = ${bText}`;
     const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     const textW = ctx.measureText(tag).width;
@@ -2334,7 +2458,10 @@ export class FitsWorkspace {
 
   redrawCanvas(): void {
     const desc = this.getDisplayMap();
-    if (!desc) return;
+    if (!desc) {
+      if (this.noMapText) this.drawNoMap(this.noMapText);
+      return;
+    }
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(1, Math.floor(rect.width));
     const cssH = Math.max(1, Math.floor(rect.height));

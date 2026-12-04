@@ -35,6 +35,7 @@ import {
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  hostedSelectionRay,
   type VelocityXcorrResult,
 } from '../api/coreClient';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
@@ -165,6 +166,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 
 const C_KMS = 299792.458;
 
@@ -5990,11 +5992,23 @@ export class SpectraPane {
     });
   }
 
+  /**
+   * One active sightline for every tab: when a cast resolved a hosted ray on its own (opening default or
+   * nearest match), make it the store selection so 2D Maps and 3D View draw the ray shown here.
+   */
+  private adoptHostedAsSelection(hosted: HostedSightlineMeta, castObjectId: string): void {
+    const st = store.get();
+    // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
+    if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
+    if (store.getSelectedSightlineId() === hosted.sid) return;
+    store.selectSightline(
+      hosted.sid,
+      hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),
+    );
+  }
+
   private formatHostedImpact(bKpc: number, state: StudioState, compact = false): string {
-    const bounds = getPhysicalRayBounds(state.activeObject);
-    const toKpc = unitToKpcFactor(bounds.unit);
-    const bInUnit = toKpc > 0 ? bKpc / toKpc : bKpc;
-    return formatPhysicalLength(bInUnit, bounds.unit, compact);
+    return formatHostedImpactKpc(bKpc, state.activeObject, compact);
   }
 
   private setLocalSurveyMenuOpen(open: boolean): void {
@@ -6787,6 +6801,7 @@ export class SpectraPane {
       }
       if (res.hosted) {
         this.activeHosted = res.hosted;
+        this.adoptHostedAsSelection(res.hosted, st.activeObject.id);
       } else if (hasLocalSurvey) {
         const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
