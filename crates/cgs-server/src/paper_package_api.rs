@@ -1206,6 +1206,8 @@ mod tests {
         let tex = std::str::from_utf8(&entries["tables/table1.tex"]).unwrap();
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("\\end{deluxetable*}"));
+        let bib = std::str::from_utf8(&entries["references.bib"]).unwrap();
+        assert!(bib.contains(concat!("version = {", env!("CARGO_PKG_VERSION"), "}")), "{bib}");
     }
 
     #[tokio::test]

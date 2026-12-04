@@ -13,7 +13,8 @@ use axum::{
     Json,
 };
 use cgs_core::project_bundle::{
-    builtin_project_templates, validate_and_normalize_bundle, CgsProjectBundle,
+    builtin_project_templates, halosight_software_bibtex, validate_and_normalize_bundle,
+    CgsProjectBundle,
     ProjectTemplateEntry, PROJECT_BUNDLE_SCHEMA_VERSION,
 };
 use cgs_core::ENGINE_VERSION;
@@ -147,11 +148,31 @@ pub async fn project_export_citation_handler(
             .into_response();
     }
     let Some(bundle) = req.bundle else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Missing 'bundle': a citation needs the project it describes." })),
-        )
-            .into_response();
+        // No project supplied (e.g. the AI `export_citations` tool): cite the software only,
+        // never a dataset the caller did not name.
+        let bib = halosight_software_bibtex(ENGINE_VERSION, None);
+        let (format, ext, content) = match fmt_key.as_str() {
+            "bibtex" | "bib" => ("bibtex", "bib", bib),
+            "methods" | "text" | "txt" => (
+                "methods",
+                "txt",
+                format!("Analysis used HaloSight v{ENGINE_VERSION} (Singh et al., JOSS in prep.). No project bundle was supplied, so no dataset or simulation suite is cited."),
+            ),
+            _ => (
+                "markdown",
+                "md",
+                format!("# HaloSight Citation\n\nNo project bundle was supplied, so only the software is cited.\n\n```bibtex\n{bib}\n```\n"),
+            ),
+        };
+        return Json(ProjectExportCitationApiResponse {
+            format: format.to_string(),
+            filename: format!("cgs_halosight_citation.{ext}"),
+            fingerprint: String::new(),
+            short_fnv1a: String::new(),
+            suite_citation_key: String::new(),
+            content,
+        })
+        .into_response();
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -360,15 +381,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_citation_requires_a_valid_bundle() {
+    async fn export_citation_without_bundle_cites_software_only_and_rejects_invalid_bundles() {
         let app = build_router(AppState::new(
             "nonexistent-ui-dir",
             crate::test_temp::unique_test_dir("cgs-r1-project-cite"),
         ));
-        for body in [r#"{"format":"bibtex"}"#, r#"{"format":"bibtex","bundle":{}}"#] {
-            let (status, json) = post_json(&app, "/api/project/export-citation", body.to_string()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
-            assert!(json["error"].is_string(), "{body}: {json}");
+        // No bundle (the AI export_citations tool sends only a format): software only.
+        for fmt in ["bibtex", "markdown", "methods"] {
+            let body = serde_json::json!({ "format": fmt }).to_string();
+            let (status, json) = post_json(&app, "/api/project/export-citation", body).await;
+            assert_eq!(status, StatusCode::OK, "{fmt}: {json}");
+            let content = json["content"].as_str().unwrap();
+            assert!(content.contains("HaloSight"), "{fmt}: {content}");
+            assert!(!content.contains("488530") && !content.contains("TNG") && !content.contains("Nelson"), "{fmt}: {content}");
+            assert_eq!(json["suite_citation_key"], "");
+            assert_eq!(json["fingerprint"], "");
         }
+        // An empty or invalid bundle is refused instead of filled in.
+        let (status, json) =
+            post_json(&app, "/api/project/export-citation", r#"{"format":"bibtex","bundle":{}}"#.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"].as_str().unwrap().contains("dataset.id"), "{json}");
     }
 }

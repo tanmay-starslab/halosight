@@ -921,6 +921,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+/// HaloSight `@software` BibTeX entry; `note` carries the project fingerprint when there is one.
+pub fn halosight_software_bibtex(app_version: &str, note: Option<&str>) -> String {
+    let note_line = note
+        .map(|n| format!(",\n  note    = {{{n}}}"))
+        .unwrap_or_default();
+    format!(
+        r#"@software{{HaloSight_v{ver_key},
+  author  = {{Singh, Tanmay}},
+  title   = "{{HaloSight: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
+  version = {{{app_version}}},
+  year    = 2026,
+  url     = {{https://github.com/tanmay-starslab/halosight}}{note_line}
+}}"#,
+        ver_key = app_version.replace('.', "_"),
+    )
+}
+
 /// Generate a JOSS / ApJ Methods reproducibility card (plain-text Methods paragraph,
 /// ADS-formatted BibTeX, and complete Markdown reproducibility report).
 pub fn build_reproducibility_card(
@@ -995,18 +1012,12 @@ pub fn build_reproducibility_card(
         deep_link_query,
     );
 
-    let cgs_bibtex = format!(
-        r#"@software{{HaloSight_v{ver_key},
-  author  = {{Singh, Tanmay}},
-  title   = "{{HaloSight: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
-  version = {{{ver}}},
-  year    = 2026,
-  url     = {{https://github.com/tanmay-starslab/halosight}},
-  note    = {{Reproducible project bundle fingerprint: {fp}}}
-}}"#,
-        ver_key = normalized.app_version.replace('.', "_"),
-        ver = normalized.app_version,
-        fp = truncate_chars(fingerprint, 16),
+    let cgs_bibtex = halosight_software_bibtex(
+        &normalized.app_version,
+        Some(&format!(
+            "Reproducible project bundle fingerprint: {}",
+            truncate_chars(fingerprint, 16)
+        )),
     );
 
     let cloudy_bibtex = if normalized.sightline.enabled {
