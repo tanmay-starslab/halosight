@@ -149,9 +149,9 @@ def test_cli_main_emits_valid_json(capsys: pytest.CaptureFixture[str]) -> None:
     assert data["packages"][0]["id"] == "astropy"
 
 
-# 89C: these pip names do not exist on PyPI (pip download failed on sc112, 2026-12-04), so a copied
-# bulk "pip install ..." failed as a whole. They now install from the upstream repository or say
-# there is no pip package.
+# 89C: these pip names do not exist on PyPI (checked 2026-12-04), so a copied bulk "pip install ..."
+# failed as a whole. spectralradex is on PyPI but ships only cp39-cp311 wheels and no sdist, so it
+# fails on Python 3.12+. They now install from the upstream repository or say there is no pip package.
 @pytest.mark.parametrize("pkg_id,expected", [
     ("pyigm", "pip install git+https://github.com/pyigm/pyigm.git"),
     ("rbcodes", "pip install git+https://github.com/rongmon/rbcodes.git"),
@@ -167,7 +167,7 @@ def test_install_cmds_point_at_real_sources(pkg_id: str, expected: str) -> None:
 def test_no_install_cmd_names_a_package_missing_from_pypi() -> None:
     missing = {"pip install rascas", "pip install thor-orbit", "pip install athena-read", "pip install pygrackle",
                "pip install pymses", "pip install pyigm", "pip install rbcodes", "pip install pcigale",
-               "pip install spectralradex", "pip install powderday"}
+               "pip install powderday"}
     for spec in probe.BACKEND_CATALOG:
         for cmd in (spec.install_cmd, spec.upgrade_cmd.replace(" --upgrade", ""), spec.mamba_cmd):
             assert cmd not in missing, f"{spec.id}: {cmd}"
