@@ -2566,8 +2566,11 @@ def _athena_unit(value) -> tuple[float, str]:
     if isinstance(value, str):
         num, _, unit = value.strip().partition(" ")
         value = (num, unit.strip())
-    num, unit = value
-    num = float(num)
+    try:
+        num, unit = value
+        num = float(num)
+    except (TypeError, ValueError):
+        raise ValueError(f"Athena++ unit must be [number, unit name], got {value!r}") from None
     if not (math.isfinite(num) and num > 0.0) or not unit:
         raise ValueError(f"Athena++ unit must be a positive number and a unit name, got {value!r}")
     return num, str(unit)
@@ -2607,9 +2610,10 @@ def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
     per = opts.get("periodicity")
     if per is None:
         per, src["periodicity"] = [False, False, False], "default (not periodic)"
-    if len(per) != 3:
+    # Strict bools: bool("false") is True, so a quoted value would silently wrap the box.
+    if not (isinstance(per, (list, tuple)) and len(per) == 3 and all(isinstance(p, bool) for p in per)):
         raise ValueError(f"periodicity needs 3 booleans, got {per!r}")
-    out["parameters"]["periodicity"] = tuple(bool(p) for p in per)
+    out["parameters"]["periodicity"] = tuple(per)
     for k in ("mu", "gamma", "iso_sound_speed"):
         if k in opts:
             val = float(opts[k])

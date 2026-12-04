@@ -149,6 +149,16 @@ class AthenaPeriodicityTest(unittest.TestCase):
         self.assertAlmostEqual(hi, 0.9375, places=5)
         self.assertEqual(stats["periodicity"], [True, True, True])
 
+    def test_bad_units_file_values_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.out1.00001.athdf")
+            write_athdf(path)
+            for extra in ({"periodicity": ["false", "false", "false"]}, {"periodicity": [True, True]},
+                          {"length_unit": 1.0}):
+                _units(d, **extra)
+                with self.assertRaisesRegex(ValueError, "periodicity needs 3 booleans|unit must be"):
+                    bridge.load_amr_via_yt(path)
+
     def test_periodicity_and_gamma_from_athinput(self):
         athinput = (
             "<mesh>\nnx1 = 16 # cells\nix1_bc = periodic\nox1_bc = periodic\n"
