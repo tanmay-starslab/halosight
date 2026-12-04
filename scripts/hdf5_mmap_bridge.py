@@ -8,6 +8,8 @@ Supports native astrophysical snapshots & archives from:
   - SIMBA / MUFASA (including 31+ GB 127M-cell snapshots via strided/bbox slab streaming)
   - EAGLE / SWIFT / Gadget-4 / Athena++ / Generic HDF5
   - Native RAMSES `output_XXXXX/` and Enzo `DDxxxx` AMR outputs (leaf cells via yt)
+  - Any other 3D Cartesian output `yt.load` reads (FLASH, Gadget binary, AMReX, Tipsy, ...):
+    grid leaf cells or SPH gas particles via yt
   - NumPy `.npz` and `.npy` archives (`--inspect` fast header-only inspection)
 
 Modes:
@@ -498,6 +500,27 @@ def _find_eagle_element_group(pt0):
     return None
 
 
+def _detection_shard(shards: list[str]) -> str:
+    """First shard holding PartType0 (multi-file shard 0 can be header-only), else shards[0]."""
+    for sp in shards:
+        try:
+            with _open_h5(sp) as f:
+                if "PartType0" in f:
+                    return sp
+        except OSError:
+            continue
+    return shards[0]
+
+
+def _eagle_element_dset(pt0, element: str):
+    """Return `(dataset, group_name)` for one EAGLE element, smoothed group first, else `(None, None)`."""
+    for grp_name in ("SmoothedElementAbundance", "ElementAbundance"):
+        grp = pt0.get(grp_name) if hasattr(pt0, "get") else None
+        if grp is not None and hasattr(grp, "keys") and element in grp:
+            return grp[element], grp_name
+    return None, None
+
+
 def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
     `Parameters` group, then the EAGLE/SWIFT `Units` group, then GIZMO aliases
@@ -653,8 +676,13 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     primary = shards[0]
     import h5py  # noqa: F401 - ensure module import is outside pure HDF5 header timing
     t_h5 = time.perf_counter()
+    det_shard = _detection_shard(shards) if len(shards) > 1 else primary
+    if det_shard != primary:
+        with _open_h5(det_shard) as fd:
+            sim_code, code_type_id = detect_sim_code(fd, det_shard)
     with _open_h5(primary) as f:
-        sim_code, code_type_id = detect_sim_code(f, primary)
+        if det_shard == primary:
+            sim_code, code_type_id = detect_sim_code(f, primary)
         header = f["Header"].attrs if "Header" in f else {}
         z, _a, h, box_size_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f, sim_code)
 
@@ -1170,7 +1198,7 @@ def _load_stars_multifile(
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
             mass_key = _first_present(pt4, ("Masses", "Mass"))
-            vel_key = _first_present(pt4, ("Velocities",))
+            vel_key = _first_present(pt4, ("Velocities", "Velocity"))
             met_key = _first_present(pt4, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             if vel_key is not None or mass_key is not None or sft_key is not None or met_key is not None:
                 has_star_kinematics = True
@@ -1407,7 +1435,7 @@ def _load_black_holes_multifile(
 
             c_sel = c_raw[mask]
             nb = c_sel.shape[0]
-            vel_key = _first_present(pt5, ("Velocities",))
+            vel_key = _first_present(pt5, ("Velocities", "Velocity"))
             v_sel = (
                 np.asarray(pt5[vel_key][:], dtype=np.float64)[mask] * vel_scale
                 if vel_key is not None
@@ -1499,8 +1527,13 @@ def load_parttype0_multifile(
 
     shards_total = len(shards)
     primary = shards[0]
+    det_shard = _detection_shard(shards) if shards_total > 1 else primary
+    if det_shard != primary:
+        with _open_h5(det_shard) as fd:
+            sim_code, code_type = detect_sim_code(fd, det_shard)
     with _open_h5(primary) as f0:
-        sim_code, code_type = detect_sim_code(f0, primary)
+        if det_shard == primary:
+            sim_code, code_type = detect_sim_code(f0, primary)
         units_info = _resolve_units_and_cosmology(f0, sim_code)
         z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(
             f0, sim_code, units=units_info
@@ -1553,6 +1586,27 @@ def load_parttype0_multifile(
             egy_scale_erg = ((unit_mass_g * (unit_vel_cms ** 2)) / h) / 1.0e53
 
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
+        hdr_num_files = int(_attr_float(header0.get("NumFilesPerSnapshot", 0), 0.0))
+        hdr_n_gas = None
+        nt = _attr_int_list(header0.get("NumPart_Total", []))
+        if nt:
+            nhw = _attr_int_list(header0.get("NumPart_Total_HighWord", []))
+            hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
+
+    # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
+    load_warnings = units_info["warnings"]
+
+    def _warn_once(msg: str) -> None:
+        if msg not in load_warnings:
+            load_warnings.append(msg)
+
+    # Cutouts can keep the parent snapshot's header totals, so skip the completeness checks for them.
+    is_cutout = cutout_center is not None or "cutout" in os.path.basename(primary).lower()
+    if not is_cutout and hdr_num_files > 1 and hdr_num_files != shards_total:
+        _warn_once(
+            f"Header NumFilesPerSnapshot is {hdr_num_files} but {shards_total} shard file(s) were found; "
+            "the snapshot may be incomplete"
+        )
 
     periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
 
@@ -1591,14 +1645,17 @@ def load_parttype0_multifile(
                         has_elem_abund = True
                     elif "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
                         has_elem_abund = True
-                    elif _find_eagle_element_group(pt0_meta) is not None:
-                        eg = _find_eagle_element_group(pt0_meta)
-                        if any(el in eg for el in EAGLE_ELEMENT_NAMES):
-                            has_elem_abund = True
+                    elif any(_eagle_element_dset(pt0_meta, el)[0] is not None for el in EAGLE_ELEMENT_NAMES):
+                        has_elem_abund = True
 
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
         raise ValueError(f"No PartType0 gas cells found in active shards for: {path}")
+    if not is_cutout and selected_shards is None and brick_ranges is None and hdr_n_gas and hdr_n_gas != n_total:
+        _warn_once(
+            f"Header NumPart_Total lists {hdr_n_gas} gas cells but the shards found hold {n_total}; "
+            "the snapshot may be incomplete"
+        )
 
     # Resolve sphere center when radius_kpc is specified
     sphere_center = None
@@ -1670,7 +1727,7 @@ def load_parttype0_multifile(
 
         with _open_h5(sp) as sf:
             pt0 = sf["PartType0"]
-            vel_key = _first_present(pt0, ("Velocities",))
+            vel_key = _first_present(pt0, ("Velocities", "Velocity"))
             rho_key = _first_present(pt0, ("Density", "Densities"))
             mass_key = _first_present(pt0, ("Masses", "Mass"))
             temp_key = _first_present(pt0, ("Temperature", "Temperatures"))
@@ -1681,12 +1738,25 @@ def load_parttype0_multifile(
                 pt0, ("GFM_Metals", "ElementMassFractions", "SmoothedElementMassFractions")
             )
             z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
+            if sim_code == "EAGLE" and "SmoothedMetallicity" in pt0:
+                # Match SmoothedElementAbundance and schema.rs: EAGLE radiative rates use smoothed Z
+                # (EAGLE team 2017, arXiv:1706.09899, Sec. 3.1.2).
+                z_key = "SmoothedMetallicity"
             hsml_key = _first_present(pt0, ("SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             xhi_key = _first_present(pt0, ("NeutralHydrogenAbundance", "GrackleHI"))
             bfield_key = _first_present(pt0, ("MagneticField", "MagneticFields", "BField"))
             sfr_key = _first_present(pt0, ("StarFormationRate", "StarFormationRates", "SFR"))
             dust_key = _first_present(pt0, ("Dust_Masses", "DustMasses", "DustMass"))
-            eagle_elem_grp = _find_eagle_element_group(pt0)
+            eagle_elem: dict = {}
+            if _find_eagle_element_group(pt0) is not None:
+                for el_name in ("Hydrogen",) + EAGLE_ELEMENT_NAMES:
+                    dset_el, grp_el = _eagle_element_dset(pt0, el_name)
+                    if dset_el is None:
+                        _warn_once(f"EAGLE {el_name} abundance not found in SmoothedElementAbundance or ElementAbundance")
+                        continue
+                    if grp_el != "SmoothedElementAbundance" and "SmoothedElementAbundance" in pt0:
+                        _warn_once(f"EAGLE {el_name} read from ElementAbundance (missing in SmoothedElementAbundance)")
+                    eagle_elem[el_name] = dset_el
 
             # Honor per-dataset EAGLE/SWIFT CGSConversionFactor + aexp/h exponents when present
             c_cgs_f = _dataset_cgs_factor(pt0["Coordinates"], a, h)
@@ -1704,11 +1774,12 @@ def load_parttype0_multifile(
             sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
             if sfr_cgs_f is not None:
                 local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
-            elif sim_code == "EAGLE":
-                # Real EAGLE PartType0/StarFormationRate is stored in g/s -> convert to Msun/yr
-                local_sfr_scale = YR_TO_S / MSUN_G
             else:
+                # EAGLE stores Msun/yr: yt sample snap_028_z000p000 has VarDescription "Gas star formation rate in
+                # solar masses / yr" with CGSConversionFactor 6.304e25 = MSUN_G / YR_TO_S.
                 local_sfr_scale = 1.0
+                if sim_code == "EAGLE" and sfr_key is not None:
+                    _warn_once("EAGLE StarFormationRate has no CGSConversionFactor, assuming Msun/yr")
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
@@ -1814,8 +1885,8 @@ def load_parttype0_multifile(
                         xh_sel = xh_raw[:, 0]
                         if xh_key == "GFM_Metals" and xh_raw.shape[1] >= 9:
                             gfm_metals_sel = xh_raw
-                elif eagle_elem_grp is not None and "Hydrogen" in eagle_elem_grp:
-                    xh_sel = read_dset(eagle_elem_grp["Hydrogen"])
+                elif "Hydrogen" in eagle_elem:
+                    xh_sel = read_dset(eagle_elem["Hydrogen"])
                 elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
                     # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
                     fire_metals_sel = read_field(z_key)
@@ -1842,6 +1913,11 @@ def load_parttype0_multifile(
                     u_raw = read_field(u_key)
                     if u_raw is not None:
                         u_int = u_raw * local_u_scale
+                        if xe_raw is None:
+                            _warn_once(
+                                "Temperature and ElectronAbundance not found, T from InternalEnergy assumes "
+                                "fully ionised gas (x_e = 1.16)"
+                            )
                         xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
@@ -1910,10 +1986,10 @@ def load_parttype0_multifile(
                     elif fire_metals_sel is not None:
                         # FIRE-2 Metallicity: [Z_tot, He, C, N, O, Ne, Mg, Si, S, Ca, Fe]
                         elem_sel = np.clip(fire_metals_sel[:, [2, 3, 4, 5, 6, 7, 10]], 0.0, 1.0)
-                    elif eagle_elem_grp is not None:
+                    elif eagle_elem:
                         for j_el, el_name in enumerate(EAGLE_ELEMENT_NAMES):
-                            if el_name in eagle_elem_grp:
-                                arr_el = read_dset(eagle_elem_grp[el_name])
+                            if el_name in eagle_elem:
+                                arr_el = read_dset(eagle_elem[el_name])
                                 if arr_el is not None:
                                     elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
                     elem_abund_parts.append(elem_sel)
@@ -2275,26 +2351,108 @@ def _find_amr_output(path: str) -> Optional[str]:
     return enzo_param(path)
 
 
+def _find_yt_output(path: str) -> Optional[str]:
+    """Path to hand to `yt.load`, or None when the native HDF5/NPZ reader should open it.
+
+    RAMSES/Enzo outputs resolve as in `_find_amr_output`. Everything the native reader cannot
+    read goes to yt: HDF5 files without a `PartType0` group (FLASH, GAMER, Cholla, ytdata, ...),
+    files without an HDF5/NPZ extension (Gadget binary, Tipsy, FLASH `*_chk_*`), and directories
+    with no HDF5 shards (AMReX plotfiles). Mirrors the yt fallback in
+    `resolve_snapshot_shards` (crates/cgs-core/src/io/multifile.rs).
+    """
+    amr = _find_amr_output(path)
+    if amr:
+        return amr
+    if path.lower().endswith((".npz", ".npy")):
+        return None
+    probe = path
+    if os.path.isdir(path):
+        shards, _ = discover_hdf5_shards(path)
+        if not shards:
+            return path
+        probe = shards[0]
+    if not probe.lower().endswith((".hdf5", ".h5")):
+        return probe
+    try:
+        with _open_h5(probe) as f:
+            # A Gadget-family shard can hold no gas (no PartType0) while other shards do; its
+            # Header still carries NumPart_*, so the set stays on the native multi-file reader.
+            header = f.get("Header")
+            native = "PartType0" in f or (
+                header is not None and any(k in header.attrs for k in ("NumPart_Total", "NumPart_ThisFile"))
+            )
+            return None if native else probe
+    except Exception:
+        return None  # let the native reader report the HDF5 error
+
+
+# CGS1 code_type ids (SimFormat in crates/cgs-core/src/snapshot.rs).
+YT_GENERIC_CODE_TYPE = 11
+
+
 def _amr_code_type_from_yt_dataset(ds) -> int:
-    """Map a yt dataset's `dataset_type` to a CGS1 code_type_id (6=RAMSES, 10=Enzo, 5=Athena++)."""
+    """Map a yt dataset's `dataset_type` to a CGS1 code_type_id.
+
+    6=RAMSES, 10=Enzo, 5=Athena++, 11=any other code read through yt.
+    """
     dtype = str(getattr(ds, "dataset_type", "")).lower()
     if dtype.startswith("ramses"):
         return 6
-    if dtype.startswith("enzo"):
+    if dtype.startswith("enzo") and not dtype.startswith("enzo_e"):  # Enzo-E is a separate code
         return 10
-    return 5
+    if dtype.startswith("athena_pp"):
+        return 5
+    return YT_GENERIC_CODE_TYPE
 
 
 def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
-    """Open a native RAMSES or Enzo output with yt and return its leaf cells as CGS1."""
+    """Open any 3D Cartesian output yt reads and return its gas as CGS1.
+
+    Grid and AMR codes give their leaf cells; particle codes give their SPH gas particles.
+    """
     try:
         import yt
     except ImportError as exc:
-        raise RuntimeError("RAMSES/Enzo import requires yt (pip install yt)") from exc
+        raise RuntimeError(
+            f"{path} is not an HDF5 Gadget/AREPO/GIZMO/SWIFT, NPZ, FITS or CGS1 file; "
+            "other simulation formats open through yt (pip install yt)"
+        ) from exc
+    from yt.utilities.exceptions import YTAmbiguousDataType, YTUnidentifiedDataType
+
     yt.set_log_level(40)
-    ds = yt.load(path)
-    code_type = _amr_code_type_from_yt_dataset(ds)
-    return amr_cells_from_yt(ds, code_type, **kwargs)
+    try:
+        ds = yt.load(path)
+    except YTUnidentifiedDataType as exc:
+        raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
+    except YTAmbiguousDataType as exc:
+        raise ValueError(f"yt {yt.__version__} matches {path} to more than one format: {exc}") from exc
+    dtype = str(getattr(ds, "dataset_type", "unknown"))
+    reader = f"yt {yt.__version__} ({dtype})"
+    if int(getattr(ds, "dimensionality", 3)) != 3:
+        raise ValueError(f"{reader} opened {path} as {ds.dimensionality}D data; the 3D view, maps and spectra need 3D")
+    geometry = str(getattr(ds.geometry, "value", ds.geometry))
+    if geometry != "cartesian":
+        raise ValueError(f"{reader} opened {path} with {geometry} geometry; only Cartesian data is supported")
+
+    from yt.geometry.particle_geometry_handler import ParticleIndex
+
+    ptype = None
+    if isinstance(ds.index, ParticleIndex):
+        sph = tuple(getattr(ds, "_sph_ptypes", ()) or ())
+        if not sph:
+            raise ValueError(
+                f"{reader} found no SPH gas particles in {path} (particle types: "
+                f"{', '.join(map(str, ds.particle_types_raw))}); gas needs density and smoothing length"
+            )
+        ptype = sph[0]
+    elif ("gas", "density") not in ds.derived_field_list:
+        on_disk = ", ".join(f"{t}/{n}" for t, n in ds.field_list[:12])
+        raise ValueError(f"{reader} found no gas density in {path} (fields on disk: {on_disk})")
+    meta, arrays, stars, stats = amr_cells_from_yt(
+        ds, _amr_code_type_from_yt_dataset(ds), ptype=ptype, **kwargs
+    )
+    stats["reader"] = reader
+    return meta, arrays, stars, stats
 
 
 def amr_cells_from_yt(
@@ -2304,8 +2462,10 @@ def amr_cells_from_yt(
     bbox: Optional[tuple[float, float, float, float, float, float]] = None,
     center_kpc: Optional[tuple[float, float, float]] = None,
     radius_kpc: Optional[float] = None,
+    ptype: Optional[str] = None,
 ) -> tuple[dict, dict, None, dict]:
-    """Leaf cells of a yt AMR dataset in the same units and conventions as the HDF5 path."""
+    """Leaf cells of a yt grid dataset, or the `ptype` SPH particles of a yt particle dataset,
+    in the same units and conventions as the HDF5 path."""
     import numpy as np
 
     t0 = time.perf_counter()
@@ -2319,6 +2479,7 @@ def amr_cells_from_yt(
 
     # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
     # halo guess; add a density-peak pass if users crop AMR runs without a center.
+    # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
     if radius_kpc is not None and radius_kpc > 0.0:
         region = ds.sphere(ds.arr(center, "kpc"), ds.quan(radius_kpc, "kpc"))
         if bbox is not None:
@@ -2333,7 +2494,8 @@ def amr_cells_from_yt(
 
     # Bounded RAM: count cells from the index, then read each io chunk once and keep only every
     # step-th cell. yt drops a chunk's field data (and derived-field inputs) when the chunk ends.
-    n_raw = sum(int(chunk["index", "ones"].size) for chunk in region.chunks([], "io"))
+    ones = ("index", "ones") if ptype is None else (ptype, "particle_ones")
+    n_raw = sum(int(chunk[ones].size) for chunk in region.chunks([], "io"))
     if n_raw == 0:
         raise ValueError("yt dataset has no gas cells in the requested region")
     step = max(1, -(-n_raw // max_cells)) if max_cells else 1
@@ -2352,17 +2514,32 @@ def amr_cells_from_yt(
         "cell_volume": ("kpc**3", None),
         "mass": ("Msun", None),
     }
-    present = {k for k, (_, d) in specs.items() if d is None or ("gas", k) in ds.derived_field_list}
+    if ptype is None:
+        names = {k: ("gas", k) for k in specs}
+    else:
+        # SPH particles: the kernel support radius replaces the cell volume.
+        specs["cell_volume"] = ("kpc", None)
+        names = {k: (ptype, k) for k in specs}
+        names.update({ax: (ptype, f"particle_position_{ax}") for ax in "xyz"})
+        names.update({f"velocity_{ax}": (ptype, f"particle_velocity_{ax}") for ax in "xyz"})
+        names["mass"] = (ptype, "particle_mass")
+        names["cell_volume"] = (ptype, "smoothing_length")
+    fields = set(ds.derived_field_list)
+    missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
+    if missing:
+        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
+    present = {k for k in specs if names[k] in fields}
+    defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
     parts: dict[str, list] = {k: [] for k in specs}
     seen = 0
     for chunk in region.chunks([], "io"):
-        m = int(chunk["index", "ones"].size)
+        m = int(chunk[ones].size)
         sel = slice((-seen) % step, m, step)  # global stride across chunks
         seen += m
         k_sel = len(range(m)[sel])
         for name, (units, default) in specs.items():
             if name in present:
-                parts[name].append(np.asarray(chunk["gas", name].to(units).d[sel], dtype=np.float64))
+                parts[name].append(np.asarray(chunk[names[name]].to(units).d[sel], dtype=np.float64))
             else:
                 parts[name].append(np.full(k_sel, default, dtype=np.float64))
     cols = {k: np.concatenate(v) if v else np.zeros(0) for k, v in parts.items()}
@@ -2373,9 +2550,12 @@ def amr_cells_from_yt(
     nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
     temp_k = np.clip(cols["temperature"], 10.0, 1e10)
     z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
-    vol_kpc3 = cols["cell_volume"]
-    # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
-    hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+    if ptype is None:
+        vol_kpc3 = cols["cell_volume"]
+        # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
+        hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+    else:
+        hsml_kpc = np.maximum(cols["cell_volume"], 1e-3)  # SmoothingLength, as in the HDF5 path
     masses_msun = cols["mass"]
 
     # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
@@ -2420,7 +2600,20 @@ def amr_cells_from_yt(
         "cropped_by_radius": bool(radius_kpc),
         "strided_by_budget": step > 1,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
+        "unit_warnings": [
+            f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
+            for k, d in defaulted
+        ],
     }
+    if getattr(ds, "cosmological_simulation", False):
+        # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
+        stats.update(
+            comoving=True,
+            hubble=float(ds.hubble_constant),
+            omega_m=float(ds.omega_matter),
+            omega_lambda=float(ds.omega_lambda),
+        )
     return meta, arrays, None, stats
 
 
@@ -2694,7 +2887,7 @@ def main() -> int:
         center_kpc = _parse_center(args.center)
         selected_shards = _parse_shards(args.shards)
         brick_ranges = _parse_brick_ranges(args.brick_ranges)
-        amr_target = _find_amr_output(target)
+        amr_target = _find_yt_output(target)
         if amr_target:
             meta, arrays, stars, stats = load_amr_via_yt(
                 amr_target,

@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type XspecPresetId = 'seyfert_agn' | 'galaxy_cluster' | 'bh_xrb_soft' | 'obscured_agn';
 export type XspecInstrumentId = 'chandra_acis' | 'xmm_epic' | 'xrism_resolve';
 export type XspecStatisticId = 'cstat' | 'chi2';
@@ -862,11 +863,11 @@ export class XspecToolkitModal {
       if (controller.signal.aborted || !this.openState) return;
       this.bridgeChecked = true;
       if (status.xspec_available && status.sherpa_available) {
-        badge.textContent = 'Engine: Native Rust + XSPEC + Sherpa';
+        setDetectedOnlyBadge(badge, 'XSPEC, Sherpa');
       } else if (status.xspec_available) {
-        badge.textContent = 'Engine: Native Rust + XSPEC';
+        setDetectedOnlyBadge(badge, 'XSPEC');
       } else if (status.sherpa_available) {
-        badge.textContent = `Engine: Native Rust + Sherpa${status.sherpa_version ? ` ${status.sherpa_version}` : ''}`;
+        setDetectedOnlyBadge(badge, `Sherpa ${status.sherpa_version ?? ''}`);
       } else {
         badge.textContent = 'Engine: Native Rust (script export ready)';
       }
