@@ -1708,10 +1708,7 @@ fn resolve_cli_on_path(
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
+        // Windows extensions first: npm also writes an extensionless sh shim next to `.cmd`.
         #[cfg(windows)]
         {
             for ext in ["exe", "cmd", "bat"] {
@@ -1720,6 +1717,10 @@ fn resolve_cli_on_path(
                     return Some(candidate);
                 }
             }
+        }
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
     None
