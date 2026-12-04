@@ -3403,13 +3403,15 @@ void main() {
     };
   }
 
-  /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms (outermost level first),
+  /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms,
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
      field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
   function getExportCube(maxN = 128) {
     const k = species;
     if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) return {error: "No gas cube for this view"};
-    const L = ["L0", "L1"].find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
+    /* the finer L1 box when it holds the framed view (seen half-width at the target), else the whole L0 box */
+    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
+    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
       return it?.sub && it.sub.length === m * m * m; });
     if (!L) return {error: "The cube is still loading"};
     const src = TEX.get(keyOf("gas", k, L)).sub;
