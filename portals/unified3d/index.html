@@ -6118,8 +6118,9 @@ function applyAdaptiveLod3D(msg) {
   adaptiveLodState.focusHotspot = msg.focusHotspot || null;
   rebuildSvoWireframe3D();
   if (typeof syncWebGpuSvoBricksHook === "function") {
-    void syncWebGpuSvoBricksHook();
+    return syncWebGpuSvoBricksHook();
   }
+  return undefined;
 }
 
 // Wave 88C: IGM-to-galaxy zoom over POST /api/volume/svo-zoom-plan. Local (server-backed) stage only: the
@@ -6176,12 +6177,18 @@ async function runSvoZoom3D(msg) {
       ctl.update?.();
       const bricks = svoZoom.stepToLodBricks(step);
       // Keep the previous rung's bricks when a rung selects none, so the overlay never empties mid-zoom.
-      applyAdaptiveLod3D({
+      // Each rung waits for its WebGPU brick upload, so rungs never supersede each other unseen.
+      const upload = applyAdaptiveLod3D({
         ...adaptiveLodState,
         domainHalfSizeKpc: stageHalf,
         bricks: bricks.length ? bricks : adaptiveLodState.bricks,
         focusHotspot: svoZoom.stepFocus(plan, step, i),
       });
+      try {
+        await upload;
+      } catch {
+        // brick streaming falls back to the dense path on its own
+      }
       v.render?.();
       status("step", { step: i + 1, total: plan.steps.length, zoomScaleKpc: step.zoom_scale_kpc });
       await nextFrame();

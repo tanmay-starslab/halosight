@@ -121,6 +121,10 @@ describe('Wave 88C zoom ladder client', () => {
     assert.match(html, /msg\.type === "cgs:svo-zoom"\) \{\s*void runSvoZoom3D\(msg\)/);
     assert.match(html, /if \(!isLocalViz\) return status\("skipped"/);
     assert.match(html, /fetch\("\/api\/volume\/svo-zoom-plan"/);
+    // each rung waits for its brick upload before the next one starts
+    assert.match(html, /const upload = applyAdaptiveLod3D\(/);
+    assert.match(html, /await upload;/);
+    assert.match(html, /return syncWebGpuSvoBricksHook\(\);/);
     assert.doesNotMatch(html.slice(html.indexOf('async function runSvoZoom3D')), /^[\s\S]{0,4000}\/api\/simulation\/open/);
     const main = readFileSync(resolve(REPO_ROOT, 'ui/src/main.ts'), 'utf8');
     assert.match(main, /viewport\.zoomToSvoTarget\(hotspot\.center_kpc\)/);
