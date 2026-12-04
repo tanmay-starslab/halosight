@@ -1517,8 +1517,9 @@ pub fn cast_compound_periodic_ray_cancellable(
     let mut s_cum = 0.0_f64;
 
     if !periodic {
-        // Crops, cutouts and synthetic halos have no periodic images: trace the one chord of the
-        // unwrapped ray through the data support, exactly like a plain sightline, and stop.
+        // Crops, cutouts and synthetic halos have no periodic images: trace only the one chord of
+        // the unwrapped ray through the data support (same clipping as a plain sightline), with
+        // s = 0, z_start and the Hubble-flow zero at the entry point.
         if let Some((t0, t1)) = index.clip_to_support(origin_kpc, dir, effective_length_kpc) {
             let at = |t: f64| -> [f64; 3] { std::array::from_fn(|a| origin_kpc[a] + dir[a] * t) };
             wrap_specs.push(WrapSpec {
@@ -3788,5 +3789,21 @@ mod tests {
             );
             assert!(res.total_length_kpc <= 2.0 * index.support_radius + 1e-9);
         }
+
+        // A ray that misses the crop entirely: empty, finite result, no wrap into other images.
+        let miss = cast_compound_periodic_ray(
+            &crop,
+            &index,
+            [c[0] - 100.0, c[1] + 10.0 * radius, c[2]],
+            dir,
+            5_000.0,
+            0.2,
+            true,
+        );
+        assert_eq!(miss.n_wraps, 0);
+        assert!(miss.ray.samples.is_empty());
+        assert_eq!(miss.ray.total_nh_cm2, 0.0);
+        assert_eq!(miss.covered_length_kpc, 0.0);
+        assert!(miss.z_end.is_finite() && miss.delta_x.is_finite() && miss.delta_z.is_finite());
     }
 }

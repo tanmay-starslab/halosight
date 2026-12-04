@@ -7490,6 +7490,26 @@ use std::io::Read;
         assert_eq!(j["n_wraps"].as_u64().unwrap(), 1);
         assert!(j["total_length_kpc"].as_f64().unwrap() < 10_000.0);
 
+        // A ray that misses the halo entirely: 200 with an empty, finite result (spectra included).
+        let resp_miss = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "object_id": "cgm-488530",
+                "origin_kpc": [0.0, 1.0e5, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 5_000.0,
+                "include_spectra": true
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_miss.status(), StatusCode::OK);
+        let jm: serde_json::Value =
+            serde_json::from_slice(&resp_miss.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jm["n_wraps"].as_u64().unwrap(), 0);
+        assert_eq!(jm["total_nh_cm2"].as_f64().unwrap(), 0.0);
+        assert!(jm["delta_x"].as_f64().unwrap().is_finite());
+
         // At high redshift (z_start = 20) the horizon-truncated request still succeeds.
         let resp_hi_z = app
             .oneshot(
