@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { TerminalWorkbenchPanel } from '../TerminalWorkbenchPanel';
 import { buildPtySocketUrl } from '../../lib/ptyTerminal';
-import { canInstallBackend, installBackendPackage } from '../../lib/backendInstall';
+import { canInstallBackend, installBackendPackage, installFailureLine } from '../../lib/backendInstall';
 
 describe('PTY shell socket URL', () => {
   it('derives ws/wss from the API base or the page origin and adds the token only when set', () => {
@@ -68,6 +68,13 @@ describe('Backends manager install', () => {
     const r2 = await installBackendPackage('yt', () => {}, { apiBase: '', fetchImpl: cut });
     assert.equal(r2.ok, false);
     assert.match(r2.error ?? '', /ended early/);
+  });
+
+  it('keeps pip\'s own refusal line when pip exits non-zero without a server error', () => {
+    const refusal = 'ERROR: Could not find an activated virtualenv (required).';
+    assert.equal(installFailureLine({ ok: false, code: 3, error: null }, refusal), refusal);
+    assert.equal(installFailureLine({ ok: false, code: null, error: 'pip timed out after 1200 s' }, refusal), 'pip timed out after 1200 s');
+    assert.equal(installFailureLine({ ok: false, code: 1, error: null }, null), 'pip exited with code 1');
   });
 
   it('offers Install only for missing Python packages with a pip catalog entry', () => {

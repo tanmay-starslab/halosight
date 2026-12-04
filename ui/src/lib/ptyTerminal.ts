@@ -101,7 +101,10 @@ export async function openPtyTerminal(
     exited = true;
     opts.onExit?.('Shell closed');
   };
-  const inputSub = term.onData((d) => send({ t: 'i', d }));
+  // The server caps one frame at 64 KiB; JSON escaping can grow text up to 6x, so send 8K chars at a time.
+  const inputSub = term.onData((d) => {
+    for (let i = 0; i < d.length; i += 8192) send({ t: 'i', d: d.slice(i, i + 8192) });
+  });
   const resizeSub = term.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }));
 
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => safeFit()) : null;

@@ -1389,6 +1389,8 @@ export class TerminalWorkbenchPanel {
    */
   async attachToWorkdir(ctx: TerminalAttachContext): Promise<TerminalSessionSummary | null> {
     if (this.destroyed) return null;
+    // The attached session runs in the command log, so leave shell mode.
+    if (this.isShellOpen()) this.closeShell();
     this.attachInFlight = true;
     try {
       const cleanCwd = ctx.cwd.trim();

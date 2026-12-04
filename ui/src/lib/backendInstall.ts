@@ -64,6 +64,11 @@ export async function installBackendPackage(
   return result;
 }
 
+/** Text for a failed install: the server error, else pip's own last line (its reason), else the exit code. */
+export function installFailureLine(result: BackendInstallResult, lastLog: string | null): string {
+  return result.error ?? lastLog ?? `pip exited with code ${result.code ?? 'unknown'}`;
+}
+
 /** Mirrors the server rule: only catalog `pip install` entries for Python packages can be installed. */
 export function canInstallBackend(pkg: { installed: boolean; kind: string; install_cmd: string }): boolean {
   return !pkg.installed && pkg.kind !== 'binary' && /^pip install \S/.test((pkg.install_cmd ?? '').trim());

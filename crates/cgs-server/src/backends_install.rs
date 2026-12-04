@@ -8,7 +8,8 @@
 //! - A failed probe is refused, so the invented `pip install <id>` fallback entries never install.
 //! - pip runs as `<probe interpreter> -m pip install --require-virtualenv --isolated ...`, so it
 //!   refuses anything that is not a virtualenv and ignores `PIP_*` variables and user config.
-//! - Loopback bind only; the server-wide auth token middleware covers `/api/*`.
+//! - Loopback bind only, and either `CGS_AUTH_TOKEN` (checked by the server-wide middleware) or
+//!   the terminal opt-in `CGS_ENABLE_LOCAL_TERMINAL=1` must be set.
 //!
 //! Response: `application/x-ndjson`, one `{"t":"log","line":...}` per output line, then
 //! `{"t":"done","ok":bool,"code":int|null,"error":...}`. If the client disconnects, pip keeps
@@ -168,6 +169,14 @@ pub async fn backends_install_handler(
         return json_error(
             StatusCode::FORBIDDEN,
             "Installing packages is only allowed when cgs-server is bound to loopback (127.0.0.1).",
+        );
+    }
+    // Loopback alone is every user on a shared node: also require a token or the terminal opt-in.
+    let token_set = state.auth_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+    if !token_set && !state.terminal.is_opt_in_enabled() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.",
         );
     }
     let id = req.id.trim().to_ascii_lowercase();
@@ -362,5 +371,10 @@ mod tests {
         let authed = state().with_auth_token("install-secret");
         let resp = crate::build_router(authed).oneshot(post()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Loopback with neither a token nor the terminal opt-in: refused.
+        let open = state().with_terminal_enabled(false);
+        let resp = crate::build_router(open).oneshot(post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

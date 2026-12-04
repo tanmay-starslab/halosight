@@ -2,7 +2,7 @@ import '../styles/settings-modal.css';
 import '../styles/settings-accent-theme.css';
 import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
-import { canInstallBackend, installBackendPackage } from '../lib/backendInstall';
+import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
@@ -3074,6 +3074,7 @@ export class SettingsModal {
     const name = pkg?.name ?? pkgId;
     this.backendInstall = { id: pkgId, line: 'Starting pip', running: true };
     this.renderBackendsList();
+    let lastLog: string | null = null;
     const showLine = (line: string) => {
       if (this.backendInstall?.id !== pkgId) return;
       this.backendInstall.line = line;
@@ -3083,9 +3084,12 @@ export class SettingsModal {
     };
     let ok = false;
     try {
-      const result = await installBackendPackage(pkgId, showLine);
+      const result = await installBackendPackage(pkgId, (line) => {
+        lastLog = line;
+        showLine(line);
+      });
       ok = result.ok;
-      if (!ok) showLine(result.error ?? `pip exited with code ${result.code ?? 'unknown'}`);
+      if (!ok) showLine(installFailureLine(result, lastLog));
       this.opts.onNotify?.(ok ? `Installed ${name}` : `Install failed: ${name}`, ok ? undefined : this.backendInstall?.line);
     } catch (err) {
       showLine(err instanceof Error ? err.message : String(err));
@@ -3412,7 +3416,6 @@ export class SettingsModal {
                 <span class="settings-backend-sep" aria-hidden="true">/</span>
                 <span>${escapeHtml(pkg.pip_package)}</span>
               </div>
-              ${progress}
             </div>
             <div class="settings-backend-actions">
               <div class="segmented settings-seg settings-backend-mode-seg" role="group" aria-label="Execution mode for ${escapeHtml(pkg.name)}">
@@ -3453,6 +3456,7 @@ export class SettingsModal {
               >${cmdBtnLabel}</button>
               ${installBtn}
             </div>
+            ${progress}
           </div>
         `;
       })

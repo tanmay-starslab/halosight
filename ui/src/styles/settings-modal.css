@@ -1670,14 +1670,25 @@
   cursor: not-allowed;
 }
 
+/* The pip progress line takes its own full-width row under the package row. */
+.settings-backend-item:has(.settings-backend-progress) {
+  flex-wrap: wrap;
+}
+
+/* Keep the name and actions on one line, as in rows without a progress line. */
+.settings-backend-item:has(.settings-backend-progress) .settings-backend-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .settings-backend-progress {
-  margin-top: 4px;
+  flex: 1 0 100%;
+  min-width: 0;
   font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 100%;
 }
 
 /* Wave 84E: Offline Data Packs & Local Cache Manager (Calm Graphite) */
