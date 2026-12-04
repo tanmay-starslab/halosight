@@ -289,11 +289,10 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
                     let (k0, k1) = (k0 as usize, k1 as usize);
                     let inv_s = 1.0 / sigma;
                     let mut s = 0.0;
-                    for k in k0..=k1 {
+                    for (k, slot) in g.spec.iter_mut().enumerate().take(k1 + 1).skip(k0) {
                         let a = (v_lo + k as f64 * req.dv_kms - mu) * inv_s;
-                        let f = bin_fraction(a, a + req.dv_kms * inv_s);
-                        g.spec[k] = f;
-                        s += f;
+                        *slot = bin_fraction(a, a + req.dv_kms * inv_s);
+                        s += *slot;
                     }
                     (k0, k1, s)
                 }
@@ -384,7 +383,8 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
         _ => "No instrument LSF: intrinsic thermal + kinematic profiles".to_string(),
     };
     let meta = crate::fits_export::FitsWcsMetadata {
-        object: format!("{} {}", cube.snapshot_name, cube.line_label),
+        // FITS headers are ASCII: use the line id, not the Unicode label.
+        object: format!("{} {}", cube.snapshot_name, cube.line_id),
         bunit: PPV_BUNIT.to_string(),
         ctype: ["RA---TAN".to_string(), "DEC--TAN".to_string(), "WAVE".to_string()],
         crpix: [0.5 * (n as f64 + 1.0), 0.5 * (n as f64 + 1.0), 1.0],
@@ -394,10 +394,7 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
         redshift: Some(cube.redshift),
         layer: Some(cube.line_id.clone()),
         comments: vec![
-            format!(
-                "PPV cube of {} from CLOUDY emissivities of native cells",
-                cube.line_label
-            ),
+            format!("PPV cube of {} from CLOUDY emissivities of native cells", cube.line_id),
             format!(
                 "Vacuum rest {:.4} A; zero velocity at {:.4} A",
                 cube.rest_wavelength_vac_a, cube.lambda_center_a
