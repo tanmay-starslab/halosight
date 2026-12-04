@@ -14,6 +14,7 @@ use cgs_core::maps::{
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
+use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -54,6 +55,9 @@ pub struct MapRenderRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
     /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
@@ -119,6 +123,12 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
     let n_pix = req.n_pix.unwrap_or(256).clamp(16, MAX_MAP_PIX);
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
+        bad_request(format!(
+            "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+        ))
+    })?;
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
 
     let res = tokio::task::spawn_blocking(move || {
@@ -132,6 +142,7 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             box_rvir,
             depth_kpc,
             n_pix,
+            deposition,
             model,
         };
         render_field_map(&loaded.snapshot, &map_req)
@@ -481,6 +492,27 @@ mod tests {
         let (status, _) = post(
             "/api/maps/render",
             serde_json::json!({ "field": "nope", "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn exact_deposition_is_selectable_and_validated() {
+        let (status, bytes) = post(
+            "/api/maps/render",
+            serde_json::json!({
+                "field": "nH", "method": "column", "n_pix": 32,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["deposition"], "exact_cubic");
+        let (status, _) = post(
+            "/api/maps/render",
+            serde_json::json!({ "n_pix": 16, "demo_scale": "cgm", "deposition": "nope" }),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

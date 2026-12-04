@@ -141,6 +141,7 @@ pub use subprocess_probe::{
     DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 pub mod snapshot;
+pub mod sph_deposit;
 pub mod starforge_gmc;
 pub mod stellar_evo;
 pub mod stellar_wind;
