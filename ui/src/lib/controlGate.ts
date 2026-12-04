@@ -47,7 +47,9 @@ export function latestView3dRules(): View3dRulesMessage | null {
 export function gateControl(el: HTMLElement | null, reason: string | null | undefined): void {
   if (!el) return;
   const ctl = el as HTMLElement & { disabled?: boolean };
-  const attr = el.hasAttribute('data-tooltip') || !el.hasAttribute('data-tip') ? 'data-tooltip' : 'data-tip';
+  // unifiedTooltip shows data-tip-title/data-tip ahead of data-tooltip, so a titled control takes the reason as its body.
+  const titled = el.hasAttribute('data-tip') || el.hasAttribute('data-tip-title');
+  const attr = el.hasAttribute('data-tooltip') || !titled ? 'data-tooltip' : 'data-tip';
   const gated = el.dataset.ruleOff !== undefined;
   if (reason) {
     if (!gated) {

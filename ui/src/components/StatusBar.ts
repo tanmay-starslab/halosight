@@ -46,14 +46,25 @@ export interface StatusBarMap2DState {
   fieldLabel: string;
   liveSync: boolean;
   pvSlitActive: boolean;
+  /** Reasons from the 2D Maps rule table (FitsWorkspace), null when the control applies. */
+  pvReason?: string | null;
+  exportReason?: string | null;
 }
 
 export interface StatusBarSpectraState {
   activeIon: string;
   frameMode: SpectraFrameMode;
+  /** LSF actually applied, from the Spectra rule table (SpectraPane). */
+  lsfLabel?: string;
+  /** Why the Rest/Obs toggle does nothing now (z_obs = 0), or null. */
+  frameReason?: string | null;
 }
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
+
+/** disabled + data-tooltip reason for a control the rule tables say does not apply (empty when it applies). */
+const ruleAttrs = (reason: string | null | undefined): string =>
+  reason ? ` disabled data-tip="${escapeHtml(reason)}"` : '';
 
 const WORKSPACE_STATUS_LABELS: Readonly<Record<WorkspaceId, string>> = {
   cgm: '3D View',
@@ -342,7 +353,7 @@ export class StatusBar {
   private map2DState: StatusBarMap2DState = {
     axis: 'XY',
     fieldLabel:
-      MAP_2D_FIELD_BY_ID[mapStoreFieldTo2DField(store.get().activeField)]?.label ?? 'O VI',
+      MAP_2D_FIELD_BY_ID[mapStoreFieldTo2DField(store.get().activeField) ?? 'OVI']?.label ?? 'O VI',
     liveSync: true,
     pvSlitActive: false,
   };
@@ -587,6 +598,7 @@ export class StatusBar {
         this.actions.onExportMapPng?.();
         break;
       case 'toggle-spectra-frame': {
+        if (this.spectraState.frameReason) break;
         const nextFrame: SpectraFrameMode = this.spectraState.frameMode === 'rest' ? 'obs' : 'rest';
         tactileSound.playTab();
         if (this.actions.onToggleSpectraFrame) {
@@ -733,7 +745,7 @@ export class StatusBar {
           data-sb-cmd="toggle-pv-slit"
           aria-pressed="${String(this.map2DState.pvSlitActive)}"
           aria-label="Toggle Position-Velocity Slit"
-          data-tip-title="Toggle PV Slit Inspector"
+          data-tip-title="Toggle PV Slit Inspector"${ruleAttrs(this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
         >
           ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
           <span class="sb-btn-label">PV Slit</span>
@@ -743,7 +755,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-fits"
           aria-label="Export 2D Map as FITS"
-          data-tip-title="Export FITS"
+          data-tip-title="Export FITS"${ruleAttrs(this.map2DState.exportReason)}
         >
           ${renderSbFitsIcon()}
           <span class="sb-btn-label">FITS</span>
@@ -753,7 +765,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-map-png"
           aria-label="Export 2D Map as PNG"
-          data-tip-title="Export PNG"
+          data-tip-title="Export PNG"${ruleAttrs(this.map2DState.exportReason)}
         >
           ${renderSbPngIcon()}
           <span class="sb-btn-label">PNG</span>
@@ -764,7 +776,8 @@ export class StatusBar {
 
     if (ws === 'spectra') {
       const sc = state.spectraControls;
-      const lsfLabel = sc.uvLsf ? 'COS LSF' : `R ${Math.round(sc.rUV).toLocaleString()}`;
+      const lsfLabel = this.spectraState.lsfLabel ?? `R ${Math.round(sc.rUV).toLocaleString()}`;
+      const frameReason = this.spectraState.frameReason ?? null;
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
       this.leftCtxEl.innerHTML = `
@@ -790,7 +803,7 @@ export class StatusBar {
           data-sb-cmd="toggle-spectra-frame"
           aria-pressed="${String(isObs)}"
           aria-label="Toggle Rest or Observed Wavelength Frame"
-          data-tip-title="Switch Rest / Observed Frame"
+          data-tip-title="Switch Rest / Observed Frame"${ruleAttrs(frameReason)}
         >
           ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>

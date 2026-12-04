@@ -1123,6 +1123,7 @@ function bootstrap(): void {
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
+    onControlStatus: (status) => statusBarRef?.setSpectraState(status),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
@@ -1381,6 +1382,8 @@ function bootstrap(): void {
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
   });
   statusBarRef = statusBar;
+  const spectraStatus = spectra.getControlStatus();
+  if (spectraStatus) statusBar.setSpectraState(spectraStatus);
   viewport.onTelemetry(({ fps, renderer }) => {
     statusBar.setTelemetry({ fps, renderer });
   });

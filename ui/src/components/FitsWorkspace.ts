@@ -53,6 +53,16 @@ import {
   projectVolume2DOffThread,
 } from '../workers/volume2dProjectionClient';
 import { syncSwipePillIndicator } from '../lib/swipePill';
+import { gateControl } from '../lib/controlGate';
+import { FIELDS } from '../data/catalog';
+import {
+  axisPlaneLabel,
+  effectiveMaps2DMode,
+  map2DFieldReason,
+  maps2DControlRules,
+  rayLabels,
+  type ControlRules,
+} from '../lib/mapSpectraRules';
 import {
   fetchHostedGasCube,
   formatHostedImpactKpc,
@@ -90,6 +100,9 @@ export interface FitsWorkspaceStatusSnapshot {
   fieldLabel: string;
   liveSync: boolean;
   pvSlitActive: boolean;
+  /** Reasons from the 2D Maps rule table (null when the control applies). */
+  pvReason?: string | null;
+  exportReason?: string | null;
 }
 
 export interface FitsCanvasRect {
@@ -440,6 +453,16 @@ function ensureFitsWorkspaceStyles(): void {
     [data-theme='light'] .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
       background: #126e34;
     }
+    .cgs-fits-sync-pill.is-partial {
+      border-color: rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .cgs-fits-sync-pill.is-partial .cgs-fits-sync-dot {
+      background: #f59e0b;
+    }
+    [data-theme='light'] .cgs-fits-sync-pill.is-partial .cgs-fits-sync-dot {
+      background: #b45309;
+    }
     .cgs-fits-sync-pill.is-loading .cgs-fits-sync-dot {
       background: #38bdf8;
     }
@@ -736,7 +759,7 @@ export class FitsWorkspace {
   private loadedFits: ParsedSimpleFits2D | null = null;
   private currentMap: Map2DDescriptor | null = null;
   private referenceMap: Map2DDescriptor | null = null;
-  private fallbackBlinkRefMap: { key: string; map: Map2DDescriptor } | null = null;
+  private currentMapReal = false;
   private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
   private canvasEl!: HTMLCanvasElement;
@@ -923,11 +946,12 @@ export class FitsWorkspace {
             class="cgs-fits-select"
             data-slot="yt-mode-select"
             aria-label="2D yt projection or slice mode"
-            data-tooltip="Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, or 1-voxel SlicePlot"
+            data-tooltip="Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, 1-voxel SlicePlot, or Max-Intensity Projection"
           >
             <option value="column">Projection (Column)</option>
             <option value="density_weighted">Density-Weighted</option>
             <option value="slice">Slice (yt)</option>
+            <option value="max">Max (MIP)</option>
           </select>
           <span class="cgs-fits-slice-group" data-slot="slice-offset-group" hidden>
             <span class="cgs-fits-slice-label" data-slot="slice-offset-label">Slice 128/256</span>
@@ -1070,9 +1094,9 @@ export class FitsWorkspace {
 
     this.ytModeSelectEl.addEventListener('change', () => {
       const nextMode = this.ytModeSelectEl.value;
-      if (nextMode !== 'column' && nextMode !== 'density_weighted' && nextMode !== 'slice') return;
+      if (nextMode !== 'column' && nextMode !== 'density_weighted' && nextMode !== 'slice' && nextMode !== 'max') return;
       uisfx.play('select');
-      this.ytMode = nextMode;
+      this.ytMode = effectiveMaps2DMode(nextMode, this.fieldExtensive());
       this.ytModePinnedByUser = true;
       this.syncToolbarUi();
       const st = store.get();
@@ -1180,6 +1204,7 @@ export class FitsWorkspace {
 
   getStatusSnapshot(): FitsWorkspaceStatusSnapshot {
     const snap = this.syncCtrl.getSnapshot();
+    const rules = this.mapRules();
     const axis = snap.axis.toUpperCase() as 'XY' | 'XZ' | 'YZ';
     const fieldLabel = MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field;
     return {
@@ -1187,11 +1212,14 @@ export class FitsWorkspace {
       fieldLabel,
       liveSync: this.syncCtrl.isLiveSynced(),
       pvSlitActive: this.inspector.getTool() === 'slit',
+      pvReason: rules.pvSlit,
+      exportReason: rules.export,
     };
   }
 
   togglePvSlit(): void {
     const nextTool = this.inspector.getTool() === 'slit' ? 'cursor' : 'slit';
+    if (nextTool === 'slit' && this.mapRules().pvSlit) return;
     this.inspector.setTool(nextTool);
   }
 
@@ -1201,8 +1229,18 @@ export class FitsWorkspace {
 
   private syncToolbarUi(): void {
     const snap = this.syncCtrl.getSnapshot();
+    const obj = store.get().activeObject;
     const isSynced = this.syncCtrl.isLiveSynced();
-    this.syncBtnEl.classList.toggle('is-synced', isSynced);
+    const unsynced = isSynced ? snap.unsyncedStoreField : null;
+    this.syncBtnEl.classList.toggle('is-synced', isSynced && !unsynced);
+    this.syncBtnEl.classList.toggle('is-partial', Boolean(unsynced));
+    const unsyncedLabel = unsynced ? (FIELDS.find((f) => f.id === unsynced)?.label ?? unsynced) : '';
+    this.syncBtnEl.setAttribute(
+      'data-tooltip',
+      unsynced
+        ? `${unsyncedLabel} has no 2D map; showing ${MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field}`
+        : 'Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection.',
+    );
     this.syncBtnEl.classList.toggle('is-loading', this.loading);
     this.syncBtnEl.setAttribute('aria-pressed', String(isSynced));
     if (snap.loadedFitsPath) {
@@ -1223,24 +1261,68 @@ export class FitsWorkspace {
       btn.setAttribute('aria-checked', String(isSelected));
       btn.tabIndex = isSelected ? 0 : -1;
       if (isSelected) activeAxisBtn = btn;
+      const axisId = btn.dataset.axis;
+      if (axisId && isMap2DAxisId(axisId)) {
+        btn.setAttribute('data-tooltip', `Project 2D map onto the ${axisPlaneLabel(axisId, obj.scale)}`);
+      }
     });
     syncSwipePillIndicator(this.axisGroupEl, activeAxisBtn);
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
     }
+    const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const fieldReasons: string[] = [];
+    this.fieldSelectEl.querySelectorAll<HTMLOptionElement>('option').forEach((opt) => {
+      if (!isMap2DFieldId(opt.value)) return;
+      const reason = map2DFieldReason(map2DFieldToVolumeField(opt.value) !== null, isLocalSnapshot);
+      gateControl(opt, reason);
+      if (reason) fieldReasons.push(opt.textContent ?? opt.value);
+    });
+    // Disabled options never show a tooltip, so the select names them.
+    this.fieldSelectEl.setAttribute(
+      'data-tooltip',
+      fieldReasons.length > 0
+        ? `Select physical field or ion column density for 2D projection. ${fieldReasons.join(', ')}: needs a loaded snapshot`
+        : 'Select physical field or ion column density for 2D projection',
+    );
+    const rules = this.mapRules();
+    this.ytMode = effectiveMaps2DMode(this.ytMode, this.fieldExtensive());
     if (this.ytModeSelectEl) {
       if (this.ytModeSelectEl.value !== this.ytMode) {
         this.ytModeSelectEl.value = this.ytMode;
       }
-      this.ytModeSelectEl.disabled = snap.loadedFitsPath !== null;
+      gateControl(this.ytModeSelectEl, rules.mode);
+      gateControl(this.ytModeSelectEl.querySelector<HTMLElement>('option[value="column"]'), rules['mode:column']);
     }
     if (this.sliceOffsetGroupEl) {
-      const showSliceSlider =
-        this.ytMode === 'slice' && this.activeVolumeCube !== null && snap.loadedFitsPath === null;
-      this.sliceOffsetGroupEl.hidden = !showSliceSlider;
+      this.sliceOffsetGroupEl.hidden = !(this.ytMode === 'slice' && snap.loadedFitsPath === null);
+      gateControl(this.sliceOffsetSliderEl, rules.sliceDepth);
       this.updateSliceOffsetLabel();
     }
+    this.el.querySelectorAll<HTMLElement>('[data-action="export-fits"], [data-action="export-png"]').forEach((b) =>
+      gateControl(b, rules.export),
+    );
+    this.inspector.applyControlRules(rules);
     this.emitStatusChange();
+  }
+
+  private fieldExtensive(): boolean {
+    const meta = MAP_2D_FIELD_BY_ID[this.syncCtrl.getSnapshot().field] ?? MAP_2D_FIELD_BY_ID.nH;
+    return meta.extensive;
+  }
+
+  private mapRules(): ControlRules {
+    const snap = this.syncCtrl.getSnapshot();
+    const map = this.currentMap;
+    return maps2DControlRules({
+      hasRealMap: map !== null && snap.dataSource !== 'procedural-fallback',
+      loadedFits: snap.loadedFitsPath !== null,
+      pvSource: map?.pvSource ?? null,
+      pvNoneReason: map?.pvNoneReason ?? null,
+      fieldExtensive: this.fieldExtensive(),
+      hasVolumeCube: this.activeVolumeCube !== null,
+      hasReferenceMap: this.referenceMap !== null,
+    });
   }
 
   private updateSliceOffsetLabel(): void {
@@ -1310,7 +1392,7 @@ export class FitsWorkspace {
 
   private exportCanvasPng(): void {
     const desc = this.currentMap;
-    if (!desc) {
+    if (!desc || this.mapRules().export) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
       return;
     }
@@ -1596,6 +1678,7 @@ export class FitsWorkspace {
         pvSource: 'none',
         wcs: parsed.wcs,
       });
+      this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       this.redrawCanvas();
@@ -1763,7 +1846,9 @@ export class FitsWorkspace {
         ? `Slice k=${res.sliceIndex}`
         : this.ytMode === 'density_weighted'
           ? 'Density-Weighted'
-          : 'Column';
+          : this.ytMode === 'max'
+            ? 'Max'
+            : 'Column';
 
     this.activeVolumeCube = cube;
     this.activeWeightCube = weightCube;
@@ -1806,18 +1891,20 @@ export class FitsWorkspace {
     const axis = snap.axis;
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
 
-    if (!this.ytModePinnedByUser) {
-      const autoMode: Volume2DDisplayMode = meta.extensive ? 'column' : 'density_weighted';
-      if (this.ytMode !== autoMode) {
-        this.ytMode = autoMode;
-        this.syncToolbarUi();
-      }
+    // A pinned Column falls back to Density-Weighted for intensive fields (a LOS integral of T has no meaning).
+    const autoMode: Volume2DDisplayMode = this.ytModePinnedByUser
+      ? effectiveMaps2DMode(this.ytMode, meta.extensive)
+      : meta.extensive ? 'column' : 'density_weighted';
+    if (this.ytMode !== autoMode) {
+      this.ytMode = autoMode;
+      this.syncToolbarUi();
     }
 
     // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
     if (!this.currentMap) {
       this.syncCtrl.setDataSource('procedural-fallback');
       this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
+      this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       if (this.active) {
@@ -2005,26 +2092,17 @@ export class FitsWorkspace {
 
   private setActiveMap(next: Map2DDescriptor): void {
     this.noMapText = null;
-    if (this.currentMap && this.currentMap.label !== next.label) {
+    if (this.currentMap && this.currentMapReal && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }
     this.currentMap = next;
+    // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
+    this.currentMapReal = this.syncCtrl.getSnapshot().dataSource !== 'procedural-fallback';
   }
 
+  /** The previous real map; never a procedural stand-in (Blink must compare real data). */
   private getBlinkReferenceMap(): Map2DDescriptor | null {
-    if (this.referenceMap) return this.referenceMap;
-    if (!this.currentMap) return null;
-    const st = store.get();
-    const snap = this.syncCtrl.getSnapshot();
-    const altAxis: Map2DAxisId = snap.axis === 'xy' ? 'xz' : 'xy';
-    const key = `${st.activeObject.id}:${snap.field}:${altAxis}`;
-    if (!this.fallbackBlinkRefMap || this.fallbackBlinkRefMap.key !== key) {
-      this.fallbackBlinkRefMap = {
-        key,
-        map: buildHaloProjectionMap(st.activeObject, snap.field, altAxis),
-      };
-    }
-    return this.fallbackBlinkRefMap.map;
+    return this.referenceMap;
   }
 
   private getDisplayMap(): Map2DDescriptor | null {
@@ -2430,7 +2508,8 @@ export class FitsWorkspace {
 
     // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
-    const baseTag = foreshortened ? `Sightline b = ${bText} (b_proj = ${bProjText})` : `Sightline b = ${bText}`;
+    const tagName = rayLabels(store.get().activeObject.scale).mapTag;
+    const baseTag = foreshortened ? `${tagName} = ${bText} (b_proj = ${bProjText})` : `${tagName} = ${bText}`;
     const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     const textW = ctx.measureText(tag).width;
