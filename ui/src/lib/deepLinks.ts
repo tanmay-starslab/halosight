@@ -1,5 +1,5 @@
 /**
- * Pure URL deep-link parameter validation and formatting helpers for Cosmic Gas Studio.
+ * Pure URL deep-link parameter validation and formatting helpers for HaloSight.
  *
  * Covers the Wave 60C query contract (`?mode=&theme=&dataset=&layer=&palette=&lab=&preset=`)
  * shared across studio hydration and reproducible `.cgsproj.json` project bundles.
@@ -139,7 +139,7 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'morph-env': 'morph-env',
   morph: 'morph-env',
   'gaia-cmd': 'stellar-evo',
-  // All 30 Dual-Engine Toolkits (canonical IDs + deep-link aliases)
+  // All Dual-Engine Toolkits (canonical IDs + deep-link aliases)
   prospector: 'prospector',
   'prospector-toolkit': 'prospector',
   cloudy: 'cloudy',

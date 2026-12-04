@@ -2369,7 +2369,7 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
 pub fn format_lss_bao_csv(res: &LssBaoResult) -> String {
     let mut out = String::with_capacity(res.pk_spectrum.len() * 140 + 512);
     out.push_str(&format!(
-        "# Cosmic Gas Studio Wave 58A: LSS P(k), BAO & RSD Export\n\
+        "# HaloSight Wave 58A: LSS P(k), BAO & RSD Export\n\
          # preset={}, baryon_model={}, h={:.4}, omega_m={:.4}, omega_b={:.4}, sigma8={:.4}, n_s={:.4}, w0={:.3}, wa={:.3}, z={:.3}\n\
          # r_d_Mpc={:.3}, D_M/r_d={:.4}, D_H/r_d={:.4}, D_V/r_d={:.4}, fsigma8={:.4}, r_BAO_hMpc={:.2}, alpha_perp={:.4}, alpha_par={:.4}\n",
         res.preset_id,
@@ -2464,7 +2464,7 @@ pub fn format_lss_bao_apj_latex(res: &LssBaoResult) -> String {
         res.chi2_desi_bao, res.ndof_desi_bao, res.chi2_fsigma8, res.ndof_fsigma8
     ));
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with Cosmic Gas Studio Wave 58A pure-Rust LSS engine (Eisenstein \\& Hu 1998; Takahashi et al. 2012; Kaiser 1987; Tinker et al. 2008, 2010).}\n");
+    out.push_str("\\tablecomments{Computed with HaloSight Wave 58A pure-Rust LSS engine (Eisenstein \\& Hu 1998; Takahashi et al. 2012; Kaiser 1987; Tinker et al. 2008, 2010).}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

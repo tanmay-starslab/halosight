@@ -1,4 +1,4 @@
-//! Cosmic Gas Studio — Pure-Rust Astrophysical Core Engine (`cgs-core`).
+//! HaloSight — Pure-Rust Astrophysical Core Engine (`cgs-core`).
 //!
 //! Modules:
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
@@ -540,7 +540,7 @@ pub use ionization::{
     IonizationModelInfo, LineEmissivityEvaluation, ALL_ATOMIC_EMISSION_LINES,
     ALL_IONIZATION_MODELS, ALL_IONS, ATOMIC_ARCSEC2_PER_SR, ATOMIC_CM_PER_KPC,
     CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE, EXTERNAL_CLOUDY_BIN_MAGIC,
-    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT,
+    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C23_FG20,
     TABLE_SOURCE_EXTERNAL_C17_FG11, TABLE_SOURCE_EXTERNAL_C23_FG20, TABLE_SOURCE_EXTERNAL_RAW_U8,
 };
 pub use kinematics::{

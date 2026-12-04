@@ -928,4 +928,8 @@ pub fn mount_science_lab_routes(
             "/api/science/synthetic-ifu",
             post(synthetic_ifu_api::synthesize_handler),
         )
+        .route(
+            "/api/science/synthetic-ifu/fits",
+            post(synthetic_ifu_api::fits_handler),
+        )
 }

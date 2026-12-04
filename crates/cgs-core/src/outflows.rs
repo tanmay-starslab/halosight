@@ -2977,7 +2977,7 @@ pub fn analyze_outflows(
         bernoulli,
         dtb,
         benchmarks,
-        provenance: "Cosmic Gas Studio Wave 44B Multiphase Outflows Engine (CLOUDY c17.03 / Nelson+19 TNG50 / Kim+20 TIGRESS / Xu+22 CLASSY / Heckman+15)".to_string(),
+        provenance: "HaloSight Wave 44B Multiphase Outflows Engine (CLOUDY c17.03 / Nelson+19 TNG50 / Kim+20 TIGRESS / Xu+22 CLASSY / Heckman+15)".to_string(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         csv: String::new(),
         apj_latex: String::new(),
@@ -2990,7 +2990,7 @@ pub fn analyze_outflows(
 /// Export complete radial loading factors, Bernoulli escape fractions, and DTB spectrum as CSV.
 pub fn format_outflows_csv(res: &OutflowsAnalysisResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Cosmic Gas Studio - Multiphase Galactic Outflows & Down-the-Barrel Spectroscopy\n");
+    out.push_str("# HaloSight - Multiphase Galactic Outflows & Down-the-Barrel Spectroscopy\n");
     out.push_str(&format!("# source,{}\n", res.source_label.replace(',', ";")));
     out.push_str(&format!("# snapshot,{}\n", res.loading.snapshot_name.replace(',', ";")));
     out.push_str(&format!("# redshift,{:.4}\n", res.loading.redshift));
@@ -3450,6 +3450,7 @@ pub fn build_demo_outflow_snapshot(preset: OutflowDemoPreset, num_cells: usize) 
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: name.to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -3462,6 +3463,7 @@ pub fn build_demo_outflow_snapshot(preset: OutflowDemoPreset, num_cells: usize) 
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -3556,6 +3558,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Analytical Uniform Spherical Wind".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,
@@ -3568,6 +3571,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -3871,6 +3875,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "Analytical Uniform Foreground Slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,
@@ -3883,6 +3888,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

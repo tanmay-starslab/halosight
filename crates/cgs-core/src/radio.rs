@@ -1880,7 +1880,7 @@ pub fn compute_hi21cm_profile(
 /// Format an HI 21 cm global spectrum & BTFR summary as publication-ready CSV.
 pub fn format_hi21cm_csv(res: &Hi21cmProfileResult) -> String {
     let mut out = String::with_capacity(512 + res.vel_kms.len() * 48);
-    let _ = writeln!(out, "# Cosmic Gas Studio -- HI 21 cm Global Velocity Profile & BTFR");
+    let _ = writeln!(out, "# HaloSight -- HI 21 cm Global Velocity Profile & BTFR");
     let _ = writeln!(out, "# OBJECT: {}", res.snapshot_name);
     let _ = writeln!(
         out,
@@ -2226,6 +2226,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "uniform-mag-slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2238,6 +2239,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: x,
             y_kpc: y,
@@ -2493,6 +2495,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "analytic-hi-disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2505,6 +2508,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: x,
             y_kpc: y,

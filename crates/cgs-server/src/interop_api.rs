@@ -336,6 +336,9 @@ pub struct IfuLoadRequest {
     pub demo: Option<String>,
     #[serde(default)]
     pub sigma_clip: Option<f64>,
+    /// Synthesize an instrument cube (MUSE, KCWI, NIRSpec, XRISM) instead of loading a file.
+    #[serde(default)]
+    pub synthetic: Option<cgs_core::synthetic_ifu::SyntheticIfuRequest>,
 }
 
 #[derive(Debug, Serialize)]
@@ -357,8 +360,25 @@ pub async fn ifu_load_handler(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
     let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+    let synth_permit = if req.synthetic.is_some() {
+        match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Synthetic IFU concurrency semaphore closed" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<IfuLoadResponse, String> {
-        let cube = if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _synth_permit = synth_permit;
+        let cube = if let Some(synth) = req.synthetic.as_ref() {
+            cgs_core::synthetic_ifu::synthesize_ifu_viewer_cube(synth)?
+        } else if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canonical = validate_local_file_path(
                 raw_path,
                 ALLOWED_FITS_EXTS,
@@ -745,6 +765,7 @@ pub async fn volume_push_raw_handler(
 
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: name_clean.clone(),
                 format: SimFormat::NumpyNpz,
                 num_cells: total_voxels,
@@ -757,6 +778,7 @@ pub async fn volume_push_raw_handler(
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

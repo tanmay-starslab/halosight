@@ -1917,7 +1917,7 @@ fn deterministic_stratified_subsample(
     out
 }
 
-/// Real TNG50-1 Snap 99 subhalo anchors matched to Cosmic Gas Studio's 901-Object Atlas
+/// Real TNG50-1 Snap 99 subhalo anchors matched to HaloSight's 901-Object Atlas
 /// `(SubfindID, M_star [1e10 Msun], M_200c [1e12 Msun], SFR [Msun/yr])`.
 #[allow(clippy::approx_constant)]
 const TNG50_ATLAS_SEEDS: &[(i64, f64, f64, f64)] = &[

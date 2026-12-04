@@ -4668,7 +4668,7 @@ use std::io::Read;
         assert_eq!(catalog.models[0].id, "c17-fg11");
         assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
         assert_eq!(catalog.models[1].id, "c23-fg20");
-        assert_eq!(catalog.models[1].label, "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
 
         // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
         let resp_locus_c17 = app
@@ -4705,12 +4705,16 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(locus_c23["model"], "c23-fg20");
-        assert_eq!(locus_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        // Distinct CLOUDY c23.01 / FG20 table: the photoionized O VI peak moves with the UVB
+        // (z=0: -5.9 in c17.03 / FG11, -5.7 in c23.01 / FG20), while the CIE peak does not.
+        let pie_shift = locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+            - locus_c17["pie_peak_log_nh"].as_f64().unwrap();
         assert!(
-            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
-                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
-            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+            pie_shift.abs() > 0.1,
+            "Expected the c23-fg20 OVI PIE peak to differ from c17-fg11, got {pie_shift}"
         );
+        assert_eq!(locus_c23["cie_peak_log_t"], locus_c17["cie_peak_log_t"]);
 
         // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
         let resp_ratio_c23 = app
@@ -4729,7 +4733,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(ratio_c23["model"], "c23-fg20");
-        assert_eq!(ratio_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
         assert_eq!(ratio_c23["ion_num"], "OVI");
         assert_eq!(ratio_c23["ion_den"], "HI");
 
@@ -4805,7 +4809,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_c23["model"], "c23-fg20");
-        assert_eq!(json_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
 
         let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
         let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
@@ -4839,7 +4843,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
-        assert_eq!(json_alias["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
     }
 
     #[tokio::test]
@@ -5583,7 +5587,7 @@ use std::io::Read;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         }
 
-        // 3. Valid multi-wrap compound periodic raycast (1500 kpc across ~400 kpc box -> >= 3 wraps)
+        // 3. Valid compound raycast on a non-periodic snapshot (1500 kpc requested, ~400 kpc nominal box)
         let resp_ok = app
             .clone()
             .oneshot(post(
@@ -5605,7 +5609,11 @@ use std::io::Read;
             &resp_ok.into_body().collect().await.unwrap().to_bytes(),
         )
         .unwrap();
-        assert!(j["n_wraps"].as_u64().unwrap() >= 3);
+        // demo-cgm is a synthetic halo, not a periodic box: one chord through the data, never
+        // tiled across its nominal box_size_kpc (which counted the same halo once per wrap).
+        assert_eq!(j["periodic"], serde_json::json!(false));
+        assert_eq!(j["n_wraps"].as_u64().unwrap(), 1);
+        assert!(j["total_length_kpc"].as_f64().unwrap() < 1500.0);
         let total_l = j["total_length_kpc"].as_f64().unwrap();
         let covered_l = j["covered_length_kpc"].as_f64().unwrap();
         assert!((covered_l - total_l).abs() < 1e-9);
@@ -5617,6 +5625,36 @@ use std::io::Read;
         for pair in z_samples.windows(2) {
             assert!(pair[1].as_f64().unwrap() > pair[0].as_f64().unwrap());
         }
+        // z = 0.25..0.6 sits inside the CLOUDY table, so no redshift clamp is reported.
+        assert_eq!(j["provenance"]["lut_z_clamped"], false);
+        assert!(j["provenance"]["lut_clamped_fraction"].is_number());
+        // The demo snapshot has no header cosmology: Planck 2018 fallback, reported as used.
+        assert_eq!(j["cosmology"]["h0_kms_mpc"].as_f64(), Some(67.36));
+
+        // 3b. z_start = 3.5 lies past the table's z = 3: reported, not silently clamped.
+        let resp_hi = app
+            .clone()
+            .oneshot(post(
+                "/api/raycast/compound",
+                serde_json::json!({
+                    "origin_kpc": [15.0, -20.0, 5.0],
+                    "direction": [0.8, 0.3, 0.52],
+                    "total_length_kpc": 500.0,
+                    "z_start": 3.5
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::OK);
+        let jh: serde_json::Value =
+            serde_json::from_slice(&resp_hi.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jh["provenance"]["lut_z_clamped"], true);
+        assert!(jh["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "LutBoundaryClamped"));
 
         // 4. Verify ?format=cddf_csv on /api/survey/absorber-catalog
         let resp_cddf_csv = app
@@ -7435,35 +7473,78 @@ use std::io::Read;
     #[tokio::test]
     async fn test_compound_ray_cast_rejects_excessive_wrap_amplification() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-compound-wraps");
-        let app = build_router(state);
+        let app = build_router(state.clone());
+        let compound = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/raycast/compound")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
 
-        // Request total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
+        // Periodic 100 kpc box: total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        snap.meta.box_size_kpc = 100.0;
+        snap.meta.periodic = true;
+        state.set_loaded_snapshot_arc(Arc::new(LoadedSnapshot {
+            index: SpatialIndex::build(&snap),
+            snapshot: snap,
+            source: "test-periodic".to_string(),
+            version: 0,
+        }));
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/raycast/compound")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "object_id": "cgm-488530",
-                            "origin_kpc": [0.0, 0.0, 0.0],
-                            "direction": [1.0, 0.0, 0.0],
-                            "total_length_kpc": 500_000.0,
-                            "box_size": 100.0,
-                            "include_samples": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
+            .oneshot(compound(serde_json::json!({
+                "origin_kpc": [0.0, 0.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 500_000.0
+            })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // At high redshift (z_start = 20), horizon-truncated effective length (~55 Mpc) in a
-        // ~1 Mpc box is ~55 wraps (<= 256), even when requested total_length_kpc is 500,000 kpc.
+        // Object halos are not periodic: the same request is one bounded chord, never 5000 tiles.
+        let resp_obj = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "object_id": "cgm-488530",
+                "origin_kpc": [0.0, 0.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 500_000.0,
+                "box_size": 100.0
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_obj.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&resp_obj.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(j["periodic"], serde_json::json!(false));
+        assert_eq!(j["n_wraps"].as_u64().unwrap(), 1);
+        assert!(j["total_length_kpc"].as_f64().unwrap() < 10_000.0);
+
+        // A ray that misses the halo entirely: 200 with an empty, finite result (spectra included).
+        let resp_miss = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "object_id": "cgm-488530",
+                "origin_kpc": [0.0, 1.0e5, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 5_000.0,
+                "include_spectra": true
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_miss.status(), StatusCode::OK);
+        let jm: serde_json::Value =
+            serde_json::from_slice(&resp_miss.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jm["n_wraps"].as_u64().unwrap(), 0);
+        assert_eq!(jm["total_nh_cm2"].as_f64().unwrap(), 0.0);
+        assert!(jm["delta_x"].as_f64().unwrap().is_finite());
+
+        // At high redshift (z_start = 20) the horizon-truncated request still succeeds.
         let resp_hi_z = app
             .oneshot(
                 Request::builder()

@@ -3,7 +3,7 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
@@ -1508,8 +1508,9 @@ export class VoigtfitToolkitModal {
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     const lsfTag = line.used_cos_lsf ? 'COS LSF' : `R = ${Math.round(res.resolving_power)}`;
-    ctx.fillText(
-      `${line.label}  |  W_r = ${fmtFinite(line.ew_rest_ma, 1)} m\u00c5  |  \u03c7\u00b2_\u03bd = ${fmtFinite(line.reduced_chi2, 2)}  |  ${lsfTag}`,
+    drawMathText(
+      ctx,
+      `${line.label}  |  W_{r} = ${fmtFinite(line.ew_rest_ma, 1)} m\u00c5  |  \u03c7^{2}_{\u03bd} = ${fmtFinite(line.reduced_chi2, 2)}  |  ${lsfTag}`,
       padL,
       16,
     );

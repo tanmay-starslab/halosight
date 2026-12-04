@@ -30,9 +30,10 @@ fn repo_root() -> PathBuf {
 }
 
 /// Write the fixture, or return `None` (skip) when python3/h5py is unavailable.
-fn write_fixture(flavor: &str) -> Option<PathBuf> {
+/// `tag` keeps the file name unique per test, since tests run in parallel and delete their file.
+fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
     let out = std::env::temp_dir().join(format!(
-        "cgs_bridge_e2e_{}_{flavor}.hdf5",
+        "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
         std::process::id()
     ));
     let script = repo_root().join("scripts/tests/hdf5_fixture.py");
@@ -60,7 +61,7 @@ fn write_fixture(flavor: &str) -> Option<PathBuf> {
 }
 
 fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
-    let Some(path) = write_fixture(flavor) else {
+    let Some(path) = write_fixture(flavor, "units") else {
         return;
     };
     let result = load_hdf5_subvolume(&path, &SubvolumeFilter::default());
@@ -75,8 +76,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         snap.meta.format
     );
     assert!((snap.meta.redshift - 1.0).abs() < 1e-9);
+    // Header cosmology (fixture: HubbleParam 0.7, Omega0 0.3089, OmegaLambda 0.6911) must reach
+    // SnapshotMeta through the bridge's stats line, not fall back to Planck 2018.
+    let cosmo = snap.meta.cosmology.expect("comoving header cosmology lost in the bridge");
+    assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
-    let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;
@@ -149,4 +154,28 @@ fn hdf5_bridge_tng_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_fire_cutout_units_end_to_end() {
     check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
+}
+
+/// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
+/// coordinate used to make the bridge's argparse exit before reading any data.
+#[test]
+fn hdf5_bridge_negative_center_crop_end_to_end() {
+    let Some(path) = write_fixture("tng", "negative_center") else {
+        return;
+    };
+    // Cell 0 sits at 500 ckpc/h per axis; its periodic image one box (1000 ckpc/h) down is
+    // all-negative. A radius just above the 10 ckpc/h grid step keeps cell 0 and its 3 face
+    // neighbours; the next cells are sqrt(2) steps away.
+    let to_kpc = A / H;
+    let c = (500.0 - 1000.0) * to_kpc;
+    let filter = SubvolumeFilter {
+        center_kpc: Some([c, c, c]),
+        radius_kpc: Some(1.05 * 10.0 * to_kpc),
+        max_cells: None,
+    };
+    let result = load_hdf5_subvolume(&path, &filter);
+    let _ = std::fs::remove_file(&path);
+    let (snap, stats) = result.expect("bridge should accept a negative crop centre");
+    assert_eq!(snap.len(), 4);
+    assert_eq!(stats.cells_loaded, 4);
 }

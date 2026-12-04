@@ -992,25 +992,14 @@ function ensureAskDrawerStyles(): void {
       color: var(--text-primary);
     }
 
+    /* Plain subtitle text, not a count badge (owner rule: no count badges). */
     .ask-quota-pill {
-      display: inline-flex;
-      align-items: center;
-      padding: 1px 6px;
-      border-radius: 999px;
-      border: 1px solid var(--border-hairline);
-      background: color-mix(in srgb, var(--bg-surface-2) 68%, transparent);
       color: var(--text-secondary);
       font-size: 10.5px;
       font-weight: 500;
       font-variant-numeric: tabular-nums;
       line-height: 1.35;
       white-space: nowrap;
-    }
-
-    [data-theme='light'] .ask-quota-pill {
-      background: color-mix(in srgb, var(--bg-canvas) 65%, #ffffff);
-      border-color: var(--border-strong);
-      color: var(--text-secondary);
     }
 
     .ask-header-actions {

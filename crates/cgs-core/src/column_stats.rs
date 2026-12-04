@@ -14,7 +14,6 @@
 //! The absorption path per pixel is `dX = (H0 / c) (1 + z)^3 L`, with `L` the proper depth of
 //! the projection (Bahcall & Peebles 1969; dX/dz = (1+z)^2 H0 / H(z), and dz = (1+z) H dl / c).
 
-use crate::cosmo_evolution::COSMO_H0_KMS_MPC;
 use crate::ionization::IonId;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -42,6 +41,8 @@ pub struct ColumnStatsConfig {
     /// Proper line-of-sight depth of the projection [kpc] (sets `dX` per pixel).
     pub depth_kpc: f64,
     pub redshift: f64,
+    /// Hubble constant of the snapshot cosmology [km/s/Mpc] (sets `dX/dl`).
+    pub h0_kms_mpc: f64,
     /// `log10 N` thresholds for the covering fractions.
     pub thresholds: Vec<f64>,
     pub n_radial_bins: usize,
@@ -79,9 +80,9 @@ pub struct ColumnStats {
 }
 
 /// Absorption path length per proper kpc at `redshift`, `dX/dl = (H0 / c) (1 + z)^3`.
-pub fn absorption_path_per_kpc(redshift: f64) -> f64 {
+pub fn absorption_path_per_kpc(h0_kms_mpc: f64, redshift: f64) -> f64 {
     let a_inv = 1.0 + redshift.max(0.0);
-    COSMO_H0_KMS_MPC / C_KMS / KPC_PER_MPC * a_inv * a_inv * a_inv
+    h0_kms_mpc / C_KMS / KPC_PER_MPC * a_inv * a_inv * a_inv
 }
 
 /// Default `log10 N` thresholds: the COS-Halos covering-fraction limits for O VI
@@ -139,7 +140,7 @@ pub fn column_statistics(
     }
     let dx_per_pixel =
         if cfg.redshift.is_finite() && cfg.depth_kpc.is_finite() && cfg.depth_kpc > 0.0 {
-            let dx = absorption_path_per_kpc(cfg.redshift) * cfg.depth_kpc;
+            let dx = absorption_path_per_kpc(cfg.h0_kms_mpc, cfg.redshift) * cfg.depth_kpc;
             if dx.is_finite() { dx } else { 0.0 }
         } else {
             0.0
@@ -280,6 +281,7 @@ pub fn column_statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cosmo_evolution::COSMO_H0_KMS_MPC;
 
     fn cfg(thresholds: Vec<f64>) -> ColumnStatsConfig {
         ColumnStatsConfig {
@@ -287,6 +289,7 @@ mod tests {
             rvir_kpc: 100.0,
             depth_kpc: 200.0,
             redshift: 0.0,
+            h0_kms_mpc: COSMO_H0_KMS_MPC,
             thresholds,
             n_radial_bins: 10,
             r_max_rvir: 0.0,
@@ -296,10 +299,10 @@ mod tests {
     #[test]
     fn absorption_path_matches_h0_over_c() {
         // z = 0: dX/dl = H0 / c = 67.36 / 299792.458 Mpc^-1 (Planck 2018 H0).
-        let per_mpc = absorption_path_per_kpc(0.0) * 1000.0;
+        let per_mpc = absorption_path_per_kpc(COSMO_H0_KMS_MPC, 0.0) * 1000.0;
         assert!((per_mpc - 67.36 / 299_792.458).abs() < 1e-12);
         // (1 + z)^3 scaling for proper path length.
-        let ratio = absorption_path_per_kpc(1.0) / absorption_path_per_kpc(0.0);
+        let ratio = absorption_path_per_kpc(COSMO_H0_KMS_MPC, 1.0) / absorption_path_per_kpc(COSMO_H0_KMS_MPC, 0.0);
         assert!((ratio - 8.0).abs() < 1e-12);
     }
 
@@ -486,6 +489,7 @@ mod tests {
             rvir_kpc: 120.0,
             depth_kpc: 300.0,
             redshift: 0.35,
+            h0_kms_mpc: COSMO_H0_KMS_MPC,
             thresholds: vec![13.2, 14.0, 15.5],
             n_radial_bins: 12,
             r_max_rvir: 0.0,

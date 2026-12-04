@@ -168,6 +168,11 @@ pub struct SnapshotMeta {
     pub num_cells: usize,
     pub redshift: f64,
     pub box_size_kpc: f64,
+    /// True only for an uncropped, unrotated full simulation box with periodic boundaries,
+    /// so `box_size_kpc` is a true period. Crops, cutouts, NPZ loads and synthetic halos stay
+    /// false; compound light-rays never tile them.
+    #[serde(default)]
+    pub periodic: bool,
     pub center_kpc: [f64; 3],
     pub rvir_kpc: f64,
     pub eeos_reconstructed_cells: usize,
@@ -178,6 +183,17 @@ pub struct SnapshotMeta {
     pub yhat: [f64; 3],
     #[serde(default = "default_lhat")]
     pub lhat: [f64; 3],
+    /// Cosmology from the snapshot header; `None` when the source carries none (CGS1 files,
+    /// synthetic presets, non-cosmological runs). See [`SnapshotMeta::cosmology_or_planck18`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+}
+
+impl SnapshotMeta {
+    /// Header cosmology, else Planck 2018 (Planck Collaboration VI 2020, Table 2).
+    pub fn cosmology_or_planck18(&self) -> crate::cosmology::FlatLcdmCosmology {
+        self.cosmology.unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18)
+    }
 }
 
 /// Optional SoA `PartType4` stellar particle container with exact AB band luminosities [`L_AB0`]
@@ -781,6 +797,8 @@ impl GasSnapshot {
             }
         }
 
+        // Rescaled, rotated object halo: not a periodic domain whatever the source preset was.
+        snap.meta.periodic = false;
         if let Some(b) = box_size_kpc.filter(|b| b.is_finite() && *b > 0.0) {
             snap.meta.box_size_kpc = b;
             snap.meta.rvir_kpc *= spatial_scale;
@@ -1212,6 +1230,7 @@ impl GasSnapshot {
 
         let mut snap = Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name,
                 format: SimFormat::from_code_id(code_id),
                 num_cells,
@@ -1224,6 +1243,7 @@ impl GasSnapshot {
                 xhat,
                 yhat,
                 lhat,
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1481,6 +1501,7 @@ impl GasSnapshot {
 
         let mut snap = Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name,
                 format: SimFormat::NumpyNpz,
                 num_cells: n,
@@ -1493,6 +1514,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1784,6 +1806,7 @@ impl GasSnapshot {
 
         Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "demo-cgm (TNG50-like Milky Way Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -1796,6 +1819,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1913,6 +1937,7 @@ impl GasSnapshot {
 
         Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "demo-icm (TNG-Cluster Cool-Core Halo)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -1925,6 +1950,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -2030,6 +2056,7 @@ impl GasSnapshot {
 
         Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "demo-ism (1 kpc Multiphase Turbulent ISM)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2042,6 +2069,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -2148,6 +2176,7 @@ impl GasSnapshot {
 
         Self {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "demo-igm (25 Mpc Cosmic Web WHIM & Lya Forest)".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -2160,6 +2189,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

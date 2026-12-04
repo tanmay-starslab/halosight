@@ -544,6 +544,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     if h_raw is None:
         warnings.append("HubbleParam not found, assuming h = 0.6774")
     h = _attr_float(h_raw if h_raw is not None else 0.6774, 0.6774)
+    h_from_header = h_raw is not None and h > 0.0
     if h <= 0.0:
         h = 0.6774
     z = _attr_float(header.get("Redshift", cosmo.get("Redshift", 0.0)), 0.0)
@@ -579,7 +580,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
             )
 
     return {
-        "h": h, "z": z, "a": a, "comoving": comoving,
+        "h": h, "h_from_header": h_from_header, "z": z, "a": a, "comoving": comoving,
         "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
         "time": _attr_float(header.get("Time", 0.0), 0.0),
         "warnings": warnings,
@@ -829,6 +830,33 @@ def _parse_center(raw: Optional[str]) -> Optional[tuple[float, float, float]]:
     if len(parts) != 3:
         raise ValueError(f"--center requires 3 comma-separated floats (x,y,z), got: {raw}")
     return (float(parts[0]), float(parts[1]), float(parts[2]))
+
+
+def _attach_signed_lists(argv: list[str], options: tuple[str, ...]) -> list[str]:
+    """Rewrite `OPT -1,2,3` as `OPT=-1,2,3` for the given options (#1412).
+
+    argparse only takes a separate token starting with `-` as a value when it is a single plain
+    number (`-1`, `-0.5`), so a comma list with a negative first entry was read as an unknown flag.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return out + argv[i:]
+        nxt = argv[i + 1] if i + 1 < len(argv) else None
+        if tok in options and nxt is not None and nxt.startswith("-"):
+            try:
+                [float(p) for p in nxt.split(",")]
+            except ValueError:
+                pass  # not a number list (e.g. the next option): leave it to argparse
+            else:
+                out.append(f"{tok}={nxt}")
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
 
 
 def _parse_shards(raw: Optional[str]) -> Optional[set[int]]:
@@ -2166,6 +2194,10 @@ def load_parttype0_multifile(
         "strided_by_budget": bool(strided_by_budget),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
+        # Header cosmology for z(s), dX and the Hubble flow on the Rust side (CGS1 has no slot).
+        "hubble": float(h) if units_info["h_from_header"] else None,
+        "omega_m": None if omega_m is None else float(omega_m),
+        "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
     }
     return meta, arrays, stars, stats
@@ -2600,7 +2632,7 @@ def main() -> int:
         default=None,
         help="Optional Unix domain socket path for binary CGS1 v2 streaming",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(_attach_signed_lists(sys.argv[1:], ("--center", "--bbox")))
 
     if args.inspect_daemon:
         try:

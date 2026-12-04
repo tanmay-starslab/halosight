@@ -3544,6 +3544,7 @@ mod tests {
         let num_cells = x_kpc.len();
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-off-center-cgm-cloud".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -3556,6 +3557,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -3777,6 +3779,7 @@ mod tests {
         let n = x_kpc.len();
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-empty-skip".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3789,6 +3792,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -4335,6 +4339,7 @@ mod tests {
         let n = x_kpc.len();
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-wave88c-igm-multiscale".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -4347,6 +4352,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -4472,6 +4478,7 @@ mod tests {
         let n = x_kpc.len();
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-wave88c-offcenter-filament".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -4484,6 +4491,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -4727,6 +4735,7 @@ mod tests {
         let num_cells = x.len();
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "lagrangian-bias-test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -4739,6 +4748,7 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
             },
             x_kpc: x,
             y_kpc: y,

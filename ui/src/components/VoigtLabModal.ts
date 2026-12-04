@@ -1031,7 +1031,7 @@ export class VoigtLabModal {
     // The S/N control is per resolution element; the fit needs per-pixel errors.
     const dv = n > 1 ? Math.abs(vel[1] - vel[0]) : 0;
     const snr = snrPerPixel(Math.max(5, st.spectraControls.snr || 25), dv, r);
-    const err = flux.map((f) => Math.sqrt(Math.max(0.02, f) + 0.0225) / snr);
+    const err = flux.map((f) => Math.sqrt((Math.max(0.02, f) + 0.0225) / 1.0225) / snr);
     const z = st.activeObject.redshift || 0;
     const initComps =
       spec.components.length > 0

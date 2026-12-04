@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency TypeScript unit test runner for Cosmic Gas Studio (`ui/`).
+ * Zero-dependency TypeScript unit test runner for HaloSight (`ui/`).
  *
  * Uses Vite's already-installed `esbuild` to bundle every `src/**\/__tests__/*.test.ts`
  * file into Node-executable ESM inside a temporary directory and runs Node's

@@ -517,7 +517,7 @@ export class BayesianAbsorberModal {
             <div class="ba-title-group">
               <span class="ba-icon">${iconSvg('scatter', 14)}</span>
               <h2 class="ba-title">Bayesian Photoionization &amp; MCMC Absorber Lab</h2>
-              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (FG20 approx.)</span>
+              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (c23.01 / FG20)</span>
             </div>
             <div class="ba-header-actions">
               <button type="button" class="ba-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
@@ -538,8 +538,8 @@ export class BayesianAbsorberModal {
               <div class="ba-section-head">
                 <span class="ba-section-title">Multi-Ion Constraints (Censored)</span>
                 <div style="display:flex;gap:5px;">
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="import-sightline">Active Sightline</button>
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="add-ion">+ Ion</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="import-sightline">Active Sightline</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="add-ion">+ Ion</button>
                 </div>
               </div>
               <table class="ba-obs-table">
@@ -564,7 +564,7 @@ export class BayesianAbsorberModal {
                 <div class="ba-field">
                   <label for="ba-cloudy-model">CLOUDY UVB Grid</label>
                   <select id="ba-cloudy-model" class="ba-select" data-input="cloudy-model">
-                    <option value="c23-fg20">FG20 approx. (c17.03 + offsets)</option>
+                    <option value="c23-fg20">c23.01 / FG20</option>
                     <option value="c17-fg11">c17.03 / FG11</option>
                   </select>
                 </div>
@@ -717,7 +717,7 @@ export class BayesianAbsorberModal {
                 <div class="ba-latex-box">
                   <div class="ba-section-head">
                     <span class="ba-section-title">ApJ LaTeX Posterior Table</span>
-                    <button type="button" class="ba-btn" style="height:22px;padding:0 8px;font-size:10.5px;" data-action="copy-latex">Copy LaTeX</button>
+                    <button type="button" class="ba-btn" style="height:24px;padding:0 8px;font-size:10.5px;" data-action="copy-latex">Copy LaTeX</button>
                   </div>
                   <pre class="ba-latex-pre" data-slot="latex-pre">% Run MCMC inference to populate ApJ deluxetable*</pre>
                 </div>

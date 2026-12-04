@@ -2716,6 +2716,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "TNG50-like Spiral + Seyfert AGN (Demo)".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -2728,6 +2729,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,

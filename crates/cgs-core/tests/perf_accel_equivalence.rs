@@ -117,6 +117,7 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "perf_accel_halo".to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -129,6 +130,7 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,

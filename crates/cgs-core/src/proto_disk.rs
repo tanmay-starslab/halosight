@@ -1,7 +1,7 @@
 //! Wave 57A — Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS Planet-Gap Kinematics Studio
 //! (Issue #240 — `0.1–300 AU` Scale).
 //!
-//! 100% pure Rust (zero external physics/runtime dependencies), extending Cosmic Gas Studio's
+//! 100% pure Rust (zero external physics/runtime dependencies), extending HaloSight's
 //! cosmic scale ladder down to `0.1–300 AU` protoplanetary disks directly below STARFORGE GMCs:
 //! 1. **Irradiated Flared Disk Structure & Hydrostatic Equilibrium (`0.1–300 AU`)**:
 //!    - Lynden-Bell & Pringle (1974) self-similar tapered surface density
@@ -2019,7 +2019,7 @@ pub fn format_proto_disk_csv(res: &ProtoDiskResult) -> String {
     let mut out = String::with_capacity(8192);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio Wave 57A Protoplanetary Disk Export | Preset: {} | Band: {}",
+        "# HaloSight Wave 57A Protoplanetary Disk Export | Preset: {} | Band: {}",
         res.preset_name, res.band_label
     );
     let _ = writeln!(
@@ -2096,7 +2096,7 @@ pub fn format_proto_disk_apj_latex(res: &ProtoDiskResult) -> String {
     out.push_str("\\enddata\n");
     let _ = writeln!(
         out,
-        "\\tablecomments{{Synthesized in Cosmic Gas Studio ({}; $M_\\star={:.2}\\,M_\\odot$, $L_\\star={:.2}\\,L_\\odot$, $M_{{\\rm disk}}={:.3}\\,M_\\odot$, $\\alpha={:.1e}$, $i={:.1}^\\circ$, $F_\\nu={:.1}$\\,mJy, $Q_{{\\rm min}}={:.2}$).}}",
+        "\\tablecomments{{Synthesized in HaloSight ({}; $M_\\star={:.2}\\,M_\\odot$, $L_\\star={:.2}\\,L_\\odot$, $M_{{\\rm disk}}={:.3}\\,M_\\odot$, $\\alpha={:.1e}$, $i={:.1}^\\circ$, $F_\\nu={:.1}$\\,mJy, $Q_{{\\rm min}}={:.2}$).}}",
         res.band_label, res.m_star_msun, res.l_star_lsun, res.m_disk_msun, res.alpha_visc, res.inclination_deg, res.total_flux_mjy, res.q_toomre_min
     );
     out.push_str("\\end{deluxetable*}\n");

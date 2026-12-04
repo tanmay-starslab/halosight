@@ -2,8 +2,8 @@
 //! Absorber Inference Engine (`bayesian_absorber.rs`).
 //!
 //! Pure-Rust, zero-C-dependency, `rayon`-parallelized Bayesian inverse-modeling engine
-//! operating directly on Cosmic Gas Studio's embedded 4D CLOUDY `c17.03 / FG11` and
-//! approximate FG20 ionization grids (`crate::ionization`).
+//! operating directly on HaloSight's embedded 4D CLOUDY `c17.03 / FG11` and
+//! `c23.01 / FG20` ionization grids (`crate::ionization`).
 //!
 //! Implements:
 //! 1. **Censored Observational Log-Likelihood** (Fumagalli, O'Meara & Prochaska 2016,
@@ -17,7 +17,7 @@
 //! 3. **Skilling (2004) Nested Sampling** computing marginal likelihood
 //!    $\ln \mathcal{Z} \pm \sigma_{\ln \mathcal{Z}}$, Kullback-Leibler information $H$,
 //!    and Jeffreys-scale Bayes factors $\Delta \ln \mathcal{Z}$ comparing:
-//!    - Single-Phase PIE (`CLOUDY c17.03 / FG11` vs approximate FG20),
+//!    - Single-Phase PIE (`CLOUDY c17.03 / FG11` vs `c23.01 / FG20`),
 //!    - Two-Phase Multiphase (Cool PIE + Warm CIE/PIE in thermal pressure balance),
 //!    - Pure Collisional Ionization Equilibrium (CIE).
 //! 4. **Derived Physical Posteriors & Corner-Plot Statistics**: ionization parameter
@@ -734,15 +734,16 @@ fn ln_add(a: f64, b: f64) -> f64 {
 // ============================================================================
 
 /// Hydrogen-ionizing photon flux $\log_{10}(\Phi_{\rm H} / [\mathrm{cm}^{-2}\,\mathrm{s}^{-1}])$
-/// as a function of redshift $z$ for FG11 (`c17-fg11`) and FG20 (`c23-fg20`), calibrated to
-/// match the `-0.18 dex` $z = 0$ $\log U$ shift in `ionization.rs`.
+/// as a function of redshift $z$ for FG11 (`c17-fg11`) and FG20 (`c23-fg20`).
+/// shortcut: PHI_FG20 was set from the retired c17.03 offset model, not integrated from
+/// `fg20_spec_nu.dat` that built the c23.01 table; re-derive both rows from the UVB files (#1418).
 #[inline]
 pub fn log10_uvb_phi_h(redshift: f64, model: IonizationModel) -> f64 {
     let z = redshift.clamp(0.0, 3.0);
     const Z_NODES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 3.0];
     // Faucher-Giguere (2011) ionizing photon flux [cm^-2 s^-1] across z in [0, 3]
     const PHI_FG11: [f64; 5] = [4.65, 5.20, 5.65, 6.08, 5.96];
-    // Faucher-Giguere (2020) shift matching ionization.rs DU_BASE = [-0.18, -0.14, -0.10, -0.05, -0.04]
+    // Faucher-Giguere (2020): FG11 minus the retired c17.03 offsets [-0.18, -0.14, -0.10, -0.05, -0.04]
     const PHI_FG20: [f64; 5] = [4.47, 5.06, 5.55, 6.03, 5.92];
     let table = match model {
         IonizationModel::Cloudy17Fg11 => &PHI_FG11,
@@ -2734,8 +2735,8 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
 
 /// Run full 4-model Skilling (2004) Nested Sampling comparison across:
 /// 1. Single-Phase PIE (`CLOUDY c17.03 / FG11`),
-/// 2. Single-Phase PIE (approximate FG20),
-/// 3. Two-Phase Multiphase (`Cool PIE + Warm CIE/PIE`, approximate FG20),
+/// 2. Single-Phase PIE (`CLOUDY c23.01 / FG20`),
+/// 3. Two-Phase Multiphase (`Cool PIE + Warm CIE/PIE`, `CLOUDY c23.01 / FG20`),
 /// 4. Pure Collisional Ionization Equilibrium (`CIE`).
 pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelComparisonResult, String> {
     let t0 = std::time::Instant::now();
@@ -2777,7 +2778,7 @@ pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelCompari
         ),
         (
             "pie_c23_fg20",
-            "Single-Phase PIE (FG20 approx.)",
+            "Single-Phase PIE (c23.01 / FG20)",
             IonizationModel::Cloudy23Fg20,
             AbsorberModelKind::SinglePhasePie,
             req.seed ^ 0x2020_2020,
@@ -3261,7 +3262,7 @@ pub fn builtin_absorber_presets() -> Vec<AbsorberPreset> {
 /// Format publication-ready ApJ `deluxetable*` LaTeX summary of Bayesian absorber inference.
 pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str("% Cosmic Gas Studio — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
+    out.push_str("% HaloSight — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
     out.push_str("\\begin{deluxetable*}{lccccc}\n");
     let _ = writeln!(
         out,
@@ -3345,7 +3346,7 @@ pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(est_cap);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
+        "# HaloSight Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
         res.system_name,
         res.redshift,
         res.model_label,
@@ -4202,7 +4203,7 @@ mod tests {
             assert!(pair.level_68 >= pair.level_95 && pair.level_95 > 0.0);
         }
         let csv = format_bayesian_csv(&res);
-        assert!(csv.contains("# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference"));
+        assert!(csv.contains("# HaloSight Wave 43B Bayesian Absorber Inference"));
         assert_eq!(
             csv.lines().filter(|l| !l.starts_with('#')).count(),
             1 + res.scatter_samples.len()

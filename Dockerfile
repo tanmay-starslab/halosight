@@ -1,13 +1,13 @@
 # HaloSight — Production Multi-Stage Container Image
 # Stages:
-#   1. ui-builder   — Node 20 Vite + TypeScript production bundle (ui/dist)
+#   1. ui-builder   — Node 22 Vite + TypeScript production bundle (ui/dist)
 #   2. rust-builder — Rust release build of cgs-server and cgs CLI
 #   3. runtime      — Minimal Debian Bookworm slim runtime (non-root user)
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build the WebGL2 / TypeScript UI bundle
 # ---------------------------------------------------------------------------
-FROM node:20-bookworm-slim AS ui-builder
+FROM node:22-bookworm-slim AS ui-builder
 
 WORKDIR /build/ui
 

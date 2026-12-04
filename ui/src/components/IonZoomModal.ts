@@ -1021,11 +1021,11 @@ function ensureZoomStyles(): void {
       flex-wrap: wrap;
     }
     .ion-zoom-toggles .segmented {
-      height: 26px;
+      height: 30px;
       padding: 2px;
     }
     .ion-zoom-toggles .segmented-btn {
-      height: 20px;
+      height: 24px;
       padding: 0 9px;
       font-size: 11.5px;
       line-height: 1;
@@ -1257,8 +1257,8 @@ function ensureZoomStyles(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 22px;
-      height: 22px;
+      width: 24px;
+      height: 24px;
       padding: 0;
       border: none;
       background: transparent;
@@ -1373,7 +1373,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-caliper-btn {
-      height: 21px;
+      height: 24px;
       padding: 0 8px;
       font-size: 10.5px;
       font-weight: 600;
@@ -1449,7 +1449,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-continuum-deg-btn {
       min-width: 22px;
-      height: 20px;
+      height: 24px;
       padding: 0 5px;
       border: none;
       border-radius: 4px;
@@ -1687,7 +1687,7 @@ function ensureZoomStyles(): void {
       min-width: 0;
     }
     .ion-zoom-thermal-latex-btn {
-      height: 22px;
+      height: 24px;
       padding: 0 8px;
       font-size: 10.5px;
       font-weight: 600;
@@ -5931,8 +5931,9 @@ export class IonZoomModal {
       ctx.font = `500 11.5px ${UI_MONO}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
-      ctx.fillText(
-        `Matched = ${this.thermalMatches.length}   m_light = ${m1.toFixed(3)} amu   m_heavy = ${m2.toFixed(3)} amu`,
+      drawMathText(
+        ctx,
+        `Matched = ${this.thermalMatches.length}   m_{light} = ${m1.toFixed(3)} amu   m_{heavy} = ${m2.toFixed(3)} amu`,
         plotX,
         h - 11,
       );

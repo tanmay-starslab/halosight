@@ -241,7 +241,7 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
         lodRect,
         loadingRect,
         computeRect('.cgs-hf-card', hfCardRule, vw, vh, 268, 160),
-        computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 92),
+        computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 108),
         computeRect('#v3d-superres-badge', superresRule, vw, vh, 190, 26),
       ];
 
@@ -379,7 +379,7 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
       const haloHudRect = computeRect('.v3d-halo-hud', haloHudRule, vw, vh, 316, 216);
       const backCosmicRect = computeRect('.v3d-back-cosmic', backCosmicRule, vw, vh, 196, 32);
       const pvRect = computeRect('#v3d-stage .v3d-pv', pvRule, vw, vh, 92, 28);
-      const legRect = computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 92);
+      const legRect = computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 108);
       const rsTop = parsePx(rsRootRule.top) ?? 48;
       const rsRight = parsePx(rsRootRule.right) ?? 12;
       const rsToggleH = parsePx(rsToggleRule.height) ?? 32;
@@ -539,7 +539,7 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
       [900, 600],
       [720, 900],
     ] as const) {
-      const legRect = computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 125);
+      const legRect = computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 141);
       const superresRect = computeRect('#v3d-superres-badge', superresRule, vw, vh, 280, 26);
       const scaleRect = computeRect('#v3d-stage .v3d-scale', scaleRule, vw, vh, 96, 30);
       assertZeroPairwiseOverlap([scaleRect, superresRect, legRect], `A64-04 >=720px ${vw}x${vh}`);

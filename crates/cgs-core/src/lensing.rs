@@ -2107,7 +2107,7 @@ pub fn format_delta_sigma_csv(
     let mut out = String::with_capacity(512 + bins.len() * 96);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio -- Gravitational Lensing Weak-Lensing Profile (Planck 2018)"
+        "# HaloSight -- Gravitational Lensing Weak-Lensing Profile (Planck 2018)"
     );
     let _ = writeln!(
         out,
@@ -2428,6 +2428,7 @@ mod tests {
 
             GasSnapshot {
                 meta: SnapshotMeta {
+                    periodic: false,
                     name: "lensing-shift-test".to_string(),
                     format: SimFormat::Synthetic,
                     num_cells: n_gas,
@@ -2440,6 +2441,7 @@ mod tests {
                     xhat: [1.0, 0.0, 0.0],
                     yhat: [0.0, 1.0, 0.0],
                     lhat: [0.0, 0.0, 1.0],
+                    cosmology: None,
                 },
                 x_kpc: gas_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
                 y_kpc: gas_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),

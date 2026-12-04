@@ -242,7 +242,7 @@ fn default_app_version() -> String {
 }
 
 fn default_title() -> String {
-    "Untitled Cosmic Gas Studio Project".to_string()
+    "Untitled HaloSight Project".to_string()
 }
 
 fn default_created_utc() -> String {
@@ -948,7 +948,7 @@ pub fn build_reproducibility_card(
     };
 
     let methods_text = format!(
-        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with Cosmic Gas Studio v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}. Simulation and benchmark data follow {}.{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
+        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}. Simulation and benchmark data follow {}.{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
         normalized.title,
         normalized.app_version,
         normalized.schema_version,
@@ -1009,11 +1009,11 @@ pub fn build_reproducibility_card(
     };
 
     let markdown = format!(
-        "# Cosmic Gas Studio Reproducibility Card\n\n\
+        "# HaloSight Reproducibility Card\n\n\
          - **Project Title:** {title}\n\
          - **Author:** {author}\n\
          - **Created (UTC):** {created}\n\
-         - **Schema / App Version:** v{schema} / Cosmic Gas Studio v{app}\n\
+         - **Schema / App Version:** v{schema} / HaloSight v{app}\n\
          - **Integrity Fingerprint (SHA-256):** `{fp}`\n\
          - **Short Checksum (FNV-1a 64-bit):** `{fnv}`\n\
          - **Dataset:** `{ds_id}` ({sim}, {halo}, `z = {z:.3}`)\n\
@@ -1086,7 +1086,7 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     };
 
     let norm_title = if bundle.title.trim().is_empty() {
-        warnings.push("Empty project title; defaulted to 'Untitled Cosmic Gas Studio Project'.".to_string());
+        warnings.push("Empty project title; defaulted to 'Untitled HaloSight Project'.".to_string());
         default_title()
     } else {
         bundle.title.trim().chars().take(160).collect()
@@ -1387,7 +1387,7 @@ fn stamp_template_bundle(mut bundle: CgsProjectBundle) -> CgsProjectBundle {
     report.normalized
 }
 
-/// Return the 5 curated reproducible Starter Project Templates spanning Cosmic Gas Studio's
+/// Return the 5 curated reproducible Starter Project Templates spanning HaloSight's
 /// full 16-order-of-magnitude astrophysical scale ladder.
 pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
     static CACHED_TEMPLATES: OnceLock<Vec<ProjectTemplateEntry>> = OnceLock::new();
@@ -1408,7 +1408,7 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "TNG50-1 Milky Way CGM QSO Sightline".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Fiducial COS-Halos / TNG50-1 comparison sightline at b = 50 kpc tracing multiphase warm-hot O VI and cool Mg II / H I gas.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1449,7 +1449,7 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "FIRE-2 m12i Multiphase Outflows & Adaptive SVO LOD".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Supernova-driven galactic fountain and hot wind entrainment in FIRE-2 m12i with Adaptive Spatial LOD (SVO) refinement enabled.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1493,7 +1493,7 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "STARFORGE Sub-pc Protostellar Jets & Dust Polarization".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "M2e4 turbulent giant molecular cloud benchmark comparing Chabrier/Kroupa IMF assembly, column-density N-PDF, and ALMA/Planck magnetic drapery.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1537,7 +1537,7 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "JWST NIRSpec PRISM WASP-39b CO2 + SO2 Atmospheric Retrieval".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "1D Guillot radiative-convective T(P) profile and molecular transit depth breakdown calibrated to JWST ERS NIRSpec PRISM observations of WASP-39b.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1581,7 +1581,7 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "DESI Y1 BAO / RSD & JWST Cosmic Dawn Reionization".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Joint cosmology and reionization workspace linking TNG100 intergalactic cosmic-web filaments with JWST z = 6 to 14 UVLF and DESI Y1 BAO sound-horizon constraints.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1792,7 +1792,7 @@ mod tests {
     #[test]
     fn test_reproducibility_citation_and_markdown_generation() {
         let templates = builtin_project_templates();
-        // Verify each suite produces its specific release-paper citation + Cosmic Gas Studio software citation
+        // Verify each suite produces its specific release-paper citation + HaloSight software citation
         let expected_cite_keys = [
             ("cgm_tng50_qso", "Nelson2019_TNG50"),
             ("fire2_outflows_m12i", "Hopkins2018_FIRE2"),
@@ -1814,8 +1814,8 @@ mod tests {
                 .bibtex
                 .contains("https://github.com/tanmay-starslab/halosight"));
             assert!(rep.reproducibility.bibtex.contains(exp_key));
-            assert!(rep.reproducibility.methods_text.contains("Cosmic Gas Studio"));
-            assert!(rep.reproducibility.markdown.contains("# Cosmic Gas Studio Reproducibility Card"));
+            assert!(rep.reproducibility.methods_text.contains("HaloSight"));
+            assert!(rep.reproducibility.markdown.contains("# HaloSight Reproducibility Card"));
             assert!(rep.reproducibility.markdown.contains(&rep.computed_fingerprint));
         }
     }
