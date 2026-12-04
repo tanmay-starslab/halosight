@@ -7515,10 +7515,21 @@ use std::io::Read;
                 .unwrap()
         };
 
-        // Periodic 100 kpc box: total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
-        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
-        snap.meta.box_size_kpc = 100.0;
-        snap.meta.periodic = true;
+        // Periodic 100 kpc box: total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request.
+        // The preset is folded into [0, 100)^3 so it is a genuine periodic box (verified_periodic_box).
+        let periodic_demo = |l: f32| {
+            let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+            for v in snap.x_kpc.iter_mut().chain(snap.y_kpc.iter_mut()).chain(snap.z_kpc.iter_mut()) {
+                *v = v.rem_euclid(l).min(l * (1.0 - f32::EPSILON));
+            }
+            for h in snap.hsml_kpc.iter_mut() {
+                *h = h.min(0.01 * l);
+            }
+            snap.meta.box_size_kpc = l as f64;
+            snap.meta.periodic = true;
+            snap
+        };
+        let snap = periodic_demo(100.0);
         state.set_loaded_snapshot_arc(Arc::new(LoadedSnapshot {
             index: SpatialIndex::build(&snap),
             snapshot: snap,
@@ -7535,6 +7546,43 @@ use std::io::Read;
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Inside the wrap limit the ray is tiled and reports it.
+        let resp_ok = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "origin_kpc": [10.0, 20.0, 30.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 1_000.0
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let jok: serde_json::Value =
+            serde_json::from_slice(&resp_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jok["periodic"], serde_json::json!(true));
+        assert!(jok["n_wraps"].as_u64().unwrap() >= 10);
+        assert_eq!(jok["truncated"], serde_json::json!(false));
+
+        // A periodic ray whose z(s) would pass z = 20 is refused, not run toward the horizon.
+        let resp_hi = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "origin_kpc": [10.0, 20.0, 30.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 25_000.0,
+                "z_start": 19.9
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::BAD_REQUEST);
+        let body_hi = resp_hi.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body_hi).contains("past z = 20"),
+            "z bound must be the reason: {}",
+            String::from_utf8_lossy(&body_hi)
+        );
 
         // Object halos are not periodic: the same request is one bounded chord, never 5000 tiles.
         let resp_obj = app
