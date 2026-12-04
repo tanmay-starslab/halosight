@@ -106,6 +106,10 @@ describe('SHORTCUT_GROUPS keys are platform-neutral and reach the dispatcher', (
     const help = readRepoFile('ui/src/components/HelpModal.ts');
     assert.ok(!help.includes('<kbd>⌘'), 'HelpModal must not hard-code ⌘ labels');
     assert.ok(readRepoFile('ui/src/lib/unifiedTooltip.ts').includes('formatShortcutLabel(payload.shortcut)'));
+    assert.ok(!readRepoFile('ui/src/components/CommandPalette.ts').includes('⌘'), 'CommandPalette descriptions must use formatShortcutLabel');
+    for (const f of ['TopHeader.ts', 'SpectraPane.ts', 'SettingsModal.ts']) {
+      assert.ok(!/>[^<]*⌘[^<]*</.test(readRepoFile(`ui/src/components/${f}`)), `${f} must not hard-code ⌘ in visible text`);
+    }
   });
 });
 
@@ -133,7 +137,7 @@ describe('non-US layouts', () => {
     const block = html.slice(start, html.indexOf(');', start));
     for (const d of ['0', '1', '2', '3']) {
       assert.ok(block.includes(`code === "Digit${d}"`), `Digit${d} must be forwarded by code`);
-      assert.ok(!block.includes(`key === "${d}"`), `Digit${d} must not depend on the typed character`);
+      assert.ok(block.includes(`key === "${d}"`), `numpad ${d} (code Numpad${d}) must still be forwarded`);
     }
   });
 

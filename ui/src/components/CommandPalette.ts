@@ -28,6 +28,7 @@ import {
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 interface PaletteItem {
   group: string;
@@ -567,7 +568,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Studio Settings & Preferences…',
-      '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
+      `${formatShortcutLabel('Mod+,')} — Tooltips on/off, hover delay, typography, accessibility, audio & API status`,
       'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
       30,
       () => this.extraActions.onOpenSettings?.(),
@@ -1057,7 +1058,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Live Python & Jupyter Console Drawer',
-      '⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      `${formatShortcutLabel('Mod+Shift+J')} — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets`,
       'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
       31,
       () => this.extraActions.onToggleNotebookConsole?.(),
@@ -1111,7 +1112,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Labs & Tools Hub',
-      'Browse all science, spectroscopy, astrophysics, data, and compute labs (⌘⇧L)',
+      `Browse all science, spectroscopy, astrophysics, data, and compute labs (${formatShortcutLabel('Mod+Shift+L')})`,
       'labs hub all labs tools window browser launcher catalog',
       38,
       () => this.extraActions.onOpenLabsHub?.(),
@@ -1736,7 +1737,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Open Smart Sightline Finder',
-      '⌘J / Ctrl+J — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk',
+      `${formatShortcutLabel('Mod+J')} — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk`,
       'smart sightline finder filter query dla lls strong ovi multiphase outflow disk azimuth impact ray step cmd+j ctrl+j',
       29,
       () => this.extraActions.onToggleSightlineFinder?.(),
@@ -1964,7 +1965,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Undo Navigation / View',
-      '⌘Z / Ctrl+Z — Step back across object, sightline, scale, and tab changes',
+      `${formatShortcutLabel('Mod+Z')} — Step back across object, sightline, scale, and tab changes`,
       'undo history back cmd+z ctrl+z revert previous view',
       27,
       () => this.extraActions.onUndo?.(),
@@ -1973,7 +1974,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Redo Navigation / View',
-      '⇧⌘Z / Ctrl+Y — Re-apply undone object, sightline, scale, or tab change',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Re-apply undone object, sightline, scale, or tab change`,
       'redo history forward shift+cmd+z ctrl+y',
       26,
       () => this.extraActions.onRedo?.(),
@@ -2031,7 +2032,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Export Publication Figure / Session',
-      '⌘⇧E / ⌘S — 2×/3× PNG Composite & .cgs-session.json',
+      `${formatShortcutLabel('Mod+Shift+E')} / ${formatShortcutLabel('Mod+S')} — 2×/3× PNG Composite & .cgs-session.json`,
       'export publication figure png journal paper save load session json',
       27,
       () => this.extraActions.onOpenExport?.(),
@@ -2162,7 +2163,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Atlas Sidebar',
-      '⌘B / \\ — Show or collapse the object sidebar',
+      `${formatShortcutLabel('Mod+B')} / \\ — Show or collapse the object sidebar`,
       'toggle atlas sidebar rail collapse hide show panel',
       22,
       () => {

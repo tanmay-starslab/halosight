@@ -216,7 +216,7 @@ describe('w69c: Keybinding documentation alignment, modal key guards & 3D iframe
 
     const paletteSrc = readRepoFile('ui/src/components/CommandPalette.ts');
     assert.ok(!paletteSrc.includes("'⇧⌘J / Ctrl+` — Interactive local Python REPL"));
-    assert.ok(paletteSrc.includes("'⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL"));
+    assert.ok(paletteSrc.includes("`${formatShortcutLabel('Mod+Shift+J')} — Interactive local Python REPL"));
 
     const navGroup = SHORTCUT_GROUPS.find((g) => g.id === 'navigation');
     const sightlineItem = navGroup?.items.find((i) => i.description === 'Prev / Next Sightline');

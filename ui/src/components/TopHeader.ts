@@ -1430,7 +1430,7 @@ export class TopHeader {
         }
       </span>
       ${SEARCH_PALETTE_ICON_SVG}
-      <kbd class="kbd crumb-kbd">⌘K</kbd>
+      <kbd class="kbd crumb-kbd">${formatShortcutLabel('Mod+K')}</kbd>
     `;
 
     const nextThemeLabel = state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
