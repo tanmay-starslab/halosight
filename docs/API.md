@@ -63,6 +63,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
 | `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
 | `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+| `/api/volume/svo-zoom-plan` | `POST` | IGM-to-galaxy zoom ladder on the cached adaptive SVO: per-step LOD depth, VRAM, loaded cells in the view sphere, `.cgs-idx` shard selection for multi-file sources, and a ready `/api/simulation/open` crop request when the loaded sample is too sparse. Caps: 16 steps, zoom scale 0.25 kpc to 100 Mpc. |
 | `/api/svo/benchmark` | `POST` | Deterministic Adaptive Spatial SVO micro-benchmark (octree build, Rayon-parallel brick voxelization, sparse VRAM compression, and multi-ray empty-space-skipping traversal vs. dense equivalence). |
 | `/api/tng/simulations` | `GET` | IllustrisTNG Web API simulation catalog &amp; 39-field search schema. |
 | `/api/tng/verify-key` | `POST` | Verify an IllustrisTNG API key with transient retry/backoff resilience. |
