@@ -2125,7 +2125,7 @@ pub fn builtin_chem_benchmarks() -> ChemBenchmarksBundle {
 /// Export chemical evolution trajectory and 5-reservoir metal budget to publication CSV.
 pub fn format_chem_csv(evo: &ChemEvoResult, budget: &MetalBudgetResult) -> String {
     let mut out = String::with_capacity(8192);
-    let _ = writeln!(out, "# Cosmic Gas Studio - Wave 48B Chemical Evolution & CGM Metal Budget");
+    let _ = writeln!(out, "# HaloSight - Wave 48B Chemical Evolution & CGM Metal Budget");
     let _ = writeln!(
         out,
         "# Preset: {} | SFE={:.3} Gyr^-1 | eta_M={:.2} | tau_Ia={:.1} Myr | f_dust={:.2} | max_cons_err={:.3e}",

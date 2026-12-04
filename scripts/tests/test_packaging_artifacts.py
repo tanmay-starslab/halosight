@@ -25,7 +25,7 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         from_lines = re.findall(r"(?im)^FROM\s+.+$", text)
         self.assertGreaterEqual(len(from_lines), 3, "Dockerfile must have >= 3 stages (UI, Rust, runtime)")
-        self.assertRegex(text, r"(?im)^FROM\s+node:20\S*\s+AS\s+ui-builder\b")
+        self.assertRegex(text, r"(?im)^FROM\s+node:22\S*\s+AS\s+ui-builder\b")
         self.assertRegex(text, r"(?im)^FROM\s+rust:\S+\s+AS\s+rust-builder\b")
         self.assertRegex(text, r"(?im)^FROM\s+debian:\S*-slim\s+AS\s+runtime\b")
 

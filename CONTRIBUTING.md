@@ -15,7 +15,8 @@ make setup
 # Run the full workstation locally (http://127.0.0.1:8790)
 make dev
 
-# Run full CI parity before pushing (clippy -D warnings, cargo test, tsc + vite build)
+# Run the CI checks before pushing (workspace + src-tauri clippy/test, tsc + vite build + UI tests,
+# UI invariant audit, pytest, Astro-3DGS gate; src-tauri needs the Linux WebKitGTK dev packages)
 make check
 ```
 
@@ -37,7 +38,7 @@ Every pull request must preserve these six repository invariants:
 1. **Pure-Rust `cgs-core` (Zero `libhdf5-dev` Compile Dependency):** Never add `hdf5-sys` or system C library build dependencies to `crates/cgs-core`. Keep native FITS/NPZ/CGS1/`.cgs-idx` loaders in pure Rust and route HDF5 through `scripts/hdf5_mmap_bridge.py`.
 2. **`portals/` Sync Discipline:** Files under `portals/{cgm,icm,igm,ism,shared}/` are synced from upstream portals via `scripts/sync_portals.sh` and marked `linguist-vendored` in `.gitattributes`. Avoid editing synced portal copies by hand unless updating `portals/unified3d/` directly or running `scripts/sync_portals.sh --dedup-only`.
 3. **Zero Middle Dots (`·` / `•`):** Both UI chrome (`ui/`, `portals/unified3d/`) and documentation (`README.md`, `assets/`) enforce **0 middle dots**. Use 1 px hairline `.v-sep` / `.sb-sep` dividers in UI and `|` separators in text.
-4. **Native OS Typography & Apple HIG Restraint:** Never import external web fonts (`Inter`, `JetBrains Mono`, Google Fonts). Use `-apple-system / SF Pro Text / system-ui` and `ui-monospace` with tabular numerals at `>= 13px` readable scale. Keep Dark Obsidian and Light Alabaster contrast `>= 4.5:1` (WCAG AA).
+4. **Native OS Typography & Apple HIG Restraint:** Never import external web fonts (`Inter`, `JetBrains Mono`, Google Fonts). Use `-apple-system / SF Pro Text / system-ui` and `ui-monospace` with tabular numerals at `>= 13px` readable scale. Keep Calm Graphite dark and Warm-Neutral light contrast `>= 4.5:1` (WCAG AA).
 5. **Scientific Honesty & Reproducibility:** Never fabricate physical detections, never silently swallow numerical errors, and keep all synthetic presets explicitly tagged as `demo-*`. Update `USEOFDATA.md` whenever introducing a new simulation schema, CLOUDY table, or physical approximation.
 6. **Clean Git Hygiene:** Never commit `ui/node_modules/`, `target/`, `.cgs-cache/`, or raw `.hdf5`/`.fits` datasets.
 
@@ -48,8 +49,8 @@ Every pull request must preserve these six repository invariants:
 | Check | Command | What It Verifies |
 | :--- | :--- | :--- |
 | Rust lint & unit tests | `make test` | `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` |
-| Full CI parity | `make check` | Rust clippy + Rust tests + `tsc --noEmit` + `vite build` |
-| 62-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Native Voronoi Super-Res, Ask Chat & 5-Case Explainer |
+| CI parity | `make check` | Workspace and `src-tauri` clippy + tests, `tsc --noEmit` + `vite build` + UI unit tests, UI/README invariant audit, pytest, Astro-3DGS gate. Not included: the inline docs-site zero-CDN check in `.github/workflows/ci.yml` |
+| 68-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Native Voronoi Super-Res, Ask Chat & 5-Case Explainer |
 | Core engine benchmark | `make bench` | Release-mode KD-tree, SALSA raycast, 16-ion Voigt, and $N^3$ voxelization throughput |
 
 ---
@@ -57,7 +58,7 @@ Every pull request must preserve these six repository invariants:
 ## 4. Pull Request Checklist
 
 - [ ] `make check` passes locally with zero warnings and zero TypeScript errors.
-- [ ] UI or rendering changes pass `make qa` (or targeted Playwright steps) in both Dark Obsidian and Light Alabaster themes with `0` console errors and `0` overlaps.
+- [ ] UI or rendering changes pass `make qa` (or targeted Playwright steps) in both Calm Graphite dark and Warm-Neutral light themes with `0` console errors and `0` overlaps.
 - [ ] New REST/WS endpoints are documented in [`docs/API.md`](docs/API.md).
 - [ ] New SVG assets parse cleanly with XML validation and respect `prefers-reduced-motion`.
 - [ ] Commit messages follow Conventional Commits (`feat(...)`, `fix(...)`, `docs(...)`, `perf(...)`, `test(...)`).
