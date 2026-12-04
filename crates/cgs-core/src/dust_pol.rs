@@ -317,7 +317,7 @@ impl DustPolPreset {
                 alpha_rat: 0.50,
                 n_rat_log10_cm2: 21.7,
                 inclination_deg: 74.0,
-                citation: "Active Loaded Cosmic Gas Studio MHD/Gas Snapshot".to_string(),
+                citation: "Active Loaded HaloSight MHD/Gas Snapshot".to_string(),
             },
         }
     }

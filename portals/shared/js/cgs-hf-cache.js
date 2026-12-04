@@ -1,4 +1,4 @@
-/* Cosmic Gas Studio: Transparent Local SSD Hugging Face Cache Proxy & Cookie-Free API Auth Hook */
+/* HaloSight: Transparent Local SSD Hugging Face Cache Proxy & Cookie-Free API Auth Hook */
 (function () {
   if (typeof window === "undefined" || window.__CGS_HF_CACHE_HOOKED__) return;
   window.__CGS_HF_CACHE_HOOKED__ = true;

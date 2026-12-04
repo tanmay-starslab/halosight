@@ -1,7 +1,7 @@
 import '../styles/blazar-neutrino-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { safeLog10Fixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -1517,7 +1517,7 @@ export class BlazarNeutrinoModal {
     ctx.fillStyle = th.text;
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Jet & Coronal Power Budget (log10 erg s\u207b\u00b9)', bL, bTop - 4);
+    drawMathText(ctx, 'Jet & Coronal Power Budget (log_{10} erg s^{-1})', bL, bTop - 4);
 
     const pb = d.power_budget;
     const bars: Array<[string, number, string]> = [
@@ -1554,7 +1554,7 @@ export class BlazarNeutrinoModal {
     ctx.fillStyle = th.textMuted;
     ctx.font = `9.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('log10(Power / erg s\u207b\u00b9)', bL + bW / 2, h - 3);
+    drawMathText(ctx, 'log_{10}(Power / erg s^{-1})', bL + bW / 2, h - 3);
 
     const rowH = bH / bars.length;
     bars.forEach(([lbl, val, col], idx) => {
@@ -2428,7 +2428,6 @@ export class BlazarNeutrinoModal {
     this.refsCardEl.innerHTML = `
       <div class="blz-diag-head">
         <span class="blz-diag-title">Multi-Messenger Blazar &amp; IceCube Literature</span>
-        <span class="blz-badge mono">${refs.length} ADS Refs</span>
       </div>
       <div class="blz-refs-list">
         ${refs

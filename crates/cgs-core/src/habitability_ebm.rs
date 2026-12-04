@@ -1884,7 +1884,7 @@ pub fn get_habitability_benchmarks() -> HabitabilityBenchmarksBundle {
 /// Export the 1D climate EBM latitude profile and Snowball hysteresis table as RFC-4180 CSV.
 pub fn format_habitability_csv(res: &HabitabilityResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Cosmic Gas Studio - Planetary Habitability & 1D Climate EBM Export\r\n");
+    out.push_str("# HaloSight - Planetary Habitability & 1D Climate EBM Export\r\n");
     let _ = write!(
         out,
         "# Planet: {} ({}) | Teff={:.1} K | L={:.6} Lsun | a={:.5} AU | S={:.4} S_earth | pCO2={:.5} bar\r\n",

@@ -139,9 +139,9 @@ function makeSampleSightlines(): TngSightlineEntry[] {
 }
 
 describe('tngSpectraClient static registry coverage', () => {
-  it('covers all 9 instruments, 22 ions, 3 configs, 14 epochs, and 4 simulations', () => {
+  it('covers all 9 instruments, 22 ions, 3 configs, 15 epochs, and 4 simulations', () => {
     assert.equal(FALLBACK_SALSA_SIMULATIONS.length, 4);
-    assert.equal(FALLBACK_SALSA_REDSHIFTS.length, 14);
+    assert.equal(FALLBACK_SALSA_REDSHIFTS.length, 15);
     assert.equal(FALLBACK_SALSA_INSTRUMENTS.length, 9);
     assert.equal(FALLBACK_SALSA_IONS.length, 22);
     assert.equal(FALLBACK_SALSA_CONFIGS.length, 3);
@@ -745,7 +745,7 @@ describe('Phase 4 archive download polling and sightline export helpers', () => 
       FALLBACK_SALSA_CATALOG.sightline_configs.map((c) => c.key),
       ['n1000d2-fullbox', 'n2000d2-rndfullbox', 'n50d2-rndzoomhalos'],
     );
-    assert.equal(FALLBACK_SALSA_CATALOG.redshifts.length, 14);
+    assert.equal(FALLBACK_SALSA_CATALOG.redshifts.length, 15);
     assert.equal(FALLBACK_SALSA_CATALOG.instruments.length, 9);
     assert.equal(FALLBACK_SALSA_CATALOG.ions.length, 22);
     assert.deepEqual(

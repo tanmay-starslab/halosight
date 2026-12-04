@@ -11,7 +11,7 @@ make dev
 # Opens http://127.0.0.1:8790/ (or launch HaloSight.app on macOS/Windows/Linux)
 ```
 
-- Confirm **Dark Obsidian** theme is active (`T` toggles Obsidian Dark / Alabaster Light).
+- Confirm the **Calm Graphite** dark theme is active (`T` toggles Calm Graphite dark / Warm-Neutral light).
 - Confirm Split layout (`1`) is active with the left Object Rail open (`[`) on a **CGM** galaxy (e.g., TNG50-1 subhalo `488530`) so its 5-level cube and TNGS sightlines are warm in SSD cache (`< 1 ms`).
 - Optional: keep a local HDF5 or FITS 3D cube path ready in your home directory if showing `Open Sim`.
 
@@ -36,7 +36,7 @@ make dev
 - **Say:** *"Need ensemble statistics instead of one sightline? Dragging a 3D ROI box extracts native 3D cell histograms and fires a Rayon-parallel $n\times n$ sightline bundle across all 16 ions — and every camera or slab command can also be scripted from Python or Jupyter over `/ws/live`."*
 
 ### `1:40 – 2:00` | 5-Case Explainer, Ask Chat & Local Simulation Portability
-- **Click:** Press **`A`** briefly to show the offline context-aware **Ask HaloSight** drawer, click **`How it's made`** to flash the **5-Case Interactive Spectrum Explainer**, then press **`T`** to show **Alabaster Light** theme and **`⌘K`** to show instant fuzzy navigation.
+- **Click:** Press **`A`** briefly to show the offline context-aware **Ask HaloSight** drawer, click **`How it's made`** to flash the **5-Case Interactive Spectrum Explainer**, then press **`T`** to show **Warm-Neutral light** theme and **`⌘K`** to show instant fuzzy navigation.
 - **Say:** *"The entire engine runs locally in pure Rust without `libhdf5-dev`, inspects multi-file FIRE-2, TNG50, SIMBA, and FITS 3D cubes in milliseconds, and ships as a single native desktop installer for macOS, Windows, and Linux."*
 
 ---

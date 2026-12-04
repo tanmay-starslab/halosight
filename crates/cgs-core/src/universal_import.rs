@@ -291,7 +291,7 @@ fn default_unit_velocity_cms() -> f64 {
 }
 
 /// Complete physical-unit conversion specification mapping code or catalog units into
-/// Cosmic Gas Studio canonical physical units (`kpc`, `km/s`, `n_H [cm^-3]`, `K`, `Msun`, `Z_sun`, `uG`).
+/// HaloSight canonical physical units (`kpc`, `km/s`, `n_H [cm^-3]`, `K`, `Msun`, `Z_sun`, `uG`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnitConversionSpec {
     pub preset: UnitPreset,
@@ -767,7 +767,7 @@ pub struct DiscoveredColumn {
     pub non_finite_count: usize,
 }
 
-/// User-editable column/dataset mapping to canonical Cosmic Gas Studio fields.
+/// User-editable column/dataset mapping to canonical HaloSight fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMapping {
     pub x: Option<String>,
@@ -3698,7 +3698,7 @@ fn build_histogram_1d_owned(
     }
 }
 
-/// Infer Cosmic Gas Studio scale (`ISM`, `CGM`, `ICM`, `IGM`) from physical box size [kpc].
+/// Infer HaloSight scale (`ISM`, `CGM`, `ICM`, `IGM`) from physical box size [kpc].
 pub fn infer_cosmic_scale(box_size_kpc: f64, median_temp_k: f64) -> &'static str {
     if box_size_kpc < 40.0 {
         "ISM"

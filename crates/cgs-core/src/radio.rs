@@ -1880,7 +1880,7 @@ pub fn compute_hi21cm_profile(
 /// Format an HI 21 cm global spectrum & BTFR summary as publication-ready CSV.
 pub fn format_hi21cm_csv(res: &Hi21cmProfileResult) -> String {
     let mut out = String::with_capacity(512 + res.vel_kms.len() * 48);
-    let _ = writeln!(out, "# Cosmic Gas Studio -- HI 21 cm Global Velocity Profile & BTFR");
+    let _ = writeln!(out, "# HaloSight -- HI 21 cm Global Velocity Profile & BTFR");
     let _ = writeln!(out, "# OBJECT: {}", res.snapshot_name);
     let _ = writeln!(
         out,

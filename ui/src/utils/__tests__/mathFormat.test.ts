@@ -124,3 +124,31 @@ test('Canvas 2D parseMathRuns, measureMathText, and drawMathText work with mock 
   assert.ok(drawn.some((d) => d.text === 'cool'));
   assert.ok(drawn.some((d) => d.text === 'ff'));
 });
+
+test('canvas toolkit labels typeset sub/superscripts with no literal _ or backslash', () => {
+  const labels: Array<[string, string[]]> = [
+    ['log_{10}(λ L_{λ} / L_{⊙})', ['10', 'λ', '⊙']],
+    ['Solid: Equilibrium T_{dust}(r) [K]', ['dust']],
+    ['Dashed: Dust Surface Density Σ_{dust}(r) [log]', ['dust']],
+    ['Circular Velocity Decomposition v_{c}(R) [km s^{-1}]', ['c', '−1']],
+    ['t_{quench} = 2.1 Gyr', ['quench']],
+    ['log_{10}(Power / erg s^{-1})', ['10', '−1']],
+    ['m_{AB} = 24.1 | 0.30 mJy', ['AB']],
+    ['p(z) | z_{MAP} = 1.2345 | z_{risk} = 0.010', ['MAP', 'risk']],
+    ['R_{e,line} = 0.21" (1.10x cont)', ['e,line']],
+    ['m_{light} = 1.008 amu   m_{heavy} = 15.999 amu', ['light', 'heavy']],
+    ['log_{10}(L / pc) = 3.00', ['10']],
+    ['H I 1215  |  W_{r} = 120.0 mÅ  |  χ^{2}_{ν} = 1.02', ['r']],
+  ];
+  for (const [label, scripts] of labels) {
+    const runs = parseMathRuns(label);
+    const flat = runs.map((r) => r.text + (r.stacked ? r.stacked.sup + r.stacked.sub : '')).join('');
+    assert.ok(!/[_\\{}]/.test(flat), `literal markup survives in "${label}": ${flat}`);
+    const scripted = runs.flatMap((r) =>
+      r.stacked ? [r.stacked.sup, r.stacked.sub] : r.kind === 'sub' || r.kind === 'sup' ? [r.text] : [],
+    );
+    for (const s of scripts) {
+      assert.ok(scripted.some((t) => t.includes(s)), `"${s}" not typeset as a script in "${label}"`);
+    }
+  }
+});

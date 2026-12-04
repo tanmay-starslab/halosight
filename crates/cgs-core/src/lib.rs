@@ -1,4 +1,4 @@
-//! Cosmic Gas Studio — Pure-Rust Astrophysical Core Engine (`cgs-core`).
+//! HaloSight — Pure-Rust Astrophysical Core Engine (`cgs-core`).
 //!
 //! Modules:
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),

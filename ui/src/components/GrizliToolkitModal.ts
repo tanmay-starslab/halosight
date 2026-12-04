@@ -5,6 +5,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
@@ -1433,8 +1434,9 @@ export class GrizliToolkitModal {
 
     ctx.fillStyle = textPrimary;
     ctx.font = `600 11px ${UI_SANS}`;
-    ctx.fillText(
-      `Joint Multi-PA 2D Redshift Posterior p(z) | z_MAP = ${zMap.toFixed(4)} | z_risk = ${this.result.redshift_fit.z_risk.toFixed(3)}`,
+    drawMathText(
+      ctx,
+      `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(3)}`,
       padL,
       botY - 7,
     );
@@ -1516,7 +1518,7 @@ export class GrizliToolkitModal {
 
       ctx.fillStyle = textMuted;
       ctx.font = `10px ${UI_MONO}`;
-      ctx.fillText(`Re_line=${lm.r_eff_line_arcsec.toFixed(2)}" (${lm.r_eff_ratio.toFixed(2)}x cont)`, x0, y0 + boxSize + 15);
+      drawMathText(ctx, `R_{e,line} = ${lm.r_eff_line_arcsec.toFixed(2)}" (${lm.r_eff_ratio.toFixed(2)}x cont)`, x0, y0 + boxSize + 15);
     });
   }
 }
