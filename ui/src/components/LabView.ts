@@ -25,6 +25,7 @@ import {
   type LabValue,
 } from '../lib/labClient';
 import { escapeHtml, formatInlineLatexHtml } from '../utils/mathFormat';
+import { settingsStore } from '../state/settingsStore';
 
 export interface LabViewOptions {
   onNotify?: (msg: string, sub?: string) => void;
@@ -114,7 +115,8 @@ export class LabView {
     this.el.className = 'lab-view';
     this.el.dataset.labToolkit = toolkit;
     this.sid = this.storedSessionId() ?? newSessionId();
-    this.session = { toolkit, inputs: {}, options: {}, jobs: [], advanced: false };
+    // A new session starts in the app-wide Guided/Advanced mode; the lab's own switch then overrides it.
+    this.session = { toolkit, inputs: {}, options: {}, jobs: [], advanced: settingsStore.get().experienceMode === 'advanced' };
     this.resultsEl = document.createElement('section');
     this.resultsEl.className = 'lab-results';
     this.resultsEl.setAttribute('aria-live', 'polite');
