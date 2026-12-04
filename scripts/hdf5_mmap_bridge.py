@@ -1772,13 +1772,12 @@ def load_parttype0_multifile(
             sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
             if sfr_cgs_f is not None:
                 local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
-            elif sim_code == "EAGLE":
-                # shortcut: g/s is assumed (unverified; yt assumes Msun/yr), confirm on a real file without attrs
-                local_sfr_scale = YR_TO_S / MSUN_G
-                if sfr_key is not None:
-                    _warn_once("EAGLE StarFormationRate has no CGSConversionFactor, assuming g/s")
             else:
+                # EAGLE stores Msun/yr: yt sample snap_028_z000p000 has VarDescription "Gas star formation rate in
+                # solar masses / yr" with CGSConversionFactor 6.304e25 = MSUN_G / YR_TO_S.
                 local_sfr_scale = 1.0
+                if sim_code == "EAGLE" and sfr_key is not None:
+                    _warn_once("EAGLE StarFormationRate has no CGSConversionFactor, assuming Msun/yr")
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)

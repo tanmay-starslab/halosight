@@ -221,8 +221,10 @@ def test_eagle_header_only_first_shard_still_detected():
 def test_eagle_sfr_without_attributes_warns():
     with tempfile.TemporaryDirectory() as d:
         snap = _write_snapshot(d, sfr_attrs=False)
-        _meta, _arrays, _stars, stats = br.load_parttype0_multifile(snap)
+        _meta, arrays, _stars, stats = br.load_parttype0_multifile(snap)
         assert any("StarFormationRate has no CGSConversionFactor" in w for w in stats["unit_warnings"])
+        # Raw 0.5 is read as Msun/yr, the unit real EAGLE files declare (CGSConversionFactor = MSUN_G / YR_TO_S)
+        np.testing.assert_allclose(arrays["sfr_msun_yr"], 0.5, rtol=1e-4)
 
 
 def test_eagle_missing_temperature_warns_and_uses_ionised_mu():
