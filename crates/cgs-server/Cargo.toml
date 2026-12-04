@@ -34,8 +34,11 @@ zip.workspace = true
 rayon.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+portable-pty = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+tokio-tungstenite = "0.29"
+futures-util = "0.3"

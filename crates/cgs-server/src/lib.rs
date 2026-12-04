@@ -8,6 +8,7 @@ pub mod api_helpers;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
+pub mod backends_install;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
@@ -82,6 +83,7 @@ pub mod proto_disk_api;
 pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
+pub mod pty_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
@@ -1552,6 +1554,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
+        .route("/api/backends/install", post(backends_install::backends_install_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
@@ -1785,6 +1788,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/sessions/{id}/clear",
             post(terminal_api::session_clear_handler),
         )
+        .route("/api/terminal/pty", get(pty_api::pty_ws_handler))
         // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
         .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
         .route(

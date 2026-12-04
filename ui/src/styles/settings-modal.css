@@ -1660,6 +1660,21 @@
   color: #065f46;
 }
 
+.settings-backend-install-btn {
+  min-width: 72px;
+  justify-content: center;
+}
+
+.settings-backend-progress {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
 /* Wave 84E: Offline Data Packs & Local Cache Manager (Calm Graphite) */
 .settings-offline-packs-section {
   margin-top: 12px;

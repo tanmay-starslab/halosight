@@ -1661,6 +1661,35 @@
   cursor: not-allowed;
 }
 
+.tw-btn[aria-pressed='true'] {
+  background: var(--bg-hover, rgba(148, 163, 184, 0.16));
+  border-color: var(--border-strong);
+}
+
+/* Shell mode hides the command log, snippets and input; class display rules must not win over it. */
+.tw-panel > [hidden] {
+  display: none !important;
+}
+
+.tw-pty {
+  flex: 1 1 auto;
+  min-height: 240px;
+  padding: 6px 4px 6px 10px;
+  border-radius: 9px;
+  background: #171717;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+[data-theme='light'] .tw-pty {
+  background: #fbfaf8;
+  border-color: #d6d3cd;
+}
+
+.tw-pty .xterm {
+  height: 100%;
+}
+
 .tw-btn-primary {
   background: var(--accent-primary, #0284c7);
   border-color: var(--accent-primary, #0284c7);
