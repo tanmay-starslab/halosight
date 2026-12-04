@@ -930,7 +930,7 @@ export class ArchiveCollectorModal {
           <div class="arch-actions-group">
             <h3 class="arch-section-title">${escapeHtml(table.title)}</h3>
             <span class="arch-badge ${table.source_mode === 'live_tap' ? 'ok' : ''}">${escapeHtml(modeLabel)}</span>
-            <span class="arch-badge">${table.row_count} rows</span>
+            <span class="arch-subtitle">${table.row_count} rows</span>
             <span class="arch-badge">${table.elapsed_ms.toFixed(1)} ms</span>
           </div>
           <div class="arch-actions-group">
@@ -1413,7 +1413,7 @@ export class ArchiveCollectorModal {
         <div class="arch-section">
           <div class="arch-section-head">
             <h3 class="arch-section-title">Ingest Active Archive Dataset into CGS Catalog &amp; Scaling Explorer</h3>
-            <span class="arch-badge ok">${this.ingestedCount} custom surveys in session</span>
+            <span class="arch-subtitle">${this.ingestedCount} custom surveys in session</span>
           </div>
           <div class="arch-actions-bar">
             <div class="arch-field" style="flex:1;min-width:220px;">

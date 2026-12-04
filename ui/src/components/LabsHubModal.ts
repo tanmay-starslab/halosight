@@ -137,7 +137,7 @@ export class LabsHubModal {
   private tabsWrap!: HTMLElement;
   private bodyEl!: HTMLElement;
   private gridEl!: HTMLElement;
-  private countBadgeEl!: HTMLElement;
+  private countEl!: HTMLElement;
   private emptyEl!: HTMLElement;
   private missionsEl!: HTMLElement;
   private toolkitsEl!: HTMLElement;
@@ -289,7 +289,7 @@ export class LabsHubModal {
         <div class="labs-hub-header">
           <div class="labs-hub-title-group">
             <h2 id="labs-hub-title" class="labs-hub-title">Labs &amp; Tools</h2>
-            <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true">${LABS_HUB_CATALOG.length} tools</span>
+            <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true"></span>
           </div>
           <div class="labs-hub-controls">
             <div class="labs-hub-search-wrap">
@@ -432,7 +432,7 @@ export class LabsHubModal {
     this.tabsWrap = this.el.querySelector<HTMLElement>('[data-slot="tabs"]')!;
     this.bodyEl = this.el.querySelector<HTMLElement>('[data-slot="body"]')!;
     this.gridEl = this.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
-    this.countBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
+    this.countEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
     this.missionsEl = this.el.querySelector<HTMLElement>('[data-slot="starter-missions"]')!;
     this.toolkitsEl = this.el.querySelector<HTMLElement>('[data-slot="dual-engine-toolkits"]')!;
@@ -873,10 +873,8 @@ export class LabsHubModal {
       this.missionsEl.hidden = true;
       this.gridEl.hidden = true;
       this.gridEl.innerHTML = '';
-      this.countBadgeEl.textContent =
-        visibleToolkitCount === totalToolkits
-          ? `${totalToolkits} toolkits`
-          : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
+      this.countEl.textContent =
+        visibleToolkitCount === totalToolkits ? '' : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
       this.emptyEl.hidden = visibleToolkitCount > 0;
       return;
     }
@@ -894,16 +892,14 @@ export class LabsHubModal {
     this.missionsEl.hidden = this.starredOnly || this.activeCategory !== 'all' || hasSearch;
     if (this.starredOnly) {
       const totalStarred = visible.length + visibleToolkitCount;
-      this.countBadgeEl.textContent = `${totalStarred} starred`;
+      this.countEl.textContent = `${totalStarred} starred`;
     } else if (visible.length === 0 && visibleToolkitCount > 0) {
-      this.countBadgeEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+      this.countEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
     } else if (hasSearch && visibleToolkitCount > 0) {
-      this.countBadgeEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+      this.countEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
     } else {
-      this.countBadgeEl.textContent =
-        visible.length === LABS_HUB_CATALOG.length
-          ? `${LABS_HUB_CATALOG.length} tools`
-          : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+      this.countEl.textContent =
+        visible.length === LABS_HUB_CATALOG.length ? '' : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
     }
 
     if (visible.length === 0 && visibleToolkitCount === 0) {

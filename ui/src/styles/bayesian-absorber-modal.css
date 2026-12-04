@@ -159,25 +159,18 @@
   opacity: 0.55;
   cursor: not-allowed;
 }
+/* Theme accent token: white text is 4.80:1 dark, 8.86:1 light (WCAG AA 4.5:1). */
 .ba-btn-primary {
-  background: #0284c7;
-  border-color: #38bdf8;
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
   color: #ffffff;
   font-weight: 600;
 }
 .ba-btn-primary:hover {
-  background: #0369a1;
-  border-color: #7dd3fc;
+  /* Darken on hover so contrast only rises. */
+  background: color-mix(in srgb, var(--accent-primary) 85%, #000000);
+  border-color: color-mix(in srgb, var(--accent-primary) 85%, #000000);
   color: #ffffff;
-}
-[data-theme='light'] .ba-btn-primary {
-  background: #0369a1;
-  border-color: #0369a1;
-  color: #ffffff;
-}
-[data-theme='light'] .ba-btn-primary:hover {
-  background: #075985;
-  border-color: #075985;
 }
 .ba-close-btn {
   width: 26px;
@@ -320,8 +313,8 @@
   color: #6d28d9;
 }
 .ba-del-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;

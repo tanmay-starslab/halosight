@@ -553,7 +553,7 @@
 @media (max-width: 1180px) {
   .analysis-toolbar [data-cloudy-contour-toggle],
   .analysis-toolbar [data-cloudy-ratio-toggle] {
-    height: 21px;
+    height: 24px;
     padding: 0 6px;
     font-size: 10px;
     gap: 4px;
