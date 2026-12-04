@@ -373,20 +373,22 @@ fn format_fits_f64(val: f64) -> String {
     if v == 0.0 {
         return "0.0".to_string();
     }
-    let abs = v.abs();
-    if (1e-4..1e9).contains(&abs) {
-        let s = format!("{v:.6}");
-        let trimmed = s.trim_end_matches('0');
-        let normalized = if trimmed.ends_with('.') {
-            format!("{trimmed}0")
-        } else {
-            trimmed.to_string()
-        };
-        if normalized.len() <= 20 {
-            return normalized;
-        }
+    // Shortest round-trip forms first, so WCS values keep full f64 precision
+    // (a fixed 6 decimals turned CDELT = 5.4128e-4 deg into 0.000541).
+    let plain = format!("{v}");
+    let plain = if plain.contains('.') { plain } else { format!("{plain}.0") };
+    if plain.len() <= 20 {
+        return plain;
     }
-    format!("{v:.10E}")
+    let exp = format!("{v:E}");
+    if exp.len() <= 20 {
+        return exp;
+    }
+    (1..=14)
+        .rev()
+        .map(|p| format!("{v:.p$E}"))
+        .find(|s| s.len() <= 20)
+        .unwrap_or_else(|| format!("{v:.10E}"))
 }
 
 /// Build a FITS 4.0 floating-point card (right-aligned in columns 11..=30).
@@ -1546,6 +1548,21 @@ pub fn project_snapshot_2d_fits_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_fits_f64_round_trips_within_20_chars_as_a_real() {
+        // WCS-like values with at most 17 significant digits must survive exactly.
+        for v in [1e20, 5e9, 0.1 + 0.2, 5.4128e-4, 1.25e-13, -6564.6170001, -1e-300, 2.0, 1e-4] {
+            let s = format_fits_f64(v);
+            assert!(s.len() <= 20, "{v}: '{s}'");
+            assert!(s.contains('.') || s.contains('E'), "{v}: '{s}' must parse as a real");
+            assert_eq!(s.parse::<f64>().unwrap(), v, "{v}: '{s}'");
+        }
+        // Longer mantissas are rounded, never overflow the 20-column field.
+        let s = format_fits_f64(-f64::MAX);
+        assert!(s.len() <= 20 && (s.parse::<f64>().unwrap() / -f64::MAX - 1.0).abs() < 1e-12, "{s}");
+        assert_eq!(format_fits_f64(f64::NAN), "0.0");
+    }
 
     #[test]
     fn test_fits_2d_block_alignment_and_header_cards() {

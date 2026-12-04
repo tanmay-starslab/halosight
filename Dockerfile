@@ -37,8 +37,10 @@ RUN cargo build --release --bin cgs-server --bin cgs
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-numpy python3-h5py \
+    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/halosight/venv \
+    && /opt/halosight/venv/bin/pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5" \
     && groupadd --system --gid 10001 halosight \
     && useradd --system --uid 10001 --gid halosight --home-dir /app --shell /usr/sbin/nologin halosight
 
@@ -49,6 +51,7 @@ COPY --from=rust-builder /build/target/release/cgs /usr/local/bin/cgs
 COPY --from=ui-builder /build/ui/dist /app/ui/dist
 COPY portals/ /app/portals/
 COPY scripts/ /app/scripts/
+COPY docs-site/ /app/docs-site/
 COPY toolkits/ /app/toolkits/
 
 RUN mkdir -p /app/.cgs-cache \
@@ -62,7 +65,9 @@ ENV CGS_BIND="0.0.0.0:8790" \
     CGS_HDF5_BRIDGE="/app/scripts/hdf5_mmap_bridge.py" \
     CGS_CATALOG_BRIDGE="/app/scripts/tng_catalog_bridge.py" \
     CGS_TNG_SPECTRA_BRIDGE="/app/scripts/tng_spectra_bridge.py" \
-    CGS_PYTHON="/usr/bin/python3" \
+    CGS_DOCS_DIR="/app/docs-site" \
+    CGS_PYTHON="/opt/halosight/venv/bin/python" \
+    PATH="/opt/halosight/venv/bin:${PATH}" \
     CGS_CACHE_DIR="/app/.cgs-cache" \
     RUST_LOG="info"
 

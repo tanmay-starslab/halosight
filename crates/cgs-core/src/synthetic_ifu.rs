@@ -207,6 +207,23 @@ impl SyntheticIfuInstrument {
     }
 }
 
+/// Resolving power of `inst` at observed wavelength `obs_a`, erroring outside its bandpass.
+/// XRISM/Resolve has a constant ~5 eV FWHM, so its `R = E / dE` follows the photon energy.
+pub fn effective_resolving_power(inst: SyntheticIfuInstrument, obs_a: f64) -> Result<f64, String> {
+    let meta = inst.metadata();
+    if !(obs_a.is_finite() && (meta.wavelength_min_a..=meta.wavelength_max_a).contains(&obs_a)) {
+        return Err(format!(
+            "observed wavelength {obs_a:.2} A is outside the {} bandpass [{:.2}, {:.2}] A",
+            meta.display_name, meta.wavelength_min_a, meta.wavelength_max_a
+        ));
+    }
+    Ok(if inst == SyntheticIfuInstrument::XrismResolve {
+        (HC_EV_ANGSTROM / obs_a / XRISM_RESOLVE_FWHM_EV).max(1.0)
+    } else {
+        meta.resolving_power
+    })
+}
+
 /// Return metadata for all built-in synthetic IFU instrument presets.
 pub fn get_synthetic_ifu_instruments() -> Vec<InstrumentMetadata> {
     SyntheticIfuInstrument::ALL
@@ -881,8 +898,7 @@ fn validate_and_resolve(
     // (~5 eV FWHM across 0.3-12 keV), so its resolving power R = E / dE scales inversely with
     // observed wavelength unless the caller explicitly specifies a resolving_power override.
     if req.instrument == SyntheticIfuInstrument::XrismResolve && req.resolving_power.is_none() {
-        let photon_energy_ev = HC_EV_ANGSTROM / primary_obs_a;
-        let eff_r = (photon_energy_ev / XRISM_RESOLVE_FWHM_EV).max(1.0);
+        let eff_r = effective_resolving_power(req.instrument, primary_obs_a)?;
         meta.resolving_power = eff_r;
         meta.lsf_fwhm_kms = C_KMS / eff_r;
     }
