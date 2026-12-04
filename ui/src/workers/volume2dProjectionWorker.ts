@@ -12,7 +12,6 @@ import {
   type Projection2DResponse,
 } from './volume2dProjectionProtocol';
 
-
 const resident = new Map<number, VolumeCubeData>();
 
 function take(ref: CubeRef): VolumeCubeData {
