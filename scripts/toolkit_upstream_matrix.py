@@ -44,8 +44,9 @@ TOOLKITS = {
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
-    "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum and rbcodes is installed; its log N is used only "
-               "when rbcodes' own line-list f-value equals the request f_osc (crates/cgs-core/src/rbcodes_toolkit.rs)",
+    "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
+               "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
+               "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).

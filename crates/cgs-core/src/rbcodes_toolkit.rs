@@ -1828,6 +1828,8 @@ struct PythonRbcodesBridgeOutput {
     v_90_kms: Option<f64>,
     /// Oscillator strength rbcodes took from its own line list (it ignores the request's f).
     fval: Option<f64>,
+    /// Rest wavelength (A) of the line-list transition rbcodes matched with method='closest'.
+    trans_wave: Option<f64>,
 }
 
 /// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
@@ -1902,6 +1904,7 @@ out = {
     "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
     "v_90_kms": opt_finite(getattr(spec, "v90", None)),
     "fval": opt_finite(getattr(spec, "fval", None)),
+    "trans_wave": opt_finite(getattr(spec, "trans_wave", None)),
 }
 print(json.dumps(out))
 "#;
@@ -2009,7 +2012,23 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
         && req.continuum_basis == ContinuumBasis::Legendre
         && detect_local_rbcodes_bridge().rbcodes_installed
     {
-        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error) {
+        // rbcodes slices and integrates around the *closest* line in its own list (its C IV 1548 is
+        // 1548.195 A, not 1548.204 A). Use its result only when that line sits within one pixel of the
+        // requested one, i.e. the data cannot tell them apart; otherwise keep the native measurement.
+        let dv_pix_kms = match (velocity_kms.first(), velocity_kms.last()) {
+            (Some(a), Some(b)) if velocity_kms.len() > 1 => {
+                (b - a).abs() / (velocity_kms.len() - 1) as f64
+            }
+            _ => 0.0,
+        };
+        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error)
+            .filter(|o| {
+                o.trans_wave.is_some_and(|w| {
+                    ((w - req.rest_wavelength_a) / req.rest_wavelength_a).abs() * C_KMS
+                        <= dv_pix_kms
+                })
+            })
+        {
             measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
             measurements.ew_rest_err_a =
                 sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
@@ -2023,7 +2042,8 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
             };
             // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
             // column density only matches the request when that f-value equals req.f_osc.
-            if py_out.fval == Some(req.f_osc) {
+            // rbcodes reports logN = 0 for a non-detection (N <= 0), which is a sentinel, not a value.
+            if py_out.fval == Some(req.f_osc) && py_out.log_n_aodm > 0.0 {
                 measurements.log_n_aodm =
                     sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
                 measurements.log_n_aodm_err =

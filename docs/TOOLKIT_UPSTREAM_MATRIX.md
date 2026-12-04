@@ -88,4 +88,4 @@ Installed here but the workbench route did not execute it:
 Endpoint upstream conditions:
 
 - pyneb: external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)
-- rbcodes: python bridge when prefer_python_bridge, Legendre continuum and rbcodes is installed; its log N is used only when rbcodes' own line-list f-value equals the request f_osc (crates/cgs-core/src/rbcodes_toolkit.rs)
+- rbcodes: python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)
