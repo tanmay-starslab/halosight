@@ -11,6 +11,10 @@ Pure-stdlib Python 3 static quality guard verifying five repository invariants:
   4. Every local relative image/GIF/doc link in README.md resolves to an existing
      file on disk.
   5. `git ls-files ui/node_modules` is strictly empty.
+  6. Owner UI rules (ui/src, ui/index.html, portals/unified3d/index.html, portals/shared):
+     no raw ASCII math (log10, T_dust, Lsun) in canvas fillText(), no emoji, no gradient
+     text, no count badges, interactive controls >= 24x24 px (WCAG 2.2 SC 2.5.8), and
+     white text on a hardcoded hex background >= 4.5:1 (WCAG AA).
 
 Exits 0 when all checks pass, 1 on any violation.
 """
@@ -62,10 +66,16 @@ def check_no_middle_dots(root: Path) -> Tuple[int, List[str]]:
                 if fname.endswith(UI_SOURCE_EXTS):
                     targets.append(Path(dirpath) / fname)
 
+    shared = root / "portals" / "shared"
+    shared_files = set(_walk(shared, (".js", ".css", ".html"))) if shared.is_dir() else set()
+    targets.extend(shared_files)
+
     violations: List[str] = []
     for path in sorted(set(targets)):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
+        if path in shared_files:
+            text = _strip_js_comments(text)
         for lineno, line in enumerate(text.splitlines(), 1):
             for ch in FORBIDDEN_DOTS:
                 if ch in line:
@@ -205,6 +215,192 @@ def check_no_raw_math_in_ui_strings(root: Path) -> Tuple[int, List[str]]:
                 )
                 break
     return len(targets), violations
+
+
+def _walk(base: Path, exts: Tuple[str, ...]) -> List[Path]:
+    out: List[Path] = []
+    for dirpath, _, filenames in os.walk(base):
+        if "__tests__" in dirpath or "node_modules" in dirpath:
+            continue
+        out.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(exts))
+    return out
+
+
+def _strip_js_comments(text: str) -> str:
+    """Blank /* */ and // comments, keeping line numbers (skips '://' in URLs)."""
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+    return re.sub(r"(?<![:\\])//.*$", "", text, flags=re.MULTILINE)
+
+
+def _owner_rule_targets(root: Path) -> List[Path]:
+    targets = [root / rel for rel in ("ui/index.html", "portals/unified3d/index.html") if (root / rel).is_file()]
+    for base in (root / "ui" / "src", root / "portals" / "shared"):
+        if base.is_dir():
+            targets.extend(_walk(base, UI_SOURCE_EXTS))
+    return targets
+
+
+JS_STRING_RE = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`""")
+# ASCII math spellings that drawMathText typesets but fillText prints literally.
+ASCII_MATH_RE = re.compile(r"(?<![A-Za-z0-9_\\])(?:log10|[A-Za-z]+_[A-Za-z]+|Lsun|Msun|Zsun)(?![A-Za-z0-9_])")
+
+
+def check_no_ascii_math_in_filltext(root: Path) -> Tuple[int, List[str]]:
+    """String literals drawn by ctx.fillText() must not hold log10 / X_sub / Lsun spellings."""
+    ui_src = root / "ui" / "src"
+    files = _walk(ui_src, (".ts", ".tsx", ".js")) if ui_src.is_dir() else []
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines):
+            if "fillText(" not in line:
+                continue
+            arg = line.split("fillText(", 1)[1]
+            if not arg.strip() and idx + 1 < len(lines):
+                arg = lines[idx + 1]  # multi-line call: first argument on the next line
+            arg = JS_TEMPLATE_EXPR_RE.sub("", arg)
+            for lit in JS_STRING_RE.finditer(arg):
+                if re.search(r"[!=]==?\s*$", arg[: lit.start()]):
+                    continue  # comparison operand, not drawn text
+                m = ASCII_MATH_RE.search(lit.group(0))
+                if m:
+                    violations.append(
+                        f"{rel}:{idx + 1}: raw ASCII math '{m.group(0)}' in fillText(); use drawMathText(): {line.strip()[:100]}"
+                    )
+                    break
+    return len(files), violations
+
+
+EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF☀-➿]")
+EMOJI_ALLOWED = {"☉", "★", "✓", "✕"}  # sun and star (astronomy), check and close glyphs
+
+
+def check_no_emoji(root: Path) -> Tuple[int, List[str]]:
+    targets = _owner_rule_targets(root)
+    violations: List[str] = []
+    for path in targets:
+        rel = path.relative_to(root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            hit = next((c for c in EMOJI_RE.findall(line) if c not in EMOJI_ALLOWED), None)
+            if hit:
+                violations.append(f"{rel}:{lineno}: emoji U+{ord(hit):04X} in: {line.strip()[:100]}")
+    return len(targets), violations
+
+
+GRADIENT_TEXT_RE = re.compile(r"background-clip\s*:\s*text|-webkit-text-fill-color|WebkitTextFillColor|backgroundClip\s*=\s*['\"]text")
+
+
+def check_no_gradient_text(root: Path) -> Tuple[int, List[str]]:
+    targets = _owner_rule_targets(root)
+    violations: List[str] = []
+    for path in targets:
+        rel = path.relative_to(root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if GRADIENT_TEXT_RE.search(line):
+                violations.append(f"{rel}:{lineno}: gradient text in: {line.strip()[:100]}")
+    return len(targets), violations
+
+
+COUNT_BADGE_RES = (
+    # <span class="...badge...">${n} runs</span>
+    re.compile(r"""class=["'][^"']*badge[^"']*["'][^>]*>\s*\$\{[^}]*(?:[Cc]ount|\.length)\b"""),
+    # badgeEl.textContent = String(count)
+    re.compile(r"[Bb]adge\w*\.textContent\s*=\s*String\("),
+)
+
+
+def check_no_count_badges(root: Path) -> Tuple[int, List[str]]:
+    ui_src = root / "ui" / "src"
+    files = _walk(ui_src, (".ts", ".tsx", ".js", ".html")) if ui_src.is_dir() else []
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if any(r.search(line) for r in COUNT_BADGE_RES):
+                violations.append(f"{rel}:{lineno}: count badge in: {line.strip()[:100]}")
+    return len(files), violations
+
+
+CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+# Embedded CSS in .ts templates: anchor on a button-like class so JS braces never match.
+TS_BTN_RULE_RE = re.compile(r"(\.[\w-]*(?:btn|button)[\w-]*(?:[:\[][^{};]*)?)\s*\{([^{}]*)\}")
+BTN_SELECTOR_RE = re.compile(r"(?:btn|button|-toggle)\b(?![\w-])|\[role=.?button|toggle\]")
+MIN_TARGET_PX = 24.0  # WCAG 2.2 SC 2.5.8 Target Size (Minimum)
+
+
+def _px(decl: str, prop: str) -> float | None:
+    m = re.search(rf"(?<![\w-]){prop}\s*:\s*([\d.]+)px", decl)
+    return float(m.group(1)) if m else None
+
+
+def _undersized(decl: str) -> str | None:
+    h, mh = _px(decl, "height"), _px(decl, "min-height")
+    if h is not None and h < MIN_TARGET_PX and not (mh and mh >= MIN_TARGET_PX):
+        return f"height {h:g}px"
+    return None
+
+
+def check_target_size(root: Path) -> Tuple[int, List[str]]:
+    """Button-like selectors must not declare a fixed height under 24 px (CSS and embedded TS CSS)."""
+    ui_src = root / "ui" / "src"
+    files = _walk(ui_src, (".css", ".ts")) if ui_src.is_dir() else []
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+        if path.suffix == ".css":
+            for m in CSS_RULE_RE.finditer(text):
+                last = [s.split()[-1] for s in m.group(1).split(",") if s.split()]
+                bad = _undersized(m.group(2)) if any(BTN_SELECTOR_RE.search(s) for s in last) else None
+                if bad:
+                    line = text.count("\n", 0, m.end(1) - len(m.group(1).lstrip())) + 1
+                    violations.append(f"{rel}:{line}: {m.group(1).strip()[:70]} {bad} < 24px")
+        else:
+            for m in TS_BTN_RULE_RE.finditer(text):
+                bad = _undersized(m.group(2))
+                if bad:
+                    violations.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}: {m.group(1)[:70]} {bad} < 24px")
+    return len(files), violations
+
+
+HEX_COLOR = r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b"
+
+
+def _rel_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    chans = [int(h[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in chans]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def contrast_ratio(a: str, b: str) -> float:
+    la, lb = _rel_luminance(a), _rel_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def check_hex_text_contrast(root: Path) -> Tuple[int, List[str]]:
+    """A CSS rule with literal hex color and background must reach 4.5:1 (WCAG 2.2 SC 1.4.3)."""
+    styles = root / "ui" / "src" / "styles"
+    files = _walk(styles, (".css",)) if styles.is_dir() else []
+    fg_re = re.compile(rf"(?<![\w-])color\s*:\s*({HEX_COLOR})\s*(?:!important)?\s*;")
+    bg_re = re.compile(rf"(?<![\w-])background(?:-color)?\s*:\s*({HEX_COLOR})\s*(?:!important)?\s*;")
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+        for m in CSS_RULE_RE.finditer(text):
+            fg, bg = fg_re.search(m.group(2)), bg_re.search(m.group(2))
+            if fg and bg and contrast_ratio(fg.group(1), bg.group(1)) < 4.5:
+                ratio = contrast_ratio(fg.group(1), bg.group(1))
+                violations.append(
+                    f"{rel}: {m.group(1).strip()[:60]} {fg.group(1)} on {bg.group(1)} is {ratio:.2f}:1 < 4.5:1"
+                )
+    return len(files), violations
 
 
 def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
@@ -356,6 +552,12 @@ def main() -> int:
         ("No middle dots / bullets (U+00B7, U+2022)", check_no_middle_dots),
         ("No raw LaTeX $...$ in canvas fillText()", check_no_raw_latex_in_filltext),
         ("No raw math tokens (log_10, M_sun, cm^-2, cm^-3, s^-1) in UI strings", check_no_raw_math_in_ui_strings),
+        ("No raw ASCII math (log10, T_dust, Lsun) in canvas fillText()", check_no_ascii_math_in_filltext),
+        ("No emoji in UI sources", check_no_emoji),
+        ("No gradient text", check_no_gradient_text),
+        ("No count badges", check_no_count_badges),
+        ("Button targets >= 24 px tall (WCAG 2.2 SC 2.5.8)", check_target_size),
+        ("Hardcoded hex text contrast >= 4.5:1 (WCAG AA)", check_hex_text_contrast),
         ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
         ("Valid local relative links in README.md", check_readme_relative_links),
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),

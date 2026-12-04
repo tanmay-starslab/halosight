@@ -1,0 +1,98 @@
+"""Fixture tests for the owner-rule checks in scripts/audit_ui_invariants.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_SPEC = importlib.util.spec_from_file_location(
+    "audit_ui_invariants", Path(__file__).resolve().parents[1] / "audit_ui_invariants.py"
+)
+audit = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(audit)
+
+
+def _tree(tmp_path: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return tmp_path
+
+
+BAD = {
+    "ui/src/components/A.ts": (
+        "ctx.fillText('log10(lambda L_lambda / Lsun)', 0, 0);\n"
+        "ctx.fillText(\n  `t_quench = ${t} Gyr`,\n  0,\n  0,\n);\n"
+        '<span class="x-badge">${historyCount} runs</span>\n'
+        "this.catTabBadgeEl.textContent = String(count);\n"
+        "el.textContent = 'Done \U0001F680';\n"
+        "const css = `.mini-btn { height: 19px; }`;\n"
+    ),
+    "ui/src/styles/a.css": (
+        ".ba-btn-primary { background: #0284c7; color: #ffffff; }\n"
+        ".ba-del-btn { width: 22px; height: 22px; }\n"
+        ".title { background-clip: text; }\n"
+    ),
+    "portals/shared/js/x.js": "const s = 'a · b';\n",
+}
+
+GOOD = {
+    "ui/src/components/A.ts": (
+        "drawMathText(ctx, 'log_{10}(λ L_{λ} / L_{⊙})', 0, 0);\n"
+        "ctx.fillText(this.view === 'edge_on' ? 'EDGE' : 'FACE', 0, 0);\n"
+        "ctx.fillText(`${row.t_quench.toFixed(1)} Gyr`, 0, 0);\n"
+        '<span class="agent-ws-muted">${historyCount} runs</span>\n'
+        "el.textContent = 'M☉ ★ ✓';\n"
+        "const css = `.mini-btn { height: 24px; }`;\n"
+    ),
+    "ui/src/styles/a.css": (
+        "/* .old-btn { height: 12px; } */\n"
+        ".ba-btn-primary { background: #0369a1; color: #ffffff; }\n"
+        ".ba-del-btn { width: 22px; height: 22px; min-height: 24px; }\n"
+        ".chip { height: 18px; }\n"
+    ),
+    "portals/shared/js/x.js": "// alpha = a · clamp(v)\n/* n³ · c bytes */\nconst url = 'https://x';\n",
+}
+
+CHECKS = [
+    audit.check_no_ascii_math_in_filltext,
+    audit.check_no_emoji,
+    audit.check_no_gradient_text,
+    audit.check_no_count_badges,
+    audit.check_target_size,
+    audit.check_hex_text_contrast,
+    audit.check_no_middle_dots,
+]
+
+
+@pytest.mark.parametrize("check", CHECKS, ids=lambda f: f.__name__)
+def test_check_flags_violation(tmp_path: Path, check) -> None:
+    _, violations = check(_tree(tmp_path, BAD))
+    assert violations, f"{check.__name__} missed the violating fixture"
+
+
+@pytest.mark.parametrize("check", CHECKS, ids=lambda f: f.__name__)
+def test_check_passes_clean_tree(tmp_path: Path, check) -> None:
+    _, violations = check(_tree(tmp_path, GOOD))
+    assert violations == []
+
+
+def test_ascii_math_counts_each_bad_label(tmp_path: Path) -> None:
+    _, violations = audit.check_no_ascii_math_in_filltext(_tree(tmp_path, BAD))
+    assert len(violations) == 2  # single-line and multi-line fillText calls
+
+
+def test_contrast_ratio_matches_wcag_reference() -> None:
+    assert audit.contrast_ratio("#ffffff", "#000000") == pytest.approx(21.0)
+    assert audit.contrast_ratio("#ffffff", "#0284c7") == pytest.approx(4.10, abs=0.01)
+    assert audit.contrast_ratio("#ffffff", "#0277bd") >= 4.5  # dark --accent-primary
+
+
+def test_repository_passes_owner_rule_checks() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for check in CHECKS:
+        _, violations = check(root)
+        assert violations == [], violations[:5]
