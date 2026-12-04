@@ -8817,8 +8817,12 @@ window.addEventListener("keydown", (e) => {
   }
 
   const key = typeof e.key === "string" ? e.key : "";
-  const lower = key.toLowerCase();
   const code = typeof e.code === "string" ? e.code : "";
+  // Non-Latin layouts (Cyrillic, Greek): match letter shortcuts by physical key, like the host.
+  const lower =
+    /^(?!\p{Script=Latin})\p{L}$/u.test(key) && /^Key[A-Z]$/.test(code)
+      ? code.slice(3).toLowerCase()
+      : key.toLowerCase();
   const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
   const isInteractiveSpaceControl =
     tag === "BUTTON" ||
@@ -8875,6 +8879,14 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (typing) return;
+
+  // [ ] \ typed with Option or AltGr (DE, FR, ES, Nordic layouts); the host applies the rule.
+  if ((key === "[" || key === "]" || key === "\\") && !e.metaKey && (e.altKey || e.shiftKey)) {
+    e.preventDefault();
+    e.stopPropagation();
+    forwardKeyToParent(e);
+    return;
+  }
 
   if (
     (key === " " || code === "Space") &&
