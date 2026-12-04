@@ -95,6 +95,7 @@ fn output_fingerprint() {
         box_rvir: None,
         depth_kpc: None,
         n_pix: 512,
+        deposition: Default::default(),
         model: Default::default(),
     };
     let t = Instant::now();

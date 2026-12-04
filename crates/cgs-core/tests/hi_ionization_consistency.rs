@@ -106,6 +106,7 @@ fn field_maps_honour_and_label_the_model() {
                 box_rvir: None,
                 depth_kpc: None,
                 n_pix: 32,
+                deposition: Default::default(),
                 model,
             },
         )
