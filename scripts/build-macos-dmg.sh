@@ -111,6 +111,10 @@ if [[ -n "${TARGET_TRIPLE}" ]]; then
   TAURI_ARGS+=(--target "${TARGET_TRIPLE}")
 fi
 
+# Distributed DMGs keep each target's default CPU: a set RUSTFLAGS (even empty) overrides the
+# x86-64-v2 default in .cargo/config.toml, which would drop pre-Nehalem Intel Macs.
+export RUSTFLAGS="${RUSTFLAGS-}"
+
 (
   cd "${REPO_ROOT}/src-tauri"
   cargo tauri "${TAURI_ARGS[@]}"

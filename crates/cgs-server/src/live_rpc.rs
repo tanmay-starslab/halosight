@@ -2319,6 +2319,7 @@ async fn execute_live_projection_job(
             box_rvir: None,
             depth_kpc,
             n_pix: job.resolution,
+            model: Default::default(),
         };
 
         let map = render_field_map(snap, &map_req)?;
