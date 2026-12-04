@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -105,6 +106,13 @@ class AthenaUnitsTest(unittest.TestCase):
         _, arr, _, stats = bridge.load_amr_via_yt(path)
         np.testing.assert_allclose(arr["temp_k"], 10.0)
         self.assertIn("1024 of 1024 cells outside 10 K to 1e10 K", "\n".join(stats["unit_warnings"]))
+
+    def test_no_cgs_fallback_when_root_attrs_unreadable(self):
+        path, _ = self._file()
+        _units(self.dir)
+        with mock.patch.object(bridge, "_athena_root_attrs", return_value=None):
+            with self.assertRaisesRegex(ValueError, "refusing cgs code units"):
+                bridge.load_amr_via_yt(path)
 
     def test_non_cartesian_gr_coordinates_rejected(self):
         path, _ = self._file(coordinates=b"tilted")

@@ -2596,8 +2596,8 @@ def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
         raise ValueError(
             f"{os.path.basename(path)} is an Athena++ dump in code units and no {', '.join(missing)} "
             f"was given. Write {ATHENA_UNITS_FILE} next to it (or pass --athena-units FILE), e.g. "
-            '{"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], "time_unit": [1, "Myr"], '
-            '"mu": 0.6, "periodicity": [true, true, true]}'
+            '{"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], "time_unit": [1, "Myr"]} '
+            "(optional: mu, gamma, iso_sound_speed, periodicity)"
         )
     out = {
         "units_override": {k: _athena_unit(opts[k]) for k in ATHENA_UNIT_KEYS},
@@ -2701,6 +2701,9 @@ def load_amr_via_yt(
             ds, notes = _load_athena_pp(path, athena, athena_units)
         else:
             ds = yt.load(path)
+            if str(getattr(ds, "dataset_type", "")).startswith("athena_pp"):
+                # Root attributes unreadable, so yt would load it in its cgs default units.
+                raise ValueError(f"cannot read the Athena++ root attributes of {path}; refusing cgs code units")
     except YTUnidentifiedDataType as exc:
         raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
     except YTAmbiguousDataType as exc:
