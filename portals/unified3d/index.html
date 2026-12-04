@@ -6025,6 +6025,16 @@ function rebuildSvoWireframe3D() {
     viewer.scene.add(svoWireframeGroup);
   }
   disposeSvoWireframe3D();
+  // Bricks are in the loaded (disk) frame, like the cube: place them the way viewer3d.js places the volume mesh.
+  const F = isLocalViz ? viewer.frame : null;
+  svoWireframeGroup.matrixAutoUpdate = false;
+  if (F?.xhat && F?.yhat && F?.Lhat) {
+    const V = (a) => new T.Vector3(a[0], a[1], a[2]).normalize();
+    svoWireframeGroup.matrix.makeBasis(V(F.xhat), V(F.yhat), V(F.Lhat));
+  } else {
+    svoWireframeGroup.matrix.identity();
+  }
+  svoWireframeGroup.updateMatrixWorld(true);
 
   if (!adaptiveLodState.wireframeEnabled || !Array.isArray(adaptiveLodState.bricks) || adaptiveLodState.bricks.length === 0) {
     viewer.render?.();
@@ -6190,7 +6200,7 @@ async function runSvoZoom3D(msg) {
         // brick streaming falls back to the dense path on its own
       }
       v.render?.();
-      status("step", { step: i + 1, total: plan.steps.length, zoomScaleKpc: step.zoom_scale_kpc });
+      status("step", { step: i + 1, total: plan.steps.length, zoomScaleKpc: step.zoom_scale_kpc, sampleTooSparse: Boolean(step.sample_too_sparse) });
       await nextFrame();
     },
   });

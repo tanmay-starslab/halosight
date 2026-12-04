@@ -10,14 +10,6 @@ export function loadedToScene(a, frame) {
   return [0, 1, 2].map((i) => a[0] * x[i] + a[1] * y[i] + a[2] * l[i]);
 }
 
-/** Scene -> loaded-snapshot frame [kpc] (inverse of loadedToScene for an orthonormal basis). */
-export function sceneToLoaded(p, frame) {
-  const x = frame?.xhat, y = frame?.yhat, l = frame?.Lhat;
-  if (!x || !y || !l) return [p[0], p[1], p[2]];
-  const dot = (u) => p[0] * u[0] + p[1] * u[1] + p[2] * u[2];
-  return [dot(x), dot(y), dot(l)];
-}
-
 /** Request body: the overlay's SVO settings, the iframe's object selection, and an optional target. */
 export function buildSvoZoomPlanRequest({ lod = {}, params, targetKpc } = {}) {
   const body = {

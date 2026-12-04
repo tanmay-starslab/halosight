@@ -7,7 +7,6 @@ import {
   cameraDistanceForScale,
   loadedToScene,
   runSvoZoomLadder,
-  sceneToLoaded,
   stepFocus,
   stepToLodBricks,
   zoomPlanProblem,
@@ -79,14 +78,14 @@ describe('Wave 88C zoom ladder client', () => {
     assert.equal(zoomPlanProblem({ error: 'steps must be in 2..=16' }), 'plan has no steps');
   });
 
-  it('round-trips loaded and scene coordinates through an orthonormal frame', () => {
+  it('maps loaded (disk-frame) coordinates to the scene like the volume mesh basis', () => {
+    // viewer3d.js places the cube with matrix.makeBasis(xhat, yhat, Lhat): scene = a0*xhat + a1*yhat + a2*Lhat.
     const c = Math.SQRT1_2;
     const frame = { xhat: [c, c, 0], yhat: [-c, c, 0], Lhat: [0, 0, 1] };
-    const p = [10, -30, 10];
-    const s = loadedToScene(p, frame);
-    const back = sceneToLoaded(s, frame);
-    for (let i = 0; i < 3; i++) assert.ok(Math.abs(back[i] - p[i]) < 1e-12);
-    assert.deepEqual(loadedToScene(p, null), p);
+    const s = loadedToScene([10, -30, 10], frame);
+    const want = [10 * c + 30 * c, 10 * c - 30 * c, 10];
+    for (let i = 0; i < 3; i++) assert.ok(Math.abs(s[i] - want[i]) < 1e-12);
+    assert.deepEqual(loadedToScene([10, -30, 10], null), [10, -30, 10]);
   });
 
   it('places the camera so the visible half-height equals the zoom half-extent', () => {
@@ -125,6 +124,10 @@ describe('Wave 88C zoom ladder client', () => {
     assert.match(html, /const upload = applyAdaptiveLod3D\(/);
     assert.match(html, /await upload;/);
     assert.match(html, /return syncWebGpuSvoBricksHook\(\);/);
+    // the brick wireframe uses the same disk-frame basis as the camera target and the volume mesh
+    const wire = html.slice(html.indexOf('function rebuildSvoWireframe3D'), html.indexOf('function applyAdaptiveLod3D'));
+    assert.match(wire, /svoWireframeGroup\.matrix\.makeBasis\(V\(F\.xhat\), V\(F\.yhat\), V\(F\.Lhat\)\)/);
+    assert.match(html, /sampleTooSparse: Boolean\(step\.sample_too_sparse\)/);
     assert.doesNotMatch(html.slice(html.indexOf('async function runSvoZoom3D')), /^[\s\S]{0,4000}\/api\/simulation\/open/);
     const main = readFileSync(resolve(REPO_ROOT, 'ui/src/main.ts'), 'utf8');
     assert.match(main, /viewport\.zoomToSvoTarget\(hotspot\.center_kpc\)/);
