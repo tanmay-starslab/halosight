@@ -178,6 +178,17 @@ pub struct SnapshotMeta {
     pub yhat: [f64; 3],
     #[serde(default = "default_lhat")]
     pub lhat: [f64; 3],
+    /// Cosmology from the snapshot header; `None` when the source carries none (CGS1 files,
+    /// synthetic presets, non-cosmological runs). See [`SnapshotMeta::cosmology_or_planck18`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+}
+
+impl SnapshotMeta {
+    /// Header cosmology, else Planck 2018 (Planck Collaboration VI 2020, Table 2).
+    pub fn cosmology_or_planck18(&self) -> crate::cosmology::FlatLcdmCosmology {
+        self.cosmology.unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18)
+    }
 }
 
 /// Optional SoA `PartType4` stellar particle container with exact AB band luminosities [`L_AB0`]
@@ -1224,6 +1235,7 @@ impl GasSnapshot {
                 xhat,
                 yhat,
                 lhat,
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1493,6 +1505,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1796,6 +1809,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -1925,6 +1939,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -2042,6 +2057,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,
@@ -2160,6 +2176,7 @@ impl GasSnapshot {
                 xhat: default_xhat(),
                 yhat: default_yhat(),
                 lhat: default_lhat(),
+                cosmology: None,
             },
             x_kpc,
             y_kpc,

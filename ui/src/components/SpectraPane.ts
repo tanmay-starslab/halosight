@@ -5059,7 +5059,7 @@ export class SpectraPane {
           data-action="expand-ion"
           data-tip-title="Expand &amp; Voigt Fit"
           data-tip="Open high-res single-ion velocity zoom, Voigt decomposition &amp; O−C residuals (or double-click subplot)."
-          style="height:22px;padding:0 9px;font-size:10.5px;gap:4px;"
+          style="height:24px;padding:0 9px;font-size:10.5px;gap:4px;"
         >
           <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M10 2h4v4M6 14H2v-4M14 2L9.5 6.5M2 14l4.5-4.5"/>

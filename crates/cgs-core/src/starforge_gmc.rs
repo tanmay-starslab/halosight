@@ -473,7 +473,7 @@ pub struct StarforgeCloudPreset {
     pub t_ff_myr: f64,
 }
 
-/// Entry on the Cosmic Gas Studio multi-scale ladder placing STARFORGE below ISM disks.
+/// Entry on the HaloSight multi-scale ladder placing STARFORGE below ISM disks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScaleLadderTier {
     pub tier_id: String,
@@ -735,7 +735,7 @@ pub struct StarforgeAnalyzeResult {
 // Built-in Scale Ladder, Presets, Schema Inspector & Release Guide
 // ============================================================================
 
-/// Build the Cosmic Gas Studio multi-scale ladder explicitly placing STARFORGE at the
+/// Build the HaloSight multi-scale ladder explicitly placing STARFORGE at the
 /// Sub-pc GMC & Individual Star-Formation tier below ISM disks.
 pub fn starforge_scale_ladder() -> Vec<ScaleLadderTier> {
     vec![
@@ -1115,8 +1115,8 @@ pub fn starforge_data_guide() -> StarforgeDataGuide {
             "Zenodo STARFORGE Snapshot & Sink Catalog Archives".into(),
             "starforge-tools CLI & Python reader (GIZMO HDF5 PartType0 + PartType5)".into(),
         ],
-        python_snippet: "pip install starforge-tools\n# Download a public M2e4 snapshot via FlatHUB / Zenodo (see docs):\n# https://starforge-tools.readthedocs.io/en/latest/getdata.html\n# Inspect PartType0 gas + PartType5 protostars locally in Cosmic Gas Studio:\n# File -> Open Simulation / Snapshot -> snapshot_XXX.hdf5".into(),
-        byo_hdf5_note: "Cosmic Gas Studio never bundles multi-GB raw snapshots in the repository. Use calibrated physical presets for instant diagnostics, or open your own downloaded GIZMO/STARFORGE HDF5 snapshots (PartType0 + PartType5) locally.".into(),
+        python_snippet: "pip install starforge-tools\n# Download a public M2e4 snapshot via FlatHUB / Zenodo (see docs):\n# https://starforge-tools.readthedocs.io/en/latest/getdata.html\n# Inspect PartType0 gas + PartType5 protostars locally in HaloSight:\n# File -> Open Simulation / Snapshot -> snapshot_XXX.hdf5".into(),
+        byo_hdf5_note: "HaloSight never bundles multi-GB raw snapshots in the repository. Use calibrated physical presets for instant diagnostics, or open your own downloaded GIZMO/STARFORGE HDF5 snapshots (PartType0 + PartType5) locally.".into(),
         primary_citations: vec![
             "Grudić et al. (2021), MNRAS 506, 2199 — STARFORGE methods & physics framework".into(),
             "Grudić et al. (2022), MNRAS 512, 216 — Fiducial M2e4 full-physics run (jets, radiation, winds, SNe)".into(),
@@ -2216,7 +2216,7 @@ pub fn analyze_starforge_gmc(req: &StarforgeAnalyzeRequest) -> StarforgeAnalyzeR
 /// Export STARFORGE GMC diagnostics, IMF bins, $N$-PDF, and $\mathrm{SFE}(t)$ as multi-section CSV.
 pub fn format_starforge_csv(res: &StarforgeAnalyzeResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Cosmic Gas Studio - STARFORGE Sub-pc GMC & Individual Star-Formation Diagnostics\n");
+    out.push_str("# HaloSight - STARFORGE Sub-pc GMC & Individual Star-Formation Diagnostics\n");
     out.push_str(&format!("# Preset: {} ({})\n", res.preset.label, res.preset.id));
     out.push_str("# Attribution (CC-BY 4.0): Dávid Guszejnov, Mike Grudić, and the STARFORGE Project\n");
     out.push_str("# References: Grudic et al. (2021, MNRAS 506, 2199); Grudic et al. (2022, MNRAS 512, 216); Guszejnov et al. (2021, 2022)\n\n");
@@ -2317,7 +2317,7 @@ pub fn format_starforge_apj_latex(res: &StarforgeAnalyzeResult) -> String {
 \startdata
 {short} (Jets: {jets}) & ${m_cloud:.2e}$ & ${r_pc:.1}$ / ${dx_au:.0}$ & ${alpha_vir:.2}$ & ${sfe_pct:.2}$ & ${m_peak:.2}$ (${ks_d:.3}$) & ${sig_ln:.2}$ / ${pl_a:.2}$ & ${pdot:.2e}$ / ${lq0:.2}$ \\
 \enddata
-\tablecomments{{Sub-pc Giant Molecular Cloud diagnostics computed in Cosmic Gas Studio following \citet{{Grudic2021}}, \citet{{Grudic2022}}, and \citet{{Guszejnov2021,Guszejnov2022}}. Reference IMFs: \citet{{Chabrier2005}} ($\chi^2_\nu = {chi2_chab:.2}$, $p_{{\rm KS}} = {ksp_chab:.3}$) and \citet{{Kroupa2001}} ($\chi^2_\nu = {chi2_krou:.2}$). CC-BY 4.0 attribution: D\'avid Guszejnov, Mike Grudi\'c, and the STARFORGE Project.}}
+\tablecomments{{Sub-pc Giant Molecular Cloud diagnostics computed in HaloSight following \citet{{Grudic2021}}, \citet{{Grudic2022}}, and \citet{{Guszejnov2021,Guszejnov2022}}. Reference IMFs: \citet{{Chabrier2005}} ($\chi^2_\nu = {chi2_chab:.2}$, $p_{{\rm KS}} = {ksp_chab:.3}$) and \citet{{Kroupa2001}} ($\chi^2_\nu = {chi2_krou:.2}$). CC-BY 4.0 attribution: D\'avid Guszejnov, Mike Grudi\'c, and the STARFORGE Project.}}
 \end{{deluxetable*}}
 "#,
         label = res.preset.label,

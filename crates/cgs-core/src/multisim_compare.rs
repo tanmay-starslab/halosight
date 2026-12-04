@@ -1276,6 +1276,7 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,

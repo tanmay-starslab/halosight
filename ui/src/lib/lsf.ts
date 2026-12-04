@@ -117,7 +117,7 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
   const out = new Float64Array(flux.length);
   for (let i = 0; i < flux.length; i++) {
     const f = flux[i];
-    const sigma = Math.sqrt(Math.max(f, 0) + 0.15 * 0.15) / s;
+    const sigma = Math.sqrt((Math.max(f, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
     const u1 = Math.max(nextF64(), 1e-12);
     const u2 = nextF64();
     out[i] = f + Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * sigma;

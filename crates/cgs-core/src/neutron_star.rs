@@ -2174,7 +2174,7 @@ pub fn format_neutron_star_bibtex() -> String {
 /// Format RFC-4180 CSV containing the TOV M-R-Lambda sequence and EoS scorecard.
 pub fn format_neutron_star_csv(res: &NeutronStarResult) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str("# Cosmic Gas Studio - Neutron Star EoS & Relativistic TOV Export (Wave 60A)\r\n");
+    out.push_str("# HaloSight - Neutron Star EoS & Relativistic TOV Export (Wave 60A)\r\n");
     let _ = write!(
         out,
         "# EoS: {}, stiffness_scale={:.3}, M_TOV={:.4} M_sun, R_1.4={:.3} km, Lambda_1.4={:.1}, Lambda_tilde_GW170817={:.1}\r\n",

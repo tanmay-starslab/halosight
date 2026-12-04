@@ -51,7 +51,8 @@ export type RenderGlassIconName =
   | 'spec-voigt'
   | 'spec-frame-rest'
   | 'export-fits'
-  | 'export-png';
+  | 'export-png'
+  | 'export-html';
 
 export const RENDER_GLASS_ICONS: Readonly<Record<RenderGlassIconName, string>> = {
   ...CORE_CONTROL_GLASS_ICONS,
@@ -584,6 +585,24 @@ export const RENDER_GLASS_ICONS: Readonly<Record<RenderGlassIconName, string>> =
       '<path d="M8.4 18L13.2 13.4L16.4 16.1L19.8 12.2L23.6 18Z" fill="#e0f2fe" fill-opacity="0.72"/>',
       // Downward download arrow
       '<path d="M16 16.4V24.6M12.8 21.6L16 24.8L19.2 21.6" fill="none" stroke="#fde68a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    ].join(''),
+  ),
+
+  'export-html': buildGlassIcon(
+    'export-html',
+    PALETTES.emeraldSync,
+    [
+      '<linearGradient id="hsr-export-html-sheet" x1="0" y1="0" x2="1" y2="1">',
+      '<stop offset="0%" stop-color="#a7f3d0" stop-opacity="0.62"/>',
+      '<stop offset="100%" stop-color="#0f766e" stop-opacity="0.6"/>',
+      '</linearGradient>',
+    ].join(''),
+    [
+      // Self-contained web page: a sheet with a folded corner carrying angle-bracket markup
+      '<path d="M9.4 6.4H19.2L23.6 10.8V24.2C23.6 25 23 25.6 22.2 25.6H9.4C8.6 25.6 8 25 8 24.2V7.8C8 7 8.6 6.4 9.4 6.4Z" fill="url(#hsr-export-html-sheet)" stroke="#d1fae5" stroke-width="1.1" stroke-linejoin="round"/>',
+      '<path d="M19.2 6.4V10.8H23.6" fill="none" stroke="#d1fae5" stroke-width="1.1" stroke-linejoin="round"/>',
+      '<path d="M13.6 14.2L10.8 17L13.6 19.8M18 14.2L20.8 17L18 19.8" fill="none" stroke="#fde68a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+      '<path d="M16.6 13.4L15 20.6" stroke="#ecfdf5" stroke-width="1.4" stroke-linecap="round"/>',
     ].join(''),
   ),
 

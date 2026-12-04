@@ -885,7 +885,7 @@ pub fn lift_parameters(pipeline: &MacroPipeline) -> Vec<MacroParam> {
                         MacroParamKind::String,
                         Value::String(oid.to_string()),
                         None,
-                        "Active Cosmic Gas Studio object identifier",
+                        "Active HaloSight object identifier",
                     );
                 }
                 if let Some(st) = suite.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -969,7 +969,7 @@ pub fn lift_parameters(pipeline: &MacroPipeline) -> Vec<MacroParam> {
                         MacroParamKind::String,
                         Value::String(oid.to_string()),
                         None,
-                        "Active Cosmic Gas Studio object identifier",
+                        "Active HaloSight object identifier",
                     );
                 }
                 if impact_kpc.is_finite() {
@@ -1037,7 +1037,7 @@ pub fn lift_parameters(pipeline: &MacroPipeline) -> Vec<MacroParam> {
                         MacroParamKind::String,
                         Value::String(oid.to_string()),
                         None,
-                        "Active Cosmic Gas Studio object identifier",
+                        "Active HaloSight object identifier",
                     );
                 }
             }
@@ -1270,7 +1270,7 @@ fn validate_pipeline_inner(
         ));
     }
     if pipeline.title.trim().is_empty() {
-        warnings.push("Pipeline title is empty; defaulting to 'Cosmic Gas Studio Pipeline'".into());
+        warnings.push("Pipeline title is empty; defaulting to 'HaloSight Pipeline'".into());
     }
     if pipeline.steps.len() > MAX_MACRO_STEPS {
         errors.push(format!(
@@ -1337,7 +1337,7 @@ fn validate_pipeline_inner(
     let normalized_pipeline = if valid && build_normalized {
         let mut norm = pipeline.clone();
         if norm.title.trim().is_empty() {
-            norm.title = "Cosmic Gas Studio Pipeline".to_string();
+            norm.title = "HaloSight Pipeline".to_string();
         }
         if norm.server_url.trim().is_empty() {
             norm.server_url = default_server_url();
@@ -2070,7 +2070,7 @@ fn compile_python_validated(
     let citations = generate_citations(&build_citation_context(pipeline, &lifted));
 
     let title_clean = if pipeline.title.trim().is_empty() {
-        "Cosmic Gas Studio Pipeline"
+        "HaloSight Pipeline"
     } else {
         pipeline.title.trim()
     };
@@ -2103,7 +2103,7 @@ fn compile_python_validated(
     script.push_str("# ============================================================================\n");
     let _ = writeln!(
         script,
-        "# Cosmic Gas Studio Reproducible Pipeline: {}",
+        "# HaloSight Reproducible Pipeline: {}",
         py_comment_text(title_clean)
     );
     let _ = writeln!(script, "# CGS Version:    {}", py_comment_text(&pipeline.cgs_version));
@@ -2137,7 +2137,7 @@ fn compile_python_validated(
     script.push_str("    results: dict[str, object] = {\"provenance_sha256\": PIPELINE_SHA256}\n");
     script.push_str("    with CgsClient(CGS_SERVER_URL) as client:\n");
     script.push_str("        health = client.health()\n");
-    script.push_str("        print(\"Connected to Cosmic Gas Studio:\", health.get(\"version\", \"unknown\"))\n");
+    script.push_str("        print(\"Connected to HaloSight:\", health.get(\"version\", \"unknown\"))\n");
 
     let mut any_enabled = false;
     let mut step_idx = 0usize;
@@ -2304,7 +2304,7 @@ pub fn compile_ipynb(
     let citations = generate_citations(&build_citation_context(pipeline, &lifted));
 
     let title_clean = if pipeline.title.trim().is_empty() {
-        "Cosmic Gas Studio Pipeline"
+        "HaloSight Pipeline"
     } else {
         pipeline.title.trim()
     };
@@ -2342,7 +2342,7 @@ pub fn compile_ipynb(
     // Cell 1 (Markdown): Title, timestamp, CGS version, SHA-256 provenance, active object summary
     let header_md = format!(
         "# {}\n\n\
-        Reproducible astrophysics notebook compiled by **Cosmic Gas Studio v{}**.\n\n\
+        Reproducible astrophysics notebook compiled by **HaloSight v{}**.\n\n\
         | Provenance Field | Value |\n\
         | --- | --- |\n\
         | **Active Object** | {} |\n\
@@ -2394,7 +2394,7 @@ pub fn compile_ipynb(
     // Cell 3 (Code): CgsClient connection & health check
     let connect_code = "client = CgsClient(CGS_SERVER_URL)\n\
         health = client.health()\n\
-        print(f\"Connected to Cosmic Gas Studio v{health.get('version', 'unknown')} at {CGS_SERVER_URL}\")\n\
+        print(f\"Connected to HaloSight v{health.get('version', 'unknown')} at {CGS_SERVER_URL}\")\n\
         health"
         .to_string();
     cells_json.push(make_code_cell("cgs-cell-03-connect", &connect_code));
@@ -2545,7 +2545,7 @@ pub fn compile_batch_plan(req: &BatchSweepRequest) -> Result<BatchPlanResult, St
     }
     targets_list_literal.push(']');
     let title_clean = if req.pipeline.title.trim().is_empty() {
-        "Cosmic Gas Studio Batch Sweep"
+        "HaloSight Batch Sweep"
     } else {
         req.pipeline.title.trim()
     };
@@ -2573,7 +2573,7 @@ pub fn compile_batch_plan(req: &BatchSweepRequest) -> Result<BatchPlanResult, St
     targets: list[object] = BATCH_TARGETS,
     output_csv: str = BATCH_OUTPUT_CSV,
 ) -> list[dict[str, object]]:
-    """Run the parameterized Cosmic Gas Studio pipeline across every target and write a CSV summary."""
+    """Run the parameterized HaloSight pipeline across every target and write a CSV summary."""
     rows: list[dict[str, object]] = []
     for target in targets:
         override = {**PARAMS, BATCH_SWEEP_PARAM: target}

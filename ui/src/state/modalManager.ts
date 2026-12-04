@@ -1,5 +1,5 @@
 /**
- * Centralized ModalManager for Cosmic Gas Studio (Wave 42B).
+ * Centralized ModalManager for HaloSight (Wave 42B).
  *
  * Guarantees across every studio modal, lab dialog, command palette, and drawer:
  * 1. Automatic mutual exclusion (opening any exclusive modal closes all other open exclusive modals).

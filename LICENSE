@@ -25,7 +25,7 @@ SOFTWARE.
 Data Attribution & Third-Party Simulation Notice
 
 The MIT License above applies exclusively to the first-party source code,
-documentation, and vector brand assets of Cosmic Gas Studio.
+documentation, and vector brand assets of HaloSight.
 
 Hosted volumetric cubes, sightline catalogs, photoionization/emission tables,
 and any locally loaded simulation snapshots remain the scientific intellectual
@@ -37,5 +37,5 @@ UVB; GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
 1996 atomic data).
 
 Publications using derived visualizations, column densities, equivalent widths,
-or synthetic spectra produced with Cosmic Gas Studio must cite the relevant
+or synthetic spectra produced with HaloSight must cite the relevant
 upstream simulation papers and CLOUDY release listed in USEOFDATA.md.
