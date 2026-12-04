@@ -989,6 +989,7 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
     // CGS1 v4 round-trip with ElementAbundances
     let snap = GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: "v4_elem".into(),
             format: SimFormat::ArepoTng,
             num_cells: 2,

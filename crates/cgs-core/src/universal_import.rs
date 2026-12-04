@@ -4083,6 +4083,7 @@ pub fn convert_to_gas_snapshot(
 
     let snapshot = GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: dataset_name.clone(),
             format: raw.detection.format.sim_format(),
             num_cells: n,

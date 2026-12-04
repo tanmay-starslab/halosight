@@ -1264,6 +1264,7 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
 
     let snap = GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: name.clone(),
             format: phys.format,
             num_cells: x_kpc.len(),

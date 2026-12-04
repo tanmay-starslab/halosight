@@ -2521,6 +2521,7 @@ mod tests {
         let n = x.len();
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

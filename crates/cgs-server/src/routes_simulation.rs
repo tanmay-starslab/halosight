@@ -972,6 +972,7 @@ fn fits_cube_to_gas_snapshot(
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: display_name,
             format: SimFormat::CgsBinary,
             num_cells,

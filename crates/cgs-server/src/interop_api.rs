@@ -745,6 +745,7 @@ pub async fn volume_push_raw_handler(
 
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: name_clean.clone(),
                 format: SimFormat::NumpyNpz,
                 num_cells: total_voxels,
