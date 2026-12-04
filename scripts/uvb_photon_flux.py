@@ -21,6 +21,13 @@ H_ERG_S = 6.62607015e-27  # CODATA 2018
 RYD_EV = 13.605693122994  # CODATA 2018
 Z_NODES = (0.0, 0.5, 1.0, 2.0, 3.0)
 TRAPZ = getattr(np, "trapezoid", None) or np.trapz  # numpy < 2.0 has only trapz
+FG11_SHA256 = {  # fg_uvb_dec11_z_{z}.dat from fg_uvb_dec11.zip
+    0.0: "8049c6ea634edb9af50feffd0f9a98738040e8a5fd47f5524aec69f25c1bb710",
+    0.5: "1873cca7d962e4df14d3d645ac3e67b2e72ecf2552709ddccc4e54a45ae9dbcb",
+    1.0: "aa95b78a7f2f06fc4a3725d379d3169de318b9b52414c3f912763471fd440074",
+    2.0: "a777d8c9da950d5f743233ec5b8950b6976f8c89bdfe4b3d4e0390a0882a79d0",
+    3.0: "4a46796729e9accd346f08fb69008b3bbe5e77d6c55c04c8c5816048fd0c3bc6",
+}
 FG20_SHA256 = "d0c04468e1fe8543d682ac67da2534404b9a999ab92f302450ddaf86f0b2bafe"
 
 
@@ -51,13 +58,14 @@ def treecool_gamma(path: Path, z: float) -> float:
 
 def main(uvb: Path) -> None:
     fg11 = uvb / "fg_uvb_dec11" / "fg_uvb_dec11"
-    print("FG11  z  log10_Phi_H  Gamma_HI/TREECOOL  sha256")
+    print("FG11  z  log10_Phi_H  Gamma_HI/TREECOOL")
     for z in Z_NODES:
         f = fg11 / f"fg_uvb_dec11_z_{z}.dat"
+        if hashlib.sha256(f.read_bytes()).hexdigest() != FG11_SHA256[z]:
+            sys.exit(f"{f} does not match the FG11 Dec 2011 file")
         d = np.loadtxt(f)
         lp, g = phi_gamma(d[:, 0], d[:, 1])
-        sha = hashlib.sha256(f.read_bytes()).hexdigest()
-        print(f"      {z}  {lp:.4f}  {g / treecool_gamma(fg11 / 'TREECOOL_fg_dec11', z):.3f}  {sha}")
+        print(f"      {z}  {lp:.4f}  {g / treecool_gamma(fg11 / 'TREECOOL_fg_dec11', z):.3f}")
 
     f20 = uvb / "fg20" / "fg20_spec_nu.dat"
     if hashlib.sha256(f20.read_bytes()).hexdigest() != FG20_SHA256:

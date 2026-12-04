@@ -749,7 +749,7 @@ pub const UVB_LOG10_PHI_H_FG20: [f64; 5] = [4.1102, 4.9551, 5.4195, 5.6511, 5.55
 /// uses in `U(1.0----)`, integrated by `scripts/uvb_photon_flux.py` from the same UVB files
 /// that built the embedded tables: Faucher-Giguere et al. (2009, ApJ 703, 1416; Dec 2011
 /// update) `fg_uvb_dec11_z_*.dat` and Faucher-Giguere (2020, MNRAS 493, 1614)
-/// `fg20_spec_nu.dat` (sha256 `d0c04468...`, pinned in `scripts/cloudy_c23_fg20_grid.py`).
+/// `fg20_spec_nu.dat`; the script checks every file's sha256 (FG20 `d0c04468...`).
 #[inline]
 pub fn log10_uvb_phi_h(redshift: f64, model: IonizationModel) -> f64 {
     let z = redshift.clamp(0.0, 3.0);
