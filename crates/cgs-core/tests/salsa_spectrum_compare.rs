@@ -369,11 +369,8 @@ fn salsa_published_spectra_match_with_tracked_abundances() {
         "HaloSight (solar-scaled abundances, live ray-caster default) vs SALSA, not asserted",
         &run(Abundances::SolarScaled),
     );
-    assert!(
-        res.len() >= 4,
-        "too few absorbing lines in the fixture: {}",
-        res.len()
-    );
+    // Pinned fixture: 3 sightlines x 3 lines, all absorbing; none may drop out silently.
+    assert_eq!(res.len(), 9, "absorbing line comparisons in the fixture");
     let mut fails = Vec::new();
     for r in &res {
         if r.dlog_n.abs() > TOL_DLOG_N

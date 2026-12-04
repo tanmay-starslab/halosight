@@ -3108,7 +3108,10 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   px /= plen; py /= plen; pz /= plen;
 
   const bKpc = Math.max(0, Math.min(1.5, impactB)) * halfKpc * 0.85;
-  const halfLen = halfKpc * 1.1;
+  // Default sightline length, as ScaleLinePreset::sightline_length_kpc: 2 R200c for CGM/ICM,
+  // one box crossing otherwise, clamped to the box (matches the ray the spectra are cast on).
+  const r200 = Number(qs.get("r200c"));
+  const halfLen = (scale === "CGM" || scale === "ICM") && r200 > 0 ? Math.min(r200, halfKpc) : halfKpc;
   return {
     p0: [px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen],
     p1: [px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen],
