@@ -971,10 +971,12 @@ describe('settingsStore', () => {
     assert.ok(termSrc.includes('--cgs-terminal-height'));
     assert.ok(termSrc.includes('terminalAutoSaveArtifacts'));
 
-    // Explorer content is shown whatever experienceMode is, so it carries no beginner-callout hook.
+    // Guided hints live only in the Physical Intuition strip, so no CSS-only callout remains.
     assert.ok(!explorerSrc.includes('data-beginner-callout='));
-    assert.ok(spectraSrc.includes('data-beginner-callout='));
-    assert.ok(labsSrc.includes('data-beginner-callout='));
+    assert.ok(!spectraSrc.includes('data-beginner-callout='));
+    assert.ok(!labsSrc.includes('data-beginner-callout='));
+    assert.ok(spectraSrc.includes('data-slot="physical-intuition-strip"'));
+    assert.ok(labsSrc.includes('data-slot="physical-intuition-strip"'));
 
     const optionalAccentCssSrc = readFileSync(
       resolve(process.cwd(), 'src/styles/accent-themes-optional.css'),
@@ -988,6 +990,6 @@ describe('settingsStore', () => {
     const termCssSrc = readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8');
     assert.ok(termCssSrc.includes('var(--cgs-terminal-height'));
     assert.ok(termCssSrc.includes('var(--cgs-terminal-font-size'));
-    assert.ok(cssSrc.includes("[data-beginner-explanations='false']"));
+    assert.ok(!cssSrc.includes('[data-beginner-callout]'));
   });
 });

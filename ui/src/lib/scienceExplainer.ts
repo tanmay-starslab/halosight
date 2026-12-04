@@ -1,7 +1,7 @@
 /**
  * Concise, publication-accurate 1-sentence physical intuition cards for core
  * astrophysics observables and analysis tools, plus shared "Show Explanations"
- * preference state for Explorer vs. Research modes.
+ * preference state for the Guided/Advanced and Explorer/Research modes.
  */
 
 export type ExplainerCategory =
@@ -211,7 +211,7 @@ let showExplanationsMemoryFallback: ShowExplanationsOverride = null;
  * Read the explicit user override for "Show Explanations":
  * - `true`: explicitly enabled (shown in both Explorer and Research modes)
  * - `false`: explicitly hidden (hidden in both Explorer and Research modes)
- * - `null`: no explicit override yet (shown in Explorer, hidden in Research)
+ * - `null`: no explicit override yet (follow the mode map at `PHYSICAL_INTUITION_SURFACES`)
  */
 export function readShowExplanationsOverride(): ShowExplanationsOverride {
   try {
@@ -296,11 +296,29 @@ export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed
 }
 
 /**
- * Determine whether the Physical Intuition strip should be displayed.
- * When `showExplanationsOverride` is `null` (default), displays automatically in
- * Explorer mode and stays hidden in Research mode. An explicit boolean override
- * (`true` or `false`) always takes precedence so users can show or hide the
- * strip in either mode.
+ * Mode map: the only surfaces that Guided/Advanced (experienceMode) changes.
+ * 3D View, 2D Maps, Studio and the status bar look the same in Guided and
+ * Advanced. (Explorer/Research also reshapes the shell; here it only feeds the
+ * default below.) Tests read this table, and the Settings and palette copy must
+ * not promise more than it lists.
+ *
+ * Default visibility with no override (`shouldDisplayPhysicalIntuition`):
+ *
+ *               | Research | Explorer
+ *   Advanced    | hidden   | shown
+ *   Guided      | shown    | shown
+ *
+ * The Show/Hide Explanations button sets an override that wins over this table
+ * until the next Guided/Advanced change clears it.
+ */
+export const PHYSICAL_INTUITION_SURFACES = [
+  { id: 'spectra', component: 'SpectraPane.ts', where: 'Spectra workspace, or the spectra half of a split layout' },
+  { id: 'labs-hub', component: 'LabsHubModal.ts', where: 'Labs Hub, from any workspace' },
+] as const;
+
+/**
+ * Whether the Physical Intuition strip is shown: an explicit override wins,
+ * otherwise the table above.
  */
 export function shouldDisplayPhysicalIntuition(
   uiMode: 'explorer' | 'research',

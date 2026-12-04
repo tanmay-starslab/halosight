@@ -11,37 +11,44 @@ permissions:
 
 jobs:
   prepare-release:
-    name: Determine Release Draft State
+    name: Check Tag, Version and Release State
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      release_draft: ${{ steps.meta.outputs.release_draft }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Check existing release state
+      # A tag push must match the manifest version, a manual run must start from main, and a
+      # published release is never rebuilt in place: its assets would be replaced.
+      - name: Check tag, manifest version and release state
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           TAG="v${VERSION}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          IS_DRAFT=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft' 2>/dev/null || echo "true")
-          if [ "${IS_DRAFT}" = "false" ]; then
-            echo "Existing published release ${TAG} detected; keeping releaseDraft=false for asset refresh."
-            echo "release_draft=false" >> "$GITHUB_OUTPUT"
+          if OUT=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft' 2>&1); then
+            if [ "${OUT}" = "true" ]; then STATE=draft; else STATE=published; fi
+          elif printf '%s' "${OUT}" | grep -qi "not found"; then
+            STATE=none
           else
-            echo "Using draft-until-complete publish flow (releaseDraft=true) for ${TAG}."
-            echo "release_draft=true" >> "$GITHUB_OUTPUT"
+            echo "::error::could not read release ${TAG}: ${OUT}"
+            exit 1
           fi
+          python3 scripts/release_checks.py ref --event "${GITHUB_EVENT_NAME}" --ref "${GITHUB_REF}" --tag "${TAG}" --state "${STATE}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    needs: prepare-release
+    uses: ./.github/workflows/ci.yml
 
   publish-tauri:
     name: Build ${{ matrix.platform }} (${{ matrix.arch }})
-    needs: prepare-release
+    needs: [prepare-release, ci]
     strategy:
       fail-fast: false
       matrix:
@@ -136,19 +143,41 @@ jobs:
             - **macOS (Apple Silicon M1/M2/M3/M4)**: `.dmg` (`aarch64`)
             - **macOS (Intel)**: `.dmg` (`x64`)
             - **Windows (x64)**: `.msi` / NSIS `.exe`
-            - **Linux (x64)**: `.AppImage` / `.deb`
-          releaseDraft: ${{ needs.prepare-release.outputs.release_draft == 'true' }}
+            - **Linux (x64)**: `.AppImage` / `.deb` / `.rpm`, built on Ubuntu 22.04: needs glibc 2.35 or newer and WebKitGTK 4.1. RHEL/Rocky 8 and 9 hosts are older; use the Apptainer image there (docs/DEPLOYMENT.md).
+
+            `SHA256SUMS` lists the checksum of every file in this release.
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.updater.outputs.args }}
+
+      # The runner image sets the glibc floor of the Linux packages; fail before publishing if a
+      # runner change raises it above the documented 2.35.
+      - name: Check the glibc floor of the Linux binaries
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          DEB=$(find target src-tauri/target -path '*/release/bundle/deb/*.deb' -print -quit 2>/dev/null || true)
+          test -n "${DEB}" || { echo "::error::no .deb bundle found"; exit 1; }
+          dpkg-deb -x "${DEB}" "${RUNNER_TEMP}/deb"
+          python3 scripts/release_checks.py glibc --max 2.35 "${RUNNER_TEMP}"/deb/usr/bin/*
 
   publish-release:
     name: Publish GitHub Release
     needs: [prepare-release, publish-tauri]
-    if: needs.prepare-release.outputs.release_draft == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Upload SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          mkdir assets
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir assets
+          rm -f assets/SHA256SUMS
+          (cd assets && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          gh release upload "${TAG}" assets/SHA256SUMS --repo "${GITHUB_REPOSITORY}" --clobber
+
       - name: Undraft release once all platform builds succeed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

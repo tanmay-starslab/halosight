@@ -2828,6 +2828,8 @@ export class Observatory2DInspector {
           axis: map.projectionAxis,
           ra_deg: exportCelestial ? map.raDeg : undefined,
           dec_deg: exportCelestial ? map.decDeg : undefined,
+          // keep the source cube's sky parity (PPV cubes have RA growing along x)
+          ra_increases_with_x: exportCelestial && (map.wcs?.cdelt1 ?? -1) > 0,
           nx: map.width,
           ny: map.height,
           half_extent_kpc: map.halfExtentKpc,
