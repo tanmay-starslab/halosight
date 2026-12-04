@@ -940,4 +940,5 @@ pub fn mount_science_lab_routes(
             "/api/science/synthetic-ifu/fits",
             post(synthetic_ifu_api::fits_handler),
         )
+        .route("/api/science/ppv/fits", post(synthetic_ifu_api::ppv_fits_handler))
 }
