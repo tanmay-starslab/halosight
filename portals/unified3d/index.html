@@ -2123,6 +2123,22 @@
   .v3d-compare-card .v3d-render-seg {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
+  /* Controls view3d_rules switches off (tooltip gives the reason) */
+  .v3d-render-btn:disabled,
+  .v3d-pill-btn:disabled,
+  #v3d-controls .v3c-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  #v3d-controls .v3c-row label:has(input[type="checkbox"]:disabled) {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  /* Orbit running: the comparator waits (buttons stay selectable) and resumes when the orbit pauses */
+  .v3d-compare-card.is-waiting .v3d-render-seg,
+  .v3d-compare-card.is-waiting .v3d-compare-row {
+    opacity: 0.55;
+  }
   [data-theme="light"] #v3d-compare-badge {
     background: rgba(250, 250, 248, 0.93);
     border-color: rgba(24, 24, 27, 0.16);
@@ -2445,7 +2461,7 @@
         <button type="button" class="v3d-render-btn active" data-v3d-cmp-mode="off" aria-pressed="true" data-tip-title="Field Comparator Off" data-tip="Display only the primary active gas, ion, or emission field.">Off</button>
         <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="swipe" aria-pressed="false" data-tip-title="Live Split Curtain (Swipe)" data-tip="Drag the vertical split divider to compare Field A vs Field B live at 256³ GPU resolution.">Swipe</button>
         <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="blink" aria-pressed="false" data-tip-title="Instant Field Blink" data-tip="Flip between Field A and Field B to inspect spatial co-location of phases." data-tip-shortcut="Space">Blink</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" data-tip-title="Signed Field Difference (Δ Diff)" data-tip="Render a diverging signed difference map between Field B and Field A." data-tip-physics="Δ = Field B − Field A">Δ Diff</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" data-tip-title="Brightness Difference (Δ Diff)" data-tip="Signed difference of the rendered brightness of Field B and Field A (colour-mapped pixels, not field values).">Δ Diff</button>
       </div>
       <div class="v3d-compare-row">
         <select id="v3d-cmp-field-b" class="v3d-compare-select" aria-label="Comparison Field B">
@@ -2555,7 +2571,8 @@
 </div>
 
 <script type="module">
-import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
+import { view3dControlRules, firstExplorerField, gateControl, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
@@ -5560,17 +5577,23 @@ function resolveSmbhReadoutInfo() {
     return { logMbh, source: "scaling" };
   }
 
-  // 4. Scale-aware astrophysical defaults
-  const scaleDefault = scale === "ICM" ? 9.55 : scale === "IGM" ? 8.65 : scale === "ISM" ? 6.60 : 7.92;
-  return { logMbh: scaleDefault, source: "scaling" };
+  // No snapshot or catalogue mass: nothing to draw (the SMBH row is disabled by view3d_rules).
+  return null;
 }
 
-function getActiveR200cKpc() {
+// R200c of the host halo from the frame or the catalogue, or null (IGM boxes, ISM patches): halo overlays need it.
+function hostR200cKpc() {
+  if (scale === "IGM") return null;
   const fromFrame = Number(viewer?.frame?.R200c);
   if (Number.isFinite(fromFrame) && fromFrame > 0) return fromFrame;
   const fromGal = Number(app?.config?.galaxy?.R200c_kpc);
   if (Number.isFinite(fromGal) && fromGal > 0) return fromGal;
-  return Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 200;
+  return null;
+}
+
+// A length for overlay geometry only (Doppler fallback rays, label sizing); never drawn as a halo radius.
+function getActiveR200cKpc() {
+  return hostR200cKpc() ?? (Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 200);
 }
 
 function syncPartTypeTheme3D() {
@@ -5603,7 +5626,7 @@ function syncPartTypeTheme3D() {
 function attachPartType3DLayer(v) {
   if (!v || !v.THREE || !v.scene || !v.renderer) return;
   const T = v.THREE;
-  const r200 = getActiveR200cKpc();
+  const r200 = hostR200cKpc() ?? 0;
   const isLight = document.documentElement.dataset.theme === "light";
   const dmHex = isLight ? 0x4f46e5 : 0x818cf8;
   const smbhHex = isLight ? 0xb88420 : 0xf0c45e;
@@ -6519,7 +6542,7 @@ function renderPartTypeOverlay2D(force = false) {
   if (stageW < 10 || stageH < 10) return;
 
   const isLight = document.documentElement.dataset.theme === "light";
-  const r200 = getActiveR200cKpc();
+  const r200 = hostR200cKpc() ?? 0;
   const leftSafe = layout.leftSafe;
   const camSig = buildPartTypeCamSig(stageW, stageH, leftSafe, isLight, r200);
   if (!force && camSig === _lastPartTypeCamSig) return;
@@ -6650,7 +6673,7 @@ function renderPartTypeOverlay2D(force = false) {
   };
 
   // 1. Dark Matter NFW Halo Projected Iso-Density Contours
-  if (partTypeState.dm) {
+  if (partTypeState.dm && r200 > 0) {
     const shells = [
       { frac: 1.00, label: "1.0 R200c", dash: [8, 5], alpha: isLight ? 0.52 : 0.44, lw: 1.15 },
       { frac: 0.50, label: "0.5 R200c", dash: [5, 4], alpha: isLight ? 0.66 : 0.58, lw: 1.25 },
@@ -6734,8 +6757,9 @@ function renderPartTypeOverlay2D(force = false) {
   }
 
   // 2. Central SMBH (PartType5) Marker & Physical Readout
-  if (partTypeState.smbh) {
-    const info = resolveSmbhReadoutInfo();
+  const smbhInfo = partTypeState.smbh ? resolveSmbhReadoutInfo() : null;
+  if (smbhInfo) {
+    const info = smbhInfo;
     const smbhLabel = `SMBH log M_BH ${info.logMbh.toFixed(2)} M☉`;
     partTypeCanvasEl.dataset.smbhLabel = smbhLabel;
 
@@ -6812,7 +6836,7 @@ function renderPartTypeOverlay2D(force = false) {
 
 function setPartTypeLayer(layer, enabled, { silent = false } = {}) {
   const key = layer === "smbh" ? "smbh" : "dm";
-  const next = Boolean(enabled);
+  const next = Boolean(enabled) && (!viewer || !view3dRulesNow?.[key === "dm" ? "halo" : "smbh"]);
   if (!viewer) {
     pendingPartTypeLayers.set(key, next);
   }
@@ -7819,6 +7843,11 @@ function slerpUnitDir(T, d0, d1, t, fallbackAxis) {
 function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const preset = normalizeCameraPreset(rawPreset);
   if (!preset) return false;
+  // Halo-frame presets (disk normal, R200c) are off without a host halo (view3d_rules "halo"), whatever asked for them.
+  if (view3dRulesNow?.halo && preset !== "iso" && preset !== "reset") {
+    if (!silent) showToast(view3dRulesNow.halo, { warn: true });
+    return false;
+  }
   if (!viewer || !viewer.THREE || !viewer.camera || !viewer.controls) {
     pendingCameraPreset = preset;
     return false;
@@ -9453,6 +9482,8 @@ app.loadHostedCatalog().finally(() => {
     attachSuperresCameraHooks(v);
     attachWebGpuViewerHook?.(v);
     astroSplatStageController.attachViewer(() => viewer);
+    probeSplatPack();
+    scheduleView3dRules();
     if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
       scheduleSuperresRender(0);
     }
@@ -9461,6 +9492,7 @@ app.loadHostedCatalog().finally(() => {
       v.hooks.onDraw = (renderMs) => {
         recordTelemetryFrame(renderMs);
         scheduleWebGpuRenderHook?.();
+        scheduleView3dRules();
       };
       v.hooks.onDepthBoundsChanged = (bounds) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
@@ -9629,35 +9661,25 @@ window.addEventListener("message", (ev) => {
   } else if (msg.type === "cgs:set-explorer-layer" && typeof msg.layer === "string") {
     const layerId = msg.layer.trim().toLowerCase();
     const seq = ++explorerLayerSeq;
-    const applyFirstAvailable = async (candidates) => {
-      if (!viewer?.setSpecies || seq !== explorerLayerSeq || cancelled) return;
-      for (const cand of candidates) {
-        if (seq !== explorerLayerSeq || cancelled) return;
-        try {
-          const ok = await viewer.setSpecies(cand);
-          if (seq !== explorerLayerSeq || cancelled) return;
-          if (ok) return;
-        } catch {}
-      }
+    // One quantity per layer (view3d_rules EXPLORER_LAYERS): a missing field disables the layer, never a substitute.
+    const STAR_MIX = {
+      density: { on: true, dust: true, gasMix: 0.85, mix: 0.90 },
+      temperature: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
+      starlight: { on: true, dust: true, gasMix: 0.14, mix: 0.98 },
+      metals: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
+      velocity: { on: true, dust: true, gasMix: 0.84, mix: 0.88 },
+      magnetic: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
     };
-    if (layerId === "density") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.90 });
-      void applyFirstAvailable(["nH", "HI", "OVI"]);
-    } else if (layerId === "temperature") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
-      void applyFirstAvailable(["T", "OVI", "nH"]);
-    } else if (layerId === "starlight") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.14, mix: 0.98 });
-      void applyFirstAvailable(["nH", "HI"]);
-    } else if (layerId === "metals") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
-      void applyFirstAvailable(["Z", "OVI", "CIV", "nH"]);
-    } else if (layerId === "velocity") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.88 });
-      void applyFirstAvailable(["vmag", "vlos", "OVI", "nH"]);
-    } else if (layerId === "magnetic") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
-      void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
+    if (STAR_MIX[layerId] && firstExplorerField(layerId, view3dFacts().fields) && viewer?.setSpecies) {
+      viewer?.setStars?.(STAR_MIX[layerId]);
+      void (async () => {
+        for (const cand of EXPLORER_LAYERS[layerId].fields) {
+          if (seq !== explorerLayerSeq || cancelled) return;
+          try {
+            if (await viewer.setSpecies(cand)) return;
+          } catch {}
+        }
+      })();
     }
   } else if (msg.type === "cgs:set-star-render") {
     const finiteStarNum = (v) => (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
@@ -10008,6 +10030,7 @@ window.addEventListener("message", (ev) => {
   }
 
   pill.textContent = "WebGL2 (WebGPU Ready)";
+  webgpuUsable = true;
   if (toggleRow) {
     toggleRow.hidden = false;
     toggleRow.style.display = "";
@@ -10118,7 +10141,7 @@ window.addEventListener("message", (ev) => {
         const fwdLen = Math.hypot(fwdRaw[0], fwdRaw[1], fwdRaw[2]) || 1;
         const activeCanvas = webgpuCtrl.getCanvas();
         const body = {
-          field: adaptiveLodState.field || "nH",
+          field: viewer?.species || adaptiveLodState.field || "nH",
           refinement_mode: adaptiveLodState.refinementMode || "simulation_driven",
           max_depth: adaptiveLodState.maxDepth || 4,
           brick_size: adaptiveLodState.brickSize || 16,
@@ -10182,24 +10205,8 @@ window.addEventListener("message", (ev) => {
     getControls: () => viewer?.controls || null,
     getCameraState: getWebGpuCameraState,
     createEngine: (canvas, opts) => WebGpuRaymarchEngine.create(canvas, opts),
-    seedVolume: async (engine) => {
-      // Seed 32^3 radial halo density field as dense macrocell fallback + 64-bin histogram
-      const n = 32;
-      const vol = new Uint8Array(n * n * n);
-      for (let z = 0; z < n; z++) {
-        const dz = (z + 0.5) / n - 0.5;
-        for (let y = 0; y < n; y++) {
-          const dy = (y + 0.5) / n - 0.5;
-          for (let x = 0; x < n; x++) {
-            const dx = (x + 0.5) / n - 0.5;
-            const r = Math.hypot(dx, dy, dz);
-            const v = Math.max(0, Math.min(255, Math.round(255 * Math.exp(-r * r * 14.0))));
-            vol[x + n * (y + n * z)] = v;
-          }
-        }
-      }
-      return engine.uploadVolume(vol, n, n, n);
-    },
+    // An empty 1^3 volume: WebGPU draws only the SVO bricks of the active field, never a synthetic halo.
+    seedVolume: async (engine) => engine.uploadVolume(new Uint8Array(1), 1, 1, 1),
     onHistogram: drawHistogram,
     onModeChange: (mode) => {
       if (mode !== "webgpu") {
@@ -10212,6 +10219,8 @@ window.addEventListener("message", (ev) => {
     onUnsupported: () => {
       pill.textContent = "WebGL2";
       if (toggleRow) toggleRow.hidden = true;
+      webgpuUsable = false;
+      scheduleView3dRules();
     },
     onDeviceLost: () => {
       pill.dataset.tip = "WebGPU device lost; fell back to WebGL2";
@@ -10233,7 +10242,13 @@ window.addEventListener("message", (ev) => {
     webgpuCtrl.disable();
   };
 
-  const enableWebGpu = () => webgpuCtrl.enable();
+  const enableWebGpu = () => {
+    if (view3dRulesNow?.webgpu) {
+      showToast(view3dRulesNow.webgpu, { warn: true });
+      return Promise.resolve();
+    }
+    return webgpuCtrl.enable();
+  };
 
   toggleWebGpuHook = () => {
     if (activeGpuMode === "webgpu") {
@@ -10279,6 +10294,143 @@ window.addEventListener("message", (ev) => {
     });
   });
 })();
+
+/* ===== 3D View control rules: one table (view3d_rules.js) for which controls apply, shared with the host ===== */
+var view3dRulesNow = null;
+var view3dRulesPosted = "";
+var view3dRulesRaf = 0;
+var webgpuUsable = false;
+var studioBackdrop = DEFAULT_BACKDROP;
+var splatPackReady = null;
+
+const VIEW3D_RULE_TARGETS = {
+  halo: ['#v3d-controls [data-p="face-on"]', '#v3d-controls [data-p="edge-on"]', "#v3-dm-halo"],
+  smbh: ["#v3-smbh"],
+  fov: ["#v3-fov"],
+  starDependents: ["#v3-starmix", "#v3-mu0", "#v3-dust"],
+  dustDependents: ["#v3-dust-law"],
+  rangeSmooth: ["[data-v3d-range-smooth]"],
+  voronoi: ['[data-v3d-render-mode="voronoi"]'],
+  slice: ['[data-v3d-render-mode="slice"]'],
+  compareDiff: ['[data-v3d-cmp-mode="diff"]'],
+  webgpu: ['[data-v3d-gpu-mode="webgpu"]', "#pill-gpu-toggle"],
+};
+
+function view3dFacts() {
+  const el = (sel) => document.querySelector(sel);
+  const pressed = (sel) => el(sel)?.getAttribute("aria-pressed") === "true";
+  const m = viewer?.manifest || null;
+  const gasFields = m?.gas?.fields || {};
+  const fields = Object.keys(gasFields);
+  if (m && velocityInfo(m)) fields.push(...VELOCITY_VIEWS);
+  const renderMode = viewer?.mode || "integral";
+  const fieldA = cmpActiveFieldAKey(viewer);
+  const fieldB = cmpFieldBSelect?.value || "";
+  const unitA = renderMode === "emission" ? null : gasFields[fieldA]?.units;
+  const starsCb = el("#v3-stars"), dustCb = el("#v3-dust");
+  return {
+    scale,
+    hostR200cKpc: hostR200cKpc(),
+    blackHole: resolveSmbhReadoutInfo() !== null,
+    mode: renderMode,
+    species: viewer?.species || fieldA,
+    projection: pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp",
+    fov: Number(el("#v3-fov")?.value) || null,
+    starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
+    dustOn: Boolean(dustCb?.checked),
+    dustLaw: el("#v3-dust-law")?.value || null,
+    cmap: el("#v3-cmap")?.value || null,
+    opacity: Number(el("#v3-op")?.value) || null,
+    orbitSpeed: Number(el("#v3-orbit-speed")?.value),
+    rangeAuto: pressed("[data-v3d-range-auto]"),
+    rangeSigmaClip: pressed("[data-v3d-range-sigmaclip]"),
+    orbitOn: orbitActiveNow,
+    engineMode: splatRenderModeState.engineMode,
+    splatPack: splatPackReady,
+    compareUnitsMatch: Boolean(unitA) && unitA === gasFields[fieldB]?.units,
+    backdrop: studioBackdrop,
+    webgpuSupported: webgpuUsable,
+    webgpuBricks: Boolean(adaptiveLodState.wireframeEnabled) || (adaptiveLodState.bricks?.length || 0) > 0,
+    fields,
+  };
+}
+
+function applyView3dRules() {
+  view3dRulesRaf = 0;
+  if (cancelled || !viewer) return;
+  const facts = view3dFacts();
+  const rules = view3dControlRules(facts);
+  const prev = view3dRulesNow;
+  view3dRulesNow = rules;
+  for (const [key, sels] of Object.entries(VIEW3D_RULE_TARGETS)) {
+    for (const sel of sels) document.querySelectorAll(sel).forEach((node) => gateControl(node, rules[key]));
+  }
+  // A control that stops applying also stops acting.
+  if (rules.halo && partTypeState.dm) setPartTypeLayer("dm", false, { silent: true });
+  if (rules.smbh && partTypeState.smbh) setPartTypeLayer("smbh", false, { silent: true });
+  if (rules[currentRenderMode]) setRenderMode("clipmap", { silent: true });
+  if (rules.compareDiff && cmp3dMode === "diff") set3dCompareMode("off");
+  if (rules.webgpu) disableWebGpuHook?.();
+  if (facts.splatPack === false && rules.splatEngines && splatRenderModeState.engineMode !== "volume-raymarch") {
+    applySplatRenderMode3D({ engineMode: "volume-raymarch" });
+  }
+  const card = cmpBoundsHintEl?.closest(".v3d-compare-card");
+  const waiting = Boolean(rules.compareWait) && cmp3dMode !== "off";
+  card?.classList.toggle("is-waiting", waiting);
+  if (cmpBoundsHintEl) {
+    if (waiting) {
+      cmpBoundsHintEl.textContent = "Paused during orbit";
+      cmpBoundsHintEl.setAttribute("data-tip", rules.compareWait);
+    } else if (cmpBoundsHintEl.hasAttribute("data-tip")) {
+      cmpBoundsHintEl.removeAttribute("data-tip");
+      updateCompareHintText(cmp3dCache);
+    }
+  }
+  if (prev?.compareWait && !rules.compareWait && cmp3dMode !== "off") scheduleCompareCapture(CMP_SETTLE_MS);
+  const view = {
+    scale: facts.scale,
+    projection: facts.projection,
+    fov: facts.fov,
+    starsOn: facts.starsOn,
+    dustOn: facts.dustOn,
+    dustLaw: facts.dustLaw,
+    cmap: facts.cmap,
+    opacity: facts.opacity,
+    orbitSpeed: facts.orbitSpeed,
+    orbitOn: facts.orbitOn,
+    mode: facts.mode,
+  };
+  const json = JSON.stringify({ rules, view });
+  if (json !== view3dRulesPosted) {
+    view3dRulesPosted = json;
+    postToParent({ type: "cgs:view3d-rules", rules, view });
+  }
+}
+
+function scheduleView3dRules() {
+  if (!view3dRulesRaf) view3dRulesRaf = requestAnimationFrame(applyView3dRules);
+}
+
+function probeSplatPack() {
+  splatPackReady = null;
+  void astroSplatStageController.probePack().then((pack) => {
+    splatPackReady = Boolean(pack);
+    scheduleView3dRules();
+  });
+}
+
+for (const evType of ["click", "change", "input"]) {
+  document.addEventListener(evType, scheduleView3dRules, true);
+}
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (msg && typeof msg === "object") {
+    const fx = msg.type === "cgs:postfx" || msg.type === "cgs-unified3d-postfx" ? msg
+      : msg.type === "cgs:renderStudio" ? msg.state?.postfx : null;
+    if (typeof fx?.backdrop === "string") studioBackdrop = fx.backdrop;
+  }
+  scheduleView3dRules();
+});
 
 var unifiedDprMq = null;
 function handleUnifiedDprChange() {

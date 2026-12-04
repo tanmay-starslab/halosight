@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  EXPLORER_LAYERS,
+  firstExplorerField,
+  hasHostHalo,
+  view3dControlRules,
+  // @ts-expect-error -- plain JS shared portal module
+} from '../../../../portals/shared/js/view3d_rules.js';
+
+type Facts = Record<string, unknown>;
+type Rules = Record<string, string | null>;
+const rules = (f: Facts): Rules => view3dControlRules(f) as Rules;
+
+// A CGM galaxy with every control applicable: perspective, stars and dust on, volume mode, orbit off, splat pack present.
+const CGM: Facts = {
+  scale: 'CGM',
+  hostR200cKpc: 210,
+  blackHole: true,
+  mode: 'volume',
+  species: 'nH',
+  projection: 'persp',
+  starsOn: true,
+  dustOn: true,
+  rangeAuto: true,
+  rangeSigmaClip: false,
+  orbitOn: true,
+  engineMode: 'astro-3dgs',
+  splatPack: true,
+  compareUnitsMatch: true,
+  backdrop: 'deep-space',
+  webgpuSupported: true,
+  webgpuBricks: true,
+  fields: ['nH', 'T', 'Z', 'HI', 'OVI', 'Bmag', 'vlos', 'vmag'],
+};
+
+describe('view3d_rules: one table for which 3D View controls apply', () => {
+  it('enables every gated control for a CGM galaxy with all data present', () => {
+    const r = rules({ ...CGM, mode: 'integral' });
+    for (const [key, reason] of Object.entries(r)) {
+      if (key === 'volumeOnly' || key === 'compareWait') continue;
+      assert.equal(reason, null, `${key} should apply: ${reason}`);
+    }
+    assert.equal(rules(CGM).volumeOnly, null);
+  });
+
+  it('IGM boxes and ISM patches without R200c have no host halo or black hole (no made-up NFW / M_BH)', () => {
+    const igm = rules({ ...CGM, scale: 'IGM' });
+    assert.equal(igm.halo, 'No host halo in a cosmic-web box');
+    assert.equal(igm.smbh, 'No black hole data for this object');
+    // Even a frame R200c does not make a cosmic-web box a halo.
+    assert.equal(hasHostHalo({ scale: 'IGM', hostR200cKpc: 500 }), false);
+    const ism = rules({ ...CGM, scale: 'ISM', hostR200cKpc: null, blackHole: false });
+    assert.equal(ism.halo, 'No host halo in this box');
+    assert.equal(ism.smbh, 'No black hole data for this object');
+    assert.equal(rules({ ...CGM, scale: 'ICM', hostR200cKpc: 1800 }).halo, null);
+  });
+
+  it('Explorer layers need their own quantity: no Pth under "Magnetic Fields"', () => {
+    const noB = rules({ ...CGM, fields: ['nH', 'T', 'Z', 'Pth', 'OVI'] });
+    assert.equal(noB['explorer:magnetic'], 'No magnetic-field data for this simulation');
+    assert.equal(noB['explorer:velocity'], 'No velocity data for this simulation');
+    assert.equal(noB['explorer:density'], null);
+    assert.equal(firstExplorerField('magnetic', ['Pth', 'OVI', 'T', 'nH']), null);
+    assert.equal(firstExplorerField('density', ['HI']), 'HI');
+    assert.deepEqual(EXPLORER_LAYERS.metals.fields, ['Z']);
+    assert.equal(rules({ ...CGM, fields: ['OVI', 'CIV', 'nH'] })['explorer:metals'], 'No metallicity data for this simulation');
+  });
+
+  it('WebGPU needs support, an integral scalar map and SVO bricks (no synthetic seed volume)', () => {
+    assert.equal(rules({ ...CGM, mode: 'integral' }).webgpu, null);
+    assert.equal(rules({ ...CGM, webgpuSupported: false }).webgpu, 'WebGPU unavailable on this GPU');
+    assert.equal(rules({ ...CGM, mode: 'emission' }).webgpu, 'WebGPU renders integral scalar maps only');
+    assert.equal(rules(CGM).webgpu, 'WebGPU renders integral scalar maps only');
+    assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'WebGPU renders integral scalar maps only');
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on adaptive LOD bricks first');
+  });
+
+  it('Brightness Diff needs matching units and the default backdrop', () => {
+    assert.equal(rules({ ...CGM, compareUnitsMatch: false }).compareDiff, 'Fields A and B have different units');
+    assert.equal(rules({ ...CGM, backdrop: 'paper-light' }).compareDiff, 'Needs the default backdrop');
+    assert.equal(rules({ ...CGM, backdrop: undefined }).compareDiff, null);
+  });
+
+  it('splat engines need a pack; radiative transfer needs a splat engine', () => {
+    assert.equal(rules({ ...CGM, splatPack: false }).splatEngines, 'No splat pack for this dataset');
+    assert.equal(rules({ ...CGM, splatPack: null }).splatEngines, 'Checking for a splat pack');
+    assert.equal(rules({ ...CGM, engineMode: 'volume-raymarch' }).radiativeTransfer, 'Applies to splat engines only');
+    assert.equal(rules({ ...CGM, engineMode: 'hybrid-volume-3dgs' }).radiativeTransfer, null);
+  });
+
+  it('stars gate their dependants; dust gates its strength and law', () => {
+    const off = rules({ ...CGM, starsOn: false });
+    assert.equal(off.starDependents, 'Turn on stars first');
+    assert.equal(off.dustDependents, 'Turn on stars first');
+    assert.equal(rules({ ...CGM, dustOn: false }).dustDependents, 'Turn on dust first');
+    assert.equal(rules({ ...CGM, dustOn: false }).starDependents, null);
+  });
+
+  it('Voronoi inspector and slice only offer the fields they render', () => {
+    for (const sp of ['nH', 'T', 'Z']) assert.equal(rules({ ...CGM, species: sp }).voronoi, null);
+    assert.equal(rules({ ...CGM, species: 'OVI' }).voronoi, 'Exact Voronoi supports nH, T and Z');
+    assert.equal(rules({ ...CGM, mode: 'emission' }).voronoi, 'Exact Voronoi supports nH, T and Z');
+    assert.equal(rules({ ...CGM, species: 'Z' }).slice, 'Voronoi slice supports nH and T');
+    assert.equal(rules({ ...CGM, species: 'T' }).slice, null);
+  });
+
+  it('volume-only sliders, turntable, ortho FOV, Smooth and the comparator follow their prerequisites', () => {
+    assert.equal(rules({ ...CGM, mode: 'integral' }).volumeOnly, 'Volume mode only');
+    assert.equal(rules({ ...CGM, mode: 'emission' }).volumeOnly, 'Volume mode only');
+    assert.equal(rules({ ...CGM, orbitOn: false }).turntable, 'Needs Auto-Orbit');
+    assert.equal(rules({ ...CGM, projection: 'ortho' }).fov, 'Perspective only');
+    assert.equal(rules({ ...CGM, rangeAuto: false, rangeSigmaClip: false }).rangeSmooth, 'Needs Auto or 3σ Clip');
+    assert.equal(rules({ ...CGM, rangeAuto: false, rangeSigmaClip: true }).rangeSmooth, null);
+    assert.equal(rules({ ...CGM, species: 'sigmalos' }).rangeSmooth, 'Velocity views use a fixed window');
+    assert.equal(rules({ ...CGM, species: 'sigmalos', mode: 'emission' }).rangeSmooth, null);
+    assert.equal(rules(CGM).compareWait, 'Pause orbit to compare');
+    assert.equal(rules({ ...CGM, orbitOn: false }).compareWait, null);
+  });
+});

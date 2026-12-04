@@ -9,6 +9,13 @@ import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
+  gateControl,
+  publishView3dRules,
+  type View3dRules,
+  type View3dRulesMessage,
+  type View3dView,
+} from '../lib/controlGate';
+import {
   AdaptiveFpsGovernor,
   probeBrowserDeviceCapabilities,
   probeWebGpuAdapter,
@@ -700,6 +707,8 @@ export class Viewport3D {
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
   private pendingRenderStudio: RenderStudioState | null = null;
+  /** Last `cgs:view3d-rules` from the iframe (portals/shared/js/view3d_rules.js), replayed to a lazily built Studio. */
+  private view3dRules: View3dRulesMessage | null = null;
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
@@ -1861,6 +1870,7 @@ export class Viewport3D {
           radiativeTransfer: this.activeSplatRenderMode.radiativeTransfer,
         });
         panel.setHidden(st.uiMode === 'explorer');
+        if (this.view3dRules) panel.applyView3dRules(this.view3dRules);
         this.renderStudioPanel = panel;
         if (this.renderStudioPlaceholderEl) {
           this.renderStudioPlaceholderEl.replaceWith(panel.el);
@@ -1882,6 +1892,7 @@ export class Viewport3D {
   }
 
   applyRenderStudio(state: RenderStudioState): void {
+    const prevStudio = this.pendingRenderStudio;
     const st = store.get();
     const nextState: RenderStudioState = {
       ...state,
@@ -1930,7 +1941,29 @@ export class Viewport3D {
         sightline: nextState.overlays.showSightlines,
       });
     }
-    this.post({ type: 'cgs:renderStudio', state: nextState });
+    // Send only the sections that changed: an opacity move must not re-apply stars, guides or post-FX in the viewer.
+    const changed = prevStudio
+      ? Object.fromEntries(
+          (Object.keys(nextState) as Array<keyof RenderStudioState>)
+            .filter((k) => JSON.stringify(nextState[k]) !== JSON.stringify(prevStudio[k]))
+            .map((k) => [k, nextState[k]]),
+        )
+      : nextState;
+    if (Object.keys(changed).length > 0) this.post({ type: 'cgs:renderStudio', state: changed });
+  }
+
+  /** Apply the shared 3D control rules to the camera rail and the Studio, and re-broadcast them to other surfaces. */
+  private applyView3dRules(msg: View3dRulesMessage): void {
+    this.view3dRules = msg;
+    gateControl(this.presetButtons.get('face-on') ?? null, msg.rules.halo);
+    gateControl(this.presetButtons.get('edge-on') ?? null, msg.rules.halo);
+    this.renderStudioPanel?.applyView3dRules(msg);
+    publishView3dRules(msg);
+  }
+
+  /** Latest shared 3D control rules (null until the iframe has evaluated them). */
+  getView3dRules(): View3dRulesMessage | null {
+    return this.view3dRules;
   }
 
   onRenderStudioOpenChange(open: boolean): void {
@@ -2367,6 +2400,10 @@ export class Viewport3D {
       const rm = msg.mode;
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
+      }
+    } else if (msg.type === 'cgs:view3d-rules') {
+      if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
+        this.applyView3dRules({ rules: msg.rules as View3dRules, view: msg.view as View3dView });
       }
     } else if (msg.type === 'cgs:splat-render-mode-state') {
       const nextEngine =

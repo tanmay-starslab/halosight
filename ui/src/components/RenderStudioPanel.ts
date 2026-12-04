@@ -17,6 +17,7 @@ import {
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { applyRuleTargets, type View3dRulesMessage } from '../lib/controlGate';
 import {
   applyTransferFunction2DPresetToState,
   isTransferFunction2DPresetId,
@@ -1679,6 +1680,35 @@ function ensureRenderStudioStyles(): void {
   document.head.appendChild(style);
 }
 
+/** Studio controls for each view3d_rules key (portals/shared/js/view3d_rules.js). */
+export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
+  fov: ['[data-rs-control="cam-fov"]'],
+  starDependents: [
+    '[data-rs-control="stars-size"]',
+    '[data-rs-control="stars-crisp"]',
+    '[data-rs-control="stars-bright"]',
+    '[data-rs-control="stars-blend"]',
+    '[data-rs-toggle-ctrl="dust-visible"]',
+  ],
+  dustDependents: ['[data-rs-control="dust-strength"]', '[data-rs-seg="dust-law"] [data-rs-seg-val]'],
+  volumeOnly: ['[data-rs-control="vol-opacity"]', '[data-rs-control="vol-floor"]', '[data-rs-control="vol-ceil"]'],
+  turntable: ['[data-rs-toggle-ctrl="cam-turntable"]'],
+  splatEngines: [
+    '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="astro-3dgs"]',
+    '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="hybrid-volume-3dgs"]',
+  ],
+  radiativeTransfer: ['[data-rs-seg="splat-rt-mode"] [data-rs-seg-val]'],
+  halo: [
+    '[data-rs-toggle-ctrl="ov-virial"]',
+    '[data-rs-toggle-ctrl="ov-rings"]',
+    '[data-rs-cam-bookmark="face-on"]',
+    '[data-rs-cam-bookmark="edge-on"]',
+    '[data-rs-cam-bookmark="zoom-core"]',
+    '[data-rs-cam-bookmark="virial-r200c"]',
+    '[data-rs-cam-bookmark="wide-halo"]',
+  ],
+};
+
 export class RenderStudioPanel {
   readonly el: HTMLElement;
   private readonly host: RenderStudioHost;
@@ -1814,6 +1844,29 @@ export class RenderStudioPanel {
   }
 
   /** Synchronize externally toggled store/viewport state without re-emitting commands. */
+  /**
+   * Mirror the drawer state the Studio shares (projection, FOV, orbit, stars, dust, colours, opacity) so later
+   * full-state emits re-send what the drawer already shows, then gate controls by the shared rule table.
+   */
+  applyView3dRules(msg: View3dRulesMessage): void {
+    const { rules, view } = msg;
+    const { camera, stars, volume } = this.state;
+    if (view.projection === 'persp' || view.projection === 'ortho') camera.projection = view.projection;
+    if (Number.isFinite(view.fov) && (view.fov as number) > 0) camera.fov = view.fov as number;
+    if (Number.isFinite(view.orbitSpeed)) camera.orbitSpeed = view.orbitSpeed as number;
+    if (typeof view.orbitOn === 'boolean') camera.autoOrbit = view.orbitOn;
+    if (typeof view.starsOn === 'boolean') stars.starsVisible = view.starsOn;
+    if (typeof view.dustOn === 'boolean') stars.dustVisible = view.dustOn;
+    if (view.dustLaw && ['skirt', 'temet', 'calzetti', 'cardelli', 'pei'].includes(view.dustLaw)) {
+      stars.dustLaw = view.dustLaw as StudioDustLaw;
+    }
+    // The drawer's map may not be a Studio swatch (tng_dusk): keep its name so a volume emit re-sends the same map.
+    if (view.cmap) volume.colormap = view.cmap as StudioColormapId;
+    if (Number.isFinite(view.opacity) && (view.opacity as number) > 0) volume.opacity = view.opacity as number;
+    this.syncControlsFromState();
+    applyRuleTargets(this.panelEl, STUDIO_RULE_TARGETS, rules);
+  }
+
   syncExternalState(patch: {
     autoOrbit?: boolean;
     showVirialSphere?: boolean;
@@ -3072,8 +3125,8 @@ export class RenderStudioPanel {
       this.createSliderRow({
         id: 'cam-fov',
         label: 'Field of View',
-        tip: 'Vertical camera field of view (20 to 90 deg)',
-        min: 20,
+        tip: 'Vertical camera field of view (15 to 90 deg)',
+        min: 15,
         max: 90,
         step: 1,
         format: (v) => `${Math.round(v)} deg`,
@@ -3412,8 +3465,8 @@ export class RenderStudioPanel {
       }),
       this.createToggleRow({
         id: 'ov-scale',
-        label: 'Scale Bar (kpc)',
-        tip: 'Toggle physical length scale bar in kpc',
+        label: 'Scale Bar',
+        tip: 'Toggle the physical length scale bar',
         onChange: (checked) => {
           this.state.overlays.showScaleBar = checked;
           this.emitRenderStudio();
