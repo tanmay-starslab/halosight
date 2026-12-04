@@ -92,7 +92,11 @@ def test_runtime_refuses_adapter_outside_toolkit(tmp_path):
 
 # ---------------------------------------------------------------- PyNeb (real package)
 
-pn = pytest.importorskip("pyneb")
+try:
+    import pyneb as pn
+except ImportError:  # CI pins PyNeb; elsewhere only the runtime tests run
+    pn = None
+needs_pyneb = pytest.mark.skipif(pn is None, reason="PyNeb not installed")
 
 
 def load_adapter():
@@ -102,6 +106,7 @@ def load_adapter():
     return mod
 
 
+@needs_pyneb
 def test_manifest_choices_exist_in_installed_pyneb():
     opts = {o["id"]: o for o in MANIFEST["options"]}
     for diag in opts["temp_diag"]["choices"] + opts["den_diag"]["choices"]:
@@ -111,6 +116,7 @@ def test_manifest_choices_exist_in_installed_pyneb():
         assert law in laws, law
 
 
+@needs_pyneb
 def test_lab_recovers_demo_values_and_run_py_reproduces_them(tmp_path):
     opts = defaults(figure=False, mc_samples=20, seed=7)
     proc, job, ev = run_job(tmp_path, PYNEB_DIR, "adapter.py:diagnose", {"lines": str(DEMO)}, opts)
@@ -136,6 +142,7 @@ def test_lab_recovers_demo_values_and_run_py_reproduces_them(tmp_path):
     assert json.loads((job / "run_py_results.json").read_text()) == res  # bit for bit
 
 
+@needs_pyneb
 def test_upstream_entry_point_is_what_computes(monkeypatch):
     calls = []
     real = pn.Diagnostics.getCrossTemDen
@@ -150,6 +157,7 @@ def test_upstream_entry_point_is_what_computes(monkeypatch):
     assert res["pyneb_version"] == pn.__version__
 
 
+@needs_pyneb
 def test_unreadable_labels_and_missing_balmer_lines_fail_loudly(tmp_path):
     mod = load_adapter()
     bad = tmp_path / "bad.dat"

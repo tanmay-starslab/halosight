@@ -311,9 +311,12 @@ pub fn list_manifests(toolkits: &Path) -> Vec<Result<LabManifest, String>> {
 
 // ---------------------------------------------------------------- state
 
+/// Cancel flag and wake-up for one running job.
+type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
+
 #[derive(Clone, Default)]
 pub struct LabsState {
-    active: Arc<Mutex<HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>>>,
+    active: Arc<Mutex<HashMap<String, CancelHandle>>>,
     seq: Arc<AtomicU64>,
     /// Interpreter and toolkits-folder overrides used by tests.
     python_override: Arc<Mutex<Option<String>>>,
@@ -1257,7 +1260,7 @@ pub fn build_export_zip(
                 "Please cite {} when you use these results.\n{}\nADS: https://ui.adsabs.harvard.edu/abs/{}\n",
                 u.package,
                 u.citation.as_deref().unwrap_or(""),
-                u.bibcode.as_deref().unwrap_or("")
+                u.bibcode.as_deref().unwrap_or("").replace('&', "%26")
             );
             add("CITATION.txt", note.as_bytes())?;
         }

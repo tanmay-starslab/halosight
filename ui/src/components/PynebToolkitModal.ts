@@ -241,6 +241,8 @@ function injectPynebStyles(): void {
     @media (max-width: 860px) {
       .pyneb-layout { grid-template-columns: 1fr; }
     }
+    .pyneb-tabbar { padding: 10px 16px 0; }
+    .pyneb-tabbar .pyneb-tabs { margin: 0; }
     .pyneb-layout.pyneb-layout-lab { grid-template-columns: 1fr; }
     .pyneb-layout.pyneb-layout-lab .pyneb-sidebar { display: none; }
     .pyneb-sidebar {
@@ -628,6 +630,7 @@ export class PynebToolkitModal {
           </div>
           <button type="button" class="modal-close" data-pyneb-close aria-label="Close">&times;</button>
         </div>
+        <div class="pyneb-tabbar" data-pyneb-tabbar></div>
         <div class="pyneb-layout">
           <aside class="pyneb-sidebar" data-pyneb-sidebar></aside>
           <section class="pyneb-main" data-pyneb-main></section>
@@ -938,7 +941,9 @@ export class PynebToolkitModal {
         <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
       </div>`;
 
-    host.innerHTML = lab ? `${tabs}<div data-pyneb-lab-host></div>` : `
+    const tabbar = this.el.querySelector('[data-pyneb-tabbar]');
+    if (tabbar) tabbar.innerHTML = tabs; // one tab bar above both layouts, so tabs never move
+    host.innerHTML = lab ? '<div data-pyneb-lab-host></div>' : `
       <div class="pyneb-kpi-row">
         <div class="pyneb-kpi">
           <div class="pyneb-kpi-label">Primary T<sub>e</sub></div>
@@ -958,13 +963,11 @@ export class PynebToolkitModal {
         </div>
       </div>
 
-      ${tabs}
-
       ${engineNoteHtml}
       ${tabBody}
     `;
 
-    host.querySelectorAll('[data-pyneb-tab]').forEach((btn) => {
+    tabbar?.querySelectorAll('[data-pyneb-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.activeTab = btn.getAttribute('data-pyneb-tab') as PynebTabId;
         this.renderMain();

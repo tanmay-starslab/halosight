@@ -203,8 +203,8 @@ def diagnose(ctx, inputs, options):
             {"id": "name", "label": "Object"},
             {"id": "ion", "label": "Ion"},
             {"id": "line", "label": "Line"},
-            {"id": "X_H", "label": "$X^{i+}/H^+$"},
-            {"id": "log12", "label": "$12+\\log(X^{i+}/H^+)$"},
+            {"id": "X_H", "label": "$X^{i+}/H^{+}$"},
+            {"id": "log12", "label": "$12+\\log(X^{i+}/H^{+})$"},
         ]
         rel = ctx.write_json("ionic_abundances.json",
                              _table(ab_cols, [[a[c["id"]] for c in ab_cols] for a in res["abundances"]]))

@@ -70,7 +70,7 @@ function injectLabStyles(): void {
     .lab-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
     .lab-table th, .lab-table td { padding: 4px 8px; border-bottom: 1px solid var(--border-subtle, rgba(148,163,184,0.18)); text-align: left; white-space: nowrap; }
     .lab-table th { color: var(--text-secondary, #94a3b8); font-weight: 600; position: sticky; top: 0; background: var(--bg-surface, #111827); }
-    .lab-figure img { max-width: 100%; height: auto; display: block; background: #ffffff; border-radius: 4px; }
+    .lab-figure img { max-width: min(100%, 620px); height: auto; display: block; background: #ffffff; border-radius: 4px; }
     .lab-empty { color: var(--text-secondary, #94a3b8); padding: 24px 8px; text-align: center; }
     .lab-drawer { padding: 10px 12px; border-radius: 8px; background: var(--bg-surface, rgba(15,23,42,0.5)); border: 1px solid var(--border-subtle, rgba(148,163,184,0.2)); display: flex; flex-direction: column; gap: 8px; }
     .lab-progress { height: 6px; border-radius: 3px; background: var(--border-subtle, rgba(148,163,184,0.2)); overflow: hidden; }
