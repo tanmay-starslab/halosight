@@ -30,9 +30,10 @@ fn repo_root() -> PathBuf {
 }
 
 /// Write the fixture, or return `None` (skip) when python3/h5py is unavailable.
-fn write_fixture(flavor: &str) -> Option<PathBuf> {
+/// `tag` keeps the file name unique per test, since tests run in parallel and delete their file.
+fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
     let out = std::env::temp_dir().join(format!(
-        "cgs_bridge_e2e_{}_{flavor}.hdf5",
+        "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
         std::process::id()
     ));
     let script = repo_root().join("scripts/tests/hdf5_fixture.py");
@@ -60,7 +61,7 @@ fn write_fixture(flavor: &str) -> Option<PathBuf> {
 }
 
 fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
-    let Some(path) = write_fixture(flavor) else {
+    let Some(path) = write_fixture(flavor, "units") else {
         return;
     };
     let result = load_hdf5_subvolume(&path, &SubvolumeFilter::default());
@@ -155,7 +156,7 @@ fn hdf5_bridge_fire_cutout_units_end_to_end() {
 /// coordinate used to make the bridge's argparse exit before reading any data.
 #[test]
 fn hdf5_bridge_negative_center_crop_end_to_end() {
-    let Some(path) = write_fixture("tng") else {
+    let Some(path) = write_fixture("tng", "negative_center") else {
         return;
     };
     // Cell 0 sits at 500 ckpc/h per axis; its periodic image one box (1000 ckpc/h) down is
