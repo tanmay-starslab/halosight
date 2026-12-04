@@ -155,13 +155,14 @@ pub async fn movie_mp4_handler(Query(q): Query<JobQuery>) -> Response {
     if !valid_job_id(&q.job) {
         return bad(StatusCode::BAD_REQUEST, "Invalid job id");
     }
-    match tokio::fs::read(movie_root().join(&q.job).join("movie.mp4")).await {
-        Ok(bytes) => (
+    // streamed in 64 KiB chunks: a long 4K movie can be gigabytes
+    match tokio::fs::File::open(movie_root().join(&q.job).join("movie.mp4")).await {
+        Ok(file) => (
             [
                 (header::CONTENT_TYPE, "video/mp4".to_string()),
                 (header::CONTENT_DISPOSITION, format!("attachment; filename=\"halosight-{}.mp4\"", q.job)),
             ],
-            bytes,
+            axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024)),
         )
             .into_response(),
         Err(_) => bad(StatusCode::NOT_FOUND, "No movie for this job"),
@@ -192,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_are_written_and_counted_with_or_without_ffmpeg() {
-        let job = format!("test-{}", std::process::id());
+        let job = format!("movie-test-{}", std::process::id());
         let mut png = PNG_MAGIC.to_vec();
         png.extend_from_slice(b"not a decodable image");
         for i in 0..2 {
