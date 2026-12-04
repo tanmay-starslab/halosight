@@ -1369,6 +1369,7 @@ void main() {
   }
   let BUDGET = (lowTier ? 128 : mobile ? 192 : deviceMemory >= 8 ? 768 : 512) * 1e6;
   let hostErr = null, useMovingExact = true, calibrated = "";
+  let movieH = 0;   // c5 movie: the offline frame height, so ratios() plans LOD for the movie buffer, not the stage
   const keyOf = (kind, k, L) => `${kind}|${k || ""}|${L}`;
   const hVis = () => projMode === "ortho"
     ? Math.max(1e-4, orthoCam.top / Math.max(orthoCam.zoom || 1, 1e-4))
@@ -1376,7 +1377,7 @@ void main() {
   /* final: footprint ratios of L1/L2/S1/S2 for viewPlan, as the shader's lodLevel computes them (voxel / (C * kpc per
      drawing-buffer pixel)), at the point of each level's box nearest the camera */
   function ratios(k) {
-    const bufH = Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
+    const bufH = movieH || Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
     const fpOrtho = (2 * hVis()) / bufH;
     const c = camera.position, cd = [c.dot(Xv), c.dot(Yv), c.dot(Lv)], cg = lodField(k), cs = effectiveStarLodC(), out = {};
     for (const [L, C] of [["L1", cg], ["L2", cg], ["L3", cg], ["L4", cg], ["S1", cs], ["S2", cs], ["S3", cs], ["S4", cs]]) {
@@ -3409,6 +3410,66 @@ void main() {
     };
   }
 
+  /* c5 movie: the unrounded pose for camera-path keyframes, and one frame-exact offline render. Each frame uses a fixed
+     buffer size, a fixed sample count (ACC_N) and dither seed, the step size without the FPS governor cap, settled texture
+     fades, and waits until every LOD level the pose plans (at the movie buffer height) is resident, so the same path
+     renders the same pixels however fast the display runs. endMovie restores the view. */
+  function getCameraPose() {
+    return {position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray(), fov: curFov, projection: projMode};
+  }
+  const MOVIE_LOAD_MS = 90000;   // under the panel's 120 s frame timeout
+  let movieSaved = null, movieGen = 0;
+  async function renderMovieFrame(pose, w, h) {
+    if (disposed) throw new Error("The 3D view is closed");
+    if (ctxLost || gaveUp) throw new Error("The 3D view lost its GPU context");
+    /* ortho zoom lives in orthoCam.zoom, which a pose does not carry */
+    if (projMode === "ortho") throw new Error("Switch the 3D view to perspective for a movie");
+    if (!movieSaved) { movieSaved = {spv: adaptiveSpvCap, fov: curFov, pos: camera.position.clone(), tgt: controls.target.clone(), up: camera.up.clone()}; curWinIdx = 0; }
+    const gen = movieGen;
+    const apply = () => {
+      if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
+      adaptiveSpvCap = null; movieH = h;
+      renderer.setPixelRatio(1); renderer.setSize(w, h, false); curPR = docked === "thumb" ? PR : exactPR;   // draw()'s setPR is then a no-op
+      const aspect = w / h;
+      if (Number.isFinite(+pose.fov)) perspCam.fov = Math.max(15, Math.min(90, +pose.fov));
+      perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
+      const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
+      controls.target.set(+pose.target[0], +pose.target[1], +pose.target[2]);
+      camera.position.set(+pose.position[0], +pose.position[1], +pose.position[2]);
+      camera.up.set(+pose.up[0], +pose.up[1], +pose.up[2]).normalize(); camera.lookAt(controls.target);
+    };
+    apply();
+    if (manifest && (species || mode === "emission")) {
+      if (loader && !offlinePriorOnly) {
+        let to = 0;
+        const timedOut = new Promise(res => { to = setTimeout(() => res(true), MOVIE_LOAD_MS); });
+        const loaded = (async () => { await ensure(); const keys = plan.slice(); await Promise.all(keys.map(k => waitKey(k).catch(() => {}))); return false; })();
+        const late = await Promise.race([loaded, timedOut]).finally(() => clearTimeout(to));
+        if (gen !== movieGen || disposed) throw new Error("cancelled");
+        const missing = [...new Set(plan.filter(k => !hasRealTex(k)).map(k => k.split("|")[2]))];
+        if (missing.length) throw new Error(`${late ? "Timed out loading" : "Could not load"} ${missing.join(", ")} for this frame`);
+        apply();   // a resize or drag may have run during the wait
+      }
+      bindAll(true, true);
+    }
+    stepFades(Infinity);
+    frameNo = 0;
+    draw(true);
+    if (!isSoftGL) for (let k = 1; k < ACC_N; k++) draw(true, true);
+    const gl = renderer.getContext();
+    if (canvas.width !== w || canvas.height !== h || gl.drawingBufferWidth !== w || gl.drawingBufferHeight !== h) {
+      throw new Error(`The GPU gave a ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} buffer, not ${w}x${h}`);
+    }
+    return {canvas: compositePostFxToCanvas(canvas), dropped: [...budgetDropped]};
+  }
+  function endMovie() {
+    movieGen++; movieH = 0;
+    if (!movieSaved || disposed) { movieSaved = null; return; }
+    const s = movieSaved; movieSaved = null; adaptiveSpvCap = s.spv;
+    controls.target.copy(s.tgt); camera.position.copy(s.pos); camera.up.copy(s.up); camera.lookAt(controls.target);
+    perspCam.fov = s.fov; controls.update(); resize(); spinKick();
+    if (manifest && (species || wanted)) ensure().catch(() => {});
+  }
   /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms,
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
      field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
@@ -3836,7 +3897,7 @@ void main() {
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
-    availableCompareFields, captureCompareFrames, getExportCube,
+    availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
     get linesMode() { return linesMode; },
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,

@@ -11,7 +11,7 @@ use crate::{
     frb_api,
     galactic_dynamics_api, galaxy_props_api, grb_afterglow_api,
     gw_smbh_api, habitability_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
-    macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
+    macro_api, mhd_api, movie_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
     neutron_star_api, obs_api, outflows_api, paper_package_api, pdr_astrochem_api, project_api, proto_disk_api,
     radio_api, regions_api, reionization_api, selection_api, shocks_api, starforge_api,
     stellar_evo_api, stellar_wind_api, substructure_api,
@@ -891,6 +891,14 @@ pub fn mount_science_lab_routes(
                     fits_export_api::fits_2d_concurrency_guard_middleware,
                 )),
         )
+        // c5: offline camera-path movie, one PNG frame per request, MP4 via ffmpeg when present
+        .route(
+            "/api/movie/frame",
+            post(movie_api::movie_frame_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(movie_api::MAX_MOVIE_FRAME_BYTES)),
+        )
+        .route("/api/movie/finish", post(movie_api::movie_finish_handler))
+        .route("/api/movie/mp4", get(movie_api::movie_mp4_handler))
         .route(
             "/api/export/fits-cube",
             post(fits_export_api::export_fits_cube_handler),

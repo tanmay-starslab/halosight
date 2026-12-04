@@ -2884,6 +2884,28 @@ export class Viewport3D {
     });
   }
 
+  /** c5 movie: request/response with the 3D iframe; resolves the `<type>-result` message, or null on timeout. */
+  requestViewer(type: string, payload: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    const win = this.iframe?.contentWindow;
+    if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
+    const requestId = `cgs-req-${++this.captureSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      const done = (data: Record<string, unknown> | null) => {
+        window.clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        resolve(data);
+      };
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data as Record<string, unknown> | null;
+        if (ev.source !== win || d?.type !== `${type}-result` || d.requestId !== requestId) return;
+        done(d);
+      };
+      const timer = window.setTimeout(() => done(null), timeoutMs);
+      window.addEventListener('message', onMsg);
+      this.postRaw({ ...payload, type, requestId });
+    });
+  }
+
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
     if (enabled) {
       this.telemetryConsumerKeys.add(consumerKey);
