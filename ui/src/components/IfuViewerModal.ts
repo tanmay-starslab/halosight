@@ -1,7 +1,9 @@
 import {
   API_BASE,
+  fetchPpvFits,
   fetchSyntheticIfuFits,
   fetchSyntheticIfuInstruments,
+  type PpvCubeRequest,
   type SyntheticIfuCubeRequest,
   type SyntheticIfuInstrument,
 } from '../api/client';
@@ -323,6 +325,17 @@ function samplePalette(stops: readonly RgbStop[], tRaw: number): [number, number
     Math.round(a[2] + (b[2] - a[2]) * f),
   ];
 }
+
+/** Single-transition CLOUDY lines with an exact PPV profile (summed doublets are refused server-side). */
+export const PPV_LINES: ReadonlyArray<readonly [string, string]> = [
+  ['Ha_6563', 'Hα 6563'],
+  ['Lya_1216', 'Lyα 1216'],
+  ['OIII_5007', '[O III] 5007'],
+  ['NII_6583', '[N II] 6583'],
+  ['CIII_977', 'C III 977'],
+  ['OVII_21.6', 'O VII 21.6'],
+  ['FeXXV_1.85', 'Fe XXV 1.85'],
+];
 
 /** Native field of view in spaxels per side, clamped to the synthesizer's 4..64 grid. */
 export function syntheticIfuFovSpaxels(fovArcsec: number, spaxelArcsec: number): number {
@@ -726,6 +739,8 @@ export class IfuViewerModal {
   private fitsBtn!: HTMLButtonElement;
   private instruments: SyntheticIfuInstrument[] = [];
   private synthReq: SyntheticIfuCubeRequest | null = null;
+  private ppvReq: PpvCubeRequest | null = null;
+  private sourceSelect!: HTMLSelectElement;
   private subtitleEl!: HTMLElement;
   private statusEl!: HTMLElement;
 
@@ -927,6 +942,10 @@ export class IfuViewerModal {
           </div>
           <div class="ifu-marker-group">
             <span class="ifu-toolbar-label">Instrument</span>
+            <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-source aria-label="Cube source" data-tooltip="Analytic disk, or a CLOUDY emission line from the loaded simulation's cells">
+              <option value="disk">Analytic disk</option>
+              ${PPV_LINES.map(([id, label]) => `<option value="${id}">${label}</option>`).join('')}
+            </select>
             <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-instrument aria-label="IFU instrument" disabled></select>
             <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-fov aria-label="Field of view" data-tooltip="Field of view (at most 64 spaxels per side)"></select>
             <select class="rail-select mono" style="height:26px;padding:0 6px;font-size:11px;" data-ifu-exposure aria-label="Exposure time" data-tooltip="Exposure time">
@@ -1065,6 +1084,7 @@ export class IfuViewerModal {
     this.cardEl = this.el.querySelector('.ifu-card')!;
     this.pathInput = this.el.querySelector('[data-ifu-path]')!;
     this.instSelect = this.el.querySelector('[data-ifu-instrument]')!;
+    this.sourceSelect = this.el.querySelector('[data-ifu-source]')!;
     this.fovSelect = this.el.querySelector('[data-ifu-fov]')!;
     this.expSelect = this.el.querySelector('[data-ifu-exposure]')!;
     this.fitsBtn = this.el.querySelector('[data-ifu-export-fits]')!;
@@ -1106,11 +1126,21 @@ export class IfuViewerModal {
     this.el.querySelector('[data-ifu-close]')?.addEventListener('click', () => this.close());
 
     this.instSelect.addEventListener('change', () => this.syncInstrumentControls());
+    this.sourceSelect.addEventListener('change', () => {
+      // The simulation cube applies the instrument LSF only: no PSF, sampling or noise.
+      const sim = this.sourceSelect.value !== 'disk';
+      this.fovSelect.disabled = sim;
+      this.expSelect.disabled = sim;
+    });
     this.el.querySelector('[data-ifu-observe]')?.addEventListener('click', () => {
       const inst = this.instruments.find((i) => i.id === this.instSelect.value);
       if (!inst) return;
       const n = Number(this.fovSelect.value);
       uisfx.play('select');
+      if (this.sourceSelect.value !== 'disk') {
+        void this.loadCube({ ppv: { line: this.sourceSelect.value, instrument: inst.id } });
+        return;
+      }
       void this.loadCube({
         synthetic: { instrument: inst.id, nx: n, ny: n, exposure_time_s: Number(this.expSelect.value) },
       });
@@ -1340,13 +1370,20 @@ export class IfuViewerModal {
     }, delayMs);
   }
 
-  async loadCube(req: { path?: string; demo?: string; synthetic?: SyntheticIfuCubeRequest }): Promise<void> {
+  async loadCube(req: {
+    path?: string;
+    demo?: string;
+    synthetic?: SyntheticIfuCubeRequest;
+    ppv?: PpvCubeRequest;
+  }): Promise<void> {
     this.abortPendingRequests();
     const controller = new AbortController();
     this.loadAbort = controller;
     const seq = ++this.loadSeq;
     this.setStatus(
-      req.synthetic
+      req.ppv
+        ? `Building ${this.sourceSelect.selectedOptions[0]?.textContent ?? req.ppv.line} cube from the simulation…`
+        : req.synthetic
         ? `Observing with ${this.instSelect.selectedOptions[0]?.textContent ?? req.synthetic.instrument}…`
         : req.path
           ? `Loading FITS cube ${req.path}…`
@@ -1362,6 +1399,7 @@ export class IfuViewerModal {
           path: req.path,
           demo: req.demo,
           synthetic: req.synthetic,
+          ppv: req.ppv,
           sigma_clip: this.sigmaClip,
         }),
       });
@@ -1372,7 +1410,8 @@ export class IfuViewerModal {
       }
 
       this.synthReq = req.synthetic ?? null;
-      this.fitsBtn.disabled = !this.synthReq;
+      this.ppvReq = req.ppv ?? null;
+      this.fitsBtn.disabled = !this.synthReq && !this.ppvReq;
       this.meta = data.metadata;
       this.moments = data.moments;
       this.spaxel = data.center_spaxel;
@@ -1994,6 +2033,19 @@ export class IfuViewerModal {
   }
 
   private async exportSyntheticFits(): Promise<void> {
+    const ppv = this.ppvReq;
+    if (ppv) {
+      this.setStatus('Writing FITS cube…');
+      try {
+        const filename = `halosight-ppv-${ppv.line.replace('.', 'p')}${ppv.instrument ? `-${ppv.instrument}` : ''}.fits`;
+        triggerDownload(await fetchPpvFits(ppv), filename);
+        this.setStatus(`Saved ${filename}`);
+        this.opts.onNotify?.('Exported PPV cube FITS', filename);
+      } catch (err) {
+        this.setStatus(`FITS export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      }
+      return;
+    }
     const req = this.synthReq;
     if (!req) return;
     this.setStatus('Writing FITS cube…');

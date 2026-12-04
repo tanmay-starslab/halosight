@@ -120,6 +120,99 @@ pub async fn fits_handler(
     }
 }
 
+/// Simulation PPV cube request shared by `/api/ifu/load` (`ppv`) and `/api/science/ppv/fits`.
+/// The active snapshot is used (or the demo halo when none is loaded).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PpvCubeRequest {
+    pub line: String,
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Full image width in units of the snapshot virial radius (default 2, as the 2D maps).
+    #[serde(default)]
+    pub width_rvir: Option<f64>,
+    #[serde(default)]
+    pub n_pix: Option<usize>,
+    #[serde(default)]
+    pub n_chan: Option<usize>,
+    #[serde(default)]
+    pub dv_kms: Option<f64>,
+    #[serde(default)]
+    pub instrument: Option<cgs_core::synthetic_ifu::SyntheticIfuInstrument>,
+}
+
+impl PpvCubeRequest {
+    pub(crate) fn resolve(
+        &self,
+        state: &AppState,
+    ) -> Result<(Arc<crate::LoadedSnapshot>, cgs_core::ppv::PpvRequest), String> {
+        let width_rvir = self.width_rvir.unwrap_or(2.0);
+        if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
+            return Err("width_rvir must be in [0.01, 20]".to_string());
+        }
+        let loaded = crate::maps_api::pick_snapshot(state, None, None);
+        let snap = &loaded.snapshot;
+        let camera = crate::xray_maps_api::resolve_camera(snap, self.view.as_deref(), None, None, None);
+        let req = cgs_core::ppv::PpvRequest {
+            line: self.line.clone(),
+            camera,
+            half_extent_kpc: 0.5 * width_rvir * snap.meta.rvir_kpc.max(1.0),
+            depth_kpc: None,
+            n_pix: self.n_pix.unwrap_or(64),
+            n_chan: self.n_chan.unwrap_or(128),
+            dv_kms: self.dv_kms.unwrap_or(10.0),
+            instrument: self.instrument,
+        };
+        Ok((loaded, req))
+    }
+}
+
+/// `POST /api/science/ppv/fits`: PPV emission cube of the active snapshot as FITS with WCS.
+pub async fn ppv_fits_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PpvCubeRequest>,
+) -> axum::response::Response {
+    let permit = match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Synthetic IFU concurrency semaphore closed" })),
+            )
+                .into_response();
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (loaded, ppv) = req.resolve(&state)?;
+        let cube = cgs_core::ppv::render_ppv_cube(&loaded.snapshot, &ppv)?;
+        cgs_core::ppv::ppv_cube_fits(&cube).map(|b| (cube.line_id, cube.redshift, b))
+    })
+    .await;
+    match res {
+        Ok(Ok((line, z, bytes))) => {
+            let filename = format!("halosight-ppv-{}-z{z:.4}.fits", line.replace('.', "p"));
+            (
+                StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/fits".to_string()),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("PPV worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{build_router, AppState};
@@ -276,6 +369,62 @@ mod tests {
         assert_eq!(out["metadata"]["nspec"], 32);
         assert_eq!(out["metadata"]["telescope"], "XRISM/Resolve Microcalorimeter");
         assert_eq!(out["metadata"]["redshift"], 0.02);
+    }
+
+    #[tokio::test]
+    async fn axum_ppv_fits_download_and_viewer_load() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-ppv-fits-test-cache");
+        let app = build_router(state);
+        let ppv = serde_json::json!({ "line": "Ha_6563", "n_pix": 16, "n_chan": 48, "dv_kms": 15.0 });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/science/ppv/fits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ppv.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let hdr = cgs_core::fits_export::inspect_fits_header(&bytes).expect("valid FITS");
+        assert_eq!(hdr.axes, vec![16, 16, 48]);
+        assert_eq!(hdr.ctype, vec!["RA---TAN", "DEC--TAN", "WAVE"]);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ifu/load")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "ppv": ppv }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(out["metadata"]["nspec"], 48);
+
+        // Summed doublets have no exact line profile.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/science/ppv/fits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "line": "OVI_1032" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
