@@ -23,7 +23,12 @@ export interface HostedVizManifest {
     levels: string[];
     fields: Record<
       string,
-      { cubes: Record<string, { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string } }> }
+      {
+        cubes: Record<
+          string,
+          { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
+        >;
+      }
     >;
   };
 }
@@ -74,6 +79,45 @@ async function gunzipIfNeeded(buf: Uint8Array<ArrayBuffer>): Promise<Uint8Array<
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+/**
+ * Gas WebP atlas (manifest `formats.webp`: 4 parts of 16 x 4 slices, R = G = B = q) to raw x-fastest bytes.
+ * `parts` are RGBA pixel arrays of (16 n) x (4 n); part p holds slices k = 64 p + s at x = (s % 16) n, y = floor(s / 16) n.
+ */
+export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array<ArrayBuffer> {
+  const W = 16 * n;
+  const H = 4 * n;
+  if (parts.length !== 4 || parts.some((p) => p.length !== W * H * 4)) throw new Error('bad WebP atlas parts');
+  const out = new Uint8Array(n * n * n);
+  for (let k = 0; k < n; k++) {
+    const P = parts[k >> 6];
+    const s = k & 63;
+    const x0 = (s & 15) * n;
+    const y0 = (s >> 4) * n;
+    for (let j = 0; j < n; j++) {
+      let src = ((y0 + j) * W + x0) * 4;
+      const dst = n * (j + n * k);
+      for (let i = 0; i < n; i++, src += 4) out[dst + i] = P[src];
+    }
+  }
+  return out;
+}
+
+async function webpPixels(blob: Blob): Promise<Uint8ClampedArray> {
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const cv = new OffscreenCanvas(bmp.width, bmp.height);
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  if (!g) throw new Error('no 2d context for WebP decode');
+  g.drawImage(bmp, 0, 0);
+  bmp.close();
+  return g.getImageData(0, 0, cv.width, cv.height).data;
+}
+
+async function fetchBytes(url: string, signal: AbortSignal): Promise<Response> {
+  const res = await fetch(toServerAssetUrl(url), { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
 async function sha256Hex(buf: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -97,12 +141,19 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
   const levelKey = m.gas.levels[0];
   const level = m.levels[levelKey];
   const spec = m.gas.fields[fieldKey]?.cubes?.[levelKey];
-  if (!level || !spec?.gz?.path) throw new Error(`no hosted ${fieldKey} cube`);
+  if (!level || !(spec?.gz?.path || spec?.webp?.paths?.length)) throw new Error(`no hosted ${fieldKey} cube`);
   const n = level.n;
   const t0 = performance.now();
-  const res = await fetch(toServerAssetUrl(`${obj.vizBaseUrl}${spec.gz.path}`), { signal });
-  if (!res.ok) throw new Error(`${fieldKey} cube HTTP ${res.status}`);
-  const raw = await gunzipIfNeeded(new Uint8Array(await res.arrayBuffer()));
+  let raw: Uint8Array<ArrayBuffer>;
+  try {
+    if (!spec.gz?.path) throw new Error('no gz');
+    raw = await gunzipIfNeeded(new Uint8Array(await (await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal)).arrayBuffer()));
+  } catch (err) {
+    // Some packs ship only the WebP atlas (the 3D View's primary format).
+    if (signal.aborted || !spec.webp?.paths?.length) throw err;
+    const blobs = await Promise.all(spec.webp.paths.map(async (p) => (await fetchBytes(`${obj.vizBaseUrl}${p}`, signal)).blob()));
+    raw = gasAtlasToRaw(await Promise.all(blobs.map(webpPixels)), n);
+  }
   if (raw.length !== n * n * n) throw new Error(`${fieldKey} cube has ${raw.length} bytes, expected ${n ** 3}`);
   if (spec.raw_sha256 && (await sha256Hex(raw)) !== spec.raw_sha256) throw new Error(`${fieldKey} cube failed its sha256 check`);
   const toKpc = unitToKpcFactor(getPhysicalRayBounds(obj).unit);

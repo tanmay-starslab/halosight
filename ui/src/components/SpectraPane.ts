@@ -35,6 +35,7 @@ import {
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  hostedSelectionRay,
   type VelocityXcorrResult,
 } from '../api/coreClient';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
@@ -5999,13 +6000,10 @@ export class SpectraPane {
     const st = store.get();
     if (st.activeObject.id !== castObjectId || store.isCustomRayActive()) return;
     if (store.getSelectedSightlineId() === hosted.sid) return;
-    const bounds = getPhysicalRayBounds(st.activeObject);
-    const bPhys = hosted.bKpc / Math.max(1e-9, bounds.toKpc);
-    store.selectSightline(hosted.sid, {
-      impactB: Math.max(0, Math.min(0.95, bPhys / Math.max(1e-6, bounds.halfBox))),
-      azimuthDeg: hosted.azimuthDeg,
-      inclinationDeg: hosted.inclinationDeg,
-    });
+    store.selectSightline(
+      hosted.sid,
+      hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),
+    );
   }
 
   private formatHostedImpact(bKpc: number, state: StudioState, compact = false): string {

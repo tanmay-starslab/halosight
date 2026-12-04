@@ -1855,7 +1855,31 @@ function orientationToIncDeg(orientation: string | undefined): number {
   return 58;
 }
 
-function selectHostedSightlineEntry(
+/** Inclination the client assigns a hosted catalog entry (catalog value, else from its orientation). */
+export function hostedEntryInclinationDeg(entry: HostedSightlineEntry): number {
+  return typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+    ? entry.inclination_deg
+    : orientationToIncDeg(entry.orientation);
+}
+
+/** Store ray for a selected hosted sightline (impactB = b / halfBox, clamped as the store does). */
+export function hostedSelectionRay(
+  object: CosmicObject,
+  bKpc: number,
+  azimuthDeg: number,
+  inclinationDeg: number,
+): RayGeometry {
+  const bounds = getPhysicalRayBounds(object);
+  const bPhys = bKpc / Math.max(1e-9, bounds.toKpc);
+  return {
+    impactB: Math.max(0, Math.min(0.95, bPhys / Math.max(1e-6, bounds.halfBox))),
+    azimuthDeg,
+    inclinationDeg,
+  };
+}
+
+/** The hosted ray a cast opens with when no sid is selected (shared by Spectra and 2D Maps). */
+export function selectHostedSightlineEntry(
   catalog: HostedCatalog,
   object: CosmicObject,
   ray: RayGeometry,
@@ -2210,10 +2234,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
     binRes.decoded.vSys !== null && Number.isFinite(binRes.decoded.vSys)
       ? binRes.decoded.vSys
       : (Number(entry.v_sys) || 0);
-  const incDeg =
-    typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
-      ? entry.inclination_deg
-      : orientationToIncDeg(entry.orientation);
+  const incDeg = hostedEntryInclinationDeg(entry);
   const provenance = 'THOR / CLOUDY c17.03 (HF SSD)';
 
   return {

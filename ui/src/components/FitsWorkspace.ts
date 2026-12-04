@@ -4,6 +4,9 @@ import {
   API_BASE,
   fetchHostedCatalog,
   fetchVolumeCube,
+  hostedEntryInclinationDeg,
+  hostedSelectionRay,
+  selectHostedSightlineEntry,
   formatPhysicalLength,
   getCanonicalUnit,
   getPhysicalRayBounds,
@@ -2209,19 +2212,36 @@ export class FitsWorkspace {
     ctx.fillText(text, cssW / 2, cssH / 2);
   }
 
-  /** Catalog entry of the store's selected hosted sightline; resolves asynchronously, then redraws. */
+  /**
+   * Catalog entry of the store's selected hosted sightline; resolves asynchronously, then redraws.
+   * With nothing selected yet (2D opened before Spectra cast), select the ray a cast would open with.
+   */
   private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
     const sid = store.getSelectedSightlineId();
-    if (!sid) return null;
+    if (!sid && store.isCustomRayActive()) return null;
+    const key = sid ?? '';
     const cur = this.hostedRayEntry;
-    if (cur && cur.objId === obj.id && cur.sid === sid) return cur.entry;
-    const pending = { objId: obj.id, sid, entry: null as HostedSightlineEntry | null };
+    if (cur && cur.objId === obj.id && cur.sid === key) return cur.entry;
+    const pending = { objId: obj.id, sid: key, entry: null as HostedSightlineEntry | null };
     this.hostedRayEntry = pending;
     void fetchHostedCatalog(obj)
       .then((cat) => {
-        if (this.hostedRayEntry !== pending) return;
-        pending.entry = cat?.entries.find((e) => e.id === sid) ?? null;
-        if (pending.entry && this.active) this.redrawCanvas();
+        if (this.hostedRayEntry !== pending || !cat) return;
+        if (sid) {
+          pending.entry = cat.entries.find((e) => e.id === sid) ?? null;
+          if (pending.entry && this.active) this.redrawCanvas();
+          return;
+        }
+        const st = store.get();
+        if (st.activeObject.id !== obj.id || store.getSelectedSightlineId()) return;
+        const picked = selectHostedSightlineEntry(cat, obj, st.ray, null, store.shouldMatchNearestSightline());
+        if (!picked) return;
+        const e = picked.entry;
+        // The store change notifies 'ray', which redraws and resolves this sid.
+        store.selectSightline(
+          e.id,
+          hostedSelectionRay(obj, e.b_kpc, Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0, hostedEntryInclinationDeg(e)),
+        );
       })
       .catch(() => {});
     return null;

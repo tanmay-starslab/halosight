@@ -2,11 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { gzipSync } from 'node:zlib';
-import { createHash } from 'node:crypto';
 import {
   decodeLog10U8,
   fetchHostedGasCube,
+  gasAtlasToRaw,
   formatHostedImpactKpc,
   hostedCubeFrame,
   projectHostedRayTo2D,
@@ -21,6 +20,10 @@ const method = (code: string, sig: string) =>
   code.match(new RegExp(`\\n  (?:private )?(?:async )?${sig}\\([^)]*\\)[^{]*\\{[\\s\\S]*?\\n  \\}`))?.[0] ?? '';
 
 const KPC_CM = 3.0856775814913673e21;
+const gzip = async (b: Uint8Array<ArrayBuffer>) =>
+  new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+const sha256 = async (b: Uint8Array<ArrayBuffer>) =>
+  Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b)), (x) => x.toString(16).padStart(2, '0')).join('');
 
 describe('hosted viz cube decode (manifest encoding log10-u8)', () => {
   it('maps q = 0 to empty and q >= 1 to (q - 1)/254 of [vmin, vmax]', () => {
@@ -29,6 +32,25 @@ describe('hosted viz cube decode (manifest encoding log10-u8)', () => {
     assert.equal(out[1], 0);
     assert.ok(Math.abs(out[2] - 127 / 254) < 1e-7);
     assert.equal(out[3], 1);
+  });
+});
+
+describe('gas WebP atlas layout (manifest formats.webp)', () => {
+  it('slice k = 64 p + s sits at x = (s % 16) n, y = floor(s / 16) n of part p, R channel', () => {
+    const n = 4;
+    const W = 16 * n;
+    const parts = [0, 1, 2, 3].map(() => new Uint8Array(W * 4 * n * 4));
+    const raw = new Uint8Array(n ** 3).map((_, idx) => (idx * 37) % 251);
+    for (let k = 0; k < n; k++)
+      for (let j = 0; j < n; j++)
+        for (let i = 0; i < n; i++) {
+          const s = k % 64;
+          const px = ((Math.floor(s / 16) * n + j) * W + (s % 16) * n + i) * 4;
+          const q = raw[i + n * (j + n * k)];
+          parts[Math.floor(k / 64)].set([q, q, q, 255], px);
+        }
+    assert.deepEqual(gasAtlasToRaw(parts, n), raw);
+    assert.throws(() => gasAtlasToRaw(parts.slice(0, 3), n), /atlas/);
   });
 });
 
@@ -65,11 +87,12 @@ describe('fetchHostedGasCube reads the object pack, not boxSize', () => {
   } as unknown as CosmicObject;
 
   const withFetch = async <T>(sha: string, fn: () => Promise<T>): Promise<T> => {
+    const gz = await gzip(raw);
     const orig = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = decodeURIComponent(String(input));
       if (url.includes('manifest_v2.json')) return new Response(JSON.stringify(manifest(sha)));
-      if (url.includes('gas/L0/nH.x.u8.gz')) return new Response(gzipSync(raw));
+      if (url.includes('gas/L0/nH.x.u8.gz')) return new Response(gz);
       return new Response('', { status: 404 });
     }) as typeof fetch;
     try {
@@ -80,7 +103,7 @@ describe('fetchHostedGasCube reads the object pack, not boxSize', () => {
   };
 
   it('decodes the cube with the level geometry and keeps the disk frame', async () => {
-    const sha = createHash('sha256').update(raw).digest('hex');
+    const sha = await sha256(raw);
     const cube = await withFetch(sha, () => fetchHostedGasCube(obj, 'nH', new AbortController().signal));
     assert.equal(cube.dim, n);
     assert.equal(cube.halfExtent, halfKpc);
@@ -149,12 +172,20 @@ describe('one sightline for 2D Maps and Spectra', () => {
     assert.match(method(src('src/components/FitsWorkspace.ts'), 'resolveHostedRayEntry'), /store\.getSelectedSightlineId\(\)/);
   });
 
+  it('2D opened first selects the ray a cast would open with, through the same picker', () => {
+    const resolve = method(src('src/components/FitsWorkspace.ts'), 'resolveHostedRayEntry');
+    assert.match(resolve, /selectHostedSightlineEntry\(cat, obj, st\.ray, null, store\.shouldMatchNearestSightline\(\)\)/);
+    assert.match(resolve, /store\.selectSightline\(\s*e\.id,/);
+    const cast = src('src/api/coreClient.ts');
+    assert.match(cast, /selectHostedSightlineEntry\(\s*catRes\.catalog,|selectHostedSightlineEntry\(catRes\.catalog/);
+  });
+
   it('a cast that resolves a hosted ray on its own makes it the store selection', () => {
     const spectra = src('src/components/SpectraPane.ts');
     assert.match(spectra, /this\.activeHosted = res\.hosted;\s*this\.adoptHostedAsSelection\(res\.hosted, st\.activeObject\.id\);/);
     const adopt = method(spectra, 'adoptHostedAsSelection');
     assert.match(adopt, /isCustomRayActive\(\)/);
-    assert.match(adopt, /store\.selectSightline\(hosted\.sid,/);
+    assert.match(adopt, /store\.selectSightline\(\s*hosted\.sid,/);
   });
 });
 
