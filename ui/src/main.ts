@@ -903,10 +903,12 @@ function jumpToScale(scale: ScaleId): void {
   uisfx.play('scale');
   const st = store.get();
   const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+  // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
+  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
   if (first) {
     store.selectObject(first);
   } else {
-    store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+    store.patch({ activeScale: scale });
   }
 }
 
