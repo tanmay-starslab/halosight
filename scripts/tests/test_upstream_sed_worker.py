@@ -439,6 +439,7 @@ def test_msaexp_spectrum_runs_upstream_fit_redshift_not_builtin(monkeypatch: pyt
 
     mod = _load_worker_module()
     monkeypatch.setattr(mod, "write_msaexp_spec1d", fake_writer)
+    monkeypatch.setattr(mod, "_msaexp_pixels_per_resel", lambda path: 2.0)
     pts = _g235m_points()
     out = mod.handle_run(
         {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "priors": {"z": [2.3, 2.8]}}
@@ -465,6 +466,18 @@ def test_msaexp_spectrum_runs_upstream_fit_redshift_not_builtin(monkeypatch: pyt
     )
     assert calls["grating"] == "prism" and calls["is_prism"] is True
 
+    # Undersampled input (below one pixel per resolution element) must not report the
+    # upstream z: the worker falls back to the built-in preview and says why.
+    calls.clear()
+    monkeypatch.setattr(mod, "_msaexp_pixels_per_resel", lambda path: 0.3)
+    out = mod.handle_run(
+        {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "priors": {"z": [2.3, 2.8]}, "n_steps": 40, "n_walkers": 10}
+    )
+    assert calls == {}
+    assert out["engine_mode"] == "builtin_preview"
+    assert "fit_redshift not run" in out["provenance_note"]
+    assert "0.30 pixels per G235M/F170LP resolution element" in out["provenance_note"]
+
 
 @pytest.mark.skipif(
     __import__("importlib").util.find_spec("msaexp") is None,
@@ -484,3 +497,19 @@ def test_msaexp_real_upstream_recovers_redshift() -> None:
     data = json.loads(proc.stdout)
     assert data["engine_mode"] == "upstream"
     assert abs(data["best_fit"]["z"] - 2.55) < 0.005
+
+    # The built-in 80-channel PRISM benchmark (truth z = 7.28) undersamples the PRISM LSF;
+    # upstream msaexp returns z = 3.03 on it, so it must fall back with a note.
+    bench = {"engine": "msaexp", "data_kind": "spectrum_1d", "n_steps": 40, "n_walkers": 10}
+    proc = subprocess.run(
+        [sys.executable, str(WORKER), "--mode", "run"],
+        input=json.dumps(bench),
+        text=True,
+        capture_output=True,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout)
+    assert data["engine_mode"] == "builtin_preview"
+    assert "fit_redshift not run" in data["provenance_note"]

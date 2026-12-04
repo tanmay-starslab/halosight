@@ -1154,6 +1154,20 @@ def write_msaexp_spec1d(
     return path
 
 
+class MsaexpSamplingError(ValueError):
+    """The spectrum cannot constrain msaexp fit_redshift (too coarse or too few pixels)."""
+
+
+def _msaexp_pixels_per_resel(spec_path: str) -> float:
+    """Median pixels per resolution element, lambda / (R dlambda), using msaexp's own R(lambda)."""
+    import msaexp.spectrum
+
+    spec = msaexp.spectrum.SpectrumSampler(spec_path).spec
+    wave = np.asarray(spec["wave"], dtype=float)
+    res = np.asarray(spec["R"], dtype=float)
+    return float(np.median(wave / (res * np.gradient(wave))))
+
+
 def _pz_quantiles(zg: Sequence[float], chi2: Sequence[float]) -> Tuple[float, float, float, Any, Any]:
     """16/50/84th percentiles of p(z) ~ exp(-chi2/2), plus the sorted z grid and normalized pdf."""
     z = np.asarray(zg, dtype=float)
@@ -1213,6 +1227,16 @@ def run_msaexp_upstream(
             gkey,
         )
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            pix_per_resel = _msaexp_pixels_per_resel(spec_path)
+        # Below one pixel per resolution element an emission line can fall between pixels,
+        # and msaexp returns a confident but wrong z (the 42/80-channel Workbench presets do).
+        if not pix_per_resel >= 1.0:
+            raise MsaexpSamplingError(
+                f"{len(clean_pts)} pixels give a median {pix_per_resel:.2f} pixels per "
+                f"{'/'.join(MSAEXP_GRATINGS[gkey])} resolution element (msaexp R(lambda)); "
+                "fit_redshift needs at least 1"
+            )
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             _fig, _sp, data = msaexp.spectrum.fit_redshift(
                 spec_path, z0=[z_lo, z_hi], is_prism=is_prism
             )
@@ -1256,6 +1280,8 @@ def run_msaexp_upstream(
     n_par = len(data.get("coeffs") or {})
     dof = max(1, int(data["dof"]) - n_par)
     n_fit = int(data["dof"])
+    if n_par >= n_fit:
+        raise MsaexpSamplingError(f"{n_par} fitted coefficients for {n_fit} pixels")
     step = max(1, len(z_all) // 200)
     grating_hdr = "/".join(MSAEXP_GRATINGS[gkey])
     note = (
@@ -1413,8 +1439,12 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     dynesty_installed, dynesty_version = probe_package(["dynesty"])
 
     # msaexp fits 1D spectra: run the real upstream code whenever it is importable.
+    msaexp_skip_note = ""
     if engine == "msaexp" and data_kind == "spectrum_1d" and engine_installed:
-        return run_msaexp_upstream(clean_pts, priors["z"], payload.get("grating"), engine_version)
+        try:
+            return run_msaexp_upstream(clean_pts, priors["z"], payload.get("grating"), engine_version)
+        except MsaexpSamplingError as exc:
+            msaexp_skip_note = f" Upstream msaexp fit_redshift not run: {exc}."
 
     # Other engines: forward SED evaluation uses HaloSight's built-in physical SED/JWST model
     # (optional upstream samplers emcee/dynesty are reported separately via sampler_used).
@@ -1691,6 +1721,7 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"executed HaloSight built-in physical SED/JWST preview with {sampler_used} sampler "
             f"and exported a reproducible {engine} Python script."
         )
+    provenance_note += msaexp_skip_note
 
     return {
         "engine": engine,
