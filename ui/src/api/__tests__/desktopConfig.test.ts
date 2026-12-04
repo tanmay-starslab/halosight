@@ -230,7 +230,7 @@ describe('Tauri desktop dynamic port & token discovery', () => {
   });
 
   it('ui/src opens no server request that bypasses the desktop base URL and token', () => {
-    // Only fetch (wrapped), resolveLiveWsUrl and toServerAssetUrl add the embedded base and token.
+    // Only fetch (wrapped), resolveLiveWsUrl, buildPtySocketUrl and toServerAssetUrl add the embedded base and token.
     const srcRoot = resolve(process.cwd(), 'src');
     const walk = (dir: string): string[] =>
       readdirSync(dir).flatMap((e) => {
@@ -244,7 +244,9 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
         const code = line.replace(/\/\/.*$/, '');
         if (/^\s*\*/.test(code)) return;
-        if (/new\s+WebSocket\s*\(/.test(code) && rel !== 'api/liveRpc.ts') offenders.push(`${rel}:${i + 1} WebSocket`);
+        // liveRpc and the PTY shell build their socket URL from API_BASE plus the desktop token.
+        const wsAllowed = rel === 'api/liveRpc.ts' || rel === 'lib/ptyTerminal.ts';
+        if (/new\s+WebSocket\s*\(/.test(code) && !wsAllowed) offenders.push(`${rel}:${i + 1} WebSocket`);
         // EventSource, XHR and sendBeacon cannot carry the Bearer header.
         if (/new\s+(EventSource|XMLHttpRequest)\s*\(|sendBeacon\s*\(/.test(code)) offenders.push(`${rel}:${i + 1} primitive`);
         // Root-relative server paths in element URLs resolve against tauri://localhost.

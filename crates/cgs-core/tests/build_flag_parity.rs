@@ -75,6 +75,7 @@ fn output_fingerprint() {
             resolution: 128,
             field,
             redshift: Some(0.0),
+            model: Default::default(),
         };
         let t = Instant::now();
         let cube = voxelize_cube(&snap, &idx, &req);
@@ -94,6 +95,8 @@ fn output_fingerprint() {
         box_rvir: None,
         depth_kpc: None,
         n_pix: 512,
+        deposition: Default::default(),
+        model: Default::default(),
     };
     let t = Instant::now();
     let map = render_field_map(&snap, &mreq).expect("map");

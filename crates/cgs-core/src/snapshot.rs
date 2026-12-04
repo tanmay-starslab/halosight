@@ -279,7 +279,13 @@ impl BlackHoleParticles {
     }
 }
 
-/// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes, `n_e`).
+/// `hi_source` value: H I from the snapshot's own neutral fraction (`NeutralHydrogenAbundance`).
+pub const HI_SOURCE_SNAPSHOT: &str = "snapshot_x_HI";
+/// `hi_source` value: H I from the selected CLOUDY ionization table.
+pub const HI_SOURCE_CLOUDY: &str = "cloudy_table";
+
+/// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes,
+/// rays and spectra, `n_e`).
 ///
 /// Loaders store `x_HI = 0` when the snapshot has no `NeutralHydrogenAbundance`, so a
 /// non-positive value falls back to the CLOUDY c17.03 H I fraction at `(n_H, T, Z, z)`.
@@ -505,6 +511,60 @@ impl GasSnapshot {
         n > 0 && self.dust_msun.len() == n
     }
 
+    /// The snapshot's own `x_HI` for cell `i` (e.g. `NeutralHydrogenAbundance`) when the loader
+    /// filled it, i.e. finite and `> 0`; `None` means H I comes from the CLOUDY table.
+    /// Synthetic demo snapshots return `None`: their `x_hi` is a placeholder step function, not
+    /// simulation output. Star-forming (eEOS) cells also return `None`: TNG computes
+    /// `NeutralHydrogenAbundance` there at the effective eEOS temperature ("use with caution for
+    /// star-forming gas", TNG data specifications), so they keep the cold-phase CLOUDY value
+    /// that [`Self::apply_eeos_cold_phase`] sets up (#1517).
+    #[inline]
+    pub fn snapshot_x_hi(&self, i: usize) -> Option<f64> {
+        if self.meta.format == SimFormat::Synthetic || self.is_eeos_star_forming(i) {
+            return None;
+        }
+        let x = self.x_hi.get(i).copied()? as f64;
+        (x.is_finite() && x > 0.0).then(|| x.min(1.0))
+    }
+
+    /// Star-forming cell under the Springel & Hernquist (2003) eEOS: with per-cell SFR,
+    /// `SFR > 0` and `n_H >=` the format's floor; without it, `n_H >= 0.10 cm^-3`. Always `false`
+    /// for formats without an eEOS (grid/AMR).
+    #[inline]
+    pub fn is_eeos_star_forming(&self, i: usize) -> bool {
+        if !self.meta.format.uses_eeos() {
+            return false;
+        }
+        let Some(&nh) = self.nh_cm3.get(i) else { return false };
+        if self.has_sfr() {
+            let nh_floor = self.meta.format.eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+            self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
+        } else {
+            nh >= EEOS_NH_THRESHOLD_CM3
+        }
+    }
+
+    /// Replace `dens[HI]` of cell `i` with `n_H x_HI` when the snapshot carries `x_HI`, so rays,
+    /// spectra, 2D maps and 3D volumes all follow the [`neutral_hydrogen_fraction`] rule.
+    #[inline]
+    pub fn apply_snapshot_hi(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS]) {
+        if let Some(x) = self.snapshot_x_hi(i) {
+            dens[crate::ionization::IonId::HI.index()] = (self.nh_cm3[i] as f64).max(1e-12) * x;
+        }
+    }
+
+    /// Where H I comes from for this snapshot: [`HI_SOURCE_SNAPSHOT`] when any cell carries `x_HI`
+    /// (cells without it still use the table), else [`HI_SOURCE_CLOUDY`].
+    pub fn hi_source(&self) -> &'static str {
+        if self.meta.format != SimFormat::Synthetic
+            && self.x_hi.iter().any(|&x| x.is_finite() && x > 0.0)
+        {
+            HI_SOURCE_SNAPSHOT
+        } else {
+            HI_SOURCE_CLOUDY
+        }
+    }
+
     /// Neutral hydrogen fraction `x_HI` for cell `i`, see [`neutral_hydrogen_fraction`].
     #[inline]
     pub fn neutral_fraction(&self, i: usize) -> f64 {
@@ -590,20 +650,9 @@ impl GasSnapshot {
             self.meta.eeos_cold_fraction = 0.0;
             return 0;
         }
-        let has_sfr = self.has_sfr();
         let mut count = 0usize;
         for i in 0..self.len() {
-            let nh = self.nh_cm3[i];
-            let star_forming = if has_sfr {
-                let nh_floor = self
-                    .meta
-                    .format
-                    .eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
-                self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
-            } else {
-                nh >= EEOS_NH_THRESHOLD_CM3
-            };
-            if star_forming {
+            if self.is_eeos_star_forming(i) {
                 if self.temp_k[i] > EEOS_TCOLD_K {
                     self.temp_k[i] = EEOS_TCOLD_K;
                 }

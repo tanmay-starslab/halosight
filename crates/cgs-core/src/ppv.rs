@@ -1,9 +1,10 @@
 //! Mock emission position-position-velocity (PPV) cubes from native gas cells.
 //!
 //! Each cell's CLOUDY line emissivity is deposited exactly as in the 2D surface-brightness map
-//! ([`crate::maps::render_field_map`] with `SB_<line>` and the column method: same centre, depth
-//! cut and normalised M4 kernel), and spread along the spectral axis by a Gaussian line profile
-//! integrated over every channel. Summing the cube over wavelength therefore gives the SB map.
+//! ([`crate::maps::render_field_map`] with `SB_<line>`, the column method and the default `fast`
+//! deposition: same centre, depth cut and normalised M4 kernel), and spread along the spectral
+//! axis by a Gaussian line profile integrated over every channel. Summing the cube over
+//! wavelength therefore gives the SB map.
 //!
 //! Spectral model per cell (optically thin, as the SB maps; see `USEOFDATA.md`):
 //! - centre: relativistic Doppler shift of the peculiar velocity in the halo frame for an observer
@@ -597,6 +598,8 @@ mod tests {
                     box_rvir: None,
                     depth_kpc: None,
                     n_pix: 32,
+                    deposition: Default::default(),
+                    model: Default::default(),
                 },
             )
             .unwrap();

@@ -272,6 +272,7 @@ pub struct XrayMicrocalorimeterResponse {
 /// `POST /api/projections/map` — Compute 1..=9 Rayon-parallel 2D Multi-Messenger Sky Maps.
 pub async fn projections_map_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ProjectionMapRequest>,
 ) -> Response {
     let map_kinds: Vec<ProjectionMapKind> = match req.maps {
@@ -333,26 +334,28 @@ pub async fn projections_map_handler(
     .await;
 
     match res {
-        Ok(bundle) => Json(ProjectionMapResponse {
-            snapshot_name: bundle.snapshot_name,
-            source,
-            num_cells: bundle.num_cells,
-            size: bundle.size,
-            view: bundle.view,
-            half_extent_kpc: bundle.half_extent_kpc,
-            pixel_scale_kpc: bundle.pixel_scale_kpc,
-            redshift: bundle.redshift,
-            rvir_kpc: bundle.rvir_kpc,
-            r500_kpc: bundle.r500_kpc,
-            has_bfield: bundle.has_bfield,
-            lx_soft_erg_s: bundle.lx_soft_erg_s,
-            lx_hard_erg_s: bundle.lx_hard_erg_s,
-            y500_kpc2: bundle.y500_kpc2,
-            t_sl_global_kev: bundle.t_sl_global_kev,
-            maps: bundle.maps,
-            elapsed_ms: bundle.elapsed_ms,
-        })
-        .into_response(),
+        Ok(bundle) => crate::binary_payload::respond(
+            &headers,
+            ProjectionMapResponse {
+                snapshot_name: bundle.snapshot_name,
+                source,
+                num_cells: bundle.num_cells,
+                size: bundle.size,
+                view: bundle.view,
+                half_extent_kpc: bundle.half_extent_kpc,
+                pixel_scale_kpc: bundle.pixel_scale_kpc,
+                redshift: bundle.redshift,
+                rvir_kpc: bundle.rvir_kpc,
+                r500_kpc: bundle.r500_kpc,
+                has_bfield: bundle.has_bfield,
+                lx_soft_erg_s: bundle.lx_soft_erg_s,
+                lx_hard_erg_s: bundle.lx_hard_erg_s,
+                y500_kpc2: bundle.y500_kpc2,
+                t_sl_global_kev: bundle.t_sl_global_kev,
+                maps: bundle.maps,
+                elapsed_ms: bundle.elapsed_ms,
+            },
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Projection task failed: {e}") })),

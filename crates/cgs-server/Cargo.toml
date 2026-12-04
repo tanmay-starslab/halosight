@@ -34,8 +34,14 @@ zip.workspace = true
 rayon.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+portable-pty = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+# Correctly rounded float parsing, so tests can compare JSON responses bit for bit
+# (the default parser is best-effort and can be off by one ulp).
+serde_json = { workspace = true, features = ["float_roundtrip"] }

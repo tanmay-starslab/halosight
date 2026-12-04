@@ -18,15 +18,17 @@ use cgs_core::{
         compare_cubes_with_units, estimate_subpixel_shift_2d, CompareMode, CompareUnitFamily,
         SubpixelShift2D,
     },
+    ionization::IonizationModel,
     raycast::SpatialIndex,
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode},
     volume::{
-        voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
+        voxelize_cube_raw, voxelize_cube_with, voxelize_multilevel_with_stretch,
         MultilevelVolumeRequest, VolumeField, VolumeRequest,
     },
     voronoi_render::{render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField},
 };
+use cgs_core::sph_deposit::Deposition;
 use serde::{Deserialize, Serialize};
 use std::sync::{atomic::Ordering, Arc, OnceLock};
 use std::time::Instant;
@@ -60,6 +62,12 @@ pub struct VolumeApiRequest {
     /// Auto-stretch mode: `manifest` | `minmax` | `zscale` | `asinh` | `percentile`.
     #[serde(default)]
     pub stretch: Option<String>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +100,18 @@ pub struct VolumeQueryRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub stretch: Option<String>,
+    #[serde(default)]
+    pub deposition: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `x-cgs-ionization-model` (CLOUDY grid id used for ion fields) and `x-cgs-hi-source`
+/// (`snapshot_x_HI` or `cloudy_table`) on every voxel response.
+fn insert_ionization_headers(headers: &mut HeaderMap, model: IonizationModel, hi_source: &'static str) {
+    headers.insert("x-cgs-ionization-model", HeaderValue::from_static(model.id()));
+    headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
 }
 
 fn default_resolution() -> usize {
@@ -163,9 +183,24 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         )
             .into_response();
     };
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
 
-    // Optional remote HF volume fetch when explicitly requested
-    if req.remote_hf.unwrap_or(false) {
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let Some(deposition) = Deposition::from_name(dep_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+            })),
+        )
+            .into_response();
+    };
+
+    // Optional remote HF volume fetch when explicitly requested (hosted cubes use fast deposition)
+    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast {
         if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
             if let Some(bytes) = try_fetch_remote_hf_bytes(
@@ -215,7 +250,9 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         resolution: req.resolution.clamp(8, 256),
         field,
         redshift: req.redshift,
+        model,
     };
+    let hi_source = loaded.snapshot.hi_source();
     let encoding = req.encoding.to_ascii_lowercase();
     let stretch_mode = req
         .stretch
@@ -228,7 +265,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // Stretch limits and quantization are O(N log N) on up to 256^3 voxels, so they
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
-        let cube = voxelize_cube(&loaded.snapshot, &loaded.index, &vreq);
+        let cube = voxelize_cube_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
         let (z1, z2) = compute_stretch_limits(
@@ -267,6 +304,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         );
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
+        insert_ionization_headers(&mut headers, model, hi_source);
         return (StatusCode::OK, headers, Json(cube)).into_response();
     }
 
@@ -293,6 +331,8 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let _ = HeaderValue::from_str(&cube.active_cells_used.to_string())
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
+    insert_ionization_headers(&mut headers, model, hi_source);
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
     if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -350,6 +390,8 @@ pub(crate) async fn volume_get_handler(
         box_size: q.box_size,
         remote_hf: q.remote_hf,
         stretch: q.stretch,
+        deposition: q.deposition,
+        model: q.model,
     };
     execute_volume_request(state, req).await
 }
@@ -394,6 +436,9 @@ pub struct VolumeCompareRequest {
     pub include_quantized: bool,
     #[serde(default)]
     pub compute_shift_2d: bool,
+    /// CLOUDY grid for ion fields of both cubes.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_compare_resolution() -> usize {
@@ -491,6 +536,10 @@ pub(crate) async fn volume_compare_handler(
         )
             .into_response();
     };
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let mode = req
         .mode
         .as_deref()
@@ -557,6 +606,7 @@ pub(crate) async fn volume_compare_handler(
             resolution,
             field: field_a,
             redshift,
+            model,
         };
         let req_b = VolumeRequest {
             center_kpc,
@@ -564,6 +614,7 @@ pub(crate) async fn volume_compare_handler(
             resolution,
             field: field_b,
             redshift,
+            model,
         };
         let cube_a = voxelize_cube_raw(&loaded_a.snapshot, &loaded_a.index, &req_a);
         let cube_b = voxelize_cube_raw(&loaded_b.snapshot, &loaded_b.index, &req_b);
@@ -728,6 +779,9 @@ pub struct MultilevelVolumeApiRequest {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub stretch: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -758,6 +812,9 @@ pub struct MultilevelVolumeQueryRequest {
     pub encoding: String,
     #[serde(default)]
     pub stretch: Option<String>,
+    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_multilevel_encoding() -> String {
@@ -820,6 +877,10 @@ async fn execute_multilevel_volume_request(
         )
             .into_response();
     };
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
 
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
@@ -849,7 +910,9 @@ async fn execute_multilevel_volume_request(
         resolution: req.resolution.clamp(16, 256),
         field,
         redshift: req.redshift,
+        model,
     };
+    let hi_source = loaded.snapshot.hi_source();
     let encoding = req.encoding.to_ascii_lowercase();
     let stretch_mode = req
         .stretch
@@ -900,6 +963,7 @@ async fn execute_multilevel_volume_request(
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
+        insert_ionization_headers(&mut headers, model, hi_source);
         return (StatusCode::OK, headers, Json(mv)).into_response();
     }
 
@@ -940,6 +1004,7 @@ async fn execute_multilevel_volume_request(
     let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    insert_ionization_headers(&mut headers, model, hi_source);
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
 
@@ -1022,6 +1087,7 @@ pub(crate) async fn volume_multilevel_get_handler(
         suite: q.suite,
         box_size: q.box_size,
         stretch: q.stretch,
+        model: q.model,
     };
     execute_multilevel_volume_request(state, req).await
 }

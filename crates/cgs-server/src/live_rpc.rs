@@ -2319,6 +2319,8 @@ async fn execute_live_projection_job(
             box_rvir: None,
             depth_kpc,
             n_pix: job.resolution,
+            deposition: cgs_core::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
 
         let map = render_field_map(snap, &map_req)?;

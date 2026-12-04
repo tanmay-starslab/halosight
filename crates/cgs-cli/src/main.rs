@@ -1782,6 +1782,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     resolution,
                     field,
                     redshift: Some(0.0),
+                    model: Default::default(),
                 };
                 let cube = voxelize_cube(&snap, &idx, &vreq);
                 actual_resolution = cube.resolution;
@@ -4130,6 +4131,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 resolution,
                 field: vol_field,
                 redshift: Some(snap.meta.redshift),
+                model: Default::default(),
             };
             let cube = voxelize_cube(&snap, &idx, &vreq);
             if json {

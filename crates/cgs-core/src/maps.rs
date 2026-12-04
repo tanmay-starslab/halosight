@@ -16,6 +16,7 @@ use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
 use crate::snapshot::GasSnapshot;
+use crate::sph_deposit::{pixel_fractions, Deposition};
 use crate::volume::VolumeField;
 use crate::xray::{
     cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
@@ -211,6 +212,10 @@ pub struct MapRequest {
     /// Full LOS depth kept around the centre [kpc]; `None` = whole snapshot.
     pub depth_kpc: Option<f64>,
     pub n_pix: usize,
+    /// Kernel deposition for column / weighted / slice maps (`Fast` = pixel-centre sampling).
+    pub deposition: Deposition,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Alias for [`MapRequest`] matching the field-map API naming.
@@ -261,6 +266,8 @@ pub struct FieldMap {
     pub field: String,
     pub weight: String,
     pub method: String,
+    /// Kernel deposition used (`fast`, `exact_cubic` or `exact_wendland`).
+    pub deposition: String,
     pub unit: String,
     pub log: bool,
     pub view: String,
@@ -279,6 +286,11 @@ pub struct FieldMap {
     /// Row-major (`y * width + x`); NaN where no cell covers the pixel.
     pub values: Vec<f32>,
     pub elapsed_ms: f64,
+    /// CLOUDY grid used for ion fields (`c17-fg11` / `c23-fg20`) and its display label.
+    pub model: &'static str,
+    pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -439,6 +451,10 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     };
     let is_column = column.is_some();
     let weighted = acc == Acc::Sum && !is_column;
+    let exact = match req.deposition {
+        Deposition::Exact(k) if acc == Acc::Sum => Some(k),
+        _ => None,
+    };
     let init_a = match acc {
         Acc::Sum => 0.0,
         Acc::Max => f64::NEG_INFINITY,
@@ -455,13 +471,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let cloudy_lut = {
         let mut ions = Vec::with_capacity(2);
         if let MapField::Cell(VolumeField::Ion(ion)) = field {
-            if ion != crate::ionization::IonId::HI {
-                ions.push(ion);
-            }
+            ions.push(ion);
         }
         if weighted {
             if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
@@ -469,11 +483,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         if ions.is_empty() {
             None
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
         }
     };
 
@@ -498,7 +508,12 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let r_max = (2.0 * h.max(0.5 * pix))
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
-            if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
+            // exact deposition uses the true support 2h, with no pixel floor or cap
+            let r_cull = match exact {
+                Some(_) => 2.0 * h.max(0.0),
+                None => r_max,
+            };
+            if u + r_cull < -half || u - r_cull > half || v + r_cull < -half || v - r_cull > half {
                 return g;
             }
 
@@ -632,7 +647,13 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             // chord bounds (avoids recomputing sqrt() and m4_kernel_weight() in Pass 2).
             g.stencil.clear();
             let mut w_sum = 0.0;
-            for oy in -r_pix..=r_pix {
+            if let Some(kernel) = exact {
+                // fractions already sum to 1 for cells wholly inside the map
+                let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
+                pixel_fractions(kernel, qx, qy, 2.0 * h.max(0.0) * inv_pix, n, &mut g.stencil);
+                w_sum = 1.0;
+            }
+            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none()) {
                 let iy = cy + oy;
                 let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
@@ -658,7 +679,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     }
                 }
             }
-            if w_sum <= 1e-18 {
+            if w_sum <= 1e-18 || (exact.is_some() && g.stencil.is_empty()) {
                 return g;
             }
             let (num, den) = match column {
@@ -787,6 +808,9 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         field: field.name(),
         weight: req.weight.name(),
         method: req.method.name().to_string(),
+        deposition: if exact.is_some() { req.deposition } else { Deposition::Fast }
+            .name()
+            .to_string(),
         unit,
         log: is_log,
         view: req.camera.view_label.to_string(),
@@ -804,6 +828,9 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         p99,
         values,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        model: req.model.id(),
+        model_label: req.model.label(),
+        hi_source: snap.hi_source(),
     })
 }
 
@@ -1286,6 +1313,8 @@ pub struct PanelGridRequest {
     pub depth_kpc: Option<f64>,
     /// Side length in pixels (`16..=512`); out-of-range values return an error.
     pub resolution: usize,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Single rendered panel inside a [`PanelGridResult`].
@@ -1567,6 +1596,7 @@ pub fn render_panel_grid(
     let depth_kpc = req.depth_kpc.filter(|d| d.is_finite() && *d > 0.0);
     let default_half_depth = depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d);
     let z = snap.meta.redshift.max(0.0);
+    let hi_source = snap.hi_source();
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let has_stars = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
@@ -1683,18 +1713,18 @@ pub fn render_panel_grid(
         [0.0; 3]
     };
 
-    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all non-HI ions across all panels.
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all ions across all panels.
     let cloudy_lut = {
         let mut ions = Vec::with_capacity(field_plans.len() * 2);
         for fp in &field_plans {
             if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
             if fp.acc == Acc::Sum && fp.column.is_none() {
                 if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
-                    if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    if !ions.contains(&ion) {
                         ions.push(ion);
                     }
                 }
@@ -1703,11 +1733,7 @@ pub fn render_panel_grid(
         if ions.is_empty() {
             None
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
         }
     };
 
@@ -2261,6 +2287,7 @@ pub fn render_panel_grid(
                     field: fp.field.name(),
                     weight: fp.weight.name(),
                     method: fp.method.name().to_string(),
+                    deposition: Deposition::Fast.name().to_string(),
                     unit,
                     log: is_log,
                     view: req.camera.view_label.to_string(),
@@ -2278,6 +2305,9 @@ pub fn render_panel_grid(
                     p99,
                     values,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    model: req.model.id(),
+                    model_label: req.model.label(),
+                    hi_source,
                 }));
             }
             PanelKind::StarsGri {
@@ -2570,6 +2600,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: 64,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         }
     }
 
@@ -2588,6 +2620,45 @@ mod tests {
             .collect();
         for v in inner {
             assert!((v as f64 - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
+        }
+    }
+
+    #[test]
+    fn exact_column_conserves_volume_integral_for_any_kernel_size() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        let expect = 1e-3 * (100.0 * 100.0 * 80.0) * crate::xray::KPC3_TO_CM3;
+        // pixel = 2.5 kpc: support 2h from 0.04 kpc (sub-pixel) to 24 kpc (~10 pixels)
+        for hsml in [0.02_f32, 0.6, 3.0, 12.0] {
+            let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+            snap.hsml_kpc.iter_mut().for_each(|h| *h = hsml);
+            for kernel in [SphKernel::CubicSpline, SphKernel::WendlandC2] {
+                let mut r = req(&snap, "nH", MapMethod::Column);
+                r.half_extent_kpc = 80.0;
+                r.deposition = Deposition::Exact(kernel);
+                let m = render_field_map(&snap, &r).unwrap();
+                assert_eq!(m.deposition, Deposition::Exact(kernel).name());
+                let area_cm2 = (m.pixel_scale_kpc * KPC_TO_CM).powi(2);
+                let total: f64 = m
+                    .values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .map(|&v| 10f64.powf(v as f64) * area_cm2)
+                    .sum();
+                // limited by the f32 log10 pixel storage, not by the deposition
+                let rel = ((total - expect) / expect).abs();
+                assert!(rel < 1e-5, "h={hsml} {kernel:?}: {total} vs {expect} ({rel:.2e})");
+            }
+        }
+        // weighted maps of a uniform field stay uniform with exact deposition
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "T", MapMethod::Weighted);
+        r.deposition = Deposition::Exact(SphKernel::WendlandC2);
+        let m = render_field_map(&snap, &r).unwrap();
+        for y in 16..48 {
+            for x in 16..48 {
+                let v = m.values[y * 64 + x] as f64;
+                assert!((v - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
+            }
         }
     }
 
@@ -3041,6 +3112,7 @@ mod tests {
             box_rvir: Some(1.5),
             depth_kpc: None,
             resolution: 32,
+            model: Default::default(),
         };
         let grid = render_panel_grid(&snap, &greq).unwrap();
         assert_eq!(grid.panels.len(), 6);
@@ -3148,6 +3220,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: n,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
 
         let col_map = render_field_map(&snap, &make_req("nh", MapMethod::Column)).unwrap();
@@ -3293,6 +3367,7 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: Some(80.0),
                 resolution: n,
+                model: Default::default(),
             };
             let grid = render_panel_grid(&snap, &greq).unwrap();
             assert_eq!(grid.panels.len(), panels.len());
@@ -3316,6 +3391,8 @@ mod tests {
                             box_rvir: None,
                             depth_kpc: Some(80.0),
                             n_pix: n,
+                            deposition: crate::sph_deposit::Deposition::Fast,
+                            model: Default::default(),
                         };
                         let ref_m = render_field_map(&snap, &mreq).unwrap();
                         assert_eq!(gm.cells_used, ref_m.cells_used, "panel {idx} cells_used");
@@ -3547,6 +3624,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
         let req_t_ovi = MapRequest {
             field: MapField::Cell(VolumeField::T),
@@ -3557,6 +3636,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
         let req_civ = MapRequest {
             field: MapField::Cell(VolumeField::Ion(IonId::CIV)),
@@ -3567,6 +3648,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
 
         let single_ovi = render_field_map(&snap, &req_ovi).unwrap();
@@ -3598,6 +3681,7 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: None,
                 resolution: n_pix,
+                model: Default::default(),
             },
         )
         .unwrap();
@@ -3659,6 +3743,7 @@ mod tests {
                     box_rvir: None,
                     depth_kpc: None,
                     resolution: n_pix,
+                    model: Default::default(),
                 },
             )
             .unwrap();
