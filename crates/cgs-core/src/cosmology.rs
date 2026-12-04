@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn from_header_accepts_flat_comoving_headers_only() {
-        // TNG header values (Nelson et al. 2019, ComAC 6, 2, Table 1).
+        // TNG header values (Nelson et al. 2019, ComAC 6, 2).
         let tng = FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911).unwrap();
         assert_eq!(tng.h0_kms_mpc, 67.74);
         assert_eq!(tng.omega_m, 0.3089);

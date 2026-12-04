@@ -5523,7 +5523,7 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
     #[test]
     fn test_header_cosmology_reaches_snapshot_meta() {
         // TNG header (Planck 2015: h = 0.6774, Omega_m = 0.3089, Omega_L = 0.6911; Nelson et al.
-        // 2019, ComAC 6, 2, Table 1) must set SnapshotMeta::cosmology, not fall back to Planck 2018.
+        // 2019, ComAC 6, 2) must set SnapshotMeta::cosmology, not fall back to Planck 2018.
         let tng = serde_json::json!({
             "Header": {
                 "BoxSize": 35000.0, "Time": 1.0, "Redshift": 0.0, "HubbleParam": 0.6774,
