@@ -6021,6 +6021,9 @@ function bootstrap(): void {
   window.addEventListener('hashchange', () => {
     store.applyHashNavigation();
   });
+  window.addEventListener('cgs:open-export-studio', () => {
+    openExportStudio('figure');
+  });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
   });
