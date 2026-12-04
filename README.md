@@ -49,7 +49,7 @@ Cast a ray through the halo and every ion updates at once, from H I to O VII, wi
 <td width="60%">
 <picture>
   <source srcset="docs/readme/spectra.webp" type="image/webp">
-  <img src="docs/readme/spectra.jpg" alt="Spectra tab: stepping between sightlines through FIRE-2 m12f updates every absorption panel" width="100%">
+  <img src="docs/readme/spectra.jpg" alt="Spectra tab on one FIRE-2 m12f sightline: hovering the twelve absorption panels, then switching from the grid to the stacked velocity view" width="100%">
 </picture>
 </td>
 </tr>
@@ -79,7 +79,7 @@ Project gas fields along XY, XZ or YZ. The active sightline is drawn on the map 
 <td width="60%">
 <picture>
   <source srcset="docs/readme/maps.webp" type="image/webp">
-  <img src="docs/readme/maps.jpg" alt="2D Maps: H I column density projection of m12f with the sightline overlaid and switching projection axis" width="100%">
+  <img src="docs/readme/maps.jpg" alt="2D Maps of m12f: O VI and H I column density projections with the sightline overlaid, switching between the XY and XZ axes" width="100%">
 </picture>
 </td>
 </tr>
