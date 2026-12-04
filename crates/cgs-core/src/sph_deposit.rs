@@ -7,6 +7,8 @@
 //! - 2D: the kernel is projected along the line of sight in closed form ([`projected_kernel`]),
 //!   then integrated over `pixel ∩ support box` by Gauss-Legendre quadrature.
 //! - 3D: the kernel is integrated over `voxel ∩ support box` by Gauss-Legendre quadrature.
+//! - Pixels / voxels that hold the centre or are cut by a radius where the kernel changes form are
+//!   subdivided until two levels agree (`rect_integral_2d`, `box_integral_3d`).
 //! - A particle whose support lies wholly inside the grid has its pixel integrals divided by their
 //!   sum, so it deposits exactly its mass (to round-off). A particle that straddles the grid edge
 //!   deposits the raw integrals over the pixels inside the grid, which is its in-grid fraction to
@@ -204,6 +206,91 @@ fn cell_span(c: f64, h: f64) -> (i64, i64) {
     (lo, hi)
 }
 
+/// Maximum subdivision depth of [`rect_integral_2d`].
+const ADAPT_MAX_DEPTH: u32 = 5;
+/// Absolute tolerance of [`rect_integral_2d`] in units of the particle's mass fraction.
+const ADAPT_TOL: f64 = 1e-8;
+/// Minimum Gauss-Legendre order per axis on subdivided rectangles.
+const ADAPT_MIN_ORDER: usize = 4;
+
+/// True when the kernel is not smooth inside `rect = [xa, xb, ya, yb]`: it holds the particle
+/// centre (where `Sigma` has `R^4 ln R` terms) or is cut by a circle where the piecewise kernel
+/// changes form (`R = H`, and `R = H / 2` for the cubic spline).
+fn rect_is_singular(kernel: SphKernel, px: f64, py: f64, h: f64, r: [f64; 4]) -> bool {
+    let (dx, dy) = (px.clamp(r[0], r[1]) - px, py.clamp(r[2], r[3]) - py);
+    let d_min = (dx * dx + dy * dy).sqrt();
+    if d_min <= 0.0 {
+        return true;
+    }
+    let fx = (r[0] - px).abs().max((r[1] - px).abs());
+    let fy = (r[2] - py).abs().max((r[3] - py).abs());
+    let d_max = (fx * fx + fy * fy).sqrt();
+    pieces(kernel)
+        .iter()
+        .any(|&(_, q_hi, _)| d_min < q_hi * h && q_hi * h < d_max)
+}
+
+/// Tensor Gauss-Legendre integral of the projected kernel `Sigma(r / h)` over `rect`.
+fn rect_gl_2d(kernel: SphKernel, px: f64, py: f64, h: f64, r: [f64; 4], min_order: usize) -> f64 {
+    // near the support edge the kernel falls as a power of (H - R): resolve that scale
+    let (ex, ey) = (px.clamp(r[0], r[1]) - px, py.clamp(r[2], r[3]) - py);
+    let scale = (h - (ex * ex + ey * ey).sqrt()).clamp(1e-3 * h, h);
+    let (gx_x, gx_w) = gl_rule(gl_order(r[1] - r[0], scale, GL_MAX).max(min_order));
+    let (gy_x, gy_w) = gl_rule(gl_order(r[3] - r[2], scale, GL_MAX).max(min_order));
+    let (cx, hx, cy, hy) = (
+        0.5 * (r[0] + r[1]),
+        0.5 * (r[1] - r[0]),
+        0.5 * (r[2] + r[3]),
+        0.5 * (r[3] - r[2]),
+    );
+    let inv_h = 1.0 / h;
+    let mut acc = 0.0;
+    for (&ty, &wy) in gy_x.iter().zip(gy_w) {
+        let dy = cy + hy * ty - py;
+        for (&tx, &wx) in gx_x.iter().zip(gx_w) {
+            let dx = cx + hx * tx - px;
+            acc += wx * wy * projected_kernel(kernel, (dx * dx + dy * dy).sqrt() * inv_h);
+        }
+    }
+    acc * hx * hy
+}
+
+/// `int_rect Sigma(r / h) dx dy`. Rectangles where the kernel is smooth use one Gauss-Legendre
+/// rule; the others are split in four until two levels agree to `ADAPT_TOL h^2`.
+fn rect_integral_2d(kernel: SphKernel, px: f64, py: f64, h: f64, r: [f64; 4]) -> f64 {
+    rect_adapt_2d(kernel, px, py, h, r, rect_gl_2d(kernel, px, py, h, r, 2), 0)
+}
+
+fn rect_adapt_2d(
+    kernel: SphKernel,
+    px: f64,
+    py: f64,
+    h: f64,
+    r: [f64; 4],
+    whole: f64,
+    depth: u32,
+) -> f64 {
+    if depth >= ADAPT_MAX_DEPTH || !rect_is_singular(kernel, px, py, h, r) {
+        return whole;
+    }
+    let (mx, my) = (0.5 * (r[0] + r[1]), 0.5 * (r[2] + r[3]));
+    let kids = [
+        [r[0], mx, r[2], my],
+        [mx, r[1], r[2], my],
+        [r[0], mx, my, r[3]],
+        [mx, r[1], my, r[3]],
+    ];
+    let parts = kids.map(|k| rect_gl_2d(kernel, px, py, h, k, ADAPT_MIN_ORDER));
+    let split: f64 = parts.iter().sum();
+    if (split - whole).abs() <= ADAPT_TOL * h * h {
+        return split;
+    }
+    kids.iter()
+        .zip(parts)
+        .map(|(&k, w)| rect_adapt_2d(kernel, px, py, h, k, w, depth + 1))
+        .sum()
+}
+
 /// Mass fractions of one particle over the pixels of an `n x n` map.
 ///
 /// `(px, py)` is the particle position and `h` its support radius, both in pixel units (pixel
@@ -237,29 +324,14 @@ pub fn pixel_fractions(
     for iy in y0.max(0)..=y1.min(last) {
         let (ya, yb) = ((iy as f64).max(py - h), ((iy + 1) as f64).min(py + h));
         let dy_near = (py.clamp(ya, yb) - py).abs();
-        let (gy_x, gy_w) = gl_rule(gl_order(yb - ya, h, GL_MAX));
         for ix in x0.max(0)..=x1.min(last) {
             let (xa, xb) = ((ix as f64).max(px - h), ((ix + 1) as f64).min(px + h));
             let dx_near = (px.clamp(xa, xb) - px).abs();
             if dx_near * dx_near + dy_near * dy_near >= h * h {
                 continue;
             }
-            let (gx_x, gx_w) = gl_rule(gl_order(xb - xa, h, GL_MAX));
-            let (cx, hx, cy, hy) = (
-                0.5 * (xa + xb),
-                0.5 * (xb - xa),
-                0.5 * (ya + yb),
-                0.5 * (yb - ya),
-            );
-            let mut acc = 0.0;
-            for (&ty, &wy) in gy_x.iter().zip(gy_w) {
-                let dy = cy + hy * ty - py;
-                for (&tx, &wx) in gx_x.iter().zip(gx_w) {
-                    let dx = cx + hx * tx - px;
-                    acc += wx * wy * projected_kernel(kernel, (dx * dx + dy * dy).sqrt() * inv_h);
-                }
-            }
-            let f = acc * hx * hy * inv_h2;
+            let acc = rect_integral_2d(kernel, px, py, h, [xa, xb, ya, yb]);
+            let f = acc * inv_h2;
             if f > 0.0 {
                 sum += f;
                 out.push((iy as usize * n + ix as usize, f));
@@ -276,10 +348,13 @@ pub fn pixel_fractions(
 
 /// Integral of the 3D kernel over the box `[xa, xb] x [ya, yb] x [za, zb]` (voxel units) for a
 /// particle at `(gx, gy, gz)` with support `h`.
-#[allow(clippy::too_many_arguments)]
-fn box_integral_3d(kernel: SphKernel, g: [f64; 3], h: f64, b: [[f64; 2]; 3]) -> f64 {
+fn box_gl_3d(kernel: SphKernel, g: [f64; 3], h: f64, b: [[f64; 2]; 3]) -> f64 {
     const GL3_MAX: usize = 6;
-    let rule = |k: usize| gl_rule(gl_order(b[k][1] - b[k][0], h, GL3_MAX));
+    let e2: f64 = (0..3)
+        .map(|k| (g[k].clamp(b[k][0], b[k][1]) - g[k]).powi(2))
+        .sum();
+    let scale = (h - e2.sqrt()).clamp(1e-3 * h, h);
+    let rule = |k: usize| gl_rule(gl_order(b[k][1] - b[k][0], scale, GL3_MAX));
     let (rx, ry, rz) = (rule(0), rule(1), rule(2));
     let c: [f64; 3] = std::array::from_fn(|k| 0.5 * (b[k][0] + b[k][1]));
     let hw: [f64; 3] = std::array::from_fn(|k| 0.5 * (b[k][1] - b[k][0]));
@@ -297,6 +372,62 @@ fn box_integral_3d(kernel: SphKernel, g: [f64; 3], h: f64, b: [[f64; 2]; 3]) -> 
         }
     }
     acc * hw[0] * hw[1] * hw[2] * inv_h * inv_h * inv_h
+}
+
+/// Same test as [`rect_is_singular`] for a voxel box: holds the particle centre or is cut by a
+/// sphere where the piecewise kernel changes form.
+fn box_is_singular(kernel: SphKernel, g: [f64; 3], h: f64, b: [[f64; 2]; 3]) -> bool {
+    let (mut d_min2, mut d_max2) = (0.0, 0.0);
+    for k in 0..3 {
+        let d = g[k].clamp(b[k][0], b[k][1]) - g[k];
+        let f = (b[k][0] - g[k]).abs().max((b[k][1] - g[k]).abs());
+        d_min2 += d * d;
+        d_max2 += f * f;
+    }
+    let (d_min, d_max) = (d_min2.sqrt(), d_max2.sqrt());
+    d_min <= 0.0
+        || pieces(kernel)
+            .iter()
+            .any(|&(_, q_hi, _)| d_min < q_hi * h && q_hi * h < d_max)
+}
+
+/// Kernel mass fraction inside box `b`: one Gauss-Legendre rule where the kernel is smooth,
+/// otherwise split in eight until two levels agree to `ADAPT_TOL`.
+fn box_integral_3d(kernel: SphKernel, g: [f64; 3], h: f64, b: [[f64; 2]; 3]) -> f64 {
+    box_adapt_3d(kernel, g, h, b, box_gl_3d(kernel, g, h, b), 0)
+}
+
+fn box_adapt_3d(
+    kernel: SphKernel,
+    g: [f64; 3],
+    h: f64,
+    b: [[f64; 2]; 3],
+    whole: f64,
+    depth: u32,
+) -> f64 {
+    const MAX_DEPTH_3D: u32 = 3;
+    if depth >= MAX_DEPTH_3D || !box_is_singular(kernel, g, h, b) {
+        return whole;
+    }
+    let m: [f64; 3] = std::array::from_fn(|k| 0.5 * (b[k][0] + b[k][1]));
+    let kids: [[[f64; 2]; 3]; 8] = std::array::from_fn(|i| {
+        std::array::from_fn(|k| {
+            if (i >> k) & 1 == 0 {
+                [b[k][0], m[k]]
+            } else {
+                [m[k], b[k][1]]
+            }
+        })
+    });
+    let parts = kids.map(|c| box_gl_3d(kernel, g, h, c));
+    let split: f64 = parts.iter().sum();
+    if (split - whole).abs() <= ADAPT_TOL {
+        return split;
+    }
+    kids.iter()
+        .zip(parts)
+        .map(|(&c, w)| box_adapt_3d(kernel, g, h, c, w, depth + 1))
+        .sum()
 }
 
 /// One particle for [`deposit_cube`]: position and support in voxel units, plus the two quantities
@@ -618,6 +749,91 @@ mod tests {
             if h <= 0.25 {
                 // no pixel centre inside the support: pixel-centre sampling drops the particle
                 assert_eq!(c_sum, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn every_pixel_matches_brute_force_integral() {
+        // Off-centre pixels, including those cut by the support circle and (cubic) by R = H/2,
+        // against a fine midpoint integral of the closed-form projected kernel.
+        let mut out = Vec::new();
+        for k in KERNELS {
+            for &(h, m) in &[(0.05_f64, 400_usize), (0.3, 400), (1.6, 400), (3.0, 300)] {
+                let n = (2.0 * h).ceil() as usize + 6;
+                let (px, py) = (0.5 * n as f64 + 0.13, 0.5 * n as f64 + 0.71);
+                pixel_fractions(k, px, py, h, n, &mut out);
+                for &(p, f) in &out {
+                    let (ix, iy) = ((p % n) as i64, (p / n) as i64);
+                    // midpoint rule over pixel ∩ support box, so the grid resolves small kernels
+                    let r = [
+                        (ix as f64).max(px - h),
+                        ((ix + 1) as f64).min(px + h),
+                        (iy as f64).max(py - h),
+                        ((iy + 1) as f64).min(py + h),
+                    ];
+                    let (dx, dy) = ((r[1] - r[0]) / m as f64, (r[3] - r[2]) / m as f64);
+                    let mut want = 0.0;
+                    for a in 0..m {
+                        let y = r[2] + (a as f64 + 0.5) * dy - py;
+                        for c in 0..m {
+                            let x = r[0] + (c as f64 + 0.5) * dx - px;
+                            want += projected_kernel(k, (x * x + y * y).sqrt() / h);
+                        }
+                    }
+                    want *= dx * dy / (h * h);
+                    assert!(
+                        (f - want).abs() < 1e-5,
+                        "{k:?} h={h} pix ({ix},{iy}): {f} vs {want}"
+                    );
+                    if want > 1e-3 {
+                        assert!(
+                            (f / want - 1.0).abs() < 2e-4,
+                            "{k:?} h={h} ({ix},{iy}): {f} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_integrals_match_brute_force() {
+        let g = [5.13, 5.71, 5.5];
+        for k in KERNELS {
+            let h = 1.0;
+            for iz in 4..7_i64 {
+                for iy in 4..7_i64 {
+                    for ix in 4..7_i64 {
+                        let b: [[f64; 2]; 3] = std::array::from_fn(|q| {
+                            let i = [ix, iy, iz][q] as f64;
+                            [i.max(g[q] - h), (i + 1.0).min(g[q] + h)]
+                        });
+                        let got = box_integral_3d(k, g, h, b);
+                        let brute = |m: usize| {
+                            let d: [f64; 3] =
+                                std::array::from_fn(|q| (b[q][1] - b[q][0]) / m as f64);
+                            let mut s = 0.0;
+                            for a in 0..m {
+                                let z = b[2][0] + (a as f64 + 0.5) * d[2] - g[2];
+                                for c in 0..m {
+                                    let y = b[1][0] + (c as f64 + 0.5) * d[1] - g[1];
+                                    for e in 0..m {
+                                        let x = b[0][0] + (e as f64 + 0.5) * d[0] - g[0];
+                                        s += kernel_3d(k, (x * x + y * y + z * z).sqrt() / h);
+                                    }
+                                }
+                            }
+                            s * d[0] * d[1] * d[2] / (h * h * h)
+                        };
+                        // Richardson-extrapolated midpoint rule (removes the O(step^2) term)
+                        let want = (4.0 * brute(80) - brute(40)) / 3.0;
+                        assert!(
+                            (got - want).abs() < 2e-4 * want.max(1e-2),
+                            "{k:?} ({ix},{iy},{iz}): {got} vs {want}"
+                        );
+                    }
+                }
             }
         }
     }

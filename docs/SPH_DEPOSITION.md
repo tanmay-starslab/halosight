@@ -22,9 +22,13 @@ Code: `crates/cgs-core/src/sph_deposit.rs`.
   Wendland C2: `W = 21/(2 pi H^3) (1-q)^4 (1+4q)` (Wendland 1995; normalisation as in Dehnen & Aly 2012).
 - Maps: the kernel is projected along the line of sight in closed form (antiderivatives of
   `(R^2+z^2)^(k/2)`), then integrated over `pixel ∩ support box` by Gauss-Legendre quadrature
-  (2 to 8 points per axis, more when the pixel is large compared with `H`).
+  (2 to 8 points per axis, more when the pixel is large compared with `H`). Pixels that hold the
+  cell centre or are cut by a circle where the kernel changes form (`R = H`, and `R = H/2` for the
+  cubic spline) are split in four, up to 5 levels, until two levels agree to `1e-8` of the cell mass.
+  The number of points also grows near the support edge, where the kernel falls as a power of `H - R`.
 - Cubes: the 3D kernel is integrated over `voxel ∩ support box` by Gauss-Legendre quadrature
-  (2 to 6 points per axis).
+  (2 to 6 points per axis), with the same splitting (in eight, up to 3 levels) for voxels that hold
+  the centre or are cut by a sphere where the kernel changes form.
 - A cell whose support lies wholly inside the map or cube has its pixel integrals divided by their sum,
   so it deposits exactly its mass (`sum_i m_i`, or `sum_i n_i V_i` for column and density fields) to
   round-off, for any ratio of `H` to pixel size. There is no minimum kernel size and no maximum
@@ -54,6 +58,10 @@ per-cell normalisation.
   Six cells in a cube, `H/voxel` from 0 to 6, total = `sum m_i` to 1e-10.
 - Isolated Wendland C2 cell: the central pixel matches a brute-force integral of the analytic
   projected kernel (`H/pixel` = 0.1, 1, 10) and `7/(pi H^2)` (`H/pixel` = 100), each within 0.1%.
+- Every pixel of an off-centre cell (`H/pixel` = 0.05, 0.3, 1.6 and 3, both kernels) matches a fine
+  midpoint integral of the projected kernel to 2e-4 relative (pixels above 1e-3 of the mass) and
+  1e-5 absolute. The 27 voxels around an off-centre cell (`H/voxel` = 1) match a
+  Richardson-extrapolated midpoint 3D integral to 2e-4 relative.
 - Through the full map and cube pipelines (synthetic slab and CGM snapshot), the total column or
   density integral matches `sum n_i V_i` to 1e-5. The limit here is the f32 log10 pixel storage.
 - Server: `deposition` is accepted on `/api/maps/render` and `/api/volume/voxelize`, reported back
@@ -87,9 +95,10 @@ Reading the table:
   their support. The `fast` path avoids this by enlarging the support to 1.35 pixels and
   renormalising. That conserves mass but spreads it over neighbouring pixels.
 - **Large kernels.** Pixel-centre sampling converges to the exact result as `H/pixel` grows.
-- **Fast path shape bias.** The `fast` map path stays about 4.6% low at the centre even for large
-  kernels. It uses the 2D cubic-spline profile, not the line-of-sight projection of the 3D kernel.
-  Its central value is `40/(7 pi H^2)`, against `6/(pi H^2)` for the projected kernel.
+- **Fast path shape bias.** The `fast` map path stays low at the centre even for large kernels
+  (4.6% at `H/pixel` = 20, tending to `1 - 20/21` = 4.8%). It uses the 2D cubic-spline profile,
+  not the line-of-sight projection of the 3D kernel. Its central value is `40/(7 pi H^2)`, against
+  `6/(pi H^2)` for the projected kernel.
   - Totals are conserved, but the radial column profile of each well-resolved cell is slightly
     too flat-topped.
   - Use `exact_cubic` or `exact_wendland` when per-pixel columns matter, for example covering
@@ -99,8 +108,14 @@ Reproduce: `cargo test -p cgs-core --lib splash_style_comparison -- --nocapture`
 
 ## Cost
 
-`exact` costs more, most of all for cubes with cells much larger than a voxel (each voxel in the
-support takes 8 or more kernel evaluations, in two passes). It is opt-in and the default stays `fast`.
+`exact` is opt-in and the default stays `fast`. It costs far more:
+
+- On the 24,000-cell synthetic CGM snapshot (median `hsml` 5.7 kpc, unoptimised test build on a
+  shared node), a 128-pixel column map took 27 s (`exact_cubic`) and 10 s (`exact_wendland`) against
+  0.12 s for `fast`. `exact_cubic` cubes of 64^3 and 128^3 over 600 kpc took 53 s and 90 s against
+  0.08 s and 0.14 s. Release builds are faster, but the ratio is what matters here.
+- Work per cell grows with the number of pixels (or voxels) inside its support, `(2H/pixel)^2`
+  (or `(2H/voxel)^3`), with no cap. Zoomed-in maps and cubes of large cells are the slowest case.
 
 ## References
 
