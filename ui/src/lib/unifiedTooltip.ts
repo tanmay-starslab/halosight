@@ -120,12 +120,16 @@ export function promoteNativeTitle(el: Element): string | null {
  * as its `aria-label`, the accessible name a native `title` used to provide (WCAG 4.1.2).
  */
 export function syncTooltipAriaLabel(el: Element): void {
-  const text = (el.getAttribute('data-tooltip') ?? '').trim();
   // a promoted native title owns the accessible name (promoteNativeTitle)
-  if (!text || el.hasAttribute('data-cgs-title')) return;
+  if (el.hasAttribute('data-cgs-title')) return;
+  const text = (el.getAttribute('data-tooltip') ?? '').trim();
   const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
   if (!isAutoAria && (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'))) return;
-  if ((el.textContent ?? '').trim().length > 0) {
+  // a form control named by a <label> keeps that name; aria-label would override it
+  const labelled =
+    ((el as HTMLInputElement).labels?.length ?? 0) > 0 ||
+    (typeof el.closest === 'function' && el.closest('label') !== null);
+  if (!text || labelled || (el.textContent ?? '').trim().length > 0) {
     if (isAutoAria) {
       el.removeAttribute('aria-label');
       el.removeAttribute(AUTO_ARIA_LABEL_ATTR);

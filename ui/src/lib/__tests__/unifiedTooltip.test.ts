@@ -560,6 +560,22 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     syncTooltipAriaLabel(iconBtn as unknown as Element);
     assert.equal(iconBtn.hasAttribute('aria-label'), false);
     assert.equal(iconBtn.hasAttribute('data-cgs-auto-aria-label'), false);
+
+    // removing the tooltip drops the synthesized name instead of leaving it stale
+    const toggle = mockDoc.createElement('button');
+    toggle.setAttribute('data-tooltip', 'Mute');
+    syncTooltipAriaLabel(toggle as unknown as Element);
+    toggle.removeAttribute('data-tooltip');
+    syncTooltipAriaLabel(toggle as unknown as Element);
+    assert.equal(toggle.hasAttribute('aria-label'), false);
+
+    // a control inside a <label> keeps the label as its name
+    const label = mockDoc.createElement('label');
+    const input = mockDoc.createElement('input');
+    input.setAttribute('data-tooltip', 'Redshift range');
+    label.appendChild(input);
+    syncTooltipAriaLabel(input as unknown as Element);
+    assert.equal(input.hasAttribute('aria-label'), false);
   });
 
   it('re-renders the visible tooltip and aria-label on a dynamic data-tooltip mutation', (t) => {
