@@ -71,6 +71,7 @@ import {
   VALID_FIELD_IDS,
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
+import { isResearchOnlyShortcut } from './lib/controlRules';
 import {
   buildMainWindowUrl,
   isPopoutSearch,
@@ -5802,6 +5803,11 @@ function bootstrap(): void {
 
   popOutToolkit = (toolkitId: string) => {
     const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
+    // Already this toolkit's own pop-out window: focus it instead of spawning a duplicate.
+    if (document.documentElement.dataset.toolkit === canonicalId) {
+      window.focus();
+      return;
+    }
     const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
       void ensureFloatingWindowManager();
@@ -6361,6 +6367,15 @@ function bootstrap(): void {
       editable,
       cgm: isCgmWorkspace,
     });
+    // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
+    if (
+      store.get().uiMode === 'explorer' &&
+      isResearchOnlyShortcut(e, primaryAction, { mac: IS_MAC_PLATFORM, editable })
+    ) {
+      // Chords Research claims stay prevented (browser Save, Open, history Back).
+      if (primaryAction || e.altKey) e.preventDefault();
+      return;
+    }
     switch (primaryAction) {
       case null:
         break;
@@ -6578,6 +6593,28 @@ function bootstrap(): void {
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
       return;
     }
+    // Shift+E, A, E and L do what their header buttons do on every tab.
+    if (noModifiers && e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      uisfx.play('select');
+      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'a') {
+      e.preventDefault();
+      toggleAskDrawer();
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'l') {
+      e.preventDefault();
+      void copyShareableLink();
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      openExportStudio('figure');
+      return;
+    }
 
     if (!isCgmWorkspace) {
       return;
@@ -6642,13 +6679,6 @@ function bootstrap(): void {
       } else {
         pinComparisonReference();
       }
-    } else if (noModifiers && e.shiftKey && lowerKey === 'e') {
-      e.preventDefault();
-      uisfx.play('select');
-      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
-      e.preventDefault();
-      openExportStudio('figure');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'o') {
       uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
@@ -6658,12 +6688,6 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'r') {
       uisfx.play('click');
       viewport.recenterCamera();
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
-      e.preventDefault();
-      void copyShareableLink();
-    } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
-      e.preventDefault();
-      toggleAskDrawer();
     } else if (noModifiers && e.shiftKey && lowerKey === 'b') {
       if (getPinnedRef()) {
         e.preventDefault();
