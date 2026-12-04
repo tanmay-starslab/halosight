@@ -1,8 +1,10 @@
 /**
  * Lossless binary transport for spectrum and map responses (`Accept: application/x-cgs-bin`).
  * The layout is documented in `crates/cgs-server/src/binary_payload.rs`. Decoding returns the
- * same plain JSON tree the server would have sent as text: float blocks become `number[]`, and
- * NaN becomes `null`, because JSON writes non-finite numbers as `null`.
+ * same plain tree as the JSON path: float blocks become `number[]`, and NaN becomes `null`,
+ * because JSON writes non-finite numbers as `null`. f64 fields are bit-identical to the JSON
+ * text. f32 fields (map pixels) arrive as the exact f32 widened to a double, where JSON gives the
+ * shortest f32 decimal; `Math.fround` of the two is equal.
  */
 
 export const BINARY_MIME = 'application/x-cgs-bin';

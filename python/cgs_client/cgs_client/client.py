@@ -62,8 +62,10 @@ _BINARY_DTYPES = {"f32": ("f", 4), "f64": ("d", 8)}
 def decode_binary_payload(raw: bytes) -> Any:
     """Decode a CGSBIN01 body to the JSON tree the server would have sent as text.
 
-    Layout: ``crates/cgs-server/src/binary_payload.rs``. Float blocks become lists of ``float``
-    (bit-exact), and NaN becomes ``None``, because JSON writes non-finite numbers as ``null``.
+    Layout: ``crates/cgs-server/src/binary_payload.rs``. Float blocks become lists of ``float``,
+    and NaN becomes ``None``, because JSON writes non-finite numbers as ``null``. f64 fields are
+    bit-identical to the JSON text. f32 fields (map pixels) arrive as the exact f32 widened to a
+    double, where JSON gives the shortest f32 decimal; both round to the same f32.
     """
     if len(raw) < 12 or raw[:8] != _BINARY_MAGIC:
         raise ValueError("not a CGSBIN01 payload")
@@ -1094,8 +1096,8 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`.
 
-        ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON)
-        and returns the same values.
+        ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON);
+        f64 values are bit-identical to the JSON response.
         """
         origin_vec = _validate_vec3(origin_kpc, "origin_kpc")
         dir_vec = _validate_vec3(direction, "direction")
@@ -1704,7 +1706,9 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Render a 2D temet-style field map (`POST /api/maps/render`).
 
-        ``binary=True`` fetches the pixels as lossless raw floats and returns the same values.
+        ``binary=True`` fetches the pixels as lossless raw floats. f32 pixels arrive as the exact
+        f32 rather than its shortest decimal, so they can differ from the JSON values below f32
+        precision.
         """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)

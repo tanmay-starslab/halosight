@@ -11,8 +11,13 @@
 //! `null` (at least one float) is replaced by `{"$cgsbin": [dtype, byte_offset, len]}`, which
 //! points into the data section. `dtype` is `"f32"` when every value is exactly representable in
 //! f32, otherwise `"f64"`. JSON cannot carry NaN (serde_json writes non-finite floats as `null`),
-//! so a NaN in a block always means `null`. Integer arrays and short arrays stay in the header,
-//! so decoding gives back exactly the `serde_json::Value` the JSON path would have serialised.
+//! so a NaN in a block always means `null`. Integer arrays and short arrays stay in the header.
+//!
+//! Decoding gives back the exact `serde_json::Value` of the payload, bit for bit. For f64 fields
+//! that is also what a correctly rounded JSON parser reads. For f32 fields (map pixels) JSON text
+//! holds the shortest f32 decimal, which parses to a nearby double; binary holds the exact f32
+//! widened to f64. Both round to the same f32, so neither loses information, but the doubles a
+//! JSON client and a binary client see for an f32 field can differ below f32 precision.
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
@@ -418,73 +423,6 @@ pub(crate) mod tests {
                 b.len() < json_len,
                 "{uri}: binary {} B is not smaller than JSON {json_len} B",
                 b.len()
-            );
-        }
-    }
-
-    /// `cargo test -p cgs-server --release --lib binary_payload::tests::report -- --ignored --nocapture`
-    #[tokio::test]
-    #[ignore = "size and timing report, not a check"]
-    async fn report_sizes_and_encode_times() {
-        use axum::body::Body;
-        use axum::http::Request;
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-
-        let app = crate::build_router(crate::AppState::new(
-            "nonexistent-ui-dir",
-            crate::test_temp::unique_test_dir("cgs-binary-payload-report"),
-        ));
-        let cases = [
-            (
-                "/api/ray/cast",
-                serde_json::json!({
-                    "object_id": "cgm-488530", "scale": "CGM",
-                    "ray": { "origin_kpc": [20.0, 5.0, -200.0], "direction": [0.0, 0.0, 1.0], "length_kpc": 400.0, "num_samples": 256 },
-                    "synthesis": { "v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 2001, "b_turb_kms": 5.0,
-                                   "resolving_power": 20000.0, "snr": 30.0, "noise_seed": 42, "run_voigt_fit": false }
-                }),
-            ),
-            (
-                "/api/projections/map",
-                serde_json::json!({
-                    "maps": ["xray_soft", "compton_y", "frb_dm", "faraday_rm"], "size": 512, "view": "face", "demo_scale": "icm"
-                }),
-            ),
-        ];
-        for (uri, body) in cases {
-            let req = Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let text = app
-                .clone()
-                .oneshot(req)
-                .await
-                .unwrap()
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let v: Value = serde_json::from_slice(&text).unwrap();
-            let n = 5;
-            let t = std::time::Instant::now();
-            for _ in 0..n {
-                std::hint::black_box(serde_json::to_vec(&v).unwrap());
-            }
-            let json_ms = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-            let t = std::time::Instant::now();
-            let mut bin = Vec::new();
-            for _ in 0..n {
-                bin = encode(v.clone());
-            }
-            let bin_ms = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-            eprintln!(
-                "{uri}: JSON {} B, binary {} B ({:.2}x); serialise from Value: JSON {json_ms:.1} ms, binary {bin_ms:.1} ms (incl. clone)",
-                text.len(), bin.len(), text.len() as f64 / bin.len() as f64
             );
         }
     }
