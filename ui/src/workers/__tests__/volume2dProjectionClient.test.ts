@@ -152,6 +152,13 @@ describe('FitsWorkspace uses the worker for projections only', () => {
     }
   });
 
+  it('loading counts projections in flight, so a cancelled or superseded one cannot leave it stuck or clear it early', () => {
+    assert.match(apply, /this\.projInFlight\+\+;/);
+    assert.match(apply, /\} finally \{\s*this\.projInFlight--;\s*this\.syncLoading\(\);\s*\}/);
+    assert.match(src, /this\.setLoading\(this\.fetching \|\| this\.projInFlight > 0\)/);
+    assert.doesNotMatch(src, /this\.setLoading\(true\)/);
+  });
+
   it('hosted cube maps never send the PV slit to the server demo snapshot', () => {
     assert.match(apply, /pvSource: 'none'/);
     assert.match(apply, /pvNoneReason: PV_NONE_HOSTED/);

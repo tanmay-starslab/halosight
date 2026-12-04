@@ -14,6 +14,7 @@ import {
   type Projection2DResponse,
 } from './volume2dProjectionProtocol';
 
+// shortcut: one module-wide job slot, so two FitsWorkspace instances would cancel each other; main.ts creates one.
 let worker: Worker | null = null;
 let workerBroken = false;
 let nextId = 1;

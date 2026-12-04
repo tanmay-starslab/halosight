@@ -774,7 +774,9 @@ export class FitsWorkspace {
   private fetchGen = 0;
   /** Bumped by every volume-cube map request; a projection result is applied only if it is still the latest. */
   private projGen = 0;
-  private projecting = false;
+  /** Projections running in the worker, and whether a fetch pipeline is running: loading = either. */
+  private projInFlight = 0;
+  private fetching = false;
   private loading = false;
   private needsRefresh = true;
   private rafId: number | null = null;
@@ -1167,7 +1169,7 @@ export class FitsWorkspace {
       this.fetchAbort?.abort();
       this.fetchAbort = null;
       ++this.fetchGen;
-      this.setLoading(false);
+      this.stopLoading();
       if (this.active) {
         this.updateHeaderMeta();
         this.redrawCanvas();
@@ -1279,7 +1281,7 @@ export class FitsWorkspace {
         this.fetchAbort?.abort();
         this.fetchAbort = null;
         ++this.fetchGen;
-        this.setLoading(false);
+        this.stopLoading();
         this.needsRefresh = true;
       }
     }
@@ -1562,7 +1564,7 @@ export class FitsWorkspace {
         );
         return false;
       }
-      this.setLoading(false);
+      this.stopLoading();
       this.needsRefresh = false;
       this.loadedFits = parsed;
       this.syncCtrl.onFitsLoaded(file.name);
@@ -1632,6 +1634,18 @@ export class FitsWorkspace {
     }
   }
 
+  private syncLoading(): void {
+    this.setLoading(this.fetching || this.projInFlight > 0);
+  }
+
+  /** Cancel the fetch state and any projection (their results are dropped) and clear the indicator. */
+  private stopLoading(): void {
+    this.fetching = false;
+    ++this.projGen;
+    cancelVolume2DProjection();
+    this.setLoading(false);
+  }
+
   private setLoading(next: boolean): void {
     this.loading = next;
     this.el.classList.toggle('is-loading', next);
@@ -1699,8 +1713,8 @@ export class FitsWorkspace {
       cancelVolume2DProjection();
       res = computeVolumeSlice2D(cube.data, dim, dim, dim, axis, sliceIdx, physicalRange);
     } else {
-      this.projecting = true;
-      this.setLoading(true);
+      this.projInFlight++;
+      this.syncLoading();
       try {
         res = await projectVolume2DOffThread(
           [
@@ -1722,10 +1736,8 @@ export class FitsWorkspace {
           signal,
         );
       } finally {
-        if (gen === this.projGen) {
-          this.projecting = false;
-          this.setLoading(false);
-        }
+        this.projInFlight--;
+        this.syncLoading();
       }
       // Drop a result the user has already moved past (another field, axis, mode, object or a FITS file).
       const snapNow = this.syncCtrl.getSnapshot();
@@ -1816,7 +1828,8 @@ export class FitsWorkspace {
     this.fetchAbort?.abort();
     const ctrl = new AbortController();
     this.fetchAbort = ctrl;
-    this.setLoading(true);
+    this.fetching = true;
+    this.syncLoading();
 
     // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
     // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
@@ -1968,8 +1981,9 @@ export class FitsWorkspace {
         }
       })
       .finally(() => {
-        if (gen === this.fetchGen && !this.projecting) {
-          this.setLoading(false);
+        if (gen === this.fetchGen) {
+          this.fetching = false;
+          this.syncLoading();
         }
       });
   }
