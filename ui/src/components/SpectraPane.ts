@@ -165,6 +165,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 
 const C_KMS = 299792.458;
 
@@ -5990,11 +5991,25 @@ export class SpectraPane {
     });
   }
 
+  /**
+   * One active sightline for every tab: when a cast resolved a hosted ray on its own (opening default or
+   * nearest match), make it the store selection so 2D Maps and 3D View draw the ray shown here.
+   */
+  private adoptHostedAsSelection(hosted: HostedSightlineMeta, castObjectId: string): void {
+    const st = store.get();
+    if (st.activeObject.id !== castObjectId || store.isCustomRayActive()) return;
+    if (store.getSelectedSightlineId() === hosted.sid) return;
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const bPhys = hosted.bKpc / Math.max(1e-9, bounds.toKpc);
+    store.selectSightline(hosted.sid, {
+      impactB: Math.max(0, Math.min(0.95, bPhys / Math.max(1e-6, bounds.halfBox))),
+      azimuthDeg: hosted.azimuthDeg,
+      inclinationDeg: hosted.inclinationDeg,
+    });
+  }
+
   private formatHostedImpact(bKpc: number, state: StudioState, compact = false): string {
-    const bounds = getPhysicalRayBounds(state.activeObject);
-    const toKpc = unitToKpcFactor(bounds.unit);
-    const bInUnit = toKpc > 0 ? bKpc / toKpc : bKpc;
-    return formatPhysicalLength(bInUnit, bounds.unit, compact);
+    return formatHostedImpactKpc(bKpc, state.activeObject, compact);
   }
 
   private setLocalSurveyMenuOpen(open: boolean): void {
@@ -6787,6 +6802,7 @@ export class SpectraPane {
       }
       if (res.hosted) {
         this.activeHosted = res.hosted;
+        this.adoptHostedAsSelection(res.hosted, st.activeObject.id);
       } else if (hasLocalSurvey) {
         const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
