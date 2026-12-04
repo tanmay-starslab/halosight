@@ -2596,13 +2596,13 @@ pub fn parse_gadget_swift_json(
         // SWIFT writes no velocity unit: U_V = U_L / U_t.
         units.unit_velocity_cms = units.unit_length_cm / ut;
     }
-    if let Some(h) = cobj
+    let header_h = cobj
         .get("HubbleParam")
         .or_else(|| cobj.get("h"))
         .or_else(|| hdr.get("HubbleParam"))
         .or_else(|| params.get("HubbleParam"))
-        .and_then(|v| v.as_f64())
-    {
+        .and_then(|v| v.as_f64());
+    if let Some(h) = header_h {
         units.hubble_h = h;
     }
 
@@ -2655,9 +2655,10 @@ pub fn parse_gadget_swift_json(
 
     units.comoving_a_scaling = comoving;
     units.little_h_scaling = comoving && !is_swift;
-    units.cosmology = match (comoving, header_omega0, header_omega_l) {
-        (true, Some(om), Some(ol)) => {
-            crate::cosmology::FlatLcdmCosmology::from_header(units.hubble_h, om, ol)
+    // Only header values: a preset's default h must not pose as the file's cosmology.
+    units.cosmology = match (comoving, header_h, header_omega0, header_omega_l) {
+        (true, Some(h), Some(om), Some(ol)) => {
+            crate::cosmology::FlatLcdmCosmology::from_header(h, om, ol)
         }
         _ => None,
     };
@@ -5554,6 +5555,13 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         let raw_iso = parse_gadget_swift_json(&iso, "iso").unwrap();
         assert!(!raw_iso.inferred_units.comoving_a_scaling);
         assert_eq!(raw_iso.inferred_units.cosmology, None);
+
+        // A comoving header without HubbleParam: the preset h is a unit default, not header data.
+        let no_h = tng.replace("\"HubbleParam\":0.6774,", "");
+        assert_ne!(no_h, tng);
+        let raw_no_h = parse_gadget_swift_json(&no_h, "no-h").unwrap();
+        assert!(raw_no_h.inferred_units.comoving_a_scaling);
+        assert_eq!(raw_no_h.inferred_units.cosmology, None);
     }
 
     #[test]

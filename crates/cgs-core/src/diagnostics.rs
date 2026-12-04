@@ -671,6 +671,14 @@ mod tests {
         assert_eq!(ok.provenance.lut_clamped_fraction, 0.0);
         assert!(ok.anomalies.iter().all(|a| a.kind != AnomalyKind::LutBoundaryClamped));
 
+        // n_H below the table floor (log n_H = -7, ionization::NH_MIN) counts as clamped, apart
+        // from the redshift flag.
+        let mut low = samples.clone();
+        low[5].nh_cm3 = 1e-8;
+        let lo = flag_compound_ray_anomalies(&snap, &low, &zs, &[], None, 2.9);
+        assert!(!lo.provenance.lut_z_clamped);
+        assert!((lo.provenance.lut_clamped_fraction - 1.0 / 40.0).abs() < 1e-6);
+
         // Single-redshift path: z = 4 clamps every cell.
         let hi = flag_sightline_anomalies(&snap, &samples, &[], None, Some(4.0));
         assert!(hi.provenance.lut_z_clamped);
