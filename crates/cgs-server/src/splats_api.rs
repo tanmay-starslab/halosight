@@ -1,6 +1,6 @@
 //! Wave 96A & Wave 102C: Progressive `.cgs-splat` (`CGSSPLT1`) Prefix-Streaming
 //! & Benchmark-Summary HTTP API (`GET /api/splats/status`, `GET /api/splats/prefix`,
-//! `GET /api/splats/benchmark-summary`).
+//! `GET /api/splats/range`, `GET /api/splats/benchmark-summary`).
 //!
 //! Serves importance-sorted Astro-3DGS `.cgs-splat` files from an optional local
 //! `CGS_SPLAT_DIR` with `O_NOFOLLOW` symlink defense, strict filename validation,
