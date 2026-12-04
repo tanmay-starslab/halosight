@@ -297,7 +297,8 @@ export interface TransferState {
 
 export interface UpdateAsset {
   name: string;
-  browser_download_url: string;
+  /** Direct download URL, as returned by GET /api/check-update. */
+  url: string;
 }
 
 export interface UpdateCheckResult {

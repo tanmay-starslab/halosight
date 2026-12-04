@@ -43,5 +43,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/tanmay-starslab/halosight/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
   }
 }

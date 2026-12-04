@@ -94,10 +94,29 @@ jobs:
             . -> target
             src-tauri -> src-tauri/target
 
+      # Signed in-app updates (latest.json + .sig) only when the owner has set the key pair;
+      # otherwise the installers build exactly as before and the app offers download links.
+      - name: Enable signed updater artifacts
+        id: updater
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          KEY=$(printf '%s' "$UPDATER_PUBKEY" | tr -d '[:space:]')
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$KEY" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":true},"plugins":{"updater":{"pubkey":"%s"}}}' "$KEY" > updater.conf.json
+            echo "args=--config updater.conf.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::TAURI_SIGNING_PRIVATE_KEY secret or TAURI_UPDATER_PUBKEY variable not set; building without in-app updater artifacts."
+          fi
+
       - name: Build & publish Tauri desktop installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: "HaloSight v__VERSION__"
@@ -111,7 +130,7 @@ jobs:
             - **Linux (x64)**: `.AppImage` / `.deb`
           releaseDraft: ${{ needs.prepare-release.outputs.release_draft == 'true' }}
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.updater.outputs.args }}
 
   publish-release:
     name: Publish GitHub Release
