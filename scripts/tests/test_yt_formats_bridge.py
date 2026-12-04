@@ -99,6 +99,16 @@ class FindYtOutputTest(unittest.TestCase):
                 f.create_group("PartType0")
             self.assertIsNone(bridge._find_yt_output(snap))
             self.assertIsNone(bridge._find_yt_output(root))
+            # Multi-file Gadget/AREPO: shard 0 may hold no gas, but its Header keeps it native.
+            snapdir = os.path.join(root, "snapdir_099")
+            os.mkdir(snapdir)
+            for i in range(2):
+                with h5py.File(os.path.join(snapdir, f"snap_099.{i}.hdf5"), "w") as f:
+                    f.create_group("Header").attrs["NumPart_ThisFile"] = np.array([8 * i, 8, 0, 0, 0, 0])
+                    if i:
+                        f.create_group("PartType0")
+            self.assertIsNone(bridge._find_yt_output(os.path.join(snapdir, "snap_099.0.hdf5")))
+            self.assertIsNone(bridge._find_yt_output(snapdir))
             flash = os.path.join(root, "sub", "sloshing_hdf5_plt_cnt_0100.hdf5")
             os.mkdir(os.path.dirname(flash))
             with h5py.File(flash, "w") as f:

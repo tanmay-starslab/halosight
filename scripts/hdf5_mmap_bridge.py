@@ -2301,7 +2301,13 @@ def _find_yt_output(path: str) -> Optional[str]:
         return probe
     try:
         with _open_h5(probe) as f:
-            return None if "PartType0" in f else probe
+            # A Gadget-family shard can hold no gas (no PartType0) while other shards do; its
+            # Header still carries NumPart_*, so the set stays on the native multi-file reader.
+            header = f.get("Header")
+            native = "PartType0" in f or (
+                header is not None and any(k in header.attrs for k in ("NumPart_Total", "NumPart_ThisFile"))
+            )
+            return None if native else probe
     except Exception:
         return None  # let the native reader report the HDF5 error
 
