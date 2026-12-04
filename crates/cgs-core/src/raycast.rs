@@ -49,6 +49,9 @@ pub struct MultiMessengerIntegrals {
 pub struct SpatialIndex {
     tree: ImmutableKdTree<f32, 3>,
     pub max_hsml_kpc: f32,
+    /// Upper bound on the clipmap/volume deposit kernel radius `max(2 r_eq, hsml)` over all cells [kpc].
+    /// Culling with `max_hsml_kpc` alone drops large diffuse cells whose `2 r_eq` exceeds `hsml`.
+    pub max_kernel_kpc: f64,
     pub num_cells: usize,
     pub build_ms: f64,
     /// `GasSnapshot::effective_center_kpc()` resolved once at build, reused by every ray.
@@ -80,6 +83,7 @@ impl SpatialIndex {
         let n = snapshot.len();
         let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
         let mut max_hsml = 0.0_f32;
+        let mut max_m_over_rho = 0.0_f64;
         let mut support_min = [f64::INFINITY; 3];
         let mut support_max = [f64::NEG_INFINITY; 3];
         for i in 0..n {
@@ -88,6 +92,8 @@ impl SpatialIndex {
             if snapshot.hsml_kpc[i] > max_hsml {
                 max_hsml = snapshot.hsml_kpc[i];
             }
+            max_m_over_rho = max_m_over_rho
+                .max(crate::clipmap::cell_mass_over_rho(snapshot.mass_msun[i], snapshot.nh_cm3[i]));
             let h = support_pad(snapshot.hsml_kpc[i]);
             for a in 0..3 {
                 support_min[a] = support_min[a].min(p[a] as f64 - h);
@@ -111,6 +117,7 @@ impl SpatialIndex {
         Self {
             tree,
             max_hsml_kpc: max_hsml,
+            max_kernel_kpc: (max_hsml as f64).max(crate::clipmap::gas_kernel_kpc(max_m_over_rho)),
             num_cells: n,
             build_ms,
             support_min,
