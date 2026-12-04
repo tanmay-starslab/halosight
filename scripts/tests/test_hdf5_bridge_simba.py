@@ -148,3 +148,38 @@ def test_bbox_wraps_across_the_periodic_edge(br, tmp_path: Path) -> None:
     assert sorted(set(np.round(pos[:, 0], 3))) == [-1.0, 1.0]
     # Too few cells for an angular-momentum axis: the frame stays the simulation axes.
     assert meta["xhat"] == (1.0, 0.0, 0.0) and meta["yhat"] == (0.0, 1.0, 0.0)
+
+
+def _write_stars(path: Path, coords) -> None:
+    n = coords.shape[0]
+    with h5py.File(path, "w") as f:
+        g = f.create_group("PartType4")
+        g.create_dataset("Coordinates", data=coords)
+        g.create_dataset("StellarFormationTime", data=np.full(n, 0.5))
+        g.create_dataset("Masses", data=np.full(n, 1e-5))
+
+
+def _stars(br, shards, **kw):
+    return br._load_stars_multifile(
+        [str(p) for p in shards], 1.0, 1.0, 1.0, 1.0, 1.0,
+        np.zeros(3), np.zeros(3), np.eye(3), **kw,
+    )
+
+
+def test_star_stride_runs_across_uneven_shards(br, tmp_path: Path) -> None:
+    line = _line(2_000)
+    shards = [tmp_path / f"stars.{k}.hdf5" for k in (0, 1)]
+    for p, (a, b) in zip(shards, ((0, 1_001), (1_001, 2_000))):
+        _write_stars(p, line[a:b])
+    out = _stars(br, shards, max_stars=100)
+    x = np.sort(out["x_kpc"].astype(np.float64))
+    assert x.size == 100
+    np.testing.assert_allclose(np.diff(x), 0.2, rtol=1e-3)
+
+
+def test_star_bbox_wraps_across_the_periodic_edge(br, tmp_path: Path) -> None:
+    coords = np.array([[1.0, 50.0, 50.0], [99.0, 50.0, 50.0], [50.0, 50.0, 50.0]])
+    path = tmp_path / "stars.hdf5"
+    _write_stars(path, coords)
+    out = _stars(br, [path], bbox=(-5.0, 45.0, 45.0, 5.0, 55.0, 55.0), periodic_box=100.0)
+    assert out["x_kpc"].size == 2
