@@ -1107,11 +1107,30 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
+# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing (O(N^2) time).
+_NUMPY_KNN_MAX_STARS = 50_000
+
+
+def _knn16_numpy_exact(coords_rel, k_eff):
+    """Exact distance to the k_eff-th nearest other star, by chunked pairwise differences."""
+    import numpy as np
+
+    n = coords_rel.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    rows = max(1, (1 << 22) // max(n, 1))  # bounds each (rows, n, 3) block to ~100 MB
+    for s0 in range(0, n, rows):
+        diff = coords_rel[s0:s0 + rows, None, :] - coords_rel[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        out[s0:s0 + rows] = np.partition(d2, k_eff, axis=1)[:, k_eff]
+    return np.sqrt(np.maximum(out, 0.0))
+
+
 def _compute_adaptive_stellar_hsml(coords_rel):
     """
     Compute adaptive 16-NN stellar smoothing lengths [kpc] clamped to [0.02, 25.0] kpc
-    using scipy.spatial.cKDTree when PartType4 lacks an explicit StellarHsml dataset.
-    Falls back gracefully to exact pairwise / radial-shell scaling if scipy is absent or N < 17.
+    when PartType4 lacks an explicit StellarHsml dataset: scipy.spatial.cKDTree, or the same
+    exact distances from pairwise NumPy when SciPy is absent and N <= _NUMPY_KNN_MAX_STARS.
+    Raises RuntimeError rather than approximating when SciPy is absent for larger N.
     """
     import numpy as np
 
@@ -1121,10 +1140,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
     if n_stars == 1:
         return np.full(1, 0.35, dtype=np.float64)
 
+    coords_rel = np.asarray(coords_rel, dtype=np.float64)
     if n_stars >= 17:
         try:
             from scipy.spatial import cKDTree
-
+        except ImportError:
+            cKDTree = None
+        if cKDTree is not None:
             tree = cKDTree(coords_rel)
             try:
                 dists, _ = tree.query(coords_rel, k=17, workers=-1)
@@ -1132,21 +1154,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
                 # Older SciPy releases use n_jobs instead of workers
                 dists, _ = tree.query(coords_rel, k=17, n_jobs=-1)
             return np.clip(np.asarray(dists[:, -1], dtype=np.float64), 0.02, 25.0)
-        except Exception:
-            pass
 
-    if n_stars <= 512:
-        k_eff = min(n_stars - 1, 16)
-        diff = coords_rel[:, None, :] - coords_rel[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        part = np.partition(d2, k_eff, axis=1)[:, k_eff]
-        return np.clip(np.sqrt(np.maximum(part, 0.0)), 0.02, 25.0)
-
-    # Large-N pure-NumPy fallback when SciPy is unavailable: radial local density estimator
-    r = np.linalg.norm(coords_rel, axis=1)
-    r_med = max(float(np.median(r)), 0.5)
-    h_est = 0.12 * (r_med / max(n_stars ** (1.0 / 3.0), 1.0)) * (1.0 + 3.0 * (r / r_med) ** 1.35)
-    return np.clip(h_est, 0.02, 25.0)
+    if n_stars > _NUMPY_KNN_MAX_STARS:
+        raise RuntimeError(
+            f"{n_stars} stars have no StellarHsml dataset and SciPy is not installed: "
+            "16-NN smoothing lengths need scipy.spatial.cKDTree (pip install scipy)"
+        )
+    return np.clip(_knn16_numpy_exact(coords_rel, min(n_stars - 1, 16)), 0.02, 25.0)
 
 
 def _load_stars_multifile(

@@ -1,0 +1,247 @@
+"""Behaviour tests for the release guards, the Apptainer runscript, the HPC launcher and the
+stellar smoothing-length fallback (audit platform.desktop.packaging, round 2)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import release_checks  # noqa: E402
+
+DEF = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+LAUNCHER = ROOT / "scripts" / "halosight-hpc"
+
+
+def _section(name: str) -> str:
+    m = re.search(rf"(?ms)^%{name}\b[^\n]*\n(.*?)(?=^%[a-z]|\Z)", DEF)
+    assert m, f"missing %{name}"
+    return m.group(1)
+
+
+# ---------------------------------------------------------------- release.yml guards
+
+@pytest.mark.parametrize(
+    "event,ref,state,ok",
+    [
+        ("push", "refs/tags/v1.2.3", "none", True),
+        ("push", "refs/tags/v1.2.3", "draft", True),
+        ("push", "refs/tags/v1.2.3", "published", False),  # never replace published assets
+        ("push", "refs/tags/v1.2.4", "none", False),  # tag does not match the manifest
+        ("push", "refs/heads/main", "none", False),
+        ("workflow_dispatch", "refs/heads/main", "none", True),
+        ("workflow_dispatch", "refs/heads/feat/x", "none", False),
+        ("workflow_dispatch", "refs/heads/main", "published", False),
+        ("pull_request", "refs/pull/1/merge", "none", False),
+        ("push", "refs/tags/v1.2.3", "weird", False),
+    ],
+)
+def test_release_ref_guard(event, ref, state, ok):
+    assert (release_checks.check_ref(event, ref, "v1.2.3", state) is None) is ok
+    rc = release_checks.main(["ref", "--event", event, "--ref", ref, "--tag", "v1.2.3", "--state", state])
+    assert (rc == 0) is ok
+
+
+OBJDUMP = """
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.2.5) free
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.34)  __libc_start_main
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.35)  hypot
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_PRIVATE) _dl_x
+"""
+
+
+def test_glibc_parser_takes_numeric_maximum():
+    assert release_checks.max_glibc(OBJDUMP) == (2, 35)
+    assert release_checks.max_glibc("(GLIBC_2.9) a\n(GLIBC_2.17) b") == (2, 17)  # not string order
+    assert release_checks.max_glibc("no versions") is None
+
+
+@pytest.mark.skipif(shutil.which("objdump") is None, reason="objdump not installed")
+def test_glibc_check_on_a_real_binary():
+    need = release_checks.max_glibc(subprocess.run(["objdump", "-T", sys.executable], capture_output=True, text=True).stdout)
+    if need is None:
+        pytest.skip("interpreter is statically linked")
+    v = ".".join(map(str, need))
+    assert release_checks.main(["glibc", "--max", v, sys.executable]) == 0
+    lower = ".".join(map(str, need[:-1] + (need[-1] - 1,)))
+    assert release_checks.main(["glibc", "--max", lower, sys.executable]) == 1
+
+
+def test_release_workflow_wiring():
+    yaml = pytest.importorskip("yaml")
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+    assert jobs["ci"]["uses"] == "./.github/workflows/ci.yml"
+    assert set(jobs["publish-tauri"]["needs"]) == {"prepare-release", "ci"}
+    steps = jobs["publish-tauri"]["steps"]
+    tauri = next(s for s in steps if str(s.get("uses", "")).startswith("tauri-apps/tauri-action"))
+    assert tauri["with"]["releaseDraft"] is True
+    guard = " ".join(s.get("run", "") for s in jobs["prepare-release"]["steps"])
+    assert "release_checks.py ref" in guard and "GITHUB_REF" in guard
+    assert any("release_checks.py glibc --max 2.35" in s.get("run", "") for s in steps)
+    publish = " ".join(s.get("run", "") for s in jobs["publish-release"]["steps"])
+    assert publish.index("SHA256SUMS") < publish.index("--draft=false")
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    assert "workflow_call" in ci[True]  # PyYAML reads the "on" key as True
+
+
+# ---------------------------------------------------------------- Apptainer runscript
+
+def _runscript(args, env=None, tmp_path=None):
+    body = _section("runscript").replace(
+        "exec /usr/local/bin/cgs-server",
+        'echo "BIND=$CGS_BIND"; echo "TOKEN=${CGS_AUTH_TOKEN:-}"; echo "DOCS=$CGS_DOCS_DIR"; echo "PY=$CGS_PYTHON"',
+    )
+    assert "BIND=" in body
+    e = {"PATH": os.environ["PATH"], "USER": "u", "TMPDIR": str(tmp_path)}
+    e.update(env or {})
+    return subprocess.run(["sh", "-c", body, "runscript", *args], capture_output=True, text=True, env=e)
+
+
+@pytest.mark.parametrize(
+    "args,env,bind",
+    [
+        ([], {}, "127.0.0.1:8790"),
+        (["--port", "18801"], {}, "127.0.0.1:18801"),
+        (["--bind", "::1", "--port", "18801"], {}, "[::1]:18801"),
+        (["--bind", "[::1]", "--port", "18801"], {}, "[::1]:18801"),
+        (["--bind", "[::1]:18802"], {}, "[::1]:18802"),
+        (["--bind", "127.0.0.1:18803"], {}, "127.0.0.1:18803"),
+        (["--bind", "localhost"], {}, "localhost:8790"),
+        ([], {"CGS_BIND": "127.0.0.1:9000"}, "127.0.0.1:9000"),
+        ([], {"CGS_BIND": "::1"}, "[::1]:8790"),
+        (["--port", "18804"], {"CGS_BIND": "127.0.0.1:9000"}, "127.0.0.1:18804"),
+    ],
+)
+def test_runscript_bind_table(args, env, bind, tmp_path):
+    res = _runscript(args, env, tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert f"BIND={bind}\n" in res.stdout
+    assert "TOKEN=\n" in res.stdout  # loopback: no token forced
+    assert "DOCS=/opt/halosight/docs-site\n" in res.stdout
+    assert "PY=/opt/halosight/venv/bin/python\n" in res.stdout
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "99999", "123456", "80a", ""])
+def test_runscript_rejects_bad_ports(port, tmp_path):
+    res = _runscript(["--port", port], tmp_path=tmp_path)
+    assert res.returncode == 2
+    assert "1 to 65535" in res.stderr
+    res = _runscript(["--bind", f"127.0.0.1:{port}"], tmp_path=tmp_path)
+    assert res.returncode == 2
+
+
+def test_runscript_generates_token_off_loopback(tmp_path):
+    res = _runscript(["--bind", "0.0.0.0", "--port", "18805"], tmp_path=tmp_path)
+    assert res.returncode == 0, res.stderr
+    token = re.search(r"^TOKEN=([0-9a-f]+)$", res.stdout, re.M).group(1)
+    assert len(token) == 48
+    assert f"http://127.0.0.1:18805/?token={token}" in res.stderr
+    kept = _runscript(["--bind", "0.0.0.0"], {"CGS_AUTH_TOKEN": "mine"}, tmp_path)
+    assert "TOKEN=mine\n" in kept.stdout and "token=" not in kept.stderr
+
+
+def test_def_label_matches_workspace_version_and_tests_runtime():
+    ws = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
+    assert re.search(rf"(?m)^\s+Version {re.escape(ws)}$", DEF), "bump the Version label in packaging/halosight.def"
+    test = _section("test")
+    assert "test -f /opt/halosight/docs-site/index.html" in test
+    assert "import numpy, h5py, scipy.spatial, yt" in test
+
+
+@pytest.mark.parametrize("text", [DEF, (ROOT / "Dockerfile").read_text(encoding="utf-8")])
+def test_images_ship_scipy_yt_and_docs(text):
+    assert re.search(r'pip install --no-cache-dir numpy h5py scipy "yt>=4\.3,<5"', text)
+    assert "CGS_DOCS_DIR" in text and "docs-site" in text
+    assert "/opt/halosight/venv/bin/python" in text
+
+
+# ---------------------------------------------------------------- HPC launcher
+
+def _launch(*args, env=None):
+    e = os.environ.copy()
+    e.pop("CGS_AUTH_TOKEN", None)
+    e["SLURMD_NODENAME"] = "c042"
+    e.update(env or {})
+    base = ["--dry-run", "--binary", "/x/cgs-server", "--login-host", "login", "--user", "u"]
+    return subprocess.run([str(LAUNCHER), *base, *args], capture_output=True, text=True, env=e)
+
+
+@pytest.mark.parametrize(
+    "bind,expect",
+    [("127.0.0.1", "127.0.0.1:18801"), ("::1", "[::1]:18801"), ("[::1]", "[::1]:18801"), ("localhost", "localhost:18801")],
+)
+def test_launcher_bind_forms(bind, expect):
+    res = _launch("--bind", bind, "--port", "18801")
+    assert res.returncode == 0, res.stderr
+    assert f"CGS_BIND={expect} " in res.stdout.replace("\\", "")  # printf %q escapes brackets
+    assert "CGS_AUTH_TOKEN" not in res.stdout
+    assert "http://127.0.0.1:18801\n" in res.stdout
+
+
+@pytest.mark.parametrize("flag,port", [("--port", "0"), ("--port", "99999"), ("--port", "65536"), ("--local-port", "70000")])
+def test_launcher_rejects_out_of_range_ports(flag, port):
+    args = ["--port", "18801", flag, port] if flag == "--local-port" else [flag, port]
+    res = _launch(*args)
+    assert res.returncode == 2
+    assert "1 to 65535" in res.stderr
+
+
+def test_launcher_token_off_loopback():
+    res = _launch("--bind", "0.0.0.0", "--port", "18806")
+    assert res.returncode == 0, res.stderr
+    token = re.search(r"CGS_AUTH_TOKEN=([0-9a-f]{48}) ", res.stdout).group(1)
+    assert f"http://127.0.0.1:18806/?token={token}" in res.stdout
+    kept = _launch("--bind", "0.0.0.0", "--port", "18806", env={"CGS_AUTH_TOKEN": "mine"})
+    assert "CGS_AUTH_TOKEN=mine " in kept.stdout and "?token=mine" in kept.stdout
+
+
+def test_launcher_ipv6_apptainer_args_reach_runscript(tmp_path):
+    res = _launch("--apptainer", "/img.sif", "--bind", "::1", "--port", "18807")
+    assert res.returncode == 0, res.stderr
+    assert "--bind ::1 --port 18807" in res.stdout
+    rs = _runscript(["--bind", "::1", "--port", "18807"], tmp_path=tmp_path)
+    assert "BIND=[::1]:18807\n" in rs.stdout
+
+
+# ---------------------------------------------------------------- stellar smoothing lengths
+
+np = pytest.importorskip("numpy")
+import hdf5_mmap_bridge as bridge  # noqa: E402
+
+
+def _stars(n, seed=1):
+    return np.random.default_rng(seed).normal(scale=5.0, size=(n, 3))
+
+
+@pytest.mark.parametrize("n", [5, 17, 600])
+def test_numpy_knn_matches_scipy(n):
+    spatial = pytest.importorskip("scipy.spatial")
+    c = _stars(n)
+    k = min(n - 1, 16)
+    d, _ = spatial.cKDTree(c).query(c, k=k + 1)
+    np.testing.assert_allclose(bridge._knn16_numpy_exact(c, k), d[:, -1], rtol=1e-12, atol=1e-12)
+
+
+def test_without_scipy_uses_exact_knn_or_raises(monkeypatch):
+    c = _stars(600)
+    with_scipy = None
+    try:
+        with_scipy = bridge._compute_adaptive_stellar_hsml(c)
+    except Exception:  # pragma: no cover - scipy broken
+        pass
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)  # import now raises ImportError
+    no_scipy = bridge._compute_adaptive_stellar_hsml(c)
+    if with_scipy is not None and "scipy" in sys.modules:
+        np.testing.assert_allclose(no_scipy, with_scipy, rtol=1e-12)
+    monkeypatch.setattr(bridge, "_NUMPY_KNN_MAX_STARS", 599)
+    with pytest.raises(RuntimeError, match="pip install scipy"):
+        bridge._compute_adaptive_stellar_hsml(c)
