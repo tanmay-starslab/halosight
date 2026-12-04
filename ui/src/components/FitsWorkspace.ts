@@ -854,10 +854,9 @@ export class FitsWorkspace {
         let needsFetch = false;
         if (changed.has('activeField')) {
           const res = this.syncCtrl.onStoreFieldChanged(st.activeField);
-          if (res.changed) {
-            this.syncToolbarUi();
-            needsFetch = true;
-          }
+          // Also refreshes the sync pill when the 3D field has no 2D map (field kept, no fetch).
+          this.syncToolbarUi();
+          if (res.changed) needsFetch = true;
         }
         if (changed.has('activeObject') || changed.has('activeScale') || changed.has('engineMode')) {
           needsFetch = true;

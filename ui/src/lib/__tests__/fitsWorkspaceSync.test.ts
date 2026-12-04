@@ -24,6 +24,7 @@ test('Live2DSyncController starts synced to 3D with XY projection and tracks sto
     field: 'OVI',
     loadedFitsPath: null,
     dataSource: 'procedural-fallback',
+    unsyncedStoreField: null,
   });
 
   // Changing 3D field while synced updates 2D field and triggers fetch
