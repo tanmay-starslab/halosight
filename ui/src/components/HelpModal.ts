@@ -332,7 +332,7 @@ export class HelpModal {
             </div>
           </div>
           <div class="help-header-actions">
-            <button type="button" class="mini-pill-btn" data-action="copy-share-link" title="Copy shareable workspace deep-link URL (L)">Copy Link</button>
+            <button type="button" class="mini-pill-btn" data-action="copy-share-link" data-tooltip="Copy shareable workspace deep-link URL (L)">Copy Link</button>
             <button type="button" class="icon-btn" data-action="close-help" aria-label="Close documentation">${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -356,7 +356,7 @@ export class HelpModal {
               type="button"
               class="mini-pill-btn help-cache-clear-btn"
               data-cache-clear
-              title="Clear cached simulation and spectrum assets from local SSD"
+              data-tooltip="Clear cached simulation and spectrum assets from local SSD"
             >Clear SSD Cache</button>
           </div>
         </section>
@@ -487,7 +487,7 @@ export class HelpModal {
 
       this.cacheSummaryEl.classList.remove('is-muted');
       this.cacheSummaryEl.innerHTML = `<span>${stats.cache_files} cached assets</span><span class="sep-rule" aria-hidden="true"></span><span>${formatCacheMb(stats.cache_mb)} MB on SSD</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(stats.core_version)}</span>`;
-      this.cacheSummaryEl.title = stats.cache_dir ?? '';
+      this.cacheSummaryEl.dataset.tooltip = stats.cache_dir ?? '';
 
       const breakdown = extractScaleBreakdown(stats.scales);
       if (breakdown.length > 0) {
@@ -511,7 +511,7 @@ export class HelpModal {
       this.cacheScalesEl.hidden = true;
       this.cacheSummaryEl.classList.add('is-muted');
       this.cacheSummaryEl.innerHTML = `<span>Local engine offline</span><span class="sep-rule" aria-hidden="true"></span><span>SSD cache stats unavailable</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(APP_VERSION)}</span>`;
-      this.cacheSummaryEl.title = '';
+      delete this.cacheSummaryEl.dataset.tooltip;
       return null;
     } finally {
       window.clearTimeout(timer);

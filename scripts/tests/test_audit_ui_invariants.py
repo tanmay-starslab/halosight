@@ -31,6 +31,9 @@ BAD = {
         "el.textContent = 'Done \U0001F680';\n"
         "const css = `.mini-btn { height: 19px; }`;\n"
         '<button type="button" class="ba-btn" style="height:22px;padding:0 7px;">+ Ion</button>\n'
+        '<button type="button" class="x-close" title="Close (Esc)">x</button>\n'
+        "this.closeBtnEl.title = 'Close (Esc)';\n"
+        "el.setAttribute('title', label);\n"
     ),
     "ui/src/styles/a.css": (
         ".ba-btn-primary { background: #0284c7; color: #ffffff; }\n"
@@ -49,6 +52,11 @@ GOOD = {
         "el.textContent = 'M☉ ★ ✓';\n"
         "const css = `.mini-btn { height: 24px; }`;\n"
         '<button type="button" class="ba-btn" style="height:24px;line-height:14px;">+ Ion</button>\n'
+        '<button type="button" class="x-close" data-tooltip="Close (Esc)">x</button>\n'
+        '<iframe class="story" title="Interactive story"></iframe>\n'
+        "document.title = 'HaloSight';\n"
+        "const title = card.dataset.tipTitle;\n"
+        "// legacy: btn.title = 'old'\n"
     ),
     "ui/src/styles/a.css": (
         "/* .old-btn { height: 12px; } */\n"
@@ -67,6 +75,7 @@ CHECKS = [
     audit.check_target_size,
     audit.check_hex_text_contrast,
     audit.check_no_middle_dots,
+    audit.check_no_raw_title,
 ]
 
 
@@ -90,6 +99,11 @@ def test_ascii_math_counts_each_bad_label(tmp_path: Path) -> None:
 def test_target_size_flags_css_embedded_and_inline(tmp_path: Path) -> None:
     _, violations = audit.check_target_size(_tree(tmp_path, BAD))
     assert len(violations) == 3, violations  # .ba-del-btn css, embedded .mini-btn, inline style
+
+
+def test_raw_title_flags_attribute_property_and_setattribute(tmp_path: Path) -> None:
+    _, violations = audit.check_no_raw_title(_tree(tmp_path, BAD))
+    assert len(violations) == 3, violations
 
 
 def test_contrast_ratio_matches_wcag_reference() -> None:

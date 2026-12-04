@@ -1268,7 +1268,7 @@ export class ScaleLadderModal {
           class="sl-rung-node"
           data-rung-id="${escapeHtml(rung.id)}"
           style="--rung-accent: ${rung.accentDark};"
-          title="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
+          data-tooltip="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
         >
           <span class="sl-node-dot-row">
             <span class="sl-node-dot" aria-hidden="true"></span>
@@ -1309,8 +1309,8 @@ export class ScaleLadderModal {
               <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
-              <button type="button" class="sl-step-btn" data-action="prev-rung" title="Zoom inward one cosmic rung">← Zoom In</button>
-              <button type="button" class="sl-step-btn" data-action="next-rung" title="Zoom outward one cosmic rung">Zoom Out →</button>
+              <button type="button" class="sl-step-btn" data-action="prev-rung" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
+              <button type="button" class="sl-step-btn" data-action="next-rung" data-tooltip="Zoom outward one cosmic rung">Zoom Out →</button>
             </div>
           </div>
 

@@ -15,6 +15,8 @@ Pure-stdlib Python 3 static quality guard verifying five repository invariants:
      no raw ASCII math (log10, T_dust, Lsun) in canvas fillText(), no emoji, no gradient
      text, no count badges, interactive controls >= 24x24 px (WCAG 2.2 SC 2.5.8), and
      white text on a hardcoded hex background >= 4.5:1 (WCAG AA).
+  7. One tooltip system: no CSS attr() pseudo-tooltips, SVG <title>, or raw native title=
+     (iframe titles and document.title excepted).
 
 Exits 0 when all checks pass, 1 on any violation.
 """
@@ -563,6 +565,43 @@ def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
     return checked, violations
 
 
+# Raw native titles: <x title="..">, el.title = .., setAttribute('title', ..). The engine promotes them at
+# runtime, but only data-tooltip is the house vocabulary. Exceptions: an <iframe> title is its accessible
+# name, document.title is the window title, and two non-DOM objects carry a .title field.
+RAW_TITLE_ATTR_RE = re.compile(r"(?<=\s)title=[\"'`$]")
+RAW_TITLE_PROP_RE = re.compile(r"([\w.]+)\.title\s*=(?!=)|setAttribute\(\s*['\"]title['\"]")
+RAW_TITLE_PROP_ALLOWED = {"document", "frame", "iframe", "this.draftBundle", "this.state"}
+
+
+def check_no_raw_title(root: Path) -> Tuple[int, List[str]]:
+    targets = [root / "ui" / "index.html"]
+    for rel in TOOLTIP_SURFACE_DIRS:
+        base = root / rel
+        if base.is_dir():
+            targets += _walk(base, (".ts", ".tsx", ".js", ".jsx", ".html"))
+    violations: List[str] = []
+    checked = 0
+    for path in targets:
+        if not path.is_file():
+            continue
+        checked += 1
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix != ".html":
+            text = _strip_js_comments(text)
+        for m in RAW_TITLE_ATTR_RE.finditer(text):
+            if text[text.rfind("<", 0, m.start()):][:7].lower() == "<iframe":
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            violations.append(f"{rel}:{line}: raw title= attribute; use data-tooltip")
+        for m in RAW_TITLE_PROP_RE.finditer(text):
+            if m.group(1) in RAW_TITLE_PROP_ALLOWED:
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            violations.append(f"{rel}:{line}: raw .title assignment; use dataset.tooltip")
+    return checked, violations
+
+
 def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
     try:
         proc = subprocess.run(
@@ -609,6 +648,7 @@ def main() -> int:
         ("Valid local relative links in README.md", check_readme_relative_links),
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
         ("One tooltip system: no CSS attr() pseudo-tooltips or SVG <title>", check_single_tooltip_system),
+        ("No raw native title= / .title (data-tooltip only)", check_no_raw_title),
     ]
 
     all_violations: List[str] = []

@@ -9,6 +9,7 @@ import {
   parseTooltipPayload,
   promoteAncestorTitles,
   promoteNativeTitle,
+  syncTooltipAriaLabel,
 } from '../unifiedTooltip';
 
 class MockClassList {
@@ -533,6 +534,51 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     authoredBtn.setAttribute('title', '');
     promoteNativeTitle(authoredBtn as unknown as Element);
     assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Custom Label');
+  });
+
+  it('names text-less data-tooltip controls like a native title did, never overriding text or authored labels', () => {
+    const iconBtn = mockDoc.createElement('button');
+    iconBtn.setAttribute('data-tooltip', 'Close (Esc)');
+    const textBtn = mockDoc.createElement('button');
+    textBtn.textContent = 'Run';
+    textBtn.setAttribute('data-tooltip', 'Run the fit');
+    const authoredBtn = mockDoc.createElement('button');
+    authoredBtn.setAttribute('aria-label', 'Author Label');
+    authoredBtn.setAttribute('data-tooltip', 'Hint');
+    for (const el of [iconBtn, textBtn, authoredBtn]) syncTooltipAriaLabel(el as unknown as Element);
+
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Close (Esc)');
+    assert.equal(iconBtn.getAttribute('data-cgs-auto-aria-label'), '1');
+    assert.equal(textBtn.hasAttribute('aria-label'), false);
+    assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Label');
+
+    // dynamic update keeps the synthesized name in step; text appearing later drops it
+    iconBtn.setAttribute('data-tooltip', 'Pause');
+    syncTooltipAriaLabel(iconBtn as unknown as Element);
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Pause');
+    iconBtn.textContent = 'Pause';
+    syncTooltipAriaLabel(iconBtn as unknown as Element);
+    assert.equal(iconBtn.hasAttribute('aria-label'), false);
+    assert.equal(iconBtn.hasAttribute('data-cgs-auto-aria-label'), false);
+  });
+
+  it('re-renders the visible tooltip and aria-label on a dynamic data-tooltip mutation', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', 'Play');
+    mockDoc.body.appendChild(btn);
+    controller.install();
+    assert.equal(btn.getAttribute('aria-label'), 'Play', 'install names existing icon-only anchors');
+    const observer = MockMutationObserver.instances[0];
+    const titleSlot = (controller.getTooltipElement() as unknown as MockElement).children[0].children[0];
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(titleSlot.textContent, 'Play');
+    btn.setAttribute('data-tooltip', 'Pause');
+    observer.emit([{ type: 'attributes', attributeName: 'data-tooltip', target: btn }]);
+    assert.equal(titleSlot.textContent, 'Pause');
+    assert.equal(btn.getAttribute('aria-label'), 'Pause');
   });
 
   it('shows tooltip on focusin and hides/restores aria-describedby on focusout', (t) => {

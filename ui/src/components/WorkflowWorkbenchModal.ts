@@ -102,7 +102,7 @@ export class WorkflowWorkbenchModal {
             class="icon-btn wf-close-btn"
             data-action="close"
             aria-label="Close Guided Science Workflows"
-            title="Close (Esc)"
+            data-tooltip="Close (Esc)"
           >
             ${iconSvg('close', 15)}
           </button>
@@ -377,7 +377,7 @@ export class WorkflowWorkbenchModal {
                 class="${nodeCls}"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-step-launch="${idx}"
-                title="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
+                data-tooltip="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
               >
                 <span class="wf-step-idx mono">${completed ? CHECK_ICON_SVG : idx + 1}</span>
                 <span class="wf-step-meta">
@@ -402,7 +402,7 @@ export class WorkflowWorkbenchModal {
                 <span class="${progressClass} mono">${escapeHtml(progressLabel)}</span>
                 ${
                   doneCount > 0
-                    ? `<button type="button" class="wf-reset-link" data-wf-id="${escapeHtml(wf.id)}" data-wf-action="reset" title="Reset completion progress">Reset</button>`
+                    ? `<button type="button" class="wf-reset-link" data-wf-id="${escapeHtml(wf.id)}" data-wf-action="reset" data-tooltip="Reset completion progress">Reset</button>`
                     : ''
                 }
               </div>
@@ -438,7 +438,7 @@ export class WorkflowWorkbenchModal {
                 class="wf-btn wf-btn-secondary"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-action="copy-link"
-                title="Copy shareable deep-link URL (?workflow=${escapeHtml(wf.id)})"
+                data-tooltip="Copy shareable deep-link URL (?workflow=${escapeHtml(wf.id)})"
               >
                 ${LINK_ICON_SVG}
                 <span data-btn-label>Copy Link</span>
@@ -448,7 +448,7 @@ export class WorkflowWorkbenchModal {
                 class="wf-btn wf-btn-secondary"
                 data-wf-id="${escapeHtml(wf.id)}"
                 data-wf-action="copy-python"
-                title="Copy reproducible Python cgs_client pipeline script"
+                data-tooltip="Copy reproducible Python cgs_client pipeline script"
               >
                 ${iconSvg('terminal', 13)}
                 <span data-btn-label>Python Script</span>

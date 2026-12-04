@@ -421,14 +421,14 @@ export class RadioObservatoryModal {
               class="ro-toggle-btn active"
               data-ro-toggle-vectors
               aria-pressed="true"
-              title="Toggle sky-plane magnetic field EVPA quiver vectors"
+              data-tooltip="Toggle sky-plane magnetic field EVPA quiver vectors"
             >B-Vectors</button>
 
             <button
               type="button"
               class="ro-action-btn"
               data-ro-download-fits
-              title="Download active 2D radio Stokes map as FITS with WCS headers"
+              data-tooltip="Download active 2D radio Stokes map as FITS with WCS headers"
             >
               ${iconSvg('download', 13)}
               <span>Download FITS</span>
@@ -438,7 +438,7 @@ export class RadioObservatoryModal {
               type="button"
               class="ro-action-btn ro-action-secondary"
               data-ro-export-csv
-              title="Export HI 21 cm global spectrum and BTFR summary as CSV"
+              data-tooltip="Export HI 21 cm global spectrum and BTFR summary as CSV"
             >
               <span>Export CSV</span>
             </button>
@@ -448,7 +448,7 @@ export class RadioObservatoryModal {
               class="icon-btn"
               data-ro-close
               aria-label="Close Radio and HI 21 cm Observatory"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>

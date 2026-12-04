@@ -920,7 +920,7 @@ export class IgmEorModal {
               class="icon-btn"
               data-igm-close
               aria-label="Close IGM and 21 cm EoR Observatory"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >
               ${iconSvg('close', 14)}
             </button>
