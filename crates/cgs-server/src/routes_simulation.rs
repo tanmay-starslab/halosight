@@ -1160,12 +1160,18 @@ fn inspect_simulation_blocking(
                 let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
                 let detected =
                     SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
-                manifest.sim_code = if detected != SimCodeKind::GenericHdf5 {
+                let bridge_code = bridge_json
+                    .get("sim_code")
+                    .and_then(|v| v.as_str())
+                    .map(map_sim_code_label);
+                // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA") and drives the
+                // unit conversion, so its SIMBA verdict wins over the field-only Rust rule.
+                manifest.sim_code = if bridge_code == Some(SimCodeKind::Simba) {
+                    SimCodeKind::Simba
+                } else if detected != SimCodeKind::GenericHdf5 {
                     detected
-                } else if let Some(lbl) = bridge_json.get("sim_code").and_then(|v| v.as_str()) {
-                    map_sim_code_label(lbl)
                 } else {
-                    SimCodeKind::GenericHdf5
+                    bridge_code.unwrap_or(SimCodeKind::GenericHdf5)
                 };
                 if !gas_refs.is_empty() {
                     static ALIAS_TABLE: OnceLock<FieldAliasTable> = OnceLock::new();
