@@ -35,6 +35,8 @@ pub enum SimCodeKind {
     FitsCube,
     NumpyNpz,
     GenericHdf5,
+    /// Opened by `yt.load` in the bridge; the code is only known once yt reads it.
+    YtGeneric,
 }
 
 impl SimCodeKind {
@@ -54,6 +56,7 @@ impl SimCodeKind {
             Self::FitsCube => "FITS Data Cube",
             Self::NumpyNpz => "NumPy Archive (NPZ/NPY)",
             Self::GenericHdf5 => "Generic HDF5",
+            Self::YtGeneric => "Read via yt",
         }
     }
 

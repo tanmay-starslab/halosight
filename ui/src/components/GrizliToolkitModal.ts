@@ -8,6 +8,7 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 
 export type GrizliGrismId =
   | 'niriss_gr150r'
@@ -1070,9 +1071,11 @@ export class GrizliToolkitModal {
   private updateStatusBadge(): void {
     const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
     if (!badge || !this.bridgeStatus) return;
-    badge.textContent = this.bridgeStatus.python_bridge_available
-      ? `Dual Engine: Rust + grizli ${this.bridgeStatus.grizli_version ?? ''}`
-      : 'Rust Native Grism Engine';
+    if (this.bridgeStatus.python_bridge_available) {
+      setDetectedOnlyBadge(badge, `grizli ${this.bridgeStatus.grizli_version ?? ''}`);
+    } else {
+      badge.textContent = 'Rust Native Grism Engine';
+    }
   }
 
   private updateErrorBanner(): void {
