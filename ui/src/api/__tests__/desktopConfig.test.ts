@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   API_BASE,
@@ -174,5 +174,51 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.match(csp, /connect-src[^;]*https:\/\/\*\.xethub\.hf\.co/);
     assert.equal(tauriConf.bundle.resources['../portals'], 'portals');
     assert.equal(tauriConf.bundle.resources['../docs-site'], 'docs-site');
+  });
+  it('a stale stored live token cannot shadow the rotated desktop launch token on /ws/live', () => {
+    (globalThis as Record<string, unknown>).window = {
+      location: { href: 'tauri://localhost/', protocol: 'tauri:', host: 'localhost', search: '' },
+      localStorage: { getItem: (k: string) => (k === 'cgs_live_token' ? 'previous-launch-tok' : null) },
+      fetch: async () => new Response('{}'),
+    };
+    configureEmbeddedServer('http://127.0.0.1:51877', 'launch-tok-b');
+    assert.equal(resolveLiveWsUrl(), 'ws://127.0.0.1:51877/ws/live?token=launch-tok-b');
+    // An explicit token passed by the caller still wins.
+    assert.equal(resolveLiveWsUrl('explicit'), 'ws://127.0.0.1:51877/ws/live?token=explicit');
+  });
+
+  it('browser mode keeps the stored live token on the same-host WebSocket', () => {
+    (globalThis as Record<string, unknown>).window = {
+      location: { href: 'http://studio.example:8790/', protocol: 'http:', host: 'studio.example:8790', search: '' },
+      localStorage: { getItem: (k: string) => (k === 'cgs_live_token' ? 'browser-live-tok' : null) },
+    };
+    assert.equal(resolveLiveWsUrl(), 'ws://studio.example:8790/ws/live?token=browser-live-tok');
+  });
+
+  it('ui/src opens no server request that bypasses the desktop base URL and token', () => {
+    // Only fetch (wrapped), resolveLiveWsUrl and toServerAssetUrl add the embedded base and token.
+    const srcRoot = resolve(process.cwd(), 'src');
+    const walk = (dir: string): string[] =>
+      readdirSync(dir).flatMap((e) => {
+        const full = join(dir, e);
+        if (statSync(full).isDirectory()) return e === '__tests__' ? [] : walk(full);
+        return /\.tsx?$/.test(e) && !e.endsWith('.d.ts') ? [full] : [];
+      });
+    const offenders: string[] = [];
+    for (const file of walk(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, '/');
+      readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+        const code = line.replace(/\/\/.*$/, '');
+        if (/^\s*\*/.test(code)) return;
+        if (/new\s+WebSocket\s*\(/.test(code) && rel !== 'api/liveRpc.ts') offenders.push(`${rel}:${i + 1} WebSocket`);
+        // EventSource, XHR and sendBeacon cannot carry the Bearer header.
+        if (/new\s+(EventSource|XMLHttpRequest)\s*\(|sendBeacon\s*\(/.test(code)) offenders.push(`${rel}:${i + 1} primitive`);
+        // Root-relative server paths in element URLs resolve against tauri://localhost.
+        if (/(\.(src|href)\s*=[^=]|window\.open\s*\(|location\.(assign|replace)\s*\()\s*['"`]\/(api|portals|ws|live)\b/.test(code)) {
+          offenders.push(`${rel}:${i + 1} root-relative URL`);
+        }
+      });
+    }
+    assert.deepEqual(offenders, []);
   });
 });
