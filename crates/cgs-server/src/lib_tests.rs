@@ -7577,6 +7577,12 @@ use std::io::Read;
             .await
             .unwrap();
         assert_eq!(resp_hi.status(), StatusCode::BAD_REQUEST);
+        let body_hi = resp_hi.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body_hi).contains("past z = 20"),
+            "z bound must be the reason: {}",
+            String::from_utf8_lossy(&body_hi)
+        );
 
         // Object halos are not periodic: the same request is one bounded chord, never 5000 tiles.
         let resp_obj = app

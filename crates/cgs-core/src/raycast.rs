@@ -1972,6 +1972,13 @@ pub fn cast_compound_periodic_ray_cancellable(
     }
 
     let z_end = z_lut.z_end();
+    // all_16_ion_densities clamps z to the CLOUDY c17.03 UVB grid; say so when the ray leaves it.
+    let z_table_max = crate::ionization::REDSHIFT_GRID[crate::ionization::Z_RED_LEN - 1];
+    if !samples.is_empty() && z_end > z_table_max {
+        warnings.push(format!(
+            "Ray reaches z = {z_end:.2}; ion fractions beyond z = {z_table_max} use the z = {z_table_max} CLOUDY table"
+        ));
+    }
     let delta_z = (z_end - z0).max(0.0);
     let delta_x = absorption_path_length_dx(cosmo, z0, z_end);
     let los_profile = build_los_profile(&samples, &cum_mm, 0.0, MAX_LOS_SAMPLES);
@@ -4126,6 +4133,16 @@ mod tests {
             }
         }
 
+        // Interior z(s) of the lookup table at the top of the route's range (z_start = 19, up to
+        // z = 20) matches direct RK4 from z_start.
+        let lut = RedshiftLut::new(P18, 19.0, 75_000.0, 1.0);
+        assert!(lut.z_end() > 19.8 && lut.z_end() < 20.5, "{}", lut.z_end());
+        for k in 1..=40 {
+            let s = 75_000.0 * k as f64 / 40.0 - 137.0;
+            let direct = advance_redshift_comoving(P18, 19.0, s);
+            assert!((lut.eval(s) - direct).abs() < 1e-8 * (1.0 + direct), "s={s}: {} vs {direct}", lut.eval(s));
+        }
+
         // Full compound rays through a 100 Mpc periodic lattice reproduce the same z_end.
         for &(z_snap, z_start, l_mpc, exact, _) in &COMOVING_GOLDEN {
             let mut snap = lattice_snapshot(4, 25_000.0, 1.0e-7, |_| true);
@@ -4146,6 +4163,9 @@ mod tests {
             // z_start != z_snap is allowed but reported (Trident warns the same way).
             let warned = res.warnings.iter().any(|w| w.contains("differs from the snapshot redshift"));
             assert_eq!(warned, z_start != z_snap, "{:?}", res.warnings);
+            // Past the c17.03 grid end (z = 3) the ion-table clamp is reported.
+            let clamped = res.warnings.iter().any(|w| w.contains("CLOUDY table"));
+            assert_eq!(clamped, exact > 3.0, "{:?}", res.warnings);
         }
     }
 
@@ -4204,6 +4224,52 @@ mod tests {
         let back = cast_compound_periodic_ray(&snap, &index, [99.5, 12.5, 12.5], [-1.0, 0.0, 0.0], 100.0, 0.0, false);
         let back0: f64 = back.ray.samples.iter().filter(|s| s.nh_cm3 > 0.5).map(|s| s.dl_kpc).sum();
         assert!((back0 - 25.0).abs() < 1e-6, "reverse layer 0 path {back0} kpc");
+    }
+
+    #[test]
+    fn test_compound_ray_oblique_cells_match_brute_force_periodic_nearest_seed() {
+        // Jittered 5^3 seeds in a 100 kpc box, oblique ray crossing x, y, z faces, edges and
+        // corners: every sample's cell must be the nearest seed over all 27 periodic images.
+        let l = 100.0_f64;
+        let mut snap = lattice_snapshot(5, 20.0, 1.0e-3, |_| true);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut jitter = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 18.0
+        };
+        for v in snap.x_kpc.iter_mut().chain(snap.y_kpc.iter_mut()).chain(snap.z_kpc.iter_mut()) {
+            *v = ((*v as f64 + jitter()).rem_euclid(l) as f32).min((l * (1.0 - 1e-6)) as f32);
+        }
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 4.0);
+        let index = SpatialIndex::build(&snap);
+        assert!(verified_periodic_box(&snap, &index).is_some());
+        let origin = [3.0, 97.0, 50.0];
+        let dir = {
+            let d = [0.61_f64, -0.47, 0.64];
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            [d[0] / n, d[1] / n, d[2] / n]
+        };
+        let res = cast_compound_periodic_ray(&snap, &index, origin, dir, 700.0, 0.0, false);
+        assert!(res.periodic && res.n_wraps > 10);
+        assert!((res.covered_length_kpc - 700.0).abs() < 1e-6);
+        let dist = |p: [f64; 3], i: usize| -> f64 {
+            let s = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+            let mut best = f64::INFINITY;
+            for img in 0..27 {
+                let sh = [(img % 3) as f64 - 1.0, ((img / 3) % 3) as f64 - 1.0, (img / 9) as f64 - 1.0];
+                let d2: f64 = (0..3).map(|a| (p[a] - s[a] - sh[a] * l).powi(2)).sum();
+                best = best.min(d2);
+            }
+            best.sqrt()
+        };
+        for smp in &res.ray.samples {
+            let p: [f64; 3] = std::array::from_fn(|a| (origin[a] + dir[a] * smp.s_kpc).rem_euclid(l));
+            let truth = (0..snap.len()).map(|i| dist(p, i)).fold(f64::INFINITY, f64::min);
+            let got = dist(p, smp.cell_index);
+            assert!(got - truth < 1e-3, "s={:.3}: cell {} at {got:.4} kpc, nearest {truth:.4}", smp.s_kpc, smp.cell_index);
+        }
     }
 
     #[test]
