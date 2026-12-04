@@ -1485,15 +1485,20 @@ pub fn cast_compound_periodic_ray_cancellable(
         direction[2] / norm,
     ];
 
+    let periodic = snapshot.meta.periodic;
     // Wrap starting position into [box_origin, box_origin + l_box)
     let mut pos: [f64; 3] = std::array::from_fn(|a| {
         box_origin[a] + (origin_kpc[a] - box_origin[a]).rem_euclid(l_box)
     });
 
-    let max_wraps = (((effective_length_kpc / l_box).ceil() as usize)
-        .saturating_mul(4)
-        .saturating_add(64))
-    .min(MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+    let max_wraps = if periodic {
+        (((effective_length_kpc / l_box).ceil() as usize)
+            .saturating_mul(4)
+            .saturating_add(64))
+        .min(MAX_COMPOUND_RAY_SLAB_SEGMENTS)
+    } else {
+        0
+    };
 
     // 1. Precompute periodic slab-intersection segment geometry sequentially (O(N_wraps) arithmetic).
     struct WrapSpec {
@@ -1507,6 +1512,23 @@ pub fn cast_compound_periodic_ray_cancellable(
 
     let mut wrap_specs: Vec<WrapSpec> = Vec::new();
     let mut s_cum = 0.0_f64;
+
+    if !periodic {
+        // Crops, cutouts and synthetic halos have no periodic images: trace the one chord of the
+        // unwrapped ray through the data support, exactly like a plain sightline, and stop.
+        if let Some((t0, t1)) = index.clip_to_support(origin_kpc, dir, effective_length_kpc) {
+            let at = |t: f64| -> [f64; 3] { std::array::from_fn(|a| origin_kpc[a] + dir[a] * t) };
+            wrap_specs.push(WrapSpec {
+                wrap_index: 0,
+                origin_kpc: at(t0),
+                exit_kpc: at(t1),
+                s_start_kpc: 0.0,
+                s_end_kpc: t1 - t0,
+                length_kpc: t1 - t0,
+            });
+            s_cum = t1 - t0;
+        }
+    }
 
     for wrap_idx in 0..max_wraps {
         let remaining = effective_length_kpc - s_cum;
@@ -1837,6 +1859,8 @@ mod tests {
         let side = m as f64 * h as f64;
         GasSnapshot {
             meta: SnapshotMeta {
+                // Full cubic lattice on [0, side)^3: a genuine periodic box when no cells are dropped.
+                periodic: true,
                 name: "lattice".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2044,6 +2068,7 @@ mod tests {
         let n = x.len();
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "analytic-voronoi-cloud".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2223,6 +2248,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "long-600-cell-los".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2330,6 +2356,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "five-slab-voronoi".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2451,6 +2478,7 @@ mod tests {
         let z_kpc: Vec<f32> = (0..n).map(|i| -500.0 + 50.0 * i as f32).collect();
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "hubble-line".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2578,6 +2606,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "uniform-mm-slab".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2988,6 +3017,7 @@ mod tests {
         use crate::snapshot::{SimFormat, SnapshotMeta};
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test_voronoi_gt16_refinement".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -3129,6 +3159,7 @@ mod tests {
         use crate::snapshot::{SimFormat, SnapshotMeta};
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test_voronoi_32_narrow_near_origin".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -3304,7 +3335,9 @@ mod tests {
 
         // 2. Verify cast_compound_periodic_ray across multiple periodic wraps preserves
         //    exact path length and < 1e-11 redshift equivalence against direct RK4.
-        let snap = GasSnapshot::load_preset("demo-cgm", Some(1024)).unwrap();
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(1024)).unwrap();
+        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
+        snap.meta.periodic = true;
         let index = SpatialIndex::build(&snap);
         let l_box = snap.meta.box_size_kpc.max(200.0);
         let total_len = 4.35 * l_box;
@@ -3345,7 +3378,9 @@ mod tests {
     fn test_compound_periodic_ray_multi_batch_wrap_consistency() {
         // Exercise > 256 periodic wraps so batched parallel tracing drains multiple batches
         // cleanly without losing wrap ordering, cell counts, or path conservation.
-        let snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
+        snap.meta.periodic = true;
         let index = SpatialIndex::build(&snap);
         let l_box = snap.meta.box_size_kpc.max(200.0);
         let total_len = 280.3 * l_box;
@@ -3549,6 +3584,8 @@ mod tests {
     fn test_cast_compound_periodic_ray_slab_cap_keeps_metrics_consistent() {
         let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
         snap.meta.box_size_kpc = 100.0;
+        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
+        snap.meta.periodic = true;
         let index = SpatialIndex::build(&snap);
         // Request 200,000 kpc in a 100 kpc box (2,000 axis-aligned wraps > MAX_COMPOUND_RAY_SLAB_SEGMENTS = 1,024).
         let res = cast_compound_periodic_ray(
@@ -3684,5 +3721,69 @@ mod tests {
             (compound.ray.multi_messenger.dm_pc_cm3 - dm_comp_ref).abs()
                 <= 1e-12 * dm_comp_ref.abs().max(1.0)
         );
+    }
+
+    #[test]
+    fn test_compound_ray_wraps_full_periodic_box_but_never_tiles_a_cropped_sphere() {
+        // A spherical crop reports box_size_kpc = 2r. Tiling it re-counted the same gas once per
+        // "box" crossing (up to MAX_COMPOUND_RAY_BOX_WRAPS = 256 times).
+        let (m, h, nh) = (10usize, 10.0_f32, 1.0e-3_f32);
+        let side = m as f64 * h as f64; // 100 kpc
+        let full = lattice_snapshot(m, h, nh, |_| true);
+        assert!(full.meta.periodic);
+        let full_index = SpatialIndex::build(&full);
+
+        // Full periodic box: the ray wraps and N_H = n_H * L_total exactly.
+        let total_len = 3.5 * side;
+        let wrapped = cast_compound_periodic_ray(
+            &full,
+            &full_index,
+            [10.0, 50.0, 50.0],
+            [1.0, 0.0, 0.0],
+            total_len,
+            0.2,
+            false,
+        );
+        assert!(wrapped.n_wraps > 1, "periodic box must wrap, got {}", wrapped.n_wraps);
+        let expected_nh = nh as f64 * total_len * KPC_TO_CM;
+        assert!(((wrapped.ray.total_nh_cm2 - expected_nh) / expected_nh).abs() < 1e-10);
+
+        // Cropped sphere through the real subvolume filter: no longer periodic.
+        let radius = 30.0;
+        let (crop, _) = full.filter_subvolume(&crate::io::SubvolumeFilter {
+            center_kpc: Some([50.0, 50.0, 50.0]),
+            radius_kpc: Some(radius),
+            max_cells: None,
+        });
+        assert!(!crop.meta.periodic);
+        assert!((crop.meta.box_size_kpc - 2.0 * radius).abs() < 1e-9);
+        assert!(!crop.is_empty() && crop.len() < full.len());
+        let index = SpatialIndex::build(&crop);
+        let c = index.support_center;
+        let origin = [c[0] - 100.0, c[1] + 3.0, c[2] - 2.0];
+        let dir = [1.0, 0.0, 0.0];
+        let plain = index.cast_ray(
+            &crop,
+            &RaySpec {
+                origin_kpc: origin,
+                direction: dir,
+                length_kpc: 200.0,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(0.2),
+                hubble_flow: false,
+            },
+        );
+        assert!(plain.total_nh_cm2 > 0.0);
+        for len in [200.0, 2_000.0, 20_000.0] {
+            let res = cast_compound_periodic_ray(&crop, &index, origin, dir, len, 0.2, false);
+            assert_eq!(res.n_wraps, 1, "crop must give one chord at L={len}");
+            let rel = (res.ray.total_nh_cm2 - plain.total_nh_cm2).abs() / plain.total_nh_cm2;
+            assert!(rel < 1e-9, "crop N_H at L={len} differs from the plain sightline by {rel:e}");
+            assert!(
+                (res.covered_length_kpc - plain.multi_messenger.covered_path_kpc).abs() < 1e-6
+            );
+            assert!(res.total_length_kpc <= 2.0 * index.support_radius + 1e-9);
+        }
     }
 }

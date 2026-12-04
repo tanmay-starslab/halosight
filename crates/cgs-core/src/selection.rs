@@ -1608,6 +1608,7 @@ mod tests {
         // 8 cells spanning distinct phase-space & radial regimes with non-uniform masses
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "test-selection-halo".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 8,

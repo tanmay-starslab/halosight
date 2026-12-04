@@ -984,6 +984,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "uniform-slab-test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

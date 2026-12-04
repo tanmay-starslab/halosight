@@ -2226,6 +2226,7 @@ mod tests {
 
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "uniform-mag-slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2493,6 +2494,7 @@ mod tests {
 
         let snap = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "analytic-hi-disk".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

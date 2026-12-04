@@ -1421,6 +1421,7 @@ mod tests {
     fn make_empty_gas_snap(stars: StarParticles, rvir_kpc: f64) -> GasSnapshot {
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "synthetic-test".into(),
                 format: SimFormat::Synthetic,
                 num_cells: 0,

@@ -41,6 +41,7 @@ fn make_snapshot_from_cells(
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: name.to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,

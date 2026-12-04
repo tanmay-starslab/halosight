@@ -145,6 +145,7 @@ fn build_cartesian_slab_snapshot(
 
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name: name.to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,

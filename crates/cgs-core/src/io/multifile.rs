@@ -1010,6 +1010,8 @@ impl SubvolumeChunkAccumulator {
             let r = r2.sqrt();
             meta.box_size_kpc = (2.0 * r).max(1.0);
             meta.rvir_kpc = r.max(1.0);
+            // A spherical crop is not a periodic domain; never tile it.
+            meta.periodic = false;
         }
         if self.center_kpc != [0.0, 0.0, 0.0] {
             meta.center_kpc = self.center_kpc;
@@ -1228,6 +1230,7 @@ fn empty_snapshot_for_skipped_subvolume(
     let radius = clean.radius_kpc.unwrap_or(100.0);
     GasSnapshot {
         meta: SnapshotMeta {
+            periodic: false,
             name,
             format,
             num_cells: 0,
@@ -2119,6 +2122,7 @@ mod tests {
         };
 
         let meta = SnapshotMeta {
+            periodic: false,
             name: "nan-crop-test".into(),
             format: SimFormat::Synthetic,
             num_cells: 0,

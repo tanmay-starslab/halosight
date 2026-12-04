@@ -972,6 +972,7 @@ mod tests {
 
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
                 name: "roi-unit-test".into(),
                 format: SimFormat::Synthetic,
                 num_cells: x_kpc.len(),

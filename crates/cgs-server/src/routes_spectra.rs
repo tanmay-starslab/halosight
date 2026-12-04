@@ -1723,6 +1723,8 @@ pub struct CompoundRayCastApiResponse {
     pub covered_length_kpc: f64,
     pub box_size_kpc: f64,
     pub box_origin_kpc: [f64; 3],
+    /// False for crops, cutouts and object halos: the ray is one chord through the data, never tiled.
+    pub periodic: bool,
     pub n_wraps: usize,
     pub hubble_flow: bool,
     pub segments: Vec<cgs_core::CompoundRaySegment>,
@@ -1809,7 +1811,8 @@ pub(crate) async fn compound_ray_cast_handler(
     let effective_length_kpc =
         cgs_core::raycast::effective_compound_ray_length_kpc(z0, req.total_length_kpc);
     let effective_wraps = effective_length_kpc / periodic_box_kpc;
-    if effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
+    let periodic = loaded.snapshot.meta.periodic;
+    if periodic && effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
         return bad(format!(
             "effective_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
             cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS
@@ -1903,6 +1906,7 @@ pub(crate) async fn compound_ray_cast_handler(
             covered_length_kpc: compound.covered_length_kpc,
             box_size_kpc: compound.box_size_kpc,
             box_origin_kpc: compound.box_origin_kpc,
+            periodic,
             n_wraps: compound.n_wraps,
             hubble_flow: compound.hubble_flow,
             segments: compound.segments,
