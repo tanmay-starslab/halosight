@@ -1,0 +1,473 @@
+//! Deferred stellar 16-NN smoothing lengths for HDF5 bridge opens.
+//!
+//! The bridge's stellar kNN takes 20-22 s of a 36 s open on a 5.6M-star TNG50 cutout. Opens ask
+//! the bridge to skip it (`--defer-star-hsml`), and this module runs the same scipy code later,
+//! the first time something reads the loaded snapshot's `stars.hsml_kpc`. Gas-only work never
+//! starts it.
+//!
+//! Readers that must call [`ensure`] first: star volumes (`local_viz` stars cubes and
+//! `/api/volume/multilevel` with `stars_gri`) and `stars_gri` panels in `/api/maps/panel-grid`.
+//! This list comes from marking `StarParticles::hsml_kpc` `#[deprecated]` and compiling
+//! cgs-server; repeat that check when a new star reader is added.
+
+use crate::{AppState, LoadedSnapshot};
+use axum::{http::StatusCode, response::IntoResponse, response::Response, Json};
+use cgs_core::io::multifile::{compute_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC};
+use cgs_core::raycast::SpatialIndex;
+use cgs_core::snapshot::GasSnapshot;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Temp `.npy` for the bridge's star coordinates; deleted on drop.
+pub struct StarCoordsFile(PathBuf);
+
+impl StarCoordsFile {
+    pub fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "cgs-star-coords-{}-{}.npy",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Default for StarCoordsFile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StarCoordsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A snapshot whose stars still hold the placeholder, identified by its hsml buffer.
+pub struct Pending {
+    coords: StarCoordsFile,
+    num_stars: usize,
+    hsml_ptr: usize,
+}
+
+impl Pending {
+    /// `Some` when the bridge deferred the kNN for `snap` (it wrote the coordinates file).
+    pub fn for_snapshot(coords: StarCoordsFile, snap: &GasSnapshot) -> Option<Self> {
+        let stars = snap.stars.as_ref().filter(|s| !s.is_empty())?;
+        if !coords.path().is_file() || !all_placeholder(&stars.hsml_kpc) {
+            return None;
+        }
+        Some(Self {
+            coords,
+            num_stars: stars.len(),
+            hsml_ptr: stars.hsml_kpc.as_ptr() as usize,
+        })
+    }
+}
+
+fn all_placeholder(h: &[f32]) -> bool {
+    h.iter().all(|&v| v == DEFERRED_STAR_HSML_PLACEHOLDER_KPC)
+}
+
+fn star_hsml_ptr(l: &LoadedSnapshot) -> Option<usize> {
+    l.snapshot
+        .stars
+        .as_ref()
+        .map(|s| s.hsml_kpc.as_ptr() as usize)
+}
+
+/// Still the snapshot `p` was deferred for, and still unfilled.
+fn matches(l: &LoadedSnapshot, num_stars: usize, hsml_ptr: usize) -> bool {
+    l.snapshot.stars.as_ref().is_some_and(|s| {
+        s.len() == num_stars
+            && s.hsml_kpc.as_ptr() as usize == hsml_ptr
+            && all_placeholder(&s.hsml_kpc)
+    })
+}
+
+#[derive(Default)]
+pub struct DeferredStarHsml {
+    armed: AtomicBool,
+    pending: Mutex<Option<Pending>>,
+    fill_lock: Mutex<()>,
+    fills: AtomicU64,
+}
+
+impl DeferredStarHsml {
+    /// Record the deferral for the snapshot about to be published (`None` clears it). Call it
+    /// before publishing, so no request can see the snapshot without its pending entry.
+    pub fn set(&self, pending: Option<Pending>) {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.armed.store(pending.is_some(), Ordering::Release);
+        *g = pending;
+    }
+
+    /// Number of deferred kNN runs so far (tests, perf counters).
+    pub fn fills(&self) -> u64 {
+        self.fills.load(Ordering::Relaxed)
+    }
+
+    fn clear_if(&self, hsml_ptr: usize) {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|p| p.hsml_ptr == hsml_ptr) {
+            *g = None;
+            self.armed.store(false, Ordering::Release);
+        }
+    }
+
+    /// Recenter may replace the hsml buffer (clone path); point the pending entry at the new one.
+    pub fn rebind_after_recenter(&self, state: &AppState, old_ptr: Option<usize>) {
+        let Some(old) = old_ptr else { return };
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = g.as_mut().filter(|p| p.hsml_ptr == old) else {
+            return;
+        };
+        if let Some(cur) = state.loaded.read().ok().and_then(|l| l.clone()) {
+            if let Some(ptr) = star_hsml_ptr(&cur) {
+                if ptr != old && matches(&cur, p.num_stars, ptr) {
+                    p.hsml_ptr = ptr;
+                }
+            }
+        }
+    }
+}
+
+/// Pointer used by [`DeferredStarHsml::rebind_after_recenter`].
+pub fn loaded_star_ptr(l: &LoadedSnapshot) -> Option<usize> {
+    star_hsml_ptr(l)
+}
+
+/// Fill the loaded snapshot's deferred star smoothing lengths if they are pending. Blocking;
+/// concurrent callers wait for one computation.
+pub fn ensure_blocking(state: &AppState) -> Result<(), String> {
+    let me = &state.star_hsml;
+    if !me.armed.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let _single = me.fill_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (coords, num_stars, hsml_ptr) = {
+        let g = me.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(p) => (p.coords.path().to_path_buf(), p.num_stars, p.hsml_ptr),
+            None => return Ok(()),
+        }
+    };
+    let current = state.loaded.read().ok().and_then(|g| g.clone());
+    if !current.is_some_and(|l| matches(&l, num_stars, hsml_ptr)) {
+        // Another snapshot is loaded; its stars are not ours to fill.
+        me.clear_if(hsml_ptr);
+        return Ok(());
+    }
+    let hsml = compute_deferred_star_hsml(&coords, num_stars).map_err(|e| e.to_string())?;
+    me.fills.fetch_add(1, Ordering::Relaxed);
+    install(state, num_stars, hsml_ptr, &hsml)?;
+    me.clear_if(hsml_ptr);
+    Ok(())
+}
+
+/// Write `hsml` into the loaded snapshot in place when no request holds it; otherwise clone it
+/// and swap. The snapshot version is kept: gas, its KD-tree and gas caches are unchanged.
+fn install(
+    state: &AppState,
+    num_stars: usize,
+    hsml_ptr: usize,
+    hsml: &[f32],
+) -> Result<(), String> {
+    for _ in 0..50 {
+        let mut g = state.loaded.write().map_err(|_| "snapshot lock poisoned")?;
+        let Some(cur) = g.as_mut() else { return Ok(()) };
+        if !matches(cur, num_stars, hsml_ptr) {
+            return Ok(());
+        }
+        if let Some(inner) = Arc::get_mut(cur) {
+            if let Some(stars) = inner.snapshot.stars.as_mut() {
+                stars.hsml_kpc.copy_from_slice(hsml);
+            }
+            return Ok(());
+        }
+        drop(g);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Readers kept the snapshot busy for 5 s: clone, fill and swap (2x memory for a moment).
+    let Some(cur) = state.loaded.read().ok().and_then(|g| g.clone()) else {
+        return Ok(());
+    };
+    if !matches(&cur, num_stars, hsml_ptr) {
+        return Ok(());
+    }
+    let mut snapshot = cur.snapshot.clone();
+    if let Some(stars) = snapshot.stars.as_mut() {
+        stars.hsml_kpc.copy_from_slice(hsml);
+    }
+    let index = SpatialIndex::build(&snapshot);
+    let entry = Arc::new(LoadedSnapshot {
+        snapshot,
+        index,
+        source: cur.source.clone(),
+        version: cur.version,
+    });
+    let mut g = state.loaded.write().map_err(|_| "snapshot lock poisoned")?;
+    if g.as_ref().is_some_and(|l| Arc::ptr_eq(l, &cur)) {
+        *g = Some(entry);
+        Ok(())
+    } else {
+        Err("The snapshot changed while star smoothing lengths were computed; retry.".into())
+    }
+}
+
+/// Async wrapper for handlers that read star smoothing lengths. Returns the snapshot to use:
+/// `loaded` itself unless it is the active snapshot and had to be filled.
+pub async fn ensure(
+    state: &AppState,
+    loaded: Arc<LoadedSnapshot>,
+) -> Result<Arc<LoadedSnapshot>, Box<Response>> {
+    if !state.star_hsml.armed.load(Ordering::Acquire) {
+        return Ok(loaded);
+    }
+    let active = state
+        .loaded
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|l| Arc::ptr_eq(&l, &loaded));
+    if !active {
+        // Catalog-object and demo snapshots are never deferred.
+        return Ok(loaded);
+    }
+    let version = loaded.version;
+    // Drop our reference so the fill can write in place.
+    drop(loaded);
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || ensure_blocking(&st)).await;
+    let err = |code: StatusCode, msg: String| {
+        Box::new((code, Json(serde_json::json!({ "error": msg }))).into_response())
+    };
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Star smoothing lengths failed: {msg}"),
+            ))
+        }
+        Err(e) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Star smoothing-length worker failed: {e}"),
+            ))
+        }
+    }
+    match state.loaded.read().ok().and_then(|g| g.clone()) {
+        Some(cur) if cur.version == version => Ok(cur),
+        _ => Err(err(
+            StatusCode::CONFLICT,
+            "Another snapshot was opened; retry.".to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    const N_STARS: usize = 600; // >= 17, so the bridge takes the scipy cKDTree branch
+
+    /// Synthetic TNG cutout with stars and no `StellarHsml`, or `None` (skip) without h5py.
+    fn fixture(dir: &Path) -> Option<PathBuf> {
+        let out = dir.join("cutout_stars.hdf5");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests/hdf5_fixture.py");
+        let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+        let o = std::process::Command::new(&python)
+            .arg(&script)
+            .arg(&out)
+            .arg("tng")
+            .arg(N_STARS.to_string())
+            .output();
+        match o {
+            Ok(o) if o.status.success() => Some(out),
+            other => {
+                assert!(
+                    std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                    "CGS_REQUIRE_H5 is set but the HDF5 fixture could not be written: {other:?}"
+                );
+                eprintln!("skipping deferred star hsml test (needs {python} with numpy + h5py)");
+                None
+            }
+        }
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut b = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        (
+            status,
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    fn hsml_bits(state: &AppState) -> Vec<u32> {
+        let l = state.loaded.read().unwrap().clone().unwrap();
+        l.snapshot
+            .stars
+            .as_ref()
+            .unwrap()
+            .hsml_kpc
+            .iter()
+            .map(|h| h.to_bits())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn gas_work_never_fills_and_star_render_matches_eager_open() {
+        let dir = std::env::temp_dir().join(format!("cgs-star-hsml-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(path) = fixture(&dir) else { return };
+
+        let state = AppState::new("ui/dist", dir.join("cache"));
+        let app = crate::build_router(state.clone());
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/api/simulation/open",
+            Some(serde_json::json!({ "path": path.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(state.star_hsml.fills(), 0);
+        assert!(hsml_bits(&state)
+            .iter()
+            .all(|&b| b == DEFERRED_STAR_HSML_PLACEHOLDER_KPC.to_bits()));
+
+        // Gas-only work does not run the stellar kNN.
+        let (st, _) = call(&app, "GET", "/api/local-viz/gas/L0/nH.u8.gz?n=32", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(
+            &app,
+            "GET",
+            "/api/volume/multilevel?field=nH&resolution=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/maps/panel-grid",
+            Some(serde_json::json!({ "panels": ["nH"], "resolution": 32 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.star_hsml.fills(), 0);
+
+        // The first star render fills once; later ones reuse it.
+        let (st, stars_deferred) = call(
+            &app,
+            "GET",
+            "/api/local-viz/stars/S0/gri.rgba.gz?n=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.star_hsml.fills(), 1);
+        let (st, _) = call(
+            &app,
+            "GET",
+            "/api/volume/multilevel?field=stars_gri&resolution=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.star_hsml.fills(), 1);
+
+        // Eager baseline: same bridge, kNN at load time.
+        let (eager, _) = cgs_core::load_hdf5_subvolume(&path, &Default::default()).unwrap();
+        let eager_bits: Vec<u32> = eager
+            .stars
+            .as_ref()
+            .unwrap()
+            .hsml_kpc
+            .iter()
+            .map(|h| h.to_bits())
+            .collect();
+        assert_eq!(hsml_bits(&state), eager_bits);
+        assert_eq!(eager_bits.len(), N_STARS);
+
+        let eager_state = AppState::new("ui/dist", dir.join("cache-eager"));
+        eager_state.load_snapshot_blocking(eager, path.to_string_lossy().into_owned());
+        let eager_app = crate::build_router(eager_state);
+        let (st, stars_eager) = call(
+            &eager_app,
+            "GET",
+            "/api/local-viz/stars/S0/gri.rgba.gz?n=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            stars_deferred, stars_eager,
+            "star cube differs from the eager open"
+        );
+
+        // Opening another snapshot drops the pending entry and its coordinates file.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/simulation/open",
+            Some(serde_json::json!({ "path": path.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let npy = state
+            .star_hsml
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.coords.path().to_path_buf());
+        let npy = npy.expect("re-open defers again");
+        assert!(npy.is_file());
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/simulation/open",
+            Some(serde_json::json!({ "path": "demo-cgm" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!npy.exists());
+        assert_eq!(state.star_hsml.fills(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

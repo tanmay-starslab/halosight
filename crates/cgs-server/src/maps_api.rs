@@ -349,6 +349,17 @@ pub async fn maps_panel_grid_handler(
         }
     }
 
+    let loaded = if parsed_panels
+        .iter()
+        .any(|p| matches!(p, PanelKind::StarsGri { .. }))
+    {
+        match crate::star_hsml::ensure(&state, loaded).await {
+            Ok(l) => l,
+            Err(resp) => return *resp,
+        }
+    } else {
+        loaded
+    };
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);

@@ -1426,9 +1426,11 @@ pub fn compute_deferred_star_hsml(
     }
     Ok(output
         .stdout
-        .chunks_exact(4)
-        .map(|b| {
-            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| {
+            let v = f32::from_le_bytes(b);
             // Same rule as `sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)` in `read_cgs1`.
             if v.is_finite() && v > 0.0 {
                 v

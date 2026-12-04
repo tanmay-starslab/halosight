@@ -97,6 +97,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
+pub mod star_hsml;
 pub mod starforge_api;
 pub mod stellar_evo_api;
 pub mod stellar_wind_api;
@@ -408,6 +409,8 @@ pub struct CachedVoronoiIndex {
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
+    /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
+    pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
@@ -533,6 +536,7 @@ impl AppState {
         Self {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
+            star_hsml: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),

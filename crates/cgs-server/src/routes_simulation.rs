@@ -16,8 +16,8 @@ use cgs_core::{
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
         multifile::{
-            apply_eeos_unless_grid_code, bridge_header_cosmology, load_hdf5_subvolume,
-            load_multifile_subvolume,
+            apply_eeos_unless_grid_code, bridge_header_cosmology,
+            load_hdf5_subvolume_deferring_star_hsml, load_multifile_subvolume,
             resolve_snapshot_shards, FileFormat, StreamingLoadStats, SubvolumeFilter,
         },
         schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
@@ -764,9 +764,12 @@ fn load_hdf5_via_bridge_generalized(
     subvolume: &SubvolumeFilter,
     bbox: Option<[f64; 6]>,
     shards_total: usize,
+    star_coords_npy: &std::path::Path,
 ) -> Result<(GasSnapshot, StreamingLoadStats), String> {
     if bbox.is_none() {
-        return load_hdf5_subvolume(path, subvolume).map_err(|e| e.to_string());
+        return load_hdf5_subvolume_deferring_star_hsml(path, subvolume, star_coords_npy)
+            .map(|(snap, stats, _)| (snap, stats))
+            .map_err(|e| e.to_string());
     }
 
     let t0 = Instant::now();
@@ -789,6 +792,7 @@ fn load_hdf5_via_bridge_generalized(
         cmd.arg("--bbox")
             .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
+    cmd.arg("--defer-star-hsml").arg(star_coords_npy);
     cmd.arg("--").arg(path);
     let output = run_command_bounded_with_timeout(
         cmd,
@@ -1275,6 +1279,7 @@ fn open_simulation_blocking(
                     .to_string(),
             );
         }
+        state.star_hsml.set(None);
         let base = state.load_snapshot_blocking(final_snap, clean);
         return Ok(SimulationOpenResponse {
             status: base.status,
@@ -1305,6 +1310,7 @@ fn open_simulation_blocking(
         return Err(reason);
     }
     let shard_count = shard_set.shards.len();
+    let mut deferred_star_hsml = None;
 
     let (snap, format_label, fits_dims, streaming_stats) = match shard_set.format {
         FileFormat::Fits => {
@@ -1334,13 +1340,16 @@ fn open_simulation_blocking(
             (snap, "fits".to_string(), Some(dims), Some(stats))
         }
         FileFormat::Hdf5 | FileFormat::AmrYt => {
+            let coords = crate::star_hsml::StarCoordsFile::new();
             let (snap, stats) = load_hdf5_via_bridge_generalized(
                 &path,
                 shard_set.display_name.clone(),
                 &filter,
                 bbox,
                 shard_count,
+                coords.path(),
             )?;
+            deferred_star_hsml = crate::star_hsml::Pending::for_snapshot(coords, &snap);
             let fmt = if shard_set.format == FileFormat::AmrYt {
                 "amr-yt".to_string()
             } else if shard_set.is_multifile {
@@ -1378,6 +1387,7 @@ fn open_simulation_blocking(
         );
     }
 
+    state.star_hsml.set(deferred_star_hsml);
     let base = state.load_snapshot_blocking(snap, clean);
     Ok(SimulationOpenResponse {
         status: base.status,
@@ -1849,6 +1859,7 @@ pub(crate) async fn simulation_recenter_handler(
     let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
     let res = tokio::task::spawn_blocking(move || {
         let expected_version = loaded.version;
+        let star_ptr = crate::star_hsml::loaded_star_ptr(&loaded);
         let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
         // Drop our local Arc clone BEFORE recentering so `recenter_loaded_snapshot_if_version`
         // sees `Arc::strong_count == 1` when no concurrent reader is active and mutates in-place
@@ -1858,6 +1869,7 @@ pub(crate) async fn simulation_recenter_handler(
         let (meta, _) = state
             .recenter_loaded_snapshot_if_version(expected_version, &frame)
             .ok_or(StatusCode::CONFLICT)?;
+        state.star_hsml.rebind_after_recenter(&state, star_ptr);
         Ok(RecenterResponse { frame, meta })
     })
     .await;
