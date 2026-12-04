@@ -514,14 +514,34 @@ impl GasSnapshot {
     /// The snapshot's own `x_HI` for cell `i` (e.g. `NeutralHydrogenAbundance`) when the loader
     /// filled it, i.e. finite and `> 0`; `None` means H I comes from the CLOUDY table.
     /// Synthetic demo snapshots return `None`: their `x_hi` is a placeholder step function, not
-    /// simulation output.
+    /// simulation output. Star-forming (eEOS) cells also return `None`: TNG computes
+    /// `NeutralHydrogenAbundance` there at the effective eEOS temperature ("use with caution for
+    /// star-forming gas", TNG data specifications), so they keep the cold-phase CLOUDY value
+    /// that [`Self::apply_eeos_cold_phase`] sets up (#1517).
     #[inline]
     pub fn snapshot_x_hi(&self, i: usize) -> Option<f64> {
-        if self.meta.format == SimFormat::Synthetic {
+        if self.meta.format == SimFormat::Synthetic || self.is_eeos_star_forming(i) {
             return None;
         }
         let x = self.x_hi.get(i).copied()? as f64;
         (x.is_finite() && x > 0.0).then(|| x.min(1.0))
+    }
+
+    /// Star-forming cell under the Springel & Hernquist (2003) eEOS: with per-cell SFR,
+    /// `SFR > 0` and `n_H >=` the format's floor; without it, `n_H >= 0.10 cm^-3`. Always `false`
+    /// for formats without an eEOS (grid/AMR).
+    #[inline]
+    pub fn is_eeos_star_forming(&self, i: usize) -> bool {
+        if !self.meta.format.uses_eeos() {
+            return false;
+        }
+        let Some(&nh) = self.nh_cm3.get(i) else { return false };
+        if self.has_sfr() {
+            let nh_floor = self.meta.format.eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+            self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
+        } else {
+            nh >= EEOS_NH_THRESHOLD_CM3
+        }
     }
 
     /// Replace `dens[HI]` of cell `i` with `n_H x_HI` when the snapshot carries `x_HI`, so rays,
@@ -630,20 +650,9 @@ impl GasSnapshot {
             self.meta.eeos_cold_fraction = 0.0;
             return 0;
         }
-        let has_sfr = self.has_sfr();
         let mut count = 0usize;
         for i in 0..self.len() {
-            let nh = self.nh_cm3[i];
-            let star_forming = if has_sfr {
-                let nh_floor = self
-                    .meta
-                    .format
-                    .eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
-                self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
-            } else {
-                nh >= EEOS_NH_THRESHOLD_CM3
-            };
-            if star_forming {
+            if self.is_eeos_star_forming(i) {
                 if self.temp_k[i] > EEOS_TCOLD_K {
                     self.temp_k[i] = EEOS_TCOLD_K;
                 }

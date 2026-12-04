@@ -2837,6 +2837,7 @@ mod ionization_model_tests {
         let mut snap = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
         snap.meta.format = cgs_core::SimFormat::NumpyNpz;
         snap.x_hi = vec![0.25; snap.len()];
+        snap.sfr_msun_yr = vec![0.0; snap.len()]; // no star-forming (cold-phase table) cells
         let index = SpatialIndex::build(&snap);
         let c = snap.effective_center_kpc();
         let spec = RaySpec {

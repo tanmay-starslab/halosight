@@ -19,6 +19,8 @@ fn snapshot(x_hi: f32) -> GasSnapshot {
     let mut snap = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
     snap.meta.format = SimFormat::NumpyNpz;
     snap.x_hi = vec![x_hi; snap.len()];
+    // no star-forming cells: those keep the cold-phase table H I (tested below)
+    snap.sfr_msun_yr = vec![0.0; snap.len()];
     snap
 }
 
@@ -135,4 +137,31 @@ fn synthetic_placeholder_x_hi_is_not_snapshot_output() {
     assert!(snap.x_hi.iter().any(|&x| x > 0.0));
     assert_eq!(snap.hi_source(), HI_SOURCE_CLOUDY);
     assert_eq!(snap.snapshot_x_hi(0), None);
+}
+
+#[test]
+fn star_forming_cells_keep_the_cold_phase_table_hi() {
+    // TNG's NeutralHydrogenAbundance in eEOS cells uses the effective temperature (#1517), so
+    // star-forming cells take H I from the CLOUDY table at the reconstructed cold-phase T.
+    let mut snap = snapshot(0.3);
+    let c = ray(&snap).samples[0].cell_index;
+    snap.sfr_msun_yr[c] = 1.0;
+    snap.nh_cm3[c] = snap.nh_cm3[c].max(1.0);
+    assert_eq!(snap.apply_eeos_cold_phase(), 1);
+    assert!(snap.is_eeos_star_forming(c));
+    assert_eq!(snap.snapshot_x_hi(c), None);
+    assert_eq!(snap.hi_source(), HI_SOURCE_SNAPSHOT);
+
+    let z = snap.meta.redshift;
+    let lut = FixedRedshiftCloudyLut::new(z, IonizationModel::Cloudy17Fg11, &[IonId::HI]);
+    let (nh, t, zm) = (snap.nh_cm3[c] as f64, snap.temp_k[c] as f64, snap.metallicity_zsun[c] as f64);
+    let want = lut.ion_number_density(IonId::HI, nh, t, zm);
+    assert!(want > 0.5 * nh * 0.3, "cold-phase table H I {want} should be near neutral");
+    let map = evaluate_cell_linear_snapshot_with_lut(VolumeField::Ion(IonId::HI), &snap, c, z, Some(&lut));
+    assert!(rel(map, want) < 1e-9, "map {map} vs table {want}");
+    let s = ray(&snap).samples.into_iter().find(|s| s.cell_index == c).unwrap();
+    assert!(rel(s.ion_densities[HI], want) < 1e-6, "ray {} vs table {want}", s.ion_densities[HI]);
+    // the other cells still follow the snapshot
+    let other = ray(&snap).samples.into_iter().find(|s| s.cell_index != c).unwrap();
+    assert!(rel(other.ion_densities[HI], other.nh_cm3.max(1e-12) * f64::from(0.3_f32)) < 1e-12);
 }
