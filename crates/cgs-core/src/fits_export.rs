@@ -376,8 +376,9 @@ fn format_fits_f64(val: f64) -> String {
     // Shortest round-trip forms first, so WCS values keep full f64 precision
     // (a fixed 6 decimals turned CDELT = 5.4128e-4 deg into 0.000541).
     let plain = format!("{v}");
-    if plain.len() <= 18 {
-        return if plain.contains('.') { plain } else { format!("{plain}.0") };
+    let plain = if plain.contains('.') { plain } else { format!("{plain}.0") };
+    if plain.len() <= 20 {
+        return plain;
     }
     let exp = format!("{v:E}");
     if exp.len() <= 20 {
