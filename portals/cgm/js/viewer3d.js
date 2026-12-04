@@ -1773,7 +1773,7 @@ void main() {
     progMsg = () => { if (tok !== loadTok || (species === k && hasRealTex(k1))) { progMsg = null; return; } const p = PROG.get(k1);
       if (p) {
         const frac = p.total > 0 ? Math.min(0.95, p.got / p.total) : 0.25;
-        updateLodHud(LOD_STAGE_INSTANT_PRIOR, {progress: frac, fieldLabel: lab(k), field: k});
+        if (seededPrior) updateLodHud(LOD_STAGE_INSTANT_PRIOR, {progress: frac, fieldLabel: lab(k), field: k});   // no placeholder: the HUD keeps the field still shown
         say(`loading ${lab(k)} (${L1st}), ${mb(p.got)} of ${mb(p.total)}…`, false, false, "", true);
       } else if (hasRealTex(k1) || PEND.has(k1)) say(`preparing ${lab(k)}…`, false, false, "", true); };
     const finishUpgrade = (async () => {
@@ -1803,9 +1803,9 @@ void main() {
           species = realOf(prevSpecies) ? prevSpecies : null;
           if (lodHudState?.stage === LOD_STAGE_INSTANT_PRIOR) hideLodHud();
           bindAll(); syncTfInputs(); applyTf();   // range, colour map and legend follow the field shown again
-        }
+        } else bindAll();   // a dropped placeholder weight or star cube must not stay bound in its slot
         wanted = species; markSpecies(species || null);
-        if (fakeShown && species) ensure().catch(() => {});   // re-plan the field still shown, so the HUD reports its levels, not the failed ones
+        if (species) ensure().catch(() => {});   // re-plan the field still shown, so the HUD and queue follow its levels, not the failed ones
         if (x instanceof HostError) hostMessage(x);
         else say(`Could not load ${lab(k)}: ${String(x.message).replace(/\.?$/, ".")}` + (species ? ` Still showing ${lab(species)}.` : ""), true);
         return false;

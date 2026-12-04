@@ -276,7 +276,11 @@ describe('progressive LOD: viewer3d wiring', () => {
     assert.ok(src.includes('bindAll(); syncTfInputs(); applyTf();'));
     // only a placeholder-backed field is reverted; a failure while a real field is shown leaves it alone
     assert.ok(src.includes('if (fakeShown) {'));
-    assert.ok(src.includes('if (fakeShown && species) ensure().catch(() => {});'));
+    assert.ok(src.includes('} else bindAll();'));
+    // whatever field survives a failure is re-planned, so the queue stops fetching the failed field's levels
+    assert.ok(src.includes('if (species) ensure().catch(() => {});'));
+    // without a placeholder (velocity, emission) the HUD never shows the placeholder text over the real field still shown
+    assert.ok(src.includes('if (seededPrior) updateLodHud(LOD_STAGE_INSTANT_PRIOR'));
     assert.ok(src.includes('function hideLodHud()'));
   });
 

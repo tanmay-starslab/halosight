@@ -23,6 +23,7 @@ declare -A SOURCES=(
 HALOSIGHT_KEEP=(
   "shared/js/progressive_lod.js"
   "cgm/js/viewer3d.js"
+  "cgm/js/vizload.js"
 )
 
 DEDUP_ONLY=0
