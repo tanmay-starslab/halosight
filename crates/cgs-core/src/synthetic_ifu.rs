@@ -1489,9 +1489,154 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     })
 }
 
+/// Synthesize a cube and encode it as a FITS 4.0 primary HDU (`BITPIX = -32`) with a
+/// celestial + spectral WCS (`RA---TAN`, `DEC--TAN`, `WAVE` in Angstrom).
+///
+/// The tangent point is placed at `(RA, Dec) = (0, 0)` because the synthetic source has no sky
+/// position; offsets from the cube centre are exact. `CDELT1 < 0` follows the east-left convention.
+pub fn synthesize_ifu_fits(req: &SyntheticIfuRequest) -> Result<(SyntheticIfuResult, Vec<u8>), String> {
+    let mut req = req.clone();
+    req.include_cube = true;
+    let res = synthesize_ifu_cube(&req)?;
+    let cube = res
+        .cube_flux
+        .as_ref()
+        .ok_or_else(|| "synthetic IFU cube was not returned".to_string())?;
+    let (nx, ny, nw) = (res.nx, res.ny, res.n_wave);
+    // Synthesizer order is (iy * nx + ix) * nw + iw; FITS wants x fastest: ix + nx * (iy + ny * iw).
+    let mut data = vec![0.0_f32; nx * ny * nw];
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let src = (iy * nx + ix) * nw;
+            for iw in 0..nw {
+                data[ix + nx * (iy + ny * iw)] = cube[src + iw] as f32;
+            }
+        }
+    }
+    let inst = &res.instrument;
+    let spaxel_deg = (res.x_arcsec.get(1).copied().unwrap_or(0.0)
+        - res.x_arcsec.first().copied().unwrap_or(0.0))
+        / 3600.0;
+    let meta = crate::fits_export::FitsWcsMetadata {
+        object: format!("{} {}", inst.display_name, res.primary_line_name),
+        bunit: "1e-18 erg / (Angstrom arcsec2 cm2 s)".to_string(),
+        // MUSE cubes are delivered in air wavelengths and the MUSE preset uses the air H-alpha
+        // value (6562.801 A), so its axis is AWAV; the other presets are labelled vacuum (WAVE).
+        ctype: [
+            "RA---TAN".to_string(),
+            "DEC--TAN".to_string(),
+            if inst.id == SyntheticIfuInstrument::MuseWfm.as_str() { "AWAV" } else { "WAVE" }.to_string(),
+        ],
+        crpix: [0.5 * (nx as f64 + 1.0), 0.5 * (ny as f64 + 1.0), 1.0],
+        crval: [0.0, 0.0, res.wavelength_a[0]],
+        cdelt: [-spaxel_deg, spaxel_deg, res.diagnostics.d_lambda_a],
+        cunit: ["deg".to_string(), "deg".to_string(), "Angstrom".to_string()],
+        redshift: Some(res.redshift),
+        layer: Some(res.primary_line_name.clone()),
+        comments: vec![
+            format!(
+                "Instrument {}: R = {}, spaxel = {} arcsec, PSF FWHM = {} arcsec",
+                inst.display_name, inst.resolving_power, inst.spaxel_arcsec, inst.psf_fwhm_arcsec
+            ),
+            format!(
+                "Line {}: rest wavelength {} A as tabulated in the preset; observed = rest * (1 + z)",
+                res.primary_line_name, res.primary_rest_wavelength_a
+            ),
+            format!("Instrument reference: {}", inst.reference),
+            "Sky position is arbitrary: tangent point set to RA = Dec = 0 deg".to_string(),
+        ],
+        history: vec![format!(
+            "HaloSight synthetic IFU: exposure {} s, noise {}, seed {}",
+            req.exposure_time_s, req.include_noise, req.seed
+        )],
+        ..Default::default()
+    };
+    let bytes = crate::fits_export::write_fits_3d(&data, nx, ny, nw, &meta)?;
+    Ok((res, bytes))
+}
+
+/// Synthesize a cube and wrap it as an [`IfuCube`] for the interactive IFU viewer.
+///
+/// The cube goes through the same FITS bytes that [`synthesize_ifu_fits`] exports, so the viewer
+/// shows exactly what the user downloads. The velocity axis is taken from the synthesizer
+/// (zero at the redshifted primary line) rather than the mid-channel fallback.
+pub fn synthesize_ifu_viewer_cube(req: &SyntheticIfuRequest) -> Result<crate::io::IfuCube, String> {
+    let (res, bytes) = synthesize_ifu_fits(req)?;
+    let parsed = crate::io::fits_loader::parse_fits_cube_from_bytes(&bytes)
+        .map_err(|e| format!("synthetic IFU FITS round trip failed: {e}"))?;
+    let mut cube = crate::io::IfuCube::from_fits_cube(
+        parsed,
+        format!("{} {}", res.instrument.display_name, res.primary_line_name),
+        format!("synthetic:{}", res.instrument.id),
+    );
+    cube.cube.telescope = res.instrument.display_name.clone();
+    cube.spectral_axis.velocity_kms = res.velocity_kms.clone();
+    if res.velocity_kms.len() > 1 {
+        cube.spectral_axis.dv_kms = (res.velocity_kms[1] - res.velocity_kms[0]).abs();
+    }
+    cube.spectral_axis.rest_wav_a = Some(res.primary_rest_wavelength_a);
+    cube.redshift = Some(res.redshift);
+    Ok(cube)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_ifu_fits_has_wcs_and_x_fastest_voxels() {
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::KcwiBlueMedium,
+            nx: 12,
+            ny: 8,
+            n_wave: 32,
+            include_noise: false,
+            ..Default::default()
+        };
+        let (res, bytes) = synthesize_ifu_fits(&req).expect("FITS export");
+        assert_eq!(bytes.len() % crate::fits_export::FITS_BLOCK_BYTES, 0);
+        let (hdr, pix) = crate::fits_export::read_fits_f32_pixels(&bytes).expect("parse");
+        assert_eq!(hdr.axes, vec![12, 8, 32]);
+        assert_eq!(hdr.ctype, vec!["RA---TAN", "DEC--TAN", "WAVE"]);
+        assert_eq!(hdr.cunit, vec!["deg", "deg", "Angstrom"]);
+        assert!((hdr.crval[2] - res.wavelength_a[0]).abs() < 1e-6 * res.wavelength_a[0]);
+        assert!((hdr.cdelt[2] - res.diagnostics.d_lambda_a).abs() < 1e-9 * res.wavelength_a[0]);
+        assert!((hdr.cdelt[1] - res.instrument.spaxel_arcsec / 3600.0).abs() < 1e-12);
+        assert!((hdr.cdelt[0] + res.instrument.spaxel_arcsec / 3600.0).abs() < 1e-12);
+        assert_eq!(hdr.redshift, Some(res.redshift));
+        let cube = res.cube_flux.as_ref().expect("cube");
+        let (ix, iy, iw) = (7, 3, 17);
+        let want = cube[(iy * 12 + ix) * 32 + iw] as f32;
+        assert_eq!(pix[ix + 12 * (iy + 8 * iw)], want);
+        assert!(want > 0.0);
+        // MUSE uses air wavelengths.
+        let muse = SyntheticIfuRequest { include_noise: false, ..Default::default() };
+        let (_, mb) = synthesize_ifu_fits(&muse).expect("MUSE FITS");
+        let (mh, _) = crate::fits_export::read_fits_f32_pixels(&mb).expect("parse MUSE");
+        assert_eq!(mh.ctype[2], "AWAV");
+    }
+
+    #[test]
+    fn synthetic_ifu_viewer_cube_velocity_zero_is_the_redshifted_line() {
+        // Even n_wave: the mid-channel fallback would sit half a channel off the line centre.
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::KcwiBlueMedium,
+            nx: 13,
+            ny: 13,
+            n_wave: 64,
+            include_noise: false,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("synth");
+        let cube = synthesize_ifu_viewer_cube(&req).expect("viewer cube");
+        assert_eq!(cube.spectral_axis.velocity_kms, res.velocity_kms);
+        assert_eq!(cube.redshift, Some(req.redshift));
+        assert_eq!(cube.metadata().telescope, res.instrument.display_name);
+        let m = cube.compute_moments(0, 63, 0.0, None);
+        let m1 = m.m1[6 * 13 + 6].expect("centre spaxel has signal");
+        let half_channel = 0.5 * (res.velocity_kms[1] - res.velocity_kms[0]);
+        assert!(m1.abs() < 0.1 * half_channel as f32, "centre moment-1 {m1} km/s");
+    }
 
     #[test]
     fn instrument_presets_have_literature_accurate_parameters() {
@@ -1522,6 +1667,14 @@ mod tests {
         assert!((xrism.resolving_power - 1340.0).abs() < 1e-6);
         assert!((xrism.spaxel_arcsec - 30.0).abs() < 1e-6);
         assert!((xrism.read_noise_e - 0.0).abs() < 1e-12);
+
+        // Pin the remaining PSF / field / LSF values so any change is deliberate.
+        let pins = [(&muse, 0.65, 60.0), (&kcwi, 0.80, 16.5), (&jwst, 0.12, 3.0), (&xrism, 78.0, 180.0)];
+        for (m, psf, fov) in pins {
+            assert!((m.psf_fwhm_arcsec - psf).abs() < 1e-9, "{} PSF", m.id);
+            assert!((m.fov_arcsec - fov).abs() < 1e-9, "{} FoV", m.id);
+            assert!((m.lsf_fwhm_kms - C_KMS / m.resolving_power).abs() < 1e-9, "{} LSF", m.id);
+        }
     }
 
     #[test]
