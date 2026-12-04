@@ -222,7 +222,7 @@ def _stars(n, seed=1):
     return np.random.default_rng(seed).normal(scale=5.0, size=(n, 3))
 
 
-@pytest.mark.parametrize("n", [5, 17, 600])
+@pytest.mark.parametrize("n", [5, 17, 600, 3000])  # 3000 > 2048 exercises the multi-block loop
 def test_numpy_knn_matches_scipy(n):
     spatial = pytest.importorskip("scipy.spatial")
     c = _stars(n)
