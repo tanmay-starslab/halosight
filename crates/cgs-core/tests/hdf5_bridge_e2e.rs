@@ -22,6 +22,9 @@ const UNIT_LENGTH_CM: f64 = 3.085_678e21;
 // Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
 const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
 const UNIT_VEL_CMS: f64 = 2.0e5;
+// The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
+const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
+const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
 const A: f64 = 0.5; // Redshift = 1
 const H: f64 = 0.7;
 
@@ -82,6 +85,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
     let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let gizmo_metals = flavor == "fire" || flavor == "simba";
+    let (unit_mass_g, unit_vel_cms) = if flavor == "simba" {
+        (GIZMO_UNIT_MASS_G, GIZMO_UNIT_VEL_CMS)
+    } else {
+        (UNIT_MASS_G, UNIT_VEL_CMS)
+    };
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;
@@ -100,12 +109,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         );
 
         let z_frac = 0.0127 * (1.0 + fi) / 64.0;
-        let x_h = if flavor == "fire" {
+        let x_h = if gizmo_metals {
             1.0 - z_frac - FIRE_HELIUM
         } else {
             X_H_DEFAULT
         };
-        let rho_cgs = 5e-7 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let rho_cgs = 5e-7 * (1.0 + fi) * unit_mass_g / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
         let nh = rho_cgs * x_h / M_P;
         assert!(
             rel(snap.nh_cm3[i], nh) < 1e-5,
@@ -115,7 +124,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
         let xe = 1.0 + 0.01 * fi;
         let mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * xe);
-        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * UNIT_VEL_CMS.powi(2) * mu * M_P / K_B;
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * unit_vel_cms.powi(2) * mu * M_P / K_B;
         assert!(
             rel(snap.temp_k[i], temp) < 1e-5,
             "{flavor} cell {i}: T={} want {temp}",
@@ -135,8 +144,16 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             snap.ne_cm3[i]
         );
 
-        if flavor == "fire" {
-            // SmoothingLength = 5 ckpc/h.
+        if flavor == "simba" {
+            // x_HI from NeutralHydrogenAbundance (GrackleHI = 0.5 must not be used); dust from
+            // Dust_Masses = 1e-7 code mass, with the bridge's 1 Msun = 1.98847e33 g.
+            assert!(rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6, "simba cell {i}: x_HI");
+            let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
+            assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
+        }
+
+        if gizmo_metals {
+            // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
                 "{flavor} cell {i}: hsml={}",
@@ -154,6 +171,11 @@ fn hdf5_bridge_tng_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_fire_cutout_units_end_to_end() {
     check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
+}
+
+#[test]
+fn hdf5_bridge_simba_cutout_units_end_to_end() {
+    check_flavor("simba", |f| matches!(f, SimFormat::Simba));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
