@@ -1186,6 +1186,11 @@ async fn get_or_compute_cached_level(
     level_idx: usize,
     stretch: StretchMode,
 ) -> Result<(Arc<CachedLocalVizLevel>, &'static str), Box<Response>> {
+    let loaded = if field == VolumeField::StarsGri {
+        crate::star_hsml::ensure(state, loaded).await?
+    } else {
+        loaded
+    };
     let cache_field_key = if stretch == StretchMode::Manifest {
         canonical_key.clone()
     } else {
