@@ -1865,7 +1865,10 @@ mod tests {
         open_ok(&[]);
         assert_eq!(runs.get(), 3, "mtime change must miss");
 
+        // Resize but keep the mtime, so only the size differs.
+        let mtime = fs::metadata(&src).unwrap().modified().unwrap();
         write_dummy(&src, 129);
+        fs::File::options().write(true).open(&src).unwrap().set_modified(mtime).unwrap();
         open_ok(&[]);
         assert_eq!(runs.get(), 4, "size change must miss");
 
