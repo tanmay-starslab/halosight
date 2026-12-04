@@ -46,7 +46,6 @@ const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 16);
 const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 16);
 const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 16);
-const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 16, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
 const renderHexLocalSvg = () => renderShellGlassIcon('object-local-hdf5', 16, 'obj-local-icon');
@@ -78,7 +77,6 @@ function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
 const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 24);
 const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 24);
 const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 24);
-const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 24);
 const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 24);
 const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('rail-shortcuts', 24);
 const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 22);
@@ -320,19 +318,6 @@ export class ScaleRail {
             data-tip-placement="right"
           >
             ${ACTIVITY_LAYERS_SVG}
-          </button>
-          <button
-            type="button"
-            class="rail-activity-btn"
-            data-activity="labs"
-            aria-label="Labs and Toolkits"
-            aria-pressed="false"
-            data-tip-title="Labs and Toolkits"
-            data-tip="Open the Labs Hub and the astrophysics analysis toolkits."
-            data-tip-shortcut="⌘⇧L"
-            data-tip-placement="right"
-          >
-            ${ACTIVITY_LABS_SVG}
           </button>
           <button
             type="button"
@@ -824,13 +809,6 @@ export class ScaleRail {
           store.updateLayers({ sightline: !st.layers.sightline });
         }
         break;
-      case 'labs':
-        if (this.opts.onSelectWorkspace) {
-          this.opts.onSelectWorkspace('studio');
-        } else {
-          this.opts.onOpenLabsHub?.();
-        }
-        break;
       case 'favorites': {
         if (st.railCollapsed) {
           store.patch({ railCollapsed: false });
@@ -941,21 +919,6 @@ export class ScaleRail {
   private renderShortcuts(): void {
     const pinnedEntries = shortcutsStore.getEntries();
     const frag = document.createDocumentFragment();
-
-    const allLabsBtn = document.createElement('button');
-    allLabsBtn.type = 'button';
-    allLabsBtn.className = 'rail-shortcut-btn rail-shortcut-primary';
-    allLabsBtn.dataset.shortcut = 'labs-hub';
-    allLabsBtn.dataset.tipTitle = 'All Labs';
-    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_COUNT} tools).`;
-    allLabsBtn.dataset.tipShortcut = '⌘⇧L';
-    allLabsBtn.dataset.tipPlacement = 'right';
-    allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
-    allLabsBtn.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      this.opts.onOpenLabsHub?.();
-    });
-    frag.appendChild(allLabsBtn);
 
     const getToolkitGlassIcon = this.lazyToolkitIconsMod?.getToolkitGlassIcon;
     const hasToolkitGlassIcon = this.lazyToolkitIconsMod?.hasToolkitGlassIcon;

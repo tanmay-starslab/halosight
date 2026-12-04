@@ -101,7 +101,7 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.match(scaleRailSrc, /class="rail-activity-top"/);
     assert.match(scaleRailSrc, /class="rail-activity-bottom"/);
 
-    for (const activity of ['explore', 'render3d', 'layers', 'labs', 'favorites', 'shortcuts']) {
+    for (const activity of ['explore', 'render3d', 'layers', 'favorites', 'shortcuts']) {
       assert.ok(
         scaleRailSrc.includes(`data-activity="${activity}"`),
         `Missing top activity button "${activity}" in ScaleRail.ts`,
@@ -142,9 +142,10 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     // 3D View (cgm)
     assert.match(statusBarSrc, /if \(ws === 'cgm'\)/);
     assert.match(statusBarSrc, /data-slot="gpu-fps"/);
-    assert.match(statusBarSrc, /data-sb-cmd="toggle-orbit"/);
+    // Orbit and Snapshot live on the 3D stage (orbit pill, Save menu); the status bar does not copy them
+    assert.doesNotMatch(statusBarSrc, /data-sb-cmd="toggle-orbit"/);
     assert.match(statusBarSrc, /data-sb-cmd="toggle-virial"/);
-    assert.match(statusBarSrc, /data-sb-cmd="save-snapshot"/);
+    assert.doesNotMatch(statusBarSrc, /data-sb-cmd="save-snapshot"/);
 
     // 2D Maps (fits)
     assert.match(statusBarSrc, /if \(ws === 'fits'\)/);
@@ -169,8 +170,8 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.match(statusBarSrc, /data-sb-cmd="open-palette"/);
     assert.match(statusBarSrc, /data-sb-cmd="open-macro-recorder"/);
 
-    // Sound toggle & Activity drawer
-    assert.match(statusBarSrc, /data-action="toggle-tactile-sound"/);
+    // Sound lives in the activity bar only; Activity drawer stays in the status bar
+    assert.doesNotMatch(statusBarSrc, /data-action="toggle-tactile-sound"/);
     assert.match(statusBarSrc, /data-action="toggle-bg-activity"/);
 
     // Zero native title attributes & zero dot separators

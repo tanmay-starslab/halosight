@@ -219,6 +219,10 @@
     font-variant-numeric: tabular-nums;
     z-index: 8;
   }
+  /* One loading indicator: the LOD pill owns progress; the progress sentence moves into its tooltip */
+  html.cgs-lod-live #v3d-stage .v3d-msg[data-prog="1"] {
+    display: none !important;
+  }
   /* Embedded Studio mode suppresses iframe .v3d-lod-hud so strictly ONE LOD indicator (.cgs-lod-hud) is shown */
   html.cgs-embedded-studio #v3d-stage .v3d-lod-hud,
   [data-ui-mode="explorer"] #v3d-stage .v3d-lod-hud {
@@ -2523,13 +2527,6 @@
       </svg>
       <span>Sightlines Overlay</span>
     </button>
-    <button type="button" class="v3d-pill-btn" id="pill-autorotate-toggle" aria-pressed="false" aria-label="Toggle Auto-Rotate Orbit (O)" data-tip-title="Auto-Rotate Orbit" data-tip="Start or pause smooth 3D camera orbit around the volume." data-tip-shortcut="O" data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7"/>
-        <path d="M13.4 2.6v2.8h-2.8"/>
-      </svg>
-      <span>Auto-Rotate</span>
-    </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
     <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" data-tip-title="Pick Ray / Re-center Camera" data-tip="Click to re-center 3D camera, or Shift+Click anywhere on the volume to aim a new sightline ray." data-tip-physics="Shift+Click aims (b [kpc], PA°)" data-tip-shortcut="R" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
@@ -3306,7 +3303,6 @@ const pillFieldCycleBtn = document.getElementById("pill-field-cycle");
 const pillGpuToggleBtn = document.getElementById("pill-gpu-toggle");
 const pillCompareToggleBtn = document.getElementById("pill-compare-toggle");
 const pillOverlaysToggleBtn = document.getElementById("pill-overlays-toggle");
-const pillAutoRotateBtn = document.getElementById("pill-autorotate-toggle");
 const pillHandsFreeBtn = document.getElementById("pill-handsfree");
 const pillRecenterBtn = document.getElementById("pill-recenter");
 const pillRoiModeBtn = document.getElementById("pill-roi-mode");
@@ -8744,15 +8740,6 @@ pillOverlaysToggleBtn?.addEventListener("click", (e) => {
   sfx(hiding ? "toggle-off" : "toggle-on");
   showToast(hiding ? "Sightlines hidden." : "Sightlines visible.");
 });
-pillAutoRotateBtn?.addEventListener("click", (e) => {
-  e.stopPropagation();
-  const orbBtn = document.getElementById("v3-orbit");
-  if (!orbBtn) {
-    showToast("3D stage is still initializing.", { warn: true });
-    return;
-  }
-  orbBtn.click();
-});
 pillRecenterBtn?.addEventListener("click", () => {
   triggerRecenter();
 });
@@ -9243,8 +9230,6 @@ function bindViewerObservers() {
     const syncOrbit = () => {
       const active = orbitBtn.getAttribute("aria-pressed") === "true";
       orbitActiveNow = active;
-      pillAutoRotateBtn?.classList.toggle("active", active);
-      pillAutoRotateBtn?.setAttribute("aria-pressed", String(active));
       syncOrbitTrackingLoop();
       if (currentRenderMode !== "clipmap") {
         if (active) {
@@ -9501,14 +9486,27 @@ app.loadHostedCatalog().finally(() => {
           rebuildDopplerRayGeometry({ triggerRender: true });
         }
       };
+      /* One loading indicator: while an unsettled LOD stage is up, the LOD pill is the only progress HUD.
+         The "loading L1, S1 ..." sentence is hidden (CSS on html.cgs-lod-live) and becomes the pill's tooltip. */
+      const lodMsgEl = root.querySelector(".v3d-msg");
+      let lastLod = null;
+      const postLod = () => {
+        if (!lastLod) return;
+        const sentence = !lastLod.settled && lodMsgEl?.dataset.prog === "1" ? lodMsgEl.textContent.trim() : "";
+        postToParent({ type: "cgs:lod-stage", ...lastLod, ...(sentence ? { tooltip: sentence } : {}) });
+      };
       v.hooks.onLodStage = (info) => {
         if (!info || typeof info !== "object") return;
-        postToParent({ type: "cgs:lod-stage", ...info });
+        lastLod = info;
+        document.documentElement.classList.toggle("cgs-lod-live", !info.settled);
+        postLod();
       };
-      const initialLod = v.lodHudState?.();
-      if (initialLod) {
-        postToParent({ type: "cgs:lod-stage", ...initialLod });
+      if (lodMsgEl) {
+        new MutationObserver(() => { if (lastLod && !lastLod.settled) postLod(); })
+          .observe(lodMsgEl, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["data-prog"] });
       }
+      const initialLod = v.lodHudState?.();
+      if (initialLod) v.hooks.onLodStage(initialLod);
     }
     if (pendingCameraPreset) {
       const queued = pendingCameraPreset;

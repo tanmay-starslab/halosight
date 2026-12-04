@@ -148,8 +148,8 @@ describe('Left Sidebar Quick Shortcuts', () => {
       'Duplicate hardcoded Explore & Labs section should be removed from ScaleRail.ts',
     );
     assert.ok(
-      railSrc.includes('All Labs') && railSrc.includes('data-action="customize-shortcuts"'),
-      'ScaleRail should include All Labs and Customize shortcut controls',
+      !railSrc.includes('All Labs') && railSrc.includes('data-action="customize-shortcuts"'),
+      'ScaleRail keeps Customize; the Labs Hub opens from the header Labs button, not an All Labs copy',
     );
     for (const defaultId of [
       'voigt-lab',
