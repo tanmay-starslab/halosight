@@ -50,9 +50,12 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.equal(igm.smbh, 'No black hole data for this object');
     // Even a frame R200c does not make a cosmic-web box a halo.
     assert.equal(hasHostHalo({ scale: 'IGM', hostR200cKpc: 500 }), false);
-    const ism = rules({ ...CGM, scale: 'ISM', hostR200cKpc: null, blackHole: false });
+    // ISM patches carry a catalogue "r200c" of half the box and placeholder M_*: still no halo or black hole.
+    const ism = rules({ ...CGM, scale: 'ISM', hostR200cKpc: 0.025, blackHole: true });
     assert.equal(ism.halo, 'No host halo in this box');
     assert.equal(ism.smbh, 'No black hole data for this object');
+    assert.equal(rules({ ...CGM, hostR200cKpc: null }).halo, 'No host halo in this box');
+    assert.equal(rules({ ...CGM, blackHole: false }).smbh, 'No black hole data for this object');
     assert.equal(rules({ ...CGM, scale: 'ICM', hostR200cKpc: 1800 }).halo, null);
   });
 

@@ -5583,7 +5583,7 @@ function resolveSmbhReadoutInfo() {
 
 // R200c of the host halo from the frame or the catalogue, or null (IGM boxes, ISM patches): halo overlays need it.
 function hostR200cKpc() {
-  if (scale === "IGM") return null;
+  if (scale === "IGM" || scale === "ISM") return null;
   const fromFrame = Number(viewer?.frame?.R200c);
   if (Number.isFinite(fromFrame) && fromFrame > 0) return fromFrame;
   const fromGal = Number(app?.config?.galaxy?.R200c_kpc);
@@ -10205,8 +10205,8 @@ window.addEventListener("message", (ev) => {
     getControls: () => viewer?.controls || null,
     getCameraState: getWebGpuCameraState,
     createEngine: (canvas, opts) => WebGpuRaymarchEngine.create(canvas, opts),
-    // An empty 1^3 volume: WebGPU draws only the SVO bricks of the active field, never a synthetic halo.
-    seedVolume: async (engine) => engine.uploadVolume(new Uint8Array(1), 1, 1, 1),
+    // An empty (all-zero) 32^3 volume: WebGPU draws only the SVO bricks of the active field, never a synthetic halo.
+    seedVolume: async (engine) => engine.uploadVolume(new Uint8Array(32 * 32 * 32), 32, 32, 32),
     onHistogram: drawHistogram,
     onModeChange: (mode) => {
       if (mode !== "webgpu") {
@@ -10406,6 +10406,9 @@ function applyView3dRules() {
     postToParent({ type: "cgs:view3d-rules", rules, view });
   }
 }
+
+// Diagnostics for QA scripts: the facts the rules saw and the rules now applied.
+window.__cgsView3dRules = () => ({ facts: view3dFacts(), rules: view3dRulesNow });
 
 function scheduleView3dRules() {
   if (!view3dRulesRaf) view3dRulesRaf = requestAnimationFrame(applyView3dRules);

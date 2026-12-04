@@ -27,9 +27,12 @@ export function firstExplorerField(layer, fields) {
   return spec.fields.find(k => have.has(k)) || null;
 }
 
-// A host halo (R200c, disk normal) exists only for objects with a catalogued R200c, never in a cosmic-web box.
+// Only halo-centred objects (CGM galaxies, ICM clusters) have a host halo (R200c, disk normal) and a central black
+// hole. IGM boxes are cosmic web; ISM objects are sub-galactic patches whose catalogue "r200c" is half the box.
+const HALO_SCALES = ["CGM", "ICM"];
+
 export function hasHostHalo(f) {
-  return f.scale !== "IGM" && Number(f.hostR200cKpc) > 0;
+  return HALO_SCALES.includes(f.scale) && Number(f.hostR200cKpc) > 0;
 }
 
 export function isVelocityView(f) {
@@ -47,7 +50,7 @@ export function view3dControlRules(f) {
   const splat = f.engineMode === "astro-3dgs" || f.engineMode === "hybrid-volume-3dgs";
   const rules = {
     halo: hasHostHalo(f) ? null : f.scale === "IGM" ? "No host halo in a cosmic-web box" : "No host halo in this box",
-    smbh: f.scale !== "IGM" && f.blackHole ? null : "No black hole data for this object",
+    smbh: HALO_SCALES.includes(f.scale) && f.blackHole ? null : "No black hole data for this object",
     fov: f.projection === "ortho" ? "Perspective only" : null,
     starDependents: f.starsOn ? null : "Turn on stars first",
     dustDependents: !f.starsOn ? "Turn on stars first" : !f.dustOn ? "Turn on dust first" : null,

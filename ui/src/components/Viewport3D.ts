@@ -714,6 +714,10 @@ export class Viewport3D {
   private pendingRenderStudio: RenderStudioState | null = null;
   /** Last `cgs:view3d-rules` from the iframe (portals/shared/js/view3d_rules.js), replayed to a lazily built Studio. */
   private view3dRules: View3dRulesMessage | null = null;
+  /** What the iframe already shows of the Studio state (last sent, or mirrored from the drawer); emits diff against it. */
+  private studioBaseline: RenderStudioState | null = null;
+  /** Studio sections the user has changed since mount (replayed to a reloaded iframe). */
+  private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
@@ -1714,7 +1718,9 @@ export class Viewport3D {
         },
       };
       this.pendingRenderStudio = syncedStudio;
-      this.post({ type: 'cgs:renderStudio', state: syncedStudio });
+      // A new iframe starts from its own drawer defaults: replay only the Studio sections the user changed.
+      const touched = Object.fromEntries([...this.studioTouched].map((k) => [k, syncedStudio[k]]));
+      if (Object.keys(touched).length > 0) this.post({ type: 'cgs:renderStudio', state: touched });
     }
     const userExposure = settingsStore.get().viewportExposure;
     if (this.pendingStudioPostFx) {
@@ -1876,6 +1882,8 @@ export class Viewport3D {
         });
         panel.setHidden(st.uiMode === 'explorer');
         if (this.view3dRules) panel.applyView3dRules(this.view3dRules);
+        // The iframe has not seen any Studio state yet: the first emit sends only what the user changes.
+        this.studioBaseline = panel.getState();
         this.renderStudioPanel = panel;
         if (this.renderStudioPlaceholderEl) {
           this.renderStudioPlaceholderEl.replaceWith(panel.el);
@@ -1897,7 +1905,7 @@ export class Viewport3D {
   }
 
   applyRenderStudio(state: RenderStudioState): void {
-    const prevStudio = this.pendingRenderStudio;
+    const prevStudio = this.studioBaseline;
     const st = store.get();
     const nextState: RenderStudioState = {
       ...state,
@@ -1954,6 +1962,8 @@ export class Viewport3D {
             .map((k) => [k, nextState[k]]),
         )
       : nextState;
+    this.studioBaseline = nextState;
+    for (const k of Object.keys(changed)) this.studioTouched.add(k as keyof RenderStudioState);
     if (Object.keys(changed).length > 0) this.post({ type: 'cgs:renderStudio', state: changed });
   }
 
@@ -1962,7 +1972,10 @@ export class Viewport3D {
     this.view3dRules = msg;
     gateControl(this.presetButtons.get('face-on') ?? null, msg.rules.halo);
     gateControl(this.presetButtons.get('edge-on') ?? null, msg.rules.halo);
-    this.renderStudioPanel?.applyView3dRules(msg);
+    if (this.renderStudioPanel) {
+      this.renderStudioPanel.applyView3dRules(msg);
+      this.studioBaseline = this.renderStudioPanel.getState();
+    }
     publishView3dRules(msg);
   }
 
