@@ -1107,8 +1107,9 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
-# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing (O(N^2) time).
-_NUMPY_KNN_MAX_STARS = 50_000
+# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing: O(N^2) time,
+# about 15 s at 10,000 stars and 5 min at 50,000 on one HPC core.
+_NUMPY_KNN_MAX_STARS = 10_000
 
 
 def _knn16_numpy_exact(coords_rel, k_eff):

@@ -30,7 +30,9 @@ curl -fsS http://127.0.0.1:8790/api/health
 
 Both images carry a Python venv (`/opt/halosight/venv`) with NumPy, h5py, SciPy and yt (`>=4.3,<5`, the
 version range CI tests), so RAMSES, Enzo, Athena++ and other yt formats open, and stellar smoothing
-lengths come from the exact 16-NN cKDTree search. The offline documentation is served at `/docs`.
+lengths come from the exact 16-NN cKDTree search. Outside the images, a snapshot with more than
+10,000 stars and no `StellarHsml` dataset needs SciPy (`pip install scipy`); below that the bridge
+computes the same exact distances in NumPy. The offline documentation is served at `/docs`.
 
 ---
 

@@ -70,7 +70,7 @@ def test_glibc_check_on_a_real_binary():
     if need is None:
         pytest.skip("interpreter is statically linked")
     v = ".".join(map(str, need))
-    assert release_checks.main(["glibc", "--max", v, sys.executable]) == 0
+    assert release_checks.main(["glibc", "--max", v, sys.executable, str(LAUNCHER)]) == 0  # scripts are skipped
     lower = ".".join(map(str, need[:-1] + (need[-1] - 1,)))
     assert release_checks.main(["glibc", "--max", lower, sys.executable]) == 1
 

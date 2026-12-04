@@ -94,7 +94,7 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install dependencies
-        run: python -m pip install numpy h5py scipy matplotlib pytest "yt>=4.3,<5"
+        run: python -m pip install numpy h5py scipy matplotlib pytest pyyaml "yt>=4.3,<5"
 
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py

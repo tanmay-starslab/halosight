@@ -155,7 +155,7 @@ jobs:
       - name: Check the glibc floor of the Linux binaries
         if: matrix.platform == 'ubuntu-22.04'
         run: |
-          DEB=$(find target src-tauri/target -path '*/release/bundle/deb/*.deb' -print -quit 2>/dev/null)
+          DEB=$(find target src-tauri/target -path '*/release/bundle/deb/*.deb' -print -quit 2>/dev/null || true)
           test -n "${DEB}" || { echo "::error::no .deb bundle found"; exit 1; }
           dpkg-deb -x "${DEB}" "${RUNNER_TEMP}/deb"
           python3 scripts/release_checks.py glibc --max 2.35 "${RUNNER_TEMP}"/deb/usr/bin/*

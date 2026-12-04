@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     limit = tuple(int(p) for p in args.max.split("."))
     worst: tuple[int, ...] = ()
     for path in args.files:
+        with open(path, "rb") as fh:
+            if fh.read(4) != b"\x7fELF":
+                print(f"{path}: not ELF, skipped")
+                continue
         out = subprocess.run(["objdump", "-T", path], capture_output=True, text=True, check=True).stdout
         need = max_glibc(out)
         print(f"{path}: needs GLIBC {_fmt(need) if need else 'none'}")
