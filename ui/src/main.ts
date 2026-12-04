@@ -129,6 +129,12 @@ import type {
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
+import {
+  isMacPlatform,
+  isTypedCharChord,
+  primaryShortcutAction,
+  shortcutKey,
+} from './lib/shortcutKeys';
 
 const OPEN_MODAL_SELECTOR =
   '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open, .obs2d-ds9-overlay.open';
@@ -904,10 +910,12 @@ function jumpToScale(scale: ScaleId): void {
   uisfx.play('scale');
   const st = store.get();
   const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+  // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
+  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
   if (first) {
     store.selectObject(first);
   } else {
-    store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+    store.patch({ activeScale: scale });
   }
 }
 
@@ -6325,6 +6333,8 @@ function bootstrap(): void {
     stopImmediatePropagation?: () => void;
   }
 
+  const IS_MAC_PLATFORM = isMacPlatform();
+
   const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
     if (document.documentElement.dataset.toolkit) {
       if (shouldAllowKeyInToolkitPopout(e.key) && !e.defaultPrevented) {
@@ -6343,111 +6353,81 @@ function bootstrap(): void {
         target?.tagName === 'TEXTAREA' ||
         target?.tagName === 'SELECT' ||
         Boolean(target?.isContentEditable));
-    const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+    const lowerKey = shortcutKey(e);
+    const editable = isInput || isEditableShortcutTarget(e.target);
 
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
-      e.preventDefault();
-      openSettingsModal();
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === 'z') {
-      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
+    const primaryAction = primaryShortcutAction(e, {
+      mac: IS_MAC_PLATFORM,
+      editable,
+      cgm: isCgmWorkspace,
+    });
+    switch (primaryAction) {
+      case null:
+        break;
+      case 'settings':
         e.preventDefault();
-        if (e.shiftKey) {
-          performRedo();
-        } else {
-          performUndo();
-        }
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'y') {
-      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
+        openSettingsModal();
+        return;
+      case 'undo':
+        e.preventDefault();
+        performUndo();
+        return;
+      case 'redo':
         e.preventDefault();
         performRedo();
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'k') {
-      e.preventDefault();
-      if (store.get().paletteOpen) {
-        modalManager.close('palette');
-      } else {
-        modalManager.open('palette', () => store.patch({ paletteOpen: true }));
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'l') {
-      e.preventDefault();
-      if (labsHubModal.isOpen()) {
-        modalManager.close('labsHub');
-      } else {
-        openLabsHub();
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'j') {
-      if (!isCgmWorkspace) return;
-      e.preventDefault();
-      modalManager.closeAll({ except: 'sightlineFinder', silent: true });
-      if (store.get().layoutMode === '3d') {
-        store.patch({ layoutMode: 'split' });
-      }
-      spectra.toggleSightlineFinder();
-      if (spectra.isSightlineFinderOpen()) {
-        modalManager.noteOpened('sightlineFinder');
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') {
-      e.preventDefault();
-      toggleNotebookConsole();
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'b') {
-      if (!isInput) {
+        return;
+      case 'palette':
+        e.preventDefault();
+        if (store.get().paletteOpen) {
+          modalManager.close('palette');
+        } else {
+          modalManager.open('palette', () => store.patch({ paletteOpen: true }));
+        }
+        return;
+      case 'labs':
+        e.preventDefault();
+        if (labsHubModal.isOpen()) {
+          modalManager.close('labsHub');
+        } else {
+          openLabsHub();
+        }
+        return;
+      case 'sightlineFinder':
+        e.preventDefault();
+        modalManager.closeAll({ except: 'sightlineFinder', silent: true });
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        spectra.toggleSightlineFinder();
+        if (spectra.isSightlineFinderOpen()) {
+          modalManager.noteOpened('sightlineFinder');
+        }
+        return;
+      case 'notebook':
+        e.preventDefault();
+        toggleNotebookConsole();
+        return;
+      case 'rail':
         e.preventDefault();
         uisfx.play('click');
         store.patch({ railCollapsed: !store.get().railCollapsed });
-      }
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'e') {
-      e.preventDefault();
-      openExportStudio('figure');
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 's') {
-      e.preventDefault();
-      openExportStudio('session');
-      return;
-    }
-
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
-      e.preventDefault();
-      void hdf5Modal.open();
-      return;
-    }
-
-    if (
-      e.ctrlKey &&
-      !e.metaKey &&
-      !e.shiftKey &&
-      !e.altKey &&
-      (e.key === '`' || e.code === 'Backquote')
-    ) {
-      e.preventDefault();
-      toggleTerminalDrawer();
-      return;
+        return;
+      case 'exportFigure':
+        e.preventDefault();
+        openExportStudio('figure');
+        return;
+      case 'exportSession':
+        e.preventDefault();
+        openExportStudio('session');
+        return;
+      case 'openHdf5':
+        e.preventDefault();
+        void hdf5Modal.open();
+        return;
+      case 'terminal':
+        e.preventDefault();
+        toggleTerminalDrawer();
+        return;
     }
 
     if (e.key === 'Escape') {
@@ -6491,6 +6471,23 @@ function bootstrap(): void {
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
+      return;
+    }
+
+    // Before the Alt block: DE, FR, ES and Nordic layouts type [ ] \ with Option or AltGr.
+    if ((lowerKey === '\\' || lowerKey === '[' || lowerKey === ']') && isTypedCharChord(e, IS_MAC_PLATFORM)) {
+      if (lowerKey === '\\') {
+        e.preventDefault();
+        uisfx.play('click');
+        store.patch({ railCollapsed: !st.railCollapsed });
+        return;
+      }
+      if (!isCgmWorkspace) return;
+      e.preventDefault();
+      const delta: -1 | 1 = lowerKey === '[' ? -1 : 1;
+      window.dispatchEvent(
+        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+      );
       return;
     }
 
@@ -6575,12 +6572,6 @@ function bootstrap(): void {
 
     const noModifiers = !e.metaKey && !e.ctrlKey && !e.altKey;
 
-    if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
-      e.preventDefault();
-      uisfx.play('click');
-      store.patch({ railCollapsed: !st.railCollapsed });
-      return;
-    }
     if (noModifiers && !e.shiftKey && lowerKey === 't') {
       e.preventDefault();
       uisfx.play('click');
@@ -6602,12 +6593,6 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
-      window.dispatchEvent(
-        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
-      );
-    } else if (noModifiers && !e.shiftKey && (e.key === '[' || e.key === ']')) {
-      e.preventDefault();
-      const delta: -1 | 1 = e.key === '[' ? -1 : 1;
       window.dispatchEvent(
         new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
       );
