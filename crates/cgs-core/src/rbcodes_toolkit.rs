@@ -1826,6 +1826,37 @@ struct PythonRbcodesBridgeOutput {
     log_n_aodm_err: f64,
     v_centroid_kms: Option<f64>,
     v_90_kms: Option<f64>,
+    /// Oscillator strength rbcodes took from its own line list (it ignores the request's f).
+    fval: Option<f64>,
+    /// Rest wavelength (A) of the line-list transition rbcodes matched with method='closest'.
+    trans_wave: Option<f64>,
+}
+
+/// rbcodes slices and integrates around the *closest* line in its own list (its C IV 1548 is
+/// 1548.195 A, not 1548.204 A). Its result stands for the requested line only when that line sits
+/// within one mean pixel of it, i.e. the data cannot tell the two apart.
+fn rbcodes_line_matches(
+    trans_wave: Option<f64>,
+    rest_wavelength_a: f64,
+    velocity_kms: &[f64],
+) -> bool {
+    let (Some(first), Some(last), Some(w)) =
+        (velocity_kms.first(), velocity_kms.last(), trans_wave)
+    else {
+        return false;
+    };
+    if velocity_kms.len() < 2 {
+        return false;
+    }
+    let dv_pix_kms = (last - first).abs() / (velocity_kms.len() - 1) as f64;
+    ((w - rest_wavelength_a) / rest_wavelength_a).abs() * C_KMS <= dv_pix_kms
+}
+
+/// rb_spec.compute_EW uses the f-value of the matched line in its own list, so its column density
+/// matches the request only when that f equals `f_osc`. It reports logN = 0 for a non-detection
+/// (N <= 0), which is a sentinel, not a value.
+fn rbcodes_log_n_usable(fval: Option<f64>, f_osc: f64, log_n: f64) -> bool {
+    fval == Some(f_osc) && log_n > 0.0
 }
 
 /// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
@@ -1852,37 +1883,39 @@ fn try_run_python_rbcodes_bridge(
     let payload_bytes = serde_json::to_vec(&payload).ok()?;
 
     let bridge_script = r#"
-import json, math, sys
+import contextlib, json, math, sys
 import numpy as np
 from rbcodes.GUIs.rb_spec import rb_spec
 
 cfg = json.load(sys.stdin)
 
-spec = rb_spec.from_data(
-    np.asarray(cfg["wave"], dtype=float),
-    np.asarray(cfg["flux"], dtype=float),
-    np.asarray(cfg["error"], dtype=float),
-)
-spec.shift_spec(float(cfg["z_abs"]))
-spec.slice_spec(
-    float(cfg["rest_wavelength_a"]),
-    -float(cfg["slice_half_width_kms"]),
-    float(cfg["slice_half_width_kms"]),
-    use_vel=True,
-)
-spec.fit_continuum(
-    mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
-    order=int(cfg["poly_order"]),
-    use_weights=True,
-    legendre=bool(cfg["is_legendre"]),
-)
-spec.compute_EW(
-    float(cfg["rest_wavelength_a"]),
-    vmin=float(cfg["v_min_kms"]),
-    vmax=float(cfg["v_max_kms"]),
-    f0=float(cfg["f_osc"]),
-    SNR=True,
-)
+# rbcodes prints progress to stdout; keep stdout for the JSON result only.
+with contextlib.redirect_stdout(sys.stderr):
+  spec = rb_spec.from_data(
+      np.asarray(cfg["wave"], dtype=float),
+      np.asarray(cfg["flux"], dtype=float),
+      np.asarray(cfg["error"], dtype=float),
+  )
+  spec.shift_spec(float(cfg["z_abs"]))
+  spec.slice_spec(
+      float(cfg["rest_wavelength_a"]),
+      -float(cfg["slice_half_width_kms"]),
+      float(cfg["slice_half_width_kms"]),
+      use_vel=True,
+  )
+  # rb_spec.fit_continuum takes the Legendre order as `Legendre=` (rbcodes 3.x); it has no
+  # non-interactive Chebyshev fit, so the bridge is only called for the Legendre basis.
+  spec.fit_continuum(
+      mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
+      Legendre=int(cfg["poly_order"]),
+      use_weights=True,
+  )
+  spec.compute_EW(
+      float(cfg["rest_wavelength_a"]),
+      vmin=float(cfg["v_min_kms"]),
+      vmax=float(cfg["v_max_kms"]),
+      SNR=True,
+  )
 def opt_finite(val):
     try:
         f = float(val)
@@ -1897,6 +1930,8 @@ out = {
     "log_n_aodm_err": float(spec.logN_e),
     "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
     "v_90_kms": opt_finite(getattr(spec, "v90", None)),
+    "fval": opt_finite(getattr(spec, "fval", None)),
+    "trans_wave": opt_finite(getattr(spec, "trans_wave", None)),
 }
 print(json.dumps(out))
 "#;
@@ -2000,8 +2035,13 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
     );
 
     let mut engine_used = "native_rust_rbcodes".to_string();
-    if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed {
-        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error) {
+    if req.prefer_python_bridge
+        && req.continuum_basis == ContinuumBasis::Legendre
+        && detect_local_rbcodes_bridge().rbcodes_installed
+    {
+        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error)
+            .filter(|o| rbcodes_line_matches(o.trans_wave, req.rest_wavelength_a, &velocity_kms))
+        {
             measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
             measurements.ew_rest_err_a =
                 sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
@@ -2013,9 +2053,14 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
             } else {
                 0.0
             };
-            measurements.log_n_aodm = sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
-            measurements.log_n_aodm_err =
-                sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
+            // column density only matches the request when that f-value equals req.f_osc.
+            if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
+                measurements.log_n_aodm =
+                    sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
+                measurements.log_n_aodm_err =
+                    sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            }
             if let Some(vc) = py_out.v_centroid_kms {
                 measurements.v_centroid_kms = sanitize_finite(vc, measurements.v_centroid_kms);
             }
@@ -2058,6 +2103,28 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rbcodes_bridge_gates_line_match_and_log_n() {
+        let grid = |step_a: f64| -> Vec<f64> {
+            (0..801)
+                .map(|i| C_KMS * (step_a * (i as f64 - 400.0)) / 1548.204)
+                .collect()
+        };
+        // rbcodes' C IV 1548.195 vs the requested 1548.204 is 1.7 km/s.
+        assert!(rbcodes_line_matches(Some(1548.195), 1548.204, &grid(0.01)));
+        assert!(!rbcodes_line_matches(
+            Some(1548.195),
+            1548.204,
+            &grid(0.002)
+        ));
+        assert!(!rbcodes_line_matches(None, 1548.204, &grid(0.01)));
+        assert!(!rbcodes_line_matches(Some(1548.204), 1548.204, &[0.0]));
+        assert!(rbcodes_log_n_usable(Some(0.1908), 0.1908, 13.6));
+        assert!(!rbcodes_log_n_usable(Some(0.1908), 0.1899, 13.6));
+        assert!(!rbcodes_log_n_usable(Some(0.1908), 0.1908, 0.0));
+        assert!(!rbcodes_log_n_usable(None, 0.1908, 13.6));
+    }
 
     #[test]
     fn default_cos_ovi_preset_recovers_aodm_and_kinematics() {

@@ -33,6 +33,27 @@ use crate::AppState;
 const EMBEDDED_PROBE_SCRIPT: &str = include_str!("../../../scripts/cgs_backends_probe.py");
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Backend ids whose upstream package is actually executed by a toolkit endpoint or a workbench
+/// worker (`scripts/upstream_*_worker.py`). Every other installed package is detected only, so it
+/// must not be reported as the upstream engine. Kept in sync with `docs/TOOLKIT_UPSTREAM_MATRIX.md`
+/// by `scripts/tests/test_upstream_toolkit_contracts.py`.
+pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
+    "yt",
+    "trident",
+    "linetools",
+    "rbcodes",
+    "cloudy",
+    "pyneb",
+    "agama",
+    "gala",
+    "galpy",
+    "colossus",
+    "emcee",
+    "dynesty",
+    "astropy",
+    "scipy",
+];
+
 /// Bounded timeout for running `scripts/cgs_backends_probe.py`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// TTL for caching probe results in memory.
@@ -162,6 +183,9 @@ pub struct BackendPackageStatus {
     pub effective_mode: String,
     #[serde(default = "default_engine_builtin_rust")]
     pub engine: String,
+    /// True when HaloSight can execute this package (see `UPSTREAM_EXEC_BACKENDS`).
+    #[serde(default)]
+    pub upstream_exec: bool,
     pub install_cmd: String,
     pub upgrade_cmd: String,
     pub mamba_cmd: String,
@@ -516,7 +540,8 @@ fn apply_modes_overlay(
             .copied()
             .unwrap_or(BackendExecutionMode::Auto);
         pkg.mode = resolved_mode;
-        let effective = compute_effective_mode(resolved_mode, pkg.installed);
+        pkg.upstream_exec = UPSTREAM_EXEC_BACKENDS.contains(&pkg.id.as_str());
+        let effective = compute_effective_mode(resolved_mode, pkg.installed && pkg.upstream_exec);
         pkg.effective_mode = effective.to_string();
         pkg.engine = compute_effective_engine(effective).to_string();
     }
@@ -587,6 +612,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 mode: BackendExecutionMode::Auto,
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
+                upstream_exec: false,
                 install_cmd: format!("pip install {pip_package}"),
                 upgrade_cmd: format!("pip install --upgrade {pip_package}"),
                 mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
@@ -1343,6 +1369,29 @@ mod tests {
         assert_eq!(yt_after.mode, BackendExecutionMode::Preview);
         assert_eq!(yt_after.effective_mode, "preview");
         assert_eq!(yt_after.engine, "builtin_rust");
+
+        // An installed package with no execution path is never reported as the upstream engine.
+        let mut ppxf_resp = yt_overlaid;
+        ppxf_resp
+            .packages
+            .iter_mut()
+            .find(|p| p.id == "ppxf")
+            .unwrap()
+            .installed = true;
+        let mut ppxf_modes = BTreeMap::new();
+        ppxf_modes.insert("ppxf".to_string(), BackendExecutionMode::Upstream);
+        let ppxf_overlaid = apply_modes_overlay(ppxf_resp, &ppxf_modes);
+        let ppxf = ppxf_overlaid
+            .packages
+            .iter()
+            .find(|p| p.id == "ppxf")
+            .unwrap();
+        assert!(!ppxf.upstream_exec);
+        assert_eq!(ppxf.effective_mode, "preview");
+        assert_eq!(ppxf.engine, "builtin_rust");
+        assert!(UPSTREAM_EXEC_BACKENDS
+            .iter()
+            .all(|id| is_known_backend_id(id)));
     }
 
     #[test]

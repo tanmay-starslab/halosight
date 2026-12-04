@@ -96,7 +96,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "parameters_model.py",
         "format": "python_config",
-        "install_hint": "Install with: pip install powderday hyperion",
+        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git hyperion",
         "bibtex": (
             "@article{Narayanan2021,\n"
             "  author = {Narayanan, D. and Turk, M. J. and Robitaille, T. and others},\n"
@@ -245,7 +245,7 @@ def probe_status() -> Dict[str, Any]:
             "available": rascas_ok,
             "version": rascas_ver,
             "executable": rascas_base,
-            "default_mode": "upstream" if rascas_ok else "builtin_preview",
+            "default_mode": "builtin_preview",  # run() has no RASCAS execution path yet
             "install_hint": ENGINE_METADATA["rascas"]["install_hint"],
             "deck_filename": ENGINE_METADATA["rascas"]["deck_filename"],
         },
@@ -256,7 +256,7 @@ def probe_status() -> Dict[str, Any]:
             "available": pd_avail,
             "version": pd_ver,
             "executable": Path(sys.executable).name if pd_avail else None,
-            "default_mode": "upstream" if pd_avail else "builtin_preview",
+            "default_mode": "builtin_preview",  # run() has no Powderday execution path yet
             "install_hint": ENGINE_METADATA["powderday"]["install_hint"],
             "deck_filename": ENGINE_METADATA["powderday"]["deck_filename"],
         },
@@ -267,7 +267,7 @@ def probe_status() -> Dict[str, Any]:
             "available": thor_ok,
             "version": thor_ver,
             "executable": Path(sys.executable).name if thor_ok else None,
-            "default_mode": "upstream" if thor_ok else "builtin_preview",
+            "default_mode": "builtin_preview",  # run() has no THOR execution path yet
             "install_hint": ENGINE_METADATA["thor"]["install_hint"],
             "deck_filename": ENGINE_METADATA["thor"]["deck_filename"],
         },
@@ -278,7 +278,7 @@ def probe_status() -> Dict[str, Any]:
             "available": smart_ok,
             "version": smart_ver,
             "executable": Path(sys.executable).name if smart_ok else None,
-            "default_mode": "upstream" if smart_ok else "builtin_preview",
+            "default_mode": "builtin_preview",  # run() has no SMART execution path yet
             "install_hint": ENGINE_METADATA["smart"]["install_hint"],
             "deck_filename": ENGINE_METADATA["smart"]["deck_filename"],
         },

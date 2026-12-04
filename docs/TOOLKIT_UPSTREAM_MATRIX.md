@@ -1,0 +1,91 @@
+# Toolkit upstream execution matrix
+
+Observed 2026-12-04 on `sc112` (Python 3.12.9) with `scripts/toolkit_upstream_matrix.py --write`,
+in a clean venv with every upstream package that pip could install. pip failed for agama (C++ build
+error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.
+`scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.
+
+Two surfaces run a toolkit:
+
+- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
+  Only pyneb and rbcodes can hand the computation to the upstream package.
+- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
+  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
+
+A third path, `POST /api/upstream/run` (`crates/cgs-server/src/upstream_runner.rs`), calls a named function
+of any allowlisted upstream module (`scripts/cgs_upstream_inspect.py --mode allowlist`, 79 modules)
+directly. `scripts/tests/test_all_upstream_workers_e2e.py` exercises it with `yt.load`. No UI, SDK or MCP
+client calls it yet, so it is not counted per toolkit below.
+
+`not installed` means pip or the binary was not available on this host, so the route was only seen in
+its built-in mode. Binary codes (CLOUDY, RASCAS, VPFIT, GALFIT, XSPEC, SKIRT, MESA, Rockstar) were not
+installed and are not verified.
+
+| Toolkit | Installed here | Toolkit endpoint | Workbench route | Workbench engine_mode (version) |
+|---|---|---|---|---|
+| agama | not installed | native Rust | dynamics agama orbit | builtin_preview |
+| arepo-sublink | not installed | native Rust | none | - |
+| athena | not installed | native Rust | none | - |
+| bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
+| camb-class | camb 2.0.5 | native Rust | none | - |
+| cigale | not installed | native Rust | none | - |
+| cloudy | not installed | native Rust | rt cloudy | builtin_preview |
+| colossus | colossus 1.4.0 | native Rust | dynamics colossus hmf | upstream (1.4.0) |
+| dsps | dsps 0.4.8 | native Rust | sed dsps | builtin_preview |
+| eazy-sextractor | eazy 0.8.7 | native Rust | none | - |
+| emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
+| enzo-grackle | not installed | native Rust | none | - |
+| galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
+| galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
+| galfit | not installed | native Rust | none | - |
+| galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
+| gizmo-fire | not installed | native Rust | none | - |
+| grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
+| halotools | halotools 0.9.5 | native Rust | none | - |
+| halox | halox 2.1.1 | native Rust | dynamics halox hmf | builtin_preview |
+| lenstronomy | lenstronomy 1.14.3 | native Rust | none | - |
+| linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
+| mesa | not installed | native Rust | none | - |
+| msaexp | msaexp 0.9.20 | native Rust | sed msaexp | builtin_preview |
+| phoebe | phoebe 2.5.4 | native Rust | none | - |
+| pianistpy | pianistpy 1.0.2 | native Rust | spec pianist_ew | builtin_preview |
+| powderday | not installed | native Rust | rt powderday | builtin_preview |
+| ppxf | ppxf 9.6.2 | native Rust | sed ppxf | builtin_preview |
+| prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
+| pyigm | not installed | native Rust | none | - |
+| pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |
+| pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
+| radex | not installed | native Rust | none | - |
+| ramses | not installed | native Rust | none | - |
+| rascas | not installed | native Rust | rt rascas | builtin_preview |
+| rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |
+| rebound | rebound 5.2.3 | native Rust | none | - |
+| rockstar | not installed | native Rust | none | - |
+| skirt | not installed | native Rust | none | - |
+| smart | not installed | native Rust | rt smart | builtin_preview |
+| swift | not installed | native Rust | none | - |
+| thor | not installed | native Rust | rt thor | builtin_preview |
+| trident | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
+| voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
+| vpfit | not installed | native Rust | none | - |
+| xspec | not installed | native Rust | none | - |
+
+Installed here but the workbench route did not execute it:
+
+- bagpipes (sed bagpipes): Detected installed bagpipes (1.4.1); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible bagpipes Python script.
+- dsps (sed dsps): Detected installed dsps (0.4.8); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible dsps Python script.
+- galapy (sed galapy): Detected installed galapy (v0.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible galapy Python script.
+- galax (dynamics galax potential): galax native execution failed (object.__init__() takes exactly one argument (the instance to initialize)); using symplectic built-in preview
+- grizli (sed grizli): Detected installed grizli (1.14.3); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible grizli Python script.
+- halox (dynamics halox hmf): halox (2.1.1) does not expose a compatible HMF entrypoint in this build; using Planck18 analytical preview
+- msaexp (sed msaexp): Detected installed msaexp (0.9.20); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible msaexp Python script.
+- pianistpy (spec pianist_ew): Executed Built-in Preview multi-window EW & 3-sigma upper-limit estimator; export the reproducible Python script to run pianistpy directly.
+- ppxf (sed ppxf): Detected installed ppxf (9.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible ppxf Python script.
+- prospector (sed prospector): Detected installed prospector (1.4.1); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible prospector Python script.
+- rbcodes (spec aodm): Executed Built-in Preview Savage & Sembach (1991) AODM integration; export the reproducible Python script to run rbcodes/linetools directly.
+- voigtfit (spec voigt_fit): Executed Built-in Preview bounded Levenberg-Marquardt Voigt fitter (scipy.special.wofz); export the reproducible Python script to run VoigtFit directly.
+
+Endpoint upstream conditions:
+
+- pyneb: external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)
+- rbcodes: python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)
