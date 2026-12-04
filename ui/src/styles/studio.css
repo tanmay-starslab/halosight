@@ -4151,6 +4151,7 @@ input[type='range']::-webkit-slider-thumb:hover {
 [aria-disabled='true'].segmented-btn,
 [aria-disabled='true'].settings-switch,
 .menu-option[aria-disabled='true'],
+.sb-icon-btn[aria-disabled='true'],
 .terminal-preset-btn[aria-disabled='true'] {
   opacity: 0.45;
   cursor: not-allowed;

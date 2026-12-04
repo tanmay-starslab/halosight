@@ -133,6 +133,14 @@ describe('controlRules: scale and workspace context', () => {
     );
   });
 
+  it('both Virial entry points (View menu, status bar) read the host-halo rule and ignore clicks when off', () => {
+    for (const file of ['components/TopHeader.ts', 'components/StatusBar.ts']) {
+      const src = readUi(file);
+      assert.match(src, /scaleHasHostHalo\(/, file);
+      assert.match(src, /getAttribute\('aria-disabled'\) === 'true'\) return;/, file);
+    }
+  });
+
   it('camera presets apply only while the 3D pane is on screen', () => {
     assert.equal(cameraPresetsApply('cgm', '3d'), true);
     assert.equal(cameraPresetsApply('cgm', 'split'), true);
