@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   isMacPlatform,
+  isTextEntryTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -24,6 +25,7 @@ const ev = (key: string, code: string, mods: Partial<ShortcutKeyLike> = {}): Sho
 const ctx = (over: Partial<PrimaryShortcutContext> = {}): PrimaryShortcutContext => ({
   mac: false,
   editable: false,
+  textEntry: false,
   cgm: true,
   paletteOpen: false,
   finderOpen: false,
@@ -53,13 +55,33 @@ describe('shortcutKey layout fallback', () => {
     assert.equal(shortcutKey(ev('Escape', 'Escape')), 'escape');
   });
 
-  it('falls back to the physical code for non-Latin layouts and dead keys', () => {
+  it('falls back to the physical code only for non-Latin letters', () => {
     assert.equal(shortcutKey(ev('л', 'KeyK')), 'k'); // Russian
     assert.equal(shortcutKey(ev('ο', 'KeyO')), 'o'); // Greek
     assert.equal(shortcutKey(ev('х', 'BracketLeft')), '[');
     assert.equal(shortcutKey(ev('ъ', 'BracketRight')), ']');
     assert.equal(shortcutKey(ev('б', 'Comma')), ',');
-    assert.equal(shortcutKey(ev('Dead', 'Digit6')), '6');
+  });
+
+  it('does not turn dead keys into punctuation shortcuts', () => {
+    assert.equal(shortcutKey(ev('Dead', 'BracketLeft')), 'dead'); // AZERTY ^ key
+    assert.equal(shortcutKey(ev('Dead', 'Backquote')), 'dead');
+  });
+});
+
+describe('isTextEntryTarget', () => {
+  it('counts text inputs, textareas and contenteditable only', () => {
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'text' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'search' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: '' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'number' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'TEXTAREA' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'DIV', isContentEditable: true }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'range' }), false);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
+    assert.equal(isTextEntryTarget({ tagName: 'SELECT' }), false);
+    assert.equal(isTextEntryTarget({ tagName: 'BUTTON' }), false);
+    assert.equal(isTextEntryTarget(null), false);
   });
 });
 
@@ -124,7 +146,7 @@ describe('primaryShortcutAction platform modifier', () => {
 });
 
 describe('primaryShortcutAction in editable targets', () => {
-  const ed = ctx({ editable: true });
+  const ed = ctx({ editable: true, textEntry: true });
 
   it('leaves K, O, J, B, Z and Y to the focused editor', () => {
     for (const [key, code] of [
@@ -142,13 +164,29 @@ describe('primaryShortcutAction in editable targets', () => {
 
   it('still closes the palette or finder from their own search fields', () => {
     assert.equal(
-      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), ctx({ editable: true, paletteOpen: true })),
+      primaryShortcutAction(
+        ev('k', 'KeyK', { ctrlKey: true }),
+        ctx({ editable: true, textEntry: true, paletteOpen: true }),
+      ),
       'palette',
     );
     assert.equal(
-      primaryShortcutAction(ev('j', 'KeyJ', { metaKey: true }), ctx({ mac: true, editable: true, finderOpen: true })),
+      primaryShortcutAction(
+        ev('j', 'KeyJ', { metaKey: true }),
+        ctx({ mac: true, editable: true, textEntry: true, finderOpen: true }),
+      ),
       'sightlineFinder',
     );
+  });
+
+  it('keeps K, O and J on focused sliders, checkboxes and selects', () => {
+    const control = ctx({ editable: true, textEntry: false });
+    assert.equal(primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), control), 'palette');
+    assert.equal(primaryShortcutAction(ev('o', 'KeyO', { ctrlKey: true }), control), 'openHdf5');
+    assert.equal(primaryShortcutAction(ev('j', 'KeyJ', { ctrlKey: true }), control), 'sightlineFinder');
+    // older rule unchanged: B, Z and Y are skipped in any form control
+    assert.equal(primaryShortcutAction(ev('b', 'KeyB', { ctrlKey: true }), control), null);
+    assert.equal(primaryShortcutAction(ev('z', 'KeyZ', { ctrlKey: true }), control), null);
   });
 
   it('keeps app-level chords that do not clash with editing', () => {
@@ -186,6 +224,17 @@ describe('wiring', () => {
     const altIdx = body.indexOf('if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey)');
     const gateIdx = body.indexOf('const hasOpenOverlay = getOpenModalBackdrops().length > 0;');
     assert.ok(gateIdx < bracketIdx && bracketIdx < altIdx);
+  });
+
+  it('3D iframe forwards Option/AltGr brackets and non-Latin letters to the host', () => {
+    const html = read('../portals/unified3d/index.html');
+    assert.ok(
+      html.includes('if ((key === "[" || key === "]" || key === "\\\\") && !e.metaKey && (e.altKey || e.shiftKey)) {'),
+    );
+    assert.ok(html.includes('/^(?!\\p{Script=Latin})\\p{L}$/u.test(key) && /^Key[A-Z]$/.test(code)'));
+    const codeIdx = html.indexOf('const code = typeof e.code === "string" ? e.code : "";');
+    const lowerIdx = html.indexOf('const lower =', codeIdx - 200);
+    assert.ok(codeIdx > 0 && lowerIdx > codeIdx, 'code must be declared before lower uses it');
   });
 
   it('macOS native menu has an Edit submenu with the predefined clipboard items', () => {

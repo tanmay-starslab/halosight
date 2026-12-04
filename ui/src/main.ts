@@ -128,7 +128,13 @@ import type {
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
-import { isMacPlatform, isTypedCharChord, primaryShortcutAction, shortcutKey } from './lib/shortcutKeys';
+import {
+  isMacPlatform,
+  isTextEntryTarget,
+  isTypedCharChord,
+  primaryShortcutAction,
+  shortcutKey,
+} from './lib/shortcutKeys';
 
 const OPEN_MODAL_SELECTOR =
   '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open, .obs2d-ds9-overlay.open';
@@ -6351,6 +6357,7 @@ function bootstrap(): void {
     const primaryAction = primaryShortcutAction(e, {
       mac: IS_MAC_PLATFORM,
       editable,
+      textEntry: !e.fromIframe && isTextEntryTarget(target),
       cgm: isCgmWorkspace,
       paletteOpen: store.get().paletteOpen,
       finderOpen: spectra.isSightlineFinderOpen(),
