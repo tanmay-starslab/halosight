@@ -356,7 +356,8 @@ pub async fn import_load_handler(
             convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
         apply_eeos_unless_grid_code(&mut snapshot);
 
-        let open_resp = state.load_snapshot_blocking(snapshot, source.clone());
+        // Through `publish` so a deferred-stars entry from an earlier HDF5 open is dropped.
+        let open_resp = state.star_hsml.publish(&state, None, snapshot, source.clone());
         let snapshot_version = state.current_snapshot_version();
 
         Ok(ImportLoadResponse {
