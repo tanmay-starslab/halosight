@@ -528,10 +528,10 @@ export class PdrAstrochemModal {
                 <option value="low_z_dwarf_lmc">Low-Metallicity Dwarf (LMC / SMC 0.2 Z&#9737;)</option>
               </select>
             </div>
-            <button class="pdr-btn" type="button" data-action="export-csv" title="Download depth stratification and non-LTE CO SLED as RFC-4180 CSV">CSV</button>
-            <button class="pdr-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX astrochemical scorecard">ApJ LaTeX</button>
-            <button class="pdr-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="pdr-btn" type="button" data-action="reset" title="Reset sliders to active environment preset">Reset</button>
+            <button class="pdr-btn" type="button" data-action="export-csv" data-tooltip="Download depth stratification and non-LTE CO SLED as RFC-4180 CSV">CSV</button>
+            <button class="pdr-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX astrochemical scorecard">ApJ LaTeX</button>
+            <button class="pdr-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="pdr-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active environment preset">Reset</button>
             <button class="pdr-close-btn" type="button" data-action="close" aria-label="Close Lab">
               ${iconSvg('close', 14)}
             </button>

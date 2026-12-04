@@ -367,8 +367,8 @@ export class MhdTopologyModal {
               <button type="button" class="mhd-seg-btn" data-mhd-axis="y">XZ</button>
               <button type="button" class="mhd-seg-btn" data-mhd-axis="x">YZ</button>
             </div>
-            <button type="button" class="mhd-action-btn" data-mhd-csv title="Export turbulence spectra, radial profile, and RM synthesis CSV">CSV</button>
-            <button type="button" class="mhd-action-btn mhd-action-secondary" data-mhd-latex title="Copy ApJ deluxetable LaTeX summary">ApJ LaTeX</button>
+            <button type="button" class="mhd-action-btn" data-mhd-csv data-tooltip="Export turbulence spectra, radial profile, and RM synthesis CSV">CSV</button>
+            <button type="button" class="mhd-action-btn mhd-action-secondary" data-mhd-latex data-tooltip="Copy ApJ deluxetable LaTeX summary">ApJ LaTeX</button>
             <button type="button" class="modal-close" data-mhd-close aria-label="Close MHD studio">${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -386,7 +386,7 @@ export class MhdTopologyModal {
                   <button type="button" class="mhd-seg-btn" data-mhd-overlay="alfven_mach">${formatMathHtml('$M_A$')}</button>
                   <button type="button" class="mhd-seg-btn" data-mhd-overlay="current_density">${formatMathHtml('$|J|$')}</button>
                 </div>
-                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle title="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
+                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle data-tooltip="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
               </div>
               <span class="mhd-panel-readout" data-mhd-lic-readout>Click map to probe sightline RM</span>
             </div>

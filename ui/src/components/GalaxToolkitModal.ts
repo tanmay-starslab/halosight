@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
 
@@ -884,7 +885,7 @@ export class GalaxToolkitModal {
         <div class="galax-tk-header">
           <div class="galax-tk-title-wrap"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galax', 30)}</span>
             <h2 id="galax-tk-heading" class="galax-tk-title">galax Differentiable Galactic Dynamics</h2>
-            <span class="galax-tk-badge" data-galax-badge>Rust Symplectic Dual Engine</span>
+            <span class="galax-tk-badge" data-galax-badge>Native Rust Symplectic</span>
           </div>
           <div class="galax-tk-header-actions">
             <button type="button" class="galax-tk-btn primary" data-galax-run data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run Integration</button>
@@ -1253,12 +1254,10 @@ export class GalaxToolkitModal {
     if (!badge || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.galax_installed && s.jax_installed) {
-      badge.textContent = `Rust + JAX galax ${s.galax_version ?? ''} (Py ${s.python_version ?? ''})`.trim();
+      setDetectedOnlyBadge(badge, `galax ${s.galax_version ?? ''}`);
       badge.classList.add('bridge-ready');
     } else {
-      badge.textContent = s.python_version
-        ? `Rust Symplectic Dual Engine (Python ${s.python_version})`
-        : 'Rust Symplectic Dual Engine';
+      badge.textContent = 'Native Rust Symplectic';
       badge.classList.remove('bridge-ready');
     }
   }

@@ -420,14 +420,14 @@ export class SubstructureLabModal {
                 class="sub-seg-btn active"
                 data-sub-mode="baryonic"
                 aria-pressed="true"
-                title="Baryonic hydro simulation with central disk tidal disruption and supernova cores"
+                data-tooltip="Baryonic hydro simulation with central disk tidal disruption and supernova cores"
               >Baryonic</button>
               <button
                 type="button"
                 class="sub-seg-btn"
                 data-sub-mode="dmo"
                 aria-pressed="false"
-                title="Dark-Matter-Only (DMO) benchmark without disk tidal stripping or core formation"
+                data-tooltip="Dark-Matter-Only (DMO) benchmark without disk tidal stripping or core formation"
               >DMO</button>
             </div>
 
@@ -439,13 +439,13 @@ export class SubstructureLabModal {
               <button type="button" class="sub-seg-btn" data-sub-tab="table" aria-pressed="false">Table</button>
             </div>
 
-            <button type="button" class="sub-action-btn sub-action-secondary" data-sub-csv title="Export subhalo catalog and diagnostics as CSV">
+            <button type="button" class="sub-action-btn sub-action-secondary" data-sub-csv data-tooltip="Export subhalo catalog and diagnostics as CSV">
               <span>CSV</span>
             </button>
-            <button type="button" class="sub-action-btn" data-sub-latex title="Copy ApJ LaTeX deluxetable to clipboard">
+            <button type="button" class="sub-action-btn" data-sub-latex data-tooltip="Copy ApJ LaTeX deluxetable to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn" data-sub-close aria-label="Close Substructure and Satellites Lab" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-sub-close aria-label="Close Substructure and Satellites Lab" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

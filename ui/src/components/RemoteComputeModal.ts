@@ -403,7 +403,7 @@ export class RemoteComputeModal {
               </p>
             </div>
           </div>
-          <button type="button" class="icon-btn" data-action="close" title="Close (Esc)" aria-label="Close Remote Compute Dialog">
+          <button type="button" class="icon-btn" data-action="close" data-tooltip="Close (Esc)" aria-label="Close Remote Compute Dialog">
             ${iconSvg('close', 14)}
           </button>
         </div>
@@ -423,7 +423,7 @@ export class RemoteComputeModal {
             <section class="rcm-rail-section">
               <div class="rcm-section-head">
                 <span class="rcm-section-title">Saved Cluster Profiles</span>
-                <button type="button" class="rcm-mini-btn" data-action="new-profile" title="Create a new cluster profile">
+                <button type="button" class="rcm-mini-btn" data-action="new-profile" data-tooltip="Create a new cluster profile">
                   + New
                 </button>
               </div>
@@ -972,7 +972,7 @@ export class RemoteComputeModal {
               </div>
               <div class="rcm-rail-sub">
                 <span class="rcm-rail-host">${escHtml(p.ssh_host)}</span>
-                <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" title="Delete profile" aria-label="Delete ${escHtml(p.name)}">
+                <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" data-tooltip="Delete profile" aria-label="Delete ${escHtml(p.name)}">
                   ${iconSvg('close', 11)}
                 </button>
               </div>
@@ -1147,7 +1147,7 @@ export class RemoteComputeModal {
                       data-part-cpus="${part.cpus}"
                       data-part-mem-gb="${memGb}"
                       data-part-gres="${escHtml(part.gres)}"
-                      title="Max time: ${escHtml(part.max_time)} | GRES: ${escHtml(part.gres)}"
+                      data-tooltip="Max time: ${escHtml(part.max_time)} | GRES: ${escHtml(part.gres)}"
                     >
                       <span class="rcm-part-name">${escHtml(part.name)}${part.is_default ? ' (default)' : ''}</span>
                       <span class="rcm-part-meta">${part.cpus}c / ${memGb} GB${hasGpu ? ` / ${escHtml(part.gres)}` : ''}</span>

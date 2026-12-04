@@ -1352,7 +1352,6 @@ function bootstrap(): void {
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar({
-    onSaveSnapshot: () => viewport.exportSnapshotPng(),
     onCycleProjectionAxis: (nextAxis) => {
       const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
         'select[data-slot="axis-select"], [data-fits-axis]',
@@ -4976,6 +4975,7 @@ function bootstrap(): void {
       onPinCompare: pinComparisonReference,
       onClearCompare: clearComparisonReference,
       onOpenExport: () => openExportStudio('figure'),
+      onSaveSnapshot: () => viewport.exportSnapshotPng(),
       onTogglePerfHud: togglePerfHud,
       onResetSplitRatio: () => split.resetRatio(),
       onCameraPreset: applyCameraPreset,

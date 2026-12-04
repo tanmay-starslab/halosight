@@ -143,6 +143,7 @@ export interface CommandPaletteActions {
   onPinCompare?: () => void;
   onClearCompare?: () => void;
   onOpenExport?: () => void;
+  onSaveSnapshot?: () => void;
   onTogglePerfHud?: () => void;
   onResetSplitRatio?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
@@ -2093,6 +2094,27 @@ export class CommandPalette {
       22,
       () => uisfx.toggle(),
     );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Auto-Orbit',
+      'O',
+      'orbit auto rotate spin turn camera 3d',
+      22,
+      () => store.patch({ autoOrbit: !store.get().autoOrbit }),
+    );
+    if (this.extraActions.onSaveSnapshot) {
+      const save = this.extraActions.onSaveSnapshot;
+      this.pushItem(
+        items,
+        'Actions',
+        'Save 3D Snapshot (PNG)',
+        'Current 3D view as a PNG',
+        'snapshot screenshot png save export image 3d capture',
+        21,
+        () => save(),
+      );
+    }
     this.pushItem(
       items,
       'Actions',

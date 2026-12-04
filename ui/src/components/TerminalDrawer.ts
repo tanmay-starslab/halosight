@@ -445,7 +445,7 @@ export class TerminalDrawer {
     if (this.status.cwd) {
       const cwdChip = document.createElement('span');
       cwdChip.className = 'terminal-meta-chip terminal-meta-cwd';
-      cwdChip.title = this.status.cwd;
+      cwdChip.dataset.tooltip = this.status.cwd;
       cwdChip.textContent = this.status.cwd;
       this.metaEl.appendChild(cwdChip);
     }

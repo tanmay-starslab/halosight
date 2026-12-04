@@ -1074,7 +1074,7 @@ export class LabsHubModal {
       uisfx.play('popover-close');
     }
     if (opts?.restoreFocus !== false) {
-      const fallback = document.querySelector<HTMLElement>('[data-shortcut="labs-hub"]');
+      const fallback = document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]');
       const target = resolveLabsHubRestoreFocusTarget(
         this.previouslyFocused,
         fallback,

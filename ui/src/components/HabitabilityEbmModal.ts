@@ -654,10 +654,10 @@ export class HabitabilityEbmModal {
                 <option value="toi_700d">TOI-700 d (0.163 AU, M2V)</option>
               </select>
             </div>
-            <button class="hab-btn" type="button" data-action="export-csv" title="Download 1D climate EBM latitude bands and hysteresis table as CSV">CSV</button>
-            <button class="hab-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX habitability scorecard">ApJ LaTeX</button>
-            <button class="hab-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="hab-btn" type="button" data-action="reset" title="Reset sliders to active planet preset">Reset</button>
+            <button class="hab-btn" type="button" data-action="export-csv" data-tooltip="Download 1D climate EBM latitude bands and hysteresis table as CSV">CSV</button>
+            <button class="hab-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX habitability scorecard">ApJ LaTeX</button>
+            <button class="hab-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="hab-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active planet preset">Reset</button>
             <button class="hab-close-btn" type="button" data-action="close" aria-label="Close Lab">
               ${iconSvg('close', 14)}
             </button>

@@ -394,7 +394,7 @@ export class BackgroundActivityDrawer {
         </div>
         <div class="bg-act-header-actions">
           <span class="bg-act-meta" data-slot="updated">--:--:--</span>
-          <button type="button" class="bg-act-btn" data-action="refresh" title="Refresh now">Refresh</button>
+          <button type="button" class="bg-act-btn" data-action="refresh" data-tooltip="Refresh now">Refresh</button>
           <button type="button" class="bg-act-btn" data-action="close" aria-label="Close Background Activity">Close</button>
         </div>
       </header>
@@ -501,7 +501,7 @@ export class BackgroundActivityDrawer {
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
-                    <span class="bg-act-row-name" title="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
+                    <span class="bg-act-row-name" data-tooltip="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
                     <span class="${statusCls}">${escapeHtml(job.status)}</span>
                   </div>
                   <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
@@ -538,7 +538,7 @@ export class BackgroundActivityDrawer {
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
-                    <span class="bg-act-row-name" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
+                    <span class="bg-act-row-name" data-tooltip="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
                     <span class="${statusCls}">${escapeHtml(task.status)}</span>
                   </div>
                   <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${task.progress}">
@@ -564,7 +564,7 @@ export class BackgroundActivityDrawer {
               const statusCls = entry.ok ? 'bg-act-timing-right' : 'bg-act-timing-right bg-act-timing-err';
               return `
                 <div class="bg-act-timing-row">
-                  <span class="bg-act-timing-ep" title="${escapeHtml(entry.endpoint)}">${escapeHtml(entry.endpoint)}</span>
+                  <span class="bg-act-timing-ep" data-tooltip="${escapeHtml(entry.endpoint)}">${escapeHtml(entry.endpoint)}</span>
                   <span class="${statusCls}">${escapeHtml(statusText)}</span>
                   <span class="bg-act-timing-right">${escapeHtml(formatDurationMs(entry.durationMs))}</span>
                   <span class="bg-act-timing-right">${formatTimestamp(entry.timestampMs)}</span>

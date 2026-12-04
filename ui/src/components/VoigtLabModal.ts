@@ -508,7 +508,7 @@ export class VoigtLabModal {
               class="icon-btn"
               data-vl-close
               aria-label="Close Voigt and AOD Fitting Lab"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
 
@@ -524,7 +524,7 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-upload
-              title="Upload observed 1D spectrum (CSV, ASCII, VPFIT, or 1D FITS)"
+              data-tooltip="Upload observed 1D spectrum (CSV, ASCII, VPFIT, or 1D FITS)"
             >
               ${iconSvg('folder', 12)}
               <span>Upload 1D</span>
@@ -548,7 +548,7 @@ export class VoigtLabModal {
               class="vl-btn active"
               data-vl-joint
               aria-pressed="true"
-              title="Simultaneously fit strong and weak doublet transitions with shared parameters"
+              data-tooltip="Simultaneously fit strong and weak doublet transitions with shared parameters"
             >Joint Doublet</button>
 
             <button
@@ -556,21 +556,21 @@ export class VoigtLabModal {
               class="vl-btn"
               data-vl-place-mode
               aria-pressed="false"
-              title="Click directly on the flux spectrum to place a new Voigt component"
+              data-tooltip="Click directly on the flux spectrum to place a new Voigt component"
             >Click to Place</button>
 
             <button
               type="button"
               class="vl-btn"
               data-vl-add-comp
-              title="Add a new Voigt component"
+              data-tooltip="Add a new Voigt component"
             >+ Add Comp</button>
 
             <button
               type="button"
               class="vl-btn vl-btn-primary"
               data-vl-fit
-              title="Run Damped Levenberg-Marquardt Voigt fit with Jacobian 1-sigma covariance"
+              data-tooltip="Run Damped Levenberg-Marquardt Voigt fit with Jacobian 1-sigma covariance"
             >
               ${iconSvg('refresh', 12)}
               <span>Fit LM</span>
@@ -580,14 +580,14 @@ export class VoigtLabModal {
               type="button"
               class="vl-btn"
               data-vl-copy-latex
-              title="Copy publication-ready ApJ deluxetable with 1-sigma uncertainties"
+              data-tooltip="Copy publication-ready ApJ deluxetable with 1-sigma uncertainties"
             >Copy ApJ LaTeX</button>
 
             <button
               type="button"
               class="vl-btn"
               data-vl-export-csv
-              title="Download fitted Voigt components and model metrics as CSV"
+              data-tooltip="Download fitted Voigt components and model metrics as CSV"
             >Export CSV</button>
           </div>
         </div>
@@ -612,7 +612,7 @@ export class VoigtLabModal {
               <div class="vl-section-head">
                 <span class="vl-panel-title" data-slot="vl-comp-count">Voigt Components (0)</span>
                 <div style="display:flex;gap:5px;">
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-auto-seed title="Auto-seed components from AOD peaks">Auto-Seed</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-auto-seed data-tooltip="Auto-seed components from AOD peaks">Auto-Seed</button>
                   <button type="button" class="vl-btn vl-btn-sm" data-vl-add-comp-side>+ Comp</button>
                 </div>
               </div>
@@ -1566,7 +1566,7 @@ export class VoigtLabModal {
               <input type="checkbox" data-comp-fix="${idx}" ${c.fixed ? 'checked' : ''} aria-label="Fix component ${idx + 1}" />
             </td>
             <td style="padding-top:5px;">
-              <button type="button" class="vl-del-btn" data-comp-del="${idx}" title="Remove component ${idx + 1}" aria-label="Remove component ${idx + 1}">${iconSvg('close', 11)}</button>
+              <button type="button" class="vl-del-btn" data-comp-del="${idx}" data-tooltip="Remove component ${idx + 1}" aria-label="Remove component ${idx + 1}">${iconSvg('close', 11)}</button>
             </td>
           </tr>
         `;

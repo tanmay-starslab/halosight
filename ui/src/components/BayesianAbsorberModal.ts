@@ -520,9 +520,9 @@ export class BayesianAbsorberModal {
               <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (c23.01 / FG20)</span>
             </div>
             <div class="ba-header-actions">
-              <button type="button" class="ba-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
-              <button type="button" class="ba-btn" data-action="export-csv" title="Download MCMC posterior CSV">CSV</button>
-              <button type="button" class="ba-btn" data-action="export-png" title="Save active publication canvas PNG">PNG</button>
+              <button type="button" class="ba-btn" data-action="export-latex" data-tooltip="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
+              <button type="button" class="ba-btn" data-action="export-csv" data-tooltip="Download MCMC posterior CSV">CSV</button>
+              <button type="button" class="ba-btn" data-action="export-png" data-tooltip="Save active publication canvas PNG">PNG</button>
               <button type="button" class="ba-btn ba-btn-primary" data-action="run-mcmc">Run MCMC Inference</button>
               <button type="button" class="ba-close-btn" data-action="close" aria-label="Close Bayesian Lab">&times;</button>
             </div>
@@ -912,13 +912,13 @@ export class BayesianAbsorberModal {
     const chips = this.presets
       .map(
         (p) =>
-          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.description)}">${escapeHtml(p.short_label)}</button>`,
+          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${escapeHtml(p.id)}" data-tooltip="${escapeHtml(p.description)}">${escapeHtml(p.short_label)}</button>`,
       )
       .join('');
     this.presetBarEl.innerHTML = `
       <span class="ba-preset-label">Presets</span>
       ${chips}
-      <button type="button" class="ba-chip ${this.activePresetId === 'active_sightline' ? 'active' : ''}" data-preset="active_sightline" title="Import multi-ion column densities directly from the active 3D sightline">Active Sightline</button>
+      <button type="button" class="ba-chip ${this.activePresetId === 'active_sightline' ? 'active' : ''}" data-preset="active_sightline" data-tooltip="Import multi-ion column densities directly from the active 3D sightline">Active Sightline</button>
     `;
     this.presetBarEl.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1033,10 +1033,10 @@ export class BayesianAbsorberModal {
               <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${row.ion} row ${idx + 1}" value="${row.sigma.toFixed(2)}" />
             </td>
             <td>
-              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" title="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
+              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" data-tooltip="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
             </td>
             <td>
-              <button type="button" class="ba-del-btn" data-col="del" aria-label="Remove ion constraint" title="Remove ion constraint">&times;</button>
+              <button type="button" class="ba-del-btn" data-col="del" aria-label="Remove ion constraint" data-tooltip="Remove ion constraint">&times;</button>
             </td>
           </tr>
         `;

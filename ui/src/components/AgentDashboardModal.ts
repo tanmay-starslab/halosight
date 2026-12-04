@@ -2141,7 +2141,7 @@ export class AgentDashboardModal {
           </div>
           <div class="agent-ws-card-actions">
             <button type="button" class="agent-ws-btn" data-view-skill="${escapeHtml(skill.id)}">${expanded ? 'Hide' : 'Inspect'}</button>
-            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}" ${isBlocked ? `disabled title="${escapeHtml(`Blocked by AI tool allowlist: ${blockedTools.join(', ')}`)}"` : ''}>${isBlocked ? 'Blocked' : 'Run'}</button>
+            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}" ${isBlocked ? `disabled data-tooltip="${escapeHtml(`Blocked by AI tool allowlist: ${blockedTools.join(', ')}`)}"` : ''}>${isBlocked ? 'Blocked' : 'Run'}</button>
           </div>
         </div>
         <p class="agent-ws-desc">${escapeHtml(skill.description)}</p>
@@ -2275,7 +2275,7 @@ export class AgentDashboardModal {
             <span class="agent-ws-badge">${auto.require_confirmation ? 'Confirm first' : 'Auto run'}</span>
           </div>
           <div class="agent-ws-card-actions">
-            <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeHtml(auto.id)}" aria-label="${escapeHtml(runLabel)} ${escapeHtml(auto.name)}" title="${escapeHtml(runTitle)}" ${runDisabled ? 'disabled' : ''}>
+            <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeHtml(auto.id)}" aria-label="${escapeHtml(runLabel)} ${escapeHtml(auto.name)}" data-tooltip="${escapeHtml(runTitle)}" ${runDisabled ? 'disabled' : ''}>
               ${escapeHtml(runLabel)}
             </button>
             ${
