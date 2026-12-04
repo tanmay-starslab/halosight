@@ -121,7 +121,7 @@ The same view opens FIRE-2 and TNG50 halos, TNG-Cluster halos and TNG100 cosmic-
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/spectra-grid-dark.jpg">
   <img src="docs/readme/spectra-grid-light.jpg" alt="Spectra grid: twelve CGM transitions along one TNG50 sightline with Voigt fits" width="100%">
 </picture>
-<p align="center"><sub>One sightline through TNG50 subhalo 488530, mock COS G130M at S/N 25</sub></p>
+<p align="center"><sub>One sightline through TNG50 subhalo 488530, mock COS line spread function at S/N 25</sub></p>
 </td>
 <td width="50%">
 <picture>
