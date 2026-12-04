@@ -1022,24 +1022,50 @@ pub fn absorption_path_length_dx(cosmo: FlatLcdmCosmology, z1: f64, z2: f64) -> 
 
 /// Advance cosmological redshift from `z_start` along a comoving path length `dl_comoving_kpc`
 /// [comoving kpc] by integrating $dz / d\chi = H(z) / c = (H_0 / c) E(z)$ with 4th-order
-/// Runge–Kutta (flat $\Lambda$CDM `cosmo`).
+/// Runge–Kutta (flat $\Lambda$CDM `cosmo`), capped at [`Z_HORIZON_MAX`] like
+/// [`advance_redshift_proper`].
 pub fn advance_redshift_comoving(cosmo: FlatLcdmCosmology, z_start: f64, dl_comoving_kpc: f64) -> f64 {
-    if !z_start.is_finite() || !dl_comoving_kpc.is_finite() || dl_comoving_kpc <= 0.0 {
-        return z_start.max(0.0);
-    }
     let h0_over_c_per_kpc = (cosmo.h0_kms_mpc * 1.0e-3) / C_LIGHT_KMS;
-    let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * cosmo.e_z(z) };
-
     // Sub-step every <= 25 Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
-    let n_steps = ((dl_comoving_kpc / 25_000.0).ceil() as usize).clamp(1, 100_000);
-    let h = dl_comoving_kpc / (n_steps as f64);
-    let mut z = z_start.max(0.0);
+    advance_redshift_capped(z_start, dl_comoving_kpc, 25_000.0, |z| h0_over_c_per_kpc * cosmo.e_z(z))
+}
+
+/// RK4 integration of `dz/dl` over `dl_kpc` in sub-steps of at most `max_step_kpc`, saturating at
+/// [`Z_HORIZON_MAX`] instead of running to `Inf`/`NaN` near the lookback horizon.
+fn advance_redshift_capped(z_start: f64, dl_kpc: f64, max_step_kpc: f64, dz_dl: impl Fn(f64) -> f64) -> f64 {
+    if !z_start.is_finite() {
+        return 0.0;
+    }
+    let z_init = z_start.clamp(0.0, Z_HORIZON_MAX);
+    if !dl_kpc.is_finite() || dl_kpc <= 0.0 || z_init >= Z_HORIZON_MAX {
+        return z_init;
+    }
+    let n_steps = ((dl_kpc / max_step_kpc).ceil() as usize).clamp(1, 100_000);
+    let h = dl_kpc / (n_steps as f64);
+    let ok = |z: f64| z.is_finite() && z < Z_HORIZON_MAX;
+    let mut z = z_init;
     for _ in 0..n_steps {
         let k1 = dz_dl(z);
-        let k2 = dz_dl(z + 0.5 * h * k1);
-        let k3 = dz_dl(z + 0.5 * h * k2);
-        let k4 = dz_dl(z + h * k3);
-        z += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        let z2 = z + 0.5 * h * k1;
+        if !ok(z2) {
+            return Z_HORIZON_MAX;
+        }
+        let k2 = dz_dl(z2);
+        let z3 = z + 0.5 * h * k2;
+        if !ok(z3) {
+            return Z_HORIZON_MAX;
+        }
+        let k3 = dz_dl(z3);
+        let z4 = z + h * k3;
+        if !ok(z4) {
+            return Z_HORIZON_MAX;
+        }
+        let k4 = dz_dl(z4);
+        let z_next = z + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        if !ok(z_next) {
+            return Z_HORIZON_MAX;
+        }
+        z = z_next;
     }
     z
 }
@@ -1065,6 +1091,18 @@ const Z_HORIZON_MAX: f64 = 1000.0;
 ///
 /// Uses composite Simpson quadrature in $u = \ln(1 + z)$ (machine precision in $< 5\,\mu\text{s}$).
 pub fn max_proper_length_to_horizon_kpc(cosmo: FlatLcdmCosmology, z_start: f64) -> f64 {
+    horizon_integral_kpc(cosmo, z_start, |_| 1.0)
+}
+
+/// Comoving distance [kpc] from `z_start` to [`Z_HORIZON_MAX`],
+/// $\chi_{\max}(z_0) = \frac{c}{H_0} \int_{z_0}^{Z_{\max}} \frac{dz}{E(z)}$
+/// (same $u = \ln(1 + z)$ Simpson rule as [`max_proper_length_to_horizon_kpc`], weight $1 + z$).
+pub fn max_comoving_length_to_horizon_kpc(cosmo: FlatLcdmCosmology, z_start: f64) -> f64 {
+    horizon_integral_kpc(cosmo, z_start, |u| u.exp())
+}
+
+/// $\frac{c}{H_0} \int_{\ln(1 + z_0)}^{\ln(1 + Z_{\max})} \frac{w(u)}{E(e^u - 1)}\,du$.
+fn horizon_integral_kpc(cosmo: FlatLcdmCosmology, z_start: f64, w: impl Fn(f64) -> f64) -> f64 {
     if !z_start.is_finite() {
         return 0.0;
     }
@@ -1077,7 +1115,7 @@ pub fn max_proper_length_to_horizon_kpc(cosmo: FlatLcdmCosmology, z_start: f64) 
     const N_PANELS: usize = 512; // 1024 sub-intervals
     let n = 2 * N_PANELS;
     let du = (u1 - u0) / (n as f64);
-    let f = |u: f64| -> f64 { 1.0 / cosmo.e_z(u.exp() - 1.0) };
+    let f = |u: f64| -> f64 { w(u) / cosmo.e_z(u.exp() - 1.0) };
 
     let mut sum = f(u0) + f(u1);
     for i in 1..n {
@@ -1089,54 +1127,24 @@ pub fn max_proper_length_to_horizon_kpc(cosmo: FlatLcdmCosmology, z_start: f64) 
 }
 
 pub fn advance_redshift_proper(cosmo: FlatLcdmCosmology, z_start: f64, dl_proper_kpc: f64) -> f64 {
-    if !z_start.is_finite() {
-        return 0.0;
-    }
-    let z_init = z_start.clamp(0.0, Z_HORIZON_MAX);
-    if !dl_proper_kpc.is_finite() || dl_proper_kpc <= 0.0 || z_init >= Z_HORIZON_MAX {
-        return z_init;
-    }
     let h0_over_c_per_kpc = (cosmo.h0_kms_mpc * 1.0e-3) / C_LIGHT_KMS;
-    let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * (1.0 + z) * cosmo.e_z(z) };
-
     // Sub-step every <= 10 proper Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
-    let n_steps = ((dl_proper_kpc / 10_000.0).ceil() as usize).clamp(1, 100_000);
-    let h = dl_proper_kpc / (n_steps as f64);
-    let mut z = z_init;
-    for _ in 0..n_steps {
-        if z >= Z_HORIZON_MAX {
-            return Z_HORIZON_MAX;
-        }
-        let k1 = dz_dl(z);
-        let z2 = z + 0.5 * h * k1;
-        if !z2.is_finite() || z2 >= Z_HORIZON_MAX {
-            return Z_HORIZON_MAX;
-        }
-        let k2 = dz_dl(z2);
-        let z3 = z + 0.5 * h * k2;
-        if !z3.is_finite() || z3 >= Z_HORIZON_MAX {
-            return Z_HORIZON_MAX;
-        }
-        let k3 = dz_dl(z3);
-        let z4 = z + h * k3;
-        if !z4.is_finite() || z4 >= Z_HORIZON_MAX {
-            return Z_HORIZON_MAX;
-        }
-        let k4 = dz_dl(z4);
-        let z_next = z + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
-        if !z_next.is_finite() || z_next >= Z_HORIZON_MAX {
-            return Z_HORIZON_MAX;
-        }
-        z = z_next;
-    }
-    z
+    advance_redshift_capped(z_start, dl_proper_kpc, 10_000.0, |z| {
+        h0_over_c_per_kpc * (1.0 + z) * cosmo.e_z(z)
+    })
 }
 
-/// Precomputed monotonic cubic-Hermite lookup table for cosmological redshift $z(s)$ along
-/// proper path length $s \in [0, L_{\mathrm{total}}]$ [kpc], replacing $O(N_{\mathrm{cells}} \cdot L_{\mathrm{total}})$
+/// Precomputed monotonic cubic-Hermite lookup table for cosmological redshift $z(s)$ along the
+/// box path coordinate $s \in [0, L_{\mathrm{total}}]$ [kpc], replacing $O(N_{\mathrm{cells}} \cdot L_{\mathrm{total}})$
 /// redundant RK4 integrations with a single $O(L_{\mathrm{total}})$ RK4 sweep + $O(1)$ evaluation.
-struct RedshiftProperLut {
+///
+/// `s` is snapshot box length (proper kpc at the snapshot redshift), so the light-ray comoving
+/// distance is $\chi = (1 + z_{\mathrm{snap}})\,s$ and $dz/ds = (1 + z_{\mathrm{snap}})(H_0/c)E(z)$,
+/// as yt/Trident `LightRay` do with the comoving segment length (`Mpccm/h`).
+struct RedshiftLut {
     cosmo: FlatLcdmCosmology,
+    /// Comoving kpc per box kpc, $1 + z_{\mathrm{snap}}$.
+    chi_per_s: f64,
     z0: f64,
     total_len: f64,
     step_kpc: f64,
@@ -1146,8 +1154,8 @@ struct RedshiftProperLut {
     dz_ds_nodes: Vec<f64>,
 }
 
-impl RedshiftProperLut {
-    fn new(cosmo: FlatLcdmCosmology, z_start: f64, total_length_kpc: f64) -> Self {
+impl RedshiftLut {
+    fn new(cosmo: FlatLcdmCosmology, z_start: f64, total_length_kpc: f64, chi_per_s: f64) -> Self {
         let z0 = if z_start.is_finite() {
             z_start.clamp(0.0, Z_HORIZON_MAX)
         } else {
@@ -1156,6 +1164,7 @@ impl RedshiftProperLut {
         if !total_length_kpc.is_finite() || total_length_kpc <= 0.0 {
             return Self {
                 cosmo,
+                chi_per_s,
                 z0,
                 total_len: 0.0,
                 step_kpc: 1.0,
@@ -1167,9 +1176,9 @@ impl RedshiftProperLut {
         }
 
         let h0_over_c_per_kpc = (cosmo.h0_kms_mpc * 1.0e-3) / C_LIGHT_KMS;
-        let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * (1.0 + z) * cosmo.e_z(z) };
+        let dz_dl = |z: f64| -> f64 { chi_per_s * h0_over_c_per_kpc * cosmo.e_z(z) };
 
-        // Step <= 500 proper kpc so cubic-Hermite interpolation maintains < 1e-13 accuracy
+        // Step <= 500 box kpc so cubic-Hermite interpolation maintains < 1e-13 accuracy
         // across all cosmological redshifts (z = 0..10+) while keeping table size tiny (~32 KB/Gpc).
         let n_steps = ((total_length_kpc / 500.0).ceil() as usize).clamp(1, 200_000);
         let h = total_length_kpc / (n_steps as f64);
@@ -1220,6 +1229,7 @@ impl RedshiftProperLut {
 
         Self {
             cosmo,
+            chi_per_s,
             z0,
             total_len: total_length_kpc,
             step_kpc: h,
@@ -1245,7 +1255,7 @@ impl RedshiftProperLut {
         let z_b = self.z_nodes[idx + 1];
         if self.use_rk4_fallback {
             let ds = (s_kpc - (idx as f64) * self.step_kpc).max(0.0);
-            return advance_redshift_proper(self.cosmo, z_a, ds).clamp(z_a, z_b);
+            return advance_redshift_comoving(self.cosmo, z_a, self.chi_per_s * ds).clamp(z_a, z_b);
         }
         let t = (u - idx as f64).clamp(0.0, 1.0);
         let t2 = t * t;
@@ -1307,7 +1317,7 @@ pub struct CompoundRayResult {
     pub delta_z: f64,
     /// Total Bahcall & Peebles (1969, ApJ, 156, L7) absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$.
     pub delta_x: f64,
-    /// Requested total physical (proper) path length [kpc].
+    /// Traced total path length in box coordinates (proper kpc at the snapshot redshift) [kpc].
     pub total_length_kpc: f64,
     /// Sum of all Voronoi cell chord lengths $\sum \Delta l$ [kpc] (conserved to $< 10^{-10}$ kpc).
     pub covered_length_kpc: f64,
@@ -1319,6 +1329,16 @@ pub struct CompoundRayResult {
     pub n_wraps: usize,
     /// Whether cosmological Hubble flow was added to `v_los_kms`.
     pub hubble_flow: bool,
+    /// Whether the ray was tiled through periodic images (see [`verified_periodic_box`]).
+    #[serde(default)]
+    pub periodic: bool,
+    /// The ray is shorter than requested because of the lookback horizon or the slab-segment cap.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Plain-language notes on truncation, a refused periodic flag, or `z_start` differing from
+    /// the snapshot redshift.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// Cosmology used for $z(s)$, $\Delta X$ and the horizon cut (snapshot header, else Planck 2018).
     #[serde(default)]
     pub cosmology: FlatLcdmCosmology,
@@ -1360,6 +1380,21 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
     (box_origin, l_box)
 }
 
+/// The periodic cube `(origin, L)` when the snapshot is a genuine full periodic box: `meta.periodic`
+/// set, a recorded `box_size_kpc`, and the data inside `[0, L]^3` (padded by 5% for cell support).
+/// Returns `None` when the period or origin would have to be inferred, so such snapshots are never
+/// tiled with a guessed box (#1460).
+pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Option<([f64; 3], f64)> {
+    let l_box = snapshot.meta.box_size_kpc;
+    if !snapshot.meta.periodic || !l_box.is_finite() || l_box <= 0.0 {
+        return None;
+    }
+    let tol = 0.05 * l_box;
+    (0..3)
+        .all(|a| index.support_min[a] >= -tol && index.support_max[a] <= l_box + tol)
+        .then_some(([0.0; 3], l_box))
+}
+
 /// Maximum effective periodic wrap ratio (`total_length_kpc / box_size_kpc`) allowed for API requests.
 pub const MAX_COMPOUND_RAY_BOX_WRAPS: usize = 256;
 /// Hard ceiling on periodic slab-intersection wrap segments inside compound raycasting.
@@ -1370,10 +1405,24 @@ pub fn periodic_box_size_kpc(snapshot: &GasSnapshot, index: &SpatialIndex) -> f6
     resolve_periodic_box(snapshot, index).1
 }
 
-/// Return the horizon-truncated proper ray length [kpc] for a compound ray starting at `z_start`.
+/// Comoving kpc per snapshot box kpc, $1 + z_{\mathrm{snap}}$ (box coordinates are proper at the
+/// snapshot redshift). Falls back to `z_fallback` when the snapshot redshift is unknown.
+pub fn compound_chi_per_box_kpc(snapshot_redshift: f64, z_fallback: f64) -> f64 {
+    let z = if snapshot_redshift.is_finite() && snapshot_redshift >= 0.0 {
+        snapshot_redshift
+    } else {
+        z_fallback
+    };
+    1.0 + z.clamp(0.0, Z_HORIZON_MAX)
+}
+
+/// Return the horizon-truncated ray length [box kpc] for a compound ray starting at `z_start` in a
+/// snapshot at redshift `snapshot_redshift`: the comoving distance to [`Z_HORIZON_MAX`] divided by
+/// $1 + z_{\mathrm{snap}}$.
 pub fn effective_compound_ray_length_kpc(
     cosmo: FlatLcdmCosmology,
     z_start: f64,
+    snapshot_redshift: f64,
     total_length_kpc: f64,
 ) -> f64 {
     let z0 = if z_start.is_finite() {
@@ -1382,24 +1431,35 @@ pub fn effective_compound_ray_length_kpc(
         0.0
     };
     if total_length_kpc.is_finite() && total_length_kpc > 0.0 {
-        total_length_kpc.min(max_proper_length_to_horizon_kpc(cosmo, z0))
+        let chi_per_s = compound_chi_per_box_kpc(snapshot_redshift, z0);
+        total_length_kpc.min(max_comoving_length_to_horizon_kpc(cosmo, z0) / chi_per_s)
     } else {
         0.0
     }
+}
+
+/// Redshift reached after `length_kpc` box kpc from `z_start` (same $z(s)$ as the compound ray).
+pub fn compound_ray_z_end(cosmo: FlatLcdmCosmology, z_start: f64, snapshot_redshift: f64, length_kpc: f64) -> f64 {
+    let chi_per_s = compound_chi_per_box_kpc(snapshot_redshift, z_start);
+    advance_redshift_comoving(cosmo, z_start, chi_per_s * length_kpc)
 }
 
 /// Cast a compound cosmological light-ray that wraps across periodic cubic simulation
 /// boundaries via exact slab intersection (`yt` / `Trident` `make_compound_ray`).
 ///
 /// Preserves exact path length $|\sum \Delta l - L| < 10^{-10}\,\mathrm{kpc}$ across arbitrary
-/// numbers of box wraps, advances cosmological redshift $z(s)$ along physical (proper) kpc via
-/// $dz / dl_{\mathrm{prop}} = (1 + z)\,H(z) / c$ in the snapshot cosmology
-/// ([`crate::snapshot::SnapshotMeta::cosmology_or_planck18`]), computes the absorption path length
-/// $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$ (Bahcall & Peebles 1969, ApJ, 156, L7),
-/// and optionally adds cosmological Hubble-flow recession velocity to `v_los_kms`.
+/// numbers of box wraps. Lengths are box coordinates (proper kpc at the snapshot redshift), so
+/// columns use them directly, while $z(s)$ follows the comoving distance
+/// $\chi = (1 + z_{\mathrm{snap}})\,s$ with $dz / d\chi = H(z) / c$ in the snapshot cosmology
+/// ([`crate::snapshot::SnapshotMeta::cosmology_or_planck18`]), as in yt/Trident `LightRay`.
+/// Computes the absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$
+/// (Bahcall & Peebles 1969, ApJ, 156, L7) and optionally the Hubble-flow velocity, composed with
+/// the peculiar Doppler shift as $1 + z_{\mathrm{eff}} = (1 + z_{\mathrm{cos}})(1 + z_{\mathrm{dopp}})$
+/// (Peacock 1999, eq. 3.75; Trident `light_ray.py`).
 ///
-/// Only snapshots with `meta.periodic` are wrapped. Any other snapshot (crop, cutout, NPZ,
-/// synthetic halo) gets one chord through its data support, with `s = 0` at the entry point.
+/// Only snapshots passing [`verified_periodic_box`] are wrapped, with periodic images of the
+/// face cells. Any other snapshot (crop, cutout, NPZ, synthetic halo) gets one chord through its
+/// data support, with `s = 0` at the entry point.
 pub fn cast_compound_periodic_ray(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
@@ -1454,12 +1514,34 @@ pub fn cast_compound_periodic_ray_cancellable(
     } else {
         0.0
     };
-    let (box_origin, l_box) = resolve_periodic_box(snapshot, index);
+    let verified_box = verified_periodic_box(snapshot, index);
+    let (box_origin, l_box) = verified_box.unwrap_or_else(|| resolve_periodic_box(snapshot, index));
     let cosmo = snapshot.meta.cosmology_or_planck18();
+    let z_snap = snapshot.meta.redshift;
+    let chi_per_s = compound_chi_per_box_kpc(z_snap, z0);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncated = false;
+    if snapshot.meta.periodic && verified_box.is_none() {
+        warnings.push(
+            "Snapshot is marked periodic but its box size or origin is not recorded, so the ray was not wrapped"
+                .to_string(),
+        );
+    }
+    if z_snap.is_finite() && (z0 - z_snap).abs() > 1e-6 {
+        warnings.push(format!(
+            "z_start {z0:.4} differs from the snapshot redshift {z_snap:.4}; gas positions and densities are those at the snapshot redshift"
+        ));
+    }
 
-    // Truncate the ray at the cosmic lookback horizon c * t_univ(z0) (z <= Z_HORIZON_MAX)
-    // so gas columns and multi-messenger integrals never accumulate past the beginning of the universe.
-    let effective_length_kpc = effective_compound_ray_length_kpc(cosmo, z0, total_length_kpc);
+    // Truncate the ray at the comoving distance to Z_HORIZON_MAX so gas columns and
+    // multi-messenger integrals never accumulate past the beginning of the universe.
+    let effective_length_kpc = effective_compound_ray_length_kpc(cosmo, z0, z_snap, total_length_kpc);
+    if total_length_kpc.is_finite() && effective_length_kpc < total_length_kpc {
+        truncated = true;
+        warnings.push(format!(
+            "Ray cut at the lookback horizon: {effective_length_kpc:.1} of {total_length_kpc:.1} kpc"
+        ));
+    }
 
     let dir_norm_sq = direction[0] * direction[0]
         + direction[1] * direction[1]
@@ -1481,6 +1563,9 @@ pub fn cast_compound_periodic_ray_cancellable(
             box_origin_kpc: box_origin,
             n_wraps: 0,
             hubble_flow,
+            periodic: verified_box.is_some(),
+            truncated,
+            warnings,
             cosmology: cosmo,
             segments: Vec::new(),
             sample_redshifts: Vec::new(),
@@ -1511,7 +1596,7 @@ pub fn cast_compound_periodic_ray_cancellable(
         direction[2] / norm,
     ];
 
-    let periodic = snapshot.meta.periodic;
+    let periodic = verified_box.is_some();
     // Wrap starting position into [box_origin, box_origin + l_box)
     let mut pos: [f64; 3] = std::array::from_fn(|a| {
         box_origin[a] + (origin_kpc[a] - box_origin[a]).rem_euclid(l_box)
@@ -1625,6 +1710,12 @@ pub fn cast_compound_periodic_ray_cancellable(
     // `delta_z`, `delta_x`, and `multi_messenger.path_length_kpc` stay consistent with the
     // segments and column densities actually integrated.
     let actual_length_kpc = s_cum;
+    if periodic && actual_length_kpc < effective_length_kpc - 1e-9 * effective_length_kpc.max(1.0) {
+        truncated = true;
+        warnings.push(format!(
+            "Ray stopped after {MAX_COMPOUND_RAY_SLAB_SEGMENTS} box segments: {actual_length_kpc:.1} of {effective_length_kpc:.1} kpc"
+        ));
+    }
 
     const WRAP_TRACE_BATCH_SIZE: usize = 32;
 
@@ -1632,7 +1723,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     //    KD-tree segments in bounded parallel batches so per-wrap trace buffers are drained and
     //    released per batch instead of accumulating simultaneously across all wraps.
     let (z_lut, traced_opt) = rayon::join(
-        || RedshiftProperLut::new(cosmo, z0, actual_length_kpc),
+        || RedshiftLut::new(cosmo, z0, actual_length_kpc, chi_per_s),
         || {
             let mut raw_cells: Vec<(usize, f64, f64)> = Vec::new();
             let mut wrap_cell_counts: Vec<usize> = Vec::with_capacity(wrap_specs.len());
@@ -1712,6 +1803,22 @@ pub fn cast_compound_periodic_ray_cancellable(
     let (mut samples, sample_redshifts): (Vec<RayCellSample>, Vec<f64>) = raw_cells
         .into_par_iter()
         .map(|(cell_idx, s_mid, dl_kpc)| {
+            if is_cancelled() {
+                // Cheap placeholder; the whole result is discarded below.
+                return (
+                    RayCellSample {
+                        s_kpc: s_mid,
+                        dl_kpc,
+                        v_los_kms: 0.0,
+                        nh_cm3: 0.0,
+                        temp_k: 0.0,
+                        z_zsun: 0.0,
+                        cell_index: cell_idx,
+                        ion_densities: [0.0; NUM_IONS],
+                    },
+                    z0,
+                );
+            }
             let nh = snapshot.nh_cm3[cell_idx] as f64;
             let temp = snapshot.temp_k[cell_idx] as f64;
             let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
@@ -1738,6 +1845,9 @@ pub fn cast_compound_periodic_ray_cancellable(
             )
         })
         .unzip();
+    if is_cancelled() {
+        return None;
+    }
 
     // Integrate column densities & multi-messenger observables (with local 1/(1+z(s)) weighting)
     let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
@@ -1779,11 +1889,18 @@ pub fn cast_compound_periodic_ray_cancellable(
     }
 
     if hubble_flow {
-        // After kSZ (peculiar-only): add exact cosmological Hubble recession velocity
-        // v_H(s) = c * (z(s) - z_start) / (1 + z_start), strictly monotonic along the ray.
+        // After kSZ (peculiar-only): velocity offset from z_start of the effective redshift
+        // 1 + z_eff = (1 + z(s)) (1 + z_dopp), with the relativistic Doppler shift
+        // 1 + z_dopp = (1 + v_los / c) / sqrt(1 - |v|^2 / c^2) (Peacock 1999, eq. 3.75; Trident
+        // light_ray.py), so v = c [(1 + z_eff) / (1 + z_start) - 1].
         let inv_1pz0 = 1.0 / (1.0 + z0);
         for (sample, &z_cell) in samples.iter_mut().zip(sample_redshifts.iter()) {
-            sample.v_los_kms += C_LIGHT_KMS * (z_cell - z0) * inv_1pz0;
+            let i = sample.cell_index;
+            let v2 = (snapshot.vx_kms[i] as f64).powi(2)
+                + (snapshot.vy_kms[i] as f64).powi(2)
+                + (snapshot.vz_kms[i] as f64).powi(2);
+            let one_p_zdopp = (1.0 + sample.v_los_kms / C_LIGHT_KMS) / (1.0 - v2 / (C_LIGHT_KMS * C_LIGHT_KMS)).sqrt();
+            sample.v_los_kms = C_LIGHT_KMS * ((1.0 + z_cell) * one_p_zdopp * inv_1pz0 - 1.0);
         }
     }
 
@@ -1815,6 +1932,9 @@ pub fn cast_compound_periodic_ray_cancellable(
         box_origin_kpc: box_origin,
         n_wraps: segments.len(),
         hubble_flow,
+        periodic,
+        truncated,
+        warnings,
         cosmology: cosmo,
         segments,
         sample_redshifts,
