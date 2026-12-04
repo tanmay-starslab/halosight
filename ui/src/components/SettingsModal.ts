@@ -167,6 +167,8 @@ export interface BackendPackageStatusItem {
   version: string | null;
   mode: BackendExecutionMode;
   effective_mode?: string;
+  /** False when the package is detected but HaloSight does not execute it (built-in engine runs). */
+  upstream_exec?: boolean;
   install_cmd: string;
   upgrade_cmd?: string;
   mamba_cmd?: string;
@@ -3318,10 +3320,17 @@ export class SettingsModal {
         const normKey = pkg.id.trim().toLowerCase();
         const activeMode: BackendExecutionMode =
           localModes[normKey] ?? pkg.mode ?? 'auto';
-        const statusText = pkg.installed
-          ? `Native Upstream ${pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed'}`
-          : 'Built-in Preview';
-        const statusClass = pkg.installed ? 'is-native' : 'is-preview';
+        const runsUpstream = pkg.installed && pkg.upstream_exec !== false;
+        const verText = pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed';
+        const statusText = runsUpstream
+          ? `Native Upstream ${verText}`
+          : pkg.installed
+            ? `Detected ${verText}`
+            : 'Built-in Preview';
+        const statusClass = runsUpstream ? 'is-native' : 'is-preview';
+        const statusTip = pkg.installed && !runsUpstream
+          ? ' data-tooltip="Installed, but HaloSight does not call it yet; the built-in engine runs"'
+          : '';
         const cmd = this.resolveCommandForPackage(pkg);
         const cmdBtnLabel =
           this.backendsCmdFlavor === 'upgrade'
@@ -3336,7 +3345,7 @@ export class SettingsModal {
               <div class="settings-backend-head">
                 <span class="settings-backend-name">${escapeHtml(pkg.name)}</span>
                 <span class="settings-backend-cat">${escapeHtml(pkg.category)}</span>
-                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}">${escapeHtml(statusText)}</span>
+                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}"${statusTip}>${escapeHtml(statusText)}</span>
               </div>
               <div class="settings-backend-meta mono">
                 <span>${pkg.kind === 'binary' ? 'CLI' : 'import'} ${escapeHtml(pkg.import_name)}</span>

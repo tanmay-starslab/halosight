@@ -175,6 +175,24 @@ describe('Phase B6: Backend Provenance Resolution & Live Status Cache', () => {
     assert.equal(unprobed.label, 'Built-in Preview');
   });
 
+  it('labels an installed package that HaloSight does not execute as Built-in Preview (89C)', () => {
+    const payload = makeMockPayload();
+    const prospector = payload.packages.find((p) => p.id === 'prospector')!;
+    const detectedOnly = {
+      ...payload,
+      packages: payload.packages.map((p) =>
+        p === prospector ? { ...p, installed: true, version: '1.4.1', upstream_exec: false } : p,
+      ),
+    };
+    const res = resolveToolkitBackendProvenance('prospector', detectedOnly, {});
+    assert.equal(res.kind, 'preview');
+    assert.equal(res.label, 'Built-in Preview');
+    assert.equal(res.installed, true);
+    assert.ok(res.tooltip.includes('still runs the built-in engine'));
+    // Servers that predate upstream_exec keep the old behaviour.
+    assert.equal(resolveToolkitBackendProvenance('pyneb', payload, {}).kind, 'native');
+  });
+
   it('fetches /api/backends/status with caching, force refresh, error fallback, and subscriber updates', async () => {
     const payload = makeMockPayload();
     const seenUrls: string[] = [];

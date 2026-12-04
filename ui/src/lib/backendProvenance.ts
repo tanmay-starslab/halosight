@@ -187,7 +187,7 @@ export function resolveToolkitBackendProvenance(
     return {
       pkg,
       mode,
-      isNative: pkg.installed && mode !== 'preview',
+      isNative: pkg.installed && mode !== 'preview' && pkg.upstream_exec !== false,
     };
   });
 
@@ -235,8 +235,9 @@ export function resolveToolkitBackendProvenance(
       probed,
       version,
       packageIds,
-      tooltip:
-        'Built-in Preview forced in Settings (upstream package is installed). Click to open Settings > Scientific Backends.',
+      tooltip: installedStates.some((s) => s.mode !== 'preview' && s.pkg.upstream_exec === false)
+        ? 'Upstream package installed, but this toolkit still runs the built-in engine. Click to open Settings > Scientific Backends.'
+        : 'Built-in Preview forced in Settings (upstream package is installed). Click to open Settings > Scientific Backends.',
     };
   }
 

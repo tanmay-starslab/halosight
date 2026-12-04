@@ -1852,37 +1852,39 @@ fn try_run_python_rbcodes_bridge(
     let payload_bytes = serde_json::to_vec(&payload).ok()?;
 
     let bridge_script = r#"
-import json, math, sys
+import contextlib, json, math, sys
 import numpy as np
 from rbcodes.GUIs.rb_spec import rb_spec
 
 cfg = json.load(sys.stdin)
 
-spec = rb_spec.from_data(
-    np.asarray(cfg["wave"], dtype=float),
-    np.asarray(cfg["flux"], dtype=float),
-    np.asarray(cfg["error"], dtype=float),
-)
-spec.shift_spec(float(cfg["z_abs"]))
-spec.slice_spec(
-    float(cfg["rest_wavelength_a"]),
-    -float(cfg["slice_half_width_kms"]),
-    float(cfg["slice_half_width_kms"]),
-    use_vel=True,
-)
-spec.fit_continuum(
-    mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
-    order=int(cfg["poly_order"]),
-    use_weights=True,
-    legendre=bool(cfg["is_legendre"]),
-)
-spec.compute_EW(
-    float(cfg["rest_wavelength_a"]),
-    vmin=float(cfg["v_min_kms"]),
-    vmax=float(cfg["v_max_kms"]),
-    f0=float(cfg["f_osc"]),
-    SNR=True,
-)
+# rbcodes prints progress to stdout; keep stdout for the JSON result only.
+with contextlib.redirect_stdout(sys.stderr):
+  spec = rb_spec.from_data(
+      np.asarray(cfg["wave"], dtype=float),
+      np.asarray(cfg["flux"], dtype=float),
+      np.asarray(cfg["error"], dtype=float),
+  )
+  spec.shift_spec(float(cfg["z_abs"]))
+  spec.slice_spec(
+      float(cfg["rest_wavelength_a"]),
+      -float(cfg["slice_half_width_kms"]),
+      float(cfg["slice_half_width_kms"]),
+      use_vel=True,
+  )
+  # rb_spec.fit_continuum takes the Legendre order as `Legendre=` (rbcodes 3.x); it has no
+  # non-interactive Chebyshev fit, so the bridge is only called for the Legendre basis.
+  spec.fit_continuum(
+      mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
+      Legendre=int(cfg["poly_order"]),
+      use_weights=True,
+  )
+  spec.compute_EW(
+      float(cfg["rest_wavelength_a"]),
+      vmin=float(cfg["v_min_kms"]),
+      vmax=float(cfg["v_max_kms"]),
+      SNR=True,
+  )
 def opt_finite(val):
     try:
         f = float(val)
@@ -2000,7 +2002,10 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
     );
 
     let mut engine_used = "native_rust_rbcodes".to_string();
-    if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed {
+    if req.prefer_python_bridge
+        && req.continuum_basis == ContinuumBasis::Legendre
+        && detect_local_rbcodes_bridge().rbcodes_installed
+    {
         if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error) {
             measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
             measurements.ew_rest_err_a =

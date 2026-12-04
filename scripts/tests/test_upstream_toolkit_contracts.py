@@ -266,3 +266,64 @@ def test_upstream_runner_input_file_extension_validation_invariants() -> None:
         "/api/backends/mode",
     ):
         assert f'"{route}"' in lib_src, f"Expected route {route} wired in lib.rs"
+
+
+# --- 89C: real-execution matrix (docs/TOOLKIT_UPSTREAM_MATRIX.md) -----------------------------
+
+MATRIX_MD = REPO_ROOT / "docs" / "TOOLKIT_UPSTREAM_MATRIX.md"
+CORE_SRC = REPO_ROOT / "crates" / "cgs-core" / "src"
+
+
+def _matrix_rows() -> dict[str, list[str]]:
+    rows = {}
+    for line in MATRIX_MD.read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 5 and cells[0] not in ("Toolkit", "---"):
+            rows[cells[0]] = cells
+    return rows
+
+
+def test_matrix_has_one_row_per_core_toolkit() -> None:
+    import toolkit_upstream_matrix as tm
+
+    stems = sorted(p.name[: -len("_toolkit.rs")] for p in CORE_SRC.glob("*_toolkit.rs"))
+    assert stems == sorted(tm.TOOLKITS), "toolkit_upstream_matrix.TOOLKITS must list every cgs-core toolkit"
+    assert len(stems) == 46
+    rows = _matrix_rows()
+    assert sorted(rows) == sorted(tm.TOOLKITS.values())
+    ui_ids = set(re.findall(r"'([a-z0-9-]+)'", UI_TOOLKIT_IDS_TS.read_text(encoding="utf-8").split("] as const")[0]))
+    assert set(rows) <= ui_ids, f"matrix ids missing from toolkitIds.ts: {set(rows) - ui_ids}"
+
+
+def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
+    rows = _matrix_rows()
+    for tid, (_, installed, endpoint, _route, modes) in rows.items():
+        for mode in modes.split("<br>"):
+            if mode.startswith("upstream"):
+                assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
+                assert installed != "not installed", f"{tid}: upstream run but package not installed"
+        if endpoint != "native Rust":
+            assert tid in ("pyneb", "rbcodes"), f"{tid}: only pyneb and rbcodes endpoints can run upstream"
+    # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
+    assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
+    rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
+    assert 'Legendre=int(cfg["poly_order"])' in rb_src and "redirect_stdout(sys.stderr)" in rb_src
+
+
+def test_backends_upstream_exec_list_matches_matrix() -> None:
+    """Every backend that the UI may label as upstream must have an execution path in the matrix."""
+    src = BACKENDS_API_RS.read_text(encoding="utf-8")
+    block = src.split("pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[", 1)[1].split("];", 1)[0]
+    exec_ids = set(re.findall(r'"([a-z0-9-]+)"', block))
+    rows = _matrix_rows()
+    upstream_tids = {
+        tid for tid, (_, _, endpoint, _, modes) in rows.items() if endpoint != "native Rust" or "upstream" in modes
+    }
+    backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
+                      "dynesty": "emcee-dynesty"}
+    core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
+    unverified = {"cloudy", "agama"}  # code path exists; not installable on the CI/sc112 hosts
+    for bid in sorted(exec_ids - core_deps - unverified):
+        assert backend_to_tid.get(bid, bid) in upstream_tids, f"{bid} is labelled upstream without an observed run"
+    for tid in upstream_tids:
+        assert tid in set(backend_to_tid.get(b, b) for b in exec_ids), f"{tid} runs upstream but is not in the list"

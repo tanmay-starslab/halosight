@@ -1234,7 +1234,7 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
         return None
     from colossus.cosmology import cosmology  # type: ignore
     from colossus.halo import concentration  # type: ignore
-    from colossus.lss import bias as col_bias, mass_function  # type: ignore
+    from colossus.lss import bias as col_bias, mass_function, peaks  # type: ignore
 
     cosmo = cosmology.setCosmology("planck18")
     z = float(cosmo_cfg.get("z", 0.0))
@@ -1248,7 +1248,7 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
     model = str(cosmo_cfg.get("hmf_model", "tinker08"))
     dn_dlnm = mass_function.massFunction(m_h, z, mdef=mdef, model=model, q_out="dndlnM")
     dn_dlog10m = dn_dlnm * math.log(10.0) * (cosmo.h ** 3)
-    sigma = cosmo.sigma(cosmo.lagrangianR(m_h), z)
+    sigma = cosmo.sigma(peaks.lagrangianR(m_h), z)  # R in comoving Mpc/h for M in Msun/h
     c200 = concentration.concentration(m_h, "200c", z, model="diemer19")
     b_arr = col_bias.haloBias(m_h, model="tinker10", z=z, mdef=mdef)
 
@@ -1552,6 +1552,7 @@ def _try_run_upstream_galpy(
         return None
     import astropy.units as u  # type: ignore
     from galpy.orbit import Orbit  # type: ignore
+    from galpy.util.conversion import get_physical  # type: ignore
     from galpy.potential import (  # type: ignore
         HernquistPotential,
         JaffePotential,
@@ -1605,21 +1606,21 @@ def _try_run_upstream_galpy(
             ]
         )
         o.integrate(ts, pots)
-        x = np.asarray(o.x(ts).to_value(u.kpc), dtype=float)
-        y = np.asarray(o.y(ts).to_value(u.kpc), dtype=float)
-        z = np.asarray(o.z(ts).to_value(u.kpc), dtype=float)
-        vx = np.asarray(o.vx(ts).to_value(u.km / u.s), dtype=float)
-        vy = np.asarray(o.vy(ts).to_value(u.km / u.s), dtype=float)
-        vz = np.asarray(o.vz(ts).to_value(u.km / u.s), dtype=float)
+        x = np.asarray(o.x(ts, quantity=True).to_value(u.kpc), dtype=float)
+        y = np.asarray(o.y(ts, quantity=True).to_value(u.kpc), dtype=float)
+        z = np.asarray(o.z(ts, quantity=True).to_value(u.kpc), dtype=float)
+        vx = np.asarray(o.vx(ts, quantity=True).to_value(u.km / u.s), dtype=float)
+        vy = np.asarray(o.vy(ts, quantity=True).to_value(u.km / u.s), dtype=float)
+        vz = np.asarray(o.vz(ts, quantity=True).to_value(u.km / u.s), dtype=float)
         r_arr = np.sqrt(x * x + y * y) * u.kpc
-        phi = np.asarray(evaluatePotentials(pots, r_arr, z * u.kpc).to_value((u.km / u.s) ** 2), dtype=float)
+        phi = np.asarray(evaluatePotentials(pots, r_arr, z * u.kpc, quantity=True, **get_physical(o)).to_value((u.km / u.s) ** 2), dtype=float)
         label = str(ic.get("label") or f"orbit_{i + 1}")
         staeckel_kwargs: Dict[str, Any] = {}
         try:
             from galpy.actionAngle import actionAngleStaeckel  # type: ignore
 
             aas = actionAngleStaeckel(pot=pots, delta=0.45)
-            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o)
+            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o, quantity=True)
             jr_val = float(np.asarray(jr_s.to_value(u.kpc * u.km / u.s)).flat[0])
             lz_val = float(np.asarray(lz_s.to_value(u.kpc * u.km / u.s)).flat[0])
             jz_val = float(np.asarray(jz_s.to_value(u.kpc * u.km / u.s)).flat[0])

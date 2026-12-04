@@ -302,3 +302,27 @@ def test_b4_phys_03_04_analytical_disk_density_and_tinker10_mdef_bias() -> None:
     c_200m = [r["c_200"] for r in rows_200m]
     c_200c = [r["c_200"] for r in rows_200c]
     assert c_200m == pytest.approx(c_200c, rel=1e-6), "c_200 must stay consistent (200c) across mdef"
+
+
+def test_colossus_hmf_executes_upstream_when_installed() -> None:
+    """89C: the colossus route used a non-existent Cosmology.lagrangianR and always fell back."""
+    pytest.importorskip("colossus")
+    rc, out, err = _run_worker("run", {"engine": "colossus", "workflow": "hmf"})
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["engine_mode"] == "upstream", res.get("fallback_reason")
+    assert all(r["sigma_m"] > 0 for r in res["hmf"])
+
+
+def test_galpy_orbit_executes_upstream_when_installed() -> None:
+    """89C: galpy returns floats unless quantity=True, so .to_value() failed and the route fell back."""
+    pytest.importorskip("galpy")
+    ic = {"label": "solar", "x_kpc": -8.122, "y_kpc": 0.0, "z_kpc": 0.021, "vx_kms": 12.9, "vy_kms": 245.6, "vz_kms": 7.78}
+    payload = {"engine": "galpy", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64, "initial_conditions": [ic]}
+    rc, out, err = _run_worker("run", payload)
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["engine_mode"] == "upstream", res.get("fallback_reason")
+    orb = res["orbits"][0]
+    lz = ic["x_kpc"] * ic["vy_kms"] - ic["y_kpc"] * ic["vx_kms"]
+    assert orb["lz_kpc_kms"] == pytest.approx(lz, rel=1e-3)

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Toolkit upstream execution matrix (item 89C).
+
+Runs every upstream route of the four Python workbench workers in the active
+Python environment, reads the backend probe, and writes
+`docs/TOOLKIT_UPSTREAM_MATRIX.md`: one row per toolkit with the engine its run
+endpoint uses and the engine the workbench route actually reported.
+
+    python scripts/toolkit_upstream_matrix.py            # print JSON observations
+    python scripts/toolkit_upstream_matrix.py --write    # also rewrite the Markdown
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO / "scripts"
+DOC = REPO / "docs" / "TOOLKIT_UPSTREAM_MATRIX.md"
+TIMEOUT_S = 600
+
+# cgs-core stem -> UI toolkit id (ui/src/lib/toolkitIds.ts).
+TOOLKITS = {
+    "agama": "agama", "arepo_sublink": "arepo-sublink", "athena": "athena", "bagpipes": "bagpipes",
+    "camb_class": "camb-class", "cigale": "cigale", "cloudy": "cloudy", "colossus": "colossus",
+    "dsps": "dsps", "eazy_sextractor": "eazy-sextractor", "emcee_dynesty": "emcee-dynesty",
+    "enzo_grackle": "enzo-grackle", "galapy": "galapy", "galax": "galax", "galfit": "galfit",
+    "galpy": "galpy-gala", "gizmo_fire": "gizmo-fire", "grizli": "grizli", "halotools": "halotools",
+    "halox": "halox", "lenstronomy": "lenstronomy", "linetools": "linetools", "mesa": "mesa",
+    "msaexp": "msaexp", "phoebe": "phoebe", "pianistpy": "pianistpy", "powderday": "powderday",
+    "ppxf": "ppxf", "prospector": "prospector", "pyigm": "pyigm", "pynbody": "pynbody-tangos",
+    "pyneb": "pyneb", "radex": "radex", "ramses": "ramses", "rascas": "rascas", "rbcodes": "rbcodes",
+    "rebound": "rebound", "rockstar": "rockstar", "skirt": "skirt", "smart": "smart", "swift": "swift",
+    "thor": "thor", "trident_yt": "trident", "voigtfit": "voigtfit", "vpfit": "vpfit", "xspec": "xspec",
+}
+
+# Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
+# the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
+ENDPOINT_UPSTREAM = {
+    "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
+    "rbcodes": "python bridge when prefer_python_bridge and rbcodes is installed (crates/cgs-core/src/rbcodes_toolkit.rs)",
+}
+
+# Workbench routes: toolkit id -> list of (worker, argv, payload, label).
+_SPEC = {"z_abs": 0.0}
+_IC = None  # dynamics worker falls back to its default initial conditions
+_PHOT = {"data_kind": "photometry", "n_walkers": 10, "n_steps": 40, "seed": 42}
+_RT = {"params": {"log_hden": 1.0, "log_u": -2.0, "log_z_solar": -0.3}, "prefer_upstream": True}
+ROUTES = {
+    "linetools": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "line_id"}, "spec line_id")],
+    "rbcodes": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "aodm"}, "spec aodm")],
+    "voigtfit": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "voigt_fit"}, "spec voigt_fit")],
+    "trident": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
+    "pianistpy": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "pianist_ew"}, "spec pianist_ew")],
+    **{e: [("upstream_rt_worker.py", ["run"], {"engine": e, **_RT}, f"rt {e}")]
+       for e in ("cloudy", "pyneb", "rascas", "powderday", "thor", "smart")},
+    "agama": [("upstream_dynamics_worker.py", ["run"], {"engine": "agama", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics agama orbit")],
+    "galax": [("upstream_dynamics_worker.py", ["run"], {"engine": "galax", "workflow": "potential", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics galax potential")],
+    "galpy-gala": [
+        ("upstream_dynamics_worker.py", ["run"], {"engine": "galpy", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics galpy orbit"),
+        ("upstream_dynamics_worker.py", ["run"], {"engine": "gala", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics gala orbit"),
+    ],
+    "halox": [("upstream_dynamics_worker.py", ["run"], {"engine": "halox", "workflow": "hmf"}, "dynamics halox hmf")],
+    "colossus": [("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf")],
+    **{e: [("upstream_sed_worker.py", ["--mode", "run"], {"engine": e, **_PHOT}, f"sed {e}")]
+       for e in ("msaexp", "grizli", "bagpipes", "prospector", "dsps", "galapy", "ppxf")},
+    "emcee-dynesty": [
+        ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "emcee", **_PHOT}, "sed sampler emcee"),
+        ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "dynesty", **_PHOT}, "sed sampler dynesty"),
+    ],
+}
+# Backend probe toolkit ids that differ from the UI id.
+PROBE_ALIAS = {"trident-yt": "trident", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
+
+
+def _synthetic_spectrum() -> dict:
+    """Unit-continuum spectrum, 1000-1600 A, with Gaussian O VI 1032, H I 1216 and C IV 1548 absorbers at z=0 (S/N 30).
+
+    Each workbench step uses its own default transition, so the spectrum covers all three.
+    """
+    wave = [1000.0 + 0.05 * i for i in range(12000)]
+    lines = (1031.926, 1215.670, 1548.204)
+    flux = [1.0 - sum(0.6 * math.exp(-0.5 * ((w - c) / 0.12) ** 2) for c in lines) for w in wave]
+    return {"wave_a": wave, "flux": flux, "err": [1.0 / 30.0] * len(wave), "continuum": [1.0] * len(wave)}
+
+
+def _run(worker: str, argv: list[str], payload: dict) -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / worker), *argv],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=TIMEOUT_S,
+    )
+    if proc.returncode != 0:
+        return {"error": (proc.stderr.strip().splitlines() or ["exit %d" % proc.returncode])[-1][:200]}
+    try:
+        out = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        # Some upstream packages print banners on stdout; the worker's JSON is then the last line.
+        last = (proc.stdout.strip().splitlines() or [""])[-1]
+        try:
+            out = json.loads(last)
+        except json.JSONDecodeError:
+            return {"error": "non-JSON worker output: " + proc.stdout.strip()[:160]}
+    if worker == "upstream_sed_worker.py" and payload.get("sampler") in ("emcee", "dynesty"):
+        # Samplers are upstream when sampler_used names them; the SED forward model is reported separately.
+        used = str(out.get("sampler_used", ""))
+        return {"engine_mode": "upstream" if used == payload["sampler"] else "builtin_preview",
+                "version": out.get("sampler_version"), "note": f"sampler_used={used}"}
+    return {
+        "engine_mode": out.get("engine_mode"),
+        "version": out.get("upstream_version") or out.get("engine_version") or out.get("version"),
+        "note": str(out.get("fallback_reason") or out.get("provenance_note") or out.get("note")
+                    or "; ".join(out.get("warnings") or []))[:200],
+    }
+
+
+def _endpoints(server: str) -> dict:
+    """POST the two toolkit endpoints that can run upstream code and record `engine_used`.
+
+    The server must run with the same Python on PATH/CGS_PYTHON and pyneb mode set to Upstream.
+    """
+    import urllib.request
+
+    full = _synthetic_spectrum()
+    keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
+    spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
+    bodies = {
+        "pyneb": {"engine_mode": "external_pyneb"},
+        "rbcodes": {
+            "custom_spectrum": {"wavelength_obs_a": spec["wave_a"], "flux": spec["flux"], "error": spec["err"]},
+            "z_abs": 0.0, "rest_wavelength_a": 1548.204, "prefer_python_bridge": True,
+        },
+    }
+    out = {}
+    for tid, body in bodies.items():
+        req = urllib.request.Request(f"{server}/api/toolkits/{tid}/run", data=json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+        try:
+            out[tid] = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S)).get("engine_used")
+        except Exception as exc:  # report, never hide, an endpoint failure
+            out[tid] = f"error: {exc}"[:120]
+    return out
+
+
+def observe(server: str = "") -> dict:
+    probe = json.loads(subprocess.run(
+        [sys.executable, str(SCRIPTS / "cgs_backends_probe.py")], capture_output=True, text=True, timeout=TIMEOUT_S,
+    ).stdout)
+    installed: dict[str, list[str]] = {}
+    for pkg in probe["packages"]:
+        tid = PROBE_ALIAS.get(pkg["toolkit_id"], pkg["toolkit_id"])
+        if pkg.get("installed"):
+            installed.setdefault(tid, []).append(f"{pkg['pip_package']} {pkg.get('version') or ''}".strip())
+    spec = _synthetic_spectrum()
+    routes: dict[str, list[dict]] = {}
+    for tid, entries in ROUTES.items():
+        for worker, argv, payload, label in entries:
+            if worker == "upstream_spec_worker.py":
+                payload = {**spec, **payload}
+            routes.setdefault(tid, []).append({"route": label, **_run(worker, argv, payload)})
+    endpoints = _endpoints(server) if server else {}
+    return {"python": platform.python_version(), "host": platform.node(), "installed": installed,
+            "routes": routes, "endpoints": endpoints}
+
+
+def render(obs: dict, date: str) -> str:
+    lines = [
+        "# Toolkit upstream execution matrix",
+        "",
+        f"Observed {date} on `{obs['host']}` (Python {obs['python']}) with `scripts/toolkit_upstream_matrix.py --write`,",
+        "in a clean venv with every upstream package that pip could install. pip failed for agama (C++ build",
+        "error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.",
+        "`scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.",
+        "",
+        "Two surfaces run a toolkit:",
+        "",
+        "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
+        "  Only pyneb and rbcodes can hand the computation to the upstream package.",
+        "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
+        "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
+        "",
+        "`not installed` means pip or the binary was not available on this host, so the route was only seen in",
+        "its built-in mode. Binary codes (CLOUDY, RASCAS, VPFIT, GALFIT, XSPEC, SKIRT, MESA, Rockstar) were not",
+        "installed and are not verified.",
+        "",
+        "| Toolkit | Installed here | Toolkit endpoint | Workbench route | Workbench engine_mode (version) |",
+        "|---|---|---|---|---|",
+    ]
+    for stem in sorted(TOOLKITS):
+        tid = TOOLKITS[stem]
+        inst = ", ".join(obs["installed"].get(tid, [])) or "not installed"
+        endpoint = "native Rust"
+        if tid in ENDPOINT_UPSTREAM:
+            seen = obs.get("endpoints", {}).get(tid)
+            endpoint = f"native Rust or upstream (observed `{seen}`)" if seen else "native Rust or upstream (not run)"
+        routes = obs["routes"].get(tid) or [{"route": "none", "engine_mode": "-", "version": None}]
+        route_txt = "<br>".join(r["route"] for r in routes)
+        mode_txt = "<br>".join(
+            (f"error: {r['error']}" if "error" in r else f"{r['engine_mode']}" + (f" ({r['version']})" if r.get("version") and r["engine_mode"] == "upstream" else ""))
+            for r in routes
+        )
+        lines.append(f"| {tid} | {inst} | {endpoint} | {route_txt} | {mode_txt} |")
+    gaps = [
+        f"- {tid} ({r['route']}): {r.get('note') or r.get('error')}"
+        for tid, rs in sorted(obs["routes"].items()) for r in rs
+        if obs["installed"].get(tid) and r.get("engine_mode") != "upstream"
+    ]
+    lines += ["", "Installed here but the workbench route did not execute it:", "", *gaps]
+    lines += ["", "Endpoint upstream conditions:", ""]
+    lines += [f"- {tid}: {why}" for tid, why in sorted(ENDPOINT_UPSTREAM.items())]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--write", action="store_true", help="rewrite docs/TOOLKIT_UPSTREAM_MATRIX.md")
+    ap.add_argument("--date", default="", help="observation date for the Markdown header")
+    ap.add_argument("--server", default="", help="running cgs-server URL, to check the pyneb/rbcodes endpoints")
+    args = ap.parse_args()
+    obs = observe(args.server.rstrip("/"))
+    print(json.dumps(obs, indent=1))
+    if args.write:
+        import datetime
+        DOC.write_text(render(obs, args.date or datetime.date.today().isoformat()), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

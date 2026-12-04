@@ -199,3 +199,20 @@ def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None
     assert res["deck_text"] == custom_cloudy
     assert "hden -1.234 log" in res["reproducible_script"]
     assert "hden -3.000 log" not in res["reproducible_script"]
+
+
+def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monkeypatch) -> None:
+    """RASCAS, Powderday, THOR and SMART have no execution path in run_pipeline(), so an installed
+    package must not advertise upstream as the default mode (89C honest labelling)."""
+    monkeypatch.setattr(worker, "_pkg_version", lambda *_a, **_k: (True, "9.9.9"))
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/opt/bin/x", "x"))
+    monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "9.9.9")
+    modes = {e["id"]: e["default_mode"] for e in worker.probe_status()["engines"]}
+    assert modes == {
+        "cloudy": "upstream",
+        "pyneb": "upstream",
+        "rascas": "builtin_preview",
+        "powderday": "builtin_preview",
+        "thor": "builtin_preview",
+        "smart": "builtin_preview",
+    }
