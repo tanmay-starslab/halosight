@@ -2256,7 +2256,7 @@ export class AgentDashboardModal {
               }
               ${
                 historyCount > 0
-                  ? `<span class="agent-ws-badge">${historyCount} ${historyCount === 1 ? 'run' : 'runs'}</span>`
+                  ? `<span class="agent-ws-muted">${historyCount} ${historyCount === 1 ? 'run' : 'runs'}</span>`
                   : ''
               }
               ${

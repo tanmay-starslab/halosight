@@ -990,7 +990,6 @@ export class Hdf5Modal {
   private activeTab: 'local' | 'tng' | 'catalogs' = 'local';
 
   // Wave 29A Supplementary Catalog tab elements
-  private catTabBadgeEl!: HTMLElement;
   private catalogsPaneEl!: HTMLElement;
   private catPathInput!: HTMLInputElement;
   private catSnapInput!: HTMLInputElement;
@@ -1175,7 +1174,6 @@ export class Hdf5Modal {
           >
             ${renderShellGlassIcon('rail-layers', 15)}
             <span>Supplementary Catalogs</span>
-            <span class="sim-tab-badge mono" data-slot="cat-tab-badge" hidden>0</span>
           </button>
         </div>
 
@@ -1390,7 +1388,6 @@ export class Hdf5Modal {
     this.fsCurrentDirEl = this.el.querySelector('[data-slot="fs-current-dir"]')!;
     this.fsEntriesEl = this.el.querySelector('[data-slot="fs-entries"]')!;
 
-    this.catTabBadgeEl = this.el.querySelector('[data-slot="cat-tab-badge"]')!;
     this.catalogsPaneEl = this.el.querySelector('[data-sim-pane="catalogs"]')!;
     this.catPathInput = this.el.querySelector('[data-slot="cat-path-input"]')!;
     this.catSnapInput = this.el.querySelector('[data-slot="cat-snapshot-input"]')!;
@@ -2383,8 +2380,6 @@ export class Hdf5Modal {
   private renderAttachedCatalogs(): void {
     const ov = this.catOverview;
     const count = ov?.loaded_count ?? 0;
-    this.catTabBadgeEl.hidden = count === 0;
-    this.catTabBadgeEl.textContent = String(count);
     this.catClearBtn.disabled = count === 0;
     this.catOpenExplorerBtn.disabled = count === 0;
 

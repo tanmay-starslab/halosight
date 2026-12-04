@@ -538,8 +538,8 @@ export class BayesianAbsorberModal {
               <div class="ba-section-head">
                 <span class="ba-section-title">Multi-Ion Constraints (Censored)</span>
                 <div style="display:flex;gap:5px;">
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="import-sightline">Active Sightline</button>
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="add-ion">+ Ion</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="import-sightline">Active Sightline</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="add-ion">+ Ion</button>
                 </div>
               </div>
               <table class="ba-obs-table">
@@ -717,7 +717,7 @@ export class BayesianAbsorberModal {
                 <div class="ba-latex-box">
                   <div class="ba-section-head">
                     <span class="ba-section-title">ApJ LaTeX Posterior Table</span>
-                    <button type="button" class="ba-btn" style="height:22px;padding:0 8px;font-size:10.5px;" data-action="copy-latex">Copy LaTeX</button>
+                    <button type="button" class="ba-btn" style="height:24px;padding:0 8px;font-size:10.5px;" data-action="copy-latex">Copy LaTeX</button>
                   </div>
                   <pre class="ba-latex-pre" data-slot="latex-pre">% Run MCMC inference to populate ApJ deluxetable*</pre>
                 </div>

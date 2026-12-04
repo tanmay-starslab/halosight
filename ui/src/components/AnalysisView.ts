@@ -262,13 +262,13 @@ function ensureAnalysisStyles(): void {
       min-width: 0;
     }
     .analysis-root .analysis-toolbar .segmented {
-      height: 25px;
+      height: 30px;
       padding: 2px;
       border-radius: 7px;
       flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
-      height: 19px;
+      height: 24px;
       padding: 0 6.5px;
       font-size: 11.5px;
       font-weight: 500;
@@ -368,10 +368,10 @@ function ensureAnalysisStyles(): void {
         gap: 3px;
       }
       .analysis-root .analysis-toolbar .segmented {
-        height: 22px;
+        height: 30px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
-        height: 16px;
+        height: 24px;
         padding: 0 3.5px;
         font-size: 9.5px;
       }
@@ -397,7 +397,7 @@ function ensureAnalysisStyles(): void {
         gap: 2.5px;
       }
       .analysis-root button.obs-picker-btn {
-        height: 22px;
+        height: 24px;
         padding: 0 5px;
         font-size: 10px;
         box-sizing: border-box;
