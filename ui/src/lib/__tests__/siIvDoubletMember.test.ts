@@ -7,7 +7,8 @@ import { getLineListPreset } from '../lineListOverlay';
 import type { SpectraControls } from '../../types';
 
 // The hosted portals store Si IV as the 1402.77 A line (portals/*/index.html DATA: "Si IV 1403", f = 0.255).
-// Si IV 1402.7729 A, f = 0.254, Gamma = 8.63e8 s^-1: Morton (2003, ApJS 149, 205), as in lineListOverlay.ts.
+// Si IV 1402.7729 A and f = 0.254: Morton (2003, ApJS 149, 205), the existing lineListOverlay.ts row.
+// Gamma = 8.63e8 s^-1: the portal DATA gamma_s for this line (lineListOverlay has no Gamma).
 describe('Si IV 1403 is never labelled or computed as Si IV 1394', () => {
   it('pins the 1403 atomic constants to the line-list value (Morton 2003)', () => {
     const a = getIonAtomicLine('SiIV_1403');

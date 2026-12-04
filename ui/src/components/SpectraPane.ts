@@ -4800,7 +4800,7 @@ export class SpectraPane {
     ctx.font = `600 12px ${UI_SANS}`;
     let maxLabelW = 0;
     for (const s of ordered) {
-      const lw = ctx.measureText(s.label).width;
+      const lw = ctx.measureText(spaceIonLabel(s.label)).width;
       if (lw > maxLabelW) maxLabelW = lw;
     }
     const leftLabelW = Math.max(84, Math.min(116, Math.ceil(maxLabelW) + 22));
