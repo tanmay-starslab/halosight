@@ -14,6 +14,7 @@ import {
 } from '../data/catalog';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { cameraPresetsApply } from '../lib/controlRules';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
@@ -37,7 +38,48 @@ interface PaletteItem {
   haystack: string;
   priority: number;
   run: () => void;
+  /** Runs in Explorer without switching to Research first. */
+  explorerSafe: boolean;
+  /** Hidden from results while this returns false. */
+  visible?: () => boolean;
 }
+
+const cameraVisible = (): boolean =>
+  cameraPresetsApply(
+    workspaceRouter.getActive(),
+    resolveEffectiveSplitLayout(workspaceRouter.getActive(), store.get().layoutMode),
+  );
+
+/**
+ * Context rules for Actions items, keyed by title (one table instead of per-call flags).
+ * Objects and Cosmic Scales are Explorer-safe by group; everything else switches to Research first.
+ */
+const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
+  'Switch to Guided / Beginner Mode': {
+    explorerSafe: true,
+    visible: () => store.get().experienceMode !== 'guided',
+  },
+  'Switch to Advanced Research Mode': {
+    explorerSafe: true,
+    visible: () => store.get().experienceMode !== 'advanced',
+  },
+  'Switch to Explorer Mode (3D Discovery)': {
+    explorerSafe: true,
+    visible: () => store.get().uiMode !== 'explorer',
+  },
+  'Switch to Research Mode (Full Observatory)': {
+    explorerSafe: true,
+    visible: () => store.get().uiMode === 'explorer',
+  },
+  'Studio Settings & Preferences…': { explorerSafe: true },
+  'Keyboard Shortcuts (?)': { explorerSafe: true },
+  'Toggle dark/light theme': { explorerSafe: true },
+  'Cast Sightline Ray (16-Ion Voigt Spectra)': { explorerSafe: true },
+  'Camera: Face-on': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Edge-on': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Isometric': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Reset': { explorerSafe: true, visible: cameraVisible },
+};
 
 /**
  * Fast fuzzy scorer supporting exact, prefix, word-boundary, substring, and
@@ -420,7 +462,7 @@ export class CommandPalette {
         if (item) {
           uisfx.play('select');
           store.patch({ paletteOpen: false });
-          item.run();
+          this.runItem(item);
         }
       }
     });
@@ -438,7 +480,30 @@ export class CommandPalette {
     const titleLower = title.toLowerCase();
     const subtitleLower = subtitle.toLowerCase();
     const haystack = `${title} ${subtitle} ${keywords}`.toLowerCase();
-    items.push({ group, title, subtitle, titleLower, subtitleLower, haystack, priority, run });
+    const ctx = PALETTE_ITEM_CONTEXT[title];
+    const explorerSafe =
+      ctx?.explorerSafe ?? (group.startsWith('Objects') || group === 'Cosmic Scales');
+    items.push({
+      group,
+      title,
+      subtitle,
+      titleLower,
+      subtitleLower,
+      haystack,
+      priority,
+      run,
+      explorerSafe,
+      visible: ctx?.visible,
+    });
+  }
+
+  /** Research items started from Explorer switch to Research first (as launchWorkflowStep does). */
+  private runItem(item: PaletteItem): void {
+    if (!item.explorerSafe && store.get().uiMode === 'explorer') {
+      if (this.extraActions.onSetUiMode) this.extraActions.onSetUiMode('research');
+      else store.setUiMode('research');
+    }
+    item.run();
   }
 
   private rebuildCatalogItems(): void {
@@ -479,9 +544,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Switch to Explorer Mode (3D Discovery)',
       'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
-      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      'explorer mode beginner outreach 3d tour discovery simple clean toggle shift+e',
       33,
       () => {
         if (this.extraActions.onSetUiMode) {
@@ -2229,15 +2294,16 @@ export class CommandPalette {
     const q = query.trim().toLowerCase();
     const totalCatalog = CATALOG_OBJECTS.length + store.get().nativeSnapshots.length;
 
+    const shown = this.items.filter((it) => it.visible?.() !== false);
     if (!q) {
-      this.filtered = this.items.slice(0, 20);
-      this.totalMatches = this.items.length;
+      this.filtered = shown.slice(0, 20);
+      this.totalMatches = shown.length;
       this.metaEl.textContent = `${totalCatalog} objects, ${FIELDS.length} fields, ${EMISSION_LINES_12.length} lines`;
     } else {
       const tokens = q.split(/\s+/).filter(Boolean);
       const scored: Array<{ item: PaletteItem; score: number }> = [];
 
-      for (const it of this.items) {
+      for (const it of shown) {
         let totalScore = it.priority * 0.25;
         let matchedAll = true;
         for (const tok of tokens) {
@@ -2325,7 +2391,7 @@ export class CommandPalette {
       row.addEventListener('click', () => {
         uisfx.play('select');
         store.patch({ paletteOpen: false });
-        item.run();
+        this.runItem(item);
       });
       frag.appendChild(row);
     });

@@ -21,6 +21,7 @@ import type {
   UiMode,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
@@ -729,6 +730,8 @@ export class StudioStore {
     if (changed.has('experienceMode')) {
       this.hasExplicitExperienceMode = true;
       document.documentElement.dataset.experienceMode = this.state.experienceMode;
+      // An explicit Guided/Advanced choice resets per-surface overrides so every surface follows it.
+      writeShowExplanationsPreference(null);
     }
 
     if (

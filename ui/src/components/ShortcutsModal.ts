@@ -8,12 +8,23 @@ import { escapeHtml } from '../utils/mathFormat';
 export interface ShortcutItem {
   keys: readonly string[];
   description: string;
+  /** Set when the key only works on some tabs (main.ts isCgmShortcutWorkspace). */
+  scope?: string;
 }
 
 export interface ShortcutGroup {
   id: 'navigation' | 'camera' | 'spectra' | 'studio';
   title: string;
+  /** Applies to every item in the group. */
+  scope?: string;
   items: readonly ShortcutItem[];
+}
+
+/** Keys after main.ts `if (!isCgmWorkspace) return;` only act on these tabs. */
+export const CGM_SHORTCUT_SCOPE = '3D View and Spectra only';
+
+export function shortcutScope(group: ShortcutGroup, item: ShortcutItem): string {
+  return item.scope ?? group.scope ?? '';
 }
 
 export interface ShortcutsModalOptions {
@@ -28,19 +39,20 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['⌘K', 'Ctrl+K'], description: 'Command Palette' },
       { keys: ['Alt+Shift+1..4'], description: 'Switch Workspace (3D / 2D Maps / Spectra / Studio)' },
       { keys: ['\\', '⌘B'], description: 'Toggle Object Sidebar' },
-      { keys: ['Alt+1', 'Alt+2', 'Alt+3'], description: 'Split / 3D / Spectra Layout' },
-      { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides' },
-      { keys: ['Alt+0'], description: 'Reset Split Ratio (42 / 58)' },
+      { keys: ['Alt+1', 'Alt+2', 'Alt+3'], description: 'Split / 3D / Spectra Layout', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Alt+0'], description: 'Reset Split Ratio (42 / 58)', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Alt+B'], description: 'Toggle Status Bar' },
-      { keys: ['[', ']', '←', '→'], description: 'Prev / Next Sightline' },
-      { keys: ['⌘J', 'Ctrl+J'], description: 'Smart Sightline Finder & Filter' },
-      { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward' },
-      { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)' },
+      { keys: ['[', ']', '←', '→'], description: 'Prev / Next Sightline', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['⌘J', 'Ctrl+J'], description: 'Smart Sightline Finder & Filter', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)', scope: CGM_SHORTCUT_SCOPE },
     ],
   },
   {
     id: 'camera',
     title: '3D Camera & Ray',
+    scope: CGM_SHORTCUT_SCOPE,
     items: [
       { keys: ['Space'], description: 'Cast Sightline Ray' },
       { keys: ['1', '2', '3', '0'], description: '3D Camera Presets (Face/Edge/Iso/Reset)' },
@@ -55,6 +67,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
   {
     id: 'spectra',
     title: 'Spectra & Analysis',
+    scope: CGM_SHORTCUT_SCOPE,
     items: [
       { keys: ['V'], description: 'Grid / Stack Spectra' },
       { keys: ['Shift+C'], description: 'Toggle Spectra Controls Bar' },
@@ -71,7 +84,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Studio & Export',
     items: [
       { keys: ['Shift+E'], description: 'Toggle Explorer / Research Mode' },
-      { keys: ['⌘Z', '⌘⇧Z'], description: 'Undo / Redo' },
+      { keys: ['⌘Z', '⌘⇧Z'], description: 'Undo / Redo', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['A'], description: 'Ask HaloSight (Chat)' },
       { keys: ['E', '⌘⇧E'], description: 'Export Figure (Publication Studio)' },
       { keys: ['⌘S', 'Ctrl+S'], description: 'Export Session Bundle' },
@@ -313,13 +326,17 @@ export class ShortcutsModal {
     const groupsHtml = SHORTCUT_GROUPS.map(
       (group) => `
         <section class="shortcuts-group" data-shortcuts-group="${group.id}" aria-label="${escapeHtml(group.title)}">
-          <h3 class="shortcuts-group-title">${escapeHtml(group.title)}</h3>
+          <h3 class="shortcuts-group-title">${escapeHtml(group.title)}${
+            group.scope ? ` <span class="shortcuts-scope">${escapeHtml(group.scope)}</span>` : ''
+          }</h3>
           <ul class="shortcuts-list">
             ${group.items
               .map(
                 (item) => `
                   <li class="shortcuts-row" data-shortcut-row>
-                    <span class="shortcuts-desc">${escapeHtml(item.description)}</span>
+                    <span class="shortcuts-desc">${escapeHtml(item.description)}${
+                      item.scope ? ` <span class="shortcuts-scope">${escapeHtml(item.scope)}</span>` : ''
+                    }</span>
                     <span class="shortcuts-keys">${renderKeyCaps(item.keys)}</span>
                   </li>
                 `,

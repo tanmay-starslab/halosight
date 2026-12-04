@@ -2,6 +2,7 @@ import '../styles/terminal-drawer.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { terminalPresetState } from '../lib/controlRules';
 import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -194,6 +195,7 @@ export class TerminalDrawer {
   private readonly formEl: HTMLFormElement;
   private readonly inputEl: HTMLInputElement;
   private readonly runBtnEl: HTMLButtonElement;
+  private clearBtnEl: HTMLButtonElement | null = null;
 
   private openState = false;
   private running = false;
@@ -269,6 +271,7 @@ export class TerminalDrawer {
     clearBtn.type = 'button';
     clearBtn.className = 'terminal-btn';
     clearBtn.textContent = 'Clear';
+    this.clearBtnEl = clearBtn;
     clearBtn.addEventListener('click', () => {
       this.entries = [];
       this.renderLog();
@@ -411,6 +414,7 @@ export class TerminalDrawer {
       btn.dataset.presetId = preset.id;
       btn.textContent = preset.label;
       btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') return;
         this.inputEl.value = preset.command;
         this.historyCursor = -1;
         if (this.status.enabled && !this.running) {
@@ -492,10 +496,18 @@ export class TerminalDrawer {
     this.inputEl.disabled = !enabled || this.running;
     this.runBtnEl.disabled = !enabled || this.running;
     this.runBtnEl.textContent = this.running ? 'Running...' : 'Run';
+
+    const preset = terminalPresetState(enabled, this.running);
+    this.presetsEl.querySelectorAll<HTMLButtonElement>('.terminal-preset-btn').forEach((b) => {
+      b.setAttribute('aria-disabled', String(preset.disabled));
+      if (preset.disabled) b.dataset.tooltip = preset.reason;
+      else delete b.dataset.tooltip;
+    });
   }
 
   private renderLog(): void {
     this.logEl.innerHTML = '';
+    if (this.clearBtnEl) this.clearBtnEl.disabled = this.entries.length === 0;
     if (this.entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'terminal-empty';

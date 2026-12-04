@@ -1,0 +1,268 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import {
+  FPS_CAP_OPTIONS,
+  IONIZATION_TABLE_OPTIONS,
+  NO_WEBGPU_REASON,
+  POWER_SAVE_REASON,
+  RENDERER_OPTIONS,
+  REQUIRES_TOOLTIPS_REASON,
+  TOOLTIP_DEPENDENT_SETTINGS,
+  activeLayoutPresetId,
+  backendUpstreamState,
+  cameraPresetsApply,
+  controlState,
+  effectiveBackendMode,
+  effectiveFpsCap,
+  effectiveRendererPreference,
+  headerViewTooltips,
+  isResearchOnlyShortcut,
+  scaleHasHostHalo,
+  settingsControlRules,
+  terminalPresetState,
+  type KeyChord,
+} from '../controlRules';
+import { classifyDeviceTier, clampFpsCapToTier } from '../adaptiveFpsGovernor';
+
+const readUi = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+const chord = (key: string, over: Partial<KeyChord> = {}): KeyChord => ({
+  key,
+  code: over.code ?? '',
+  metaKey: false,
+  ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
+  ...over,
+});
+
+describe('controlRules: Settings rule table', () => {
+  it('tooltip sub-options follow tooltipsEnabled and keep a reason', () => {
+    const on = settingsControlRules({ tooltipsEnabled: true, powerSaveMode: false, hasWebGpu: true });
+    const off = settingsControlRules({ tooltipsEnabled: false, powerSaveMode: false, hasWebGpu: true });
+    for (const key of TOOLTIP_DEPENDENT_SETTINGS) {
+      assert.equal(controlState(on, key).disabled, false, key);
+      assert.equal(controlState(off, key).disabled, true, key);
+      assert.equal(controlState(off, key).reason, REQUIRES_TOOLTIPS_REASON);
+      // a segmented option inherits its group's rule
+      assert.equal(controlState(off, key, '350').disabled, true);
+    }
+  });
+
+  it('Power-Save disables WebGPU, Auto and 60 FPS; WebGL2 and 30 FPS stay', () => {
+    const r = settingsControlRules({ tooltipsEnabled: true, powerSaveMode: true, hasWebGpu: true });
+    assert.deepEqual(controlState(r, 'rendererPreference', 'webgpu'), { disabled: true, reason: POWER_SAVE_REASON });
+    assert.equal(controlState(r, 'rendererPreference', 'auto').disabled, true);
+    assert.equal(controlState(r, 'rendererPreference', 'webgl2').disabled, false);
+    assert.equal(controlState(r, 'fpsCap', '60').disabled, true);
+    assert.equal(controlState(r, 'fpsCap', '30').disabled, false);
+  });
+
+  it('WebGPU is disabled with a reason when navigator.gpu is missing', () => {
+    const r = settingsControlRules({ tooltipsEnabled: true, powerSaveMode: false, hasWebGpu: false });
+    assert.deepEqual(controlState(r, 'rendererPreference', 'webgpu'), { disabled: true, reason: NO_WEBGPU_REASON });
+    assert.equal(controlState(r, 'rendererPreference', 'auto').disabled, false);
+  });
+
+  it('the rule table agrees with the governor: power-save means WebGL2 at 30 fps', () => {
+    for (const pref of ['auto', 'webgpu', 'webgl2'] as const) {
+      const c = classifyDeviceTier({ hasWebGpu: true, rendererPreference: pref, powerSaveMode: true, fpsCap: 60 });
+      assert.equal(c.backend, effectiveRendererPreference(pref, true));
+    }
+    assert.equal(effectiveFpsCap(60, true), 30);
+    assert.equal(effectiveFpsCap(120, false), 60);
+    assert.equal(effectiveFpsCap(0, false), 60);
+    assert.equal(effectiveRendererPreference('cpu', false), 'webgl2');
+    assert.equal(effectiveRendererPreference('webgpu', false), 'webgpu');
+  });
+
+  it('every offered FPS cap maps to a distinct governor tier and no CPU option is offered', () => {
+    const tiers = FPS_CAP_OPTIONS.map((o) => clampFpsCapToTier(60, o.value));
+    assert.equal(new Set(tiers).size, FPS_CAP_OPTIONS.length);
+    assert.ok(!RENDERER_OPTIONS.some((o) => (o.value as string) === 'cpu'));
+    const modal = readUi('components/SettingsModal.ts');
+    assert.ok(!modal.includes('>Uncapped<') && !modal.includes('>120 FPS<') && !modal.includes('data-value="cpu"'));
+  });
+
+  it('ionization options name the table each one loads (registry strings from ionization.rs)', () => {
+    const byValue = Object.fromEntries(IONIZATION_TABLE_OPTIONS.map((o) => [o.value, o.tip]));
+    assert.match(byValue.hm12, /CLOUDY c17\.03 FG11/);
+    assert.match(byValue.fg20, /CLOUDY c23\.01 FG20/);
+    assert.match(byValue.cie, /CLOUDY toolkit only/);
+    // the SpectraPane mapping these tips describe
+    const spectra = readUi('components/SpectraPane.ts');
+    assert.match(spectra, /'fg20'\s*\?\s*'c23-fg20'[\s\S]{0,80}'hm12'\s*\?\s*'c17-fg11'\s*:\s*null/);
+  });
+
+  it('a layout preset is active only while its density and split still hold', () => {
+    const presets = [
+      { id: 'balanced', spectraSplitPct: 58, uiDensity: 'standard' },
+      { id: 'compact', spectraSplitPct: 54, uiDensity: 'compact' },
+    ];
+    assert.equal(activeLayoutPresetId(presets, { uiDensity: 'compact', defaultSpectraSplitPct: 54 }), 'compact');
+    assert.equal(activeLayoutPresetId(presets, { uiDensity: 'standard', defaultSpectraSplitPct: 54 }), '');
+    assert.equal(activeLayoutPresetId(presets, { uiDensity: 'compact', defaultSpectraSplitPct: 60 }), '');
+  });
+
+  it('Real Upstream needs an installed, runnable package; highlight falls back to preview', () => {
+    const missing = { installed: false, pip_package: 'voigtfit' };
+    assert.deepEqual(backendUpstreamState(missing), { disabled: true, reason: 'Install voigtfit first' });
+    assert.equal(backendUpstreamState({ installed: true, upstream_exec: false, pip_package: 'x' }).disabled, true);
+    assert.equal(backendUpstreamState({ installed: true, pip_package: 'x' }).disabled, false);
+    assert.equal(effectiveBackendMode('upstream', missing), 'preview');
+    assert.equal(effectiveBackendMode('auto', missing), 'auto');
+    assert.equal(effectiveBackendMode('upstream', { installed: true, pip_package: 'x' }), 'upstream');
+  });
+
+  it('terminal presets need an enabled, idle terminal', () => {
+    assert.equal(terminalPresetState(false, false).disabled, true);
+    assert.equal(terminalPresetState(true, true).disabled, true);
+    assert.equal(terminalPresetState(true, false).disabled, false);
+  });
+});
+
+describe('controlRules: scale and workspace context', () => {
+  it('only CGM and ICM have a host halo', () => {
+    assert.deepEqual(
+      (['CGM', 'ICM', 'IGM', 'ISM'] as const).map(scaleHasHostHalo),
+      [true, true, false, false],
+    );
+  });
+
+  it('camera presets apply only while the 3D pane is on screen', () => {
+    assert.equal(cameraPresetsApply('cgm', '3d'), true);
+    assert.equal(cameraPresetsApply('cgm', 'split'), true);
+    assert.equal(cameraPresetsApply('spectra', 'spectra'), false);
+    assert.equal(cameraPresetsApply('studio', '3d'), false);
+    assert.equal(cameraPresetsApply('fits', 'split'), false);
+  });
+
+  it('header Split View and Explorer say they open 3D View from 2D Maps and Studio', () => {
+    assert.match(headerViewTooltips('studio').split, /Opens 3D View/);
+    assert.match(headerViewTooltips('fits').explorer, /Opens 3D View/);
+    assert.doesNotMatch(headerViewTooltips('cgm').split, /Opens/);
+  });
+});
+
+describe('controlRules: Explorer blocks Research shortcuts', () => {
+  const blocked: Array<[string, KeyChord]> = [
+    ['Ctrl+J (sightline finder, layout=split leak)', chord('j', { ctrlKey: true })],
+    ['Cmd+J', chord('j', { metaKey: true })],
+    ['Ctrl+Shift+L (Labs Hub)', chord('L', { ctrlKey: true, shiftKey: true })],
+    ['Ctrl+Shift+J (notebook)', chord('J', { ctrlKey: true, shiftKey: true })],
+    ['Ctrl+Shift+E (export)', chord('E', { ctrlKey: true, shiftKey: true })],
+    ['Ctrl+S', chord('s', { ctrlKey: true })],
+    ['Ctrl+O', chord('o', { ctrlKey: true })],
+    ['Ctrl+`', chord('`', { ctrlKey: true, code: 'Backquote' })],
+    ['Alt+Shift+2 (workspace)', chord('@', { altKey: true, shiftKey: true, code: 'Digit2' })],
+    ['Alt+1 (layout)', chord('1', { altKey: true, code: 'Digit1' })],
+    ['Alt+S (swap, mac key)', chord('ß', { altKey: true, code: 'KeyS' })],
+    ['Alt+ArrowLeft', chord('ArrowLeft', { altKey: true })],
+    ['A (Ask)', chord('a')],
+    ['E (export)', chord('e')],
+    ['B', chord('b')],
+    ['Shift+B', chord('B', { shiftKey: true })],
+    ['P', chord('p')],
+    ['F', chord('f')],
+    ['V', chord('v')],
+    ['L', chord('l')],
+    ['[', chord('[')],
+    [']', chord(']')],
+    ['\\', chord('\\')],
+    ['ArrowRight', chord('ArrowRight')],
+  ];
+  const allowed: Array<[string, KeyChord]> = [
+    ['Shift+E', chord('E', { shiftKey: true })],
+    ['?', chord('?', { shiftKey: true, code: 'Slash' })],
+    ['T', chord('t')],
+    ['Ctrl+K', chord('k', { ctrlKey: true })],
+    ['Ctrl+,', chord(',', { ctrlKey: true, code: 'Comma' })],
+    ['1', chord('1', { code: 'Digit1' })],
+    ['0', chord('0', { code: 'Digit0' })],
+    ['O', chord('o')],
+    ['H', chord('h')],
+    ['R', chord('r')],
+    ['Space', chord(' ', { code: 'Space' })],
+    ['Shift+2 (scale)', chord('@', { shiftKey: true, code: 'Digit2' })],
+    ['Alt+B (status bar, mac key)', chord('∫', { altKey: true, code: 'KeyB' })],
+    ['Escape', chord('Escape')],
+    ['Ctrl+C (copy)', chord('c', { ctrlKey: true })],
+    ['Ctrl+V (paste)', chord('v', { ctrlKey: true })],
+    ['Ctrl+Z', chord('z', { ctrlKey: true })],
+    ['x (unbound typing)', chord('x')],
+  ];
+  for (const [name, c] of blocked) {
+    it(`blocks ${name}`, () => assert.equal(isResearchOnlyShortcut(c), true));
+  }
+  for (const [name, c] of allowed) {
+    it(`allows ${name}`, () => assert.equal(isResearchOnlyShortcut(c), false));
+  }
+
+  it('the guard runs before every Ctrl/Cmd branch in handleGlobalShortcut', () => {
+    const main = readUi('main.ts');
+    const guard = main.indexOf('isResearchOnlyShortcut(e)');
+    assert.ok(guard > 0, 'main.ts must call isResearchOnlyShortcut');
+    assert.ok(guard < main.indexOf("lowerKey === 'j'"), 'guard must precede the Ctrl+J branch');
+    assert.ok(guard < main.indexOf("openSettingsModal();\n      return;"), 'guard must precede the first shortcut branch');
+  });
+});
+
+describe('controlRules: toolkit pop-out window', () => {
+  it('popOutToolkit refuses to duplicate the window it runs in', () => {
+    const main = readUi('main.ts');
+    assert.match(main, /popOutToolkit = \(toolkitId: string\) => \{[\s\S]{0,200}dataset\.toolkit === canonicalId[\s\S]{0,60}return;/);
+  });
+
+  it('every toolkit Pop Out button carries a hook hidden by the pop-out CSS rule', async () => {
+    const { readdirSync } = await import('node:fs');
+    const css = readUi('styles/studio.css');
+    const rule = css.slice(css.indexOf(':root[data-toolkit] :is('));
+    const block = rule.slice(0, rule.indexOf('{'));
+    const attrHooks = [
+      ["data-action=\"popout\"", "[data-action='popout']"],
+      ["data-act=\"popout\"", "[data-act='popout']"],
+      ["data-swt-action=\"popout\"", "[data-swt-action='popout']"],
+    ];
+    const dir = resolve(process.cwd(), 'src/components');
+    const files = readdirSync(dir).filter((f) => f.endsWith('ToolkitModal.ts'));
+    assert.ok(files.length > 30);
+    const missing: string[] = [];
+    for (const f of files) {
+      const src = readFileSync(resolve(dir, f), 'utf8');
+      for (const m of src.matchAll(/<button\b[^>]*>/g)) {
+        const tag = m[0];
+        const after = src.slice((m.index ?? 0) + tag.length, (m.index ?? 0) + tag.length + 120);
+        const isPopout = /popout/i.test(tag) || /^\s*(\$\{[^}]*\}\s*)?Pop[ -]?[Oo]ut/.test(after);
+        if (!isPopout || tag.includes('popout-toggle-theme')) continue;
+        const covered =
+          attrHooks.some(([attr, sel]) => tag.includes(attr) && block.includes(sel)) ||
+          (/id="[^"]*-tk-popout"/.test(tag) && block.includes("[id$='-tk-popout']")) ||
+          (/id="[^"]*-popout-btn"/.test(tag) && block.includes("[id$='-popout-btn']")) ||
+          (/class="[^"]*popout-btn/.test(tag) && block.includes("[class*='popout-btn']")) ||
+          (/class="[^"]*btn-popout/.test(tag) && block.includes("[class*='btn-popout']")) ||
+          [...tag.matchAll(/\b(data-[a-z]+-popout)\b/g)].some((d) => block.includes(`[${d[1]}]`));
+        if (!covered) missing.push(`${f}: ${tag.slice(0, 120)}`);
+      }
+    }
+    assert.deepEqual(missing, []);
+  });
+});
+
+describe('controlRules: command palette context table', () => {
+  it('every PALETTE_ITEM_CONTEXT title names a real palette item, and Explorer is not called Guided', () => {
+    const src = readUi('components/CommandPalette.ts');
+    const table = src.slice(src.indexOf('const PALETTE_ITEM_CONTEXT'), src.indexOf('};', src.indexOf('const PALETTE_ITEM_CONTEXT')));
+    const titles = [...table.matchAll(/^\s{2}'([^']+)':/gm)].map((m) => m[1]);
+    assert.ok(titles.length >= 10);
+    for (const t of titles) {
+      const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.match(src, new RegExp(`'Actions',\\s*'${escaped}',`), `missing palette item: ${t}`);
+    }
+    assert.ok(!src.includes('Guided 3D Discovery'));
+    // both run sites go through runItem (switch to Research for non-Explorer items)
+    assert.equal((src.match(/item\.run\(\)/g) ?? []).length, 1, 'only runItem may call item.run()');
+  });
+});
