@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Fe XVII 15.01 atomic data:** f = 2.31 and Gamma = 2.28e13 s^-1 from the NIST ASD (EBIT f = 2.32 +/- 0.17, Kuehn et al. 2022) in the synthesis, fitter and UI tables. The old pair (2.49, 2.70e13) matched no source.
+
+### Added
+- `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal).
+
 ## [0.8.2] - 2026-12-03
 
 ### Fixed

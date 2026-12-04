@@ -68,7 +68,7 @@ export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
   { id: 'OVII_21.6', ion: 'OVII', label: 'OVII 21.6', lambda0A: 21.6019, fOsc: 0.696, gammaS: 3.31e12 },
   { id: 'OVIII_18.97', ion: 'OVIII', label: 'OVIII 18.97', lambda0A: 18.9689, fOsc: 0.416, gammaS: 2.57e12 },
   { id: 'NeIX_13.45', ion: 'NeIX', label: 'NeIX 13.45', lambda0A: 13.447, fOsc: 0.724, gammaS: 8.87e12 },
-  { id: 'FeXVII_15.01', ion: 'FeXVII', label: 'FeXVII 15.01', lambda0A: 15.014, fOsc: 2.49, gammaS: 2.70e13 },
+  { id: 'FeXVII_15.01', ion: 'FeXVII', label: 'FeXVII 15.01', lambda0A: 15.014, fOsc: 2.31, gammaS: 2.28e13 },
   { id: 'FeXXV_1.85', ion: 'FeXXV', label: 'FeXXV 1.85', lambda0A: 1.8504, fOsc: 0.798, gammaS: 4.57e14 },
 ];
 
