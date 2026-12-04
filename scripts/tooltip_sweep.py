@@ -10,7 +10,7 @@ the sweep moves the mouse onto it and counts, across all frames:
   - styled tooltip surfaces that appeared ([role=tooltip], [data-cgs-tooltip], .tip, *tooltip*),
   - a native browser tooltip (a title attribute or SVG <title> still on the hovered chain),
   - CSS pseudo-element tooltips (::before/::after with text on the hovered chain).
-More than one is a duplicate and fails the run. Zero is reported as missing (fails with --strict).
+Anything but exactly one fails the run (zero is reported as missing; --allow-missing skips that).
 
   python scripts/tooltip_sweep.py --url http://127.0.0.1:8800
   python scripts/tooltip_sweep.py --server-bin target/release/cgs-server --port 8800
@@ -44,6 +44,7 @@ PORTAL_PAGES = [
     "/docs/",
 ]
 WORKSPACES = ["cgm", "fits", "spectra", "studio"]
+SETTINGS_SECTIONS = ["appearance", "rendering", "spectra", "data_hpc", "scientific_backends", "ai_providers", "shortcuts"]
 # Off-host requests are aborted by default: the 3D frame then shows its controls without a live
 # WebGL scene, which keeps each hover fast. --live-3d only blocks the multi-GB Hugging Face volumes.
 OFFHOST = r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"
@@ -54,7 +55,10 @@ FRAME_JS = r"""
 (() => {
   if (window.__ts) return;
   const ANCHORS = '[data-tooltip],[data-tip],[data-tip-title],[data-cgs-title],[title]';
-  const SURFACES = '[role="tooltip"],[data-cgs-tooltip],.tip,[class*="tooltip" i],[id*="tooltip" i]';
+  // .pop: the portal info popovers open on hover and are those buttons' explanation (tips.js header);
+  // .menu-dropdown.open: hovering another menu trigger while a menu is open switches menus.
+  // Both count as the one surface, so a tooltip shown on top of them is a duplicate.
+  const SURFACES = '[role="tooltip"],[data-cgs-tooltip],.tip,[class*="tooltip" i],[id*="tooltip" i],.pop,.menu-dropdown.open';
   const SKIP = new Set(['IFRAME', 'SCRIPT', 'STYLE', 'LINK', 'HTML', 'HEAD', 'BODY']);
   const shown = (e, onScreen = true) => {
     if (!e.isConnected || e.closest('[hidden]')) return false;
@@ -262,7 +266,8 @@ def build_states(ctx, base):
     """(name, path, [selectors to click]) for every surface."""
     states = [(f"tab:{w}", "/", [f"#cgs-ws-tab-{w}"]) for w in WORKSPACES]
     states += [(f"menu:{m}", "/", [f'.menu-trigger[data-menu="{m}"]']) for m in ("file", "view", "help")]
-    states += [("settings", "/", ['[data-rail-util="open-settings"]']), ("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"])]
+    states += [(f"settings:{sec}", "/", ['[data-rail-util="open-settings"]', f"#cgs-settings-tab-{sec}"]) for sec in SETTINGS_SECTIONS]
+    states.append(("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"]))
     states.append(("ask", "/", ['[data-action="toggle-ask"]']))
     states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("render", "field", "overlays", "camera")]
     states += [("render-studio", "/", ["[data-rs-toggle]"]), ("split-view", "/", ['[data-action="toggle-split-view"]']),
@@ -341,7 +346,7 @@ def main() -> int:
     ap.add_argument("--shard", default="0/1", help="k/n: run every n-th state starting at k")
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--live-3d", action="store_true", help="let three.js load so the 3D scene renders (slow under software GL)")
-    ap.add_argument("--strict", action="store_true", help="also fail when a hovered anchor shows no tooltip")
+    ap.add_argument("--allow-missing", action="store_true", help="do not fail when a hovered anchor shows no tooltip")
     a = ap.parse_args()
     k, n = (int(x) for x in a.shard.split("/"))
 
@@ -363,7 +368,7 @@ def main() -> int:
         if server:
             server.terminate()
             server.wait(timeout=10)
-    return 1 if dups or (a.strict and missing) else 0
+    return 1 if dups or (missing and not a.allow_missing) else 0
 
 
 if __name__ == "__main__":
