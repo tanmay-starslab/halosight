@@ -18,6 +18,14 @@ declare -A SOURCES=(
   [ism]="${ISM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/ism}"
 )
 
+# Paths (relative to portals/) that HaloSight owns and the sync must not delete or overwrite.
+# shortcut: kept until these changes are upstreamed to the sibling portal repos; then drop them from this list.
+HALOSIGHT_KEEP=(
+  "shared/js/progressive_lod.js"
+  "cgm/js/viewer3d.js"
+  "cgm/js/vizload.js"
+)
+
 DEDUP_ONLY=0
 if [[ "${1:-}" == "--dedup-only" ]]; then
   DEDUP_ONLY=1
@@ -36,9 +44,32 @@ if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
     echo "HINT: Set CGS_PORTALS_SRC (or CGM_PORTAL_SRC / ICM_PORTAL_SRC / IGM_PORTAL_SRC / ISM_PORTAL_SRC) to valid portal source directories, or pass --dedup-only." >&2
     exit 1
   fi
+  # HaloSight-owned files inside the synced trees: they have no upstream copy yet (progressive LOD, Wave 85A and
+  # its fixes), so they are saved here and put back after the copy instead of being deleted by the re-sync.
+  KEEP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${KEEP_DIR}"' EXIT
+  for rel in "${HALOSIGHT_KEEP[@]}"; do
+    if [[ -f "${PORTALS_DIR}/${rel}" ]]; then
+      mkdir -p "${KEEP_DIR}/$(dirname "${rel}")"
+      cp -p "${PORTALS_DIR}/${rel}" "${KEEP_DIR}/${rel}"
+    fi
+  done
   rm -rf "${PORTALS_DIR}/cgm" "${PORTALS_DIR}/icm" "${PORTALS_DIR}/igm" "${PORTALS_DIR}/ism" "${PORTALS_DIR}/shared"
   mkdir -p "${PORTALS_DIR}"
 fi
+
+restore_kept() {
+  for rel in "${HALOSIGHT_KEEP[@]}"; do
+    [[ -f "${KEEP_DIR}/${rel}" ]] || continue
+    dst="${PORTALS_DIR}/${rel}"
+    if [[ -f "${dst}" ]] && ! cmp -s "${dst}" "${KEEP_DIR}/${rel}"; then
+      echo "WARNING: upstream changed ${rel}; keeping the HaloSight copy. Merge the upstream change into it by hand." >&2
+    fi
+    mkdir -p "$(dirname "${dst}")"
+    cp -p "${KEEP_DIR}/${rel}" "${dst}"
+    echo "Kept HaloSight-owned portals/${rel}"
+  done
+}
 
 copy_portal() {
   local name="$1"
@@ -222,6 +253,7 @@ if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
   for portal in cgm icm igm ism; do
     copy_portal "${portal}"
   done
+  restore_kept
 fi
 
 dedup_portal_js
