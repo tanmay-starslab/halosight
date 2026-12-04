@@ -2360,8 +2360,16 @@
   [data-ui-mode="explorer"] .v3d-id,
   [data-ui-mode="explorer"] .v3d-pv,
   [data-ui-mode="explorer"] .v3d-tt,
-  [data-ui-mode="explorer"] .v3d-msg {
+  [data-ui-mode="explorer"] .v3d-msg:not(.bad) {
     display: none !important;
+  }
+  /* Errors stay visible in explorer, centred between the host picker (top-left) and story card (top-right). */
+  [data-ui-mode="explorer"] #v3d-stage .v3d-msg.bad {
+    left: 50% !important;
+    transform: translateX(-50%);
+    max-width: min(420px, calc(100% - 760px)) !important;
+    min-width: 220px;
+    white-space: normal !important;
   }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
@@ -7761,6 +7769,7 @@ const aimReticleEl = document.getElementById("v3d-aim-reticle");
 let homeCameraPose = null;
 let camAnimToken = 0;
 let explorerLayerSeq = 0;
+let explorerSavedGasMix = null;
 let camAnimRaf = 0;
 let pendingCameraPreset = null;
 let currentCameraPreset = null;
@@ -9683,9 +9692,15 @@ window.addEventListener("message", (ev) => {
     if (nextUiMode === "explorer" && drawerOpen) {
       setDrawerOpen(false, { silent: true });
     }
+    if (nextUiMode !== "explorer" && explorerSavedGasMix !== null) {
+      viewer?.setStars?.({ gasMix: explorerSavedGasMix });
+      explorerSavedGasMix = null;
+    }
     requestAnimationFrame(() => viewer?.resize?.());
   } else if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
     const sp = msg.species.trim();
+    // A direct species request ends any explorer-layer candidate loop still in flight.
+    explorerLayerSeq++;
     if (sp && viewer?.setSpecies) {
       void viewer.setSpecies(sp, { nonBlocking: true });
     }
@@ -9702,6 +9717,8 @@ window.addEventListener("message", (ev) => {
       magnetic: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
     };
     if (STAR_MIX[layerId] && firstExplorerField(layerId, view3dFacts().fields) && viewer?.setSpecies) {
+      // Explorer layers set their own gas/star mix; keep the research value to put back on exit.
+      if (explorerSavedGasMix === null) explorerSavedGasMix = viewer.getSceneSnapshot?.()?.layers?.gasMix ?? null;
       viewer?.setStars?.(STAR_MIX[layerId]);
       void (async () => {
         for (const cand of EXPLORER_LAYERS[layerId].fields) {

@@ -167,6 +167,7 @@ import type {
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
+import { dispatchSpectraCast } from './explorerHudModel';
 
 const C_KMS = 299792.458;
 
@@ -6839,8 +6840,24 @@ export class SpectraPane {
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();
+      dispatchSpectraCast({
+        objectId: st.activeObject.id,
+        source: res.source,
+        spectra: res.spectra,
+        losProfile: this.lastLosProfile,
+        hostedImpactKpc: res.hosted && Number.isFinite(res.hosted.bKpc) ? res.hosted.bKpc : null,
+        error: res.error ?? null,
+      });
     } catch (err) {
       if (ctrl.signal.aborted) return;
+      dispatchSpectraCast({
+        objectId: st.activeObject.id,
+        source: null,
+        spectra: [],
+        losProfile: null,
+        hostedImpactKpc: null,
+        error: err instanceof Error ? err.message : 'Sightline synthesis failed',
+      });
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       if (this.retryBarEl && this.retryMsgEl) {
