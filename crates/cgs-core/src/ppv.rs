@@ -42,6 +42,9 @@ pub const PPV_LOCAL_DISTANCE_MPC: f64 = 20.0;
 /// Profile support in units of sigma; the Gaussian tail beyond 9 sigma is `< 2e-19`.
 const PROFILE_HALF_WIDTH_SIGMA: f64 = 9.0;
 const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
+const MAX_DV_KMS: f64 = 1000.0;
+const AUTO_DV_MIN_KMS: f64 = 10.0;
+const AUTO_FLUX_IN_WINDOW: f64 = 0.999;
 
 /// Emitting element (mass from [`crate::ionization::ION_SPECS`]) of each single-transition line;
 /// `None` for lines the CLOUDY table stores as summed doublets.
@@ -68,8 +71,9 @@ pub struct PpvRequest {
     pub depth_kpc: Option<f64>,
     pub n_pix: usize,
     pub n_chan: usize,
-    /// Channel width in optical velocity [km/s].
-    pub dv_kms: f64,
+    /// Channel width in optical velocity [km/s]; `None` picks the narrowest width (from 10 km/s)
+    /// whose window holds at least 99.9% of the line flux.
+    pub dv_kms: Option<f64>,
     /// Instrument whose spectral resolution is applied; `None` gives the intrinsic cube.
     pub instrument: Option<SyntheticIfuInstrument>,
 }
@@ -143,6 +147,27 @@ struct Acc {
 }
 
 pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, String> {
+    if let Some(dv) = req.dv_kms {
+        return render_with_dv(snap, req, dv);
+    }
+    let mut cube = render_with_dv(snap, req, AUTO_DV_MIN_KMS)?;
+    if cube.flux_in_window >= AUTO_FLUX_IN_WINDOW {
+        return Ok(cube);
+    }
+    // Start where the window half-width covers the default window plus 6 LSF sigma, then double.
+    let half = 0.5 * cube.n_chan as f64;
+    let mut dv = ((half * AUTO_DV_MIN_KMS + 6.0 * cube.lsf_fwhm_kms * FWHM_TO_SIGMA) / half)
+        .clamp(2.0 * AUTO_DV_MIN_KMS, MAX_DV_KMS);
+    loop {
+        cube = render_with_dv(snap, req, dv)?;
+        if cube.flux_in_window >= AUTO_FLUX_IN_WINDOW || dv >= MAX_DV_KMS {
+            return Ok(cube);
+        }
+        dv = (2.0 * dv).min(MAX_DV_KMS);
+    }
+}
+
+fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<PpvCube, String> {
     let line_idx = line_index_by_id(&req.line)
         .ok_or_else(|| format!("unknown emission line '{}'", req.line))?;
     let line = &EMISSION_LINES[line_idx];
@@ -153,8 +178,8 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
             line.label
         )
     })?;
-    if !(req.dv_kms.is_finite() && (0.1..=1000.0).contains(&req.dv_kms)) {
-        return Err(format!("dv_kms must be in [0.1, 1000], got {}", req.dv_kms));
+    if !(dv_kms.is_finite() && (0.1..=MAX_DV_KMS).contains(&dv_kms)) {
+        return Err(format!("dv_kms must be in [0.1, {MAX_DV_KMS}], got {dv_kms}"));
     }
     let n = req.n_pix.clamp(MIN_PPV_PIX, MAX_PPV_PIX);
     let nc = req.n_chan.clamp(MIN_PPV_CHANNELS, MAX_PPV_CHANNELS);
@@ -183,8 +208,8 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let bulk = gas_bulk_velocity(snap);
-    let v_lo = -0.5 * nc as f64 * req.dv_kms;
-    let inv_dv = 1.0 / req.dv_kms;
+    let v_lo = -0.5 * nc as f64 * dv_kms;
+    let inv_dv = 1.0 / dv_kms;
     let field = VolumeField::SbLine(line_idx);
 
     let make = || Acc {
@@ -290,8 +315,8 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
                     let inv_s = 1.0 / sigma;
                     let mut s = 0.0;
                     for (k, slot) in g.spec.iter_mut().enumerate().take(k1 + 1).skip(k0) {
-                        let a = (v_lo + k as f64 * req.dv_kms - mu) * inv_s;
-                        *slot = bin_fraction(a, a + req.dv_kms * inv_s);
+                        let a = (v_lo + k as f64 * dv_kms - mu) * inv_s;
+                        *slot = bin_fraction(a, a + dv_kms * inv_s);
                         s += *slot;
                     }
                     (k0, k1, s)
@@ -334,7 +359,7 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
         .unwrap_or_else(make);
 
     // Per channel: SB_k / d_lambda, the map's integral(eps ds) -> SB conversion per pixel.
-    let d_lambda_a = lambda_c * req.dv_kms / C_KMS;
+    let d_lambda_a = lambda_c * dv_kms / C_KMS;
     let scale = KPC_TO_CM * surface_brightness_cgs(1.0, z) / d_lambda_a * PPV_FLUX_SCALE;
     let mut data = vec![0.0_f64; n_pix * nc];
     for p in 0..n_pix {
@@ -355,9 +380,9 @@ pub fn render_ppv_cube(snap: &GasSnapshot, req: &PpvRequest) -> Result<PpvCube, 
         half_extent_kpc: half,
         pixel_scale_kpc: pix,
         kpc_per_arcsec,
-        dv_kms: req.dv_kms,
+        dv_kms,
         d_lambda_a,
-        velocity_kms: (0..nc).map(|k| v_lo + (k as f64 + 0.5) * req.dv_kms).collect(),
+        velocity_kms: (0..nc).map(|k| v_lo + (k as f64 + 0.5) * dv_kms).collect(),
         instrument: req.instrument.map(|i| i.metadata().display_name),
         resolving_power,
         lsf_fwhm_kms,
@@ -494,7 +519,7 @@ mod tests {
             depth_kpc: None,
             n_pix: n,
             n_chan: 256,
-            dv_kms: 4.0,
+            dv_kms: Some(4.0),
             instrument: None,
         }
     }
@@ -626,6 +651,27 @@ mod tests {
     }
 
     #[test]
+    fn default_channels_widen_to_hold_a_broad_lsf() {
+        // O VII 21.6 with XRISM: R = E / 5 eV ~ 115, an LSF FWHM ~ 2600 km/s.
+        let snap = snapshot(&[([0.0; 3], [0.0; 3], 1.0e6)], 3.0, 0.0);
+        let mut req = request(&snap, "OVII_21.6", 8);
+        req.n_chan = 128;
+        req.instrument = Some(SyntheticIfuInstrument::XrismResolve);
+        req.dv_kms = Some(10.0);
+        let narrow = render_ppv_cube(&snap, &req).unwrap();
+        assert!(narrow.flux_in_window < 0.5, "{}", narrow.flux_in_window);
+        req.dv_kms = None;
+        let auto = render_ppv_cube(&snap, &req).unwrap();
+        assert!(auto.flux_in_window >= 0.999, "{} at dv {}", auto.flux_in_window, auto.dv_kms);
+        assert!(auto.dv_kms > 10.0 && auto.dv_kms <= MAX_DV_KMS);
+        // A narrow line keeps the 10 km/s default.
+        let cool = snapshot(&[([0.0; 3], [0.0; 3], 1.0e4)], 3.0, 0.0);
+        let mut ha = request(&cool, "Ha_6563", 8);
+        ha.dv_kms = None;
+        assert_eq!(render_ppv_cube(&cool, &ha).unwrap().dv_kms, 10.0);
+    }
+
+    #[test]
     fn wavelengths_are_vacuum_and_redshifted() {
         let snap = snapshot(&[([0.0; 3], [0.0; 3], 1.0e4)], 3.0, 0.5);
         let cube = render_ppv_cube(&snap, &request(&snap, "Ha_6563", 8)).unwrap();
@@ -654,7 +700,7 @@ mod tests {
         let snap = snapshot(&[([0.0; 3], [0.0, 0.0, -60.0], 1.5e4)], 4.0, 0.2);
         let mut req = request(&snap, "Ha_6563", 12);
         req.n_chan = 64;
-        req.dv_kms = 10.0;
+        req.dv_kms = Some(10.0);
         let cube = render_ppv_cube(&snap, &req).unwrap();
         let bytes = ppv_cube_fits(&cube).unwrap();
         let (hdr, pix) = crate::fits_export::read_fits_f32_pixels(&bytes).unwrap();

@@ -159,7 +159,7 @@ impl PpvCubeRequest {
             depth_kpc: None,
             n_pix: self.n_pix.unwrap_or(64),
             n_chan: self.n_chan.unwrap_or(128),
-            dv_kms: self.dv_kms.unwrap_or(10.0),
+            dv_kms: self.dv_kms,
             instrument: self.instrument,
         };
         Ok((loaded, req))

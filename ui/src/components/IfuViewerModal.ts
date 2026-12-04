@@ -1127,10 +1127,10 @@ export class IfuViewerModal {
 
     this.instSelect.addEventListener('change', () => this.syncInstrumentControls());
     this.sourceSelect.addEventListener('change', () => {
-      // The simulation cube applies the instrument LSF only: no PSF, sampling or noise.
+      // The simulation cube applies the instrument LSF only: field and exposure do not apply.
       const sim = this.sourceSelect.value !== 'disk';
-      this.fovSelect.disabled = sim;
-      this.expSelect.disabled = sim;
+      this.fovSelect.style.display = sim ? 'none' : '';
+      this.expSelect.style.display = sim ? 'none' : '';
     });
     this.el.querySelector('[data-ifu-observe]')?.addEventListener('click', () => {
       const inst = this.instruments.find((i) => i.id === this.instSelect.value);
