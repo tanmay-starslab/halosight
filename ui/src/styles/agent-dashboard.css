@@ -1671,6 +1671,10 @@
   display: none !important;
 }
 
+.tw-tablist[inert] {
+  opacity: 0.5;
+}
+
 .tw-pty {
   flex: 1 1 auto;
   min-height: 240px;

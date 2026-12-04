@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { TerminalWorkbenchPanel } from '../TerminalWorkbenchPanel';
-import { buildPtySocketUrl } from '../../lib/ptyTerminal';
+import { buildPtySocketUrl, routeShellTab } from '../../lib/ptyTerminal';
 import { canInstallBackend, installBackendPackage, installFailureLine } from '../../lib/backendInstall';
 
 describe('PTY shell socket URL', () => {
@@ -20,6 +20,32 @@ describe('PTY shell socket URL', () => {
       buildPtySocketUrl('', 80, 24, '', { protocol: 'https:', host: 'a.b' }),
       'wss://a.b/api/terminal/pty?cols=80&rows=24',
     );
+  });
+});
+
+describe('PTY shell Tab key', () => {
+  const host = { contains: (n: unknown) => n === 'inside' } as unknown as HTMLElement;
+  const key = (init: Partial<KeyboardEvent>) => {
+    const ev = { key: 'Tab', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, target: 'inside', prevented: 0, stopped: 0 };
+    Object.assign(ev, init);
+    return Object.assign(ev, {
+      preventDefault: () => (ev.prevented += 1),
+      stopImmediatePropagation: () => (ev.stopped += 1),
+    });
+  };
+  it('sends plain Tab to the shell before focus traps see it, and leaves Shift+Tab and outside keys alone', () => {
+    const sent: string[] = [];
+    const tab = key({});
+    assert.equal(routeShellTab(tab as unknown as KeyboardEvent, host, (d) => sent.push(d)), true);
+    assert.deepEqual(sent, ['\t']);
+    assert.equal(tab.prevented, 1);
+    assert.equal(tab.stopped, 1);
+    for (const init of [{ shiftKey: true }, { target: 'outside' as unknown as EventTarget }, { key: 'a' }, { ctrlKey: true }]) {
+      const ev = key(init);
+      assert.equal(routeShellTab(ev as unknown as KeyboardEvent, host, (d) => sent.push(d)), false);
+      assert.equal(ev.prevented + ev.stopped, 0);
+    }
+    assert.deepEqual(sent, ['\t']);
   });
 });
 
@@ -199,6 +225,8 @@ describe('Terminal workbench shell mode', () => {
       // Command-tab controls do not apply to the shell, so they are greyed out.
       const newTabBtn = find('tw-topbar').children[0].children.find((c) => c.textContent === '+ New Tab')!;
       assert.equal(newTabBtn.disabled, true);
+      const tabList = find('tw-topbar').children[0].children.find((c) => c.className === 'tw-tablist')! as MiniEl & { inert?: boolean };
+      assert.equal(tabList.inert, true);
 
       // The shell exiting on the server returns to the command log.
       exitCb?.('Shell closed');
@@ -207,6 +235,7 @@ describe('Terminal workbench shell mode', () => {
       assert.equal(find('tw-output').hidden, false);
       assert.deepEqual(notes, ['Shell closed']);
       assert.equal(newTabBtn.disabled, false);
+      assert.equal(tabList.inert, false);
 
       // Reopen, then destroy disposes the live shell.
       assert.equal(await panel.toggleShell(), true);

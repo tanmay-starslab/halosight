@@ -2091,6 +2091,8 @@ export class TerminalWorkbenchPanel {
 
     const shellOpen = this.isShellOpen();
     this.newTabBtn.disabled = !this.enabled || shellOpen;
+    // The command tabs are hidden behind the shell, so their strip is greyed out and inert.
+    this.tabListEl.inert = shellOpen;
     this.shellBtn.disabled = !this.enabled && !shellOpen;
     this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
     this.interruptBtn.setAttribute(

@@ -51,6 +51,20 @@ function currentTheme(): typeof DARK_THEME | typeof LIGHT_THEME {
   return document.documentElement.getAttribute('data-theme') === 'light' ? LIGHT_THEME : DARK_THEME;
 }
 
+/**
+ * Modal focus traps listen for Tab in the capture phase and would move focus out of the shell.
+ * Plain Tab inside `host` goes to the shell instead (completion); Shift+Tab still leaves it, so the
+ * keyboard is never trapped. Returns true when the key was sent to the shell.
+ */
+export function routeShellTab(ev: KeyboardEvent, host: HTMLElement, send: (data: string) => void): boolean {
+  if (ev.key !== 'Tab' || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return false;
+  if (!host.contains(ev.target as Node | null)) return false;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  send('\t');
+  return true;
+}
+
 export interface PtyTerminalHandle {
   focus(): void;
   dispose(): void;
@@ -105,6 +119,10 @@ export async function openPtyTerminal(
   const inputSub = term.onData((d) => {
     for (let i = 0; i < d.length; i += 8192) send({ t: 'i', d: d.slice(i, i + 8192) });
   });
+  // Window capture runs before the document-level focus traps. Shift+Tab is left to the browser.
+  const onTabCapture = (ev: KeyboardEvent) => routeShellTab(ev, host, (d) => send({ t: 'i', d }));
+  window.addEventListener('keydown', onTabCapture, true);
+  term.attachCustomKeyEventHandler((ev) => !(ev.key === 'Tab' && ev.shiftKey));
   const resizeSub = term.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }));
 
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => safeFit()) : null;
@@ -118,6 +136,7 @@ export async function openPtyTerminal(
     focus: () => term.focus(),
     dispose: () => {
       exited = true;
+      window.removeEventListener('keydown', onTabCapture, true);
       ro?.disconnect();
       themeObs.disconnect();
       inputSub.dispose();
