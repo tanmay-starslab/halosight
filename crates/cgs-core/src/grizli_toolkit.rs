@@ -1991,10 +1991,10 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let mut model_2d = vec![0.0; n_pix];
         let mut residual_2d = vec![0.0; n_pix];
         let mut chi2_sum = 0.0;
-        for iy in 0..BEAM_N_SPATIAL {
+        for (iy, &p_y) in cont_prof.iter().enumerate() {
             for iw in 0..n_wave {
                 let idx = iy * n_wave + iw;
-                let m = model_1d[iw] * sensitivity[iw] * cont_prof[iy];
+                let m = model_1d[iw] * sensitivity[iw] * p_y;
                 let r = beam.clean_2d[idx] - m;
                 model_2d[idx] = sanitize_finite(m);
                 residual_2d[idx] = sanitize_finite(r);
