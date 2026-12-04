@@ -739,6 +739,10 @@ export class ScaleRail {
     });
 
     this.suiteSelect.addEventListener('change', () => {
+      if (this.suiteSelect.getAttribute('aria-disabled') === 'true') {
+        this.suiteSelect.value = 'ALL';
+        return;
+      }
       uisfx.play('select');
       store.patch({ suiteFilter: this.suiteSelect.value });
     });
