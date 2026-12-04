@@ -78,7 +78,7 @@ import type {
   VoigtComponent,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, spaceIonLabel } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -4906,7 +4906,7 @@ export class IonZoomModal {
     const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
 
     this.titleDotEl.style.background = bandCol;
-    this.titleLabelEl.textContent = spec.label;
+    this.titleLabelEl.textContent = spaceIonLabel(spec.label);
     this.syncBlinkControls();
     this.bandPillEl.textContent = spec.band;
     this.wavePillEl.textContent = `λ ${waveStr} Å`;
@@ -4916,7 +4916,7 @@ export class IonZoomModal {
     const inBand = isInObservatoryBand(lamObsA, obsState.preset);
     if (obsState.zObs > 0.001) {
       this.obsWavePillEl.hidden = false;
-      this.obsWavePillEl.textContent = `λ_obs ${formatObservedWavelengthA(lamObsA)} Å (z=${obsState.zObs.toFixed(2)})`;
+      this.obsWavePillEl.innerHTML = `λ<sub>obs</sub> ${formatObservedWavelengthA(lamObsA)} Å (z = ${obsState.zObs.toFixed(2)})`;
     } else {
       this.obsWavePillEl.hidden = true;
       this.obsWavePillEl.textContent = '';

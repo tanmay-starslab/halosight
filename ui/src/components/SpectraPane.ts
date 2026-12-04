@@ -146,7 +146,7 @@ import {
   settingsStore,
 } from '../state/settingsStore';
 import { modelChangeRecasts } from '../lib/castModel';
-import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, measureMathText, spaceIonLabel } from '../utils/mathFormat';
 import {
   inVelocityWindow,
   signedVelocityLabel,
@@ -3786,7 +3786,7 @@ export class SpectraPane {
         if (activeSpec) {
           const vf = this.getVelocityFrameInfo();
           const vDisp = nextVel * vf.scale;
-          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
+          this.hoverReadout.innerHTML = `<span>${escapeHtml(spaceIonLabel(activeSpec.label))}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
           this.hoverReadout.classList.add('visible');
           window.dispatchEvent(
             new CustomEvent('cgs:highlight-velocity', {
@@ -5038,7 +5038,7 @@ export class SpectraPane {
       <div class="inspector-main">
         <span class="inspector-head">
           <span class="inspector-dot" style="background:${bandCol};"></span>
-          <span class="inspector-label">${escapeHtml(spec.label)}</span>
+          <span class="inspector-label">${escapeHtml(spaceIonLabel(spec.label))}</span>
           <span class="mono inspector-band">${escapeHtml(spec.band)}</span>
         </span>
         <span class="inspector-sep" aria-hidden="true"></span>
@@ -5811,7 +5811,7 @@ export class SpectraPane {
           this.canvas.style.cursor = hit ? 'pointer' : 'default';
           if (hit) {
             const m = computeIonMetrics(hit.spec, store.get());
-            this.hoverReadout.textContent = `${hit.spec.label}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
+            this.hoverReadout.textContent = `${spaceIonLabel(hit.spec.label)}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
             this.hoverReadout.classList.add('visible');
           } else {
             this.hoverReadout.classList.remove('visible');
@@ -5909,14 +5909,14 @@ export class SpectraPane {
             const vf = this.getVelocityFrameInfo();
             const vDisp = this.hoverVel * vf.scale;
             const vDispTxt = formatSignedVelocity(vDisp);
-            this.hoverReadout.textContent = `${spec.label}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
             this.canvas.style.cursor = 'pointer';
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
-            this.hoverReadout.textContent = `${spec.label}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
@@ -5958,7 +5958,7 @@ export class SpectraPane {
             : '';
         const vf = this.getVelocityFrameInfo();
         const vDisp = this.hoverVel * vf.scale;
-        this.hoverReadout.textContent = `${spec.label}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw(true);
@@ -7630,7 +7630,7 @@ export class SpectraPane {
       const leftFontSize = pw >= 165 ? 12.5 : 12;
 
       ctx.font = `600 ${leftFontSize}px ${UI_FONT}`;
-      let leftLabel = spec.label;
+      let leftLabel = spaceIonLabel(spec.label);
       const compactLeftLabel = leftLabel.replace(/\s+\d+(?:\.\d+)?$/, '');
       const compactLeftW = ctx.measureText(compactLeftLabel).width;
 
