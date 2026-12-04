@@ -2354,8 +2354,6 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
     }
 }
 
-/// Normalize all `/api/*` 4xx/5xx responses into a consistent `application/json`
-/// `{"error": "..."}` envelope (including Axum `Json`/`Query`/`Path` rejections and 404/405).
 /// Value of `engine_used` for a toolkit `/run` response whose handler did not set one.
 ///
 /// Only the pyneb (`external_pyneb`) and rbcodes (`python_rbcodes_bridge`) handlers can hand a run
@@ -2436,6 +2434,8 @@ fn with_default_engine_used(body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Normalize all `/api/*` 4xx/5xx responses into a consistent `application/json`
+/// `{"error": "..."}` envelope (including Axum `Json`/`Query`/`Path` rejections and 404/405).
 async fn normalize_api_error_response_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
