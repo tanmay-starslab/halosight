@@ -21,6 +21,7 @@ use crate::emissivity::{emissivity_cgs, line_index_by_id, EMISSION_LINES};
 use crate::ionization::{ion_number_density, IonId};
 use crate::raycast::SpatialIndex;
 use crate::snapshot::GasSnapshot;
+use crate::sph_deposit::{deposit_cube, CubeParticle, Deposition, SphKernel};
 use crate::stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -852,21 +853,44 @@ pub fn voxelize_cube_raw(
     index: &SpatialIndex,
     req: &VolumeRequest,
 ) -> VolumeCube {
+    voxelize_cube_raw_with(snapshot, index, req, Deposition::Fast)
+}
+
+/// [`voxelize_cube_raw`] with a selectable kernel deposition (`Exact` integrates the kernel over
+/// each voxel, see [`crate::sph_deposit`]).
+pub fn voxelize_cube_raw_with(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &VolumeRequest,
+    deposition: Deposition,
+) -> VolumeCube {
     let t0 = Instant::now();
     let n = req.resolution.clamp(16, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
-    let raw = deposit_gas_level(
-        snapshot,
-        index,
-        req.center_kpc,
-        hw,
-        n,
-        req.field,
-        z_red,
-        1, // no spherical radial mask for arbitrary sub-box request
-        req.model,
-    );
+    let raw = match deposition {
+        Deposition::Fast => deposit_gas_level(
+            snapshot,
+            index,
+            req.center_kpc,
+            hw,
+            n,
+            req.field,
+            z_red,
+            1, // no spherical radial mask for arbitrary sub-box request
+            req.model,
+        ),
+        Deposition::Exact(kernel) => deposit_gas_exact(
+            snapshot,
+            req.center_kpc,
+            hw,
+            n,
+            req.field,
+            z_red,
+            kernel,
+            req.model,
+        ),
+    };
 
     let is_emission = matches!(req.field, VolumeField::SbLine(_));
     let mut data = raw.data;
@@ -912,7 +936,17 @@ pub fn voxelize_cube(
     index: &SpatialIndex,
     req: &VolumeRequest,
 ) -> VolumeCube {
-    let mut cube = voxelize_cube_raw(snapshot, index, req);
+    voxelize_cube_with(snapshot, index, req, Deposition::Fast)
+}
+
+/// [`voxelize_cube`] with a selectable kernel deposition.
+pub fn voxelize_cube_with(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &VolumeRequest,
+    deposition: Deposition,
+) -> VolumeCube {
+    let mut cube = voxelize_cube_raw_with(snapshot, index, req, deposition);
     let is_emission = matches!(req.field, VolumeField::SbLine(_));
     let fill = if is_emission { 0.0 } else { cube.min_val };
     for v in &mut cube.data {
@@ -1572,6 +1606,114 @@ fn deposit_gas_level(
         half_width_kpc: hw,
         voxel_kpc: cell_size,
         active_cells_used,
+        min_val,
+        max_val,
+        data,
+    }
+}
+
+/// Exact, mass-conservative counterpart of [`deposit_gas_level`] (no coarse lattice, no radial
+/// mask, no minimum kernel size): each cell's kernel (support `h` from [`cell_volume_and_h_kpc`])
+/// is integrated over every voxel. Extensive fields keep `sum_vox rho V_vox = sum_i f_i V_i` for
+/// cells wholly inside the box; intensive fields are mass-weighted means. Same output convention
+/// (log10 or linear velocity, NaN where empty).
+#[allow(clippy::too_many_arguments)]
+fn deposit_gas_exact(
+    snapshot: &GasSnapshot,
+    center_kpc: [f64; 3],
+    half_width_kpc: f64,
+    n: usize,
+    field: VolumeField,
+    redshift: f64,
+    kernel: SphKernel,
+    model: crate::ionization::IonizationModel,
+) -> RawGasLevel {
+    let hw = half_width_kpc.max(1e-3);
+    let cell_size = (2.0 * hw) / n as f64;
+    let inv_dx = 1.0 / cell_size;
+    let lo = [center_kpc[0] - hw, center_kpc[1] - hw, center_kpc[2] - hw];
+    let is_extensive = field.is_extensive_density();
+    let is_vel = field.is_linear_velocity();
+    // same LUT rule as deposit_gas_level, so exact and fast cubes use the same ion fractions
+    let cloudy_lut = match field {
+        VolumeField::Ion(ion) => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift, model, &[ion],
+        )),
+        _ => None,
+    };
+    let parts: Vec<CubeParticle> = (0..snapshot.len())
+        .into_par_iter()
+        .filter_map(|cid| {
+            let pos = [snapshot.x_kpc[cid], snapshot.y_kpc[cid], snapshot.z_kpc[cid]];
+            let g: [f64; 3] = std::array::from_fn(|k| (pos[k] as f64 - lo[k]) * inv_dx);
+            let (vol_kpc3, h_kpc) = cell_volume_and_h_kpc(
+                snapshot.mass_msun[cid],
+                snapshot.nh_cm3[cid],
+                snapshot.hsml_kpc[cid],
+            );
+            let h = h_kpc * inv_dx;
+            if g.iter().any(|&c| !c.is_finite() || c + h < 0.0 || c - h > n as f64) {
+                return None;
+            }
+            let val = evaluate_cell_linear_snapshot_with_lut(
+                field,
+                snapshot,
+                cid,
+                redshift,
+                cloudy_lut.as_ref(),
+            );
+            if !val.is_finite() || (is_extensive && val <= 0.0) {
+                return None;
+            }
+            let (num, den) = if is_extensive {
+                (val * vol_kpc3, 0.0)
+            } else {
+                let m = snapshot.mass_msun[cid] as f64;
+                if !(m.is_finite() && m > 0.0) {
+                    return None;
+                }
+                (m * val, m)
+            };
+            Some(CubeParticle { g, h, num, den })
+        })
+        .collect();
+    let (num, den) = deposit_cube(kernel, &parts, n, !is_extensive);
+    let inv_v_vox = inv_dx * inv_dx * inv_dx;
+    let (mut min_val, mut max_val) = (f32::INFINITY, f32::NEG_INFINITY);
+    let data: Vec<f32> = (0..num.len())
+        .map(|i| {
+            let v = if is_extensive {
+                let rho = num[i] * inv_v_vox;
+                if rho > 1e-55 && rho.is_finite() {
+                    rho.log10()
+                } else {
+                    f64::NAN
+                }
+            } else if den[i] > 0.0 {
+                let mean = num[i] / den[i];
+                if is_vel {
+                    mean
+                } else if mean > 1e-55 && mean.is_finite() {
+                    mean.log10()
+                } else {
+                    f64::NAN
+                }
+            } else {
+                f64::NAN
+            };
+            let v = v as f32;
+            if v.is_finite() {
+                min_val = min_val.min(v);
+                max_val = max_val.max(v);
+            }
+            v
+        })
+        .collect();
+    RawGasLevel {
+        level_index: 1,
+        half_width_kpc: hw,
+        voxel_kpc: cell_size,
+        active_cells_used: parts.len(),
         min_val,
         max_val,
         data,
@@ -2972,6 +3114,52 @@ mod tests {
                 * dx.powi(3);
             let rel = (got / expected - 1.0).abs();
             assert!(rel < 0.03, "{field:?}: voxel integral {got:.4e} vs cells {expected:.4e} ({rel:.4})");
+        }
+    }
+
+    #[test]
+    fn exact_deposition_conserves_extensive_integral() {
+        // Exact deposition: sum(voxels) * V_vox == sum(val * V_cell) for footprints inside the box,
+        // limited only by the f32 log10 storage of the cube (~1e-6), for any h / voxel.
+        let snap = GasSnapshot::generate_synthetic_cgm(2_000, 11);
+        let idx = SpatialIndex::build(&snap);
+        let (n, hw) = (32_usize, 600.0_f64);
+        let dx = 2.0 * hw / n as f64;
+        let ovi = VolumeField::from_name("OVI").expect("OVI should parse");
+        for field in [VolumeField::NH, ovi] {
+            let mut expected = 0.0;
+            for cid in 0..snap.x_kpc.len() {
+                let (vol, h) =
+                    cell_volume_and_h_kpc(snap.mass_msun[cid], snap.nh_cm3[cid], snap.hsml_kpc[cid]);
+                let extent = [snap.x_kpc[cid], snap.y_kpc[cid], snap.z_kpc[cid]]
+                    .iter()
+                    .fold(0.0_f64, |m, &c| m.max((c as f64).abs()));
+                assert!(extent + h + dx < hw, "cell {cid} footprint leaves the box");
+                let v = evaluate_cell_linear_snapshot(field, &snap, cid, 0.0);
+                if v.is_finite() && v > 0.0 {
+                    expected += v * vol;
+                }
+            }
+            for kernel in [SphKernel::CubicSpline, SphKernel::WendlandC2] {
+                let req = VolumeRequest {
+                    center_kpc: [0.0, 0.0, 0.0],
+                    half_width_kpc: hw,
+                    resolution: n,
+                    field,
+                    redshift: Some(0.0),
+                    model: Default::default(),
+                };
+                let cube = voxelize_cube_raw_with(&snap, &idx, &req, Deposition::Exact(kernel));
+                let got: f64 = cube
+                    .data
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .map(|&v| 10f64.powf(v as f64))
+                    .sum::<f64>()
+                    * dx.powi(3);
+                let rel = (got / expected - 1.0).abs();
+                assert!(rel < 1e-5, "{field:?} {kernel:?}: {got:.6e} vs {expected:.6e} ({rel:.2e})");
+            }
         }
     }
 
