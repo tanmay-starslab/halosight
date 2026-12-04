@@ -1102,6 +1102,7 @@ export class AnalysisView {
       this.cloudyModelSelect.value = nextModel;
     }
     this.syncCloudyToggleUi();
+    this.syncMapPanel();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
     this.draw();
@@ -1444,6 +1445,7 @@ export class AnalysisView {
       scale: u.state.activeObject.scale,
       lastSource: u.lastSource,
       theme: u.state.theme,
+      model: this.selectedCloudyModel,
     });
   }
 
@@ -2319,6 +2321,7 @@ export class AnalysisView {
       uisfx.play('select');
       this.selectedCloudyModel = nextModel;
       this.syncCloudyToggleUi();
+      this.syncMapPanel();
       this.ensureCloudyLocusLoaded();
       this.ensureCloudyRatioLoaded();
       this.draw();
