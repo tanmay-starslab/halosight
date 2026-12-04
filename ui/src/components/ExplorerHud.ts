@@ -139,8 +139,8 @@ const LAYER_SPECS: readonly LayerSpec[] = [
   {
     id: 'temperature',
     label: 'Temperature',
-    lowLabel: 'Cool 10,000 K Clouds',
-    highLabel: 'Hot Million-Degree Halo',
+    lowLabel: 'Cooler Clouds',
+    highLabel: 'Hotter Halo Gas',
     gradient: 'linear-gradient(90deg, #0b0724 0%, #57106e 28%, #bb3754 58%, #f98e09 82%, #fcffa4 100%)',
     blurb: 'Dark cool pockets hold star-forming fuel, while glowing amber regions are heated above a million degrees.',
   },
@@ -171,7 +171,7 @@ const LAYER_SPECS: readonly LayerSpec[] = [
   {
     id: 'magnetic',
     label: 'Magnetic Fields',
-    lowLabel: 'Gentle Halo Pressure',
+    lowLabel: 'Weak Halo Fields',
     highLabel: 'Magnetized Filaments',
     gradient: 'linear-gradient(90deg, #0b0820 0%, #51127c 32%, #b73779 62%, #fb8861 84%, #fcfdbf 100%)',
     blurb: 'Traces pressurized and magnetized structures that thread through spiral arms and support cosmic gas clouds.',

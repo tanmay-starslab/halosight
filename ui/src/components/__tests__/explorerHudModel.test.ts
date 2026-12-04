@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 import {
   beamCardState,
   buildBeamReadout,
+  ELEMENT_PLAIN_NAME,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
   explorerLayerForField,
@@ -15,6 +16,7 @@ import {
 // @ts-expect-error -- plain JS shared portal module
 import { EXPLORER_LAYERS } from '../../../../portals/shared/js/view3d_rules.js';
 import type { IonSpectrum, LosProfileSample, UiMode } from '../../types';
+import { IONS_16 } from '../../data/catalog';
 
 const root = resolve(process.cwd(), 'src');
 const read = (rel: string): string => readFileSync(resolve(root, rel), 'utf8');
@@ -122,6 +124,21 @@ describe('Starlight beam readout', () => {
     assert.equal(buildBeamReadout(cast({ losProfile: null })).temperature, null);
     const prof = [4.0, 6.2, Number.NaN].map((t) => ({ s_kpc: 0, log_nh: -3, log_t: t, log_z: 0, v_los_kms: 0 }) as LosProfileSample);
     assert.equal(buildBeamReadout(cast({ losProfile: prof })).temperature, '10,000 K to 1.6 million K');
+    // cold ISM cells keep two significant figures; log_t = 0 is raycast.rs's non-finite/sub-1 K sentinel
+    const cold = [1.5, 0, 4.2].map((t) => ({ s_kpc: 0, log_nh: 1, log_t: t, log_z: 0, v_los_kms: 0 }) as LosProfileSample);
+    assert.equal(buildBeamReadout(cast({ losProfile: cold })).temperature, '32 K to 16,000 K');
+    const sentinelOnly = [0].map((t) => ({ s_kpc: 0, log_nh: 1, log_t: t, log_z: 0, v_los_kms: 0 }) as LosProfileSample);
+    assert.equal(buildBeamReadout(cast({ losProfile: sentinelOnly })).temperature, null);
+  });
+
+  it('names the element of every ion the engines can return, so none is dropped from the ranking', () => {
+    const rustSrc = readFileSync(resolve(process.cwd(), '../crates/cgs-core/src/ionization.rs'), 'utf8');
+    const table = rustSrc.slice(rustSrc.indexOf('pub const ION_SPECS'), rustSrc.indexOf('impl IonId'));
+    const rustIons = [...table.matchAll(/name: "([A-Za-z]+)"/g)].map((m) => m[1]);
+    assert.ok(rustIons.length >= 16, 'ION_SPECS parse');
+    for (const prefix of [...rustIons, ...IONS_16.map((t) => t.id.split('_')[0])]) {
+      assert.ok(ELEMENT_PLAIN_NAME[prefix], `${prefix} has no element name`);
+    }
   });
 
   it('fills only from a settled cast of the active object', () => {

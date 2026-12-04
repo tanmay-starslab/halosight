@@ -41,9 +41,11 @@ export function explorerEntryLayer(
   return explorerLayerForField(activeField) ?? current;
 }
 
-const ELEMENT_PLAIN_NAME: Record<string, string> = {
+export const ELEMENT_PLAIN_NAME: Record<string, string> = {
   HI: 'Hydrogen',
+  OI: 'Oxygen',
   MgII: 'Magnesium',
+  FeII: 'Iron',
   SiII: 'Silicon',
   SiIII: 'Silicon',
   SiIV: 'Silicon',
@@ -93,10 +95,11 @@ export interface BeamReadout {
   temperature: string | null;
 }
 
+/** Two significant figures, so cold ISM cells (tens of K) do not round to 0 K. */
 function formatKelvin(logT: number): string {
+  const sig2 = (x: number): string => Number(x.toPrecision(2)).toLocaleString('en-US');
   const t = 10 ** logT;
-  if (t >= 1e6) return `${(t / 1e6).toFixed(1)} million K`;
-  return `${(Math.round(t / 100) * 100).toLocaleString('en-US')} K`;
+  return t >= 1e6 ? `${sig2(t / 1e6)} million K` : `${sig2(t)} K`;
 }
 
 /**
@@ -118,7 +121,8 @@ export function buildBeamReadout(detail: SpectraCastDetail, maxChips = 5): BeamR
     .map(([name, sp]) => ({ name, tooltip: `${sp.label}: log N = ${sp.logNTotal.toFixed(2)}` }));
 
   let temperature: string | null = null;
-  const logTs = (detail.losProfile ?? []).map((s) => s.log_t).filter((v) => Number.isFinite(v));
+  // raycast.rs writes log_t = 0 for non-finite T and clamps T below 1 K to it: not a measured temperature.
+  const logTs = (detail.losProfile ?? []).map((s) => s.log_t).filter((v) => Number.isFinite(v) && v > 0);
   if (logTs.length > 0) {
     const lo = Math.min(...logTs);
     const hi = Math.max(...logTs);
