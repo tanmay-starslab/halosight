@@ -58,3 +58,25 @@ def test_canonical_metadata_uses_halosight_branding_and_repo_url() -> None:
 
     assert "https://github.com/tanmay-starslab/halosight" in _read("Cargo.toml")
     assert "https://github.com/tanmay-starslab/halosight" in _read("CITATION.cff")
+
+
+def test_no_old_brand_in_user_facing_strings() -> None:
+    # Cache/config dirs keep the old `cosmic-gas-studio` slug on purpose (existing installs); only the
+    # display name and the User-Agent product token must be HaloSight. Negative assertions are allowed.
+    roots = ("crates", "ui/src", "ui/scripts", "src-tauri/src", "portals", "scripts")
+    allowed = re.compile(r"(contains|includes)\(['\"]Cosmic Gas Studio['\"]\)|assertNotIn|not in ")
+    hits = []
+    for root in roots:
+        for path in (ROOT / root).rglob("*"):
+            if path.suffix not in {".rs", ".ts", ".js", ".mjs", ".py", ".html", ".toml"} or "node_modules" in path.parts:
+                continue
+            if path.resolve() == Path(__file__).resolve():
+                continue
+            for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                stale = "Cosmic Gas Studio" in line or "Cosmic-Gas-Studio" in line or '"cosmic-gas-studio/{' in line
+                if stale and not allowed.search(line):
+                    hits.append(f"{path.relative_to(ROOT)}:{n}")
+    for rel in ("LICENSE", "crates/cgs-server/Cargo.toml"):
+        if "Cosmic Gas Studio" in _read(rel):
+            hits.append(rel)
+    assert not hits, f"Old 'Cosmic Gas Studio' branding: {hits}"
