@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type EmceeDynestyPresetId =
   | 'exoplanet_rv'
   | 'galaxy_rotation'
@@ -802,16 +803,15 @@ export class EmceeDynestyToolkitModal {
       if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration) return;
       const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
       if (pill) {
-        if (data.emcee_available && data.dynesty_available) {
-          pill.textContent = `Dual Engine (emcee ${data.emcee_version ?? ''} + dynesty ${data.dynesty_version ?? ''})`.trim();
-        } else if (data.emcee_available) {
-          pill.textContent = `Native Rust + emcee ${data.emcee_version ?? ''}`.trim();
-        } else if (data.dynesty_available) {
-          pill.textContent = `Native Rust + dynesty ${data.dynesty_version ?? ''}`.trim();
-        } else {
-          pill.textContent = 'Native Rust Dual-Engine';
-        }
+        pill.textContent = 'Native Rust';
         pill.dataset.tooltip = data.message;
+        if (data.emcee_available && data.dynesty_available) {
+          setDetectedOnlyBadge(pill, `emcee ${data.emcee_version ?? ''}, dynesty ${data.dynesty_version ?? ''}`);
+        } else if (data.emcee_available) {
+          setDetectedOnlyBadge(pill, `emcee ${data.emcee_version ?? ''}`);
+        } else if (data.dynesty_available) {
+          setDetectedOnlyBadge(pill, `dynesty ${data.dynesty_version ?? ''}`);
+        }
       }
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;

@@ -751,10 +751,14 @@ async function create(app, opts = {}) {
   };
   const RM = makeMaterial(T, {n: nCube}), U = RM.uniforms;
   RM.uniforms.uDust = {value: 1.0};
+  /* #1436: 1 once the object's star cubes carry deposited dust (any level, or a cgs-core stars_gri vizpack, which never
+     writes the a = 255 sentinel). A level without dust codes then means "no dust there", not "draw the analytic disk",
+     so one edge-on ray can never mix the analytic sheet of one level with the deposited dust of another (two sheets) */
+  RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.material.fragmentShader = RM.material.fragmentShader
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; in vec3 vPos;")
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
@@ -793,6 +797,7 @@ float starDustAt(vec3 p, int l) {
   return decDust(sa * 255.0); }
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
+  if (uDustObj == 1) return 0.0;
   return 0.0;
 }
 vec3 starAt(vec3 p, int l) {`)
@@ -1143,6 +1148,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (r.kind === "stars" && r.data) {
       const d = r.data; let hasDust = false;
       for (let i = 3; i < d.length; i += 4) if (d[i] > 0 && d[i] < 255) { hasDust = true; break; }
+      if (hasDust) U.uDustObj.value = 1;
       for (let i = 3; i < d.length; i += 4) if (!hasDust || d[i] === 255) d[i] = hasDust ? 0 : 255;
     }
     const n = r.n, tex = new T.Data3DTexture(r.data, n, n, n);

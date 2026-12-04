@@ -173,6 +173,8 @@ export interface Map2DDescriptor {
   volumeProvenance?: string;
   /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
   pvSource?: 'ifu' | 'snapshot' | 'none';
+  /** Shown instead of the FITS message when `pvSource === 'none'`. */
+  pvNoneReason?: string;
   /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */
   pvSnapshot?: {
     view: 'xy' | 'xz' | 'yz';
@@ -2513,6 +2515,7 @@ export class Observatory2DInspector {
       this.lastPvUnit = '';
       this.pvPanelEl.classList.add('visible');
       this.pvMetaEl.textContent =
+        map.pvNoneReason ??
         'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)';
       this.opts.onPvChange?.(null);
       return;

@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -956,7 +957,7 @@ export class LenstronomyToolkitModal {
       const status = (await res.json()) as LenstronomyEngineStatus;
       if (this.statusAbort !== controller || !this.openFlag) return;
       if (status.external_available && status.external_version) {
-        this.engineEl.textContent = `Native Rust + lenstronomy ${status.external_version}`;
+        setDetectedOnlyBadge(this.engineEl, `lenstronomy ${status.external_version}`);
       } else {
         this.engineEl.textContent = 'Native Rust SIE + Shear + NFW';
       }

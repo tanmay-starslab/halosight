@@ -424,10 +424,10 @@ export class BlazarNeutrinoModal {
                 <option value="pks1424_240">PKS 1424+240 (IceCube Hot Spot BL Lac)</option>
               </select>
             </div>
-            <button class="blz-btn" type="button" data-action="export-csv" title="Download broadband photon and neutrino SED as RFC-4180 CSV">CSV</button>
-            <button class="blz-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX multi-messenger benchmark table">ApJ LaTeX</button>
-            <button class="blz-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="blz-btn" type="button" data-action="reset" title="Reset sliders to active source preset">Reset</button>
+            <button class="blz-btn" type="button" data-action="export-csv" data-tooltip="Download broadband photon and neutrino SED as RFC-4180 CSV">CSV</button>
+            <button class="blz-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX multi-messenger benchmark table">ApJ LaTeX</button>
+            <button class="blz-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="blz-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active source preset">Reset</button>
             <button class="blz-close-btn" type="button" data-action="close" aria-label="Close Blazar Neutrino Lab">
               ${iconSvg('close', 14)}
             </button>

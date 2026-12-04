@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Write a tiny synthetic TNG (Arepo) or FIRE (GIZMO) gas cutout for bridge tests.
+"""Write a tiny synthetic TNG (Arepo), FIRE (GIZMO) or SIMBA (GIZMO) gas cutout for bridge tests.
 
-Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire] [N_STARS]
+Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba] [N_STARS]
 
 Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i so the Python
 and Rust tests can recompute the expected physical values by hand:
@@ -13,6 +13,10 @@ and Rust tests can recompute the expected physical values by hand:
   Metallicity      = 0.0127 * (1 + i) / 64                     [mass fraction]
   Masses           = 1e-5                                      [1e10 Msun/h]
   FIRE only: Metallicity[:, 1] (helium) = 0.25, SmoothingLength = 5 ckpc/h
+  SIMBA: the FIRE layout plus Metallicity[:, 2:11] = SIMBA_ELEMENTS, AGS-Softening = 0.5,
+         NeutralHydrogenAbundance = 0.01 * (1 + i), GrackleHI = 0.5 (must not be used),
+         Dust_Masses = 1e-7 [1e10 Msun/h], and NO Unit* header attributes (real SIMBA
+         snapshots omit them, so the GIZMO defaults kpc/h, 1e10 Msun/h, km/s apply).
 
 Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h. UnitMass_in_g and
 UnitVelocity_in_cm_per_s are deliberately 2x the Gadget defaults, so a bridge that ignored the
@@ -35,11 +39,22 @@ UNIT_MASS_G = 2.0 * 1.989e43
 UNIT_VEL_CMS = 2.0e5
 FIRE_HELIUM = 0.25  # Metallicity[:, 1]; differs from 1 - 0.76 so per-cell X_H is exercised
 X_H_DEFAULT = 0.76  # bridge fallback when a code stores no per-cell hydrogen fraction (TNG here)
+# SIMBA Metallicity columns 2..10: C, N, O, Ne, Mg, Si, S, Ca, Fe mass fractions.
+SIMBA_ELEMENTS = (2e-3, 6e-4, 5e-3, 1.2e-3, 6e-4, 6.5e-4, 3e-4, 6e-5, 1.2e-3)
+SIMBA_DUST_CODE = 1e-7
+GIZMO_DEFAULT_UNITS = (3.085678e21, 1.989e43, 1.0e5)  # cm, g, cm/s
+
+
+def units(flavor: str):
+    """(UnitLength_in_cm, UnitMass_in_g, UnitVelocity_in_cm_per_s) the bridge should apply."""
+    if flavor == "simba":
+        return GIZMO_DEFAULT_UNITS
+    return (UNIT_LENGTH_CM, UNIT_MASS_G, UNIT_VEL_CMS)
 
 
 def x_h(flavor: str):
     """Hydrogen mass fraction the bridge should use for each fixture cell."""
-    if flavor == "fire":
+    if flavor in ("fire", "simba"):
         return 1.0 - fixture_fields()["Metallicity"] - FIRE_HELIUM
     return X_H_DEFAULT
 
@@ -63,7 +78,7 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
     import h5py
     import numpy as np
 
-    if flavor not in ("tng", "fire"):
+    if flavor not in ("tng", "fire", "simba"):
         raise ValueError(f"unknown flavor {flavor!r}")
     fields = fixture_fields()
     with h5py.File(path, "w") as f:
@@ -74,9 +89,10 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
         hdr.attrs["BoxSize"] = BOX_CKPC_H
         hdr.attrs["Omega0"] = 0.3089
         hdr.attrs["OmegaLambda"] = 0.6911
-        hdr.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
-        hdr.attrs["UnitMass_in_g"] = UNIT_MASS_G
-        hdr.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+        if flavor != "simba":
+            hdr.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+            hdr.attrs["UnitMass_in_g"] = UNIT_MASS_G
+            hdr.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
         hdr.attrs["NumPart_ThisFile"] = np.array([N_CELLS, 0, 0, 0, 0, 0], dtype=np.int32)
         hdr.attrs["NumPart_Total"] = np.array([N_CELLS, 0, 0, 0, 0, 0], dtype=np.uint32)
         hdr.attrs["MassTable"] = np.zeros(6)
@@ -93,8 +109,16 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
             met = np.zeros((N_CELLS, 11), dtype=np.float32)
             met[:, 0] = fields["Metallicity"]
             met[:, 1] = FIRE_HELIUM
+            if flavor == "simba":
+                met[:, 2:11] = SIMBA_ELEMENTS
             pt0.create_dataset("Metallicity", data=met)
             pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
+        if flavor == "simba":
+            i = np.arange(N_CELLS, dtype=np.float32)
+            pt0.create_dataset("AGS-Softening", data=np.full(N_CELLS, 0.5, dtype=np.float32))
+            pt0.create_dataset("NeutralHydrogenAbundance", data=0.01 * (1.0 + i))
+            pt0.create_dataset("GrackleHI", data=np.full(N_CELLS, 0.5, dtype=np.float32))
+            pt0.create_dataset("Dust_Masses", data=np.full(N_CELLS, SIMBA_DUST_CODE, dtype=np.float32))
         if n_stars > 0:
             rng = np.random.default_rng(7)
             centre = fields["Coordinates"].mean(axis=0)

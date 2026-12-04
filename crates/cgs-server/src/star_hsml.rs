@@ -516,6 +516,7 @@ mod tests {
             cgs_core::io::multifile::load_hdf5_subvolume_deferring_star_hsml(
                 &path,
                 &Default::default(),
+                state.snap_cache.as_deref(),
                 coords.path(),
             )
             .unwrap();

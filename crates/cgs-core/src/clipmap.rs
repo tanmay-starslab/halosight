@@ -26,6 +26,9 @@ const GAS_H_MIN_VOX: f32 = 2.0;
 const K_MAX_VOX: f32 = 16.0;
 const M4_3D_NORM: f64 = 8.0 / std::f64::consts::PI;
 
+/// Smallest brick half-width [kpc] `AdaptiveClipmapBrick::build` honours; smaller requests are clamped.
+pub const MIN_HALF_SIZE_KPC: f64 = 1e-6;
+
 /// Hysteresis thresholds controlling when a camera-locked clipmap brick re-voxelizes.
 ///
 /// Defaults match the Cosmic Nanite blueprint (Wave 18 §5.2):
@@ -128,7 +131,7 @@ impl AdaptiveClipmapBrick {
         let n = resolution.clamp(16, 256);
         let n2 = n * n;
         let total_voxels = n * n2;
-        let hw = half_size_kpc.max(1e-6);
+        let hw = half_size_kpc.max(MIN_HALF_SIZE_KPC);
         let voxel_size_kpc = (2.0 * hw) / (n as f64);
         let inv_dx = 1.0 / voxel_size_kpc;
         let v_vox_kpc3 = voxel_size_kpc * voxel_size_kpc * voxel_size_kpc;
@@ -173,6 +176,11 @@ impl AdaptiveClipmapBrick {
                 return;
             }
 
+            // Intensive fields are mass-weighted: a cell without a finite positive mass has no weight.
+            let m = snapshot.mass_msun[cid] as f64;
+            if !is_extensive && !(m > 0.0 && m.is_finite()) {
+                return;
+            }
             let val_lin =
                 crate::volume::evaluate_cell_linear_snapshot(field, snapshot, cid, z_red);
             if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
@@ -186,7 +194,6 @@ impl AdaptiveClipmapBrick {
                 });
                 (val_lin * vol, 1.0)
             } else {
-                let m = (snapshot.mass_msun[cid] as f64).max(1.0);
                 (m * val_lin, m)
             };
 
@@ -200,6 +207,7 @@ impl AdaptiveClipmapBrick {
                 let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
                 if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
                     fine.push(ActiveBrickCell {
+                        cid,
                         gx,
                         gy,
                         gz,
@@ -236,6 +244,7 @@ impl AdaptiveClipmapBrick {
                     let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
                     if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
                         coarse.push(ActiveBrickCell {
+                            cid,
                             gx: cgx,
                             gy: cgy,
                             gz: cgz,
@@ -271,10 +280,18 @@ impl AdaptiveClipmapBrick {
         // Candidate cell culling + classification: use SpatialIndex radius query when available,
         // otherwise fuse culling and classification into a single parallel pass (zero candidate_ids
         // Vec allocation and zero duplicate cbrt() calls).
-        let (fine_cells, coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
+        let (mut fine_cells, mut coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
             if let Some(idx) = index {
-                let cull_r = (hw * 3.0_f64.sqrt()) as f32
-                    + (idx.max_hsml_kpc * 2.5).max(hw as f32 * 0.25);
+                // classify_cell accepts a cell whose centre lies in the brick grown by its deposit
+                // radius max(h, GAS_H_MIN_VOX voxels) on every axis, i.e. within sqrt(3)(hw + rad)
+                // of the centre; one extra voxel absorbs f32 rounding. Over-inclusion is harmless
+                // because classify_cell re-tests every candidate. The query centre is rounded to f32,
+                // so far from the origin also add that rounding (|c| * f32::EPSILON per axis).
+                let max_rad = idx.max_kernel_kpc.max(GAS_H_MIN_VOX as f64 * voxel_size_kpc);
+                let c_abs = center_kpc.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
+                let cull_r = (3.0_f64.sqrt() * (hw + max_rad + c_abs * f32::EPSILON as f64)
+                    * (1.0 + 1e-5)
+                    + voxel_size_kpc) as f32;
                 let candidate_ids = idx.within_radius(
                     [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
                     cull_r,
@@ -301,6 +318,10 @@ impl AdaptiveClipmapBrick {
                     )
                     .reduce(|| (Vec::new(), Vec::new()), merge_pair)
             };
+        // Deposit in cell-index order so the f64 sums, and hence the brick, are bit-identical
+        // between the index and full-scan paths and across rayon work splits.
+        fine_cells.par_sort_unstable_by_key(|c| c.cid);
+        coarse_cells.par_sort_unstable_by_key(|c| c.cid);
         let active_cells_used = fine_cells.len() + coarse_cells.len();
 
         // 1. Deposit oversized halo cells onto coarse nc^3 lattice (if any)
@@ -791,7 +812,7 @@ impl AdaptiveClipmapBrick {
 pub struct AdaptiveClipmapCascade {
     /// Dynamic camera-locked levels `[L2, L3, L4]` from coarsest to finest.
     pub levels: [AdaptiveClipmapBrick; 3],
-    /// Hysteresis policy applied to the outer dynamic anchor (`L2`).
+    /// Hysteresis policy applied to each level against its own half-size.
     pub hysteresis: ClipmapHysteresis,
 }
 
@@ -833,7 +854,9 @@ impl AdaptiveClipmapCascade {
         }
     }
 
-    /// Re-voxelize `L2..L4` if the camera focus or zoom scale crosses hysteresis on `L2`.
+    /// Re-voxelize each of `L2..L4` whose own hysteresis bound is crossed. A pan that is small
+    /// against `H2` can still exceed `0.3 H4`, so gating every level on `L2` leaves `L4` stale.
+    /// Returns `true` if any level was rebuilt.
     #[allow(clippy::too_many_arguments)]
     pub fn update_if_needed(
         &mut self,
@@ -845,19 +868,14 @@ impl AdaptiveClipmapCascade {
         fov_deg: f64,
         redshift: Option<f64>,
     ) -> bool {
-        let [h2, h3, h4] =
+        let halves =
             Self::compute_level_half_sizes(global_half_width_kpc, new_cam_dist_kpc, fov_deg);
-        if !self.levels[0].needs_rebuild(new_focus_kpc, h2, &self.hysteresis) {
-            return false;
+        let hysteresis = self.hysteresis;
+        let mut any = false;
+        for (level, h) in self.levels.iter_mut().zip(halves) {
+            any |= level.update_if_needed(snapshot, index, new_focus_kpc, h, &hysteresis, redshift);
         }
-        let res = self.levels[0].resolution;
-        let field = self.levels[0].field;
-        self.levels = [
-            AdaptiveClipmapBrick::build(snapshot, index, new_focus_kpc, h2, res, field, redshift),
-            AdaptiveClipmapBrick::build(snapshot, index, new_focus_kpc, h3, res, field, redshift),
-            AdaptiveClipmapBrick::build(snapshot, index, new_focus_kpc, h4, res, field, redshift),
-        ];
-        true
+        any
     }
 
     /// Total GPU VRAM footprint across `L2..L4` in bytes (strictly constant across all zooms).
@@ -868,6 +886,7 @@ impl AdaptiveClipmapCascade {
 }
 
 struct ActiveBrickCell {
+    cid: usize,
     gx: f32,
     gy: f32,
     gz: f32,
@@ -950,7 +969,7 @@ fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Opti
         } else {
             None
         };
-        let h_gas = 2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt();
+        let h_gas = gas_kernel_kpc(vol_kpc3);
         if h_gas.is_finite() && h_gas > 0.0 {
             let h = if hsml.is_finite() && hsml > 0.0 {
                 h_gas.max(hsml)
@@ -962,6 +981,28 @@ fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Opti
         return (vol_opt, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 });
     }
     (None, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 })
+}
+
+/// Cell volume `m / rho` [kpc^3], evaluated exactly as in `cell_volume_and_hsml_kpc` (same
+/// validity checks, density floor and operation order), or `0` for a cell without a gas kernel.
+/// Rounding is monotone, so `gas_kernel_kpc` of the maximum bounds every cell's `h_gas` exactly.
+#[inline]
+pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32) -> f64 {
+    let m = mass_msun as f64;
+    let nh = nh_cm3 as f64;
+    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
+        let vol_kpc3 = (m * MSUN_OVER_KPC3) / (nh * PROTON_OVER_XH).max(1e-40);
+        if vol_kpc3.is_finite() {
+            return vol_kpc3;
+        }
+    }
+    0.0
+}
+
+/// Gas kernel radius `2 r_eq` [kpc] of a cell with volume `vol_kpc3`; monotone in its argument.
+#[inline]
+pub(crate) fn gas_kernel_kpc(vol_kpc3: f64) -> f64 {
+    2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt()
 }
 
 #[cfg(test)]
@@ -1168,7 +1209,10 @@ mod tests {
                     );
                     (val_lin * vol, 1.0)
                 } else {
-                    let m = (snap.mass_msun[cid] as f64).max(1.0);
+                    let m = snap.mass_msun[cid] as f64;
+                    if !(m > 0.0 && m.is_finite()) {
+                        continue;
+                    }
                     (m * val_lin, m)
                 };
 
@@ -1430,5 +1474,262 @@ mod tests {
         );
         assert_eq!(with_nan.active_cells_used, baseline.active_cells_used);
         assert_eq!(with_nan.non_empty_voxels, baseline.non_empty_voxels);
+    }
+
+    /// `n` identical cells at the origin; callers overwrite the fields they test.
+    fn uniform_snapshot(n: usize) -> GasSnapshot {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(n, 7);
+        assert_eq!(snap.len(), n);
+        snap.meta.redshift = 0.0;
+        for i in 0..n {
+            snap.x_kpc[i] = 0.0;
+            snap.y_kpc[i] = 0.0;
+            snap.z_kpc[i] = 0.0;
+            snap.vx_kms[i] = 0.0;
+            snap.vy_kms[i] = 0.0;
+            snap.vz_kms[i] = 0.0;
+            snap.nh_cm3[i] = 1e-2;
+            snap.temp_k[i] = 1e4;
+            snap.metallicity_zsun[i] = 0.3;
+            snap.hsml_kpc[i] = 1.0;
+            snap.mass_msun[i] = 1e5;
+        }
+        snap
+    }
+
+    /// Small dense cells near the origin, one diffuse cell 30 kpc away whose gas kernel
+    /// `2 r_eq ~ 39 kpc` reaches the brick although its `hsml` is only 0.1 kpc, and one in the
+    /// corner shell (`|x| = |y| = |z| = 40 kpc`) that `classify_cell`'s per-axis test accepts.
+    fn diffuse_cell_snapshot() -> GasSnapshot {
+        let n = 65;
+        let mut snap = uniform_snapshot(n);
+        for i in 0..n - 2 {
+            let fi = i as f32;
+            snap.x_kpc[i] = (fi * 1.7).sin() * 4.0;
+            snap.y_kpc[i] = (fi * 2.3).cos() * 4.0;
+            snap.z_kpc[i] = (fi * 0.9).sin() * 4.0;
+            snap.vz_kms[i] = (fi * 3.1).sin() * 80.0;
+            snap.temp_k[i] = 1e4 * (1.0 + (i % 5) as f32);
+            snap.hsml_kpc[i] = 0.5;
+        }
+        let d = n - 2;
+        snap.x_kpc[d] = 30.0;
+        snap.nh_cm3[d] = 1e-6;
+        snap.mass_msun[d] = 1e6;
+        snap.temp_k[d] = 2e6;
+        snap.vz_kms[d] = -150.0;
+        snap.hsml_kpc[d] = 0.1;
+        let c = n - 1;
+        snap.x_kpc[c] = 40.0;
+        snap.y_kpc[c] = 40.0;
+        snap.z_kpc[c] = 40.0;
+        snap.nh_cm3[c] = 1e-6;
+        snap.mass_msun[c] = 1e6;
+        snap.temp_k[c] = 3e6;
+        snap.hsml_kpc[c] = 0.1;
+        snap
+    }
+
+    #[test]
+    fn index_kernel_bound_covers_every_cell() {
+        for snap in [
+            make_mixed_fine_coarse_snapshot(),
+            diffuse_cell_snapshot(),
+            GasSnapshot::generate_synthetic_cgm(4096, 11),
+        ] {
+            let idx = SpatialIndex::build(&snap);
+            for i in 0..snap.len() {
+                let (_, h) =
+                    cell_volume_and_hsml_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                assert!(h <= idx.max_kernel_kpc, "cell {i}: h={h} > bound {}", idx.max_kernel_kpc);
+            }
+        }
+        let snap = diffuse_cell_snapshot();
+        let idx = SpatialIndex::build(&snap);
+        assert!(idx.max_kernel_kpc > 30.0, "diffuse cell kernel {}", idx.max_kernel_kpc);
+        assert!((idx.max_hsml_kpc as f64) < 1.0);
+    }
+
+    #[test]
+    fn index_and_full_scan_bricks_are_bit_identical() {
+        let cases = [
+            (diffuse_cell_snapshot(), [0.0, 0.0, 0.0], 5.0, 32usize),
+            (make_mixed_fine_coarse_snapshot(), [3.0, -2.0, 1.0], 25.0, 17usize),
+        ];
+        for (snap, center, hw, n) in cases {
+            let idx = SpatialIndex::build(&snap);
+            for field in [VolumeField::NH, VolumeField::T, VolumeField::Vz] {
+                let a = AdaptiveClipmapBrick::build(&snap, Some(&idx), center, hw, n, field, None);
+                let b = AdaptiveClipmapBrick::build(&snap, None, center, hw, n, field, None);
+                assert_eq!(a.active_cells_used, b.active_cells_used, "{field:?}");
+                assert_eq!(a.non_empty_voxels, b.non_empty_voxels, "{field:?}");
+                assert_eq!(a.min_val.to_bits(), b.min_val.to_bits(), "{field:?}");
+                assert_eq!(a.max_val.to_bits(), b.max_val.to_bits(), "{field:?}");
+                assert!(
+                    a.values.iter().zip(&b.values).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{field:?}: index and full-scan bricks differ"
+                );
+                assert_eq!(a.quantized_u8, b.quantized_u8, "{field:?}");
+            }
+        }
+        // The diffuse cell fills the whole 5 kpc brick, so no voxel is empty.
+        let snap = diffuse_cell_snapshot();
+        let idx = SpatialIndex::build(&snap);
+        let brick =
+            AdaptiveClipmapBrick::build(&snap, Some(&idx), [0.0; 3], 5.0, 32, VolumeField::NH, None);
+        assert_eq!(brick.non_empty_voxels, 32 * 32 * 32);
+    }
+
+    #[test]
+    fn intensive_fields_use_raw_cell_mass_without_floor() {
+        // Two co-located cells with the same kernel (hsml dominates 2 r_eq): the voxel holds
+        // exactly the mass-weighted mean, log10(sum m T / sum m).
+        let mut snap = uniform_snapshot(4);
+        snap.mass_msun[0] = 1e-3;
+        snap.temp_k[0] = 1e6;
+        snap.mass_msun[1] = 1e-1;
+        snap.temp_k[1] = 1e4;
+        // Cells without a finite positive mass carry no weight.
+        snap.mass_msun[2] = 0.0;
+        snap.temp_k[2] = 1e8;
+        snap.mass_msun[3] = f32::NAN;
+        snap.temp_k[3] = 1e8;
+        let brick =
+            AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 2.0, 16, VolumeField::T, None);
+        assert_eq!(brick.active_cells_used, 2);
+        let (m0, m1) = (1e-3_f32 as f64, 1e-1_f32 as f64);
+        let expected = ((m0 * 1e6 + m1 * 1e4) / (m0 + m1)).log10();
+        assert!((expected - 4.296_71).abs() < 1e-5);
+        for (ix, iy, iz) in [(7, 7, 7), (8, 8, 8), (6, 9, 7)] {
+            let got = brick.sample_voxel(ix, iy, iz) as f64;
+            assert!((got - expected).abs() < 1e-5, "({ix},{iy},{iz}): {got} vs {expected}");
+        }
+        let idx = SpatialIndex::build(&snap);
+        let with_index =
+            AdaptiveClipmapBrick::build(&snap, Some(&idx), [0.0; 3], 2.0, 16, VolumeField::T, None);
+        assert_eq!(with_index.values.len(), brick.values.len());
+        assert!(with_index.values.iter().zip(&brick.values).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn extensive_brick_conserves_total_hydrogen() {
+        // Kernels >= 4.8 voxels in radius and fully inside the brick: sum(n_H dV) over voxels
+        // must equal sum(n_H V) over cells.
+        let n_cells = 40;
+        let mut snap = uniform_snapshot(n_cells);
+        let mut truth = 0.0_f64;
+        for i in 0..n_cells {
+            let fi = i as f32;
+            snap.x_kpc[i] = (fi * 1.3).sin() * 5.0;
+            snap.y_kpc[i] = (fi * 2.9).cos() * 5.0;
+            snap.z_kpc[i] = (fi * 0.7).sin() * 5.0;
+            snap.nh_cm3[i] = 1e-3 * (1.0 + (i % 6) as f32);
+            snap.mass_msun[i] = 1e4 * (1.0 + (i % 4) as f32);
+            snap.hsml_kpc[i] = 3.0;
+            let (vol, h) =
+                cell_volume_and_hsml_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            assert!((h - 3.0).abs() < 1e-12, "hsml must set the kernel, got {h}");
+            truth += snap.nh_cm3[i] as f64 * vol.unwrap();
+        }
+        let n = 32usize;
+        let brick =
+            AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 10.0, n, VolumeField::NH, None);
+        let dv = brick.voxel_size_kpc.powi(3);
+        let total: f64 = brick
+            .values
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| 10f64.powf(v as f64) * dv)
+            .sum();
+        let rel = (total / truth - 1.0).abs();
+        assert!(rel < 1e-3, "hydrogen not conserved: rel error {rel:.3e}");
+    }
+
+    #[test]
+    fn brick_far_from_all_cells_is_empty() {
+        let snap = make_mixed_fine_coarse_snapshot();
+        let idx = SpatialIndex::build(&snap);
+        for index in [None, Some(&idx)] {
+            let brick = AdaptiveClipmapBrick::build(
+                &snap,
+                index,
+                [1e4, 0.0, 0.0],
+                5.0,
+                16,
+                VolumeField::NH,
+                None,
+            );
+            assert_eq!(brick.active_cells_used, 0);
+            assert_eq!(brick.non_empty_voxels, 0);
+            assert!(brick.values.iter().all(|v| v.is_nan()));
+            assert!(brick.quantized_u8.iter().all(|&q| q == 0));
+            assert_eq!((brick.min_val, brick.max_val), (0.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn index_path_keeps_cells_when_far_centre_rounds_in_f32() {
+        // Box coordinates near 25 Mpc: the f32 spacing there (1.95e-3 kpc) exceeds a 1 pc brick.
+        // The f64 centre sits 0.98e-3 kpc off the cells on every axis and rounds to the next f32
+        // value, so the kd-tree query centre lands sqrt(3) * 1.95e-3 kpc from the cells.
+        let mut snap = uniform_snapshot(4);
+        for i in 0..4 {
+            snap.x_kpc[i] = 25_000.0;
+            snap.y_kpc[i] = 25_000.0;
+            snap.z_kpc[i] = 25_000.0;
+            snap.nh_cm3[i] = 1e3;
+            snap.mass_msun[i] = 1.0;
+            snap.hsml_kpc[i] = 1e-4;
+        }
+        let c = 25_000.000_98_f64;
+        assert_eq!(c as f32, 25_000.002_f32);
+        let idx = SpatialIndex::build(&snap);
+        let a = AdaptiveClipmapBrick::build(&snap, Some(&idx), [c; 3], 1e-3, 16, VolumeField::NH, None);
+        let b = AdaptiveClipmapBrick::build(&snap, None, [c; 3], 1e-3, 16, VolumeField::NH, None);
+        assert_eq!(b.active_cells_used, 4);
+        assert_eq!(a.active_cells_used, b.active_cells_used);
+        assert!(a.values.iter().zip(&b.values).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    #[test]
+    fn half_size_below_minimum_is_clamped() {
+        let snap = make_mixed_fine_coarse_snapshot();
+        let brick =
+            AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 1e-9, 16, VolumeField::NH, None);
+        assert_eq!(brick.half_size_kpc, MIN_HALF_SIZE_KPC);
+        assert_eq!(brick.voxel_size_kpc, 2.0 * MIN_HALF_SIZE_KPC / 16.0);
+    }
+
+    #[test]
+    fn cascade_rechecks_hysteresis_per_level() {
+        let snap = make_mixed_fine_coarse_snapshot();
+        let hyst = ClipmapHysteresis::default();
+        let (global_hw, cam, fov) = (400.0, 80.0, 45.0);
+        let mut cascade = AdaptiveClipmapCascade::build(
+            &snap,
+            None,
+            [0.0; 3],
+            global_hw,
+            cam,
+            fov,
+            16,
+            VolumeField::NH,
+            hyst,
+            None,
+        );
+        let [h2, h3, h4] = AdaptiveClipmapCascade::compute_level_half_sizes(global_hw, cam, fov);
+        // 0.29 H2 stays inside L2's 0.30 H2 band but is 1.16 H3 and 4.64 H4.
+        let pan = [0.29 * h2, 0.0, 0.0];
+        assert!(!hyst.needs_rebuild([0.0; 3], h2, pan, h2));
+        assert!(hyst.needs_rebuild([0.0; 3], h3, pan, h3));
+        assert!(hyst.needs_rebuild([0.0; 3], h4, pan, h4));
+        let before_l2 = cascade.levels[0].values.clone();
+        assert!(cascade.update_if_needed(&snap, None, pan, global_hw, cam, fov, None));
+        assert_eq!(cascade.levels[0].center_kpc, [0.0; 3]);
+        assert!(cascade.levels[0].values.iter().zip(&before_l2).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(cascade.levels[1].center_kpc, pan);
+        assert_eq!(cascade.levels[2].center_kpc, pan);
+        // A second identical update is a no-op.
+        assert!(!cascade.update_if_needed(&snap, None, pan, global_hw, cam, fov, None));
     }
 }

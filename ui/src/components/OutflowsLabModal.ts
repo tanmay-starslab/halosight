@@ -427,14 +427,14 @@ export class OutflowsLabModal {
               <button type="button" class="of-seg-btn" data-of-tab="scalings" aria-pressed="false">Scalings</button>
             </div>
 
-            <button type="button" class="of-action-btn of-action-secondary" data-of-csv title="Export radial loading profiles, Bernoulli fractions and DTB spectrum as CSV">
+            <button type="button" class="of-action-btn of-action-secondary" data-of-csv data-tooltip="Export radial loading profiles, Bernoulli fractions and DTB spectrum as CSV">
               ${iconSvg('download', 12)}
               <span>CSV</span>
             </button>
-            <button type="button" class="of-action-btn of-action-secondary" data-of-latex title="Copy publication ApJ LaTeX deluxetable to clipboard">
+            <button type="button" class="of-action-btn of-action-secondary" data-of-latex data-tooltip="Copy publication ApJ LaTeX deluxetable to clipboard">
               <span>LaTeX</span>
             </button>
-            <button type="button" class="icon-btn" data-of-close aria-label="Close Galactic Outflows and Winds Lab" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-of-close aria-label="Close Galactic Outflows and Winds Lab" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -456,12 +456,12 @@ export class OutflowsLabModal {
                 </div>
               </div>
               <div class="of-inline-sliders">
-                <label class="of-slider-ctrl" title="Biconical polar half-opening angle around disk angular momentum axis (90 deg = full 4pi sphere)">
+                <label class="of-slider-ctrl" data-tooltip="Biconical polar half-opening angle around disk angular momentum axis (90 deg = full 4pi sphere)">
                   <span class="of-slider-lbl">${formatMathHtml('$\\theta_{\\rm cone}$')}</span>
                   <input type="range" class="of-slider" data-slot="of-cone-slider" min="20" max="90" step="5" value="55" />
                   <span class="of-slider-val mono" data-slot="of-cone-val">55°</span>
                 </label>
-                <label class="of-slider-ctrl" title="Minimum radial outflow velocity cut v_r > v_cut">
+                <label class="of-slider-ctrl" data-tooltip="Minimum radial outflow velocity cut v_r > v_cut">
                   <span class="of-slider-lbl">${formatMathHtml('$v_{\\rm cut}$')}</span>
                   <input type="range" class="of-slider" data-slot="of-vcut-slider" min="0" max="200" step="25" value="25" />
                   <span class="of-slider-val mono" data-slot="of-vcut-val">25</span>
@@ -513,7 +513,7 @@ export class OutflowsLabModal {
                 </div>
               </div>
               <div class="of-inline-sliders">
-                <label class="of-slider-ctrl" title="Galaxy inclination i: 0 deg Face-on down-the-barrel to 90 deg Edge-on">
+                <label class="of-slider-ctrl" data-tooltip="Galaxy inclination i: 0 deg Face-on down-the-barrel to 90 deg Edge-on">
                   <span class="of-slider-lbl">${formatMathHtml('$i$')}</span>
                   <input type="range" class="of-slider of-slider-wide" data-slot="of-inc-slider" min="0" max="90" step="5" value="15" />
                   <span class="of-slider-val mono" data-slot="of-inc-val">15° Face-on</span>
@@ -997,32 +997,32 @@ export class OutflowsLabModal {
     const netFlux = loading.ref_mdot_out_msun_yr - loading.ref_mdot_in_msun_yr;
 
     this.kpiStripEl.innerHTML = `
-      <div class="of-kpi-card" title="Peak multiphase mass loading factor eta_M = Mdot_out / SFR across shells">
+      <div class="of-kpi-card" data-tooltip="Peak multiphase mass loading factor eta_M = Mdot_out / SFR across shells">
         <span class="of-kpi-label">${formatMathHtml('Mass Loading $\\eta_M$ (Peak / 10 kpc)')}</span>
         <span class="of-kpi-val">${fmtCompact(loading.peak_eta_m)} / ${fmtCompact(loading.ref_eta_m)}</span>
         <span class="of-kpi-sub">Cold ${coldPct}% / Warm ${warmPct}% / Hot ${hotPct}%</span>
       </div>
-      <div class="of-kpi-card" title="Peak energy loading factor eta_E = Edot_out / (eps_SN * SFR)">
+      <div class="of-kpi-card" data-tooltip="Peak energy loading factor eta_E = Edot_out / (eps_SN * SFR)">
         <span class="of-kpi-label">${formatMathHtml('Energy Loading $\\eta_E$')}</span>
         <span class="of-kpi-val">${loading.peak_eta_e.toFixed(3)} (10 kpc: ${loading.ref_eta_e.toFixed(3)})</span>
         <span class="of-kpi-sub">Hot wind carries ${hotEPct}% of energy</span>
       </div>
-      <div class="of-kpi-card" title="Metal loading factor eta_Z = Mdot_Z / (Z_ISM * SFR)">
+      <div class="of-kpi-card" data-tooltip="Metal loading factor eta_Z = Mdot_Z / (Z_ISM * SFR)">
         <span class="of-kpi-label">${formatMathHtml('Metal Loading $\\eta_Z$')}</span>
         <span class="of-kpi-val">${fmtCompact(loading.peak_eta_z)} (${formatMathHtml('$Z_{\\rm ISM}$')} ${loading.z_ism_zsun.toFixed(2)} ${formatMathHtml('$Z_\\odot$')})</span>
         <span class="of-kpi-sub">SFR ${loading.sfr_msun_yr.toFixed(1)} ${formatMathHtml('$M_\\odot\\,{\\rm yr}^{-1}$')}</span>
       </div>
-      <div class="of-kpi-card" title="Bernoulli escape fraction (vB > v(esc)) vs bound galactic fountain (vB ≤ v(esc))">
+      <div class="of-kpi-card" data-tooltip="Bernoulli escape fraction (vB > v(esc)) vs bound galactic fountain (vB ≤ v(esc))">
         <span class="of-kpi-label">${formatMathHtml('Bernoulli Escape ($v_B > v_{\\rm esc}$)')}</span>
         <span class="of-kpi-val">${escPct}% Escape / ${fntPct}% Fountain</span>
         <span class="of-kpi-sub">Hot ${Math.round(bernoulli.hot_f_escape_mass * 100)}% / Cold ${Math.round(bernoulli.cold_f_escape_mass * 100)}% unbound</span>
       </div>
-      <div class="of-kpi-card" title="Down-the-barrel blueshifted absorption centroid v_cen and 90% outflow velocity v_90">
+      <div class="of-kpi-card" data-tooltip="Down-the-barrel blueshifted absorption centroid v_cen and 90% outflow velocity v_90">
         <span class="of-kpi-label">${formatMathHtml(`DTB ${dtb.ion_label} ($i$ = ${dtb.inclination_deg.toFixed(0)}°)`)}</span>
         <span class="of-kpi-val">${formatMathHtml(`$v_{\\rm cen}$ ${fmtSigned(dtb.v_cen_kms)} / $v_{90}$ ${fmtSigned(dtb.v_90_kms)} km/s`)}</span>
         <span class="of-kpi-sub">${formatMathHtml(`EW ${dtb.ew_abs_ang.toFixed(2)} Å / $C_f$ ${(dtb.mean_covering_fraction * 100).toFixed(0)}%`)}</span>
       </div>
-      <div class="of-kpi-card" title="Outflow vs inflow radial mass flux at reference radius">
+      <div class="of-kpi-card" data-tooltip="Outflow vs inflow radial mass flux at reference radius">
         <span class="of-kpi-label">${formatMathHtml('Mass Flux $\\dot{M}_{\\rm out}$ / $\\dot{M}_{\\rm in}$')}</span>
         <span class="of-kpi-val">${loading.ref_mdot_out_msun_yr.toFixed(1)} / ${loading.ref_mdot_in_msun_yr.toFixed(1)} ${formatMathHtml('$M_\\odot\\,{\\rm yr}^{-1}$')}</span>
         <span class="of-kpi-sub">${formatMathHtml(`Net ${fmtSigned(netFlux, 1)} $M_\\odot\\,{\\rm yr}^{-1}$`)}</span>

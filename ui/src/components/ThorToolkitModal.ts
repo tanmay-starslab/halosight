@@ -9,6 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type ThorResonantLine = 'lya' | 'mgii' | 'civ';
 export type ThorVelocityProfile = 'constant_shell' | 'linear_hubble' | 'beta_wind';
 
@@ -982,10 +983,11 @@ export class ThorToolkitModal {
       this.status = (await resp.json()) as ThorBridgeStatus;
       const badge = this.el?.querySelector<HTMLElement>('[data-thor-badge]');
       if (badge && this.status) {
-        badge.textContent = this.status.thor_binary_available || this.status.python_bridge_available
-          ? 'Dual-Engine: Native + THOR'
-          : 'Native Rust THOR MCRT';
+        badge.textContent = 'Native Rust THOR MCRT';
         badge.setAttribute('data-tooltip', this.status.probe_note);
+        if (this.status.thor_binary_available || this.status.python_bridge_available) {
+          setDetectedOnlyBadge(badge, 'THOR');
+        }
       }
     } catch {
       // Status badge stays on native default

@@ -10,6 +10,7 @@
 
 use super::brick_index::{BrickDirectory, SpatialBrick};
 use super::IoError;
+use crate::derived_cache::{DerivedCacheKey, DerivedDiskCache, Sha256Hasher};
 use crate::snapshot::{
     find_hdf5_bridge_script, resolve_python_executable, GasSnapshot, SimFormat, SnapshotError,
     SnapshotMeta, StarParticles,
@@ -117,7 +118,8 @@ pub enum FileFormat {
     Npz,
     Npy,
     CgsSnap,
-    /// Native RAMSES `output_XXXXX/` or Enzo `DDxxxx` AMR output, read through yt by the bridge.
+    /// Read through yt by the bridge: a native RAMSES `output_XXXXX/` or Enzo `DDxxxx` AMR output,
+    /// or any file or directory the native readers cannot open (FLASH, Gadget binary, AMReX, ...).
     AmrYt,
     Unknown,
 }
@@ -437,12 +439,15 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     }
 
     if path.is_dir() {
-        return resolve_directory_shards(path);
+        return match resolve_directory_shards(path) {
+            Err(IoError::NoShardsFound(_)) => yt_candidate(path),
+            other => other,
+        };
     }
 
     let format = FileFormat::from_path(path);
     if format == FileFormat::Unknown {
-        return Err(IoError::UnsupportedFormat(path.to_path_buf()));
+        return yt_candidate(path);
     }
 
     // For HDF5 files, check if this file is one shard of a sibling multi-file snapshot.
@@ -505,6 +510,35 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     Ok(SnapshotShardSet {
         format,
         display_name,
+        root_path: path.to_path_buf(),
+        shards: vec![path.to_path_buf()],
+        shard_indices: vec![0],
+        total_bytes,
+        is_multifile: false,
+        is_contiguous_from_zero: true,
+    })
+}
+
+/// A file or directory no native reader takes. The bridge hands it to `yt.load`, which either
+/// reads it or reports that yt does not recognise it (`_find_yt_output` in the bridge).
+fn yt_candidate(path: &Path) -> Result<SnapshotShardSet, IoError> {
+    let total_bytes = if path.is_dir() {
+        let files: Vec<PathBuf> = fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        sum_file_bytes(&files)?
+    } else {
+        fs::metadata(path)?.len()
+    };
+    Ok(SnapshotShardSet {
+        format: FileFormat::AmrYt,
+        display_name: path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dataset")
+            .to_string(),
         root_path: path.to_path_buf(),
         shards: vec![path.to_path_buf()],
         shard_indices: vec![0],
@@ -1357,6 +1391,178 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
     parsed_any.then_some(stats)
 }
 
+/// Default budget of the HDF5 bridge snapshot cache (`<cache_dir>/snapcache`). One entry is the
+/// bridge's CGS1 output, about 0.77x the source cutout (536 MB for a 700 MB TNG50 cutout).
+pub const DEFAULT_SNAP_CACHE_MAX_MB: u64 = 8192;
+/// Bump when the key recipe or the stored entry layout changes.
+const SNAP_CACHE_LAYOUT: &str = "cgs-bridge-snap-v1";
+const SNAP_CACHE_MAGIC: &[u8; 8] = b"CGSBSNP1";
+
+/// Disk cache for HDF5 bridge output under `<cache_root>/snapcache`, sized by
+/// `CGS_SNAP_CACHE_MAX_MB` (default [`DEFAULT_SNAP_CACHE_MAX_MB`]); `0` disables it.
+pub fn bridge_snapshot_cache(cache_root: &Path) -> Option<DerivedDiskCache> {
+    let max_mb = std::env::var("CGS_SNAP_CACHE_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SNAP_CACHE_MAX_MB);
+    (max_mb > 0).then(|| DerivedDiskCache::in_dir(cache_root.join("snapcache")).with_max_mb(max_mb))
+}
+
+/// Cache key for one bridge run: every shard's canonical path, size and mtime (ns), the bytes of
+/// the bridge script and its `_hdf5_common.py` helper, the interpreter and the exact argv
+/// (selection, budget, cull plan). `None` means "do not cache": not plain HDF5 (AMR outputs read
+/// files the shard list never stats) or any stat/read failed.
+fn bridge_cache_key(
+    argv: &[std::ffi::OsString],
+    shard_set: &SnapshotShardSet,
+    bridge_script: &Path,
+) -> Option<DerivedCacheKey> {
+    if shard_set.format != FileFormat::Hdf5 || shard_set.shards.is_empty() {
+        return None;
+    }
+    let mut h = Sha256Hasher::new();
+    h.update(SNAP_CACHE_LAYOUT.as_bytes());
+    h.update(&[0]);
+    for arg in argv {
+        h.update(&[0]);
+        h.update(arg.to_string_lossy().as_bytes());
+    }
+    h.update(&[0, 1]);
+    h.update(&fs::read(bridge_script).ok()?);
+    // shortcut: python package versions (h5py/numpy/scipy) are not in the key; an upgrade that
+    // changes bridge output needs a cache clear. Upgrade by asking the bridge for its versions.
+    let common = bridge_script.with_file_name("_hdf5_common.py");
+    if common.exists() {
+        h.update(&[0, 2]);
+        h.update(&fs::read(&common).ok()?);
+    }
+    for shard in &shard_set.shards {
+        let meta = fs::metadata(shard).ok()?;
+        let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        h.update(&[0, 3]);
+        h.update(fs::canonicalize(shard).ok()?.to_string_lossy().as_bytes());
+        h.update(&meta.len().to_le_bytes());
+        h.update(&mtime.as_nanos().to_le_bytes());
+    }
+    Some(DerivedCacheKey::from_parts(SNAP_CACHE_LAYOUT, 0, 0, h.finalize_hex()))
+}
+
+/// Entry layout: `stdout | stderr | stdout_len u64 | stderr_len u64 | magic`. A truncated or
+/// foreign file fails the trailer check, is removed and treated as a miss.
+fn bridge_cache_get(cache: &DerivedDiskCache, key: &DerivedCacheKey) -> Option<(Vec<u8>, String)> {
+    let mut bytes = cache.get(key)?;
+    let n = bytes.len();
+    let parsed = (n >= 24 && &bytes[n - 8..] == SNAP_CACHE_MAGIC).then(|| {
+        let out_len = u64::from_le_bytes(bytes[n - 24..n - 16].try_into().unwrap());
+        let err_len = u64::from_le_bytes(bytes[n - 16..n - 8].try_into().unwrap());
+        (out_len, err_len)
+    });
+    match parsed {
+        Some((out_len, err_len)) if out_len.checked_add(err_len) == Some(n as u64 - 24) => {
+            let out_len = out_len as usize;
+            let stderr =
+                String::from_utf8_lossy(&bytes[out_len..out_len + err_len as usize]).into_owned();
+            bytes.truncate(out_len);
+            Some((bytes, stderr))
+        }
+        _ => {
+            cache.remove(key);
+            None
+        }
+    }
+}
+
+const DEFER_STAR_HSML_ARG: &str = "--defer-star-hsml";
+
+/// The `--defer-star-hsml NPY` path in `args`, if the bridge was asked to defer.
+fn deferred_star_coords_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|w| w[0] == DEFER_STAR_HSML_ARG)
+        .map(|w| PathBuf::from(&w[1]))
+}
+
+/// Whether the bridge's `CGS_STREAM_STATS` line reports deferred stellar smoothing lengths.
+fn bridge_deferred_star_hsml(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("CGS_STREAM_STATS:"))
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j.trim()).ok())
+        .and_then(|v| v.get("star_hsml_deferred").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Cache entry for the star coordinates of a deferred run (sits next to the CGS1 entry).
+fn star_coords_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
+    DerivedCacheKey {
+        query_params: format!("{}|star-coords", key.query_params),
+        ..key.clone()
+    }
+}
+
+/// Parse bridge CGS1 output, serving it from `cache` when the key matches and storing fresh
+/// output after it parses. `run` launches `cmd` and returns `(stdout, stderr)` of a successful
+/// run; it is not called on a hit. Callers apply the same post-processing on hits and misses.
+///
+/// With `--defer-star-hsml NPY` in `cmd`, the per-open NPY path is left out of the key, the
+/// coordinates file is cached next to the CGS1 entry, and a hit writes it back to NPY. A hit
+/// whose coordinates entry is gone is a miss, so a deferred snapshot always comes with them.
+pub fn bridge_snapshot_via_cache(
+    cache: Option<&DerivedDiskCache>,
+    cmd: Command,
+    shard_set: &SnapshotShardSet,
+    bridge_script: &Path,
+    run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
+) -> Result<(GasSnapshot, String), SnapshotError> {
+    let name = shard_set.display_name.clone();
+    let mut argv: Vec<std::ffi::OsString> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|a| a.to_os_string())
+        .collect();
+    let star_coords = deferred_star_coords_arg(&argv);
+    if let Some(i) = argv.iter().position(|a| a == DEFER_STAR_HSML_ARG) {
+        argv[i + 1] = "<star-coords>".into();
+    }
+    let cached = cache.zip(bridge_cache_key(&argv, shard_set, bridge_script));
+    if let Some((c, key)) = &cached {
+        if let Some((stdout, stderr)) = bridge_cache_get(c, key) {
+            let coords_ok = match (&star_coords, bridge_deferred_star_hsml(&stderr)) {
+                (Some(npy), true) => c
+                    .get(&star_coords_cache_key(key))
+                    .is_some_and(|bytes| fs::write(npy, bytes).is_ok()),
+                _ => true,
+            };
+            match GasSnapshot::read_cgs1(Cursor::new(stdout), name.clone()) {
+                Ok(snap) if coords_ok => return Ok((snap, stderr)),
+                _ => c.remove(key),
+            }
+        }
+    }
+    let (stdout, stderr) = run(cmd)?;
+    let snap = GasSnapshot::read_cgs1(Cursor::new(&stdout[..]), name)?;
+    if let Some((c, key)) = &cached {
+        // An entry over the budget would evict everything else and still stay (LRU keeps the
+        // newest), so it is not stored. A source or script that changed while the bridge ran may
+        // have produced mixed output.
+        let entry_len = (stdout.len() + stderr.len() + 24) as u64;
+        if entry_len <= c.max_bytes()
+            && bridge_cache_key(&argv, shard_set, bridge_script).as_ref() == Some(key)
+        {
+            let coords_stored = match (&star_coords, bridge_deferred_star_hsml(&stderr)) {
+                (Some(npy), true) => fs::read(npy)
+                    .is_ok_and(|bytes| c.put(&star_coords_cache_key(key), &bytes).is_ok()),
+                _ => true,
+            };
+            let lens = [stdout.len() as u64, stderr.len() as u64];
+            let trailer = [lens[0].to_le_bytes(), lens[1].to_le_bytes()].concat();
+            if coords_stored {
+                let _ = c.put_parts(key, &[&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC]);
+            }
+        }
+    }
+    Ok((snap, stderr))
+}
+
 /// Bounded-RAM out-of-core HDF5 subvolume loader (single-file & multi-file `snapdir_*`).
 ///
 /// 1. Resolves all numerically sorted shards via [`resolve_snapshot_shards`].
@@ -1369,7 +1575,16 @@ pub fn load_hdf5_subvolume(
     path: &Path,
     filter: &SubvolumeFilter,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, None)
+    load_hdf5_subvolume_cached(path, filter, None)
+}
+
+/// [`load_hdf5_subvolume`] that reuses bridge output from `cache` (see [`bridge_snapshot_via_cache`]).
+pub fn load_hdf5_subvolume_cached(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    load_hdf5_subvolume_impl(path, filter, cache, None)
 }
 
 /// Placeholder stellar smoothing length [kpc] the bridge writes while the 16-NN values are deferred.
@@ -1382,10 +1597,11 @@ pub const DEFERRED_STAR_HSML_PLACEHOLDER_KPC: f32 = 0.35;
 pub fn load_hdf5_subvolume_deferring_star_hsml(
     path: &Path,
     filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
     star_coords_npy: &Path,
 ) -> Result<(GasSnapshot, StreamingLoadStats, bool), SnapshotError> {
     let _ = fs::remove_file(star_coords_npy);
-    let (snap, stats) = load_hdf5_subvolume_impl(path, filter, Some(star_coords_npy))?;
+    let (snap, stats) = load_hdf5_subvolume_impl(path, filter, cache, Some(star_coords_npy))?;
     // The bridge writes the coordinates file only when it deferred the stellar kNN.
     let deferred = star_coords_npy.is_file();
     Ok((snap, stats, deferred))
@@ -1444,6 +1660,7 @@ pub fn compute_deferred_star_hsml(
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
     let t0 = Instant::now();
@@ -1503,17 +1720,17 @@ fn load_hdf5_subvolume_impl(
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = cmd.output().map_err(|e| {
-        SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
-    })?;
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
-    }
-
-    let mut snap =
-        GasSnapshot::read_cgs1(Cursor::new(output.stdout), shard_set.display_name.clone())?;
+    let (mut snap, stderr_text) =
+        bridge_snapshot_via_cache(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
+            let output = cmd.output().map_err(|e| {
+                SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
+            })?;
+            let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+            if !output.status.success() {
+                return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
+            }
+            Ok((output.stdout, stderr_text))
+        })?;
     snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 
@@ -1778,6 +1995,147 @@ mod tests {
         f.write_all(&vec![0u8; size]).unwrap();
     }
 
+    /// Bridge snapshot cache: repeat opens hit without running the bridge; any change to the
+    /// source (mtime, size), the bridge script or the argv misses; bad entries are never served.
+    #[test]
+    fn bridge_snapshot_cache_hits_and_invalidates() {
+        use std::cell::Cell;
+        let dir = make_temp_dir("snapcache");
+        let src = dir.join("cutout.hdf5");
+        write_dummy(&src, 128);
+        let script = dir.join("hdf5_mmap_bridge.py");
+        fs::write(&script, "v1").unwrap();
+        let cache = DerivedDiskCache::in_dir(dir.join("cache")).with_max_mb(64);
+        let snap_bytes = GasSnapshot::generate_synthetic_cgm(200, 3).to_cgs1_bytes().unwrap();
+        let stderr = "CGS_STREAM_STATS:{\"comoving\": false}\n".to_string();
+        let runs = Cell::new(0);
+        let open = |args: &[&str], out: &[u8]| {
+            let shard_set = resolve_snapshot_shards(&src).unwrap();
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).args(args).arg("--").arg(&src);
+            bridge_snapshot_via_cache(Some(&cache), cmd, &shard_set, &script, |_| {
+                runs.set(runs.get() + 1);
+                Ok((out.to_vec(), stderr.clone()))
+            })
+        };
+        let open_ok = |args: &[&str]| {
+            let (snap, err) = open(args, &snap_bytes).unwrap();
+            assert_eq!(snap.to_cgs1_bytes().unwrap(), snap_bytes);
+            assert_eq!(err, stderr);
+        };
+
+        open_ok(&[]);
+        assert_eq!(runs.get(), 1);
+        open_ok(&[]);
+        assert_eq!(runs.get(), 1, "repeat open must be served from the cache");
+
+        open_ok(&["--max-cells", "10"]);
+        assert_eq!(runs.get(), 2, "different selection must miss");
+
+        let f = fs::File::options().write(true).open(&src).unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        drop(f);
+        open_ok(&[]);
+        assert_eq!(runs.get(), 3, "mtime change must miss");
+
+        // Resize but keep the mtime, so only the size differs.
+        let mtime = fs::metadata(&src).unwrap().modified().unwrap();
+        write_dummy(&src, 129);
+        fs::File::options().write(true).open(&src).unwrap().set_modified(mtime).unwrap();
+        open_ok(&[]);
+        assert_eq!(runs.get(), 4, "size change must miss");
+
+        fs::write(&script, "v2").unwrap();
+        open_ok(&[]);
+        assert_eq!(runs.get(), 5, "bridge script change must miss");
+        open_ok(&[]);
+        assert_eq!(runs.get(), 5);
+
+        // Truncate every stored entry: the trailer check rejects it and the bridge runs again.
+        let entries: Vec<PathBuf> = fs::read_dir(cache.dir())
+            .unwrap()
+            .flatten()
+            .flat_map(|d| fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()))
+            .collect();
+        assert!(!entries.is_empty());
+        for e in &entries {
+            let len = fs::metadata(e).unwrap().len();
+            fs::File::options().write(true).open(e).unwrap().set_len(len - 1).unwrap();
+        }
+        open_ok(&[]);
+        assert_eq!(runs.get(), 6, "truncated entry must not be served");
+        open_ok(&[]);
+        assert_eq!(runs.get(), 6, "entry is rewritten after the miss");
+
+        // Output that does not parse is an error and is never stored.
+        assert!(open(&["--radius", "5"], b"not cgs1").is_err());
+        open_ok(&["--radius", "5"]);
+        assert_eq!(runs.get(), 8);
+
+        // No cache, or a non-HDF5 shard set, always runs the bridge.
+        let shard_set = resolve_snapshot_shards(&src).unwrap();
+        let mut amr = shard_set.clone();
+        amr.format = FileFormat::AmrYt;
+        for (c, set) in [(None, &shard_set), (Some(&cache), &amr), (Some(&cache), &amr)] {
+            let before = runs.get();
+            bridge_snapshot_via_cache(c, Command::new("python3"), set, &script, |_| {
+                runs.set(runs.get() + 1);
+                Ok((snap_bytes.clone(), String::new()))
+            })
+            .unwrap();
+            assert_eq!(runs.get(), before + 1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_snapshot_cache_lru_keeps_budget() {
+        let dir = make_temp_dir("snapcache_lru");
+        let src = dir.join("cutout.hdf5");
+        write_dummy(&src, 64);
+        let script = dir.join("hdf5_mmap_bridge.py");
+        fs::write(&script, "v1").unwrap();
+        let snap_bytes = GasSnapshot::generate_synthetic_cgm(2000, 5).to_cgs1_bytes().unwrap();
+        let budget = snap_bytes.len() as u64 * 2 + 1000;
+        let cache = DerivedDiskCache::in_dir(dir.join("cache")).with_max_bytes(budget);
+        let shard_set = resolve_snapshot_shards(&src).unwrap();
+        for i in 0..5 {
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).arg("--max-cells").arg(i.to_string()).arg("--").arg(&src);
+            bridge_snapshot_via_cache(Some(&cache), cmd, &shard_set, &script, |_| {
+                Ok((snap_bytes.clone(), String::new()))
+            })
+            .unwrap();
+        }
+        let stats = cache.stats();
+        assert!(stats.total_bytes <= budget, "{stats:?}");
+        assert!(stats.evictions >= 3, "{stats:?}");
+
+        // An entry larger than the whole budget is never stored, so the cap holds.
+        let tiny = DerivedDiskCache::in_dir(dir.join("tiny")).with_max_bytes(snap_bytes.len() as u64);
+        let runs = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).arg("--").arg(&src);
+            bridge_snapshot_via_cache(Some(&tiny), cmd, &shard_set, &script, |_| {
+                runs.set(runs.get() + 1);
+                Ok((snap_bytes.clone(), String::new()))
+            })
+            .unwrap();
+        }
+        assert_eq!(runs.get(), 2, "oversize output must not be cached");
+        assert_eq!(tiny.stats().entry_count, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_snapshot_cache_lives_under_snapcache() {
+        let root = make_temp_dir("snapcache_env");
+        let c = bridge_snapshot_cache(&root).expect("enabled by default");
+        assert_eq!(c.dir(), root.join("snapcache"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn test_resolve_12_shards_numerical_order_from_dir_chunk0_and_chunk3() {
         let dir = make_temp_dir("snapdir_600");
@@ -1858,6 +2216,35 @@ mod tests {
         write_dummy(&root.join("RD0001"), 8);
         assert_eq!(detect_amr_output(&root.join("snap_099.hdf5")), None);
         assert_eq!(detect_amr_output(&root.join("RD0001")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_files_without_a_native_reader_go_to_yt() {
+        let root = make_temp_dir("yt_generic");
+        // Gadget binary or FLASH checkpoint: no extension the native readers know.
+        let binary = root.join("snapshot_000");
+        write_dummy(&binary, 64);
+        // AMReX plotfile: a directory without HDF5 shards.
+        let plotfile = root.join("plt00100");
+        fs::create_dir_all(plotfile.join("Level_0")).unwrap();
+        write_dummy(&plotfile.join("Header"), 16);
+        for (target, bytes) in [(&binary, 64), (&plotfile, 16)] {
+            let set = resolve_snapshot_shards(target).unwrap();
+            assert_eq!(set.format, FileFormat::AmrYt, "{target:?}");
+            assert_eq!(set.shards, vec![target.clone()]);
+            assert_eq!(set.total_bytes, bytes);
+            assert_eq!(
+                crate::io::inspect_path_fast(target).unwrap().sim_code,
+                crate::io::SimCodeKind::YtGeneric
+            );
+        }
+        // Known containers keep their native readers.
+        write_dummy(&root.join("cells.npz"), 8);
+        assert_eq!(
+            resolve_snapshot_shards(&root.join("cells.npz")).unwrap().format,
+            FileFormat::Npz
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

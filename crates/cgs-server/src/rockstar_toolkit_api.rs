@@ -85,11 +85,11 @@ print(json.dumps({"ytree": pkg_ver("ytree"), "halotools": pkg_ver("halotools"), 
         bin_status.rockstar_available || ytree_available || halotools_available;
 
     let engine_mode = if bin_status.rockstar_available && bin_status.consistent_trees_available {
-        "Dual-Engine Ready (Native Rust + Local ROCKSTAR & Consistent-Trees)".to_string()
+        "Native Rust, ROCKSTAR and Consistent-Trees detected".to_string()
     } else if bin_status.rockstar_available {
-        "Dual-Engine Ready (Native Rust + Local ROCKSTAR)".to_string()
+        "Native Rust, ROCKSTAR detected".to_string()
     } else if ytree_available || halotools_available {
-        "Dual-Engine Ready (Native Rust + Local Python Merger-Tree Bridge)".to_string()
+        "Native Rust, Python merger-tree packages detected".to_string()
     } else {
         "Native Rust 6D Phase-Space Engine (Instant)".to_string()
     };

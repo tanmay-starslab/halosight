@@ -442,7 +442,7 @@ export class ChemEvoModal {
               class="icon-btn"
               data-ce-close
               aria-label="Close Chemical Evolution Lab"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >
               ${iconSvg('close', 14)}
             </button>
@@ -1103,7 +1103,7 @@ export class ChemEvoModal {
             .map((it) => {
               const pct = Math.max(0, it.frac * 100);
               const showText = pct >= 8.5 ? `${it.label} ${pct.toFixed(0)}%` : '';
-              return `<div class="ce-stack-seg" style="width:${pct.toFixed(2)}%;background:${it.color}" title="${escapeHtml(it.label)}: ${pct.toFixed(1)}%">${escapeHtml(showText)}</div>`;
+              return `<div class="ce-stack-seg" style="width:${pct.toFixed(2)}%;background:${it.color}" data-tooltip="${escapeHtml(it.label)}: ${pct.toFixed(1)}%">${escapeHtml(showText)}</div>`;
             })
             .join('')}
         </div>

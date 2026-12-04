@@ -26,6 +26,9 @@ const UNIT_LENGTH_CM: f64 = 3.085_678e21;
 // Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
 const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
 const UNIT_VEL_CMS: f64 = 2.0e5;
+// The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
+const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
+const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
 const A: f64 = 0.5; // Redshift = 1
 const H: f64 = 0.7;
 
@@ -92,6 +95,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
     let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let gizmo_metals = flavor == "fire" || flavor == "simba";
+    let (unit_mass_g, unit_vel_cms) = if flavor == "simba" {
+        (GIZMO_UNIT_MASS_G, GIZMO_UNIT_VEL_CMS)
+    } else {
+        (UNIT_MASS_G, UNIT_VEL_CMS)
+    };
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;
@@ -110,12 +119,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         );
 
         let z_frac = 0.0127 * (1.0 + fi) / 64.0;
-        let x_h = if flavor == "fire" {
+        let x_h = if gizmo_metals {
             1.0 - z_frac - FIRE_HELIUM
         } else {
             X_H_DEFAULT
         };
-        let rho_cgs = 5e-7 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let rho_cgs = 5e-7 * (1.0 + fi) * unit_mass_g / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
         let nh = rho_cgs * x_h / M_P;
         assert!(
             rel(snap.nh_cm3[i], nh) < 1e-5,
@@ -125,7 +134,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
         let xe = 1.0 + 0.01 * fi;
         let mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * xe);
-        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * UNIT_VEL_CMS.powi(2) * mu * M_P / K_B;
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * unit_vel_cms.powi(2) * mu * M_P / K_B;
         assert!(
             rel(snap.temp_k[i], temp) < 1e-5,
             "{flavor} cell {i}: T={} want {temp}",
@@ -145,8 +154,16 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             snap.ne_cm3[i]
         );
 
-        if flavor == "fire" {
-            // SmoothingLength = 5 ckpc/h.
+        if flavor == "simba" {
+            // x_HI from NeutralHydrogenAbundance (GrackleHI = 0.5 must not be used); dust from
+            // Dust_Masses = 1e-7 code mass, with the bridge's 1 Msun = 1.98847e33 g.
+            assert!(rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6, "simba cell {i}: x_HI");
+            let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
+            assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
+        }
+
+        if gizmo_metals {
+            // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
                 "{flavor} cell {i}: hsml={}",
@@ -164,6 +181,11 @@ fn hdf5_bridge_tng_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_fire_cutout_units_end_to_end() {
     check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
+}
+
+#[test]
+fn hdf5_bridge_simba_cutout_units_end_to_end() {
+    check_flavor("simba", |f| matches!(f, SimFormat::Simba));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
@@ -204,7 +226,7 @@ fn deferred_star_hsml_fill_matches_eager_load_bit_for_bit() {
     ));
     let filter = SubvolumeFilter::default();
     let eager = load_hdf5_subvolume(&path, &filter);
-    let deferred = load_hdf5_subvolume_deferring_star_hsml(&path, &filter, &npy);
+    let deferred = load_hdf5_subvolume_deferring_star_hsml(&path, &filter, None, &npy);
     let _ = std::fs::remove_file(&path);
     let (eager, _) = eager.expect("eager bridge load");
     let (mut snap, _, was_deferred) = deferred.expect("deferred bridge load");
@@ -235,4 +257,109 @@ fn deferred_star_hsml_fill_matches_eager_load_bit_for_bit() {
     // So is a missing coordinates file.
     let err = compute_deferred_star_hsml(&npy, N_STARS).unwrap_err();
     assert!(err.to_string().contains("deferred star hsml"), "{err}");
+}
+
+/// Bridge snapshot cache parity: the second open is served from the cache and gives the same
+/// snapshot bytes, meta and stats as the bridge run; touching the source makes it miss again.
+#[test]
+fn hdf5_bridge_snapshot_cache_parity() {
+    use cgs_core::derived_cache::DerivedDiskCache;
+    use cgs_core::io::multifile::load_hdf5_subvolume_cached;
+    let Some(path) = write_fixture("tng", "snapcache") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("cgs_bridge_snapcache_{}", std::process::id()));
+    let cache = DerivedDiskCache::in_dir(&root).with_max_mb(64);
+    let filter = SubvolumeFilter::default();
+    let fresh = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("bridge run");
+    assert_eq!(cache.stats().writes, 1);
+    let hit = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("cache hit");
+    assert_eq!(cache.stats().hits, 1);
+    let uncached = load_hdf5_subvolume(&path, &filter).expect("no cache");
+    for (label, other) in [("hit", &hit), ("uncached", &uncached)] {
+        assert_eq!(
+            fresh.0.to_cgs1_bytes().unwrap(),
+            other.0.to_cgs1_bytes().unwrap(),
+            "{label}: snapshot arrays differ"
+        );
+        assert_eq!(
+            serde_json::to_string(&fresh.0.meta).unwrap(),
+            serde_json::to_string(&other.0.meta).unwrap(),
+            "{label}: meta differs"
+        );
+        let strip = |s: &cgs_core::StreamingLoadStats| {
+            let mut s = s.clone();
+            s.elapsed_ms = 0.0;
+            serde_json::to_string(&s).unwrap()
+        };
+        assert_eq!(strip(&fresh.1), strip(&other.1), "{label}: stats differ");
+    }
+    assert!(fresh.0.meta.cosmology.is_some(), "cosmology must survive the cache");
+
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(f);
+    load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("rerun after touch");
+    assert_eq!(cache.stats().writes, 2, "touched source must not be served from the cache");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A deferred open served from the snapshot cache must restore the star coordinates under the
+/// new per-open path, so the fill still gives the eager values; losing them forces a bridge run.
+#[test]
+fn deferred_star_hsml_survives_the_snapshot_cache() {
+    use cgs_core::derived_cache::DerivedDiskCache;
+    const N_STARS: usize = 600;
+    let Some(path) = write_fixture_with_stars("tng", "starcache", N_STARS) else {
+        return;
+    };
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let root = tmp.join(format!("cgs_bridge_starcache_{pid}"));
+    let cache = DerivedDiskCache::in_dir(&root).with_max_mb(64);
+    let filter = SubvolumeFilter::default();
+    let npy1 = tmp.join(format!("cgs_bridge_starcache_{pid}_1.npy"));
+    let npy2 = tmp.join(format!("cgs_bridge_starcache_{pid}_2.npy"));
+
+    let (fresh, _, d1) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy1).unwrap();
+    assert!(d1);
+    assert_eq!(cache.stats().writes, 2, "CGS1 entry plus star-coordinates entry");
+    let (mut hit, _, d2) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy2).unwrap();
+    assert!(d2, "a cache hit must write the coordinates to the new path");
+    assert_eq!(cache.stats().hits, 2, "per-open coordinate paths must share one entry");
+    assert_eq!(fresh.to_cgs1_bytes().unwrap(), hit.to_cgs1_bytes().unwrap());
+    assert_eq!(std::fs::read(&npy1).unwrap(), std::fs::read(&npy2).unwrap());
+
+    let stars = hit.stars.as_mut().unwrap();
+    stars.hsml_kpc = compute_deferred_star_hsml(&npy2, N_STARS).unwrap();
+    let (eager, _) = load_hdf5_subvolume(&path, &filter).unwrap();
+    assert_eq!(hit.to_cgs1_bytes().unwrap(), eager.to_cgs1_bytes().unwrap());
+
+    // Drop only the coordinates entry: the next deferred open must rerun the bridge.
+    let coords = std::fs::read(&npy1).unwrap();
+    let mut removed = 0;
+    for sub in std::fs::read_dir(&root).unwrap().flatten() {
+        for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+            if std::fs::read(e.path()).is_ok_and(|b| b == coords) {
+                std::fs::remove_file(e.path()).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!(removed, 1);
+    let writes = cache.stats().writes;
+    let (_, _, d3) =
+        load_hdf5_subvolume_deferring_star_hsml(&path, &filter, Some(&cache), &npy2).unwrap();
+    assert!(d3 && npy2.is_file());
+    assert!(cache.stats().writes > writes, "a hit without coordinates must be a miss");
+
+    for p in [&path, &npy1, &npy2] {
+        let _ = std::fs::remove_file(p);
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
