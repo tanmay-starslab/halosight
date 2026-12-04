@@ -23,14 +23,31 @@ const DARK_THEME = {
   cursor: '#e5e5e5',
   selectionBackground: '#3a3a3a',
 };
+// Darker ANSI colours so prompts and `ls --color` stay readable on the light background.
 const LIGHT_THEME = {
   background: '#fbfaf8',
   foreground: '#1f1d1a',
   cursor: '#1f1d1a',
   selectionBackground: '#ddd8cf',
+  black: '#1f1d1a',
+  red: '#b42318',
+  green: '#1a7f37',
+  yellow: '#8a5a00',
+  blue: '#0550ae',
+  magenta: '#8250df',
+  cyan: '#0e6f78',
+  white: '#6e6a63',
+  brightBlack: '#57534e',
+  brightRed: '#a01c12',
+  brightGreen: '#116329',
+  brightYellow: '#7a4d00',
+  brightBlue: '#0a3f8f',
+  brightMagenta: '#6639ba',
+  brightCyan: '#0b5960',
+  brightWhite: '#44403c',
 };
 
-function currentTheme(): typeof DARK_THEME {
+function currentTheme(): typeof DARK_THEME | typeof LIGHT_THEME {
   return document.documentElement.getAttribute('data-theme') === 'light' ? LIGHT_THEME : DARK_THEME;
 }
 

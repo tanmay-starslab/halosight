@@ -1665,6 +1665,11 @@
   justify-content: center;
 }
 
+.settings-backend-install-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .settings-backend-progress {
   margin-top: 4px;
   font-size: 11px;

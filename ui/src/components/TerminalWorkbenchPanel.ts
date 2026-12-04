@@ -1081,6 +1081,7 @@ export class TerminalWorkbenchPanel {
     this.snippetsEl.hidden = on;
     this.breadcrumbEl.hidden = on;
     this.shellBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    this.renderAll();
   }
 
   getActiveSessionCount(): number {
@@ -2086,8 +2087,9 @@ export class TerminalWorkbenchPanel {
       this.bannerEl.innerHTML = '';
     }
 
-    this.newTabBtn.disabled = !this.enabled;
-    this.shellBtn.disabled = !this.enabled && !this.isShellOpen();
+    const shellOpen = this.isShellOpen();
+    this.newTabBtn.disabled = !this.enabled || shellOpen;
+    this.shellBtn.disabled = !this.enabled && !shellOpen;
     this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
     this.interruptBtn.setAttribute(
       'data-tooltip',
@@ -2095,9 +2097,11 @@ export class TerminalWorkbenchPanel {
         ? 'Send SIGINT (Ctrl+C) to interrupt running command'
         : 'SIGINT interrupt is not supported on this platform; use Kill instead',
     );
-    this.killBtn.disabled = !this.enabled || !tab?.running;
-    this.clearBtn.disabled = !this.enabled || !tab;
-    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;
+    // Shell mode: these act on the hidden command tab, so they are greyed out.
+    if (shellOpen) this.interruptBtn.disabled = true;
+    this.killBtn.disabled = !this.enabled || !tab?.running || shellOpen;
+    this.clearBtn.disabled = !this.enabled || !tab || shellOpen;
+    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0 || shellOpen;
     this.inputEl.disabled = !this.enabled || Boolean(tab?.running);
     this.runBtn.disabled = !this.enabled || Boolean(tab?.running);
 

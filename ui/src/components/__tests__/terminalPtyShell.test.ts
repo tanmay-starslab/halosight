@@ -189,6 +189,9 @@ describe('Terminal workbench shell mode', () => {
       assert.equal(find('tw-output').hidden, true);
       assert.equal(find('tw-input-row').hidden, true);
       assert.equal(shellBtn.getAttribute('aria-pressed'), 'true');
+      // Command-tab controls do not apply to the shell, so they are greyed out.
+      const newTabBtn = find('tw-topbar').children[0].children.find((c) => c.textContent === '+ New Tab')!;
+      assert.equal(newTabBtn.disabled, true);
 
       // The shell exiting on the server returns to the command log.
       exitCb?.('Shell closed');
@@ -196,6 +199,7 @@ describe('Terminal workbench shell mode', () => {
       assert.equal(panel.isShellOpen(), false);
       assert.equal(find('tw-output').hidden, false);
       assert.deepEqual(notes, ['Shell closed']);
+      assert.equal(newTabBtn.disabled, false);
 
       // Reopen, then destroy disposes the live shell.
       assert.equal(await panel.toggleShell(), true);
