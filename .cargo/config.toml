@@ -1,7 +1,8 @@
 # Server, CLI, container and local builds target x86-64-v2 (SSE4.2 + POPCNT, every x86-64 CPU
 # since 2009), so floor/ceil in the deposit kernels compile to `roundss` instead of libm calls.
 # Outputs are bit-identical to the baseline build: crates/cgs-core/tests/build_flag_parity.rs,
-# run by the "Build-Flag Output Parity" CI job. The desktop installers keep the portable
-# x86-64 baseline via RUSTFLAGS in .github/workflows/release.yml (RUSTFLAGS replaces this table).
+# run by the "Build-Flag Output Parity" CI job. The desktop installers keep each target's default
+# CPU via RUSTFLAGS (.github/workflows/release.yml, scripts/build-macos-dmg.sh); a set RUSTFLAGS,
+# even an empty one, replaces this table.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v2"]

@@ -55,7 +55,8 @@ jobs:
             arch: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
             rust_target: "x86_64-apple-darwin"
-            rustflags: "-C target-cpu=x86-64"
+            # rustc's own default CPU for this target (Penryn, SSE4.1); plain x86-64 would be lower.
+            rustflags: "-C target-cpu=penryn"
           - platform: windows-latest
             arch: x86_64-pc-windows-msvc
             args: ""
@@ -118,8 +119,9 @@ jobs:
       - name: Build & publish Tauri desktop installers
         uses: tauri-apps/tauri-action@v0
         env:
-          # Installers run on unknown hardware: keep the portable x86-64 baseline instead of the
-          # x86-64-v2 default in .cargo/config.toml (outputs are bit-identical either way).
+          # Installers run on unknown hardware: keep each target's default CPU (x86-64, Penryn on
+          # macOS Intel) instead of the x86-64-v2 default in .cargo/config.toml. Outputs are
+          # bit-identical either way.
           RUSTFLAGS: ${{ matrix.rustflags }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
