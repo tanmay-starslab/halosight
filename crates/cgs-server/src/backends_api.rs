@@ -262,8 +262,10 @@ pub struct BackendsState {
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
     persist_lock: Arc<Mutex<()>>,
-    probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
+    pub(crate) probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
     semaphore: Arc<Semaphore>,
+    /// Held for the whole run of one `POST /api/backends/install` (one pip at a time).
+    pub(crate) install_lock: Arc<Mutex<()>>,
 }
 
 fn write_atomic_exclusive(target: &Path, prefix: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -327,6 +329,7 @@ impl BackendsState {
             persist_lock: Arc::new(Mutex::new(())),
             probe_cache: Arc::new(Mutex::new(None)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+            install_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -637,7 +640,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
-async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
+pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
     let cache_dir = backends.cache_dir.clone();
     let prep = tokio::task::spawn_blocking(move || {
         let py_bin = resolve_python_executable();

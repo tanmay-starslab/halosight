@@ -2,6 +2,7 @@ import '../styles/settings-modal.css';
 import '../styles/settings-accent-theme.css';
 import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
@@ -440,6 +441,8 @@ export class SettingsModal {
   private backendsCmdFlavor: BackendCmdFlavor = 'pip';
   private backendsLoading = false;
   private backendsError: string | null = null;
+  /** The running or last finished in-app install, shown under its row. */
+  private backendInstall: { id: string; line: string; running: boolean } | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
@@ -3041,6 +3044,16 @@ export class SettingsModal {
         return;
       }
 
+      const installBtn = target.closest<HTMLButtonElement>('[data-action="install-backend"]');
+      if (installBtn) {
+        const pkgId = installBtn.dataset.backendId;
+        if (pkgId && !this.backendInstall?.running) {
+          uisfx.play('select');
+          void this.runBackendInstall(pkgId);
+        }
+        return;
+      }
+
       const copyBtn = target.closest<HTMLButtonElement>('[data-action="copy-backend-cmd"]');
       if (copyBtn) {
         const cmd = copyBtn.dataset.cmd ?? '';
@@ -3066,6 +3079,41 @@ export class SettingsModal {
       this.opts.onNotify?.(toastTitle, cmd);
     } else {
       this.opts.onNotify?.('Copy failed', cmd);
+    }
+  }
+
+  private async runBackendInstall(pkgId: string): Promise<void> {
+    const pkg = this.backendsPayload?.packages.find((p) => p.id === pkgId);
+    const name = pkg?.name ?? pkgId;
+    this.backendInstall = { id: pkgId, line: 'Starting pip', running: true };
+    this.renderBackendsList();
+    let lastLog: string | null = null;
+    const showLine = (line: string) => {
+      if (this.backendInstall?.id !== pkgId) return;
+      this.backendInstall.line = line;
+      this.el.querySelectorAll<HTMLElement>('[data-backend-progress]').forEach((el) => {
+        if (el.dataset.backendProgress === pkgId) el.textContent = line;
+      });
+    };
+    let ok = false;
+    try {
+      const result = await installBackendPackage(pkgId, (line) => {
+        lastLog = line;
+        showLine(line);
+      });
+      ok = result.ok;
+      if (!ok) showLine(installFailureLine(result, lastLog));
+      this.opts.onNotify?.(ok ? `Installed ${name}` : `Install failed: ${name}`, ok ? undefined : this.backendInstall?.line);
+    } catch (err) {
+      showLine(err instanceof Error ? err.message : String(err));
+      this.opts.onNotify?.(`Install failed: ${name}`, this.backendInstall?.line);
+    }
+    if (this.backendInstall?.id === pkgId) this.backendInstall.running = false;
+    if (ok) {
+      this.backendInstall = null;
+      await this.refreshBackendsStatus(true);
+    } else {
+      this.renderBackendsList();
     }
   }
 
@@ -3350,6 +3398,20 @@ export class SettingsModal {
           ? ' data-tooltip="Installed; the toolkit still runs the built-in engine"'
           : '';
         const cmd = this.resolveCommandForPackage(pkg);
+        const install = this.backendInstall?.id === pkg.id ? this.backendInstall : null;
+        const installBtn = canInstallBackend(pkg)
+          ? `<button
+                type="button"
+                class="mini-pill-btn settings-backend-install-btn"
+                data-action="install-backend"
+                data-backend-id="${escapeHtml(pkg.id)}"
+                data-tooltip="Run ${escapeHtml(pkg.install_cmd)} in the server environment"
+                ${this.backendInstall?.running ? 'disabled' : ''}
+              >${install?.running ? 'Installing' : 'Install'}</button>`
+          : '';
+        const progress = install
+          ? `<div class="settings-backend-progress mono" role="status" data-backend-progress="${escapeHtml(pkg.id)}">${escapeHtml(install.line)}</div>`
+          : '';
         const cmdBtnLabel =
           this.backendsCmdFlavor === 'upgrade'
             ? 'Copy Upgrade'
@@ -3409,7 +3471,9 @@ export class SettingsModal {
                 data-cmd="${escapeHtml(cmd)}"
                 data-tooltip="${escapeHtml(cmd)}"
               >${cmdBtnLabel}</button>
+              ${installBtn}
             </div>
+            ${progress}
           </div>
         `;
       })
