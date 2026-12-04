@@ -1369,6 +1369,81 @@ pub fn load_hdf5_subvolume(
     path: &Path,
     filter: &SubvolumeFilter,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    load_hdf5_subvolume_impl(path, filter, None)
+}
+
+/// Placeholder stellar smoothing length [kpc] the bridge writes while the 16-NN values are deferred.
+pub const DEFERRED_STAR_HSML_PLACEHOLDER_KPC: f32 = 0.35;
+
+/// [`load_hdf5_subvolume`], but stars without an explicit smoothing length keep
+/// [`DEFERRED_STAR_HSML_PLACEHOLDER_KPC`] and their f64 halo-relative coordinates are saved to
+/// `star_coords_npy`. Returns `true` when the bridge deferred them; fill them with
+/// [`compute_deferred_star_hsml`] before anything reads `stars.hsml_kpc`.
+pub fn load_hdf5_subvolume_deferring_star_hsml(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    star_coords_npy: &Path,
+) -> Result<(GasSnapshot, StreamingLoadStats, bool), SnapshotError> {
+    let _ = fs::remove_file(star_coords_npy);
+    let (snap, stats) = load_hdf5_subvolume_impl(path, filter, Some(star_coords_npy))?;
+    // The bridge writes the coordinates file only when it deferred the stellar kNN.
+    let deferred = star_coords_npy.is_file();
+    Ok((snap, stats, deferred))
+}
+
+/// Runs the bridge's stellar 16-NN smoothing-length code (`--star-hsml-from`) on the coordinates
+/// saved by [`load_hdf5_subvolume_deferring_star_hsml`]. The values are sanitised exactly as
+/// `GasSnapshot::read_cgs1` sanitises the star block, so they equal an eager load bit for bit.
+pub fn compute_deferred_star_hsml(
+    star_coords_npy: &Path,
+    num_stars: usize,
+) -> Result<Vec<f32>, SnapshotError> {
+    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(
+            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
+        )
+    })?;
+    let python = resolve_python_executable();
+    let output = Command::new(&python)
+        .arg(&bridge_script)
+        .arg("--star-hsml-from")
+        .arg(star_coords_npy)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
+        })?;
+    if !output.status.success() {
+        return Err(SnapshotError::Hdf5Bridge(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    if output.stdout.len() != num_stars * 4 {
+        return Err(SnapshotError::Hdf5Bridge(format!(
+            "deferred star hsml returned {} bytes for {num_stars} stars",
+            output.stdout.len()
+        )));
+    }
+    Ok(output
+        .stdout
+        .chunks_exact(4)
+        .map(|b| {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            // Same rule as `sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)` in `read_cgs1`.
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                1.0e-3
+            }
+        })
+        .collect())
+}
+
+fn load_hdf5_subvolume_impl(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    defer_star_hsml: Option<&Path>,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
@@ -1422,6 +1497,7 @@ pub fn load_hdf5_subvolume(
         &clean,
         cull_plan.as_ref(),
         shards_total,
+        defer_star_hsml,
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1530,6 +1606,7 @@ fn subvolume_bridge_command(
     clean: &SubvolumeFilter,
     cull_plan: Option<&BrickCullPlan>,
     shards_total: usize,
+    defer_star_hsml: Option<&Path>,
 ) -> Command {
     let mut cmd = Command::new(python);
     cmd.arg(bridge_script).arg("--emit-stats");
@@ -1562,6 +1639,9 @@ fn subvolume_bridge_command(
                 .join(",");
             cmd.arg("--brick-ranges").arg(ranges);
         }
+    }
+    if let Some(npy) = defer_star_hsml {
+        cmd.arg("--defer-star-hsml").arg(npy);
     }
     cmd.arg("--").arg(path);
     cmd
@@ -1603,6 +1683,7 @@ mod tests {
             &filter,
             None,
             1,
+            Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
             .get_args()
@@ -1611,6 +1692,7 @@ mod tests {
         assert_eq!(args[0], "bridge.py");
         assert_eq!(&args[args.len() - 2..], ["--", "--inspect"]);
         assert_eq!(args.iter().filter(|a| *a == "--inspect").count(), 1);
+        assert_eq!(&args[args.len() - 4..args.len() - 2], ["--defer-star-hsml", "stars.npy"]);
     }
 
     #[test]

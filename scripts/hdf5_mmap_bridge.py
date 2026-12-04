@@ -1111,8 +1111,14 @@ def _load_stars_multifile(
     active_shard_indices: Optional[list[int]] = None,
     chunk_rows: int = SLAB_ROWS,
     code_age: Optional[tuple[float, float]] = None,
+    defer_hsml_path: Optional[str] = None,
 ) -> Optional[dict]:
-    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards."""
+    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards.
+
+    With `defer_hsml_path`, stars without an explicit smoothing length keep the 0.35 kpc
+    placeholder and their f64 halo-relative coordinates are saved there (`.npy`), so
+    `--star-hsml-from` can run the same 16-NN computation later, only when stars are rendered.
+    """
     import numpy as np
 
     indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
@@ -1329,7 +1335,12 @@ def _load_stars_multifile(
         met_all = met_all[::sub]
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
-    if not has_explicit_hsml:
+    hsml_deferred = False
+    if not has_explicit_hsml and defer_hsml_path:
+        np.save(defer_hsml_path, coords_rel, allow_pickle=False)
+        hsml_all = np.clip(hsml_all, 0.02, 25.0)
+        hsml_deferred = True
+    elif not has_explicit_hsml:
         hsml_all = _compute_adaptive_stellar_hsml(coords_rel)
     else:
         hsml_all = np.clip(hsml_all, 0.02, 25.0)
@@ -1344,6 +1355,7 @@ def _load_stars_multifile(
         "lum_r": np.ascontiguousarray(lr_all, dtype="<f4"),
         "lum_i": np.ascontiguousarray(li_all, dtype="<f4"),
         "has_kinematics": bool(has_star_kinematics),
+        "hsml_deferred": hsml_deferred,
     }
     if has_star_kinematics:
         out.update({
@@ -1483,6 +1495,7 @@ def load_parttype0_multifile(
     selected_shards: Optional[set[int]] = None,
     brick_ranges: Optional[dict[int, list[tuple[int, int]]]] = None,
     chunk_rows: int = SLAB_ROWS,
+    defer_star_hsml_path: Optional[str] = None,
 ) -> tuple[dict, dict, Optional[dict], dict]:
     """
     Memory-safe, schema-agnostic single-file & multi-file HDF5 subvolume streamer.
@@ -2125,6 +2138,7 @@ def load_parttype0_multifile(
         active_shard_indices=active_shard_indices,
         chunk_rows=chunk_rows,
         code_age=star_code_age,
+        defer_hsml_path=defer_star_hsml_path,
     )
 
     black_holes = _load_black_holes_multifile(
@@ -2199,6 +2213,7 @@ def load_parttype0_multifile(
         "omega_m": None if omega_m is None else float(omega_m),
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
+        "star_hsml_deferred": bool(stars is not None and stars.get("hsml_deferred")),
     }
     return meta, arrays, stars, stats
 
@@ -2627,6 +2642,22 @@ def main() -> int:
         help="Emit CGS_STREAM_STATS JSON telemetry line to stderr",
     )
     parser.add_argument(
+        "--defer-star-hsml",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Skip the stellar 16-NN smoothing lengths (0.35 kpc placeholder) and save the star "
+        "coordinates to NPY for a later --star-hsml-from call",
+    )
+    parser.add_argument(
+        "--star-hsml-from",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Compute the deferred stellar 16-NN smoothing lengths from NPY; writes little-endian "
+        "float32 [kpc] to stdout",
+    )
+    parser.add_argument(
         "--unix-socket",
         type=str,
         default=None,
@@ -2661,6 +2692,19 @@ def main() -> int:
                 resp = {"ok": False, "error": _describe_error(exc, req_path)}
             sys.stdout.write(_dumps_strict_json(resp) + "\n")
             sys.stdout.flush()
+        return 0
+
+    if args.star_hsml_from:
+        try:
+            import numpy as np
+
+            coords_rel = np.load(args.star_hsml_from, allow_pickle=False)
+            hsml = _compute_adaptive_stellar_hsml(coords_rel)
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: deferred star hsml failed for {args.star_hsml_from}: {exc}\n")
+            return 1
+        sys.stdout.buffer.write(np.ascontiguousarray(hsml, dtype="<f4").tobytes())
+        sys.stdout.buffer.flush()
         return 0
 
     # Resolve target path (supports both `--inspect <path>` and `<path> --inspect`)
@@ -2713,6 +2757,7 @@ def main() -> int:
                 selected_shards=selected_shards,
                 brick_ranges=brick_ranges,
                 chunk_rows=args.chunk_rows,
+                defer_star_hsml_path=args.defer_star_hsml,
             )
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")

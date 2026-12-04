@@ -4,6 +4,10 @@
 //! Without them the test prints a skip notice and returns, unless `CGS_REQUIRE_H5` is set (CI),
 //! in which case the missing toolchain is a failure.
 
+use cgs_core::io::multifile::{
+    compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
+    DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+};
 use cgs_core::{load_hdf5_subvolume, SimFormat, SubvolumeFilter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,6 +36,11 @@ fn repo_root() -> PathBuf {
 /// Write the fixture, or return `None` (skip) when python3/h5py is unavailable.
 /// `tag` keeps the file name unique per test, since tests run in parallel and delete their file.
 fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
+    write_fixture_with_stars(flavor, tag, 0)
+}
+
+/// [`write_fixture`] plus `n_stars` PartType4 stars without `StellarHsml`.
+fn write_fixture_with_stars(flavor: &str, tag: &str, n_stars: usize) -> Option<PathBuf> {
     let out = std::env::temp_dir().join(format!(
         "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
         std::process::id()
@@ -42,6 +51,7 @@ fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
         .arg(&script)
         .arg(&out)
         .arg(flavor)
+        .arg(n_stars.to_string())
         .output();
     match status {
         Ok(o) if o.status.success() => Some(out),
@@ -178,4 +188,51 @@ fn hdf5_bridge_negative_center_crop_end_to_end() {
     let (snap, stats) = result.expect("bridge should accept a negative crop centre");
     assert_eq!(snap.len(), 4);
     assert_eq!(stats.cells_loaded, 4);
+}
+
+/// Deferring the stellar 16-NN smoothing lengths and filling them later must reproduce the eager
+/// load exactly: same CGS1 bytes for every gas, star and frame field.
+#[test]
+fn deferred_star_hsml_fill_matches_eager_load_bit_for_bit() {
+    const N_STARS: usize = 600; // >= 17, so the bridge takes the scipy cKDTree branch
+    let Some(path) = write_fixture_with_stars("tng", "starhsml", N_STARS) else {
+        return;
+    };
+    let npy = std::env::temp_dir().join(format!(
+        "cgs_bridge_e2e_{}_starhsml.npy",
+        std::process::id()
+    ));
+    let filter = SubvolumeFilter::default();
+    let eager = load_hdf5_subvolume(&path, &filter);
+    let deferred = load_hdf5_subvolume_deferring_star_hsml(&path, &filter, &npy);
+    let _ = std::fs::remove_file(&path);
+    let (eager, _) = eager.expect("eager bridge load");
+    let (mut snap, _, was_deferred) = deferred.expect("deferred bridge load");
+    assert!(was_deferred, "fixture stars have no StellarHsml, so the kNN must be deferred");
+
+    let stars = snap.stars.as_mut().expect("fixture has stars");
+    assert_eq!(stars.len(), N_STARS);
+    assert!(stars
+        .hsml_kpc
+        .iter()
+        .all(|&h| h == DEFERRED_STAR_HSML_PLACEHOLDER_KPC));
+    let filled = compute_deferred_star_hsml(&npy, stars.len());
+    // A star-count mismatch is an error, never a silent partial fill.
+    let mismatch = compute_deferred_star_hsml(&npy, N_STARS + 1);
+    let _ = std::fs::remove_file(&npy);
+    assert!(mismatch.unwrap_err().to_string().contains("bytes for"));
+    stars.hsml_kpc = filled.expect("deferred star hsml");
+
+    let eager_h = &eager.stars.as_ref().unwrap().hsml_kpc;
+    assert!(eager_h.iter().any(|&h| h != DEFERRED_STAR_HSML_PLACEHOLDER_KPC));
+    assert_eq!(
+        snap.stars.as_ref().unwrap().hsml_kpc.iter().map(|h| h.to_bits()).collect::<Vec<_>>(),
+        eager_h.iter().map(|h| h.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(snap.meta.cosmology, eager.meta.cosmology);
+    assert_eq!(snap.to_cgs1_bytes().unwrap(), eager.to_cgs1_bytes().unwrap());
+
+    // So is a missing coordinates file.
+    let err = compute_deferred_star_hsml(&npy, N_STARS).unwrap_err();
+    assert!(err.to_string().contains("deferred star hsml"), "{err}");
 }
