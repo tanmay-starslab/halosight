@@ -3,7 +3,7 @@
 use crate::AppState;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use cgs_core::synthetic_ifu::{
-    get_synthetic_ifu_instruments, synthesize_ifu_cube, SyntheticIfuRequest,
+    get_synthetic_ifu_instruments, synthesize_ifu_cube, synthesize_ifu_fits, SyntheticIfuRequest,
 };
 use std::sync::Arc;
 
@@ -69,6 +69,52 @@ pub async fn synthesize_handler(
             Json(serde_json::json!({
                 "error": format!("Synthetic IFU worker failed: {err}")
             })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/science/synthetic-ifu/fits`: synthesize the cube and return it as a FITS 4.0
+/// file with a celestial + spectral WCS.
+pub async fn fits_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SyntheticIfuRequest>,
+) -> axum::response::Response {
+    let permit = match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Synthetic IFU concurrency semaphore closed" })),
+            )
+                .into_response();
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        synthesize_ifu_fits(&req)
+    })
+    .await
+    {
+        Ok(Ok((res, bytes))) => {
+            let filename = format!("halosight-ifu-{}-z{:.4}.fits", res.instrument.id, res.redshift);
+            (
+                StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/fits".to_string()),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Synthetic IFU worker failed: {err}") })),
         )
             .into_response(),
     }
@@ -183,6 +229,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn axum_synthetic_ifu_fits_download_and_viewer_load() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-synthetic-ifu-fits-test-cache");
+        let app = build_router(state);
+        let synth = serde_json::json!({
+            "instrument": "xrism_resolve", "redshift": 0.02, "nx": 6, "ny": 6,
+            "n_wave": 32, "include_noise": false
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/science/synthetic-ifu/fits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(synth.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "application/fits");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let hdr = cgs_core::fits_export::inspect_fits_header(&bytes).expect("valid FITS");
+        assert_eq!(hdr.axes, vec![6, 6, 32]);
+        assert_eq!(hdr.ctype[2], "WAVE");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ifu/load")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "synthetic": synth }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(out["metadata"]["nspec"], 32);
+        assert_eq!(out["metadata"]["telescope"], "XRISM/Resolve Microcalorimeter");
+        assert_eq!(out["metadata"]["redshift"], 0.02);
     }
 
     #[tokio::test]

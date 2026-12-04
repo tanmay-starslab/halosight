@@ -2035,3 +2035,41 @@ export async function runObsCrossmatch(
   }
   return (await res.json()) as ObsCrossmatchResult;
 }
+
+/** Instrument preset from `GET /api/science/synthetic-ifu/instruments` (values cite the preset `reference`). */
+export interface SyntheticIfuInstrument {
+  id: string;
+  display_name: string;
+  resolving_power: number;
+  spaxel_arcsec: number;
+  psf_fwhm_arcsec: number;
+  fov_arcsec: number;
+  default_line_name: string;
+  reference: string;
+}
+
+/** Request body shared by `/api/ifu/load` (`synthetic`) and `/api/science/synthetic-ifu/fits`. */
+export interface SyntheticIfuCubeRequest {
+  instrument: string;
+  nx: number;
+  ny: number;
+  exposure_time_s: number;
+}
+
+export async function fetchSyntheticIfuInstruments(signal?: AbortSignal): Promise<SyntheticIfuInstrument[]> {
+  const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/instruments`, { signal });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return ((await res.json()) as { instruments: SyntheticIfuInstrument[] }).instruments;
+}
+
+/** Synthesize the cube server-side and return it as a FITS file with WCS. */
+export async function fetchSyntheticIfuFits(req: SyntheticIfuCubeRequest, signal?: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/fits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.blob();
+}

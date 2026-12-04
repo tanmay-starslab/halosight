@@ -85,6 +85,9 @@ pub struct IfuMetadata {
     pub cdelt: [f64; 3],
     pub crpix: [f64; 3],
     pub spectral_axis: SpectralAxis,
+    /// Source redshift when known (synthetic cubes); the UI uses it to place rest-line markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redshift: Option<f64>,
 }
 
 /// Rayon-computed 2D Moment-0/1/2 maps and optional channel slice over `[ch_min, ch_max]`.
@@ -148,6 +151,8 @@ pub struct IfuCube {
     pub rms_noise: f64,
     pub default_ch_min: usize,
     pub default_ch_max: usize,
+    /// Source redshift when known (set for synthetic instrument cubes).
+    pub redshift: Option<f64>,
 }
 
 impl IfuCube {
@@ -182,6 +187,7 @@ impl IfuCube {
             rms_noise,
             default_ch_min,
             default_ch_max,
+            redshift: None,
         }
     }
 
@@ -316,6 +322,7 @@ impl IfuCube {
             rms_noise,
             default_ch_min,
             default_ch_max,
+            redshift: None,
         }
     }
 
@@ -348,6 +355,7 @@ impl IfuCube {
             cdelt: self.cube.cdelt,
             crpix: self.cube.crpix,
             spectral_axis: self.spectral_axis.clone(),
+            redshift: self.redshift,
         }
     }
 
