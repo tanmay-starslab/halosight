@@ -1080,7 +1080,14 @@ export class RockstarToolkitModal {
         badge.textContent = 'Native Rust 6D FOF';
         badge.classList.toggle('is-dual', data.external_bridge_ready);
         badge.dataset.tooltip = data.engine_mode;
-        if (data.external_bridge_ready) setDetectedOnlyBadge(badge, 'Rockstar');
+        if (data.external_bridge_ready) {
+          const found = [
+            data.rockstar_available ? 'ROCKSTAR' : '',
+            data.ytree_available ? 'ytree' : '',
+            data.halotools_available ? 'halotools' : '',
+          ].filter(Boolean);
+          setDetectedOnlyBadge(badge, found.join(', '));
+        }
       }
     } catch {
       // Aborted or offline

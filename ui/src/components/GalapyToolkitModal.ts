@@ -843,7 +843,7 @@ export class GalapyToolkitModal {
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galapy', 30)}</span><div class="gp-tk-title-wrap">
             <div class="gp-tk-title-row">
               <h2 class="gp-tk-title" id="gp-tk-heading">GalaPy Panchromatic SED Studio</h2>
-              <span class="gp-tk-badge" data-slot="engine-badge">Dual-Engine Native Rust</span>
+              <span class="gp-tk-badge" data-slot="engine-badge">Native Rust</span>
             </div>
             <p class="gp-tk-subtitle">UV-to-radio galaxy SED synthesis with two-component Charlot &amp; Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum</p>
           </div></div>

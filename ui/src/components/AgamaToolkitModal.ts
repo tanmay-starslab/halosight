@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
 export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
 
@@ -998,9 +999,11 @@ export class AgamaToolkitModal {
       const status = (await resp.json()) as AgamaBridgeStatus;
       this.bridgeStatus = status;
       if (this.statusBadgeEl) {
-        this.statusBadgeEl.textContent = status.agama_available
-          ? `Rust + Python agama ${status.agama_version ?? ''}`.trim()
-          : 'Engine: Rust Native (Python fallback ready)';
+        if (status.agama_available) {
+          setDetectedOnlyBadge(this.statusBadgeEl, `agama ${status.agama_version ?? ''}`);
+        } else {
+          this.statusBadgeEl.textContent = 'Engine: Rust Native';
+        }
       }
     } catch {
       // Keep default native badge

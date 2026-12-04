@@ -885,7 +885,7 @@ export class GalaxToolkitModal {
         <div class="galax-tk-header">
           <div class="galax-tk-title-wrap"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galax', 30)}</span>
             <h2 id="galax-tk-heading" class="galax-tk-title">galax Differentiable Galactic Dynamics</h2>
-            <span class="galax-tk-badge" data-galax-badge>Rust Symplectic Dual Engine</span>
+            <span class="galax-tk-badge" data-galax-badge>Native Rust Symplectic</span>
           </div>
           <div class="galax-tk-header-actions">
             <button type="button" class="galax-tk-btn primary" data-galax-run data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run Integration</button>
