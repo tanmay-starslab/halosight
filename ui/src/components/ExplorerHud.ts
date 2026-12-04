@@ -177,6 +177,14 @@ const LAYER_SPECS: readonly LayerSpec[] = [
   },
 ];
 
+// Each scale names its own close and wide framings (an ISM patch has no halo); the preset ids stay the same.
+const CAMERA_LABELS: Record<CosmicObject['scale'], { 'zoom-core': string; 'wide-halo': string }> = {
+  ISM: { 'zoom-core': 'Zoom In', 'wide-halo': 'Whole Patch' },
+  CGM: { 'zoom-core': 'Zoom to Core', 'wide-halo': 'Wide Halo' },
+  ICM: { 'zoom-core': 'Cluster Core', 'wide-halo': 'Whole Cluster' },
+  IGM: { 'zoom-core': 'Zoom In', 'wide-halo': 'Whole Box' },
+};
+
 const TOUR_STEPS: readonly TourStep[] = [
   {
     title: 'A simulated Milky Way-like galaxy',
@@ -938,6 +946,11 @@ export class ExplorerHud {
     this.storyTextEl.textContent = stop ? stop.story : fallback.story;
     this.scaleLyEl.textContent = formatLightYears(spanLy);
     this.scaleKpcEl.textContent = spanPhys;
+    const camLabels = CAMERA_LABELS[obj.scale] ?? CAMERA_LABELS.CGM;
+    for (const preset of ['zoom-core', 'wide-halo'] as const) {
+      const btn = this.camButtons.get(preset);
+      if (btn && btn.textContent !== camLabels[preset]) btn.textContent = camLabels[preset];
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
       const isCurrent = Boolean(stop && btn.dataset.expStop === stop.key);
