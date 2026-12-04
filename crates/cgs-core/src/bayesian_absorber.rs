@@ -729,25 +729,34 @@ fn ln_add(a: f64, b: f64) -> f64 {
     hi + (lo - hi).exp().ln_1p()
 }
 
+/// $\log_{10}\Phi_{\rm H}$ at $z = 0, 0.5, 1, 2, 3$ from the FG11 (Dec 2011) spectra.
+/// Cross-check: $\Gamma_{\rm HI}$ from the same spectra matches `TREECOOL_fg_dec11` to 4% at z = 0
+/// and 0.6% at z >= 0.5.
+pub const UVB_LOG10_PHI_H_FG11: [f64; 5] = [4.1546, 4.7359, 5.1292, 5.4419, 5.4203];
+/// $\log_{10}\Phi_{\rm H}$ at $z = 0, 0.5, 1, 2, 3$ from the FG20 spectrum.
+/// Cross-check: CLOUDY c23.01 run on the `cloudy_c23_fg20_grid.py` deck prints
+/// `U(1.0----)` = 0.4302, 3.010, 8.769, 14.94, 12.11 at log nH = -6, i.e. these values to 0.0003 dex.
+pub const UVB_LOG10_PHI_H_FG20: [f64; 5] = [4.1102, 4.9551, 5.4195, 5.6511, 5.5598];
+
 // ============================================================================
 // UVB Flux & CLOUDY Forward Model
 // ============================================================================
 
 /// Hydrogen-ionizing photon flux $\log_{10}(\Phi_{\rm H} / [\mathrm{cm}^{-2}\,\mathrm{s}^{-1}])$
 /// as a function of redshift $z$ for FG11 (`c17-fg11`) and FG20 (`c23-fg20`).
-/// shortcut: PHI_FG20 was set from the retired c17.03 offset model, not integrated from
-/// `fg20_spec_nu.dat` that built the c23.01 table; re-derive both rows from the UVB files (#1418).
+///
+/// $\Phi_{\rm H} = \int_{1\,\rm Ryd}^{\infty} 4\pi J_\nu / (h\nu)\, d\nu$, the quantity CLOUDY
+/// uses in `U(1.0----)`, integrated by `scripts/uvb_photon_flux.py` from the same UVB files
+/// that built the embedded tables: Faucher-Giguere et al. (2009, ApJ 703, 1416; Dec 2011
+/// update) `fg_uvb_dec11_z_*.dat` and Faucher-Giguere (2020, MNRAS 493, 1614)
+/// `fg20_spec_nu.dat`; the script checks every file's sha256 (FG20 `d0c04468...`).
 #[inline]
 pub fn log10_uvb_phi_h(redshift: f64, model: IonizationModel) -> f64 {
     let z = redshift.clamp(0.0, 3.0);
     const Z_NODES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 3.0];
-    // Faucher-Giguere (2011) ionizing photon flux [cm^-2 s^-1] across z in [0, 3]
-    const PHI_FG11: [f64; 5] = [4.65, 5.20, 5.65, 6.08, 5.96];
-    // Faucher-Giguere (2020): FG11 minus the retired c17.03 offsets [-0.18, -0.14, -0.10, -0.05, -0.04]
-    const PHI_FG20: [f64; 5] = [4.47, 5.06, 5.55, 6.03, 5.92];
     let table = match model {
-        IonizationModel::Cloudy17Fg11 => &PHI_FG11,
-        IonizationModel::Cloudy23Fg20 => &PHI_FG20,
+        IonizationModel::Cloudy17Fg11 => &UVB_LOG10_PHI_H_FG11,
+        IonizationModel::Cloudy23Fg20 => &UVB_LOG10_PHI_H_FG20,
     };
     for k in 0..4 {
         if z <= Z_NODES[k + 1] {
@@ -2237,8 +2246,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         .map(ParsedObs::from_constraint)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let cloudy_model =
-        IonizationModel::from_name(&req.cloudy_model).unwrap_or(IonizationModel::Cloudy23Fg20);
+    let cloudy_model: IonizationModel = req.cloudy_model.parse()?;
     let redshift = if req.redshift.is_finite() {
         req.redshift.clamp(0.0, 3.0)
     } else {
@@ -3389,6 +3397,50 @@ pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// log10 Phi_H at the grid redshifts, pinned to the integral of the FG11 / FG20 spectra
+    /// (`scripts/uvb_photon_flux.py`; FG20 file sha256 d0c04468...). FG20 matches CLOUDY c23.01's
+    /// own `U(1.0----)` at log nH = -6 to 0.0003 dex.
+    #[test]
+    fn test_uvb_photon_flux_matches_integrated_fg11_fg20_spectra() {
+        let fg11 = [4.1546, 4.7359, 5.1292, 5.4419, 5.4203];
+        let fg20 = [4.1102, 4.9551, 5.4195, 5.6511, 5.5598];
+        for (k, z) in [0.0, 0.5, 1.0, 2.0, 3.0].into_iter().enumerate() {
+            assert_eq!(log10_uvb_phi_h(z, IonizationModel::Cloudy17Fg11), fg11[k]);
+            assert_eq!(log10_uvb_phi_h(z, IonizationModel::Cloudy23Fg20), fg20[k]);
+        }
+        // CLOUDY c23.01 U(1.0----) = 0.4302 at z = 0, log nH = -6
+        let log_u = log10_ionization_param(-6.0, 0.0, IonizationModel::Cloudy23Fg20);
+        assert!((log_u - 0.4302_f64.log10()).abs() < 1e-3, "log U = {log_u}");
+        // FG20 is harder than FG11 at z >= 0.5 (opposite sign to the retired offsets)
+        assert!(log10_uvb_phi_h(1.0, IonizationModel::Cloudy23Fg20) > log10_uvb_phi_h(1.0, IonizationModel::Cloudy17Fg11));
+    }
+
+    #[test]
+    fn test_unknown_cloudy_model_is_an_error_not_a_silent_default() {
+        let req = BayesianInferRequest {
+            system_name: None,
+            redshift: 0.2,
+            model_kind: AbsorberModelKind::SinglePhasePie,
+            cloudy_model: "c99-hm05".to_string(),
+            observations: vec![IonConstraint {
+                ion: "OVI".into(),
+                log_n: 14.0,
+                sigma: 0.1,
+                flag: ObsCensorFlag::default(),
+            }],
+            n_walkers: 16,
+            n_burn: 40,
+            n_steps: 80,
+            seed: 1,
+            compute_evidence: false,
+            n_live: 32,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+        };
+        let err = infer_absorber(&req).unwrap_err();
+        assert!(err.contains("c99-hm05"), "{err}");
+    }
 
     #[test]
     fn test_censored_likelihood_monotonicity_and_tail_stability() {

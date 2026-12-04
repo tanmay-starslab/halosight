@@ -206,6 +206,7 @@ import {
   renderAzimuthalBimodalityProfile,
   renderAzimuthalPolarMap,
 } from './analysis/analysisAzimuthal';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 export {
   ANALYSIS_IONS,
@@ -1102,6 +1103,7 @@ export class AnalysisView {
       this.cloudyModelSelect.value = nextModel;
     }
     this.syncCloudyToggleUi();
+    this.syncMapPanel();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
     this.draw();
@@ -1444,6 +1446,7 @@ export class AnalysisView {
       scale: u.state.activeObject.scale,
       lastSource: u.lastSource,
       theme: u.state.theme,
+      model: this.selectedCloudyModel,
     });
   }
 
@@ -2319,6 +2322,7 @@ export class AnalysisView {
       uisfx.play('select');
       this.selectedCloudyModel = nextModel;
       this.syncCloudyToggleUi();
+      this.syncMapPanel();
       this.ensureCloudyLocusLoaded();
       this.ensureCloudyRatioLoaded();
       this.draw();
@@ -2702,12 +2706,12 @@ export class AnalysisView {
     try {
       const res = await fetch(`${API_BASE}/api/ray/cast`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         body: JSON.stringify(requestPayload),
         signal: ctrl.signal,
       });
       if (!res.ok || ctrl.signal.aborted) return;
-      const json = (await res.json()) as {
+      const json = (await readPayload(res)) as {
         samples?: RawRayCellSample[];
         los_profile?: Array<{
           s_kpc: number;

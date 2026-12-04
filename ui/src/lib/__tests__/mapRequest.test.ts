@@ -5,6 +5,7 @@ import {
   DEFAULT_MAP_STATE,
   buildMapFields,
   buildMapRequest,
+  ionSourceTag,
   lutOffset,
   mapErrorText,
   weightApplies,
@@ -13,6 +14,14 @@ import {
 const fields = buildMapFields(['HI', 'MgII', 'OVI', 'OVI']);
 
 describe('map request builder', () => {
+  it('labels ion maps with their ionization source', () => {
+    assert.equal(ionSourceTag({ field: 'OVI', model: 'c23-fg20' }), 'CLOUDY c23.01 FG20');
+    assert.equal(ionSourceTag({ field: 'HI', model: 'c17-fg11', hi_source: 'cloudy_table' }), 'CLOUDY c17.03 FG11');
+    assert.equal(ionSourceTag({ field: 'HI', model: 'c23-fg20', hi_source: 'snapshot_x_HI' }), 'snapshot x(H I)');
+    assert.equal(ionSourceTag({ field: 'nH', model: 'c23-fg20' }), '');
+    assert.equal(ionSourceTag({ field: 'T', model: 'c17-fg11' }), '');
+  });
+
   it('passes the object scale only when known', () => {
     assert.equal(buildMapRequest(DEFAULT_MAP_STATE, fields, 'ICM').scale, 'ICM');
     assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields), false);

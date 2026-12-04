@@ -256,6 +256,9 @@ pub struct VolumeRequest {
     pub resolution: usize,
     pub field: VolumeField,
     pub redshift: Option<f64>,
+    /// CLOUDY grid for ion fields (`c17-fg11` when omitted).
+    #[serde(default)]
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Voxelized $N^3$ binary volume cube with metadata and min/max bounds.
@@ -486,12 +489,18 @@ pub fn evaluate_cell_linear_snapshot_with_lut(
             crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0)
         }
         VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
-        VolumeField::Ion(ion) if ion != IonId::HI => {
-            if let Some(lut) = cloudy_lut {
-                lut.ion_number_density(ion, nh, t, z).max(1e-30)
+        VolumeField::Ion(ion) => {
+            // H I follows the shared rule (`neutral_hydrogen_fraction`): the snapshot's own x_HI
+            // when present, else the selected CLOUDY table, exactly as the ray caster does.
+            let x_hi = if ion == IonId::HI { snapshot.snapshot_x_hi(cid) } else { None };
+            let n = if let Some(x) = x_hi {
+                nh * x
+            } else if let Some(lut) = cloudy_lut {
+                lut.ion_number_density(ion, nh, t, z)
             } else {
-                ion_number_density(ion, nh, t, z, redshift).max(1e-30)
-            }
+                ion_number_density(ion, nh, t, z, redshift)
+            };
+            n.max(1e-30)
         }
         _ => {
             let x_hi = snapshot.x_hi.get(cid).copied().unwrap_or(0.0) as f64;
@@ -869,10 +878,18 @@ pub fn voxelize_cube_raw_with(
             req.field,
             z_red,
             1, // no spherical radial mask for arbitrary sub-box request
+            req.model,
         ),
-        Deposition::Exact(kernel) => {
-            deposit_gas_exact(snapshot, req.center_kpc, hw, n, req.field, z_red, kernel)
-        }
+        Deposition::Exact(kernel) => deposit_gas_exact(
+            snapshot,
+            req.center_kpc,
+            hw,
+            n,
+            req.field,
+            z_red,
+            kernel,
+            req.model,
+        ),
     };
 
     let is_emission = matches!(req.field, VolumeField::SbLine(_));
@@ -952,6 +969,9 @@ pub struct MultilevelVolumeRequest {
     pub resolution: usize,
     pub field: VolumeField,
     pub redshift: Option<f64>,
+    /// CLOUDY grid for ion fields (`c17-fg11` when omitted).
+    #[serde(default)]
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Single concentric level (`L0..L4` or `S0..S4`) in `raymarch.js` exact quantized `u8` / `RGBA8` format.
@@ -1066,6 +1086,7 @@ fn deposit_gas_level(
     field: VolumeField,
     redshift: f64,
     level_index: usize,
+    model: crate::ionization::IonizationModel,
 ) -> RawGasLevel {
     let n2 = n * n;
     let total_voxels = n * n2;
@@ -1095,13 +1116,9 @@ fn deposit_gas_level(
     let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
 
     let cloudy_lut = match field {
-        VolumeField::Ion(ion) if ion != IonId::HI => Some(
-            crate::ionization::FixedRedshiftCloudyLut::new(
-                redshift,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &[ion],
-            ),
-        ),
+        VolumeField::Ion(ion) => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift, model, &[ion],
+        )),
         _ => None,
     };
 
@@ -1600,6 +1617,7 @@ fn deposit_gas_level(
 /// is integrated over every voxel. Extensive fields keep `sum_vox rho V_vox = sum_i f_i V_i` for
 /// cells wholly inside the box; intensive fields are mass-weighted means. Same output convention
 /// (log10 or linear velocity, NaN where empty).
+#[allow(clippy::too_many_arguments)]
 fn deposit_gas_exact(
     snapshot: &GasSnapshot,
     center_kpc: [f64; 3],
@@ -1608,6 +1626,7 @@ fn deposit_gas_exact(
     field: VolumeField,
     redshift: f64,
     kernel: SphKernel,
+    model: crate::ionization::IonizationModel,
 ) -> RawGasLevel {
     let hw = half_width_kpc.max(1e-3);
     let cell_size = (2.0 * hw) / n as f64;
@@ -1615,14 +1634,11 @@ fn deposit_gas_exact(
     let lo = [center_kpc[0] - hw, center_kpc[1] - hw, center_kpc[2] - hw];
     let is_extensive = field.is_extensive_density();
     let is_vel = field.is_linear_velocity();
+    // same LUT rule as deposit_gas_level, so exact and fast cubes use the same ion fractions
     let cloudy_lut = match field {
-        VolumeField::Ion(ion) if ion != IonId::HI => Some(
-            crate::ionization::FixedRedshiftCloudyLut::new(
-                redshift,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &[ion],
-            ),
-        ),
+        VolumeField::Ion(ion) => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift, model, &[ion],
+        )),
         _ => None,
     };
     let parts: Vec<CubeParticle> = (0..snapshot.len())
@@ -2674,6 +2690,7 @@ pub fn voxelize_single_level_with_stretch(
         req.field,
         z_red,
         level_idx,
+        req.model,
     );
     let (lo, hi) = match stretch {
         StretchMode::Manifest => {
@@ -2866,6 +2883,7 @@ pub fn voxelize_multilevel_with_stretch(
                 req.field,
                 z_red,
                 li,
+                req.model,
             )
         })
         .collect();
@@ -3033,6 +3051,7 @@ mod tests {
             resolution: 64,
             field: VolumeField::Pth,
             redshift: Some(0.0),
+            model: Default::default(),
         };
         let cube = voxelize_cube(&snap, &idx, &req);
         assert_eq!(cube.data.len(), 64 * 64 * 64);
@@ -3048,6 +3067,7 @@ mod tests {
             resolution: 32,
             field: sb_field,
             redshift: Some(0.0),
+            model: Default::default(),
         };
         let sb_cube = voxelize_cube(&snap, &idx, &sb_req);
         assert_eq!(sb_cube.data.len(), 32 * 32 * 32);
@@ -3082,6 +3102,7 @@ mod tests {
                 resolution: n,
                 field,
                 redshift: Some(0.0),
+                model: Default::default(),
             };
             let cube = voxelize_cube_raw(&snap, &idx, &req);
             let got: f64 = cube
@@ -3126,6 +3147,7 @@ mod tests {
                     resolution: n,
                     field,
                     redshift: Some(0.0),
+                    model: Default::default(),
                 };
                 let cube = voxelize_cube_raw_with(&snap, &idx, &req, Deposition::Exact(kernel));
                 let got: f64 = cube
@@ -3155,6 +3177,7 @@ mod tests {
             resolution: n,
             field: VolumeField::NH,
             redshift: Some(0.0),
+            model: Default::default(),
         };
         let mv = voxelize_multilevel(&snap, &idx, &req);
         assert_eq!(mv.resolution, n);
@@ -3201,6 +3224,7 @@ mod tests {
                     resolution: 16,
                     field: f,
                     redshift: Some(0.0),
+                    model: Default::default(),
                 },
             );
             assert_eq!(mv_f.levels.len(), 5);
@@ -3230,6 +3254,7 @@ mod tests {
                 resolution: n,
                 field,
                 redshift: Some(0.0),
+                model: Default::default(),
             },
         );
         assert_eq!(mv.channels, 4);
@@ -3287,6 +3312,7 @@ mod tests {
             resolution: 16,
             field: VolumeField::NH,
             redshift: None,
+            model: Default::default(),
         };
         let bounds = Some((-6.0_f32, 0.7_f32));
         let full = voxelize_multilevel_with_bounds(&snap, &idx, &req, bounds, None);
@@ -3344,6 +3370,7 @@ mod tests {
                         resolution: 16,
                         field: parsed,
                         redshift: None,
+                        model: Default::default(),
                     },
                 );
                 let finite_vals: Vec<f32> = cube.data.iter().copied().filter(|v| v.is_finite()).collect();
@@ -3380,6 +3407,7 @@ mod tests {
                     resolution: 16,
                     field: parsed,
                     redshift: None,
+                    model: Default::default(),
                 },
             );
             let finite_vals: Vec<f32> = cube.data.iter().copied().filter(|v| v.is_finite()).collect();
@@ -3471,6 +3499,7 @@ mod tests {
             resolution: 24,
             field: VolumeField::StarsGri,
             redshift: None,
+            model: Default::default(),
         };
         let full =
             voxelize_multilevel_with_bounds(&snap, &idx, &req, None, Some(&STARS_LEVEL_BOUNDS));
@@ -3558,6 +3587,7 @@ mod tests {
             resolution: 24,
             field: VolumeField::StarsGri,
             redshift: None,
+            model: Default::default(),
         };
 
         // Reference sequential log10 min/max + sequential quantization from raw linear levels
@@ -3722,7 +3752,7 @@ mod tests {
             (VolumeField::T, false),
             (VolumeField::Vz, true),
         ] {
-            let rl = deposit_gas_level(&snap, &idx, [0.0; 3], 150.0, 24, field, 0.0, 0);
+            let rl = deposit_gas_level(&snap, &idx, [0.0; 3], 150.0, 24, field, 0.0, 0, Default::default());
             let mut seq_min = f32::INFINITY;
             let mut seq_max = f32::NEG_INFINITY;
             for &v in &rl.data {

@@ -95,16 +95,24 @@ impl IonizationModel {
         }
     }
 
-    /// Parse a model identifier string (`"c17-fg11"`, `"c17"`, `"c23-fg20"`, `"c23"`, etc.).
+    /// Every accepted spelling of this model's id (after lower-casing and mapping ' '/'_' to '-').
+    /// [`Self::from_name`] and [`Self::info`] both read this list, so the advertised aliases are
+    /// exactly the accepted ones.
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Cloudy17Fg11 => &[
+                "c17-fg11", "c17", "c17.03", "c17.03-fg11", "cloudy17", "cloudy17-fg11", "fg11",
+            ],
+            Self::Cloudy23Fg20 => &[
+                "c23-fg20", "c23", "c23.01", "c23.01-fg20", "cloudy23", "cloudy23-fg20", "fg20",
+            ],
+        }
+    }
+
+    /// Parse a model identifier string (any of [`Self::aliases`]).
     pub fn from_name(s: &str) -> Option<Self> {
         let key = s.trim().to_ascii_lowercase().replace([' ', '_'], "-");
-        match key.as_str() {
-            "c17-fg11" | "c17" | "c17.03" | "c17.03-fg11" | "cloudy17" | "cloudy17-fg11"
-            | "fg11" => Some(Self::Cloudy17Fg11),
-            "c23-fg20" | "c23" | "c23.01" | "c23.01-fg20" | "cloudy23" | "cloudy23-fg20"
-            | "fg20" => Some(Self::Cloudy23Fg20),
-            _ => None,
-        }
+        ALL_IONIZATION_MODELS.into_iter().find(|m| m.aliases().contains(&key.as_str()))
     }
 
     /// Structured metadata for API discovery (`GET /api/cloudy/models`).
@@ -112,7 +120,7 @@ impl IonizationModel {
         match self {
             Self::Cloudy17Fg11 => IonizationModelInfo {
                 id: self.id().to_string(),
-                aliases: vec!["c17-fg11".into(), "c17".into()],
+                aliases: self.aliases().iter().map(|a| a.to_string()).collect(),
                 label: self.label().to_string(),
                 cloudy_version: "c17.03".to_string(),
                 uvb: "FG11".to_string(),
@@ -122,7 +130,7 @@ impl IonizationModel {
             },
             Self::Cloudy23Fg20 => IonizationModelInfo {
                 id: self.id().to_string(),
-                aliases: vec!["c23-fg20".into(), "c23".into()],
+                aliases: self.aliases().iter().map(|a| a.to_string()).collect(),
                 label: self.label().to_string(),
                 cloudy_version: "c23.01".to_string(),
                 uvb: "FG20".to_string(),
@@ -3843,6 +3851,13 @@ mod tests {
         assert_eq!(catalog[1].uvb, "FG20");
         assert!(catalog[1].provenance.starts_with("CLOUDY c23.01 (FG20 UVB"));
         assert!(!catalog[1].is_default);
+        // advertised aliases are exactly the accepted ones, and no alias names two models
+        for m in ALL_IONIZATION_MODELS {
+            assert_eq!(m.info().aliases, m.aliases());
+            for a in m.aliases() {
+                assert_eq!(IonizationModel::from_name(a), Some(m), "{a}");
+            }
+        }
     }
 
     #[test]

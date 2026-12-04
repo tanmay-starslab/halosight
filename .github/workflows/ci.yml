@@ -50,6 +50,32 @@ jobs:
           CGS_REQUIRE_H5: "1"
         run: cargo test --workspace
 
+  build-flag-parity:
+    name: Build-Flag Output Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Release outputs must not depend on the CPU level: the desktop installers are built for
+      # the x86-64 baseline, everything else for x86-64-v2 (.cargo/config.toml).
+      - name: Fingerprint outputs, portable x86-64 build
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+          CGS_PARITY_OUT: ${{ runner.temp }}/parity-x86-64.json
+        run: cargo test --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
+
+      - name: Compare with the x86-64-v2 build
+        env:
+          CGS_PARITY_EXPECT: ${{ runner.temp }}/parity-x86-64.json
+        run: cargo test --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
+
   python:
     name: Python Bridge & Client Tests
     runs-on: ubuntu-latest

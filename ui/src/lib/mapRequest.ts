@@ -33,12 +33,23 @@ export interface MapRenderBody {
   scale?: string;
   /** Forces a built-in demo snapshot (`cgm` or `icm`) even if a local HDF5 snapshot is loaded. */
   demo_scale?: string;
+  /** CLOUDY grid for ion fields (`c17-fg11` default or `c23-fg20`). */
+  model?: string;
 }
 
 /** Server-side map cap, as for projections. */
 export const MAX_MAP_PIX = 512;
 
-const ionLabel = (ion: string): string => ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
+const ION_RE = /^([A-Z][a-z]?)([IVX]+)$/;
+const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
+
+/** Ionization source of an ion map: the snapshot's x(H I) for H I when present, else the CLOUDY grid. */
+export function ionSourceTag(map: { field: string; model?: string; hi_source?: string }): string {
+  if (!ION_RE.test(map.field)) return '';
+  if (map.field === 'HI' && map.hi_source === 'snapshot_x_HI') return 'snapshot x(H I)';
+  if (map.model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
+  return map.model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';
+}
 
 export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
   const unique = Array.from(new Set(ions));

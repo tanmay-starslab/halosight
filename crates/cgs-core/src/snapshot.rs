@@ -279,7 +279,13 @@ impl BlackHoleParticles {
     }
 }
 
-/// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes, `n_e`).
+/// `hi_source` value: H I from the snapshot's own neutral fraction (`NeutralHydrogenAbundance`).
+pub const HI_SOURCE_SNAPSHOT: &str = "snapshot_x_HI";
+/// `hi_source` value: H I from the selected CLOUDY ionization table.
+pub const HI_SOURCE_CLOUDY: &str = "cloudy_table";
+
+/// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes,
+/// rays and spectra, `n_e`).
 ///
 /// Loaders store `x_HI = 0` when the snapshot has no `NeutralHydrogenAbundance`, so a
 /// non-positive value falls back to the CLOUDY c17.03 H I fraction at `(n_H, T, Z, z)`.
@@ -505,6 +511,60 @@ impl GasSnapshot {
         n > 0 && self.dust_msun.len() == n
     }
 
+    /// The snapshot's own `x_HI` for cell `i` (e.g. `NeutralHydrogenAbundance`) when the loader
+    /// filled it, i.e. finite and `> 0`; `None` means H I comes from the CLOUDY table.
+    /// Synthetic demo snapshots return `None`: their `x_hi` is a placeholder step function, not
+    /// simulation output. Star-forming (eEOS) cells also return `None`: TNG computes
+    /// `NeutralHydrogenAbundance` there at the effective eEOS temperature ("use with caution for
+    /// star-forming gas", TNG data specifications), so they keep the cold-phase CLOUDY value
+    /// that [`Self::apply_eeos_cold_phase`] sets up (#1517).
+    #[inline]
+    pub fn snapshot_x_hi(&self, i: usize) -> Option<f64> {
+        if self.meta.format == SimFormat::Synthetic || self.is_eeos_star_forming(i) {
+            return None;
+        }
+        let x = self.x_hi.get(i).copied()? as f64;
+        (x.is_finite() && x > 0.0).then(|| x.min(1.0))
+    }
+
+    /// Star-forming cell under the Springel & Hernquist (2003) eEOS: with per-cell SFR,
+    /// `SFR > 0` and `n_H >=` the format's floor; without it, `n_H >= 0.10 cm^-3`. Always `false`
+    /// for formats without an eEOS (grid/AMR).
+    #[inline]
+    pub fn is_eeos_star_forming(&self, i: usize) -> bool {
+        if !self.meta.format.uses_eeos() {
+            return false;
+        }
+        let Some(&nh) = self.nh_cm3.get(i) else { return false };
+        if self.has_sfr() {
+            let nh_floor = self.meta.format.eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+            self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
+        } else {
+            nh >= EEOS_NH_THRESHOLD_CM3
+        }
+    }
+
+    /// Replace `dens[HI]` of cell `i` with `n_H x_HI` when the snapshot carries `x_HI`, so rays,
+    /// spectra, 2D maps and 3D volumes all follow the [`neutral_hydrogen_fraction`] rule.
+    #[inline]
+    pub fn apply_snapshot_hi(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS]) {
+        if let Some(x) = self.snapshot_x_hi(i) {
+            dens[crate::ionization::IonId::HI.index()] = (self.nh_cm3[i] as f64).max(1e-12) * x;
+        }
+    }
+
+    /// Where H I comes from for this snapshot: [`HI_SOURCE_SNAPSHOT`] when any cell carries `x_HI`
+    /// (cells without it still use the table), else [`HI_SOURCE_CLOUDY`].
+    pub fn hi_source(&self) -> &'static str {
+        if self.meta.format != SimFormat::Synthetic
+            && self.x_hi.iter().any(|&x| x.is_finite() && x > 0.0)
+        {
+            HI_SOURCE_SNAPSHOT
+        } else {
+            HI_SOURCE_CLOUDY
+        }
+    }
+
     /// Neutral hydrogen fraction `x_HI` for cell `i`, see [`neutral_hydrogen_fraction`].
     #[inline]
     pub fn neutral_fraction(&self, i: usize) -> f64 {
@@ -590,20 +650,9 @@ impl GasSnapshot {
             self.meta.eeos_cold_fraction = 0.0;
             return 0;
         }
-        let has_sfr = self.has_sfr();
         let mut count = 0usize;
         for i in 0..self.len() {
-            let nh = self.nh_cm3[i];
-            let star_forming = if has_sfr {
-                let nh_floor = self
-                    .meta
-                    .format
-                    .eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
-                self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
-            } else {
-                nh >= EEOS_NH_THRESHOLD_CM3
-            };
-            if star_forming {
+            if self.is_eeos_star_forming(i) {
                 if self.temp_k[i] > EEOS_TCOLD_K {
                     self.temp_k[i] = EEOS_TCOLD_K;
                 }
@@ -1280,81 +1329,93 @@ impl GasSnapshot {
     /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
     /// poison downstream SVO, voxelization, or bounding-box kernels.
     pub fn sanitize_particles(&mut self) {
-        #[inline]
-        fn sanitize_finite(slice: &mut [f32]) {
+        use rayon::prelude::*;
+        #[derive(Clone, Copy)]
+        enum Rule {
+            /// Non-finite -> 0.
+            Finite,
+            /// Non-finite or negative -> 0.
+            NonNeg,
+            /// Non-finite or non-positive -> fallback.
+            Positive(f32),
+            /// Non-finite -> 0, else clamp to [0, 1].
+            Unit,
+        }
+        fn apply(slice: &mut [f32], rule: Rule) {
             for v in slice.iter_mut() {
-                if !v.is_finite() {
-                    *v = 0.0;
+                match rule {
+                    Rule::Finite if !v.is_finite() => *v = 0.0,
+                    Rule::NonNeg if !v.is_finite() || *v < 0.0 => *v = 0.0,
+                    Rule::Positive(fallback) if !v.is_finite() || *v <= 0.0 => *v = fallback,
+                    Rule::Unit => {
+                        *v = if v.is_finite() {
+                            v.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        #[inline]
-        fn sanitize_non_neg(slice: &mut [f32]) {
-            for v in slice.iter_mut() {
-                if !v.is_finite() || *v < 0.0 {
-                    *v = 0.0;
-                }
-            }
-        }
-        #[inline]
-        fn sanitize_positive(slice: &mut [f32], fallback: f32) {
-            for v in slice.iter_mut() {
-                if !v.is_finite() || *v <= 0.0 {
-                    *v = fallback;
-                }
-            }
-        }
+        use Rule::{Finite, NonNeg, Positive, Unit};
 
-        sanitize_finite(&mut self.x_kpc);
-        sanitize_finite(&mut self.y_kpc);
-        sanitize_finite(&mut self.z_kpc);
-        sanitize_finite(&mut self.vx_kms);
-        sanitize_finite(&mut self.vy_kms);
-        sanitize_finite(&mut self.vz_kms);
-        sanitize_positive(&mut self.nh_cm3, 1.0e-12);
-        sanitize_positive(&mut self.temp_k, 1.0e4);
-        sanitize_non_neg(&mut self.metallicity_zsun);
-        sanitize_positive(&mut self.hsml_kpc, 1.0e-3);
-        sanitize_positive(&mut self.mass_msun, 1.0);
-        for v in self.x_hi.iter_mut() {
-            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        }
-        sanitize_finite(&mut self.bx_ug);
-        sanitize_finite(&mut self.by_ug);
-        sanitize_finite(&mut self.bz_ug);
-        sanitize_non_neg(&mut self.ne_cm3);
-        sanitize_non_neg(&mut self.sfr_msun_yr);
-        sanitize_non_neg(&mut self.dust_msun);
-
+        // One task per array in a single fork-join: each element is fixed independently, so the
+        // result is bit-identical to the serial pass whatever the thread count.
+        let mut jobs: Vec<(&mut [f32], Rule)> = vec![
+            (&mut self.x_kpc, Finite),
+            (&mut self.y_kpc, Finite),
+            (&mut self.z_kpc, Finite),
+            (&mut self.vx_kms, Finite),
+            (&mut self.vy_kms, Finite),
+            (&mut self.vz_kms, Finite),
+            (&mut self.nh_cm3, Positive(1.0e-12)),
+            (&mut self.temp_k, Positive(1.0e4)),
+            (&mut self.metallicity_zsun, NonNeg),
+            (&mut self.hsml_kpc, Positive(1.0e-3)),
+            (&mut self.mass_msun, Positive(1.0)),
+            (&mut self.x_hi, Unit),
+            (&mut self.bx_ug, Finite),
+            (&mut self.by_ug, Finite),
+            (&mut self.bz_ug, Finite),
+            (&mut self.ne_cm3, NonNeg),
+            (&mut self.sfr_msun_yr, NonNeg),
+            (&mut self.dust_msun, NonNeg),
+        ];
         if let Some(stars) = &mut self.stars {
-            sanitize_finite(&mut stars.x_kpc);
-            sanitize_finite(&mut stars.y_kpc);
-            sanitize_finite(&mut stars.z_kpc);
-            sanitize_positive(&mut stars.hsml_kpc, 1.0e-3);
-            sanitize_non_neg(&mut stars.lum_g);
-            sanitize_non_neg(&mut stars.lum_r);
-            sanitize_non_neg(&mut stars.lum_i);
-            sanitize_finite(&mut stars.vx_kms);
-            sanitize_finite(&mut stars.vy_kms);
-            sanitize_finite(&mut stars.vz_kms);
-            sanitize_non_neg(&mut stars.mass_msun);
-            sanitize_non_neg(&mut stars.age_gyr);
-            sanitize_non_neg(&mut stars.metallicity_zsun);
+            jobs.extend([
+                (&mut stars.x_kpc[..], Finite),
+                (&mut stars.y_kpc, Finite),
+                (&mut stars.z_kpc, Finite),
+                (&mut stars.hsml_kpc, Positive(1.0e-3)),
+                (&mut stars.lum_g, NonNeg),
+                (&mut stars.lum_r, NonNeg),
+                (&mut stars.lum_i, NonNeg),
+                (&mut stars.vx_kms, Finite),
+                (&mut stars.vy_kms, Finite),
+                (&mut stars.vz_kms, Finite),
+                (&mut stars.mass_msun, NonNeg),
+                (&mut stars.age_gyr, NonNeg),
+                (&mut stars.metallicity_zsun, NonNeg),
+            ]);
         }
-
         if let Some(bhs) = &mut self.black_holes {
-            sanitize_finite(&mut bhs.x_kpc);
-            sanitize_finite(&mut bhs.y_kpc);
-            sanitize_finite(&mut bhs.z_kpc);
-            sanitize_finite(&mut bhs.vx_kms);
-            sanitize_finite(&mut bhs.vy_kms);
-            sanitize_finite(&mut bhs.vz_kms);
-            sanitize_non_neg(&mut bhs.mass_msun);
-            sanitize_non_neg(&mut bhs.mdot_msun_yr);
-            sanitize_non_neg(&mut bhs.cum_egy_therm);
-            sanitize_non_neg(&mut bhs.cum_egy_kin);
-            sanitize_non_neg(&mut bhs.eddington_ratio);
+            jobs.extend([
+                (&mut bhs.x_kpc[..], Finite),
+                (&mut bhs.y_kpc, Finite),
+                (&mut bhs.z_kpc, Finite),
+                (&mut bhs.vx_kms, Finite),
+                (&mut bhs.vy_kms, Finite),
+                (&mut bhs.vz_kms, Finite),
+                (&mut bhs.mass_msun, NonNeg),
+                (&mut bhs.mdot_msun_yr, NonNeg),
+                (&mut bhs.cum_egy_therm, NonNeg),
+                (&mut bhs.cum_egy_kin, NonNeg),
+                (&mut bhs.eddington_ratio, NonNeg),
+            ]);
         }
+        jobs.into_par_iter()
+            .for_each(|(slice, rule)| apply(slice, rule));
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
