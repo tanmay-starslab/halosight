@@ -16,9 +16,9 @@ use cgs_core::{
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
         multifile::{
-            apply_eeos_unless_grid_code, bridge_header_cosmology, load_hdf5_subvolume,
-            load_multifile_subvolume,
-            resolve_snapshot_shards, FileFormat, StreamingLoadStats, SubvolumeFilter,
+            apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache,
+            load_hdf5_subvolume_cached, load_multifile_subvolume, resolve_snapshot_shards,
+            FileFormat, SnapshotShardSet, StreamingLoadStats, SubvolumeFilter,
         },
         schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
         SimulationManifest,
@@ -760,14 +760,15 @@ fn run_bridge_inspect(
 
 fn load_hdf5_via_bridge_generalized(
     path: &std::path::Path,
-    display_name: String,
+    shard_set: &SnapshotShardSet,
     subvolume: &SubvolumeFilter,
     bbox: Option<[f64; 6]>,
-    shards_total: usize,
+    snap_cache: Option<&cgs_core::derived_cache::DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), String> {
     if bbox.is_none() {
-        return load_hdf5_subvolume(path, subvolume).map_err(|e| e.to_string());
+        return load_hdf5_subvolume_cached(path, subvolume, snap_cache).map_err(|e| e.to_string());
     }
+    let shards_total = shard_set.shards.len();
 
     let t0 = Instant::now();
     let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
@@ -790,19 +791,26 @@ fn load_hdf5_via_bridge_generalized(
             .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
     cmd.arg("--").arg(path);
-    let output = run_command_bounded_with_timeout(
-        cmd,
-        BRIDGE_LOAD_TIMEOUT,
-        BRIDGE_LOAD_MAX_STDOUT_BYTES,
-        BRIDGE_MAX_STDERR_BYTES,
-        "python3 HDF5 bridge",
-    )?;
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(stderr_text.trim().to_string());
-    }
-    let mut snap = GasSnapshot::read_cgs1(std::io::Cursor::new(output.stdout), display_name)
-        .map_err(|e| e.to_string())?;
+    let (mut snap, stderr_text) = bridge_snapshot_via_cache(snap_cache, cmd, shard_set, &bridge, |cmd| {
+        let output = run_command_bounded_with_timeout(
+            cmd,
+            BRIDGE_LOAD_TIMEOUT,
+            BRIDGE_LOAD_MAX_STDOUT_BYTES,
+            BRIDGE_MAX_STDERR_BYTES,
+            "python3 HDF5 bridge",
+        )
+        .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)?;
+        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(cgs_core::snapshot::SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
+        }
+        Ok((output.stdout, stderr_text))
+    })
+    // Keep the bridge's own message, as before the cache existed.
+    .map_err(|e| match e {
+        cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
+        other => other.to_string(),
+    })?;
     snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 
@@ -1336,10 +1344,10 @@ fn open_simulation_blocking(
         FileFormat::Hdf5 | FileFormat::AmrYt => {
             let (snap, stats) = load_hdf5_via_bridge_generalized(
                 &path,
-                shard_set.display_name.clone(),
+                &shard_set,
                 &filter,
                 bbox,
-                shard_count,
+                state.snap_cache.as_deref(),
             )?;
             let fmt = if shard_set.format == FileFormat::AmrYt {
                 "amr-yt".to_string()

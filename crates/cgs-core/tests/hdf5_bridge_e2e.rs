@@ -179,3 +179,51 @@ fn hdf5_bridge_negative_center_crop_end_to_end() {
     assert_eq!(snap.len(), 4);
     assert_eq!(stats.cells_loaded, 4);
 }
+
+/// Bridge snapshot cache parity: the second open is served from the cache and gives the same
+/// snapshot bytes, meta and stats as the bridge run; touching the source makes it miss again.
+#[test]
+fn hdf5_bridge_snapshot_cache_parity() {
+    use cgs_core::derived_cache::DerivedDiskCache;
+    use cgs_core::io::multifile::load_hdf5_subvolume_cached;
+    let Some(path) = write_fixture("tng", "snapcache") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("cgs_bridge_snapcache_{}", std::process::id()));
+    let cache = DerivedDiskCache::in_dir(&root).with_max_mb(64);
+    let filter = SubvolumeFilter::default();
+    let fresh = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("bridge run");
+    assert_eq!(cache.stats().writes, 1);
+    let hit = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("cache hit");
+    assert_eq!(cache.stats().hits, 1);
+    let uncached = load_hdf5_subvolume(&path, &filter).expect("no cache");
+    for (label, other) in [("hit", &hit), ("uncached", &uncached)] {
+        assert_eq!(
+            fresh.0.to_cgs1_bytes().unwrap(),
+            other.0.to_cgs1_bytes().unwrap(),
+            "{label}: snapshot arrays differ"
+        );
+        assert_eq!(
+            serde_json::to_string(&fresh.0.meta).unwrap(),
+            serde_json::to_string(&other.0.meta).unwrap(),
+            "{label}: meta differs"
+        );
+        let strip = |s: &cgs_core::StreamingLoadStats| {
+            let mut s = s.clone();
+            s.elapsed_ms = 0.0;
+            serde_json::to_string(&s).unwrap()
+        };
+        assert_eq!(strip(&fresh.1), strip(&other.1), "{label}: stats differ");
+    }
+    assert!(fresh.0.meta.cosmology.is_some(), "cosmology must survive the cache");
+
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(f);
+    load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("rerun after touch");
+    assert_eq!(cache.stats().writes, 2, "touched source must not be served from the cache");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&root);
+}
