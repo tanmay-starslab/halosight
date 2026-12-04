@@ -79,6 +79,10 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.equal(rules(CGM).webgpu, 'WebGPU renders integral scalar maps only');
     assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'WebGPU renders integral scalar maps only');
     assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on adaptive LOD bricks first');
+    // The WGSL raymarcher casts perspective rays only (extractWebGpuCameraState reads camera.fov)
+    assert.equal(rules({ ...CGM, mode: 'integral', projection: 'ortho' }).webgpu, 'WebGPU needs the perspective camera');
+    // Bricks are in the loaded disk frame; the WGSL camera does not apply it yet (#1446)
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuFrameRotated: true }).webgpu, 'WebGPU cannot draw the disk frame yet');
   });
 
   it('Brightness Diff needs matching units and the default backdrop', () => {

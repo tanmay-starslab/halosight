@@ -898,6 +898,15 @@ async fn execute_multilevel_volume_request(
         Err(resp) => return *resp,
     };
 
+    let loaded = if field == VolumeField::StarsGri {
+        match crate::star_hsml::ensure(&state, loaded).await {
+            Ok(l) => l,
+            Err(resp) => return *resp,
+        }
+    } else {
+        loaded
+    };
+
     let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
     let half_width_kpc = req
         .half_width_kpc
