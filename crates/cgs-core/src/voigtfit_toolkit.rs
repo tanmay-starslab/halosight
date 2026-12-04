@@ -369,18 +369,12 @@ impl<'de> Deserialize<'de> for VoigtfitToolkitRequest {
         let raw = RawVoigtfitToolkitRequest::deserialize(deserializer)?;
         let mut req = match raw.preset_id.as_deref() {
             Some(id) if VOIGTFIT_PRESET_IDS.contains(&id) => preset_request(id),
-            // `custom` keeps the DLA defaults for any field the caller leaves out.
-            Some("custom") => {
-                let mut base = preset_request("dla_z25");
-                base.preset_id = "custom".to_string();
-                base
-            }
+            // `custom` (and an unknown id, which validation then rejects with a 400) keeps
+            // the DLA defaults for any field the caller leaves out.
             Some(id) => {
-                return Err(serde::de::Error::custom(format!(
-                    "unknown VoigtFit preset_id '{}'; expected one of {}, or custom",
-                    id.chars().take(MAX_PRESET_ID_LEN).collect::<String>(),
-                    VOIGTFIT_PRESET_IDS.join(", ")
-                )))
+                let mut base = preset_request("dla_z25");
+                base.preset_id = id.to_string();
+                base
             }
             None => preset_request("dla_z25"),
         };
@@ -832,6 +826,13 @@ pub fn validate_voigtfit_request(
         return Err(
             "preset_id must be <= 64 ASCII alphanumeric, '_' or '-' characters".to_string(),
         );
+    }
+    if req.preset_id != "custom" && !VOIGTFIT_PRESET_IDS.contains(&req.preset_id.as_str()) {
+        return Err(format!(
+            "unknown VoigtFit preset_id '{}'; expected one of {}, or custom",
+            req.preset_id,
+            VOIGTFIT_PRESET_IDS.join(", ")
+        ));
     }
     if !req.z_sys.is_finite() || !(0.0..=15.0).contains(&req.z_sys) {
         return Err("z_sys must be finite and within [0.0, 15.0]".to_string());
@@ -2822,7 +2823,7 @@ mod tests {
         let mut log_n_map = BTreeMap::new();
         log_n_map.insert("HI".to_string(), 23.15);
         let req = VoigtfitToolkitRequest {
-            preset_id: "outer_margin_dla".to_string(),
+            preset_id: "custom".to_string(),
             z_sys: 2.5,
             resolving_power: 45_000.0,
             snr: 40.0,
@@ -2866,7 +2867,7 @@ mod tests {
         let z_sys = 2.5;
         let v_kms = 5_000.0;
         let req = VoigtfitToolkitRequest {
-            preset_id: "rel_doppler_check".to_string(),
+            preset_id: "custom".to_string(),
             z_sys,
             resolving_power: 45_000.0,
             snr: 40.0,
@@ -3249,10 +3250,9 @@ mod tests {
     fn r1_unknown_presets_ion_keys_and_untied_components_are_rejected() {
         for id in ["cgm_multiphase", "cgm_multiphase_cos", "DLA"] {
             let body = format!(r#"{{"preset_id":"{id}"}}"#);
-            assert!(
-                serde_json::from_str::<VoigtfitToolkitRequest>(&body).is_err(),
-                "{id}"
-            );
+            let req: VoigtfitToolkitRequest = serde_json::from_str(&body).unwrap();
+            let err = validate_voigtfit_request(&req).unwrap_err();
+            assert!(err.contains("unknown VoigtFit preset_id"), "{id}: {err}");
         }
         let custom: VoigtfitToolkitRequest =
             serde_json::from_str(r#"{"preset_id":"custom","snr":20.0}"#).unwrap();
