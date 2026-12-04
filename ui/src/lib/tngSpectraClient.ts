@@ -442,11 +442,11 @@ export const FALLBACK_SALSA_SIMULATIONS: SalsaSimulationSpec[] = [
     active: true,
     box_size_ckpc_h: 35000,
     little_h: 0.6774,
-    spectra_file_count: 282,
+    spectra_file_count: 283,
     integral_file_count: 26,
     sightline_configs: ['n1000d2-fullbox', 'n2000d2-rndfullbox'],
     integral_fields: ['dm', 'frm'],
-    max_redshift: 6.0,
+    max_redshift: 7.0,
   },
   {
     name: 'Eagle100-1',
@@ -498,6 +498,7 @@ export const FALLBACK_SALSA_REDSHIFTS: SalsaEpochSpec[] = [
   { redshift: 4.0, z_tag: '4.0', tng_snapshot: 21 },
   { redshift: 5.0, z_tag: '5.0', tng_snapshot: 17 },
   { redshift: 6.0, z_tag: '6.0', tng_snapshot: 13 },
+  { redshift: 7.0, z_tag: '7.0', tng_snapshot: 11 },
 ];
 
 export const FALLBACK_SALSA_INSTRUMENTS: SalsaInstrumentSpec[] = [
