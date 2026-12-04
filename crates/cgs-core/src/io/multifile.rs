@@ -1466,8 +1466,13 @@ pub fn bridge_snapshot_via_cache(
     let (stdout, stderr) = run(cmd)?;
     let snap = GasSnapshot::read_cgs1(Cursor::new(&stdout[..]), name)?;
     if let Some((c, key)) = &cached {
-        // A source or script that changed while the bridge ran may have produced mixed output.
-        if bridge_cache_key(&argv, shard_set, bridge_script).as_ref() == Some(key) {
+        // An entry over the budget would evict everything else and still stay (LRU keeps the
+        // newest), so it is not stored. A source or script that changed while the bridge ran may
+        // have produced mixed output.
+        let entry_len = (stdout.len() + stderr.len() + 24) as u64;
+        if entry_len <= c.max_bytes()
+            && bridge_cache_key(&argv, shard_set, bridge_script).as_ref() == Some(key)
+        {
             let lens = [stdout.len() as u64, stderr.len() as u64];
             let trailer = [lens[0].to_le_bytes(), lens[1].to_le_bytes()].concat();
             let _ = c.put_parts(key, &[&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC]);
@@ -1937,6 +1942,21 @@ mod tests {
         let stats = cache.stats();
         assert!(stats.total_bytes <= budget, "{stats:?}");
         assert!(stats.evictions >= 3, "{stats:?}");
+
+        // An entry larger than the whole budget is never stored, so the cap holds.
+        let tiny = DerivedDiskCache::in_dir(dir.join("tiny")).with_max_bytes(snap_bytes.len() as u64);
+        let runs = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let mut cmd = Command::new("python3");
+            cmd.arg(&script).arg("--").arg(&src);
+            bridge_snapshot_via_cache(Some(&tiny), cmd, &shard_set, &script, |_| {
+                runs.set(runs.get() + 1);
+                Ok((snap_bytes.clone(), String::new()))
+            })
+            .unwrap();
+        }
+        assert_eq!(runs.get(), 2, "oversize output must not be cached");
+        assert_eq!(tiny.stats().entry_count, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
