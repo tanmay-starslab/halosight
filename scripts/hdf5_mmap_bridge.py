@@ -8,6 +8,8 @@ Supports native astrophysical snapshots & archives from:
   - SIMBA / MUFASA (including 31+ GB 127M-cell snapshots via strided/bbox slab streaming)
   - EAGLE / SWIFT / Gadget-4 / Athena++ / Generic HDF5
   - Native RAMSES `output_XXXXX/` and Enzo `DDxxxx` AMR outputs (leaf cells via yt)
+  - Any other 3D Cartesian output `yt.load` reads (FLASH, Gadget binary, AMReX, Tipsy, ...):
+    grid leaf cells or SPH gas particles via yt
   - NumPy `.npz` and `.npy` archives (`--inspect` fast header-only inspection)
 
 Modes:
@@ -2349,26 +2351,108 @@ def _find_amr_output(path: str) -> Optional[str]:
     return enzo_param(path)
 
 
+def _find_yt_output(path: str) -> Optional[str]:
+    """Path to hand to `yt.load`, or None when the native HDF5/NPZ reader should open it.
+
+    RAMSES/Enzo outputs resolve as in `_find_amr_output`. Everything the native reader cannot
+    read goes to yt: HDF5 files without a `PartType0` group (FLASH, GAMER, Cholla, ytdata, ...),
+    files without an HDF5/NPZ extension (Gadget binary, Tipsy, FLASH `*_chk_*`), and directories
+    with no HDF5 shards (AMReX plotfiles). Mirrors the yt fallback in
+    `resolve_snapshot_shards` (crates/cgs-core/src/io/multifile.rs).
+    """
+    amr = _find_amr_output(path)
+    if amr:
+        return amr
+    if path.lower().endswith((".npz", ".npy")):
+        return None
+    probe = path
+    if os.path.isdir(path):
+        shards, _ = discover_hdf5_shards(path)
+        if not shards:
+            return path
+        probe = shards[0]
+    if not probe.lower().endswith((".hdf5", ".h5")):
+        return probe
+    try:
+        with _open_h5(probe) as f:
+            # A Gadget-family shard can hold no gas (no PartType0) while other shards do; its
+            # Header still carries NumPart_*, so the set stays on the native multi-file reader.
+            header = f.get("Header")
+            native = "PartType0" in f or (
+                header is not None and any(k in header.attrs for k in ("NumPart_Total", "NumPart_ThisFile"))
+            )
+            return None if native else probe
+    except Exception:
+        return None  # let the native reader report the HDF5 error
+
+
+# CGS1 code_type ids (SimFormat in crates/cgs-core/src/snapshot.rs).
+YT_GENERIC_CODE_TYPE = 11
+
+
 def _amr_code_type_from_yt_dataset(ds) -> int:
-    """Map a yt dataset's `dataset_type` to a CGS1 code_type_id (6=RAMSES, 10=Enzo, 5=Athena++)."""
+    """Map a yt dataset's `dataset_type` to a CGS1 code_type_id.
+
+    6=RAMSES, 10=Enzo, 5=Athena++, 11=any other code read through yt.
+    """
     dtype = str(getattr(ds, "dataset_type", "")).lower()
     if dtype.startswith("ramses"):
         return 6
-    if dtype.startswith("enzo"):
+    if dtype.startswith("enzo") and not dtype.startswith("enzo_e"):  # Enzo-E is a separate code
         return 10
-    return 5
+    if dtype.startswith("athena_pp"):
+        return 5
+    return YT_GENERIC_CODE_TYPE
 
 
 def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
-    """Open a native RAMSES or Enzo output with yt and return its leaf cells as CGS1."""
+    """Open any 3D Cartesian output yt reads and return its gas as CGS1.
+
+    Grid and AMR codes give their leaf cells; particle codes give their SPH gas particles.
+    """
     try:
         import yt
     except ImportError as exc:
-        raise RuntimeError("RAMSES/Enzo import requires yt (pip install yt)") from exc
+        raise RuntimeError(
+            f"{path} is not an HDF5 Gadget/AREPO/GIZMO/SWIFT, NPZ, FITS or CGS1 file; "
+            "other simulation formats open through yt (pip install yt)"
+        ) from exc
+    from yt.utilities.exceptions import YTAmbiguousDataType, YTUnidentifiedDataType
+
     yt.set_log_level(40)
-    ds = yt.load(path)
-    code_type = _amr_code_type_from_yt_dataset(ds)
-    return amr_cells_from_yt(ds, code_type, **kwargs)
+    try:
+        ds = yt.load(path)
+    except YTUnidentifiedDataType as exc:
+        raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
+    except YTAmbiguousDataType as exc:
+        raise ValueError(f"yt {yt.__version__} matches {path} to more than one format: {exc}") from exc
+    dtype = str(getattr(ds, "dataset_type", "unknown"))
+    reader = f"yt {yt.__version__} ({dtype})"
+    if int(getattr(ds, "dimensionality", 3)) != 3:
+        raise ValueError(f"{reader} opened {path} as {ds.dimensionality}D data; the 3D view, maps and spectra need 3D")
+    geometry = str(getattr(ds.geometry, "value", ds.geometry))
+    if geometry != "cartesian":
+        raise ValueError(f"{reader} opened {path} with {geometry} geometry; only Cartesian data is supported")
+
+    from yt.geometry.particle_geometry_handler import ParticleIndex
+
+    ptype = None
+    if isinstance(ds.index, ParticleIndex):
+        sph = tuple(getattr(ds, "_sph_ptypes", ()) or ())
+        if not sph:
+            raise ValueError(
+                f"{reader} found no SPH gas particles in {path} (particle types: "
+                f"{', '.join(map(str, ds.particle_types_raw))}); gas needs density and smoothing length"
+            )
+        ptype = sph[0]
+    elif ("gas", "density") not in ds.derived_field_list:
+        on_disk = ", ".join(f"{t}/{n}" for t, n in ds.field_list[:12])
+        raise ValueError(f"{reader} found no gas density in {path} (fields on disk: {on_disk})")
+    meta, arrays, stars, stats = amr_cells_from_yt(
+        ds, _amr_code_type_from_yt_dataset(ds), ptype=ptype, **kwargs
+    )
+    stats["reader"] = reader
+    return meta, arrays, stars, stats
 
 
 def amr_cells_from_yt(
@@ -2378,8 +2462,10 @@ def amr_cells_from_yt(
     bbox: Optional[tuple[float, float, float, float, float, float]] = None,
     center_kpc: Optional[tuple[float, float, float]] = None,
     radius_kpc: Optional[float] = None,
+    ptype: Optional[str] = None,
 ) -> tuple[dict, dict, None, dict]:
-    """Leaf cells of a yt AMR dataset in the same units and conventions as the HDF5 path."""
+    """Leaf cells of a yt grid dataset, or the `ptype` SPH particles of a yt particle dataset,
+    in the same units and conventions as the HDF5 path."""
     import numpy as np
 
     t0 = time.perf_counter()
@@ -2393,6 +2479,7 @@ def amr_cells_from_yt(
 
     # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
     # halo guess; add a density-peak pass if users crop AMR runs without a center.
+    # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
     if radius_kpc is not None and radius_kpc > 0.0:
         region = ds.sphere(ds.arr(center, "kpc"), ds.quan(radius_kpc, "kpc"))
         if bbox is not None:
@@ -2407,7 +2494,8 @@ def amr_cells_from_yt(
 
     # Bounded RAM: count cells from the index, then read each io chunk once and keep only every
     # step-th cell. yt drops a chunk's field data (and derived-field inputs) when the chunk ends.
-    n_raw = sum(int(chunk["index", "ones"].size) for chunk in region.chunks([], "io"))
+    ones = ("index", "ones") if ptype is None else (ptype, "particle_ones")
+    n_raw = sum(int(chunk[ones].size) for chunk in region.chunks([], "io"))
     if n_raw == 0:
         raise ValueError("yt dataset has no gas cells in the requested region")
     step = max(1, -(-n_raw // max_cells)) if max_cells else 1
@@ -2426,17 +2514,32 @@ def amr_cells_from_yt(
         "cell_volume": ("kpc**3", None),
         "mass": ("Msun", None),
     }
-    present = {k for k, (_, d) in specs.items() if d is None or ("gas", k) in ds.derived_field_list}
+    if ptype is None:
+        names = {k: ("gas", k) for k in specs}
+    else:
+        # SPH particles: the kernel support radius replaces the cell volume.
+        specs["cell_volume"] = ("kpc", None)
+        names = {k: (ptype, k) for k in specs}
+        names.update({ax: (ptype, f"particle_position_{ax}") for ax in "xyz"})
+        names.update({f"velocity_{ax}": (ptype, f"particle_velocity_{ax}") for ax in "xyz"})
+        names["mass"] = (ptype, "particle_mass")
+        names["cell_volume"] = (ptype, "smoothing_length")
+    fields = set(ds.derived_field_list)
+    missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
+    if missing:
+        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
+    present = {k for k in specs if names[k] in fields}
+    defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
     parts: dict[str, list] = {k: [] for k in specs}
     seen = 0
     for chunk in region.chunks([], "io"):
-        m = int(chunk["index", "ones"].size)
+        m = int(chunk[ones].size)
         sel = slice((-seen) % step, m, step)  # global stride across chunks
         seen += m
         k_sel = len(range(m)[sel])
         for name, (units, default) in specs.items():
             if name in present:
-                parts[name].append(np.asarray(chunk["gas", name].to(units).d[sel], dtype=np.float64))
+                parts[name].append(np.asarray(chunk[names[name]].to(units).d[sel], dtype=np.float64))
             else:
                 parts[name].append(np.full(k_sel, default, dtype=np.float64))
     cols = {k: np.concatenate(v) if v else np.zeros(0) for k, v in parts.items()}
@@ -2447,9 +2550,12 @@ def amr_cells_from_yt(
     nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
     temp_k = np.clip(cols["temperature"], 10.0, 1e10)
     z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
-    vol_kpc3 = cols["cell_volume"]
-    # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
-    hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+    if ptype is None:
+        vol_kpc3 = cols["cell_volume"]
+        # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
+        hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+    else:
+        hsml_kpc = np.maximum(cols["cell_volume"], 1e-3)  # SmoothingLength, as in the HDF5 path
     masses_msun = cols["mass"]
 
     # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
@@ -2494,7 +2600,20 @@ def amr_cells_from_yt(
         "cropped_by_radius": bool(radius_kpc),
         "strided_by_budget": step > 1,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
+        "unit_warnings": [
+            f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
+            for k, d in defaulted
+        ],
     }
+    if getattr(ds, "cosmological_simulation", False):
+        # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
+        stats.update(
+            comoving=True,
+            hubble=float(ds.hubble_constant),
+            omega_m=float(ds.omega_matter),
+            omega_lambda=float(ds.omega_lambda),
+        )
     return meta, arrays, None, stats
 
 
@@ -2768,7 +2887,7 @@ def main() -> int:
         center_kpc = _parse_center(args.center)
         selected_shards = _parse_shards(args.shards)
         brick_ranges = _parse_brick_ranges(args.brick_ranges)
-        amr_target = _find_amr_output(target)
+        amr_target = _find_yt_output(target)
         if amr_target:
             meta, arrays, stars, stats = load_amr_via_yt(
                 amr_target,
