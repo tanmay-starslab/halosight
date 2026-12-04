@@ -90,6 +90,25 @@ def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:
     assert b"cells_loaded" in proc.stderr
 
 
+def test_bridge_stats_carry_header_cosmology(tmp_path: Path) -> None:
+    # Rust sets SnapshotMeta.cosmology from these keys (CGS1 has no cosmology slot).
+    import json
+
+    path = tmp_path / "tng_cutout.hdf5"
+    fx.write_fixture(str(path), "tng")
+    proc = subprocess.run(
+        [sys.executable, str(BRIDGE), "--emit-stats", "--", str(path)],
+        capture_output=True,
+        check=True,
+    )
+    line = next(ln for ln in proc.stderr.decode().splitlines() if ln.startswith("CGS_STREAM_STATS:"))
+    stats = json.loads(line.split(":", 1)[1])
+    assert stats["comoving"] is True
+    assert stats["hubble"] == fx.HUBBLE
+    assert stats["omega_m"] == 0.3089
+    assert stats["omega_lambda"] == 0.6911
+
+
 def _cli_cells_loaded(path: Path, *opts: str) -> int:
     import json
 

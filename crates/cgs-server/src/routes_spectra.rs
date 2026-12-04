@@ -1737,6 +1737,12 @@ pub struct CompoundRayCastApiResponse {
     pub sample_redshifts: Vec<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spectra: Option<Vec<IonSpectrumWithKinematics>>,
+    /// Same capsule as `/api/ray/cast`, with CLOUDY LUT clamping judged at each sample's `z(s)`.
+    pub provenance: ProvenanceCapsule,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    /// Cosmology used for `z(s)`, `delta_x` and the Hubble flow.
+    pub cosmology: cgs_core::cosmology::FlatLcdmCosmology,
     pub elapsed_ms: f64,
 }
 
@@ -1807,7 +1813,11 @@ pub(crate) async fn compound_ray_cast_handler(
     }
     let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
     let effective_length_kpc =
-        cgs_core::raycast::effective_compound_ray_length_kpc(z0, req.total_length_kpc);
+        cgs_core::raycast::effective_compound_ray_length_kpc(
+            loaded.snapshot.meta.cosmology_or_planck18(),
+            z0,
+            req.total_length_kpc,
+        );
     let effective_wraps = effective_length_kpc / periodic_box_kpc;
     if effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
         return bad(format!(
@@ -1876,6 +1886,20 @@ pub(crate) async fn compound_ray_cast_handler(
         } else {
             None
         };
+        let diag = {
+            let spec_refs: Vec<&IonSpectrum> =
+                spectra.iter().flatten().map(|s| &s.spectrum).collect();
+            let kin_refs: Vec<&SpectrumKinematics> =
+                spectra.iter().flatten().map(|s| &s.kinematics).collect();
+            cgs_core::diagnostics::flag_compound_ray_anomalies(
+                &loaded.snapshot,
+                &compound.ray.samples,
+                &compound.sample_redshifts,
+                &spec_refs,
+                Some(&kin_refs),
+                compound.z_start,
+            )
+        };
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         counters.set_last_raycast_ms(compound.elapsed_ms);
@@ -1914,6 +1938,9 @@ pub(crate) async fn compound_ray_cast_handler(
             samples,
             sample_redshifts,
             spectra,
+            provenance: diag.provenance,
+            anomalies: diag.anomalies,
+            cosmology: compound.cosmology,
             elapsed_ms,
         })
     })

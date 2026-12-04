@@ -558,6 +558,7 @@ pub async fn projections_column_stats_handler(
                 rvir_kpc,
                 depth_kpc,
                 redshift: bundle.redshift,
+                h0_kms_mpc: snap.meta.cosmology_or_planck18().h0_kms_mpc,
                 thresholds,
                 n_radial_bins,
                 r_max_rvir: 0.0,

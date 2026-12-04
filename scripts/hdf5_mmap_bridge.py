@@ -2193,6 +2193,10 @@ def load_parttype0_multifile(
         "strided_by_budget": bool(strided_by_budget),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
+        # Header cosmology for z(s), dX and the Hubble flow on the Rust side (CGS1 has no slot).
+        "hubble": float(h),
+        "omega_m": None if omega_m is None else float(omega_m),
+        "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
     }
     return meta, arrays, stars, stats
