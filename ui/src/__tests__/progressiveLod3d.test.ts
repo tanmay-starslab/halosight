@@ -6,308 +6,283 @@ import {
   LOD_STAGE_INSTANT_PRIOR,
   LOD_STAGE_PREVIEW_64,
   LOD_STAGE_FULL_256,
-  LOD_STAGE_OFFLINE_FALLBACK,
+  LOD_STAGE_PARTIAL,
   generateInstantHaloPrior,
   formatLodStatusDescriptor,
-  createProgressiveLodController,
+  lodProgressState,
+  createLodQueue,
   // @ts-expect-error -- plain JS shared portal module
 } from '../../../portals/shared/js/progressive_lod.js';
 
 const REPO_ROOT = resolve(process.cwd(), '..');
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
-function deferred<T>() {
-  let resolveFn!: (v: T | PromiseLike<T>) => void;
-  let rejectFn!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolveFn = res;
-    rejectFn = rej;
+type Deferred = { promise: Promise<void>; resolve: () => void; reject: (e: unknown) => void };
+function deferred(): Deferred {
+  let res!: () => void;
+  let rej!: (e: unknown) => void;
+  const promise = new Promise<void>((a, b) => {
+    res = a;
+    rej = b;
   });
-  return { promise, resolve: resolveFn, reject: rejectFn };
+  return { promise, resolve: res, reject: rej };
 }
 
-describe('Wave 85A Progressive Multi-Resolution 3D LOD Streaming', () => {
-  test('instant prior renders synchronously before async preview/full-res promises resolve', async () => {
-    const applied: Array<{ stage: string; n: number; hasGas: boolean; hasStars: boolean }> = [];
-    const statuses: Array<{ stage: string; label: string; settled: boolean }> = [];
-    const previewGate = deferred<{ n: number; gas: Uint8Array }>();
-    const fullGate = deferred<{ n: number; gas: Uint8Array }>();
+/* A stand-in for viewer3d's getTex/PEND/TEX: each fetch stays in flight until the test settles it; the pending entry
+   is removed before the queue's own handlers run, exactly like getTex's .finally(PEND.delete). */
+function fakeTextures() {
+  const inflight = new Map<string, Deferred>();
+  const ready = new Set<string>();
+  const calls: string[] = [];
+  const fetch = (key: string, prio: number) => {
+    calls.push(`${key}@${prio}`);
+    const d = deferred();
+    inflight.set(key, d);
+    return d.promise
+      .then(() => {
+        ready.add(key);
+      })
+      .finally(() => {
+        if (inflight.get(key) === d) inflight.delete(key);
+      });
+  };
+  return {
+    calls,
+    fetch,
+    isReady: (k: string) => ready.has(k),
+    isPending: (k: string) => inflight.has(k),
+    finish: (k: string) => inflight.get(k)!.resolve(),
+    fail: (k: string, err: unknown) => inflight.get(k)!.reject(err),
+  };
+}
 
-    const ctrl = createProgressiveLodController({
-      priorN: 32,
-      onApplyVolume: (vol: { n: number; gas?: Uint8Array; stars?: Uint8Array }, meta: { stage: string }) => {
-        applied.push({
-          stage: meta.stage,
-          n: vol.n,
-          hasGas: Boolean(vol.gas && vol.gas.some((v) => v > 0)),
-          hasStars: Boolean(vol.stars && vol.stars.some((v) => v > 0)),
-        });
-      },
-      onStatus: (st: { stage: string; label: string; settled: boolean }) => {
-        statuses.push({ stage: st.stage, label: st.label, settled: st.settled });
-      },
-      fetchPreview64: () => previewGate.promise,
-      fetchFull256: () => fullGate.promise,
-    });
-
-    const loadPromise = ctrl.load({
-      datasetId: 'tng50-488530',
-      snapshotId: 'snap-99',
-      field: 'nH',
-      fieldLabel: 'nH',
-      scale: 'CGM',
-    });
-
-    // Synchronously on Frame 0, BEFORE any network promise resolves:
-    assert.equal(applied.length, 1, 'instant prior must be applied synchronously on Frame 0');
-    assert.equal(applied[0].stage, LOD_STAGE_INSTANT_PRIOR);
-    assert.equal(applied[0].n, 32);
-    assert.equal(applied[0].hasGas, true, 'prior gas cube must contain non-zero halo structure');
-    assert.equal(applied[0].hasStars, true, 'prior star cube must contain non-zero bulge/disk structure');
-    assert.equal(statuses[0].stage, LOD_STAGE_INSTANT_PRIOR);
-    assert.equal(statuses[0].settled, false);
-
-    // Finish promises cleanly
-    previewGate.resolve({ n: 64, gas: new Uint8Array(64 * 64 * 64).fill(42) });
-    fullGate.resolve({ n: 256, gas: new Uint8Array(256 * 256 * 256).fill(88) });
-    const result = await loadPromise;
-    assert.equal(result.stage, LOD_STAGE_FULL_256);
-    ctrl.dispose();
+function makeQueue(par = 1) {
+  const tx = fakeTextures();
+  const timers: Array<{ fn: () => void; ms: number }> = [];
+  const failures: string[] = [];
+  const q = createLodQueue({
+    par,
+    isReady: tx.isReady,
+    isPending: tx.isPending,
+    fetch: tx.fetch,
+    onFailed: (key: string) => failures.push(key),
+    setTimer: (fn: () => void, ms: number) => timers.push({ fn, ms }),
   });
+  return { q, tx, timers, failures };
+}
 
-  test('seamless upgrade prior -> 64^3 preview -> 256^3 full preserves camera, orbit, TF, and overlays', async () => {
-    const viewState = {
-      cameraPos: [125.4, -42.8, 210.0],
-      controlsTarget: [3.5, -1.2, 0.8],
-      zoom: 1.45,
-      autoOrbit: true,
-      transferFunction: { lo: -5.2, hi: -1.1, opacity: 0.78, cmap: 'magma' },
-      overlays: { stars: true, dust: true, guides: true, sightlines: 'selected' },
-    };
-    const snapshotBefore = structuredClone(viewState);
+const isCancelled = (e: unknown) => (e as { cancelled?: boolean }).cancelled === true;
+const cancelled = () => Object.assign(new Error('fetch cancelled'), { cancelled: true });
 
-    const previewGate = deferred<{ n: number; gas: Uint8Array }>();
-    const fullGate = deferred<{ n: number; gas: Uint8Array }>();
-    const stageHistory: string[] = [];
-    const preserveFlags: boolean[] = [];
-    const activeTexture = { resolution: 0, voxels: null as Uint8Array | null };
-
-    const ctrl = createProgressiveLodController({
-      priorN: 32,
-      onApplyVolume: (
-        vol: { n: number; gas: Uint8Array },
-        meta: { stage: string; preserveViewState: boolean },
-      ) => {
-        stageHistory.push(meta.stage);
-        preserveFlags.push(meta.preserveViewState);
-        // Simulate in-place WebGL2 3D texture hot-swap without touching viewState
-        activeTexture.resolution = vol.n;
-        activeTexture.voxels = vol.gas;
-      },
-      fetchPreview64: () => previewGate.promise,
-      fetchFull256: () => fullGate.promise,
-    });
-
-    const done = ctrl.load({ datasetId: 'tng50-488530', snapshotId: 'snap-99', field: 'T', scale: 'CGM' });
-    assert.equal(activeTexture.resolution, 32);
-
-    previewGate.resolve({ n: 64, gas: new Uint8Array(64 * 64 * 64).fill(99) });
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(activeTexture.resolution, 64);
-    assert.equal(ctrl.getState().stage, LOD_STAGE_PREVIEW_64);
-
-    fullGate.resolve({ n: 256, gas: new Uint8Array(256 * 256 * 256).fill(180) });
-    const res = await done;
-
-    assert.equal(res.stage, LOD_STAGE_FULL_256);
-    assert.equal(activeTexture.resolution, 256);
-    assert.deepEqual(stageHistory, [
-      LOD_STAGE_INSTANT_PRIOR,
-      LOD_STAGE_PREVIEW_64,
-      LOD_STAGE_FULL_256,
-    ]);
-    assert.deepEqual(preserveFlags, [true, true, true]);
-    assert.deepEqual(viewState, snapshotBefore, 'progressive upgrades must never mutate camera, orbit, TF, or overlays');
-    assert.equal(ctrl.getState().settled, true);
-    ctrl.dispose();
-  });
-
-  test('stale fetch cancellation on snapshot switch prevents out-of-order clobbering', async () => {
-    const signals = new Map<string, AbortSignal>();
-    const fullGates = new Map<string, ReturnType<typeof deferred<{ n: number; gas: Uint8Array; tag: string }>>>();
-    let activeTag = '';
-    const appliedLog: Array<{ snapshotId: string; stage: string; tag?: string }> = [];
-
-    const ctrl = createProgressiveLodController({
-      priorN: 32,
-      onApplyVolume: (
-        vol: { tag?: string },
-        meta: { stage: string; request: { snapshotId: string } },
-      ) => {
-        activeTag = vol.tag ?? `${meta.request.snapshotId}:prior`;
-        appliedLog.push({ snapshotId: meta.request.snapshotId, stage: meta.stage, tag: vol.tag });
-      },
-      fetchFull256: (req: { snapshotId: string }, { signal }: { signal: AbortSignal }) => {
-        signals.set(req.snapshotId, signal);
-        const d = deferred<{ n: number; gas: Uint8Array; tag: string }>();
-        fullGates.set(req.snapshotId, d);
-        return d.promise;
-      },
-    });
-
-    // Start snapshot A
-    const loadA = ctrl.load({ datasetId: 'tng50', snapshotId: 'snap-A', field: 'nH' });
-    assert.equal(signals.get('snap-A')?.aborted, false);
-
-    // Switch mid-download to snapshot B
-    const loadB = ctrl.load({ datasetId: 'tng50', snapshotId: 'snap-B', field: 'OVI' });
-    assert.equal(signals.get('snap-A')?.aborted, true, 'switching snapshots must abort previous AbortController');
-    assert.equal(signals.get('snap-B')?.aborted, false);
-
-    // Snapshot B resolves first
-    fullGates.get('snap-B')!.resolve({ n: 256, gas: new Uint8Array(16).fill(200), tag: 'snap-B:full256' });
-    const resB = await loadB;
-    assert.equal(resB.cancelled, false);
-    assert.equal(resB.stage, LOD_STAGE_FULL_256);
-    assert.equal(activeTag, 'snap-B:full256');
-
-    // Now stale snapshot A resolves LATE (out-of-order) — must be completely ignored!
-    fullGates.get('snap-A')!.resolve({ n: 256, gas: new Uint8Array(16).fill(11), tag: 'snap-A:full256' });
-    const resA = await loadA;
-    assert.equal(resA.cancelled, true, 'stale snapshot A promise must settle as cancelled');
-    assert.equal(activeTag, 'snap-B:full256', 'stale snapshot A response must NEVER overwrite snapshot B');
-    assert.equal(
-      appliedLog.some((e) => e.tag === 'snap-A:full256'),
-      false,
-      'stale snapshot A full-res payload must never reach onApplyVolume',
-    );
-    ctrl.dispose();
-  });
-
-  test('graceful offline fallback keeps coarse preview active when remote archive is unreachable', async () => {
-    const appliedStages: string[] = [];
-    const statusLog: Array<{ stage: string; label: string; offline: boolean; settled: boolean; tooltip: string }> = [];
-
-    const ctrl = createProgressiveLodController({
-      priorN: 32,
-      onApplyVolume: (_vol: unknown, meta: { stage: string }) => {
-        appliedStages.push(meta.stage);
-      },
-      onStatus: (st: { stage: string; label: string; offline: boolean; settled: boolean; tooltip: string }) => {
-        statusLog.push({
-          stage: st.stage,
-          label: st.label,
-          offline: st.offline,
-          settled: st.settled,
-          tooltip: st.tooltip,
-        });
-      },
-      fetchPreview64: async () => {
-        throw new TypeError('Failed to fetch preview');
-      },
-      fetchFull256: async () => {
-        throw new TypeError('Failed to fetch Hugging Face archive');
-      },
-    });
-
-    const result = await ctrl.load({ datasetId: 'tng50-488530', snapshotId: 'snap-99', field: 'nH' });
-    assert.equal(result.cancelled, false);
-    assert.equal(result.offline, true);
-    assert.equal(result.stage, LOD_STAGE_OFFLINE_FALLBACK);
-    assert.deepEqual(appliedStages, [LOD_STAGE_INSTANT_PRIOR], 'coarse prior stays rendered on screen');
-
-    const finalStatus = statusLog[statusLog.length - 1];
-    assert.equal(finalStatus.stage, LOD_STAGE_OFFLINE_FALLBACK);
-    assert.equal(finalStatus.label, 'Offline Preview');
-    assert.equal(finalStatus.offline, true);
-    assert.equal(finalStatus.settled, true);
-    assert.ok(finalStatus.tooltip.toLowerCase().includes('unreachable'));
-    ctrl.dispose();
-  });
-
-  test('instant halo prior generator is fast and field-aware across CGM, ICM, and IGM', () => {
-    const priorGas = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'CGM', datasetId: '488530' });
-    const priorTemp = generateInstantHaloPrior({ n: 32, field: 'T', scale: 'CGM', datasetId: '488530' });
-    const priorIgm = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'IGM', datasetId: 'cosmo-1' });
-
-    assert.equal(priorGas.gas.length, 32 * 32 * 32);
-    assert.equal(priorGas.stars.length, 32 * 32 * 32 * 4);
-    assert.ok(priorGas.generatedMs < 250, `expected fast prior generation, got ${priorGas.generatedMs} ms`);
-
-    // Ensure field/scale specialization produces distinct spatial distributions
-    let diffTemp = 0;
-    let diffIgm = 0;
-    for (let i = 0; i < priorGas.gas.length; i += 17) {
-      if (priorGas.gas[i] !== priorTemp.gas[i]) diffTemp++;
-      if (priorGas.gas[i] !== priorIgm.gas[i]) diffIgm++;
+describe('progressive LOD: placeholder generator', () => {
+  test('is field and scale aware and returns the requested grid', () => {
+    const gas = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'CGM', datasetId: 'a' });
+    const temp = generateInstantHaloPrior({ n: 32, field: 'T', scale: 'CGM', datasetId: 'a' });
+    const igm = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'IGM', datasetId: 'b' });
+    assert.equal(gas.gas.length, 32 ** 3);
+    assert.equal(gas.stars.length, 32 ** 3 * 4);
+    let dT = 0;
+    let dI = 0;
+    for (let i = 0; i < gas.gas.length; i += 17) {
+      if (gas.gas[i] !== temp.gas[i]) dT++;
+      if (gas.gas[i] !== igm.gas[i]) dI++;
     }
-    assert.ok(diffTemp > 20, 'temperature prior should differ spatially from nH prior');
-    assert.ok(diffIgm > 20, 'IGM filament prior should differ spatially from CGM halo prior');
+    assert.ok(dT > 20 && dI > 20);
   });
 
-  test('LOD status descriptors and 3D HUD markup obey Calm Graphite UI invariants', () => {
-    for (const stage of [
-      LOD_STAGE_INSTANT_PRIOR,
-      LOD_STAGE_PREVIEW_64,
-      LOD_STAGE_FULL_256,
-      LOD_STAGE_OFFLINE_FALLBACK,
-    ]) {
-      const desc = formatLodStatusDescriptor(stage, { resolution: 256, progress: 0.6 });
-      assert.equal(desc.label.includes('\u00b7'), false, 'no middle dot in LOD label');
-      assert.equal(desc.label.includes('\u2022'), false, 'no bullet in LOD label');
-      assert.equal(desc.tooltip.includes('\u00b7'), false, 'no middle dot in LOD tooltip');
-      assert.equal(desc.tooltip.includes('\u2022'), false, 'no bullet in LOD tooltip');
+  test('the sources state the measured cost, not "<1 ms"', () => {
+    for (const f of ['portals/shared/js/progressive_lod.js', 'portals/cgm/js/viewer3d.js']) {
+      assert.ok(!readFileSync(resolve(REPO_ROOT, f), 'utf8').includes('<1 ms'), f);
     }
+  });
+});
 
-    const viewer3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
-    const viewportSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'), 'utf8');
-    const vizloadSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/vizload.js'), 'utf8');
-
-    assert.ok(viewer3dSrc.includes('id="v3-lod-hud"'), 'viewer3d.js must include #v3-lod-hud indicator');
-    assert.ok(viewer3dSrc.includes('data-tooltip="Progressive 3D volume resolution status"'));
-    assert.ok(!viewer3dSrc.includes('id="v3-lod-hud" title='), 'must not use raw title= on LOD HUD');
-    assert.ok(viewer3dSrc.includes('activeFieldAbort'), 'viewer3d.js must track AbortController for stale fetches');
-    assert.ok(viewer3dSrc.includes('hasPriorBound()'), 'viewer3d.js must disable exact texelFetch while 32^3 prior is bound');
-    assert.ok(viewer3dSrc.includes('!isSoftGL && !priorBound'), 'uExact must be 0 when priorBound is true');
-    assert.ok(viewer3dSrc.includes('proj: {kind: "column"'), 'offline fallback manifest must supply proj metadata for nH');
-    assert.ok(viewer3dSrc.includes('vol_window: [-5.5, -1.5]'), 'offline fallback manifest must supply vol_window metadata');
-    assert.ok(viewer3dSrc.includes('if (U[sl]?.value === prev.tex) U[sl].value = it.tex'), 'setTexReplacePrior must rebind slots before disposing prior texture');
-    assert.ok(vizloadSrc.includes('opts.signal'), 'vizload.js must forward AbortSignal');
-    assert.ok(viewportSrc.includes("msg.type === 'cgs:lod-stage'"), 'Viewport3D.ts must handle cgs:lod-stage');
-    assert.ok(viewportSrc.includes('cgs-lod-hud'), 'Viewport3D.ts must render Calm Graphite LOD HUD');
+describe('progressive LOD: HUD text comes from the bound level', () => {
+  test('a real 256^3 L0 with L1 loading is never called a 64^3 preview', () => {
+    const d = formatLodStatusDescriptor(LOD_STAGE_PREVIEW_64, { level: 'L0', resolution: 256, progress: 0.4, pending: ['L1', 'S1'] });
+    assert.ok(!/64³/.test(d.tooltip + d.detail + d.label));
+    assert.equal(d.tooltip, 'Showing L0 256³, loading L1, S1');
+    assert.equal(d.label, 'Refining 40%');
+    assert.equal(d.settled, false);
   });
 
-  test('per-stage timeout AbortError falls through to Stage 2 and offline fallback without freezing LOD', async () => {
-    const stages: string[] = [];
-    const applied: string[] = [];
-    let fullCalls = 0;
+  test('full and partial states name the finest bound level and the failed levels', () => {
+    const full = formatLodStatusDescriptor(LOD_STAGE_FULL_256, { level: 'L2', resolution: 256 });
+    assert.equal(full.label, 'L2 256³');
+    assert.ok(!/Streaming complete/.test(full.tooltip));
+    const part = formatLodStatusDescriptor(LOD_STAGE_PARTIAL, { level: 'L0', resolution: 256, failed: ['L1'] });
+    assert.equal(part.label, 'Partial');
+    assert.equal(part.tooltip, 'L1 failed to load; showing L0 256³');
+    assert.equal(part.settled, true);
+  });
 
-    const controller = createProgressiveLodController({
-      fetchPreview64: async () => {
-        const err = new Error('Stage 1 timeout');
-        err.name = 'AbortError';
-        throw err;
-      },
-      fetchFull256: async () => {
-        fullCalls += 1;
-        const err = new Error('Stage 2 timeout');
-        err.name = 'AbortError';
-        throw err;
-      },
-      onApplyVolume: (_vol: unknown, meta: { stage: string }) => {
-        applied.push(meta.stage);
-      },
-      onStatus: (ev: { stage: string }) => {
-        stages.push(ev.stage);
-      },
-    });
+  test('the placeholder stage says it is not simulation data and claims no grid size', () => {
+    const d = formatLodStatusDescriptor(LOD_STAGE_INSTANT_PRIOR, { progress: 0.3 });
+    assert.match(d.tooltip, /not simulation data/);
+    assert.equal(d.resolution, 0);
+    assert.equal(d.label, 'Loading 30%');
+  });
 
-    const res = await controller.load({ datasetId: '488530', field: 'nH', fieldLabel: 'nH', scale: 'CGM' });
-    assert.equal(fullCalls, 1, 'Stage 1 timeout AbortError must still attempt fetchFull256');
-    assert.equal(res.cancelled, false, 'Internal stage timeout must not be treated as controller cancellation');
-    assert.equal(res.offline, true, 'Stage 2 timeout AbortError must settle into offline fallback');
-    assert.equal(res.stage, LOD_STAGE_OFFLINE_FALLBACK);
-    assert.ok(applied.includes(LOD_STAGE_INSTANT_PRIOR));
-    assert.equal(stages[stages.length - 1], LOD_STAGE_OFFLINE_FALLBACK);
+  test('no middle dots or bullets in any stage', () => {
+    for (const st of [LOD_STAGE_INSTANT_PRIOR, LOD_STAGE_PREVIEW_64, LOD_STAGE_FULL_256, LOD_STAGE_PARTIAL]) {
+      const d = formatLodStatusDescriptor(st, { level: 'L1', resolution: 256, progress: 0.6, pending: ['L2'], failed: ['L2'] });
+      for (const s of [d.label, d.detail, d.tooltip]) assert.ok(![0xb7, 0x2022].some((c) => s.includes(String.fromCharCode(c))), `${st}: ${s}`);
+    }
+  });
+});
+
+describe('progressive LOD: lodProgressState', () => {
+  const it = (level: string, real: boolean, extra: Partial<{ failed: boolean; own: boolean; n: number }> = {}) => ({
+    level,
+    n: 256,
+    real,
+    failed: false,
+    own: true,
+    ...extra,
+  });
+
+  test('nothing real yet: placeholder stage; stars alone do not count as the field', () => {
+    assert.equal(lodProgressState([it('L0', false)], 0.2).stage, LOD_STAGE_INSTANT_PRIOR);
+    assert.equal(lodProgressState([it('L0', false), it('S0', true, { own: false })], 0.2).stage, LOD_STAGE_INSTANT_PRIOR);
+  });
+
+  test('L0 bound, L1 loading: refining at the real size of L0', () => {
+    const s = lodProgressState([it('L0', true), it('L1', false)], 0.5);
+    assert.equal(s.stage, LOD_STAGE_PREVIEW_64);
+    assert.deepEqual([s.opts.level, s.opts.resolution, s.opts.pending], ['L0', 256, ['L1']]);
+  });
+
+  test('a failed level gives a partial state, never the complete state', () => {
+    const s = lodProgressState([it('L0', true), it('L1', false, { failed: true }), it('S0', true, { own: false })]);
+    assert.equal(s.stage, LOD_STAGE_PARTIAL);
+    assert.deepEqual(s.opts.failed, ['L1']);
+  });
+
+  test('all levels bound: complete, reporting the finest level whatever the plan order', () => {
+    const s = lodProgressState([it('L2', true, { n: 128 }), it('L0', true), it('L1', true)]);
+    assert.equal(s.stage, LOD_STAGE_FULL_256);
+    assert.deepEqual([s.opts.level, s.opts.resolution], ['L2', 128]);
+  });
+
+  test('nothing bound and nothing loading: null, so the caller reports the error', () => {
+    assert.equal(lodProgressState([it('L0', false, { failed: true })]), null);
+  });
+});
+
+describe('progressive LOD: viewer3d download queue (createLodQueue)', () => {
+  test('first-frame keys start at once with priority 0 even past par; background keys wait for a free slot', async () => {
+    const { q, tx } = makeQueue(1);
+    q.setPlan(['gas|T|L0', 'gas|nH|L0', 'gas|T|L1'], ['gas|T|L0', 'gas|nH|L0']);
+    assert.deepEqual(tx.calls, ['gas|T|L0@0', 'gas|nH|L0@0']);
+    tx.finish('gas|T|L0');
+    await tick();
+    assert.deepEqual(tx.calls, ['gas|T|L0@0', 'gas|nH|L0@0']);
+    tx.finish('gas|nH|L0');
+    await tick();
+    assert.deepEqual(tx.calls, ['gas|T|L0@0', 'gas|nH|L0@0', 'gas|T|L1@1']);
+  });
+
+  test('a field swap during an in-flight fetch cancels the old waiter and never restarts the old key', async () => {
+    const { q, tx } = makeQueue(3);
+    q.setPlan(['gas|nH|L0'], ['gas|nH|L0']);
+    const waitA = q.wait('gas|nH|L0');
+    q.setPlan(['gas|T|L0'], ['gas|T|L0']);
+    await assert.rejects(waitA, isCancelled);
+    tx.finish('gas|nH|L0'); // the old fetch lands late
+    await tick();
+    assert.deepEqual(tx.calls, ['gas|nH|L0@0', 'gas|T|L0@0']);
+    const waitB = q.wait('gas|T|L0');
+    tx.finish('gas|T|L0');
+    await waitB;
+  });
+
+  test('rapid re-plans start only the final plan and never fetch a pending key twice', async () => {
+    const { q, tx } = makeQueue(1);
+    for (const L of ['L0', 'L1', 'L2', 'L1', 'L0']) q.setPlan([`gas|nH|${L}`], [`gas|nH|${L}`]);
+    q.setPlan(['gas|nH|L0', 'gas|nH|L1'], ['gas|nH|L0']);
+    const started = tx.calls.map((c) => c.split('@')[0]);
+    assert.equal(new Set(started).size, started.length, `duplicate fetch: ${tx.calls}`);
+    assert.deepEqual(started, ['gas|nH|L0', 'gas|nH|L1', 'gas|nH|L2']);
+    tx.finish('gas|nH|L2');
+    await tick();
+    assert.equal(tx.calls.length, 3, 'a key the newer plan dropped is not refetched');
+  });
+
+  test('an aborted fetch is not a failure and is not retried', async () => {
+    const { q, tx, timers, failures } = makeQueue(3);
+    q.setPlan(['gas|nH|L0', 'gas|nH|L1'], ['gas|nH|L0']);
+    tx.fail('gas|nH|L1', cancelled());
+    await tick();
+    assert.equal(q.failed.size, 0);
+    assert.deepEqual(failures, []);
+    assert.equal(timers.length, 0);
+  });
+
+  test('A -> B -> A while the aborted A fetch is still in flight: no duplicate, then A is fetched again and resolves', async () => {
+    const { q, tx } = makeQueue(3);
+    const A = 'gas|nH|L0';
+    const B = 'gas|T|L0';
+    q.setPlan([A], [A]);
+    q.setPlan([B], [B]);
+    q.setPlan([A], [A]); // back to A before its aborted fetch has rejected
+    assert.deepEqual(tx.calls, [`${A}@0`, `${B}@0`], 'the still-pending A fetch is not started twice');
+    const firstWait = q.wait(A);
+    tx.fail(A, cancelled()); // the old signal was aborted by the B switch
+    await assert.rejects(firstWait, isCancelled);
+    await tick();
+    assert.deepEqual(tx.calls, [`${A}@0`, `${B}@0`, `${A}@0`], 'A is fetched again with the current signal');
+    const secondWait = q.wait(A); // viewer3d's ensure() loop waits again after a cancelled wait
+    tx.finish(A);
+    await secondWait;
+  });
+
+  test('a failed background level is retried twice with growing delay; a first-frame level is not', async () => {
+    const { q, tx, timers, failures } = makeQueue(3);
+    q.setPlan(['gas|nH|L0', 'gas|nH|L1'], ['gas|nH|L0']);
+    const w0 = q.wait('gas|nH|L0');
+    tx.fail('gas|nH|L0', new Error('HTTP 404'));
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await assert.rejects(w0, /404/);
+    await tick();
+    assert.deepEqual(failures.sort(), ['gas|nH|L0', 'gas|nH|L1']);
+    assert.deepEqual(timers.map((t) => t.ms), [3000]);
+    timers.shift()!.fn();
+    assert.equal(tx.calls.filter((c) => c.startsWith('gas|nH|L1')).length, 2);
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await tick();
+    assert.deepEqual(timers.map((t) => t.ms), [6000]);
+    timers.shift()!.fn();
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await tick();
+    assert.equal(timers.length, 0, 'no third retry');
+    assert.equal(tx.calls.filter((c) => c.startsWith('gas|nH|L0')).length, 1);
+  });
+});
+
+describe('progressive LOD: viewer3d wiring', () => {
+  const src = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
+
+  test('no synthetic manifest: a missing manifest is reported as missing 3D data', () => {
+    assert.ok(!src.includes('offline_prior'));
+    assert.ok(!src.includes('offlinePriorOnly'));
+    assert.ok(!src.includes('HaloSight Offline Preview'));
+    assert.ok(src.includes('3D data not available'));
+  });
+
+  test('the placeholder is dropped on success and unbound on failure, never shown as the field', () => {
+    assert.ok((src.match(/dropPriors\(\)/g) || []).length >= 2);
+    assert.ok(!src.includes('Showing coarse preview'));
+  });
+
+  test('the queue and HUD state come from the tested helpers', () => {
+    assert.ok(src.includes('createLodQueue({'));
+    assert.ok(src.includes('lodProgressState('));
+    assert.ok(!/nCube < 128 \? nCube : 64/.test(src));
+  });
+
+  test('the HUD is not a live region and keeps the single data-tooltip system', () => {
+    const hud = src.match(/<div class="v3d-lod-hud"[^>]*>/)![0];
+    assert.ok(!hud.includes('aria-live') && !hud.includes('role="status"'));
+    assert.ok(hud.includes('data-tooltip=') && !hud.includes(' title='));
   });
 });

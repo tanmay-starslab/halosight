@@ -125,7 +125,7 @@ function ensureLodHudStyles(): void {
 .cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
   background: #4ade80;
 }
-.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+.cgs-lod-hud[data-stage="partial"] .cgs-lod-hud-dot {
   background: #94a3b8;
 }
 .cgs-lod-hud-bar {
