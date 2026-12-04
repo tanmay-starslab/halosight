@@ -103,7 +103,7 @@ def test_max_cells_takes_a_true_stride_on_contiguous_datasets(br, tmp_path: Path
 
 
 def test_max_cells_near_budget_is_still_uniform(br, tmp_path: Path) -> None:
-    n, budget = 30_000, 20_000  # step 1 while reading, then a stride of 2 after the loop
+    n, budget = 30_000, 20_000  # ceil step 2 at read time (floor would read all 30k, then cut)
     path = tmp_path / "sorted.hdf5"
     _write(path, _line(n), 1.0e6)
     _meta, arrays, _s, stats = br.load_parttype0_multifile(str(path), max_cells=budget)

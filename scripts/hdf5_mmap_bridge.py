@@ -1021,15 +1021,17 @@ def _plan_shard_slices(
     phase: int = 0,
 ) -> list[tuple[int, int, int]]:
     """
-    Plan memory-safe read slices `(start, end, local_stride)` for a shard; callers read
-    `dset[start:end:local_stride]` (an HDF5 hyperslab, so only the selected rows are copied).
+    Plan memory-safe read slices `(start, end, local_stride)` for a shard; callers read the
+    contiguous slab `dset[start:end]` and stride it in memory (`[::local_stride]`), which on
+    Lustre is ~3x faster than an HDF5 strided hyperslab of the same rows.
     - When explicit `.cgs-idx` brick `ranges` are provided, only those intervals are chunked.
     - When `step > 16` on a chunked (usually gzip) dataset, sample up to 8 evenly spaced
       contiguous blocks so only a handful of chunks are decompressed. This is block sampling,
       not a stride: rows are usually space-ordered, so coverage is patchy (`sampling="blocks"`).
     - Otherwise (always for contiguous datasets) take a true stride over the whole shard, in
-      windows of `chunk_rows` output rows, starting at local row `phase` so that one stride
-      runs across all shards (pass `(-rows_before_this_shard) % step`).
+      slabs of about `chunk_rows` rows (a multiple of `step`, so the stride is unbroken),
+      starting at local row `phase` so that one stride runs across all shards
+      (pass `(-rows_before_this_shard) % step`).
     """
     if n_sh <= 0:
         return []
@@ -1056,7 +1058,8 @@ def _plan_shard_slices(
             if s1 > s0:
                 out.append((s0, s1, 1))
         return out
-    window = chunk_rows * max(1, step)
+    step = max(1, step)
+    window = -(-chunk_rows // step) * step
     return [(s0, min(n_sh, s0 + window), step) for s0 in range(phase % max(1, step), n_sh, window)]
 
 
@@ -1209,7 +1212,7 @@ def _load_stars_multifile(
                 has_explicit_hsml = True
 
             for s0, s1, local_stride in plan:
-                c_raw = np.asarray(pt4["Coordinates"][s0:s1:local_stride], dtype=np.float64)
+                c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)[::local_stride]
                 c_raw = c_raw * coord_scale
                 if c_raw.shape[0] == 0:
                     continue
@@ -1229,7 +1232,7 @@ def _load_stars_multifile(
 
                 sft_full = None
                 if sft_key is not None:
-                    sft_full = np.asarray(pt4[sft_key][s0:s1:local_stride], dtype=np.float64)
+                    sft_full = np.asarray(pt4[sft_key][s0:s1], dtype=np.float64)[::local_stride]
                     mask &= sft_full > 0.0
                     if not np.any(mask):
                         continue
@@ -1240,7 +1243,7 @@ def _load_stars_multifile(
                 def read_star_field(key: Optional[str]):
                     if key is None:
                         return None
-                    arr = np.asarray(pt4[key][s0:s1:local_stride], dtype=np.float64)
+                    arr = np.asarray(pt4[key][s0:s1], dtype=np.float64)[::local_stride]
                     return arr[mask]
 
                 hsml_raw = read_star_field(hsml_key)
@@ -1734,7 +1737,7 @@ def load_parttype0_multifile(
                 local_sfr_scale = 1.0
 
             for s0, s1, local_stride in plan:
-                c_raw = np.asarray(pt0["Coordinates"][s0:s1:local_stride], dtype=np.float64)
+                c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[::local_stride]
                 if c_raw.shape[0] == 0:
                     continue
                 raw_cells_scanned += int(c_raw.shape[0])
@@ -1796,7 +1799,7 @@ def load_parttype0_multifile(
                 def read_dset(dset):
                     if dset is None:
                         return None
-                    arr = np.asarray(dset[field_s0:field_s1:local_stride], dtype=np.float64)
+                    arr = np.asarray(dset[field_s0:field_s1], dtype=np.float64)[::local_stride]
                     if sub_mask is not None:
                         return arr[sub_mask]
                     if dynamic_stride > 1:
