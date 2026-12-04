@@ -1712,7 +1712,7 @@ void main() {
     if (vel) U.uVelV.value = VELI.V;
     if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
     sWin.forEach((S, i) => { const c = manifest.stars?.cubes?.[S]; if (c) U["uStarRange" + i].value.set(c.vmin, c.vmax); });
-    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (!skipRender) render(); if (typeof hzSoon === "function") hzSoon();
+    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (typeof hzSoon === "function") hzSoon(); if (!skipRender) render();
   }
   function stepFades(now) {
     let active = false;
@@ -2469,7 +2469,14 @@ void main() {
     })();
     return HZ.init;
   }
-  function hzSoon() { if (!HZ) return; clearTimeout(HZ.timer); HZ.timer = setTimeout(() => { if (!disposed) hzInitOnce().then(hzPlan); }, 250); }
+  /* the bound detail was built for another field or mode: drop it before the next frame instead of after the 250 ms
+     debounce, so it is never decoded with the new field's range or mixed into emission */
+  function hzDropStale() {
+    if (!HZ.cur || (HZ.on && HZ.cur.field === species && mode !== "emission" && !isVel(species) && docked !== "thumb")) return;
+    cancelAnimationFrame(HZ.raf); HZ.abort?.abort(); HZ.abort = null; HZ.want = ""; HZ.cur = null; HZ.state = "";
+    U.uDetHave.value = 0; U.uDet.value = RM.empty1; HZ.tex?.dispose(); HZ.tex = null;
+  }
+  function hzSoon() { if (!HZ) return; hzDropStale(); clearTimeout(HZ.timer); HZ.timer = setTimeout(() => { if (!disposed) hzInitOnce().then(hzPlan); }, 250); }
   function hzFade(to, done) {
     cancelAnimationFrame(HZ.raf); const from = U.uDetHave.value, t0 = performance.now();
     const step = now => { const f = reduced() ? 1 : Math.min(1, (now - t0) / 300); U.uDetHave.value = from + (to - from) * f; render();
