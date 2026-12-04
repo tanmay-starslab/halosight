@@ -37,11 +37,15 @@ pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|m| {
-            m.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case(MIME)
+            let mut parts = m.split(';');
+            parts.next().unwrap_or("").trim().eq_ignore_ascii_case(MIME)
+                // RFC 9110 §12.4.2: `q=0` means "not acceptable".
+                && !parts.any(|p| {
+                    p.split_once('=').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("q")
+                            && v.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
+                    })
+                })
         })
 }
 
@@ -260,6 +264,11 @@ pub(crate) mod tests {
             HeaderValue::from_static("Application/X-CGS-Bin;q=1, application/json;q=0.5"),
         );
         assert!(wants_binary(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/x-cgs-bin; q=0, application/json"),
+        );
+        assert!(!wants_binary(&h));
     }
 
     /// JSON text writes an f32 as its shortest f32 decimal, which parses to a different double
