@@ -6,7 +6,7 @@ A concise guide to deploying **HaloSight (`cgs-server`)** in containers, on Slur
 
 ## 1. Docker (Workstation or Cloud Server)
 
-HaloSight ships a 3-stage [`Dockerfile`](../Dockerfile) (`node:20-bookworm-slim` UI build + `rust:1-bookworm` release binary + non-root `debian:bookworm-slim` runtime with `/api/health` `HEALTHCHECK`).
+HaloSight ships a 3-stage [`Dockerfile`](../Dockerfile) (`node:22-bookworm-slim` UI build + `rust:1-bookworm` release binary + non-root `debian:bookworm-slim` runtime with `/api/health` `HEALTHCHECK`).
 
 ```bash
 # Build the production image from the repository root
