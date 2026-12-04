@@ -91,7 +91,7 @@ impl NativeCell {
 
 /// Decode a run of packed records (`bytes.len()` must be a multiple of 56).
 pub fn decode_records(bytes: &[u8]) -> Result<Vec<NativeCell>, String> {
-    if bytes.len() % RECORD_BYTES != 0 {
+    if !bytes.len().is_multiple_of(RECORD_BYTES) {
         return Err(format!(
             "{} bytes is not a whole number of 56-byte records",
             bytes.len()
@@ -99,12 +99,17 @@ pub fn decode_records(bytes: &[u8]) -> Result<Vec<NativeCell>, String> {
     }
     let f32_at = |r: &[u8], i: usize| f32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
     Ok(bytes
-        .chunks_exact(RECORD_BYTES)
-        .map(|r| NativeCell {
-            pos: [f32_at(r, 0), f32_at(r, 4), f32_at(r, 8)],
-            h: f32_at(r, 12),
-            m: f32_at(r, 16),
-            q: std::array::from_fn(|k| u16::from_le_bytes([r[20 + 2 * k], r[21 + 2 * k]])),
+        .as_chunks::<RECORD_BYTES>()
+        .0
+        .iter()
+        .map(|r| {
+            let r: &[u8] = r;
+            NativeCell {
+                pos: [f32_at(r, 0), f32_at(r, 4), f32_at(r, 8)],
+                h: f32_at(r, 12),
+                m: f32_at(r, 16),
+                q: std::array::from_fn(|k| u16::from_le_bytes([r[20 + 2 * k], r[21 + 2 * k]])),
+            }
         })
         .collect())
 }
