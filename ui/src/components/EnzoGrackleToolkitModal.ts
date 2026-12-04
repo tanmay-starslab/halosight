@@ -983,15 +983,15 @@ export class EnzoGrackleToolkitModal {
       const st = (await resp.json()) as EnzoGrackleEngineStatus;
       if (ctrl.signal.aborted || this.statusAbort !== ctrl || !this.openFlag) return;
       this.engineChecked = true;
-      const enzoTag = st.enzo_available ? `Enzo ${st.enzo_version ?? 'ready'}` : 'Enzo not installed';
+      const enzoTag = st.enzo_available ? `Enzo ${st.enzo_version ?? ''} detected` : 'Enzo not installed';
       const grackleTag = st.pygrackle_available
-        ? `PyGrackle ${st.pygrackle_version ?? 'ready'}`
+        ? `PyGrackle ${st.pygrackle_version ?? ''} detected`
         : 'PyGrackle not installed';
-      const ytTag = st.yt_available ? `yt ${st.yt_version ?? 'ready'}` : 'yt not installed';
+      const ytTag = st.yt_available ? `yt ${st.yt_version ?? ''} detected` : 'yt not installed';
       this.engineEl.innerHTML = `
         <strong>Dual-Engine Status</strong>
         <div>Native Rust Engine: Ready</div>
-        <div>Local Bridge: ${escapeHtml(enzoTag)}, ${escapeHtml(grackleTag)}, ${escapeHtml(ytTag)}</div>
+        <div>Exported script: ${escapeHtml(enzoTag)}, ${escapeHtml(grackleTag)}, ${escapeHtml(ytTag)}</div>
       `;
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;

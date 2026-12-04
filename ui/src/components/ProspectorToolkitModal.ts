@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -387,8 +388,7 @@ export class ProspectorToolkitModal {
   private updateBridgeBadge(): void {
     if (!this.bridgeBadgeEl) return;
     if (this.bridgeStatus?.external_available) {
-      const ver = this.bridgeStatus.prospect_version ?? 'installed';
-      this.bridgeBadgeEl.textContent = `Dual-Engine Ready (Native FSPS + Local Prospector ${ver})`;
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `Prospector ${this.bridgeStatus.prospect_version ?? ''}`);
     } else {
       this.bridgeBadgeEl.textContent = 'Native Rust FSPS Engine (Export run_prospector.py for dynesty)';
     }

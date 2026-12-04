@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type MsaexpGrating =
   | 'prism_clear'
   | 'g140m_f100lp'
@@ -958,10 +959,9 @@ export class MsaexpToolkitModal {
       this.bridgeStatus = data;
       const pill = this.el?.querySelector<HTMLElement>('[data-slot="bridge-pill"]');
       if (pill) {
-        pill.textContent = data.python_bridge_available
-          ? `Rust Native + Python msaexp ${data.msaexp_version ?? ''}`.trim()
-          : 'Rust Native Engine (Python bridge optional)';
+        pill.textContent = 'Rust Native Engine (Python bridge optional)';
         pill.setAttribute('data-tooltip', data.note);
+        if (data.python_bridge_available) setDetectedOnlyBadge(pill, `msaexp ${data.msaexp_version ?? ''}`);
       }
     } catch {
       // Non-fatal offline check

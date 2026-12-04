@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
 
@@ -913,13 +914,13 @@ export class PyigmToolkitModal {
       if (badge) {
         if (st.python_bridge_available && st.pyigm_version) {
           badge.classList.add('bridge-ready');
-          badge.textContent = `Native Rust + pyigm ${st.pyigm_version}`;
+          setDetectedOnlyBadge(badge, `pyigm ${st.pyigm_version}`);
         } else {
           badge.classList.remove('bridge-ready');
           const pyTag = st.python_version ? ` (Python ${st.python_version})` : '';
           badge.textContent = `Native Rust Engine${pyTag}`;
+          badge.dataset.tooltip = st.status_summary;
         }
-        badge.dataset.tooltip = st.status_summary;
       }
     } catch {
       // Aborted or offline

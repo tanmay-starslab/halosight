@@ -11,6 +11,7 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -1076,11 +1077,17 @@ export class RockstarToolkitModal {
       this.status = data;
       const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
       if (badge) {
-        badge.textContent = data.external_bridge_ready
-          ? 'Dual-Engine Ready (Rust + Local)'
-          : 'Native Rust 6D FOF';
+        badge.textContent = 'Native Rust 6D FOF';
         badge.classList.toggle('is-dual', data.external_bridge_ready);
         badge.dataset.tooltip = data.engine_mode;
+        if (data.external_bridge_ready) {
+          const found = [
+            data.rockstar_available ? 'ROCKSTAR' : '',
+            data.ytree_available ? 'ytree' : '',
+            data.halotools_available ? 'halotools' : '',
+          ].filter(Boolean);
+          setDetectedOnlyBadge(badge, found.join(', '));
+        }
       }
     } catch {
       // Aborted or offline

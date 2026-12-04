@@ -6,6 +6,7 @@ import { bindRovingTablist } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 
 export type PowderdaySnapshotSuite = 'fire2' | 'illustris_tng' | 'gizmo_simba' | 'custom';
 export type PowderdayDustLaw = 'draine_mw' | 'calzetti' | 'smc';
@@ -935,10 +936,11 @@ export class PowderdayToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/powderday/status`);
       if (!resp.ok) return;
       const data = (await resp.json()) as PowderdayBridgeStatus;
-      this.bridgeBadge.textContent =
-        data.powderday_available && data.firefly_available
-          ? 'Dual Engine: Rust + Python'
-          : 'Native Rust Dust-RT + Firefly';
+      if (data.powderday_available && data.firefly_available) {
+        setDetectedOnlyBadge(this.bridgeBadge, 'powderday, firefly');
+      } else {
+        this.bridgeBadge.textContent = 'Native Rust Dust-RT + Firefly';
+      }
     } catch {
       this.bridgeBadge.textContent = 'Native Rust Dust-RT + Firefly';
     }

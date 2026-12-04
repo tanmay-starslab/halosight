@@ -7225,7 +7225,7 @@ use std::io::Read;
         let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
-            engine_mode: "Native Rust + Local CLOUDY Bridge".to_string(),
+            engine_mode: "Native Rust, CLOUDY detected".to_string(),
             install_hint: "hint".to_string(),
         };
         let redacted = crate::redact_cloudy_bridge_status(raw_status);

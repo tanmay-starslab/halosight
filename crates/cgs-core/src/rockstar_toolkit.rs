@@ -1893,9 +1893,9 @@ pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
     }
 
     let engine_mode = if rockstar_available && consistent_trees_available {
-        "Dual-Engine Ready (Native Rust + Local ROCKSTAR & Consistent-Trees)".to_string()
+        "Native Rust, ROCKSTAR and Consistent-Trees detected".to_string()
     } else if rockstar_available {
-        "Dual-Engine Ready (Native Rust + Local ROCKSTAR)".to_string()
+        "Native Rust, ROCKSTAR detected".to_string()
     } else {
         "Native Rust 6D Phase-Space Engine (Instant)".to_string()
     };

@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type SwiftPresetId =
   | 'eagle_xl'
   | 'colibre'
@@ -1121,9 +1122,11 @@ export class SwiftToolkitModal {
     const el = this.backdrop?.querySelector<HTMLElement>('[data-swt-bridge-summary]');
     if (!el || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
-    el.textContent = s.external_bridge_ready
-      ? `Native Rust + Local swiftsimio ${s.swiftsimio_version ?? 'ready'}`
-      : 'Native Rust SWIFT Core (local swiftsimio optional)';
+    if (s.external_bridge_ready) {
+      setDetectedOnlyBadge(el, `swiftsimio ${s.swiftsimio_version ?? ''}`);
+    } else {
+      el.textContent = 'Native Rust SWIFT Core (local swiftsimio optional)';
+    }
   }
 
   private updateKpis(): void {

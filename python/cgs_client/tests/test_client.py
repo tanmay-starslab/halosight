@@ -591,7 +591,7 @@ def test_galax_client_methods_route_correctly() -> None:
 
     def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
         calls.append((method, path, body))
-        return {"engine": "cgs-core::galax-symplectic-dual"}
+        return {"engine": "cgs-core::galax-symplectic"}
 
     with mock.patch.object(c, "_request_json", side_effect=fake_request):
         c.galax_status()

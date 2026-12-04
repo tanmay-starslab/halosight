@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type BagpipesTabId = 'joint' | 'sfh' | 'script';
 export type BagpipesPresetId =
   | 'quiescent_z1'
@@ -853,11 +854,11 @@ export class BagpipesToolkitModal {
       if (seq !== this.statusSeq || !this.openFlag || controller.signal.aborted) return;
       this.engineStatusLoaded = true;
       if (status.external_available && status.external_version) {
-        this.engineMetaEl.textContent = `Native Rust + Local Bagpipes ${status.external_version}`;
+        setDetectedOnlyBadge(this.engineMetaEl, `Bagpipes ${status.external_version}`);
       } else {
         this.engineMetaEl.textContent = 'Native Rust Engine (Export run_bagpipes.py for local Python)';
+        this.engineMetaEl.dataset.tooltip = status.note;
       }
-      this.engineMetaEl.dataset.tooltip = status.note;
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted || seq !== this.statusSeq || !this.openFlag) {
         return;
