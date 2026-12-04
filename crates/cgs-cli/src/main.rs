@@ -1508,7 +1508,7 @@ fn format_raycast_csv(
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -1516,7 +1516,12 @@ fn format_raycast_csv(
             kin.ew_err_ma,
             kin.v_centroid_kms,
             kin.dv90_kms,
-            kin.log_n_aod,
+            // No absorption leaves the 0.0 placeholder; blank it as the LaTeX table does.
+            if kin.log_n_aod.is_finite() && kin.log_n_aod > 0.0 {
+                format!("{:.4}", kin.log_n_aod)
+            } else {
+                String::new()
+            },
             kin.saturated,
             n_fit
         ));

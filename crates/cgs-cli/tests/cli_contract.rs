@@ -137,7 +137,8 @@ fn raycast_empty_sightline_warns_and_prints_no_placeholder_column() {
     }
     let csv = text(&cgs(&[&args[..], &["--csv"]].concat()).stdout);
     for line in csv.lines().skip(1) {
-        assert_eq!(line.split(',').nth(2), Some(""), "{line}");
+        let f: Vec<&str> = line.split(',').collect();
+        assert_eq!((f[2], f[7]), ("", ""), "log N and log N_AOD must be blank: {line}");
     }
 }
 
