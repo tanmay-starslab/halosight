@@ -53,6 +53,7 @@
     "uvb_sha256": "d0c04468e1fe8543d682ac67da2534404b9a999ab92f302450ddaf86f0b2bafe",
     "deck_reference": "temet cosmo/cloudyGrid.py @ 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8",
     "model_wall_hours": 292.51,
+    "cloudy_trim": "CLOUDY default (trimhi 1e-6, trimlo 1e-10): trimmed stages are stored as q = 0, so q = 0 in an upper ion stage can mean anything below about 1e-6",
     "generator": "scripts/cloudy_c23_fg20_grid.py"
   }
 }
