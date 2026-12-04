@@ -110,6 +110,11 @@
   color: var(--text-primary);
 }
 
+.physical-intuition-lead {
+  margin-bottom: 0;
+  color: var(--text-secondary);
+}
+
 .physical-intuition-pills {
   display: flex;
   flex-wrap: wrap;
