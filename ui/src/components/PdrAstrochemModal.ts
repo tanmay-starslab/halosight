@@ -2276,7 +2276,6 @@ export class PdrAstrochemModal {
     this.refsCardEl.innerHTML = `
       <div class="pdr-diag-head">
         <span class="pdr-diag-title">Astrochemistry &amp; LVG Literature References</span>
-        <span class="pdr-badge mono">${refs.length} ADS Entries</span>
       </div>
       <div class="pdr-refs-list">
         ${

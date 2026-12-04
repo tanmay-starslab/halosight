@@ -166,7 +166,7 @@ function ensureStyles(): void {
     .rp-seg {
       display: inline-flex;
       align-items: center;
-      height: 24px;
+      height: 30px;
       padding: 2px;
       border-radius: 7px;
       background: var(--bg-hover);
@@ -175,7 +175,7 @@ function ensureStyles(): void {
       flex-shrink: 0;
     }
     .rp-seg-btn {
-      height: 18px;
+      height: 24px;
       padding: 0 7px;
       border-radius: 5px;
       font-size: 11px;
@@ -444,7 +444,7 @@ function ensureStyles(): void {
         font-size: 10px;
       }
       .radial-profiles-root .obs-picker-btn {
-        height: 22px;
+        height: 24px;
         padding: 0 5px;
         font-size: 10px;
       }

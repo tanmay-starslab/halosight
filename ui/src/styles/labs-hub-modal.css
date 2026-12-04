@@ -66,6 +66,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Result count only while filtering; no total-count badge at rest. */
+.labs-hub-count:empty {
+  display: none;
+}
+
 .labs-hub-controls {
   display: flex;
   align-items: center;

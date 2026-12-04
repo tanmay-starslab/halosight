@@ -307,7 +307,7 @@ function ensureRoiPanelStyles(): void {
       border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
     }
     .roi-pill-btn {
-      height: 22px;
+      height: 24px;
       padding: 0 7px;
       border-radius: 5px;
       font-size: 11.5px;

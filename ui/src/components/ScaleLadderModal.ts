@@ -10,7 +10,7 @@ import {
 } from '../lib/scaleUnits';
 import { store } from '../state/store';
 import type { ScaleId, UiMode } from '../types';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1715,8 +1715,9 @@ export class ScaleLadderModal {
 
     ctx.font = `500 10.5px ${UI_MONO}`;
     ctx.fillStyle = accent;
-    ctx.fillText(
-      `log10(L / pc) = ${this.currentLogPc.toFixed(2)}`,
+    drawMathText(
+      ctx,
+      `log_{10}(L / pc) = ${this.currentLogPc.toFixed(2)}`,
       14,
       28,
     );
