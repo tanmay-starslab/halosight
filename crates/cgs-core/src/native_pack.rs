@@ -417,6 +417,7 @@ pub fn deposit_cube_fast(parts: &[CubeParticle], n: usize, with_den: bool) -> (V
 
 /// Per-voxel values of one log-encoded field: number density (cm^-3) for extensive fields,
 /// mass-weighted mean for intensive ones. 0 = empty.
+#[allow(clippy::too_many_arguments)]
 fn field_values(
     cells: &[NativeCell],
     f: &PackField,

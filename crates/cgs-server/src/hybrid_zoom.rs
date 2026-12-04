@@ -344,7 +344,8 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
             .clamp(100, MAX_BUDGET_MS),
     );
     let key = format!(
-        "{dataset}|{}|{}|{:?}|{}|{}",
+        "{dataset}|{}|{}|{}|{:?}|{}|{}",
+        req.deposition.as_deref().unwrap_or("exact"),
         req.field,
         req.weight.as_deref().unwrap_or(""),
         req.center_kpc.map(|c| (c * 1e4).round() as i64),
@@ -422,7 +423,13 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
         "x-cgs-elapsed-ms",
         format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
     );
-    put("x-cgs-deposition", "exact_cubic".into());
+    put(
+        "x-cgs-deposition",
+        match req.deposition.as_deref() {
+            Some("fast") => "fast_cubic".into(),
+            _ => "exact_cubic".into(),
+        },
+    );
     put("access-control-expose-headers", "x-cgs-n,x-cgs-center,x-cgs-half,x-cgs-cells,x-cgs-bytes-read,x-cgs-ranges,x-cgs-fetch-ms,x-cgs-elapsed-ms,x-cgs-deposition".into());
     resp
 }
@@ -512,7 +519,7 @@ mod tests {
                 center_kpc: [60.0, -30.0, 10.0],
                 half_kpc: 4.0,
                 n,
-                deposition: None,
+                deposition: Some("fast".into()),
             },
             budget_ms: Some(30_000),
         };

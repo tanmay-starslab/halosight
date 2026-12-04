@@ -97,9 +97,16 @@ Brick builds with `RAYON_NUM_THREADS=2` (exact kernel integral, field nH; T weig
 | (150, 0, 0) +-25 kpc | 19.7 s | 32.9 s | 21.4 s | 37.5 s |
 | (60, 0, 30) +-10 kpc | 1.8 s | 4.8 s | 3.6 s | 4.3 s |
 
-FAST_TIMINGS
+Brick builds with the `fast` (centre-sampled, renormalised) deposition, same regions and threads:
 
-Cancellation: a 128^3 exact T/nH build stopped 119 ms after the flag was set (2 threads).
+| region | 64^3 nH | 64^3 T/nH | 128^3 nH | 128^3 T/nH |
+|---|---|---|---|---|
+| satellite +-5 kpc | 56 ms | 124 ms | 313 ms | 545 ms |
+| satellite +-20 kpc | 80 ms | 165 ms | 313 ms | 999 ms |
+| (150, 0, 0) +-25 kpc | 75 ms | 146 ms | 181 ms | 392 ms |
+| (60, 0, 30) +-10 kpc | 25 ms | 60 ms | 103 ms | 282 ms |
+
+Cancellation: a 128^3 exact T/nH build (satellite +-20 kpc) stopped 53 ms and 119 ms after the flag was set in two runs (2 threads).
 
 The exact path is far over the design target (64^3 in 1.5 s on 2 cores). That is why the client shows the `fast`
 brick first. The server uses all cores by default.
