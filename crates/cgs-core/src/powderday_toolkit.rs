@@ -1783,7 +1783,7 @@ print(json.dumps(out))
         powderday_version: powderday_ver,
         firefly_version: firefly_ver,
         bridge_mode: bridge_mode.to_string(),
-        install_command: "pip install powderday firefly-stellar-pops fsps".to_string(),
+        install_command: "pip install git+https://github.com/dnarayanan/powderday.git fsps".to_string(),
         status_message,
     };
 

@@ -96,7 +96,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "parameters_model.py",
         "format": "python_config",
-        "install_hint": "Install with: pip install powderday hyperion",
+        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git hyperion",
         "bibtex": (
             "@article{Narayanan2021,\n"
             "  author = {Narayanan, D. and Turk, M. J. and Robitaille, T. and others},\n"

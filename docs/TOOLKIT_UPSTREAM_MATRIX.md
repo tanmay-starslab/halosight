@@ -12,6 +12,11 @@ Two surfaces run a toolkit:
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
+A third path, `POST /api/upstream/run` (`crates/cgs-server/src/upstream_runner.rs`), calls a named function
+of any allowlisted upstream module (`scripts/cgs_upstream_inspect.py --mode allowlist`, 79 modules)
+directly. `scripts/tests/test_all_upstream_workers_e2e.py` exercises it with `yt.load`. No UI, SDK or MCP
+client calls it yet, so it is not counted per toolkit below.
+
 `not installed` means pip or the binary was not available on this host, so the route was only seen in
 its built-in mode. Binary codes (CLOUDY, RASCAS, VPFIT, GALFIT, XSPEC, SKIRT, MESA, Rockstar) were not
 installed and are not verified.
@@ -83,4 +88,4 @@ Installed here but the workbench route did not execute it:
 Endpoint upstream conditions:
 
 - pyneb: external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)
-- rbcodes: python bridge when prefer_python_bridge and rbcodes is installed (crates/cgs-core/src/rbcodes_toolkit.rs)
+- rbcodes: python bridge when prefer_python_bridge, Legendre continuum and rbcodes is installed; its log N is used only when rbcodes' own line-list f-value equals the request f_osc (crates/cgs-core/src/rbcodes_toolkit.rs)

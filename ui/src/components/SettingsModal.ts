@@ -3033,7 +3033,8 @@ export class SettingsModal {
         const cmd = copyBtn.dataset.cmd ?? '';
         if (cmd) {
           uisfx.play('select');
-          void this.copyBackendCommand(cmd, 'Install command copied', copyBtn);
+          const isCmd = /^(pip|mamba|conda)\s/.test(cmd);
+          void this.copyBackendCommand(cmd, isCmd ? 'Install command copied' : 'Install note copied', copyBtn);
         }
       }
     });
@@ -3330,7 +3331,7 @@ export class SettingsModal {
             : 'Built-in Preview';
         const statusClass = runsUpstream ? 'is-native' : 'is-preview';
         const statusTip = pkg.installed && !runsUpstream
-          ? ' data-tooltip="Installed, but HaloSight does not call it yet; the built-in engine runs"'
+          ? ' data-tooltip="Installed; the toolkit still runs the built-in engine"'
           : '';
         const cmd = this.resolveCommandForPackage(pkg);
         const cmdBtnLabel =

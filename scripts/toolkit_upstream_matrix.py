@@ -44,7 +44,8 @@ TOOLKITS = {
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
-    "rbcodes": "python bridge when prefer_python_bridge and rbcodes is installed (crates/cgs-core/src/rbcodes_toolkit.rs)",
+    "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum and rbcodes is installed; its log N is used only "
+               "when rbcodes' own line-list f-value equals the request f_osc (crates/cgs-core/src/rbcodes_toolkit.rs)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).
@@ -133,7 +134,7 @@ def _endpoints(server: str) -> dict:
         "pyneb": {"engine_mode": "external_pyneb"},
         "rbcodes": {
             "custom_spectrum": {"wavelength_obs_a": spec["wave_a"], "flux": spec["flux"], "error": spec["err"]},
-            "z_abs": 0.0, "rest_wavelength_a": 1548.204, "prefer_python_bridge": True,
+            "z_abs": 0.0, "rest_wavelength_a": 1548.204, "f_osc": 0.1908, "prefer_python_bridge": True,
         },
     }
     out = {}
@@ -183,6 +184,11 @@ def render(obs: dict, date: str) -> str:
         "  Only pyneb and rbcodes can hand the computation to the upstream package.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
+        "",
+        "A third path, `POST /api/upstream/run` (`crates/cgs-server/src/upstream_runner.rs`), calls a named function",
+        "of any allowlisted upstream module (`scripts/cgs_upstream_inspect.py --mode allowlist`, 79 modules)",
+        "directly. `scripts/tests/test_all_upstream_workers_e2e.py` exercises it with `yt.load`. No UI, SDK or MCP",
+        "client calls it yet, so it is not counted per toolkit below.",
         "",
         "`not installed` means pip or the binary was not available on this host, so the route was only seen in",
         "its built-in mode. Binary codes (CLOUDY, RASCAS, VPFIT, GALFIT, XSPEC, SKIRT, MESA, Rockstar) were not",

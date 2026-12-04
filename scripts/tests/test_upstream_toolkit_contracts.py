@@ -308,6 +308,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
     assert 'Legendre=int(cfg["poly_order"])' in rb_src and "redirect_stdout(sys.stderr)" in rb_src
+    # rbcodes takes f from its own line list; its log N is used only when that f equals the request's.
+    assert "py_out.fval == Some(req.f_osc)" in rb_src
 
 
 def test_backends_upstream_exec_list_matches_matrix() -> None:

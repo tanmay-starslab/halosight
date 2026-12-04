@@ -1826,6 +1826,8 @@ struct PythonRbcodesBridgeOutput {
     log_n_aodm_err: f64,
     v_centroid_kms: Option<f64>,
     v_90_kms: Option<f64>,
+    /// Oscillator strength rbcodes took from its own line list (it ignores the request's f).
+    fval: Option<f64>,
 }
 
 /// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
@@ -1899,6 +1901,7 @@ out = {
     "log_n_aodm_err": float(spec.logN_e),
     "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
     "v_90_kms": opt_finite(getattr(spec, "v90", None)),
+    "fval": opt_finite(getattr(spec, "fval", None)),
 }
 print(json.dumps(out))
 "#;
@@ -2018,9 +2021,14 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
             } else {
                 0.0
             };
-            measurements.log_n_aodm = sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
-            measurements.log_n_aodm_err =
-                sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
+            // column density only matches the request when that f-value equals req.f_osc.
+            if py_out.fval == Some(req.f_osc) {
+                measurements.log_n_aodm =
+                    sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
+                measurements.log_n_aodm_err =
+                    sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            }
             if let Some(vc) = py_out.v_centroid_kms {
                 measurements.v_centroid_kms = sanitize_finite(vc, measurements.v_centroid_kms);
             }
