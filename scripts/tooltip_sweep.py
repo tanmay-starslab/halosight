@@ -265,6 +265,9 @@ def sweep_state(page, name, max_anchors, wait_ms):
             continue
         page.wait_for_timeout(wait_ms)
         found = each_frame(page, "window.__ts.count()")
+        if not found:  # tips.js fades in on rAF, which a loading WebGL scene can starve: one more dwell
+            page.wait_for_timeout(wait_ms)
+            found = each_frame(page, "window.__ts.count()")
         checked += 1
         if f.evaluate("i => window.__ts.menuOpenElsewhere(i)", i):
             # over an open menu the menu is the one popup: any tooltip on top of it is a duplicate
