@@ -373,20 +373,21 @@ fn format_fits_f64(val: f64) -> String {
     if v == 0.0 {
         return "0.0".to_string();
     }
-    let abs = v.abs();
-    if (1e-4..1e9).contains(&abs) {
-        let s = format!("{v:.6}");
-        let trimmed = s.trim_end_matches('0');
-        let normalized = if trimmed.ends_with('.') {
-            format!("{trimmed}0")
-        } else {
-            trimmed.to_string()
-        };
-        if normalized.len() <= 20 {
-            return normalized;
-        }
+    // Shortest round-trip forms first, so WCS values keep full f64 precision
+    // (a fixed 6 decimals turned CDELT = 5.4128e-4 deg into 0.000541).
+    let plain = format!("{v}");
+    if plain.len() <= 18 {
+        return if plain.contains('.') { plain } else { format!("{plain}.0") };
     }
-    format!("{v:.10E}")
+    let exp = format!("{v:E}");
+    if exp.len() <= 20 {
+        return exp;
+    }
+    (1..=14)
+        .rev()
+        .map(|p| format!("{v:.p$E}"))
+        .find(|s| s.len() <= 20)
+        .unwrap_or_else(|| format!("{v:.10E}"))
 }
 
 /// Build a FITS 4.0 floating-point card (right-aligned in columns 11..=30).
