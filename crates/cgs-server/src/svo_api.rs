@@ -968,7 +968,10 @@ pub async fn svo_zoom_plan_handler(
         return bad_request("SVO zoom planning requires a scalar gas field");
     }
     if let Some(t) = req.target_kpc {
-        if !t.iter().all(|v| v.is_finite() && v.abs() <= ZOOM_TARGET_MAX_ABS_KPC) {
+        if !t
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= ZOOM_TARGET_MAX_ABS_KPC)
+        {
             return bad_request(format!(
                 "target_kpc must be finite with |x| <= {ZOOM_TARGET_MAX_ABS_KPC} kpc"
             ));
@@ -1083,7 +1086,7 @@ pub async fn svo_zoom_plan_handler(
                 let spacing = (in_view > 0).then(|| {
                     (4.0 / 3.0 * std::f64::consts::PI * radius.powi(3) / in_view as f64).cbrt()
                 });
-                let sample_too_sparse = spacing.map_or(true, |s| s > plan.target_voxel_size_kpc);
+                let sample_too_sparse = spacing.is_none_or(|s| s > plan.target_voxel_size_kpc);
 
                 let shards = shard_set.as_ref().and_then(|set| {
                     let filter = SubvolumeFilter {
@@ -1414,7 +1417,10 @@ mod tests {
         let mut prev_depth = 0u8;
         for step in &plan.steps {
             assert!(step.plan.zoom_scale_kpc < prev_scale, "ladder must zoom in");
-            assert!(step.plan.target_lod_depth >= prev_depth, "LOD must not coarsen");
+            assert!(
+                step.plan.target_lod_depth >= prev_depth,
+                "LOD must not coarsen"
+            );
             assert!(step.plan.resident_vram_bytes <= step.plan.vram_budget_bytes);
             assert!(step.plan.selected.len() <= super::MAX_ZOOM_PLAN_BRICKS_PER_STEP);
             assert!(step.selected_count >= step.plan.selected.len());
@@ -1487,12 +1493,24 @@ mod tests {
             .fold(0.0f64, |m, &v| m.max((v as f64).abs()))
             + 1.0;
         // Shard 0 holds x < 0, shard 1 holds x >= 0 (in the file frame: x < / >= offset).
-        let lo = [offset[0] - max_abs, offset[1] - max_abs, offset[2] - max_abs];
-        let hi = [offset[0] + max_abs, offset[1] + max_abs, offset[2] + max_abs];
+        let lo = [
+            offset[0] - max_abs,
+            offset[1] - max_abs,
+            offset[2] - max_abs,
+        ];
+        let hi = [
+            offset[0] + max_abs,
+            offset[1] + max_abs,
+            offset[2] + max_abs,
+        ];
         let f32s = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
         let bricks = vec![
             SpatialBrick {
-                key: morton3_from_pos(f32s([offset[0] - 1.0, offset[1], offset[2]]), f32s(lo), f32s(hi)),
+                key: morton3_from_pos(
+                    f32s([offset[0] - 1.0, offset[1], offset[2]]),
+                    f32s(lo),
+                    f32s(hi),
+                ),
                 shard_idx: 0,
                 cell_offset: 0,
                 cell_count: 10_000,
@@ -1500,7 +1518,11 @@ mod tests {
                 bbox_max: f32s([offset[0], hi[1], hi[2]]),
             },
             SpatialBrick {
-                key: morton3_from_pos(f32s([offset[0] + 1.0, offset[1], offset[2]]), f32s(lo), f32s(hi)),
+                key: morton3_from_pos(
+                    f32s([offset[0] + 1.0, offset[1], offset[2]]),
+                    f32s(lo),
+                    f32s(hi),
+                ),
                 shard_idx: 1,
                 cell_offset: 0,
                 cell_count: 10_000,
@@ -1532,10 +1554,20 @@ mod tests {
         let plan: SvoZoomPlanResponse = serde_json::from_value(val).unwrap();
         assert_eq!(plan.source_shard_count, 2);
 
-        let wide = plan.steps[0].shards.as_ref().expect("sidecar must be consulted");
+        let wide = plan.steps[0]
+            .shards
+            .as_ref()
+            .expect("sidecar must be consulted");
         assert_eq!(wide.selected_shards, vec![0, 1]);
-        let deep = plan.steps[1].shards.as_ref().expect("sidecar must be consulted");
-        assert_eq!(deep.selected_shards, vec![1], "view sphere lies in the x >= 0 shard");
+        let deep = plan.steps[1]
+            .shards
+            .as_ref()
+            .expect("sidecar must be consulted");
+        assert_eq!(
+            deep.selected_shards,
+            vec![1],
+            "view sphere lies in the x >= 0 shard"
+        );
         assert_eq!(deep.skipped_shards, 1);
 
         for step in &plan.steps {
