@@ -172,7 +172,10 @@ impl SyntheticIfuInstrument {
                     sensitivity_1e18_cgs: 0.05,
                     read_noise_e: 6.0,
                     gain_e_per_flux_s: 0.090,
-                    default_line_rest_a: 6562.801,
+                    // NIRSpec wavelengths are vacuum (JWST-STScI-009239 calibrates against NIST
+                    // vacuum lines), so H-alpha is the vacuum value: air 6562.801 A through
+                    // Morton (2000), matching NIST ASD H I 2-3 at 6564.60 A (vacuum).
+                    default_line_rest_a: 6564.614,
                     default_line_name: "H-alpha 6563".to_string(),
                     reference: "Jakobsen et al. (2022, A&A 661, A80); Boker et al. (2022, A&A 661, A82)".to_string(),
                 }
@@ -1519,7 +1522,8 @@ pub fn synthesize_ifu_fits(req: &SyntheticIfuRequest) -> Result<(SyntheticIfuRes
         / 3600.0;
     let meta = crate::fits_export::FitsWcsMetadata {
         object: format!("{} {}", inst.display_name, res.primary_line_name),
-        bunit: "1e-18 erg / (Angstrom arcsec2 cm2 s)".to_string(),
+        // FITS 4.0 sec. 4.3 allows only a power-of-ten factor written as 10**(k).
+        bunit: "10**(-18) erg / (Angstrom arcsec2 cm2 s)".to_string(),
         // MUSE cubes are delivered in air wavelengths and the MUSE preset uses the air H-alpha
         // value (6562.801 A), so its axis is AWAV; the other presets are labelled vacuum (WAVE).
         ctype: [
@@ -1575,7 +1579,10 @@ pub fn synthesize_ifu_viewer_cube(req: &SyntheticIfuRequest) -> Result<crate::io
     if res.velocity_kms.len() > 1 {
         cube.spectral_axis.dv_kms = (res.velocity_kms[1] - res.velocity_kms[0]).abs();
     }
-    cube.spectral_axis.rest_wav_a = Some(res.primary_rest_wavelength_a);
+    // The loader converts AWAV axes to vacuum, so the rest wavelength must be in the same frame.
+    let rest = res.primary_rest_wavelength_a;
+    let is_air = cube.spectral_axis.ctype3.to_ascii_uppercase().starts_with("AWAV");
+    cube.spectral_axis.rest_wav_a = Some(if is_air { crate::io::ifu::air_to_vacuum_angstrom(rest) } else { rest });
     cube.redshift = Some(res.redshift);
     Ok(cube)
 }
@@ -1605,6 +1612,7 @@ mod tests {
         assert!((hdr.cdelt[1] - res.instrument.spaxel_arcsec / 3600.0).abs() < 1e-12);
         assert!((hdr.cdelt[0] + res.instrument.spaxel_arcsec / 3600.0).abs() < 1e-12);
         assert_eq!(hdr.redshift, Some(res.redshift));
+        assert_eq!(hdr.bunit, "10**(-18) erg / (Angstrom arcsec2 cm2 s)");
         let cube = res.cube_flux.as_ref().expect("cube");
         let (ix, iy, iw) = (7, 3, 17);
         let want = cube[(iy * 12 + ix) * 32 + iw] as f32;
@@ -1640,6 +1648,40 @@ mod tests {
     }
 
     #[test]
+    fn viewer_cube_halpha_peaks_at_the_vacuum_marker_for_air_and_vacuum_presets() {
+        // The viewer works on a vacuum axis (AWAV is converted on load) and its H-alpha marker is
+        // the vacuum value, NIST ASD H I 2-3: 6564.60 A observed; 6564.614 = Morton (2000) of 6562.801.
+        const HA_VAC_MARKER_A: f64 = 6564.614;
+        for inst in [SyntheticIfuInstrument::MuseWfm, SyntheticIfuInstrument::JwstNirspecIfu] {
+            let req = SyntheticIfuRequest {
+                instrument: inst,
+                nx: 9,
+                ny: 9,
+                n_wave: 129,
+                inclination_deg: 0.0,
+                include_noise: false,
+                ..Default::default()
+            };
+            let cube = synthesize_ifu_viewer_cube(&req).expect("viewer cube");
+            let sp = cube.extract_spaxel(4, 4, 0, None, None).expect("centre spaxel");
+            let lam = sp.wavelength_a.as_ref().expect("wavelength axis");
+            let ipk = (0..sp.flux.len()).max_by(|&a, &b| sp.flux[a].total_cmp(&sp.flux[b])).unwrap();
+            let marker = HA_VAC_MARKER_A * (1.0 + req.redshift);
+            let half_ch = 0.5 * (lam[1] - lam[0]).abs();
+            assert!(
+                (lam[ipk] - marker).abs() <= half_ch,
+                "{}: peak {:.3} A vs marker {:.3} A (half channel {:.3} A)",
+                inst.as_str(),
+                lam[ipk],
+                marker,
+                half_ch
+            );
+            let rest = cube.spectral_axis.rest_wav_a.expect("rest wavelength");
+            assert!((rest - HA_VAC_MARKER_A).abs() < 0.01, "{}: rest {rest}", inst.as_str());
+        }
+    }
+
+    #[test]
     fn instrument_presets_have_literature_accurate_parameters() {
         let presets = get_synthetic_ifu_instruments();
         assert_eq!(presets.len(), 4);
@@ -1662,6 +1704,9 @@ mod tests {
         assert!((jwst.wavelength_max_a - 53_000.0).abs() < 1e-6);
         assert!((jwst.resolving_power - 2700.0).abs() < 1e-6);
         assert!((jwst.spaxel_arcsec - 0.10).abs() < 1e-6);
+        // Vacuum H-alpha (NIST ASD 6564.60 A); NIRSpec cubes are on a vacuum scale.
+        assert!((jwst.default_line_rest_a - 6564.614).abs() < 1e-9);
+        assert!((muse.default_line_rest_a - 6562.801).abs() < 1e-9, "MUSE stays air (AWAV)");
 
         let xrism = SyntheticIfuInstrument::XrismResolve.metadata();
         assert!(xrism.wavelength_min_a < 1.1 && xrism.wavelength_max_a > 40.0);

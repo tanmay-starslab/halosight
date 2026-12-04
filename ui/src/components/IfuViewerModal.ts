@@ -259,10 +259,11 @@ interface RestLineMarker {
   color: string;
 }
 
-const REST_LINE_MARKERS: readonly RestLineMarker[] = [
-  { id: 'ha', label: 'Hα 6563', wavelengthA: 6562.801, color: '#f59e0b' },
-  { id: 'oiii', label: '[O III] 5007', wavelengthA: 5006.843, color: '#38bdf8' },
-  { id: 'nii', label: '[N II] 6583', wavelengthA: 6583.45, color: '#fb7185' },
+// Vacuum rest wavelengths (NIST ASD): the viewer axis is vacuum because AWAV cubes are converted on load.
+export const REST_LINE_MARKERS: readonly RestLineMarker[] = [
+  { id: 'ha', label: 'Hα 6563', wavelengthA: 6564.614, color: '#f59e0b' },
+  { id: 'oiii', label: '[O III] 5007', wavelengthA: 5008.24, color: '#38bdf8' },
+  { id: 'nii', label: '[N II] 6583', wavelengthA: 6585.27, color: '#fb7185' },
   { id: 'lya', label: 'Lyα 1216', wavelengthA: 1215.6701, color: '#a78bfa' },
 ];
 
