@@ -2,6 +2,7 @@ import { API_BASE, getDesktopAuthToken } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { openPtyTerminal, type PtyTerminalHandle } from '../lib/ptyTerminal';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -685,6 +686,8 @@ export interface TerminalWorkbenchPanelOptions {
   onNotify?: (title: string, subtitle?: string) => void;
   onToggleFloatingDrawer?: () => void;
   onCloseDrawer?: () => void;
+  /** Opens the PTY shell view; injectable for tests. */
+  ptyOpener?: typeof openPtyTerminal;
 }
 
 const MAX_UI_CHUNKS = 512;
@@ -730,6 +733,11 @@ export class TerminalWorkbenchPanel {
   private readonly envBadgeEl: HTMLSpanElement;
   private readonly tabListEl: HTMLDivElement;
   private readonly newTabBtn: HTMLButtonElement;
+  private readonly shellBtn: HTMLButtonElement;
+  private readonly ptyHostEl: HTMLDivElement;
+  private readonly ptyOpener: typeof openPtyTerminal;
+  private pty: PtyTerminalHandle | null = null;
+  private ptyOpenSeq = 0;
   private readonly clearBtn: HTMLButtonElement;
   private readonly interruptBtn: HTMLButtonElement;
   private readonly killBtn: HTMLButtonElement;
@@ -776,11 +784,14 @@ export class TerminalWorkbenchPanel {
     this.onNotify = opts.onNotify;
     this.onToggleFloatingDrawer = opts.onToggleFloatingDrawer;
     this.onCloseDrawer = opts.onCloseDrawer;
+    this.ptyOpener = opts.ptyOpener ?? openPtyTerminal;
 
     this.el = document.createElement('section');
     this.el.className = `tw-panel tw-mode-${this.mode}`;
     this.el.setAttribute('aria-label', 'Science Terminal Workbench');
     this.el.addEventListener('keydown', (ev) => {
+      // In shell mode xterm.js owns every key, Ctrl+C included.
+      if (this.isShellOpen()) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
         const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
         const selection = typeof window !== 'undefined' ? window.getSelection?.()?.toString() ?? '' : '';
@@ -815,7 +826,19 @@ export class TerminalWorkbenchPanel {
       void this.createSession();
     });
 
-    tabsWrap.append(this.tabListEl, this.newTabBtn);
+    this.shellBtn = document.createElement('button');
+    this.shellBtn.type = 'button';
+    this.shellBtn.className = 'tw-btn tw-btn-ghost';
+    this.shellBtn.textContent = 'Shell';
+    this.shellBtn.setAttribute('data-action', 'pty-shell');
+    this.shellBtn.setAttribute('aria-pressed', 'false');
+    this.shellBtn.setAttribute('data-tooltip', 'Interactive shell on a real terminal');
+    this.shellBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.toggleShell();
+    });
+
+    tabsWrap.append(this.tabListEl, this.newTabBtn, this.shellBtn);
 
     const controls = document.createElement('div');
     controls.className = 'tw-controls';
@@ -986,16 +1009,78 @@ export class TerminalWorkbenchPanel {
 
     this.formEl.append(this.promptEl, this.inputEl, this.runBtn);
 
+    // PTY shell view (xterm.js), shown in place of the command log while the shell is open
+    this.ptyHostEl = document.createElement('div');
+    this.ptyHostEl.className = 'tw-pty';
+    this.ptyHostEl.setAttribute('aria-label', 'Interactive shell');
+    this.ptyHostEl.hidden = true;
+
     this.el.append(
       topBar,
       this.breadcrumbEl,
       this.bannerEl,
       this.snippetsEl,
       this.outputEl,
+      this.ptyHostEl,
       this.formEl,
     );
 
     this.renderSnippets();
+    this.renderAll();
+  }
+
+  isShellOpen(): boolean {
+    return !this.ptyHostEl.hidden;
+  }
+
+  /** Open or close the PTY shell view. Resolves to whether the shell is open afterwards. */
+  async toggleShell(): Promise<boolean> {
+    if (this.isShellOpen()) {
+      this.closeShell();
+      return false;
+    }
+    if (!this.enabled || this.destroyed) return false;
+    const seq = ++this.ptyOpenSeq;
+    this.setShellMode(true);
+    try {
+      const handle = await this.ptyOpener(this.ptyHostEl, {
+        apiBase: this.apiBase,
+        onExit: (message) => {
+          if (this.ptyOpenSeq !== seq) return;
+          this.closeShell();
+          this.onNotify?.(message);
+        },
+      });
+      if (this.ptyOpenSeq !== seq || this.destroyed) {
+        handle.dispose();
+        return false;
+      }
+      this.pty = handle;
+      handle.focus();
+      return true;
+    } catch (err) {
+      if (this.ptyOpenSeq === seq) this.closeShell();
+      this.onNotify?.('Shell unavailable', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private closeShell(): void {
+    this.ptyOpenSeq += 1;
+    const handle = this.pty;
+    this.pty = null;
+    handle?.dispose();
+    this.ptyHostEl.innerHTML = '';
+    this.setShellMode(false);
+  }
+
+  private setShellMode(on: boolean): void {
+    this.ptyHostEl.hidden = !on;
+    this.outputEl.hidden = on;
+    this.formEl.hidden = on;
+    this.snippetsEl.hidden = on;
+    this.breadcrumbEl.hidden = on;
+    this.shellBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     this.renderAll();
   }
 
@@ -1304,6 +1389,8 @@ export class TerminalWorkbenchPanel {
    */
   async attachToWorkdir(ctx: TerminalAttachContext): Promise<TerminalSessionSummary | null> {
     if (this.destroyed) return null;
+    // The attached session runs in the command log, so leave shell mode.
+    if (this.isShellOpen()) this.closeShell();
     this.attachInFlight = true;
     try {
       const cleanCwd = ctx.cwd.trim();
@@ -2002,7 +2089,11 @@ export class TerminalWorkbenchPanel {
       this.bannerEl.innerHTML = '';
     }
 
-    this.newTabBtn.disabled = !this.enabled;
+    const shellOpen = this.isShellOpen();
+    this.newTabBtn.disabled = !this.enabled || shellOpen;
+    // The command tabs are hidden behind the shell, so their strip is greyed out and inert.
+    this.tabListEl.inert = shellOpen;
+    this.shellBtn.disabled = !this.enabled && !shellOpen;
     this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
     this.interruptBtn.setAttribute(
       'data-tooltip',
@@ -2010,9 +2101,11 @@ export class TerminalWorkbenchPanel {
         ? 'Send SIGINT (Ctrl+C) to interrupt running command'
         : 'SIGINT interrupt is not supported on this platform; use Kill instead',
     );
-    this.killBtn.disabled = !this.enabled || !tab?.running;
-    this.clearBtn.disabled = !this.enabled || !tab;
-    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;
+    // Shell mode: these act on the hidden command tab, so they are greyed out.
+    if (shellOpen) this.interruptBtn.disabled = true;
+    this.killBtn.disabled = !this.enabled || !tab?.running || shellOpen;
+    this.clearBtn.disabled = !this.enabled || !tab || shellOpen;
+    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0 || shellOpen;
     this.inputEl.disabled = !this.enabled || Boolean(tab?.running);
     this.runBtn.disabled = !this.enabled || Boolean(tab?.running);
 
@@ -2029,6 +2122,7 @@ export class TerminalWorkbenchPanel {
 
   destroy(): void {
     this.destroyed = true;
+    this.closeShell();
     this.unbindTablist?.();
     this.unbindTablist = null;
     this.pausePolling();
