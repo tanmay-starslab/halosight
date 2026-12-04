@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal).
+- Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra: `scripts/build_salsa_compare_fixture.py`, `crates/cgs-core/tests/salsa_spectrum_compare.rs`, `docs/VALIDATION_SALSA_SPECTRA.md`.
+
+### Changed
+- The default server ray (`/api/spectrum` without `ray`), the UI live ray and the 3D View sightline overlay use the per-scale sightline length (2 R for CGM/ICM, one box crossing for ISM/IGM) instead of 1.1 x box.
 
 ## [0.8.2] - 2026-12-03
 

@@ -10,6 +10,7 @@ Find the right guide by what you want to do.
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY c17.03 LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |
+| Compare HaloSight spectra with published SALSA spectra, sightline by sightline | **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** |
 | Call REST endpoints, script `/ws/live` from Python/Jupyter, or run `cgs-cli` | **[docs/API.md](API.md)** |
 | Understand crate layout, invariants (C1–C6), binary wire formats, and ADRs | **[ARCHITECTURE.md](../ARCHITECTURE.md)** |
 | Run a 2-minute live conference or referee demonstration | **[DEMO.md](../DEMO.md)** |
