@@ -1500,6 +1500,46 @@ fn star_coords_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
     }
 }
 
+/// Cache entry for the filled stellar smoothing lengths of a deferred run, written by
+/// [`store_deferred_star_hsml`] after the first fill so later opens skip the kNN.
+fn star_hsml_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
+    DerivedCacheKey {
+        query_params: format!("{}|star-hsml", key.query_params),
+        ..key.clone()
+    }
+}
+
+/// Little-endian f32 smoothing lengths [kpc], sanitised as `GasSnapshot::read_cgs1` sanitises the
+/// star block (`sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)`); `None` on a length mismatch.
+fn decode_star_hsml(bytes: &[u8], num_stars: usize) -> Option<Vec<f32>> {
+    (bytes.len() == num_stars * 4).then(|| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| {
+                let v = f32::from_le_bytes(b);
+                if v.is_finite() && v > 0.0 {
+                    v
+                } else {
+                    1.0e-3
+                }
+            })
+            .collect()
+    })
+}
+
+/// Store filled smoothing lengths under `slot` (from [`load_hdf5_subvolume_deferring_star_hsml`]),
+/// so the next open of the same snapshot comes back filled from the cache.
+pub fn store_deferred_star_hsml(
+    cache: &DerivedDiskCache,
+    slot: &DerivedCacheKey,
+    hsml: &[f32],
+) -> std::io::Result<()> {
+    let bytes: Vec<u8> = hsml.iter().flat_map(|v| v.to_le_bytes()).collect();
+    cache.put(slot, &bytes)
+}
+
 /// Parse bridge CGS1 output, serving it from `cache` when the key matches and storing fresh
 /// output after it parses. `run` launches `cmd` and returns `(stdout, stderr)` of a successful
 /// run; it is not called on a hit. Callers apply the same post-processing on hits and misses.
@@ -1514,6 +1554,21 @@ pub fn bridge_snapshot_via_cache(
     bridge_script: &Path,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, String), SnapshotError> {
+    bridge_snapshot_via_cache_slot(cache, cmd, shard_set, bridge_script, run)
+        .map(|(snap, stderr, _)| (snap, stderr))
+}
+
+/// [`bridge_snapshot_via_cache`] that also returns the cache slot for the filled stellar
+/// smoothing lengths when the snapshot comes back deferred (pass it to
+/// [`store_deferred_star_hsml`]). A hit whose filled values are cached returns the stars filled,
+/// writes no coordinates file and no slot.
+pub fn bridge_snapshot_via_cache_slot(
+    cache: Option<&DerivedDiskCache>,
+    cmd: Command,
+    shard_set: &SnapshotShardSet,
+    bridge_script: &Path,
+    run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
+) -> Result<(GasSnapshot, String, Option<DerivedCacheKey>), SnapshotError> {
     let name = shard_set.display_name.clone();
     let mut argv: Vec<std::ffi::OsString> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
@@ -1526,20 +1581,32 @@ pub fn bridge_snapshot_via_cache(
     let cached = cache.zip(bridge_cache_key(&argv, shard_set, bridge_script));
     if let Some((c, key)) = &cached {
         if let Some((stdout, stderr)) = bridge_cache_get(c, key) {
-            let coords_ok = match (&star_coords, bridge_deferred_star_hsml(&stderr)) {
-                (Some(npy), true) => c
-                    .get(&star_coords_cache_key(key))
-                    .is_some_and(|bytes| fs::write(npy, bytes).is_ok()),
-                _ => true,
-            };
+            let deferred = star_coords.is_some() && bridge_deferred_star_hsml(&stderr);
             match GasSnapshot::read_cgs1(Cursor::new(stdout), name.clone()) {
-                Ok(snap) if coords_ok => return Ok((snap, stderr)),
-                _ => c.remove(key),
+                Ok(mut snap) if deferred => {
+                    let n = snap.stars.as_ref().map_or(0, |s| s.len());
+                    let slot = star_hsml_cache_key(key);
+                    if let Some(h) = c.get(&slot).and_then(|b| decode_star_hsml(&b, n)) {
+                        if let Some(stars) = snap.stars.as_mut() {
+                            stars.hsml_kpc = h;
+                        }
+                        return Ok((snap, stderr, None));
+                    }
+                    let npy = star_coords.as_ref().expect("deferred implies coords path");
+                    let coords = c.get(&star_coords_cache_key(key));
+                    if coords.is_some_and(|bytes| fs::write(npy, bytes).is_ok()) {
+                        return Ok((snap, stderr, Some(slot)));
+                    }
+                    c.remove(key);
+                }
+                Ok(snap) => return Ok((snap, stderr, None)),
+                Err(_) => c.remove(key),
             }
         }
     }
     let (stdout, stderr) = run(cmd)?;
     let snap = GasSnapshot::read_cgs1(Cursor::new(&stdout[..]), name)?;
+    let mut slot = None;
     if let Some((c, key)) = &cached {
         // An entry over the budget would evict everything else and still stay (LRU keeps the
         // newest), so it is not stored. A source or script that changed while the bridge ran may
@@ -1555,12 +1622,17 @@ pub fn bridge_snapshot_via_cache(
             };
             let lens = [stdout.len() as u64, stderr.len() as u64];
             let trailer = [lens[0].to_le_bytes(), lens[1].to_le_bytes()].concat();
-            if coords_stored {
-                let _ = c.put_parts(key, &[&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC]);
+            let parts: [&[u8]; 4] = [&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC];
+            if coords_stored
+                && c.put_parts(key, &parts).is_ok()
+                && star_coords.is_some()
+                && bridge_deferred_star_hsml(&stderr)
+            {
+                slot = Some(star_hsml_cache_key(key));
             }
         }
     }
-    Ok((snap, stderr))
+    Ok((snap, stderr, slot))
 }
 
 /// Bounded-RAM out-of-core HDF5 subvolume loader (single-file & multi-file `snapdir_*`).
@@ -1584,7 +1656,7 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None)
+    load_hdf5_subvolume_impl(path, filter, cache, None).map(|(snap, stats, _)| (snap, stats))
 }
 
 /// Placeholder stellar smoothing length [kpc] the bridge writes while the 16-NN values are deferred.
@@ -1593,18 +1665,21 @@ pub const DEFERRED_STAR_HSML_PLACEHOLDER_KPC: f32 = 0.35;
 /// [`load_hdf5_subvolume`], but stars without an explicit smoothing length keep
 /// [`DEFERRED_STAR_HSML_PLACEHOLDER_KPC`] and their f64 halo-relative coordinates are saved to
 /// `star_coords_npy`. Returns `true` when the bridge deferred them; fill them with
-/// [`compute_deferred_star_hsml`] before anything reads `stars.hsml_kpc`.
+/// [`compute_deferred_star_hsml`] before anything reads `stars.hsml_kpc`. The last element is
+/// the cache slot for [`store_deferred_star_hsml`] (`None` when not cached or not deferred).
+/// Stars come back filled, not deferred, when an earlier fill of the same snapshot is cached.
 pub fn load_hdf5_subvolume_deferring_star_hsml(
     path: &Path,
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
     star_coords_npy: &Path,
-) -> Result<(GasSnapshot, StreamingLoadStats, bool), SnapshotError> {
+) -> Result<(GasSnapshot, StreamingLoadStats, bool, Option<DerivedCacheKey>), SnapshotError> {
     let _ = fs::remove_file(star_coords_npy);
-    let (snap, stats) = load_hdf5_subvolume_impl(path, filter, cache, Some(star_coords_npy))?;
+    let (snap, stats, slot) =
+        load_hdf5_subvolume_impl(path, filter, cache, Some(star_coords_npy))?;
     // The bridge writes the coordinates file only when it deferred the stellar kNN.
     let deferred = star_coords_npy.is_file();
-    Ok((snap, stats, deferred))
+    Ok((snap, stats, deferred, slot.filter(|_| deferred)))
 }
 
 /// Runs the bridge's stellar 16-NN smoothing-length code (`--star-hsml-from`) on the coordinates
@@ -1634,27 +1709,12 @@ pub fn compute_deferred_star_hsml(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
     }
-    if output.stdout.len() != num_stars * 4 {
-        return Err(SnapshotError::Hdf5Bridge(format!(
+    decode_star_hsml(&output.stdout, num_stars).ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(format!(
             "deferred star hsml returned {} bytes for {num_stars} stars",
             output.stdout.len()
-        )));
-    }
-    Ok(output
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| {
-            let v = f32::from_le_bytes(b);
-            // Same rule as `sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)` in `read_cgs1`.
-            if v.is_finite() && v > 0.0 {
-                v
-            } else {
-                1.0e-3
-            }
-        })
-        .collect())
+        ))
+    })
 }
 
 fn load_hdf5_subvolume_impl(
@@ -1662,7 +1722,7 @@ fn load_hdf5_subvolume_impl(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
-) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
@@ -1698,7 +1758,7 @@ fn load_hdf5_subvolume_impl(
                 strided_by_budget: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             };
-            return Ok((snap, stats));
+            return Ok((snap, stats, None));
         }
     }
 
@@ -1720,8 +1780,8 @@ fn load_hdf5_subvolume_impl(
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut snap, stderr_text) =
-        bridge_snapshot_via_cache(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
+    let (mut snap, stderr_text, star_hsml_slot) =
+        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
             let output = cmd.output().map_err(|e| {
                 SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
             })?;
@@ -1756,7 +1816,7 @@ fn load_hdf5_subvolume_impl(
     stats.cells_loaded = snap.len();
     stats.elapsed_ms = elapsed_ms;
 
-    Ok((snap, stats))
+    Ok((snap, stats, star_hsml_slot))
 }
 
 /// Applies the eEOS cold-phase clamp to particle (SPH/moving-mesh) snapshots only.

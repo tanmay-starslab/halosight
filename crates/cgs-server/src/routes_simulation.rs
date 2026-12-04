@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use cgs_core::derived_cache::DerivedCacheKey;
 use cgs_core::{
     absorbers::SpiceConfig,
     io::{
@@ -16,7 +17,7 @@ use cgs_core::{
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
         multifile::{
-            apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache,
+            apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache_slot,
             load_hdf5_subvolume_deferring_star_hsml, load_multifile_subvolume,
             resolve_snapshot_shards, FileFormat, SnapshotShardSet, StreamingLoadStats,
             SubvolumeFilter,
@@ -759,6 +760,8 @@ fn run_bridge_inspect(
     Ok(payload)
 }
 
+/// HDF5/AMR open through the bridge with the stellar kNN deferred (coordinates in `star_coords_npy`);
+/// the third element is the snapshot-cache slot for the filled smoothing lengths (`star_hsml::Pending`).
 fn load_hdf5_via_bridge_generalized(
     path: &std::path::Path,
     shard_set: &SnapshotShardSet,
@@ -766,10 +769,10 @@ fn load_hdf5_via_bridge_generalized(
     bbox: Option<[f64; 6]>,
     snap_cache: Option<&cgs_core::derived_cache::DerivedDiskCache>,
     star_coords_npy: &std::path::Path,
-) -> Result<(GasSnapshot, StreamingLoadStats), String> {
+) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), String> {
     if bbox.is_none() {
         return load_hdf5_subvolume_deferring_star_hsml(path, subvolume, snap_cache, star_coords_npy)
-            .map(|(snap, stats, _)| (snap, stats))
+            .map(|(snap, stats, _, slot)| (snap, stats, slot))
             .map_err(|e| e.to_string());
     }
     let shards_total = shard_set.shards.len();
@@ -797,7 +800,7 @@ fn load_hdf5_via_bridge_generalized(
     cmd.arg("--defer-star-hsml").arg(star_coords_npy);
     cmd.arg("--").arg(path);
     let _ = std::fs::remove_file(star_coords_npy);
-    let (mut snap, stderr_text) = bridge_snapshot_via_cache(snap_cache, cmd, shard_set, &bridge, |cmd| {
+    let (mut snap, stderr_text, star_hsml_slot) = bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
         let output = run_command_bounded_with_timeout(
             cmd,
             BRIDGE_LOAD_TIMEOUT,
@@ -839,7 +842,7 @@ fn load_hdf5_via_bridge_generalized(
     stats.shards_total = shards_total;
     stats.cells_loaded = snap.len();
     stats.elapsed_ms = elapsed_ms;
-    Ok((snap, stats))
+    Ok((snap, stats, star_hsml_slot))
 }
 
 /// Convert a pure-Rust 2D/3D/4D `FitsCube3D` directly into a `GasSnapshot` so radio/IFU
@@ -1356,7 +1359,7 @@ fn open_simulation_blocking(
         }
         FileFormat::Hdf5 | FileFormat::AmrYt => {
             let coords = crate::star_hsml::StarCoordsFile::new();
-            let (snap, stats) = load_hdf5_via_bridge_generalized(
+            let (snap, stats, slot) = load_hdf5_via_bridge_generalized(
                 &path,
                 &shard_set,
                 &filter,
@@ -1364,7 +1367,7 @@ fn open_simulation_blocking(
                 state.snap_cache.as_deref(),
                 coords.path(),
             )?;
-            deferred_star_hsml = crate::star_hsml::Pending::for_snapshot(coords, &snap);
+            deferred_star_hsml = crate::star_hsml::Pending::for_snapshot(coords, &snap, slot);
             let fmt = if shard_set.format == FileFormat::AmrYt {
                 "amr-yt".to_string()
             } else if shard_set.is_multifile {

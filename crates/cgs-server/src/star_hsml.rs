@@ -13,7 +13,10 @@
 
 use crate::{AppState, LoadedSnapshot};
 use axum::{http::StatusCode, response::IntoResponse, response::Response, Json};
-use cgs_core::io::multifile::{compute_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC};
+use cgs_core::derived_cache::DerivedCacheKey;
+use cgs_core::io::multifile::{
+    compute_deferred_star_hsml, store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+};
 use cgs_core::raycast::SpatialIndex;
 use cgs_core::snapshot::GasSnapshot;
 use std::path::{Path, PathBuf};
@@ -56,11 +59,17 @@ pub struct Pending {
     coords: StarCoordsFile,
     num_stars: usize,
     hsml_ptr: usize,
+    /// Snapshot-cache slot that keeps the filled values for later opens.
+    cache_slot: Option<DerivedCacheKey>,
 }
 
 impl Pending {
     /// `Some` when the bridge deferred the kNN for `snap` (it wrote the coordinates file).
-    pub fn for_snapshot(coords: StarCoordsFile, snap: &GasSnapshot) -> Option<Self> {
+    pub fn for_snapshot(
+        coords: StarCoordsFile,
+        snap: &GasSnapshot,
+        cache_slot: Option<DerivedCacheKey>,
+    ) -> Option<Self> {
         let stars = snap.stars.as_ref().filter(|s| !s.is_empty())?;
         if !coords.path().is_file() || !all_placeholder(&stars.hsml_kpc) {
             return None;
@@ -69,6 +78,7 @@ impl Pending {
             coords,
             num_stars: stars.len(),
             hsml_ptr: stars.hsml_kpc.as_ptr() as usize,
+            cache_slot,
         })
     }
 }
@@ -185,10 +195,15 @@ pub fn ensure_blocking(state: &AppState, version: u64) -> Result<(), String> {
         return Ok(());
     }
     let _single = me.fill_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let (coords, num_stars, hsml_ptr) = {
+    let (coords, num_stars, hsml_ptr, cache_slot) = {
         let g = me.pending.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
-            Some(p) => (p.coords.path().to_path_buf(), p.num_stars, p.hsml_ptr),
+            Some(p) => (
+                p.coords.path().to_path_buf(),
+                p.num_stars,
+                p.hsml_ptr,
+                p.cache_slot.clone(),
+            ),
             None => return Ok(()),
         }
     };
@@ -202,6 +217,10 @@ pub fn ensure_blocking(state: &AppState, version: u64) -> Result<(), String> {
     drop(current);
     let hsml = compute_deferred_star_hsml(&coords, num_stars).map_err(|e| e.to_string())?;
     me.fills.fetch_add(1, Ordering::Relaxed);
+    if let (Some(cache), Some(slot)) = (state.snap_cache.as_deref(), cache_slot.as_ref()) {
+        // Best effort: a failed write only means the next open fills again.
+        let _ = store_deferred_star_hsml(cache, slot, &hsml);
+    }
     install(state, num_stars, hsml_ptr, &hsml)?;
     me.clear_if(hsml_ptr);
     Ok(())
@@ -383,6 +402,17 @@ mod tests {
         )
     }
 
+    /// Move the fixture's mtime forward so the next open misses the snapshot cache and defers.
+    fn touch(path: &Path, step: u64) {
+        let t = std::time::SystemTime::now() + Duration::from_secs(60 * step);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
     fn hsml_bits(state: &AppState) -> Vec<u32> {
         let l = state.loaded.read().unwrap().clone().unwrap();
         l.snapshot
@@ -509,10 +539,33 @@ mod tests {
             "star cube differs from the eager open"
         );
 
+        // The fill went into the snapshot cache: re-opening the same file comes back filled,
+        // with nothing pending, and star renders run no second kNN.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/simulation/open",
+            Some(serde_json::json!({ "path": path.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(state.star_hsml.pending.lock().unwrap().is_none());
+        assert_eq!(hsml_bits(&state), eager_bits);
+        let (st, _) = call(
+            &app,
+            "GET",
+            "/api/local-viz/stars/S0/gri.rgba.gz?n=32",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.star_hsml.fills(), 1);
+
         // Re-open race: the new entry is recorded while the old (filled) snapshot is still
         // loaded. A star request in that window must neither fill nor drop the entry.
         let coords = StarCoordsFile::new();
-        let (snap2, _, deferred2) =
+        touch(&path, 1);
+        let (snap2, _, deferred2, slot2) =
             cgs_core::io::multifile::load_hdf5_subvolume_deferring_star_hsml(
                 &path,
                 &Default::default(),
@@ -524,7 +577,7 @@ mod tests {
         let npy = coords.path().to_path_buf();
         state
             .star_hsml
-            .set(Some(Pending::for_snapshot(coords, &snap2).unwrap()));
+            .set(Some(Pending::for_snapshot(coords, &snap2, slot2).unwrap()));
         let (st, _) = call(
             &app,
             "GET",
@@ -570,6 +623,7 @@ mod tests {
         drop(after);
 
         // A plain open after a deferring one removes the entry and its file.
+        touch(&path, 2);
         let (st, _) = call(
             &app,
             "POST",
@@ -607,6 +661,7 @@ mod tests {
         assert_eq!(state.star_hsml.fills(), 2);
 
         // Morphology of the active snapshot images its stars, so it fills too.
+        touch(&path, 3);
         let (st, _) = call(
             &app,
             "POST",
