@@ -2402,13 +2402,15 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import msaexp.spectrum`,
         `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
-        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `# msaexp >= 0.9 returns (Figure, astropy Table, dict); the best redshift is data["z"]`,
+        `fig, sp, data = msaexp.spectrum.fit_redshift(`,
         `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
         `    z0=[0.1, 15.0],`,
         `    nspline=6,`,
         `    scale_disp=1.3,`,
         `    is_prism=True,`,
         `)`,
+        `print("z =", data["z"])`,
       ].join('\n');
 
     case 'agama':

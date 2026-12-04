@@ -960,15 +960,13 @@ def _generate_reproducible_script(
     if engine == "msaexp":
         body = (
             "import msaexp.spectrum\n\n"
-            f"zgrid = np.linspace({priors['z'][0]:.3f}, {priors['z'][1]:.3f}, 400)\n"
-            "# Load local JWST NIRSpec x1d FITS spectrum and fit redshift + emission lines\n"
-            "spec = msaexp.spectrum.SpectrumSampler('jwst_nirspec_x1d.fits')\n"
-            "fig, spl, sp = msaexp.spectrum.plot_spectrum(\n"
-            "    'jwst_nirspec_x1d.fits',\n"
-            f"    z={z0:.4f},\n"
-            "    eazy_templates=None,\n"
+            "# msaexp SPEC1D file (*.spec.fits); fit_redshift returns (Figure, Table, dict)\n"
+            "fig, sp, data = msaexp.spectrum.fit_redshift(\n"
+            "    'halosight.spec.fits',\n"
+            f"    z0=[{priors['z'][0]:.3f}, {priors['z'][1]:.3f}],\n"
             "    scale_disp=1.3,\n"
             ")\n"
+            "print('Best-fit z:', data['z'])\n"
         )
     elif engine == "grizli":
         body = (
@@ -1090,6 +1088,254 @@ def _resample_weighted_posterior(
     return arr[indices].tolist()
 
 
+# NIRSpec disperser -> (GRATING, FILTER) header values read by msaexp's resolution curves.
+MSAEXP_GRATINGS: Dict[str, Tuple[str, str]] = {
+    "prism": ("PRISM", "CLEAR"),
+    "g140m": ("G140M", "F100LP"),
+    "g235m": ("G235M", "F170LP"),
+    "g395m": ("G395M", "F290LP"),
+}
+
+
+def _normalize_msaexp_grating(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    key = str(raw).strip().lower().split("/")[0].split("_")[0].split("-")[0]
+    return key if key in MSAEXP_GRATINGS else None
+
+
+def infer_nirspec_grating(waves: Sequence[float]) -> str:
+    """Pick the disperser from sampling and coverage when the caller did not give one.
+
+    PRISM pixels sample lambda/dlambda of ~60-600; the M gratings ~2000-6000, so the
+    median sampling separates them. Gratings are then chosen by which nominal
+    coverage (JDox: G140M/F100LP 0.97-1.89, G235M/F170LP 1.66-3.17, G395M/F290LP
+    2.87-5.27 um) holds the most pixels.
+    """
+    w = sorted(float(x) for x in waves)
+    ratios = [w[i] / (w[i + 1] - w[i]) for i in range(len(w) - 1) if w[i + 1] > w[i]]
+    ratios.sort()
+    if not ratios or ratios[len(ratios) // 2] < 1000.0:
+        return "prism"
+    cover = {"g140m": (0.97, 1.89), "g235m": (1.66, 3.17), "g395m": (2.87, 5.27)}
+    return max(cover, key=lambda g: sum(1 for x in w if cover[g][0] <= x <= cover[g][1]))
+
+
+def write_msaexp_spec1d(
+    path: str,
+    wave_um: Sequence[float],
+    flux_ujy: Sequence[float],
+    err_ujy: Sequence[float],
+    grating: str,
+) -> str:
+    """Write a minimal msaexp SPEC1D FITS file (wave [um], flux and err [uJy])."""
+    from astropy.io import fits
+    from astropy.table import Table
+    import astropy.units as u
+
+    key = _normalize_msaexp_grating(grating)
+    if key is None:
+        raise ValueError(f"Unsupported NIRSpec grating '{grating}'")
+    grating_hdr, filter_hdr = MSAEXP_GRATINGS[key]
+    tab = Table()
+    tab["wave"] = np.asarray(wave_um, dtype=float) * u.micron
+    tab["flux"] = np.asarray(flux_ujy, dtype=float) * u.microJansky
+    tab["err"] = np.asarray(err_ujy, dtype=float) * u.microJansky
+    hdu = fits.BinTableHDU(tab, name="SPEC1D")
+    for k, v in (
+        ("GRATING", grating_hdr),
+        ("FILTER", filter_hdr),
+        ("SRCRA", 0.0),
+        ("SRCDEC", 0.0),
+        ("SRCNAME", "halosight"),
+    ):
+        hdu.header[k] = v
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
+    return path
+
+
+def _pz_quantiles(zg: Sequence[float], chi2: Sequence[float]) -> Tuple[float, float, float, Any, Any]:
+    """16/50/84th percentiles of p(z) ~ exp(-chi2/2), plus the sorted z grid and normalized pdf."""
+    z = np.asarray(zg, dtype=float)
+    c = np.asarray(chi2, dtype=float)
+    order = np.argsort(z)
+    z, c = z[order], c[order]
+    good = np.isfinite(c)
+    z, c = z[good], c[good]
+    pdf = np.exp(-0.5 * (c - c.min()))
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * np.diff(z) * (pdf[1:] + pdf[:-1]))])
+    if cdf[-1] <= 0:
+        zb = float(z[np.argmin(c)])
+        return zb, zb, zb, z, pdf * 0
+    cdf /= cdf[-1]
+    q16, q50, q84 = (float(np.interp(q, cdf, z)) for q in (0.158655, 0.5, 0.841345))
+    area = float(np.sum(0.5 * np.diff(z) * (pdf[1:] + pdf[:-1])))
+    return q16, q50, q84, z, (pdf / area if area > 0 else pdf)
+
+
+def run_msaexp_upstream(
+    clean_pts: List[Dict[str, Any]],
+    z_prior: Sequence[float],
+    grating: Optional[str],
+    engine_version: Optional[str],
+) -> Dict[str, Any]:
+    """Run gbrammer/msaexp `spectrum.fit_redshift` on a temporary SPEC1D file.
+
+    Only the redshift and the spline + emission-line model are fitted; msaexp does not
+    fit stellar mass, age, metallicity or SFR, so those are returned as null.
+    """
+    import contextlib
+    import io
+    import tempfile
+
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    # msaexp prints import notices, its line table and tqdm bars; stdout carries this
+    # worker's JSON, so all of that is captured (errors still propagate as exceptions).
+    quiet = io.StringIO()
+    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        import msaexp.spectrum
+    import yaml
+
+    gkey = _normalize_msaexp_grating(grating)
+    inferred = gkey is None
+    if inferred:
+        gkey = infer_nirspec_grating([p["wave_um"] for p in clean_pts])
+    is_prism = gkey == "prism"
+    z_lo, z_hi = float(z_prior[0]), float(z_prior[1])
+
+    with tempfile.TemporaryDirectory(prefix="cgs-msaexp-") as tmp:
+        spec_path = os.path.join(tmp, "halosight.spec.fits")
+        write_msaexp_spec1d(
+            spec_path,
+            [p["wave_um"] for p in clean_pts],
+            [p["flux_ujy"] for p in clean_pts],
+            [p["err_ujy"] for p in clean_pts],
+            gkey,
+        )
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            _fig, _sp, data = msaexp.spectrum.fit_redshift(
+                spec_path, z0=[z_lo, z_hi], is_prism=is_prism
+            )
+        with open(os.path.join(tmp, "halosight.zfit.yaml")) as fp:
+            zfit = yaml.safe_load(fp)
+
+    zg = list(zfit.get("zg0", [])) + list(zfit.get("zg1", []))
+    chi = list(zfit.get("chi0", [])) + list(zfit.get("chi1", []))
+    # Fine-grid posterior around the best solution (zg1/chi1) gives the redshift width.
+    q16, q50, q84, _, _ = _pz_quantiles(zfit.get("zg1") or zg, zfit.get("chi1") or chi)
+    _, _, _, z_all, pdf_all = _pz_quantiles(zg, chi)
+    z_best = float(data["z"])
+
+    wave = np.asarray(data["wave"], dtype=float)
+    model = np.asarray(data["model"], dtype=float)
+    mline = np.asarray(data["mline"], dtype=float)
+    flux = np.asarray(data["flux"], dtype=float)
+    err = np.asarray(data["err"], dtype=float) * np.asarray(data.get("escale", np.ones_like(wave)), dtype=float)
+    ok = np.isfinite(wave) & np.isfinite(model)
+    sed_curve = [
+        {
+            "wave_um": round(float(w), 5),
+            "model_ujy": round(float(m), 6),
+            "continuum_ujy": round(float(m - ml), 6),
+        }
+        for w, m, ml in zip(wave[ok], model[ok], np.nan_to_num(mline[ok]))
+    ]
+    model_at = lambda w: float(np.interp(w, wave[ok], model[ok]))  # noqa: E731
+    obs_residuals = [
+        {
+            "label": pt["label"],
+            "wave_um": round(pt["wave_um"], 5),
+            "obs_ujy": round(pt["flux_ujy"], 6),
+            "err_ujy": round(pt["err_ujy"], 6),
+            "model_ujy": round(model_at(pt["wave_um"]), 6),
+            "residual_sigma": round((pt["flux_ujy"] - model_at(pt["wave_um"])) / pt["err_ujy"], 4),
+        }
+        for pt in clean_pts
+    ]
+    chi2 = float(data["fullchi2"])
+    n_par = len(data.get("coeffs") or {})
+    dof = max(1, int(data["dof"]) - n_par)
+    n_fit = int(data["dof"])
+    step = max(1, len(z_all) // 200)
+    grating_hdr = "/".join(MSAEXP_GRATINGS[gkey])
+    note = (
+        f"Executed upstream msaexp {engine_version} spectrum.fit_redshift on a temporary "
+        f"{grating_hdr} SPEC1D file over z = {z_lo:g}..{z_hi:g}."
+    )
+    if inferred:
+        note += f" Disperser {grating_hdr} inferred from the pixel sampling and coverage."
+    return {
+        "engine": "msaexp",
+        "engine_mode": "upstream",
+        "engine_version": engine_version,
+        "sampler_used": "msaexp_chi2_grid",
+        "sampler_version": engine_version,
+        "provenance_note": note,
+        "data_kind": "spectrum_1d",
+        "n_points": len(clean_pts),
+        "n_samples": 0,
+        "chi2": round(chi2, 4),
+        "reduced_chi2": round(chi2 / dof, 4),
+        "dof": dof,
+        "bic": round(chi2 + n_par * math.log(max(n_fit, 1)), 4),
+        "log_evidence": None,
+        "best_fit": {
+            "z": round(z_best, 6),
+            "log_mstar": None,
+            "av_mag": None,
+            "log_age_gyr": None,
+            "log_z_zsun": None,
+            "sfr_msun_yr": None,
+            "m_uv": None,
+        },
+        "sed_curve": sed_curve,
+        "obs_residuals": obs_residuals,
+        "posterior_summary": [
+            {
+                "name": "z",
+                "label": "Redshift z",
+                "unit": "",
+                "p16": round(q16, 6),
+                "p50": round(q50, 6),
+                "p84": round(q84, 6),
+                "best_fit": round(z_best, 6),
+                "prior_min": round(z_lo, 4),
+                "prior_max": round(z_hi, 4),
+            }
+        ],
+        "corner_marginals": {
+            "params": ["z"],
+            "hist_1d": {
+                "z": {
+                    "centers": [round(float(v), 6) for v in z_all[::step]],
+                    "density": [round(float(v), 6) for v in pdf_all[::step]],
+                }
+            },
+            "pairs_2d": [],
+        },
+        "reproducible_script": _msaexp_upstream_script(gkey, z_lo, z_hi),
+        "bibtex": _generate_bibtex("msaexp", "msaexp_chi2_grid"),
+    }
+
+
+def _msaexp_upstream_script(gkey: str, z_lo: float, z_hi: float) -> str:
+    return (
+        "#!/usr/bin/env python3\n"
+        '"""Reproduce the HaloSight upstream msaexp run (gbrammer/msaexp)."""\n'
+        "import matplotlib\n"
+        'matplotlib.use("Agg")\n'
+        "import msaexp.spectrum\n\n"
+        "# msaexp SPEC1D file: columns wave [um], flux and err [uJy]\n"
+        'SPECTRUM_FILE = "halosight.spec.fits"\n\n'
+        "fig, sp, data = msaexp.spectrum.fit_redshift(\n"
+        "    SPECTRUM_FILE,\n"
+        f"    z0=[{z_lo:.4f}, {z_hi:.4f}],\n"
+        f"    is_prism={gkey == 'prism'},\n"
+        ")\n"
+        'print(f"z = {data[\'z\']:.5f}")\n'
+    )
+
+
 def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     if np is None:
         raise RuntimeError("NumPy is required for upstream SED fitting")
@@ -1164,7 +1410,11 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     emcee_installed, emcee_version = probe_package(["emcee"])
     dynesty_installed, dynesty_version = probe_package(["dynesty"])
 
-    # Forward SED evaluation always uses HaloSight's built-in physical SED/JWST model
+    # msaexp fits 1D spectra: run the real upstream code whenever it is importable.
+    if engine == "msaexp" and data_kind == "spectrum_1d" and engine_installed:
+        return run_msaexp_upstream(clean_pts, priors["z"], payload.get("grating"), engine_version)
+
+    # Other engines: forward SED evaluation uses HaloSight's built-in physical SED/JWST model
     # (optional upstream samplers emcee/dynesty are reported separately via sampler_used).
     engine_mode = "builtin_preview"
     use_emcee = emcee_installed and sampler_req in ("auto", "emcee")
