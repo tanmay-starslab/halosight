@@ -933,7 +933,7 @@ export class HelpModal {
         const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
         if (!errEl) return;
         errEl.hidden = false;
-        errEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
+        errEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
       });
     });
 
