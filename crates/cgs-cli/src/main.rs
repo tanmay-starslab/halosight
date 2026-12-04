@@ -2139,6 +2139,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(v) = z_max {
                 req.z_max = v;
             }
+            // A --z-true outside the preset's scan range recentres the scan, as the studio does.
+            if z_min.is_none()
+                && z_max.is_none()
+                && (req.z_true < req.z_min || req.z_true > req.z_max)
+            {
+                req.z_min = (req.z_true - 1.2).max(0.1);
+                req.z_max = req.z_true + 1.2;
+            }
             if let Some(ref s) = pa {
                 let mut parsed = Vec::new();
                 for tok in s.split(',') {
@@ -2173,15 +2181,19 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
+                let zf = &res.redshift_fit;
+                let z_text = if zf.n_lines_detected > 0 {
+                    format!("z_MAP={:.4} (+{:.4}/-{:.4})", zf.z_map, zf.z_err_plus, zf.z_err_minus)
+                } else {
+                    "no line detected (S/N < 5)".to_string()
+                };
                 println!(
-                    "grizli {} preset={} z_true={:.4} z_MAP={:.4} (+{:.4}/-{:.4}) dchi2={:.1} contam={:.1}%",
+                    "grizli (synthetic forward model) {} preset={} z_true={:.4} {} dchi2={:.1} contam={:.1}%",
                     res.grism_label,
                     res.preset_id,
-                    res.redshift_fit.z_true,
-                    res.redshift_fit.z_map,
-                    res.redshift_fit.z_err_plus,
-                    res.redshift_fit.z_err_minus,
-                    res.redshift_fit.delta_chi2,
+                    zf.z_true,
+                    z_text,
+                    zf.delta_chi2,
                     res.mean_contam_fraction * 100.0
                 );
                 println!(

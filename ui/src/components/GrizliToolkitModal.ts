@@ -1220,7 +1220,7 @@ export class GrizliToolkitModal {
             <tr>
               <th>Emission Line</th>
               <th>Observed Wave</th>
-              <th>Measured Flux (1e-17 cgs)</th>
+              <th data-tooltip="Template fit on the continuum-weighted extraction; lines more extended than the continuum come out low">Measured Flux (1e-17 cgs)</th>
               <th>Input</th>
               <th>S/N</th>
               <th>Rest EW</th>
@@ -1473,7 +1473,9 @@ export class GrizliToolkitModal {
     ctx.font = `600 11px ${UI_SANS}`;
     drawMathText(
       ctx,
-      `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(4)}`,
+      this.result.redshift_fit.n_lines_detected > 0
+        ? `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(4)}`
+        : 'Joint Multi-PA 2D Redshift Posterior p(z) | no line detected',
       padL,
       botY - 7,
     );

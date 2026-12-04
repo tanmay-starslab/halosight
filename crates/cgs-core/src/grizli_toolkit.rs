@@ -2167,6 +2167,11 @@ fn build_run_grizli_py(
         .map(|p| format!("{p:.1}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let z_text = if zfit.n_lines_detected > 0 {
+        format!("z_MAP = {:.4} (+{:.4}/-{:.4})", zfit.z_map, zfit.z_err_plus, zfit.z_err_minus)
+    } else {
+        "no line detected (S/N < 5)".to_string()
+    };
     format!(
         r#"#!/usr/bin/env python3
 """grizli slitless grism workflow exported by HaloSight (written against grizli 1.14.3).
@@ -2175,7 +2180,7 @@ HaloSight's in-app run is a synthetic forward model; run this script on real bea
 Preset: {preset}
 Instrument: {disp} ({wmin:.3} - {wmax:.3} um, R ~ {r:.0})
 Position angles (deg): [{pa_list}]
-Synthetic run: z_true = {z_true:.4}, z_MAP = {z_map:.4} (+{zp:.4}/-{zm:.4})
+Synthetic run: z_true = {z_true:.4}, {z_text}
 """
 
 from grizli import fitting, multifit, utils
@@ -2223,9 +2228,7 @@ print(f"run_all: z_map = {{zfit.meta['z_map'][0]:.4f}}")
         r = spec.spectral_r,
         pa_list = pa_list,
         z_true = req.z_true,
-        z_map = zfit.z_map,
-        zp = zfit.z_err_plus,
-        zm = zfit.z_err_minus,
+        z_text = z_text,
         z_min = req.z_min,
         z_max = req.z_max,
     )
@@ -2940,6 +2943,21 @@ mod tests {
             })
         {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+
+    #[test]
+    fn line_fluxes_are_unbiased_when_line_and_continuum_sizes_match() {
+        // With line_r_eff_scale = 1 the continuum-profile extraction weights the line correctly,
+        // so the measured flux agrees with the input within 3 sigma (measured: within 1.5 sigma).
+        for p in grizli_presets() {
+            let req = GrizliToolkitRequest { line_r_eff_scale: 1.0, ..p.request.clone() };
+            let res = run_grizli_toolkit(&req).unwrap();
+            for lm in res.line_maps.iter().filter(|l| l.in_bandpass) {
+                let pull = (lm.flux_recovered_1e17 - lm.flux_input_1e17) / lm.flux_err_1e17;
+                assert!(pull.abs() < 3.0, "{} {}: pull {pull}", p.id, lm.line_id);
+            }
         }
     }
 }
