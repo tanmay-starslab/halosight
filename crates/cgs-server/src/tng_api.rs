@@ -276,24 +276,11 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         description: "Total mass of all black hole particles (PartType5)",
     },
     TngSearchFieldSpec {
-        key: "bhmass",
-        category: "bh_agn",
-        label: "Central SMBH Mass (log M_BH)",
-        short_label: "log M_SMBH",
-        unit: "log10(M/Msun)",
-        value_kind: "log_mass",
-        valid_min: 4.0,
-        valid_max: 12.0,
-        default_min: Some(8.0),
-        default_max: None,
-        description: "Sum of internal BH_Mass of black holes in the subhalo",
-    },
-    TngSearchFieldSpec {
         key: "bhmdot",
         category: "bh_agn",
         label: "SMBH Accretion Rate (Mdot_BH)",
         short_label: "BH Mdot",
-        unit: "10^10 Msun/Gyr",
+        unit: "(10^10 Msun/h) / (0.978 Gyr/h)",
         value_kind: "float",
         valid_min: 0.0,
         valid_max: 1e4,
@@ -355,7 +342,7 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         description: "Mass-weighted average metallicity M_Z / M_tot of gas within 2 R_1/2,*",
     },
     TngSearchFieldSpec {
-        key: "gasmetallicityhalf",
+        key: "gasmetallicityhalfrad",
         category: "sf_metals",
         label: "Gas Metallicity (< R_1/2,*)",
         short_label: "Z_gas,half",
@@ -394,7 +381,7 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         description: "Mass-weighted metallicity of stars within 2 R_1/2,*",
     },
     TngSearchFieldSpec {
-        key: "starmetallicityhalf",
+        key: "starmetallicityhalfrad",
         category: "sf_metals",
         label: "Stellar Metallicity (< R_1/2,*)",
         short_label: "Z*,half",
@@ -786,9 +773,419 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         default_max: Some(10000.0),
         description: "Subfind subhalo catalog index (exact match or range)",
     },
+    // --- Remaining scalar fields of the TNG Web API subhalo object (tng-project.org/data/docs/specifications) ---
+    TngSearchFieldSpec {
+        key: "massinrad",
+        category: "masses",
+        label: "Total Mass within 2 R_1/2,*",
+        short_label: "log M(<2R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(10.0),
+        default_max: Some(12.0),
+        description: "SubhaloMassInRad: all particles/cells within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinrad_dm",
+        category: "masses",
+        label: "DM Mass within 2 R_1/2,*",
+        short_label: "log M_DM(<2R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(10.0),
+        default_max: Some(12.0),
+        description: "SubhaloMassInRadType[1]: dark matter within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinhalfrad",
+        category: "masses",
+        label: "Total Mass within R_1/2,*",
+        short_label: "log M(<R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(9.5),
+        default_max: Some(11.5),
+        description: "SubhaloMassInHalfRad: all particles/cells within the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinhalfrad_dm",
+        category: "masses",
+        label: "DM Mass within R_1/2,*",
+        short_label: "log M_DM(<R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(9.5),
+        default_max: Some(11.5),
+        description: "SubhaloMassInHalfRadType[1]: dark matter within the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinmaxrad",
+        category: "masses",
+        label: "Total Mass within R_max",
+        short_label: "log M(<R_max)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(10.0),
+        default_max: Some(12.0),
+        description: "SubhaloMassInMaxRad: all particles/cells within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "massinmaxrad_stars",
+        category: "masses",
+        label: "Stellar Mass within R_max",
+        short_label: "log M*(<R_max)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 14.0,
+        default_min: Some(9.5),
+        default_max: Some(11.0),
+        description: "SubhaloMassInMaxRadType[4]: stars within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "massinmaxrad_gas",
+        category: "masses",
+        label: "Gas Mass within R_max",
+        short_label: "log M_gas(<R_max)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 15.0,
+        default_min: Some(9.0),
+        default_max: Some(11.0),
+        description: "SubhaloMassInMaxRadType[0]: gas within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "massinmaxrad_dm",
+        category: "masses",
+        label: "DM Mass within R_max",
+        short_label: "log M_DM(<R_max)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(10.0),
+        default_max: Some(12.0),
+        description: "SubhaloMassInMaxRadType[1]: dark matter within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometricsmassinrad",
+        category: "masses",
+        label: "Stellar Mass within R_phot",
+        short_label: "log M*(<R_phot)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 14.0,
+        default_min: Some(9.5),
+        default_max: Some(11.0),
+        description: "SubhaloStellarPhotometricsMassInRad: stellar mass within SubhaloStellarPhotometricsRad",
+    },
+    TngSearchFieldSpec {
+        key: "massinrad_bhs",
+        category: "bh_agn",
+        label: "BH Mass within 2 R_1/2,*",
+        short_label: "log M_BH(<2R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 12.0,
+        default_min: Some(7.0),
+        default_max: None,
+        description: "SubhaloMassInRadType[5]: black hole particle mass within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinhalfrad_bhs",
+        category: "bh_agn",
+        label: "BH Mass within R_1/2,*",
+        short_label: "log M_BH(<R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 12.0,
+        default_min: Some(7.0),
+        default_max: None,
+        description: "SubhaloMassInHalfRadType[5]: black hole particle mass within the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinmaxrad_bhs",
+        category: "bh_agn",
+        label: "BH Mass within R_max",
+        short_label: "log M_BH(<R_max)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 12.0,
+        default_min: Some(7.0),
+        default_max: None,
+        description: "SubhaloMassInMaxRadType[5]: black hole particle mass within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "halfmassrad_bhs",
+        category: "bh_agn",
+        label: "BH Half-Mass Radius",
+        short_label: "R_1/2,BH",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloHalfmassRadType[5]: comoving radius containing half the black hole particle mass",
+    },
+    TngSearchFieldSpec {
+        key: "sfrinmaxrad",
+        category: "sf_metals",
+        label: "SFR within R_max",
+        short_label: "SFR(<R_max)",
+        unit: "Msun/yr",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(0.5),
+        default_max: None,
+        description: "SubhaloSFRinMaxRad: star formation rate of gas cells within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "gasmetallicitymaxrad",
+        category: "sf_metals",
+        label: "Gas Metallicity (< R_max)",
+        short_label: "Z_gas,max",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.002),
+        default_max: Some(0.04),
+        description: "SubhaloGasMetallicityMaxRad: mass-weighted gas metallicity within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "gasmetallicitysfrweighted",
+        category: "sf_metals",
+        label: "SFR-Weighted Gas Metallicity",
+        short_label: "Z_gas,SFR-w",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.005),
+        default_max: Some(0.05),
+        description: "SubhaloGasMetallicitySfrWeighted: star-forming gas metallicity weighted by cell SFR",
+    },
+    TngSearchFieldSpec {
+        key: "starmetallicitymaxrad",
+        category: "sf_metals",
+        label: "Stellar Metallicity (< R_max)",
+        short_label: "Z*,max",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.005),
+        default_max: Some(0.04),
+        description: "SubhaloStarMetallicityMaxRad: mass-weighted stellar metallicity within the radius of V_max",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometricsrad",
+        category: "sizes_kinematics",
+        label: "Photometric Radius (R_phot, K 20.7)",
+        short_label: "R_phot",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(5.0),
+        default_max: Some(50.0),
+        description: "SubhaloStellarPhotometricsRad: radius where the K-band surface brightness drops below 20.7 mag/arcsec^2",
+    },
+    TngSearchFieldSpec {
+        key: "vel_x",
+        category: "sizes_kinematics",
+        label: "Peculiar Velocity X",
+        short_label: "v_x",
+        unit: "km/s",
+        value_kind: "float",
+        valid_min: -1e5,
+        valid_max: 1e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloVel[0]: mass-weighted peculiar velocity",
+    },
+    TngSearchFieldSpec {
+        key: "vel_y",
+        category: "sizes_kinematics",
+        label: "Peculiar Velocity Y",
+        short_label: "v_y",
+        unit: "km/s",
+        value_kind: "float",
+        valid_min: -1e5,
+        valid_max: 1e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloVel[1]: mass-weighted peculiar velocity",
+    },
+    TngSearchFieldSpec {
+        key: "vel_z",
+        category: "sizes_kinematics",
+        label: "Peculiar Velocity Z",
+        short_label: "v_z",
+        unit: "km/s",
+        value_kind: "float",
+        valid_min: -1e5,
+        valid_max: 1e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloVel[2]: mass-weighted peculiar velocity",
+    },
+    TngSearchFieldSpec {
+        key: "pos_x",
+        category: "halo_resolution",
+        label: "Position X",
+        short_label: "x",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloPos[0]: comoving position of the most bound particle",
+    },
+    TngSearchFieldSpec {
+        key: "pos_y",
+        category: "halo_resolution",
+        label: "Position Y",
+        short_label: "y",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloPos[1]: comoving position of the most bound particle",
+    },
+    TngSearchFieldSpec {
+        key: "pos_z",
+        category: "halo_resolution",
+        label: "Position Z",
+        short_label: "z",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloPos[2]: comoving position of the most bound particle",
+    },
+    TngSearchFieldSpec {
+        key: "cm_x",
+        category: "halo_resolution",
+        label: "Centre of Mass X",
+        short_label: "cm_x",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloCM[0]: comoving mass-weighted centre of mass",
+    },
+    TngSearchFieldSpec {
+        key: "cm_y",
+        category: "halo_resolution",
+        label: "Centre of Mass Y",
+        short_label: "cm_y",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloCM[1]: comoving mass-weighted centre of mass",
+    },
+    TngSearchFieldSpec {
+        key: "cm_z",
+        category: "halo_resolution",
+        label: "Centre of Mass Z",
+        short_label: "cm_z",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 7e5,
+        default_min: None,
+        default_max: None,
+        description: "SubhaloCM[2]: comoving mass-weighted centre of mass",
+    },
+    TngSearchFieldSpec {
+        key: "prog_snap",
+        category: "halo_resolution",
+        label: "Main Progenitor Snapshot",
+        short_label: "prog_snap",
+        unit: "snapshot",
+        value_kind: "int",
+        valid_min: -1.0,
+        valid_max: 99.0,
+        default_min: None,
+        default_max: None,
+        description: "SubLink main progenitor snapshot (-1 if none)",
+    },
+    TngSearchFieldSpec {
+        key: "prog_sfid",
+        category: "halo_resolution",
+        label: "Main Progenitor Subhalo ID",
+        short_label: "prog_sfid",
+        unit: "index",
+        value_kind: "int",
+        valid_min: -1.0,
+        valid_max: 1e9,
+        default_min: None,
+        default_max: None,
+        description: "SubLink main progenitor Subfind ID (-1 if none)",
+    },
+    TngSearchFieldSpec {
+        key: "desc_snap",
+        category: "halo_resolution",
+        label: "Descendant Snapshot",
+        short_label: "desc_snap",
+        unit: "snapshot",
+        value_kind: "int",
+        valid_min: -1.0,
+        valid_max: 99.0,
+        default_min: None,
+        default_max: None,
+        description: "SubLink descendant snapshot (-1 if none)",
+    },
+    TngSearchFieldSpec {
+        key: "desc_sfid",
+        category: "halo_resolution",
+        label: "Descendant Subhalo ID",
+        short_label: "desc_sfid",
+        unit: "index",
+        value_kind: "int",
+        valid_min: -1.0,
+        valid_max: 1e9,
+        default_min: None,
+        default_max: None,
+        description: "SubLink descendant Subfind ID (-1 if none)",
+    },
 ];
 
 pub fn lookup_search_field(key: &str) -> Option<&'static TngSearchFieldSpec> {
+    // Legacy keys that tng-project.org silently ignored (it returns the unfiltered catalog).
+    let key = match key {
+        "gasmetallicityhalf" => "gasmetallicityhalfrad",
+        "starmetallicityhalf" => "starmetallicityhalfrad",
+        k => k,
+    };
     TNG_SEARCH_FIELDS.iter().find(|f| f.key == key)
 }
 
@@ -3397,8 +3794,13 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
         let field_trimmed = f.field.trim();
         let spec = lookup_search_field(field_trimmed).ok_or_else(|| {
             format!(
-                "Unsupported TNG search field '{}'",
-                field_trimmed.chars().take(40).collect::<String>()
+                "Unsupported TNG search field '{}'{}",
+                field_trimmed.chars().take(40).collect::<String>(),
+                if field_trimmed == "bhmass" {
+                    " (SubhaloBHMass is not queryable on the TNG Web API; use mass_bhs)"
+                } else {
+                    ""
+                }
             )
         })?;
         seen_fields.insert(spec.key);
@@ -3489,7 +3891,7 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
                             spec.key, spec.valid_min, spec.valid_max
                         ));
                     }
-                    pairs.push((format!("{}__gte", spec.key), format!("{}", lo.round() as u64)));
+                    pairs.push((format!("{}__gte", spec.key), format!("{}", lo.round() as i64)));
                 }
                 if let Some(hi) = f.max {
                     if !hi.is_finite() || hi < spec.valid_min || hi > spec.valid_max {
@@ -3498,13 +3900,13 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
                             spec.key, spec.valid_min, spec.valid_max
                         ));
                     }
-                    pairs.push((format!("{}__lte", spec.key), format!("{}", hi.round() as u64)));
+                    pairs.push((format!("{}__lte", spec.key), format!("{}", hi.round() as i64)));
                 }
                 if let Some(eq_raw) = f.eq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let v = eq_raw
-                        .parse::<u64>()
-                        .map_err(|_| format!("{} eq must be a non-negative integer", spec.key))?;
-                    if (v as f64) > spec.valid_max {
+                        .parse::<i64>()
+                        .map_err(|_| format!("{} eq must be an integer", spec.key))?;
+                    if (v as f64) < spec.valid_min || (v as f64) > spec.valid_max {
                         return Err(format!("{} eq exceeds allowed range", spec.key));
                     }
                     pairs.push((spec.key.to_string(), v.to_string()));
@@ -7507,5 +7909,94 @@ mod tests {
         assert_eq!(c504.category, "gateway_timeout");
         assert!(c504.retryable);
         assert!(c504.diagnostic_hint.contains("data-eu.tng-project.org"));
+    }
+
+    /// Scalar keys of `GET /api/TNG50-1/snapshots/99/subhalos/0/` recorded 2026-12-04. The Web API
+    /// silently ignores unknown filter/order keys and returns the unfiltered catalog, so every search
+    /// field must map to one of these.
+    const TNG_API_SUBHALO_SCALAR_KEYS: &[&str] = &[
+        "bhmdot", "cm_x", "cm_y", "cm_z", "desc_sfid", "desc_snap",
+        "gasmetallicity", "gasmetallicityhalfrad", "gasmetallicitymaxrad", "gasmetallicitysfr", "gasmetallicitysfrweighted", "grnr",
+        "halfmassrad", "halfmassrad_bhs", "halfmassrad_dm", "halfmassrad_gas", "halfmassrad_stars", "id",
+        "len", "len_bhs", "len_dm", "len_gas", "len_stars", "mass",
+        "mass_bhs", "mass_dm", "mass_gas", "mass_log_msun", "mass_stars", "massinhalfrad",
+        "massinhalfrad_bhs", "massinhalfrad_dm", "massinhalfrad_gas", "massinhalfrad_stars", "massinmaxrad", "massinmaxrad_bhs",
+        "massinmaxrad_dm", "massinmaxrad_gas", "massinmaxrad_stars", "massinrad", "massinrad_bhs", "massinrad_dm",
+        "massinrad_gas", "massinrad_stars", "parent", "pos_x", "pos_y", "pos_z",
+        "primary_flag", "prog_sfid", "prog_snap", "sfr", "sfrinhalfrad", "sfrinmaxrad",
+        "sfrinrad", "snap", "spin_x", "spin_y", "spin_z", "starmetallicity",
+        "starmetallicityhalfrad", "starmetallicitymaxrad", "stellarphotometrics_b", "stellarphotometrics_g", "stellarphotometrics_i", "stellarphotometrics_k",
+        "stellarphotometrics_r", "stellarphotometrics_u", "stellarphotometrics_v", "stellarphotometrics_z", "stellarphotometricsmassinrad", "stellarphotometricsrad",
+        "subhaloflag", "vel_x", "vel_y", "vel_z", "veldisp", "vmax",
+        "vmaxrad", "windmass",
+    ];
+
+    fn search_req(filters: Vec<TngSearchFilter>) -> TngSearchRequest {
+        TngSearchRequest {
+            sim: "TNG50-1".to_string(),
+            snap: 99,
+            filters,
+            order_by: None,
+            limit: None,
+            offset: None,
+            log_mstar_min: None,
+            log_mstar_max: None,
+            sfr_min: None,
+            sfr_max: None,
+            log_mbh_min: None,
+            primary_only: None,
+        }
+    }
+
+    #[test]
+    fn search_fields_map_to_real_tng_api_keys() {
+        for spec in TNG_SEARCH_FIELDS {
+            let up = upstream_search_field_key(spec.key);
+            assert!(
+                TNG_API_SUBHALO_SCALAR_KEYS.contains(&up),
+                "search field `{}` maps to `{up}`, which the TNG API does not expose",
+                spec.key
+            );
+        }
+        // Every API scalar except the snapshot number (chosen separately) is searchable.
+        for key in TNG_API_SUBHALO_SCALAR_KEYS.iter().filter(|k| **k != "snap") {
+            assert!(
+                TNG_SEARCH_FIELDS
+                    .iter()
+                    .any(|s| s.key == *key || upstream_search_field_key(s.key) == *key),
+                "TNG API field `{key}` has no search control"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_and_sentinel_search_keys() {
+        let f = |field: &str, min: Option<f64>, eq: Option<&str>| TngSearchFilter {
+            field: field.to_string(),
+            min,
+            max: None,
+            eq: eq.map(str::to_string),
+        };
+        let pairs: BTreeMap<String, String> = build_search_query_pairs(&search_req(vec![
+            f("gasmetallicityhalf", Some(0.02), None),
+            f("starmetallicityhalf", Some(0.02), None),
+            f("prog_snap", Some(-1.0), None),
+            f("desc_sfid", None, Some("-1")),
+        ]))
+        .expect("legacy aliases and -1 sentinels must validate")
+        .into_iter()
+        .collect();
+        assert!(pairs.contains_key("gasmetallicityhalfrad__gt"));
+        assert!(pairs.contains_key("starmetallicityhalfrad__gt"));
+        assert_eq!(pairs.get("prog_snap__gte").map(String::as_str), Some("-1"));
+        assert_eq!(pairs.get("desc_sfid").map(String::as_str), Some("-1"));
+        assert_eq!(
+            validate_order_by(Some("-gasmetallicityhalf")).unwrap(),
+            "-gasmetallicityhalfrad"
+        );
+
+        let err = build_search_query_pairs(&search_req(vec![f("bhmass", Some(8.0), None)]))
+            .expect_err("bhmass is not a TNG API field");
+        assert!(err.contains("mass_bhs"), "{err}");
     }
 }
