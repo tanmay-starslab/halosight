@@ -687,16 +687,21 @@ impl SpatialIndex {
         length_kpc: f64,
     ) -> Vec<(usize, f64, f64)> {
         self.trace_clipped(origin, dir, length_kpc, |o, len| {
-            self.trace_voronoi_bisector_unclipped(snapshot, o, dir, len)
+            self.trace_voronoi_bisector_unclipped(snapshot, o, dir, len, None)
         })
     }
 
+    /// With `period = Some((box_origin, L))` the cell lookup also sees the periodic images of the
+    /// seeds across the nearest faces, so face cells own their share of the wrapped Voronoi
+    /// tessellation. Internally a cell is the key `idx + n * image` (image 0 = unshifted); the
+    /// returned segments carry plain cell indices.
     fn trace_voronoi_bisector_unclipped(
         &self,
         snapshot: &GasSnapshot,
         origin: [f64; 3],
         dir: [f64; 3],
         length_kpc: f64,
+        period: Option<([f64; 3], f64)>,
     ) -> Vec<(usize, f64, f64)> {
         #[inline]
         fn ray_point_f32(origin: [f64; 3], dir: [f64; 3], s: f64) -> [f32; 3] {
@@ -707,14 +712,70 @@ impl SpatialIndex {
             ]
         }
 
-        #[inline]
-        fn cell_seed(snapshot: &GasSnapshot, idx: usize) -> [f64; 3] {
+        let n = snapshot.len().max(1);
+        // Image digit per axis: 0 -> no shift, 1 -> +L, 2 -> -L; image = d_x + 3 d_y + 9 d_z.
+        let image_shift = |image: usize| -> [f64; 3] {
+            let l = period.map_or(0.0, |p| p.1);
+            let mut code = image;
+            std::array::from_fn(|_| {
+                let d = code % 3;
+                code /= 3;
+                match d {
+                    1 => l,
+                    2 => -l,
+                    _ => 0.0,
+                }
+            })
+        };
+        let cell_seed = |key: usize| -> [f64; 3] {
+            let idx = key % n;
+            let sh = image_shift(key / n);
             [
-                snapshot.x_kpc[idx] as f64,
-                snapshot.y_kpc[idx] as f64,
-                snapshot.z_kpc[idx] as f64,
+                snapshot.x_kpc[idx] as f64 + sh[0],
+                snapshot.y_kpc[idx] as f64 + sh[1],
+                snapshot.z_kpc[idx] as f64 + sh[2],
             ]
-        }
+        };
+        // Nearest seed among the original cells and, near a face, their images across it. An image
+        // can only win when the face is closer than the unshifted nearest seed; ties keep image 0.
+        let nearest = |p: [f32; 3]| -> (usize, f32) {
+            let (i0, d0) = self.nearest_cell(p);
+            let Some((bo, l)) = period else {
+                return (i0, d0);
+            };
+            let mut opts = [[0usize; 3]; 3];
+            let mut n_opts = [1usize; 3];
+            for a in 0..3 {
+                let pa = p[a] as f64;
+                if bo[a] + l - pa < d0 as f64 {
+                    opts[a][n_opts[a]] = 1;
+                    n_opts[a] += 1;
+                }
+                if pa - bo[a] < d0 as f64 {
+                    opts[a][n_opts[a]] = 2;
+                    n_opts[a] += 1;
+                }
+            }
+            let (mut best_key, mut best_d) = (i0, d0);
+            for ix in 0..n_opts[0] {
+                for iy in 0..n_opts[1] {
+                    for iz in 0..n_opts[2] {
+                        let image = opts[0][ix] + 3 * opts[1][iy] + 9 * opts[2][iz];
+                        if image == 0 {
+                            continue;
+                        }
+                        let sh = image_shift(image);
+                        let q = std::array::from_fn(|a| (p[a] as f64 - sh[a]) as f32);
+                        let (i, d) = self.nearest_cell(q);
+                        if d < best_d {
+                            best_d = d;
+                            best_key = i + n * image;
+                        }
+                    }
+                }
+            }
+            (best_key, best_d)
+        };
 
         #[inline]
         fn bisector_intersection(
@@ -742,7 +803,7 @@ impl SpatialIndex {
         let mut segments: Vec<(usize, f64, f64)> = Vec::with_capacity(256);
 
         let mut s_entry = 0.0_f64;
-        let (mut cell_i, _) = self.nearest_cell(ray_point_f32(origin, dir, 0.0));
+        let (mut cell_i, _) = nearest(ray_point_f32(origin, dir, 0.0));
 
         // Guard against pathological degenerate inputs (e.g., identical overlapping seeds)
         let max_crossings = (snapshot.len().saturating_mul(4)).clamp(1024, 2_000_000);
@@ -756,7 +817,7 @@ impl SpatialIndex {
                 break;
             }
 
-            let h_i = (snapshot.hsml_kpc[cell_i] as f64).max(0.05);
+            let h_i = (snapshot.hsml_kpc[cell_i % n] as f64).max(0.05);
             let mut delta = (0.8 * h_i).clamp(1e-3, 15.0).min(remaining);
             let mut s_safe = s_entry;
 
@@ -765,7 +826,7 @@ impl SpatialIndex {
             let mut s_hi = length_kpc;
             loop {
                 let s_probe = (s_safe + delta).min(length_kpc);
-                let (hit, _) = self.nearest_cell(ray_point_f32(origin, dir, s_probe));
+                let (hit, _) = nearest(ray_point_f32(origin, dir, s_probe));
                 if hit != cell_i {
                     cell_j = hit;
                     s_hi = s_probe;
@@ -797,14 +858,14 @@ impl SpatialIndex {
             }
 
             // Step 4: Exact analytical perpendicular bisector plane intersection + intermediate cell check
-            let ri = cell_seed(snapshot, cell_i);
+            let ri = cell_seed(cell_i);
             let mut t_face = length_kpc;
             let mut next_cell = cell_j;
             let mut resolved = false;
             let mut cell_hi = cell_j;
 
             for _iter in 0..16 {
-                let rj = cell_seed(snapshot, cell_j);
+                let rj = cell_seed(cell_j);
                 let Some(t_ij) = bisector_intersection(origin, dir, ri, rj) else {
                     // Degenerate or grazing bisector: step across by minimal f32-safe epsilon
                     let p_cur = ray_point_f32(origin, dir, s_safe);
@@ -844,7 +905,7 @@ impl SpatialIndex {
                     } else {
                         length_kpc
                     };
-                    let (n_hit, _) = self.nearest_cell(ray_point_f32(
+                    let (n_hit, _) = nearest(ray_point_f32(
                         origin,
                         dir,
                         (s_entry + eps_base).min(s_cap),
@@ -856,7 +917,7 @@ impl SpatialIndex {
 
                 let eps_minus = eps_base.min(0.25 * (t_ij - s_entry));
                 let s_minus = (t_ij - eps_minus).max(s_entry);
-                let (m, _) = self.nearest_cell(ray_point_f32(origin, dir, s_minus));
+                let (m, _) = nearest(ray_point_f32(origin, dir, s_minus));
 
                 if m != cell_i && m != cell_j {
                     // An intermediate Voronoi cell m lies between s_safe and t_ij
@@ -874,11 +935,11 @@ impl SpatialIndex {
                     length_kpc
                 };
                 let s_plus = (t_ij + eps_base).min(s_cap);
-                let (mut n, _) = self.nearest_cell(ray_point_f32(origin, dir, s_plus));
+                let (mut n, _) = nearest(ray_point_f32(origin, dir, s_plus));
                 if n == cell_i {
                     // f32 rounding kept s_plus barely on cell_i's side; nudge or accept cell_j
                     let s_plus2 = (t_ij + 8.0 * eps_base).min(s_cap);
-                    let (n2, _) = self.nearest_cell(ray_point_f32(origin, dir, s_plus2));
+                    let (n2, _) = nearest(ray_point_f32(origin, dir, s_plus2));
                     n = if n2 != cell_i { n2 } else { cell_j };
                 }
 
@@ -910,7 +971,7 @@ impl SpatialIndex {
                     if p_mid == p_lo || p_mid == p_hi {
                         break;
                     }
-                    let (hit, _) = self.nearest_cell(p_mid);
+                    let (hit, _) = nearest(p_mid);
                     if hit == cell_i {
                         s_lo = mid;
                         p_lo = p_mid;
@@ -920,7 +981,7 @@ impl SpatialIndex {
                         cell_hi = hit;
                     }
                 }
-                let r_hi = cell_seed(snapshot, cell_hi);
+                let r_hi = cell_seed(cell_hi);
                 t_face = match bisector_intersection(origin, dir, ri, r_hi) {
                     Some(t_exact) if t_exact >= s_lo && t_exact <= s_hi => t_exact,
                     _ => 0.5 * (s_lo + s_hi),
@@ -951,6 +1012,11 @@ impl SpatialIndex {
             cell_i = next_cell;
         }
 
+        if period.is_some() {
+            for seg in &mut segments {
+                seg.0 %= n;
+            }
+        }
         segments
     }
 
@@ -1742,6 +1808,7 @@ pub fn cast_compound_periodic_ray_cancellable(
                             spec.origin_kpc,
                             dir,
                             spec.length_kpc,
+                            verified_box,
                         );
                         // Absorb any sub-1e-12 FP residual on the final cell of the wrap so path conservation is exact
                         let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
@@ -2048,6 +2115,21 @@ mod tests {
             black_holes: None,
             element_abundances: None,
         }
+    }
+
+    /// The `demo-cgm` preset folded into `[0, l)^3` with small smoothing lengths, so it is a
+    /// genuine periodic box that passes [`verified_periodic_box`] (non-uniform gas at every face).
+    fn periodic_demo(n: usize, l: f32) -> GasSnapshot {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(n)).unwrap();
+        for v in snap.x_kpc.iter_mut().chain(snap.y_kpc.iter_mut()).chain(snap.z_kpc.iter_mut()) {
+            *v = v.rem_euclid(l).min(l * (1.0 - f32::EPSILON));
+        }
+        for h in snap.hsml_kpc.iter_mut() {
+            *h = h.min(0.01 * l);
+        }
+        snap.meta.box_size_kpc = l as f64;
+        snap.meta.periodic = true;
+        snap
     }
 
     #[test]
@@ -3012,9 +3094,10 @@ mod tests {
             "z=2 / z=0 dX/dl_prop ratio must be 27.0, got {ratio_z2:.10}"
         );
 
-        // Compound periodic ray at z = 2.0 must use proper path length consistently for
-        // delta_x and Hubble flow v_H(s) = H(z0) * s_prop (not biased by 1/(1+z0)).
-        let snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true); // 100 proper kpc box
+        // Compound periodic ray through a z = 2 snapshot: chi = (1 + z_snap) s, so
+        // dX/ds = (H0/c)(1 + z)^2 (1 + z_snap) and v_H(s) ~= H(z0) s at z_start = z_snap.
+        let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true); // 100 proper kpc box
+        snap.meta.redshift = 2.0;
         let index = SpatialIndex::build(&snap);
         let total_len = 250.0_f64;
         let res = cast_compound_periodic_ray(
@@ -3026,8 +3109,9 @@ mod tests {
             2.0,
             true,
         );
+        assert!(res.warnings.is_empty(), "z_start == z_snap must not warn: {:?}", res.warnings);
         let z_mid = 0.5 * (res.z_start + res.z_end);
-        let expected_dx_mid = h0_over_c_per_kpc * (1.0 + z_mid).powi(3) * total_len;
+        let expected_dx_mid = h0_over_c_per_kpc * (1.0 + z_mid).powi(2) * 3.0 * total_len;
         let rel_compound = (res.delta_x - expected_dx_mid).abs() / expected_dx_mid;
         assert!(
             rel_compound < 1e-6,
@@ -3054,10 +3138,11 @@ mod tests {
         use crate::merger_tree::{PLANCK15_H0, PLANCK15_OMEGA_L, PLANCK15_OMEGA_M};
         let tng = FlatLcdmCosmology::from_header(PLANCK15_H0 / 100.0, PLANCK15_OMEGA_M, PLANCK15_OMEGA_L)
             .unwrap();
+        let z0 = 2.0;
         let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true); // zero peculiar velocity
         snap.meta.cosmology = Some(tng);
+        snap.meta.redshift = z0;
         let index = SpatialIndex::build(&snap);
-        let z0 = 2.0;
         let h_tng = tng.h0_kms_mpc * tng.e_z(z0) * 1.0e-3; // km/s per proper kpc
 
         // Single ray: v_H = H(z) (s - s_ref).
@@ -3081,10 +3166,11 @@ mod tests {
         let total_len = 250.0;
         let c = cast_compound_periodic_ray(&snap, &index, [10.0, 50.0, 50.0], [1.0, 0.0, 0.0], total_len, z0, true);
         assert_eq!(c.cosmology, tng);
-        assert!((c.z_end - advance_redshift_proper(tng, z0, total_len)).abs() < 1e-12);
-        assert!((c.z_end - advance_redshift_proper(P18, z0, total_len)).abs() > 1e-9);
+        let chi = (1.0 + z0) * total_len;
+        assert!((c.z_end - advance_redshift_comoving(tng, z0, chi)).abs() < 1e-12);
+        assert!((c.z_end - advance_redshift_comoving(P18, z0, chi)).abs() > 1e-9);
         let z_mid = 0.5 * (c.z_start + c.z_end);
-        let dx_mid = tng.h0_kms_mpc * 1.0e-3 / C_LIGHT_KMS * (1.0 + z_mid).powi(3) * total_len;
+        let dx_mid = tng.h0_kms_mpc * 1.0e-3 / C_LIGHT_KMS * (1.0 + z_mid).powi(2) * chi;
         assert!((c.delta_x / dx_mid - 1.0).abs() < 1e-6);
 
         // No header cosmology keeps the documented Planck 2018 fallback.
@@ -3477,14 +3563,15 @@ mod tests {
 
     #[test]
     fn test_compound_periodic_ray_lut_and_parallel_equivalence() {
-        // 1. Verify RedshiftProperLut matches both exact fine-step RK4 (< 1e-12 across Gpc rays)
-        //    and advance_redshift_proper (< 1e-11) while remaining strictly monotonic.
+        // 1. Verify RedshiftLut matches both exact fine-step RK4 (< 1e-12 across Gpc rays)
+        //    and advance_redshift_comoving (< 1e-11) while remaining strictly monotonic.
+        //    The snapshot is at z_start, so chi = (1 + z0) s.
         let fine_rk4 = |z_start: f64, dl_kpc: f64| -> f64 {
             if dl_kpc <= 0.0 {
                 return z_start;
             }
             let h0_over_c = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
-            let dz_dl = |z: f64| -> f64 { h0_over_c * (1.0 + z) * cosmo_e_z(z) };
+            let dz_dl = |z: f64| -> f64 { (1.0 + z_start) * h0_over_c * cosmo_e_z(z) };
             let n_steps = ((dl_kpc / 100.0).ceil() as usize).max(1);
             let h = dl_kpc / (n_steps as f64);
             let mut z = z_start;
@@ -3508,7 +3595,7 @@ mod tests {
             (2.0, 400_000.0),
             (5.0, 100_000.0),
         ] {
-            let lut = RedshiftProperLut::new(P18, z0, total_len);
+            let lut = RedshiftLut::new(P18, z0, total_len, 1.0 + z0);
             let mut prev_z = z0;
             for k in 0..=200 {
                 let s = total_len * (k as f64) / 200.0;
@@ -3517,20 +3604,20 @@ mod tests {
                 let exact_rel_err = (z_lut - z_exact).abs() / z_exact.max(1.0);
                 assert!(
                     exact_rel_err < 1e-11,
-                    "RedshiftProperLut vs fine RK4 mismatch at z0={z0}, L={total_len}, s={s}: lut={z_lut:.15}, exact={z_exact:.15}, rel_err={exact_rel_err:.3e}"
+                    "RedshiftLut vs fine RK4 mismatch at z0={z0}, L={total_len}, s={s}: lut={z_lut:.15}, exact={z_exact:.15}, rel_err={exact_rel_err:.3e}"
                 );
                 if z0 <= 1.0 && total_len <= 500_000.0 {
-                    let z_ref = advance_redshift_proper(P18, z0, s);
+                    let z_ref = advance_redshift_comoving(P18, z0, (1.0 + z0) * s);
                     let rel_err = (z_lut - z_ref).abs() / z_ref.max(1.0);
                     assert!(
                         rel_err < 1e-11,
-                        "RedshiftProperLut vs advance_redshift_proper mismatch at z0={z0}, L={total_len}, s={s}: lut={z_lut:.15}, ref={z_ref:.15}, rel_err={rel_err:.3e}"
+                        "RedshiftLut vs advance_redshift_comoving mismatch at z0={z0}, L={total_len}, s={s}: lut={z_lut:.15}, ref={z_ref:.15}, rel_err={rel_err:.3e}"
                     );
                 }
                 if k > 0 {
                     assert!(
                         z_lut >= prev_z,
-                        "RedshiftProperLut non-monotonic at k={k}: {z_lut} < {prev_z}"
+                        "RedshiftLut non-monotonic at k={k}: {z_lut} < {prev_z}"
                     );
                 }
                 prev_z = z_lut;
@@ -3541,11 +3628,9 @@ mod tests {
 
         // 2. Verify cast_compound_periodic_ray across multiple periodic wraps preserves
         //    exact path length and < 1e-11 redshift equivalence against direct RK4.
-        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(1024)).unwrap();
-        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
-        snap.meta.periodic = true;
+        let l_box = 200.0;
+        let snap = periodic_demo(1024, l_box as f32);
         let index = SpatialIndex::build(&snap);
-        let l_box = snap.meta.box_size_kpc.max(200.0);
         let total_len = 4.35 * l_box;
         let z0 = 0.75;
         let res = cast_compound_periodic_ray(
@@ -3564,8 +3649,11 @@ mod tests {
             res.covered_length_kpc,
             total_len
         );
+        assert!(res.periodic);
+        let chi = compound_chi_per_box_kpc(snap.meta.redshift, z0);
+        let z_at = |s: f64| advance_redshift_comoving(P18, z0, chi * s);
         for (sample, &z_cell) in res.ray.samples.iter().zip(res.sample_redshifts.iter()) {
-            let z_ref = advance_redshift_proper(P18, z0, sample.s_kpc);
+            let z_ref = z_at(sample.s_kpc);
             let err = (z_cell - z_ref).abs();
             assert!(
                 err < 1e-11,
@@ -3574,21 +3662,19 @@ mod tests {
             );
         }
         for seg in &res.segments {
-            assert!((seg.z_start - advance_redshift_proper(P18, z0, seg.s_start_kpc)).abs() < 1e-11);
-            assert!((seg.z_end - advance_redshift_proper(P18, z0, seg.s_end_kpc)).abs() < 1e-11);
+            assert!((seg.z_start - z_at(seg.s_start_kpc)).abs() < 1e-11);
+            assert!((seg.z_end - z_at(seg.s_end_kpc)).abs() < 1e-11);
         }
-        assert!((res.z_end - advance_redshift_proper(P18, z0, total_len)).abs() < 1e-11);
+        assert!((res.z_end - z_at(total_len)).abs() < 1e-11);
     }
 
     #[test]
     fn test_compound_periodic_ray_multi_batch_wrap_consistency() {
         // Exercise > 256 periodic wraps so batched parallel tracing drains multiple batches
         // cleanly without losing wrap ordering, cell counts, or path conservation.
-        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
-        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
-        snap.meta.periodic = true;
+        let l_box = 200.0;
+        let snap = periodic_demo(128, l_box as f32);
         let index = SpatialIndex::build(&snap);
-        let l_box = snap.meta.box_size_kpc.max(200.0);
         let total_len = 280.3 * l_box;
         let z0 = 0.25;
         let res = cast_compound_periodic_ray(
@@ -3680,14 +3766,16 @@ mod tests {
                 "expected horizon saturation at Z_HORIZON_MAX for dl={dl}, got {z}"
             );
 
-            let lut = RedshiftProperLut::new(P18, 0.0, dl);
+            let zc = advance_redshift_comoving(P18, 0.0, dl * 10.0);
+            assert!(zc.is_finite() && (zc - Z_HORIZON_MAX).abs() < 1e-12, "comoving cap: {zc}");
+            let lut = RedshiftLut::new(P18, 0.0, dl, 1.0);
             assert!(lut.z_end().is_finite() && lut.z_end() <= Z_HORIZON_MAX);
             for frac in [0.0, 0.25, 0.5, 0.85, 0.99, 1.0, 1.5] {
                 let s = frac * dl;
                 let z_eval = lut.eval(s);
                 assert!(
                     z_eval.is_finite() && (0.0..=Z_HORIZON_MAX).contains(&z_eval),
-                    "RedshiftProperLut::eval({s}) produced non-finite or out-of-range {z_eval}"
+                    "RedshiftLut::eval({s}) produced non-finite or out-of-range {z_eval}"
                 );
             }
         }
@@ -3714,9 +3802,12 @@ mod tests {
         assert_eq!(max_proper_length_to_horizon_kpc(P18, Z_HORIZON_MAX), 0.0);
         assert_eq!(max_proper_length_to_horizon_kpc(P18, f64::NAN), 0.0);
 
-        // 10 Mpc periodic box (8 cells) -> ~6 wraps to reach the z=20 lookback horizon (~55 Mpc)
-        let snap = lattice_snapshot(2, 5_000.0, 1.0e-3, |_| true);
+        // 10 Mpc periodic box (8 cells) at z_snap = 20: the comoving distance from z = 20 to
+        // Z_HORIZON_MAX (~3 Gpc) is ~143 box Mpc, so a 500 Mpc request is cut.
+        let mut snap = lattice_snapshot(2, 5_000.0, 1.0e-3, |_| true);
+        snap.meta.redshift = 20.0;
         let index = SpatialIndex::build(&snap);
+        let horizon_z20 = max_comoving_length_to_horizon_kpc(P18, 20.0) / 21.0;
         let requested_len = 500_000.0_f64;
         let res = cast_compound_periodic_ray(
             &snap,
@@ -3736,10 +3827,11 @@ mod tests {
             res.total_length_kpc
         );
         assert!(
-            res.total_length_kpc < 0.2 * requested_len,
+            res.total_length_kpc < 0.5 * requested_len,
             "ray was not truncated at cosmic horizon: {}",
             res.total_length_kpc
         );
+        assert!(res.truncated && res.warnings.iter().any(|w| w.contains("horizon")));
         assert!(
             (res.covered_length_kpc - res.total_length_kpc).abs() < 1e-6,
             "covered_length_kpc={} must match truncated total_length_kpc={}",
@@ -3788,10 +3880,7 @@ mod tests {
 
     #[test]
     fn test_cast_compound_periodic_ray_slab_cap_keeps_metrics_consistent() {
-        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
-        snap.meta.box_size_kpc = 100.0;
-        // Exercise the wrap machinery: treat the preset as a periodic box for this test only.
-        snap.meta.periodic = true;
+        let snap = periodic_demo(64, 100.0);
         let index = SpatialIndex::build(&snap);
         // Request 200,000 kpc in a 100 kpc box (2,000 axis-aligned wraps > MAX_COMPOUND_RAY_SLAB_SEGMENTS = 1,024).
         let res = cast_compound_periodic_ray(
@@ -3804,6 +3893,8 @@ mod tests {
             false,
         );
         assert_eq!(res.n_wraps, MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+        assert!(res.truncated, "slab-cap truncation must be flagged");
+        assert!(res.warnings.iter().any(|w| w.contains("box segments")), "{:?}", res.warnings);
         let seg_sum: f64 = res.segments.iter().map(|s| s.length_kpc).sum();
         assert!(
             (res.total_length_kpc - seg_sum).abs() < 1e-6,
@@ -3821,7 +3912,8 @@ mod tests {
             res.covered_length_kpc,
             res.total_length_kpc
         );
-        let expected_z_end = RedshiftProperLut::new(P18, 0.0, res.total_length_kpc).z_end();
+        let chi = compound_chi_per_box_kpc(snap.meta.redshift, 0.0);
+        let expected_z_end = RedshiftLut::new(P18, 0.0, res.total_length_kpc, chi).z_end();
         assert!(
             (res.z_end - expected_z_end).abs() < 1e-9,
             "z_end ({}) must match redshift at actual traced length ({expected_z_end})",
@@ -4007,5 +4099,145 @@ mod tests {
         assert_eq!(miss.ray.total_nh_cm2, 0.0);
         assert_eq!(miss.covered_length_kpc, 0.0);
         assert!(miss.z_end.is_finite() && miss.delta_x.is_finite() && miss.delta_z.is_finite());
+    }
+
+    /// Golden z_end values for the comoving convention. `exact` solves
+    /// chi(z_end) - chi(z_start) = (1 + z_snap) L with scipy.integrate.quad (epsrel 1e-13) and
+    /// brentq; `yt` uses yt 4.4.0 `Cosmology(0.6736, 0.3153, 0.6847, omega_radiation=0)
+    /// .comoving_radial_distance` with the same root solve (yt's own quadrature is good to ~1e-5,
+    /// hence the looser tolerance). Trident 1.4.2 `LightRay` advances z with this comoving length
+    /// (`light_ray.py`, `segment_length.in_units("Mpccm / h")`). The old proper-length rule gave
+    /// 2.222690 for the first case.
+    const COMOVING_GOLDEN: [(f64, f64, f64, f64, f64); 4] = [
+        // (z_snap, z_start, L [proper Mpc], exact, yt)
+        (2.0, 2.0, 100.0, 2.214_558_051_582_606_4, 2.214_570_403_685_655_3),
+        (0.0, 0.0, 500.0, 0.115_562_133_571_031_97, 0.115_574_335_691_176_32),
+        (2.0, 2.0, 500.0, 3.332_724_531_576_851, 3.332_802_165_280_554),
+        (0.0, 3.0, 100.0, 3.104_574_479_887_646_5, f64::NAN),
+    ];
+
+    #[test]
+    fn test_compound_z_of_s_matches_yt_trident_comoving_golden() {
+        for &(z_snap, z_start, l_mpc, exact, yt) in &COMOVING_GOLDEN {
+            let z = compound_ray_z_end(P18, z_start, z_snap, l_mpc * 1000.0);
+            assert!((z - exact).abs() < 1e-9, "z_snap={z_snap} L={l_mpc}: {z:.12} vs exact {exact:.12}");
+            if yt.is_finite() {
+                assert!((z - yt).abs() < 1e-4 * (1.0 + yt), "z_snap={z_snap} L={l_mpc}: {z:.8} vs yt {yt:.8}");
+            }
+        }
+
+        // Full compound rays through a 100 Mpc periodic lattice reproduce the same z_end.
+        for &(z_snap, z_start, l_mpc, exact, _) in &COMOVING_GOLDEN {
+            let mut snap = lattice_snapshot(4, 25_000.0, 1.0e-7, |_| true);
+            snap.meta.redshift = z_snap;
+            let index = SpatialIndex::build(&snap);
+            let res = cast_compound_periodic_ray(
+                &snap,
+                &index,
+                [3_000.0, 12_500.0, 12_500.0],
+                [1.0, 0.0, 0.0],
+                l_mpc * 1000.0,
+                z_start,
+                false,
+            );
+            assert!(res.periodic);
+            assert!((res.total_length_kpc - l_mpc * 1000.0).abs() < 1e-6);
+            assert!((res.z_end - exact).abs() < 1e-9, "compound z_end {:.12} vs {exact:.12}", res.z_end);
+            // z_start != z_snap is allowed but reported (Trident warns the same way).
+            let warned = res.warnings.iter().any(|w| w.contains("differs from the snapshot redshift"));
+            assert_eq!(warned, z_start != z_snap, "{:?}", res.warnings);
+        }
+    }
+
+    #[test]
+    fn test_compound_hubble_flow_composes_with_relativistic_doppler() {
+        // Every cell moves with v = (300, 400, 0) km/s: |v| = 500, v_los = +300 along +x.
+        let mut snap = lattice_snapshot(4, 25_000.0, 1.0e-7, |_| true);
+        snap.vx_kms.iter_mut().for_each(|v| *v = 300.0);
+        snap.vy_kms.iter_mut().for_each(|v| *v = 400.0);
+        let index = SpatialIndex::build(&snap);
+        let len = 500_000.0;
+        let res = cast_compound_periodic_ray(&snap, &index, [3_000.0, 12_500.0, 12_500.0], [1.0, 0.0, 0.0], len, 0.0, true);
+        let c = C_LIGHT_KMS;
+        let beta2 = (500.0 / c) * (500.0 / c);
+        for (smp, &z) in res.ray.samples.iter().zip(&res.sample_redshifts) {
+            // 1 + z_eff = (1 + z_cos)(1 + v_los/c)/sqrt(1 - |v|^2/c^2); z_start = 0.
+            let closed = c * ((1.0 + z) * (1.0 + 300.0 / c) / (1.0 - beta2).sqrt() - 1.0);
+            assert!((smp.v_los_kms - closed).abs() < 1e-6, "{} vs {closed}", smp.v_los_kms);
+        }
+        // The linear sum v_pec + c z misses the cross term c z v_pec / c = z v_pec (~35 km/s here).
+        let (last, z_last) = (res.ray.samples.last().unwrap(), *res.sample_redshifts.last().unwrap());
+        let cross = last.v_los_kms - (300.0 + c * z_last);
+        assert!((cross - z_last * 300.0).abs() < 1.0, "cross term {cross} vs {}", z_last * 300.0);
+        assert!(cross > 30.0);
+        // Reversed ray: v_los = -300, so the Doppler factor is below 1 at the start.
+        let back = cast_compound_periodic_ray(&snap, &index, [3_000.0, 12_500.0, 12_500.0], [-1.0, 0.0, 0.0], 1_000.0, 0.0, true);
+        let first = &back.ray.samples[0];
+        let closed = c * ((1.0 + back.sample_redshifts[0]) * (1.0 - 300.0 / c) / (1.0 - beta2).sqrt() - 1.0);
+        assert!((first.v_los_kms - closed).abs() < 1e-6 && first.v_los_kms < -250.0, "{} vs {closed}", first.v_los_kms);
+        // hubble_flow = false keeps the plain peculiar velocity, as cast_ray does.
+        let plain = cast_compound_periodic_ray(&snap, &index, [3_000.0, 12_500.0, 12_500.0], [1.0, 0.0, 0.0], 1_000.0, 0.0, false);
+        assert!(plain.ray.samples.iter().all(|s| (s.v_los_kms - 300.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn test_compound_ray_face_cells_own_their_periodic_voronoi_share() {
+        // 4^3 lattice in a 100 kpc box with the x-layer i = 0 moved from x = 12.5 to x = 1 and
+        // given n_H = 1 (all other cells ~0). Periodic Voronoi: layer 0 owns x in [0, 19.25]
+        // (bisector with x = 37.5) and [94.25, 100) (bisector with the image of x = 87.5 at
+        // -12.5), 25 kpc in total. A non-periodic lookup gives only 19.25 kpc.
+        let mut snap = lattice_snapshot(4, 25.0, 1.0e-12, |_| true);
+        for i in 0..snap.len() {
+            if (snap.x_kpc[i] - 12.5).abs() < 1e-3 {
+                snap.x_kpc[i] = 1.0;
+                snap.nh_cm3[i] = 1.0;
+                snap.hsml_kpc[i] = 1.0;
+            }
+        }
+        let index = SpatialIndex::build(&snap);
+        assert!(verified_periodic_box(&snap, &index).is_some());
+        let res = cast_compound_periodic_ray(&snap, &index, [0.5, 12.5, 12.5], [1.0, 0.0, 0.0], 100.0, 0.0, false);
+        let layer0_kpc: f64 = res.ray.samples.iter().filter(|s| s.nh_cm3 > 0.5).map(|s| s.dl_kpc).sum();
+        assert!((layer0_kpc - 25.0).abs() < 1e-6, "layer 0 path {layer0_kpc} kpc, periodic truth 25");
+        assert!((res.covered_length_kpc - 100.0).abs() < 1e-9);
+        // Same along -x, starting just inside the upper face.
+        let back = cast_compound_periodic_ray(&snap, &index, [99.5, 12.5, 12.5], [-1.0, 0.0, 0.0], 100.0, 0.0, false);
+        let back0: f64 = back.ray.samples.iter().filter(|s| s.nh_cm3 > 0.5).map(|s| s.dl_kpc).sum();
+        assert!((back0 - 25.0).abs() < 1e-6, "reverse layer 0 path {back0} kpc");
+    }
+
+    #[test]
+    fn test_compound_ray_refuses_unverified_periodic_flag() {
+        // Flagged periodic but no recorded box size: one chord, not tiled with a guessed period.
+        let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
+        snap.meta.box_size_kpc = 0.0;
+        let index = SpatialIndex::build(&snap);
+        assert!(verified_periodic_box(&snap, &index).is_none());
+        let res = cast_compound_periodic_ray(&snap, &index, [10.0, 50.0, 50.0], [1.0, 0.0, 0.0], 350.0, 0.0, false);
+        assert!(!res.periodic && res.n_wraps == 1);
+        assert!(res.covered_length_kpc < 100.0 + 1e-9);
+        assert!(res.warnings.iter().any(|w| w.contains("not wrapped")));
+
+        // Flagged periodic with the data centred on the origin (not in [0, L)^3): also refused.
+        let mut centred = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
+        for v in centred.x_kpc.iter_mut().chain(centred.y_kpc.iter_mut()).chain(centred.z_kpc.iter_mut()) {
+            *v -= 50.0;
+        }
+        let index = SpatialIndex::build(&centred);
+        assert!(verified_periodic_box(&centred, &index).is_none());
+        let res = cast_compound_periodic_ray(&centred, &index, [-40.0, 0.0, 0.0], [1.0, 0.0, 0.0], 350.0, 0.0, false);
+        assert!(!res.periodic && res.n_wraps == 1);
+    }
+
+    #[test]
+    fn test_compound_ray_cancel_flag_returns_none() {
+        let snap = periodic_demo(256, 100.0);
+        let index = SpatialIndex::build(&snap);
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, Some(&flag));
+        assert!(res.is_none());
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, Some(&flag));
+        assert!(res.is_some_and(|r| (r.covered_length_kpc - 2_000.0).abs() < 1e-6));
     }
 }
