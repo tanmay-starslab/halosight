@@ -48,7 +48,7 @@ describe('c5 UX shell: one loading indicator in the 3D view', () => {
   it('hides the progress sentence while an unsettled LOD stage is up and sends it as the pill tooltip', () => {
     assert.match(
       unified3d,
-      /@media \(min-width: 480px\) \{\s*html\.cgs-lod-live #v3d-stage \.v3d-msg\[data-prog="1"\]\s*\{\s*display:\s*none !important;/,
+      /@media \(min-width: 480px\) \{\s*html\.cgs-lod-live #v3d-stage \.v3d:not\(\.v3d-fs\):not\(:fullscreen\) \.v3d-msg\[data-prog="1"\]\s*\{\s*display:\s*none !important;/,
     );
     // the host hides its pill below the same width, so the sentence must stay there (never zero indicators)
     assert.match(src('components/Viewport3D.ts'), /cgs-hud-lane-compact', width > 0 && width < 480/);

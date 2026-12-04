@@ -220,9 +220,10 @@
     z-index: 8;
   }
   /* One loading indicator: the LOD pill owns progress; the progress sentence moves into its tooltip.
-     Below 480 px the host hides its pill (Viewport3D cgs-hud-lane-compact), so the sentence stays the indicator there. */
+     Below 480 px the host hides its pill (Viewport3D cgs-hud-lane-compact), and a fullscreen stage covers it,
+     so the sentence stays the indicator in both cases. */
   @media (min-width: 480px) {
-    html.cgs-lod-live #v3d-stage .v3d-msg[data-prog="1"] {
+    html.cgs-lod-live #v3d-stage .v3d:not(.v3d-fs):not(:fullscreen) .v3d-msg[data-prog="1"] {
       display: none !important;
     }
   }
