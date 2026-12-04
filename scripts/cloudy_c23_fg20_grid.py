@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """Generate the CLOUDY c23.01 / FG20 ionization table embedded in cgs-core.
 
-The deck mirrors Dylan Nelson's temet ``cosmo/cloudyGrid.py`` (MIT licence, commit
+The deck follows Dylan Nelson's temet ``cosmo/cloudyGrid.py`` (MIT licence, commit
 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8) with ``uvb="FG20"``: the embedded c17.03 / FG11
 table carries the same temet-deck provenance string, axes and u8 encoding. Direct c23.01 runs
-in hot dense (CIE) gas, where the UVB is irrelevant, reproduce the c17.03 table to within one
-u8 step, which is consistent with the same construction:
+in hot dense (CIE) gas, where the UVB is irrelevant, agree with the c17.03 table to within one
+u8 step for O VI and O VII and within 0.1 dex at the CIE peaks tested in ``ionization.rs``;
+O VIII differs by up to 9 steps (0.42 dex) at log T 5.6-5.7, log nH >= 1.
 
 * single zone (``stop zone 1``, ``set dr 0``), ``iterate to convergence``,
   ``no induced processes``, ``abundances GASS10``, ``metals <[Z]> log``,
   ``constant temperature <logT> log``, ``hden <log nH> log``;
+* ``set trim -20`` (not in the temet deck): CLOUDY otherwise drops ion stages below
+  ``trimhi = 1e-6`` / ``trimlo = 1e-10`` (c23.01 ``ionbal.cpp``) and reports them as -30, so
+  upper stages fall off a cliff from about log f = -6 straight to the -12 LUT floor. The
+  shipped ``cloudy_ions_16_c23_fg20.bin`` was built before this line was added and still has
+  those cliffs: it holds q = 0 next to a T or nH neighbour with log f >= -10 in 804 (Si IV) to
+  2,064 (Fe XVII) of 102,480 cells per ion, and its lowest finite O VIII and O VII values are
+  -6.90 and -10.78. Treat q = 0 in high ions as "below about 1e-6 to 1e-7 or trimmed", not as
+  "below 1e-12", until the table is regenerated with this deck;
 * UVB attenuated above 1 Ryd by the Rahmati et al. (2013, MNRAS 430, 2427,
   doi:10.1093/mnras/stt066) self-shielding fit with the fixed FG09 coefficients used by temet
   ``hydrogen.uvbPhotoionAtten`` (frequency dependence through the Verner et al. 1996 H I
-  cross-section);
+  cross-section). Checked against temet ``cosmo/hydrogen.py`` at the pinned commit, which keeps
+  the FG09 Gamma_UVB and gray opacity for any UVB and says so in its docstring; the FG20 deck
+  inherits that choice;
 * ``save last ionization means`` and ``save last lines, emissivity`` (4 pi j, erg s^-1 cm^-3).
   The HDF5 keeps both; ``pack`` embeds only the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``).
 
@@ -91,6 +102,13 @@ EMISSION_LABELS = [
 
 LOGF_MIN, LOGF_MAX = -12.0, 0.0
 HIGH_FREQ_JNU = -35.0
+# Keep every ion stage down to 1e-20, well below the LUT floor (see module docstring).
+TRIM = "set trim -20"
+# Recorded in the meta JSON when the HDF5 predates the TRIM line (no 'cloudy_trim' attribute).
+TRIM_DEFAULT_NOTE = (
+    "CLOUDY default (trimhi 1e-6, trimlo 1e-10): trimmed stages are stored as q = 0, so q = 0 in an "
+    "upper ion stage can mean anything below about 1e-6"
+)
 
 
 def model_params(mid: int) -> tuple[float, float, float, float]:
@@ -155,6 +173,8 @@ def uvb_lines(redshift: float, log_nh: float, log_t: float) -> list[str]:
     ind = cs > 0
     jnu = jnu.copy()
     jnu[ind] += np.log10(rahmati13_atten(log_nh + np.log10(cs[ind]), log_t, redshift))
+    # Python floats: under numpy >= 2, repr(np.float64) is "np.float64(...)", which CLOUDY rejects.
+    freq, jnu = freq.tolist(), jnu.tolist()
     out = [f"interpolate (0.0 , {HIGH_FREQ_JNU})", f"continue ({freq[0] * 0.99999!r} , {HIGH_FREQ_JNU})"]
     out += [f"continue ({f!r} , {j!r})" for f, j in zip(freq, jnu)]
     out.append(f"continue ({freq[-1] * 1.0001!r} , {HIGH_FREQ_JNU})")
@@ -164,7 +184,7 @@ def uvb_lines(redshift: float, log_nh: float, log_t: float) -> list[str]:
 
 
 def make_deck(redshift: float, log_nh: float, metal: float, log_t: float) -> str:
-    lines = ["no induced processes", "abundances GASS10", "iterate to convergence", "stop zone 1", "set dr 0"]
+    lines = ["no induced processes", "abundances GASS10", "iterate to convergence", "stop zone 1", "set dr 0", TRIM]
     lines += uvb_lines(redshift, log_nh, log_t)
     lines += [f"hden {log_nh} log", f"metals {metal} log", f"constant temperature {log_t} log"]
     lines.append('save last ionization means "ion.txt"')
@@ -307,6 +327,7 @@ def cmd_gather(a: argparse.Namespace) -> None:
         f.attrs["uvb"] = "FG20 (fg20_spec_nu.dat)"
         f.attrs["uvb_sha256"] = FG20_SHA256
         f.attrs["deck_reference"] = f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}"
+        f.attrs["cloudy_trim"] = TRIM
         f.attrs["cpu_hours"] = float(cpu.sum() / 3600)
     print(f"wrote {a.h5}")
 
@@ -327,12 +348,15 @@ def cmd_pack(a: argparse.Namespace) -> None:
     with h5py.File(a.h5, "r") as f:
         ion_q = []
         for _, el, st in IONS_16:
-            logf = np.nan_to_num(f[el][st].astype(np.float64), nan=-30.0)  # (z, nH, Z, T)
+            logf = f[el][st].astype(np.float64)  # (z, nH, Z, T)
+            if np.isnan(logf).any():
+                sys.exit(f"{el} stage {st + 1}: {int(np.isnan(logf).sum())} missing models; re-run them first")
             norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
             ion_q.append(np.round(norm * 255.0).astype(np.uint8))
         ion_lut = np.stack(ion_q, axis=0)  # (16, 5, 56, 6, 61), same order as IonId::index()
         cpu_h = float(f.attrs.get("cpu_hours", 0.0))
         exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
+        trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
     ion_bytes = ion_lut.tobytes()
     (dest / "cloudy_ions_16_c23_fg20.bin").write_bytes(ion_bytes)
     meta = {
@@ -350,6 +374,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
             "cloudy_version": "c23.01", "cloudy_exe_sha256": exe_sha,
             "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
             "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "model_wall_hours": round(cpu_h, 2),
+            "cloudy_trim": trim,
             "generator": "scripts/cloudy_c23_fg20_grid.py",
         },
     }

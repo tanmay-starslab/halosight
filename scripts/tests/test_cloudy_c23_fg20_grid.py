@@ -70,3 +70,66 @@ def test_rahmati13_attenuation_limits():
     atten = g.rahmati13_atten(np.array([-8.0, 2.0]), 4.0, 0.0)
     assert abs(atten[0] - 1.0) < 1e-3  # optically thin
     assert atten[1] < 1e-3  # self-shielded
+
+
+def _fake_fg20(monkeypatch):
+    # Synthetic FG20 table (3 frequencies, 2 redshifts) so the deck test needs no /data file.
+    freq = np.array([0.1, 1.0, 10.0])
+    jnu = np.array([[1e-21, 2e-21], [5e-22, 6e-22], [0.0, 1e-24]])
+    monkeypatch.setitem(g._FG20_CACHE, "tab", (np.array([0.0, 1.0]), freq, jnu))
+
+
+def test_make_deck_disables_trimming_and_is_parseable(monkeypatch):
+    _fake_fg20(monkeypatch)
+    deck = g.make_deck(0.0, -3.0, 0.2, 4.0)
+    lines = deck.splitlines()
+    assert g.TRIM == "set trim -20" and lines.count(g.TRIM) == 1
+    assert lines.index(g.TRIM) < lines.index("hden -3.0 log")
+    # numpy >= 2 reprs ("np.float64(0.1)") make CLOUDY abort; every number must be a bare float.
+    assert "np." not in deck and "float64" not in deck
+    sed = [ln for ln in lines if ln.startswith(("interpolate", "continue"))]
+    energies = [float(ln.split("(")[1].split(",")[0]) for ln in sed]
+    assert len(energies) == 3 + 4
+    assert all(b > a for a, b in zip(energies, energies[1:])), energies
+    assert lines[-1] == "end of lines"
+
+
+def test_pack_rejects_missing_models_and_records_trim(tmp_path):
+    import json
+
+    import h5py
+
+    h5 = tmp_path / "grid.hdf5"
+    with h5py.File(h5, "w") as f:
+        for el, nst in g.ELEMENTS.items():
+            f.create_dataset(el, data=np.full((nst, 1, 1, 1, 2), -3.0, dtype=np.float32))
+    g.cmd_pack(type("A", (), {"h5": str(h5), "dest": str(tmp_path)})())
+    meta = json.loads((tmp_path / "cloudy_ions_c23_fg20_meta.json").read_text())
+    assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # HDF5 predates the trim line
+
+    with h5py.File(h5, "a") as f:
+        f.attrs["cloudy_trim"] = g.TRIM
+        f["Oxygen"][5, 0, 0, 0, 1] = np.nan
+    try:
+        g.cmd_pack(type("A", (), {"h5": str(h5), "dest": str(tmp_path)})())
+    except SystemExit as exc:
+        assert "missing" in str(exc)
+    else:
+        raise AssertionError("pack accepted a NaN model")
+
+
+def test_shipped_lut_matches_meta_and_generator():
+    import hashlib
+    import json
+
+    data = ROOT / "crates" / "cgs-core" / "data"
+    meta = json.loads((data / "cloudy_ions_c23_fg20_meta.json").read_text())
+    raw = (data / "cloudy_ions_16_c23_fg20.bin").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == meta["raw_sha256"]
+    assert len(raw) == int(np.prod(meta["shape"]))
+    assert meta["shape"] == [16, g.REDSHIFTS.size, g.DENS.size, g.METALS.size, g.TEMPS.size]
+    assert meta["redshifts"] == g.REDSHIFTS.tolist()
+    assert (meta["nH_min"], meta["nH_max"], meta["T_min"], meta["T_max"]) == (-7.0, 4.0, 3.0, 9.0)
+    assert meta["ions"] == [x[0] for x in g.IONS_16]
+    assert meta["provenance"]["uvb_sha256"] == g.FG20_SHA256
+    assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # built before 'set trim -20'
