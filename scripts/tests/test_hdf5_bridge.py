@@ -90,7 +90,6 @@ def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:
     assert b"cells_loaded" in proc.stderr
 
 
-
 def _cli_cells_loaded(path: Path, *opts: str) -> int:
     import json
 
@@ -120,7 +119,7 @@ def test_bridge_cli_accepts_negative_center_and_bbox_as_separate_tokens(tmp_path
 
     # A box from a negative minimum to just past cell 0 holds only cell 0.
     hi = cell0 + 0.5 * step_kpc
-    bbox = f"-1,-1,-1,{hi[0]!r},{hi[1]!r},{hi[2]!r}"
+    bbox = ",".join(["-1", "-1", "-1", *(repr(float(v)) for v in hi)])
     assert _cli_cells_loaded(path, "--bbox", bbox) == 1
 
 
