@@ -418,3 +418,12 @@
     transition: none !important;
   }
 }
+
+/* Phones: stack the profiler and region-stats cards instead of squeezing them side by side. */
+@media (max-width: 600px) {
+  .obs2d-drawer {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 0;
+  }
+}

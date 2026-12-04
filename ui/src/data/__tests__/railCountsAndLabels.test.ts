@@ -55,3 +55,21 @@ test('header object chip has a fixed width so the centred view tabs never move',
   const chip = css.match(/\n\.header-breadcrumb\s*\{([^}]*)\}/);
   assert.ok(chip && /\n\s*width:\s*240px;/.test(chip[1]) && /max-width:\s*240px/.test(chip[1]));
 });
+
+test('phone header wraps to two rows instead of a hidden sideways scroller', () => {
+  const header = read('components/TopHeader.ts');
+  const block = header.slice(header.indexOf('@media (max-width: 900px)'));
+  assert.ok(block.length > 0 && /flex-wrap:\s*wrap/.test(block), 'header must wrap below 900px');
+  assert.ok(/overflow:\s*visible/.test(block) && /flex-basis:\s*100%/.test(block));
+  assert.ok(/grid-template-rows:\s*auto minmax\(0, 1fr\) auto !important/.test(block), 'shell row must grow with the header');
+  const bar = read('components/WorkspaceBar.ts');
+  const phone = bar.slice(bar.indexOf('@media (max-width: 720px)'));
+  // Labels are visually hidden, never display:none, so each tab keeps its accessible name.
+  assert.ok(/\.cgs-ws-tab > span \{[^}]*clip: rect\(0 0 0 0\)/.test(phone));
+});
+
+test('2D profiler and region-stats cards stack on phones', () => {
+  const css = read('styles/observatory-2d-inspector.css');
+  const block = css.slice(css.lastIndexOf('@media (max-width: 600px)'));
+  assert.ok(/\.obs2d-drawer \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/.test(block));
+});
