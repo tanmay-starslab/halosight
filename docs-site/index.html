@@ -141,6 +141,7 @@
           <li><a class="toc-link" href="#reproducible-science">Reproducible Science &amp; Benchmarks</a></li>
           <li><a class="toc-link toc-sub" href="#paper-packages">Paper Packages &amp; .halosight.json</a></li>
           <li><a class="toc-link toc-sub" href="#golden-benchmarks">28 Golden Science Benchmarks</a></li>
+          <li><a class="toc-link toc-sub" href="#thor-salsa-validation">THOR and SALSA Validation</a></li>
         </ul>
       </div>
     </aside>
@@ -1063,6 +1064,24 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             <pre><code># Run all 28 Golden Science Validation Benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
+          </div>
+
+          <h3 id="thor-salsa-validation">THOR and SALSA Validation</h3>
+          <p>
+            <code>crates/cgs-core/tests/thor_salsa_validation.rs</code> checks Voronoi column densities, Voigt optical depths
+            and the curve of growth against closed-form solutions of the equations used by SALSA
+            (Nelson et al. 2025, <a href="https://arxiv.org/abs/2510.19904">arXiv:2510.19904</a>) and THOR
+            (Byrohl &amp; Nelson 2025, <a href="https://arxiv.org/abs/2507.11603">arXiv:2507.11603</a>).
+            It does not run either code or compare with SALSA's published spectra yet.
+          </p>
+          <ul>
+            <li>Column density: 1e-4 relative; optical depth <code>&tau;(v)</code>: 1e-4; curve of growth: 2 to 3%.</li>
+            <li>Fe XVII 15.01: <code>f</code> = 2.31, <code>&Gamma;</code> = 2.28e13 s<sup>-1</sup> (NIST ASD), matching the EBIT measurement <code>f</code> = 2.32 &plusmn; 0.17 (K&uuml;hn et al. 2022).</li>
+            <li>Default sightlines: 2 R<sub>vir</sub> (CGM), 2 R<sub>200c</sub> (ICM), one box crossing (cold ISM, IGM).</li>
+          </ul>
+          <p>Details: <code>docs/VALIDATION_THOR_SALSA.md</code>.</p>
+          <div class="code-block" data-lang="bash">
+            <pre><code>cargo test -p cgs-core --test thor_salsa_validation</code></pre>
           </div>
         </section>
 

@@ -93,7 +93,7 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | :--- | :--- |
 | `?` | Toggle Keyboard Shortcuts Overlay |
 | `⌘K` / `Ctrl+K` | Open Fuzzy Command Palette |
-| `⌘,` / `Ctrl+,` | Open Studio Settings (6-Style Icon System, Tooltips, Publication Math, Accessibility, Audio) |
+| `⌘,` / `Ctrl+,` | Open Studio Settings (7-Style Icon System, Tooltips, Publication Math, Accessibility, Audio) |
 | `⌘O` / `Ctrl+O` | Open Local Simulation / IllustrisTNG 39-Field Search |
 | `⌘B` / `\` | Toggle Left Object Rail |
 | `Alt+Shift+1` / `2` / `3` / `4` | Switch Workspace Tab (`3D View` / `2D Maps` / `Spectra` / `Studio`) |

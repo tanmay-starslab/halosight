@@ -1,6 +1,13 @@
 import '../styles/palette-card-shell.css';
 import '../styles/help-modal.css';
-import { API_BASE, checkForUpdates } from '../api/client';
+import {
+  API_BASE,
+  checkForUpdates,
+  desktopUpdateCheck,
+  desktopUpdateInstall,
+  isTauriRuntime,
+  pickInstallerAsset,
+} from '../api/client';
 import { APP_VERSION } from '../data/catalog';
 import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -857,7 +864,14 @@ export class HelpModal {
 
   private async runUpdateCheck(): Promise<void> {
     this.updateBodyEl.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking release status…</div>`;
-    const res: UpdateCheckResult = await checkForUpdates();
+    const [res, desk]: [UpdateCheckResult, Awaited<ReturnType<typeof desktopUpdateCheck>>] =
+      await Promise.all([checkForUpdates(), desktopUpdateCheck()]);
+    // Signed in-app install only when the shell has an updater key and its manifest offers a newer build.
+    const canInstall = Boolean(desk?.enabled && desk.available);
+    if (canInstall && desk?.version) {
+      res.latest_version = desk.version;
+      res.update_available = true;
+    }
     const statusLine = res.update_available
       ? `Update available: v${res.latest_version} (current: v${res.current_version})`
       : res.status === 'offline'
@@ -870,8 +884,9 @@ export class HelpModal {
         ? 'update-dot update-dot-offline'
         : 'update-dot update-dot-ok';
 
-    const bestAsset = res.assets?.[0];
-    const primaryHref = bestAsset?.browser_download_url || res.release_url;
+    // The server reports its own OS, which is the user's machine only inside the desktop app.
+    const bestAsset = isTauriRuntime() ? pickInstallerAsset(res.assets, res.platform, res.arch) : undefined;
+    const primaryHref = bestAsset?.url || res.release_url;
     const primaryLabel = res.update_available
       ? bestAsset
         ? `Download ${bestAsset.name}`
@@ -897,10 +912,30 @@ export class HelpModal {
         <button class="mini-pill-btn" style="height:30px;padding:0 11px;" data-action="recheck-update">Re-check</button>
         <div style="display:flex;gap:8px;">
           <button class="mini-pill-btn" style="height:30px;padding:0 12px;" data-action="dismiss-update">Close</button>
-          <a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>
+          ${
+            canInstall
+              ? `<button class="primary-btn" style="height:30px;padding:0 14px;" data-action="install-update">Install and restart</button>`
+              : `<a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`
+          }
         </div>
       </div>
+      <div data-slot="update-error" class="mono" role="alert" style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;" hidden></div>
     `;
+
+    const installBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="install-update"]');
+    installBtn?.addEventListener('click', () => {
+      uisfx.play('click');
+      installBtn.disabled = true;
+      installBtn.textContent = 'Installing…';
+      desktopUpdateInstall().catch((err: unknown) => {
+        installBtn.disabled = false;
+        installBtn.textContent = 'Install and restart';
+        const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+        if (!errEl) return;
+        errEl.hidden = false;
+        errEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
+      });
+    });
 
     this.updateBodyEl.querySelector('[data-action="recheck-update"]')?.addEventListener('click', () => {
       uisfx.play('click');

@@ -39,13 +39,22 @@ pub enum AtlasScale {
 
 impl AtlasScale {
     pub fn from_slug(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ism" | "multiphase-ism" => Some(Self::Ism),
-            "cgm" | "cgm-atlas" => Some(Self::Cgm),
-            "icm" | "icm-atlas" => Some(Self::Icm),
-            "igm" | "igm-atlas" => Some(Self::Igm),
-            _ => None,
-        }
+        // Zero-allocation ASCII case-insensitive match (no `to_ascii_lowercase` String).
+        const SLUGS: [(&str, AtlasScale); 8] = [
+            ("ism", AtlasScale::Ism),
+            ("multiphase-ism", AtlasScale::Ism),
+            ("cgm", AtlasScale::Cgm),
+            ("cgm-atlas", AtlasScale::Cgm),
+            ("icm", AtlasScale::Icm),
+            ("icm-atlas", AtlasScale::Icm),
+            ("igm", AtlasScale::Igm),
+            ("igm-atlas", AtlasScale::Igm),
+        ];
+        let trimmed = s.trim();
+        SLUGS
+            .iter()
+            .find(|(slug, _)| trimmed.eq_ignore_ascii_case(slug))
+            .map(|&(_, scale)| scale)
     }
 
     pub fn slug(self) -> &'static str {
@@ -449,16 +458,24 @@ impl DiskCache {
             return report;
         }
 
-        let pinned_paths: HashSet<PathBuf> = self
-            .pinned
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        let is_protected = |p: &Path| {
-            protected.is_some_and(|ex| ex == p) || pinned_paths.contains(p)
+        // Snapshot pinned paths only when any are pinned (the common case is none, which
+        // skips cloning every key into a fresh `HashSet`).
+        let pinned_paths: Option<HashSet<PathBuf>> = {
+            let map = self
+                .pinned
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.is_empty() {
+                None
+            } else {
+                Some(map.keys().cloned().collect())
+            }
         };
+        let is_protected = |p: &Path| {
+            protected.is_some_and(|ex| ex == p)
+                || pinned_paths.as_ref().is_some_and(|set| set.contains(p))
+        };
+        const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
         struct Candidate {
             path: PathBuf,
@@ -493,18 +510,17 @@ impl DiskCache {
                 }
                 let size = meta.len();
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
 
                 // Never delete active concurrent temp files; only clean orphaned ones > 1 hour old.
                 if is_temp_cache_file(&path) {
-                    let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-                    if age > Duration::from_secs(3600) && fs::remove_file(&path).is_ok() {
+                    if age > ORPHAN_TMP_MAX_AGE && fs::remove_file(&path).is_ok() {
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
                     }
                     continue;
                 }
 
                 let ttl = self.ttl_for_path(&path);
-                let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
                 if age > ttl && !is_protected(&path) {
                     if fs::remove_file(&path).is_ok() {
                         report.expired_removed += 1;
@@ -548,8 +564,9 @@ impl DiskCache {
             }
         }
 
-        // Remove empty child subdirectories deepest-first (never removing self.root).
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        // Remove empty child subdirectories deepest-first (never removing self.root);
+        // depth keys are computed once per directory instead of per comparison.
+        dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
         for dir in dirs {
             if dir != self.root {
                 let _ = fs::remove_dir(&dir);
@@ -748,6 +765,78 @@ mod tests {
             .expect("stale entry should still be readable");
         assert_eq!(stale.bytes, b"hello-atlas");
         assert_eq!(stale.status, DiskCacheEntryStatus::Stale);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn from_slug_reference(s: &str) -> Option<AtlasScale> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ism" | "multiphase-ism" => Some(AtlasScale::Ism),
+            "cgm" | "cgm-atlas" => Some(AtlasScale::Cgm),
+            "icm" | "icm-atlas" => Some(AtlasScale::Icm),
+            "igm" | "igm-atlas" => Some(AtlasScale::Igm),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn wave114b_atlas_golden_parity() {
+        // 1. Zero-allocation `from_slug` matches the lowercase-String reference.
+        for input in [
+            "ism", "ISM", " Ism ", "multiphase-ism", "MULTIPHASE-ISM", "cgm", "Cgm-Atlas", "\tcgm\n",
+            "icm", "ICM-atlas", "igm", "IGM-ATLAS", "", " ", "cgmx", "cgm-atlas2", "atlas", "ıgm",
+            "İSM", "cgm/", "c gm",
+        ] {
+            assert_eq!(AtlasScale::from_slug(input), from_slug_reference(input), "from_slug({input:?})");
+        }
+        for scale in [AtlasScale::Ism, AtlasScale::Cgm, AtlasScale::Icm, AtlasScale::Igm] {
+            assert_eq!(AtlasScale::from_slug(scale.slug()), Some(scale));
+        }
+
+        // 2. Prune sweep: unpinned fast path + pinned snapshot path + orphan temp cleanup +
+        //    deepest-first empty-dir removal.
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-w114b-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = DiskCache::new(&dir)
+            .with_max_bytes(u64::MAX)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(3600))
+            .with_prune_interval(Duration::from_secs(3600));
+        let a = cache.write_cached(AtlasScale::Icm, "deep/nested/a.bin", &[1u8; 100]).unwrap();
+        let b = cache.write_cached(AtlasScale::Icm, "deep/b.bin", &[2u8; 200]).unwrap();
+        let c = cache.write_cached(AtlasScale::Igm, "c.json", &[b'{'; 50]).unwrap();
+        let orphan = dir.join("icm").join(".orphan.1.1.tmp");
+        fs::write(&orphan, [9u8; 7]).unwrap();
+
+        // Pin `a`; at now + 2 h every file is expired, but `a` must survive.
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        let guard = cache.pin_path(&a);
+        let rep = cache.prune_at(future);
+        assert_eq!(rep.expired_removed, 2);
+        assert_eq!(rep.lru_removed, 0);
+        assert_eq!(rep.bytes_freed, 200 + 50 + 7);
+        assert_eq!(rep.remaining_bytes, 100);
+        assert!(a.exists());
+        assert!(!b.exists() && !c.exists() && !orphan.exists());
+        assert!(!dir.join("igm").exists(), "empty scale dir should be removed");
+        assert!(dir.join("icm/deep/nested").is_dir());
+
+        // `protected` exclusion without pins still shields the file.
+        drop(guard);
+        let rep_protected = cache.prune_at_excluding(future, Some(&a));
+        assert_eq!(rep_protected.expired_removed, 0);
+        assert!(a.exists());
+
+        // Unpinned fast path removes it and then every now-empty directory, deepest first.
+        let rep_unpinned = cache.prune_at(future);
+        assert_eq!(rep_unpinned.expired_removed, 1);
+        assert_eq!(rep_unpinned.bytes_freed, 100);
+        assert_eq!(rep_unpinned.remaining_bytes, 0);
+        assert!(!dir.join("icm").exists());
+        assert!(dir.is_dir(), "cache root must never be removed");
 
         let _ = fs::remove_dir_all(&dir);
     }

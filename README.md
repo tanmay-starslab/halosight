@@ -38,7 +38,7 @@ HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIR
 - **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
 - **Crisp `yt`-Grade `256^3` 2D Maps, DS9 `.reg` & Blink:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps at crisp `yt`-grade `256^3` resolution with halo-centric `R_vir` framing, DS9 `.reg` region overlays, multi-frame Blink comparison, radial `N(b)` profiles, and sightline `T-n_H` phase diagrams.
 - **120 Labs Hub Tools & 46 Dual-Engine Astronomy Toolkits:** Unified access to **120 astrophysics tools** across 5 science categories, including **46 Dual-Engine Toolkits** pairing fast pure-Rust numerical kernels with optional local Python/CLI engines (`GalaPy`, `rbcodes`, `galax`, `halox`, `DSPS / Diffstar`, `Powderday / Firefly`, `grizli`, `msaexp`, `pyigm`, `PIANISTpy`, `Agama`, `linetools`, `RASCAS / COLT`, `SMART`, `VoigtFit`, `THOR`, `CLOUDY`, `Prospector`, `BAGPIPES`, `CIGALE`, `SKIRT`, `pPXF`, `RADEX`, `PyNeb`, `XSPEC`, and more).
-- **Scripting, MCP & Reproducible Benchmarks:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 28-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, FITS/CSV/LaTeX exports, and the reproducible *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) and [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)).
+- **Scripting, MCP & Reproducible Benchmarks:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 38-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 28-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, FITS/CSV/LaTeX exports, and the reproducible *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) and [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)).
 - **Calm Graphite Workbench UX, Zero-CDN `/docs` & Workspace Modes:** Built on the **Calm Graphite** Dark (`#171717` / `#212121` / `#2a2a2a`) and **Warm-Neutral** Light (`#f9f9f9` / `#ffffff` / `#f4f4f4`) theme system (`T`), an offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and a **7-Style live-switchable Icon System** (`Monochrome Integrated` default, plus `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
 
 ### Physics Scope and Assumptions
@@ -134,7 +134,7 @@ make check
 ./target/release/cgs dsps --preset mw_starforming_z0 --json
 ```
 
-See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 84-method Python SDK, and 30-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
+See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 95-method Python SDK, and 38-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
 
 ---
 
@@ -148,7 +148,7 @@ See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*
 | **120 Labs Hub Tools & 46 Dual-Engine Toolkits** | 120 categorized astrophysics tools across 5 science domains and 46/46 Dual-Engine Toolkits (`/api/toolkits/<slug>/{status,run}`), pairing pure-Rust kernels with optional local Python/CLI engines across SED synthesis, CGM spectroscopy, galactic dynamics, MCRT, lensing, cosmology, and compact objects. |
 | **3D Render Studio, LOD & Astro-3DGS** | 6-Tab Pro 3D Render Studio (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`), Google-Earth Progressive 3D LOD (`CGSPACK1`), Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1`, WebGPU compute EWA + WebGL2 fallback for 3D/2D rendering only), crisp `yt`-grade `256^3` 2D maps, DS9 `.reg` overlays, and Frame Blink. |
 | **Calm Graphite Workbench & Zero-CDN `/docs`** | Calm Graphite Dark / Warm-Neutral Light themes, quiet borderless chrome, offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and 7-Style live-switchable Icon System (`Monochrome Integrated` default, `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). |
-| **Remote Compute, SDK & Benchmarks** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 30-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), live IVOA TAP/ADQL queries, and the *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)). |
+| **Remote Compute, SDK & Benchmarks** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 38-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), live IVOA TAP/ADQL queries, and the *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)). |
 
 ---
 
@@ -226,7 +226,7 @@ If HaloSight contributes to your research, please cite [CITATION.cff](CITATION.c
 ```bibtex
 @software{Singh2026HaloSight,
   author       = {Singh, Tanmay},
-  title        = {{HaloSight: Real-Time Multiphase Astrophysics Engine and Native Workstation}},
+  title        = {{HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations}},
   year         = {2026},
   version      = {0.8.2},
   institution  = {Arizona State University (StarsLab)},

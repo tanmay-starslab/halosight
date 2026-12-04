@@ -745,8 +745,8 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         label: "Fe XVII 15.014",
         band: "X-ray",
         lambda_rest_a: 15.014,
-        f_osc: 2.49,
-        gamma_s: 2.70e13,
+        f_osc: 2.31, // NIST ASD, same source as ionization::ION_SPECS
+        gamma_s: 2.28e13,
         mass_amu: 55.845,
         doublet_partner: None,
         is_emission: false,
@@ -956,6 +956,29 @@ impl ScaleLinePreset {
                 IonId::MgII,
             ],
             Self::Igm => &[IonId::HI, IonId::CIV, IonId::OVI, IonId::OVII, IonId::OVIII],
+        }
+    }
+
+    /// Default sightline length [kpc] for this regime.
+    ///
+    /// CGM and ICM: a full halo traverse, `2 R` from `-R` to `+R` (pass `R_vir` for the CGM,
+    /// `R_200c` for the ICM), clamped to the box when `box_size_kpc` is finite and positive.
+    /// Cold ISM and IGM/WHIM: one crossing of the box (SALSA uses a fixed sightline length that
+    /// crosses the simulation volume once; Nelson et al. 2025, arXiv:2510.19904, Sects. 2.6 and 3).
+    /// Returns `0.0` when no finite positive length is available.
+    pub fn sightline_length_kpc(self, r_halo_kpc: f64, box_size_kpc: f64) -> f64 {
+        let ok = |x: f64| x.is_finite() && x > 0.0;
+        let mut len = f64::INFINITY;
+        if matches!(self, Self::Cgm | Self::Icm) && ok(r_halo_kpc) {
+            len = 2.0 * r_halo_kpc;
+        }
+        if ok(box_size_kpc) {
+            len = len.min(box_size_kpc);
+        }
+        if len.is_finite() {
+            len
+        } else {
+            0.0
         }
     }
 }

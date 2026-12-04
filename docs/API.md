@@ -63,6 +63,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
 | `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
 | `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+| `/api/volume/svo-zoom-plan` | `POST` | IGM-to-galaxy zoom ladder on the cached adaptive SVO: per-step LOD depth, VRAM, loaded cells in the view sphere, `.cgs-idx` shard selection for multi-file sources, and a ready `/api/simulation/open` crop request when the loaded sample is too sparse. Caps: 16 steps, zoom scale 0.25 kpc to 100 Mpc. |
 | `/api/svo/benchmark` | `POST` | Deterministic Adaptive Spatial SVO micro-benchmark (octree build, Rayon-parallel brick voxelization, sparse VRAM compression, and multi-ray empty-space-skipping traversal vs. dense equivalence). |
 | `/api/tng/simulations` | `GET` | IllustrisTNG Web API simulation catalog &amp; 39-field search schema. |
 | `/api/tng/verify-key` | `POST` | Verify an IllustrisTNG API key with transient retry/backoff resilience. |
@@ -166,7 +167,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **92 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **95 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
 ### MCP Server (`scripts/cgs_mcp_server.py`, 38 Tools)
 

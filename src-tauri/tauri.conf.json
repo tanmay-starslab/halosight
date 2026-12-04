@@ -42,6 +42,17 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "entitlements": "Entitlements.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/tanmay-starslab/halosight/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
   }
 }

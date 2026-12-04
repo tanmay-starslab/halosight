@@ -424,7 +424,7 @@ const ION_CORPUS: readonly IonKnowledgeEntry[] = [
     detectLimitLogN: 15.0,
     observatory: 'Athena X-IFU, LEM, XRISM',
     physics:
-      'Neon-like Fe XVII has a very large oscillator strength (f = 2.49 at 15.014 Å), making it a premier soft X-ray diagnostic of iron enrichment, AGN-driven heating, and cool-core cluster thermodynamics.',
+      'Neon-like Fe XVII has a very large oscillator strength (f = 2.31 at 15.014 Å), making it a premier soft X-ray diagnostic of iron enrichment, AGN-driven heating, and cool-core cluster thermodynamics.',
     aliases: /\b(fe\s*xvii|fexvii|fe17|15\.01)\b/i,
   },
 ];

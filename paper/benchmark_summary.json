@@ -1,7 +1,7 @@
 {
   "schema": "cgs-paper-benchmark-summary-v1",
-  "generated_utc": "2026-12-02T18:35:21Z",
-  "software_version": "0.6.0",
+  "generated_utc": "2026-12-04T11:04:34Z",
+  "software_version": "0.8.2",
   "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
   "all_passed": true,
   "passed_count": 10,
@@ -9,7 +9,7 @@
   "citation_cff": {
     "path": "CITATION.cff",
     "cff_version": "1.2.0",
-    "version": "0.6.0",
+    "version": "0.8.2",
     "license": "MIT",
     "title": "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations",
     "valid": true
@@ -21,7 +21,7 @@
     "bib_entries_count": 68,
     "unresolved_citations": [],
     "unused_bib_entries": [],
-    "word_count_approx": 2319,
+    "word_count_approx": 2626,
     "valid": true
   },
   "benchmarks": [
@@ -36,7 +36,7 @@
         "true_log_nh": -3.0,
         "true_log_z": -0.5
       },
-      "elapsed_ms": 473.316,
+      "elapsed_ms": 356.363,
       "id": "bayesian_mcmc_recovery",
       "measured_value": "0.001 dex, 0.018 dex",
       "metric_label": "|Delta log nH|, |Delta log Z| [dex]",
@@ -47,13 +47,13 @@
     },
     {
       "details": {
-        "closed_box_max_rel_error": 1.6237766358641336e-09,
+        "closed_box_max_rel_error": 1.6237762708681995e-09,
         "mw_final_oh_12": 8.820946127616217,
-        "mw_max_conservation_rel_error": 1.2063374113735663e-15
+        "mw_max_conservation_rel_error": 1.072500713416444e-15
       },
-      "elapsed_ms": 390.268,
+      "elapsed_ms": 59.819,
       "id": "chem_evo_conservation",
-      "measured_value": "1.21e-15 / 1.62e-9",
+      "measured_value": "1.07e-15 / 1.62e-9",
       "metric_label": "5-reservoir rel. err. / Closed-box err.",
       "module": "cgs_core::chem_evo",
       "name": "RK4 Multi-Zone Chemical Evolution & Closed-Box Limit",
@@ -63,13 +63,13 @@
     {
       "details": {
         "f_hi_cold_1cm3_1e3k": 1.0,
-        "f_ovi_whim_3e5k": 0.2213958218354838,
+        "f_ovi_whim_3e5k": 0.22139582183548384,
         "max_f": 1.0,
         "min_f": 0.0,
-        "ovi_cie_c17_c23_abs_diff": 1.138869079592153e-05,
+        "ovi_cie_c17_c23_abs_diff": 1.1388690795893774e-05,
         "total_evals": 6720
       },
-      "elapsed_ms": 5.916,
+      "elapsed_ms": 3.774,
       "id": "cloudy_ionization_bounds",
       "measured_value": "6720 evals, f_HI=1.000, f_OVI=0.221",
       "metric_label": "Grid evals in [0,1], f_HI(cold), f_OVI(3e5 K)",
@@ -82,12 +82,12 @@
       "details": {
         "e_dot_cr_erg_s": 3e+40,
         "kappa_cm2_s": 3e+28,
-        "max_rel_err": 8.073097275188275e-15,
+        "max_rel_err": 1.4860331155946293e-14,
         "n_shells": 64
       },
-      "elapsed_ms": 0.055,
+      "elapsed_ms": 0.054,
       "id": "cosmic_ray_diffusion",
-      "measured_value": "8.07e-15",
+      "measured_value": "1.49e-14",
       "metric_label": "Max |e_num - e_exact| / e_exact (64 shells)",
       "module": "cgs_core::cosmic_rays",
       "name": "Spherical Finite-Volume CR Pure-Diffusion Analytical Limit",
@@ -96,12 +96,12 @@
     },
     {
       "details": {
-        "dm_z1_fd085_pc_cm3": 921.94813030009,
-        "dm_z1_fd100_pc_cm3": 1084.6448591765766,
+        "dm_z1_fd085_pc_cm3": 921.9481303000905,
+        "dm_z1_fd100_pc_cm3": 1084.644859176577,
         "fd_linearity_err": 0.0,
-        "macquart_pdf_norm_err": 2.1550897758570997e-06
+        "macquart_pdf_norm_err": 2.155089776301189e-06
       },
-      "elapsed_ms": 0.234,
+      "elapsed_ms": 0.18,
       "id": "frb_macquart_z1",
       "measured_value": "921.95 pc cm^-3 (err 2.16e-6)",
       "metric_label": "<DM(z=1, f_d=0.85)> [pc cm^-3], PDF norm err.",
@@ -112,13 +112,13 @@
     },
     {
       "details": {
-        "max_roundtrip_err": 7.747050528553898e-16,
+        "max_roundtrip_err": 8.163159687020606e-16,
         "n_points": 1024,
-        "parseval_rel_err": 3.5105866391309287e-16
+        "parseval_rel_err": 1.7552933195654644e-16
       },
-      "elapsed_ms": 0.976,
+      "elapsed_ms": 0.704,
       "id": "igm_fft_parseval",
-      "measured_value": "3.51e-16 / 7.75e-16",
+      "measured_value": "1.76e-16 / 8.16e-16",
       "metric_label": "Parseval rel. err. / Round-trip max err.",
       "module": "cgs_core::igm_eor",
       "name": "Pure-Rust 1D Radix-2 FFT Parseval & Round-Trip Identity",
@@ -132,7 +132,7 @@
         "dusty_delta_v_peak_kms": 70.0,
         "dusty_f_esc": 0.483
       },
-      "elapsed_ms": 170.308,
+      "elapsed_ms": 236.492,
       "id": "lya_mcrt_conservation",
       "measured_value": "1.000000 / 0.483",
       "metric_label": "f_esc(tau_d=0) / f_esc(tau_d=0.5)",
@@ -151,7 +151,7 @@
         "h0_kms_mpc": 67.36,
         "sigma_crit_z03_z10_msun_kpc2": 2745713326.220579
       },
-      "elapsed_ms": 0.03,
+      "elapsed_ms": 0.046,
       "id": "planck18_cosmology",
       "measured_value": "3402.69 Mpc (err 2.75e-12)",
       "metric_label": "D_M(z=1) [Mpc], quad. rel. err.",
@@ -165,14 +165,14 @@
         "bricks_hit": 8,
         "bricks_total": 512,
         "culled_pct": 98.4375,
-        "kdtree_128nn_us": 957.347,
-        "kdtree_speedup_x": 60.973575934326846,
-        "linear_128nn_us": 58372.87,
+        "kdtree_128nn_us": 984.7,
+        "kdtree_speedup_x": 45.017244846146035,
+        "linear_128nn_us": 44328.481,
         "raycast_cells_traversed": 50
       },
-      "elapsed_ms": 221.801,
+      "elapsed_ms": 119.056,
       "id": "spatial_morton_kdtree",
-      "measured_value": "98.4% culled / 61.0x speedup",
+      "measured_value": "98.4% culled / 45.0x speedup",
       "metric_label": "Brick culling / KD-tree speedup (10k cells)",
       "module": "cgs_core::{io::brick_index,raycast}",
       "name": "63-Bit Morton Brick Culling & KD-Tree Voronoi Raycast Speedup",
@@ -183,10 +183,10 @@
       "details": {
         "max_batch4_err": 0.0,
         "max_gaussian_err": 0.0,
-        "norm_rel_err": 3.104066815848768e-08,
+        "norm_rel_err": 3.1040667907937173e-08,
         "wing_rel_err_u100": 0.0001500275081285783
       },
-      "elapsed_ms": 2.853,
+      "elapsed_ms": 3.047,
       "id": "voigt_faddeeva",
       "measured_value": "0.00e0 / 3.10e-8",
       "metric_label": "Max |H_batch - H_scalar| / norm rel. err.",

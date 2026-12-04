@@ -17,6 +17,15 @@ describe('unified3d hostedCatalogRows', () => {
     assert.equal(hostedCatalogRows(catalog).length, catalog.entries.length);
   });
 
+  it('every shipped catalog row has an id and finite 3D endpoints', () => {
+    const catalog = JSON.parse(readFileSync(resolve(repo, 'portals/cgm/data/catalog.json'), 'utf8'));
+    const vec3 = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+    for (const row of hostedCatalogRows(catalog) as Array<Record<string, unknown>>) {
+      assert.ok(typeof row.id === 'string' && row.id.length > 0, 'row without id');
+      assert.ok(vec3(row.p0) && vec3(row.p1), `${row.id}: p0/p1 missing or not finite`);
+    }
+  });
+
   it('loadHostedCatalog keeps every row of the catalog', () => {
     const load = html.match(/async loadHostedCatalog\(\) \{[\s\S]*?\n {2}\}/)?.[0];
     assert.ok(load, 'loadHostedCatalog not found');

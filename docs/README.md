@@ -9,6 +9,7 @@ Find the right guide by what you want to do.
 | Install, browse all 901 objects, cast sightlines, and learn keyboard shortcuts | **[docs/GUIDE.md](GUIDE.md)** |
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY c17.03 LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
+| See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |
 | Call REST endpoints, script `/ws/live` from Python/Jupyter, or run `cgs-cli` | **[docs/API.md](API.md)** |
 | Understand crate layout, invariants (C1–C6), binary wire formats, and ADRs | **[ARCHITECTURE.md](../ARCHITECTURE.md)** |
 | Run a 2-minute live conference or referee demonstration | **[DEMO.md](../DEMO.md)** |

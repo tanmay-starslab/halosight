@@ -476,6 +476,9 @@ pub struct CloudyEmissivitiesResponse {
 
 /// Reference flagship observatory/instrument and 5-sigma surface brightness limit
 /// (`log10(erg s^-1 cm^-2 arcsec^-2)`) for each of the 12 embedded CLOUDY c17.03 lines.
+///
+/// Retained as the string-keyed golden reference for [`REFERENCE_FACILITY_BY_LINE`].
+#[cfg(test)]
 fn reference_facility_for_line(line_id: &str) -> (&'static str, f64) {
     match line_id {
         "Ha_6563" | "OIII_5007" | "OII_3727" | "NII_6583" => ("MUSE / KCWI", -19.0),
@@ -486,6 +489,23 @@ fn reference_facility_for_line(line_id: &str) -> (&'static str, f64) {
         _ => ("MUSE / KCWI", -19.0),
     }
 }
+
+/// [`reference_facility_for_line`] precomputed in exact LUT index order `0..12`, so the
+/// 12-line evaluation loop skips per-line string matching.
+const REFERENCE_FACILITY_BY_LINE: [(&str, f64); NUM_LINES] = [
+    ("MUSE / KCWI", -19.0),
+    ("KCWI / MUSE", -19.0),
+    ("MUSE / KCWI", -19.0),
+    ("MUSE / KCWI", -19.0),
+    ("MUSE / KCWI", -19.0),
+    ("KCWI", -19.2),
+    ("Aspera / HWO", -18.5),
+    ("Aspera / HWO", -18.5),
+    ("Aspera / HWO", -18.5),
+    ("Athena X-IFU", -20.0),
+    ("Athena X-IFU", -20.0),
+    ("Athena X-IFU", -20.0),
+];
 
 /// Evaluate all 12 CLOUDY c17.03 emission lines at `(log10 nH, log10 T, log10 Z/Zsun)` over a
 /// uniform path length `path_kpc` at cosmological redshift `redshift` from the exact embedded
@@ -544,10 +564,13 @@ pub fn evaluate_all_emissivities_at_z(
     let coord = EmissivityGridCoord::new(log_nh_eff, log_z_eff, log_t_eff);
     let mut lines = Vec::with_capacity(NUM_LINES);
 
-    for (idx, spec) in EMISSION_LINES.iter().enumerate() {
+    for (idx, (spec, &(facility, limit_log_sb))) in EMISSION_LINES
+        .iter()
+        .zip(REFERENCE_FACILITY_BY_LINE.iter())
+        .enumerate()
+    {
         let log_emissivity = coord.eval_line(idx);
         let log_sb = log_emissivity + sb_offset;
-        let (facility, limit_log_sb) = reference_facility_for_line(spec.id);
         lines.push(EmissionLinePrediction {
             id: spec.id.to_string(),
             label: spec.label.to_string(),
@@ -1025,6 +1048,49 @@ mod tests {
             ("FeXXV", 11),
         ] {
             assert_eq!(line_index_by_id(alias), Some(expected));
+        }
+    }
+
+    #[test]
+    fn wave114b_emissivity_golden_parity() {
+        // Hoisted index-ordered facility table == string-keyed reference for every line.
+        for (idx, spec) in EMISSION_LINES.iter().enumerate() {
+            let (fac_ref, lim_ref) = reference_facility_for_line(spec.id);
+            let (fac_got, lim_got) = REFERENCE_FACILITY_BY_LINE[idx];
+            assert_eq!(fac_got, fac_ref, "facility mismatch for {}", spec.id);
+            assert_eq!(lim_got.to_bits(), lim_ref.to_bits(), "limit mismatch for {}", spec.id);
+        }
+        assert_eq!(reference_facility_for_line("unknown"), ("MUSE / KCWI", -19.0));
+
+        // Full 12-line evaluation bit-exact vs. a per-line reference evaluation.
+        let states = [
+            (-3.0_f64, 5.5_f64, 0.0_f64, 10.0_f64, 0.0_f64),
+            (-8.5, 4.2, -5.0, 1.0, 0.3),
+            (5.0, 7.1, 1.7, 250.0, 2.0),
+            (-1.234, 6.789, -0.42, 37.5, 0.75),
+            (f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::NAN),
+            (-12.5, 2.0, 3.0, 0.0, -1.0),
+        ];
+        for &(log_nh, log_t, log_z, path, z) in &states {
+            let got = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, path, z);
+            assert_eq!(got.lines.len(), NUM_LINES);
+            let sb_offset = (got.path_kpc * CM_PER_KPC).log10()
+                - LOG10_4PI_ARCSEC2_PER_SR
+                - 4.0 * (1.0 + got.redshift).log10();
+            for (idx, (line, spec)) in got.lines.iter().zip(EMISSION_LINES.iter()).enumerate() {
+                let log_eps_ref = log10_emissivity(idx, got.log_nh, got.log_z_sun, got.log_t);
+                let log_sb_ref = log_eps_ref + sb_offset;
+                let (fac_ref, lim_ref) = reference_facility_for_line(spec.id);
+                assert_eq!(line.id, spec.id);
+                assert_eq!(line.label, spec.label);
+                assert_eq!(line.band, spec.band);
+                assert_eq!(line.wavelength_a.to_bits(), spec.wave_a.to_bits());
+                assert_eq!(line.log_emissivity.to_bits(), log_eps_ref.to_bits());
+                assert_eq!(line.log_sb.to_bits(), log_sb_ref.to_bits());
+                assert_eq!(line.reference_facility, fac_ref);
+                assert_eq!(line.facility_limit_log_sb.to_bits(), lim_ref.to_bits());
+                assert_eq!(line.detectable, log_sb_ref >= lim_ref);
+            }
         }
     }
 }

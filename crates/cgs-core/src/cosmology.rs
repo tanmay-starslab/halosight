@@ -126,6 +126,13 @@ impl FlatLcdmCosmology {
     /// in the bounded variable $w = (1 + z')^{-1/2} \in [(1+z)^{-1/2}, 1]$:
     /// $\int_0^z \frac{dz'}{\sqrt{\Omega_m (1+z')^3 + \Omega_\Lambda}} = \int_{(1+z)^{-1/2}}^1 \frac{2\,dw}{\sqrt{\Omega_m + \Omega_\Lambda w^6}}$.
     pub fn luminosity_distance_mpc(self, z: f64) -> f64 {
+        self.luminosity_distance_kernel(z, C_KMS / self.h0_kms_mpc)
+    }
+
+    /// Shared Gauss-Legendre kernel for [`Self::luminosity_distance_mpc`] with the
+    /// redshift-invariant Hubble distance `c / H0` hoisted by the caller.
+    #[inline]
+    fn luminosity_distance_kernel(self, z: f64, hubble_distance_mpc: f64) -> f64 {
         let z_clamped = z.max(1.0e-5);
         let sqrt_zp1 = (1.0 + z_clamped).sqrt();
         let w_lo = 1.0 / sqrt_zp1;
@@ -148,7 +155,48 @@ impl FlatLcdmCosmology {
             sum += GL16_HALF_W[i] * ((sm + sp) / (sm * sp));
         }
         let dc = 2.0 * w_half * sum;
-        (1.0 + z_clamped) * (C_KMS / self.h0_kms_mpc) * dc
+        (1.0 + z_clamped) * hubble_distance_mpc * dc
+    }
+
+    /// Batch luminosity distances $d_L(z_i)$ in Mpc, bit-identical to calling
+    /// [`Self::luminosity_distance_mpc`] per element, with `c / H0` hoisted out of the loop.
+    /// `out` is cleared and refilled (reusing its allocation across calls).
+    pub fn luminosity_distances_mpc_into(self, zs: &[f64], out: &mut Vec<f64>) {
+        let hubble_distance_mpc = C_KMS / self.h0_kms_mpc;
+        out.clear();
+        out.reserve(zs.len());
+        out.extend(
+            zs.iter()
+                .map(|&z| self.luminosity_distance_kernel(z, hubble_distance_mpc)),
+        );
+    }
+
+    /// Redshift-invariant prefactors of [`Self::cosmic_age_gyr`].
+    #[inline]
+    fn cosmic_age_kernel(self) -> CosmicAgeKernel {
+        if self.omega_l > 0.0 && self.omega_m > 0.0 {
+            let sqrt_ol = self.omega_l.sqrt();
+            CosmicAgeKernel::Lcdm {
+                prefactor: 2.0 * self.t_hubble_gyr() / (3.0 * sqrt_ol),
+                sqrt_ol_over_om: (self.omega_l / self.omega_m).sqrt(),
+            }
+        } else if self.omega_m > 0.0 {
+            CosmicAgeKernel::EinsteinDeSitter {
+                prefactor: 2.0 * self.t_hubble_gyr() / (3.0 * self.omega_m.sqrt()),
+            }
+        } else {
+            CosmicAgeKernel::Empty
+        }
+    }
+
+    /// Batch cosmic ages $t(z_i)$ in Gyr, bit-identical to calling [`Self::cosmic_age_gyr`]
+    /// per element, with the `sqrt`/division prefactors hoisted out of the loop.
+    /// `out` is cleared and refilled (reusing its allocation across calls).
+    pub fn cosmic_ages_gyr_into(self, zs: &[f64], out: &mut Vec<f64>) {
+        let kernel = self.cosmic_age_kernel();
+        out.clear();
+        out.reserve(zs.len());
+        out.extend(zs.iter().map(|&z| kernel.eval(z)));
     }
 
     /// Exact closed-form flat $\Lambda$CDM cosmic age $t(z)$ in Gyr
@@ -156,17 +204,7 @@ impl FlatLcdmCosmology {
     /// with Einstein-de Sitter fallback for $\Omega_\Lambda \le 0$.
     #[inline]
     pub fn cosmic_age_gyr(self, z: f64) -> f64 {
-        let zp1 = 1.0 + z.max(0.0);
-        let a_3_2 = 1.0 / (zp1 * zp1.sqrt());
-        if self.omega_l > 0.0 && self.omega_m > 0.0 {
-            let sqrt_ol = self.omega_l.sqrt();
-            let arg = (self.omega_l / self.omega_m).sqrt() * a_3_2;
-            (2.0 * self.t_hubble_gyr() / (3.0 * sqrt_ol)) * arg.asinh()
-        } else if self.omega_m > 0.0 {
-            (2.0 * self.t_hubble_gyr() / (3.0 * self.omega_m.sqrt())) * a_3_2
-        } else {
-            0.0
-        }
+        self.cosmic_age_kernel().eval(z)
     }
 
     /// Exact closed-form inverse redshift $z(t)$ from cosmic age $t$ [Gyr]
@@ -282,6 +320,30 @@ impl FlatLcdmCosmology {
 impl Default for FlatLcdmCosmology {
     fn default() -> Self {
         Self::PLANCK18
+    }
+}
+
+/// Hoisted redshift-invariant prefactors for the closed-form cosmic age $t(z)$.
+#[derive(Debug, Clone, Copy)]
+enum CosmicAgeKernel {
+    Lcdm { prefactor: f64, sqrt_ol_over_om: f64 },
+    EinsteinDeSitter { prefactor: f64 },
+    Empty,
+}
+
+impl CosmicAgeKernel {
+    #[inline]
+    fn eval(self, z: f64) -> f64 {
+        let zp1 = 1.0 + z.max(0.0);
+        let a_3_2 = 1.0 / (zp1 * zp1.sqrt());
+        match self {
+            Self::Lcdm {
+                prefactor,
+                sqrt_ol_over_om,
+            } => prefactor * (sqrt_ol_over_om * a_3_2).asinh(),
+            Self::EinsteinDeSitter { prefactor } => prefactor * a_3_2,
+            Self::Empty => 0.0,
+        }
     }
 }
 
@@ -571,5 +633,76 @@ mod tests {
             assert_eq!(cosmo.redshift_from_cosmic_age(100.0), 0.0);
             assert_eq!(cosmo.redshift_from_cosmic_age(0.01), 40.0);
         }
+    }
+
+    fn cosmic_age_reference(c: FlatLcdmCosmology, z: f64) -> f64 {
+        let zp1 = 1.0 + z.max(0.0);
+        let a_3_2 = 1.0 / (zp1 * zp1.sqrt());
+        if c.omega_l > 0.0 && c.omega_m > 0.0 {
+            let sqrt_ol = c.omega_l.sqrt();
+            let arg = (c.omega_l / c.omega_m).sqrt() * a_3_2;
+            (2.0 * c.t_hubble_gyr() / (3.0 * sqrt_ol)) * arg.asinh()
+        } else if c.omega_m > 0.0 {
+            (2.0 * c.t_hubble_gyr() / (3.0 * c.omega_m.sqrt())) * a_3_2
+        } else {
+            0.0
+        }
+    }
+
+    fn luminosity_distance_reference(c: FlatLcdmCosmology, z: f64) -> f64 {
+        let z_clamped = z.max(1.0e-5);
+        let sqrt_zp1 = (1.0 + z_clamped).sqrt();
+        let w_lo = 1.0 / sqrt_zp1;
+        let one_minus_w_lo = z_clamped / (sqrt_zp1 * (sqrt_zp1 + 1.0));
+        let w_half = 0.5 * one_minus_w_lo;
+        let w_mid = 0.5 * (1.0 + w_lo);
+        let mut sum = 0.0;
+        for i in 0..8 {
+            let dw = w_half * GL16_HALF_X[i];
+            let wm = w_mid - dw;
+            let wp = w_mid + dw;
+            let wm2 = wm * wm;
+            let wp2 = wp * wp;
+            let sm = (c.omega_m + c.omega_l * wm2 * wm2 * wm2).sqrt();
+            let sp = (c.omega_m + c.omega_l * wp2 * wp2 * wp2).sqrt();
+            sum += GL16_HALF_W[i] * ((sm + sp) / (sm * sp));
+        }
+        let dc = 2.0 * w_half * sum;
+        (1.0 + z_clamped) * (C_KMS / c.h0_kms_mpc) * dc
+    }
+
+    #[test]
+    fn wave114b_cosmology_golden_parity() {
+        let cosmologies = [
+            FlatLcdmCosmology::PLANCK18,
+            FlatLcdmCosmology::CONCORDANCE_H70,
+            FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 1.0, omega_l: 0.0 },
+            FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 1.0 },
+            FlatLcdmCosmology { h0_kms_mpc: 55.5, omega_m: 0.05, omega_l: 0.95 },
+        ];
+        let zs: Vec<f64> = [-1.0_f64, 0.0, 1.0e-7, 1.0e-5, 0.01, 0.1, 0.5, 1.0, 2.0, 3.7, 6.0, 15.0, 40.0, 1.0e3]
+            .into_iter()
+            .chain((0..257).map(|i| i as f64 * 0.0371))
+            .collect();
+        let mut ages = vec![123.0; 3];
+        let mut dls = Vec::new();
+        for c in cosmologies {
+            c.cosmic_ages_gyr_into(&zs, &mut ages);
+            c.luminosity_distances_mpc_into(&zs, &mut dls);
+            assert_eq!(ages.len(), zs.len());
+            assert_eq!(dls.len(), zs.len());
+            for (i, &z) in zs.iter().enumerate() {
+                let age_ref = cosmic_age_reference(c, z);
+                assert_eq!(c.cosmic_age_gyr(z).to_bits(), age_ref.to_bits(), "age z={z} {c:?}");
+                assert_eq!(ages[i].to_bits(), age_ref.to_bits(), "batch age z={z} {c:?}");
+                let dl_ref = luminosity_distance_reference(c, z);
+                assert_eq!(c.luminosity_distance_mpc(z).to_bits(), dl_ref.to_bits(), "dl z={z} {c:?}");
+                assert_eq!(dls[i].to_bits(), dl_ref.to_bits(), "batch dl z={z} {c:?}");
+            }
+        }
+        // Empty input clears previous contents.
+        FlatLcdmCosmology::PLANCK18.cosmic_ages_gyr_into(&[], &mut ages);
+        FlatLcdmCosmology::PLANCK18.luminosity_distances_mpc_into(&[], &mut dls);
+        assert!(ages.is_empty() && dls.is_empty());
     }
 }

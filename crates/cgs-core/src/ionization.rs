@@ -557,8 +557,11 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         name: "FeXVII",
         label: "FeXVII 15.01",
         lambda_a: 15.0140,
-        f_osc: 2.490,
-        gamma_s: 2.70e13,
+        // 3C line 2p6 1S0 - 2p5 3d 1P1: NIST ASD (Kramida et al.), A_ki = 2.28e13 s^-1, f = 2.31
+        // (accuracy C+); EBIT measurement f = 2.32 +/- 0.17 (Kuehn et al. 2022, PRL 129, 245001).
+        // Gamma = A_ki (SALSA, Nelson et al. 2025, Sect. 2.4: sum of Einstein A coefficients).
+        f_osc: 2.31,
+        gamma_s: 2.28e13,
         mass_amu: 55.845,
         solar_abundance: 3.16e-5,
         scales_with_z: true,
@@ -1973,7 +1976,7 @@ const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 /// Explicit provenance metadata describing which CLOUDY ionization table backed an evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudyGridProvenance {
-    /// Canonical provenance tag (`"external_cloudy_c23_fg20"`, `"embedded_c17_fg11_with_fg20_shift"`,
+    /// Canonical provenance tag (`"external_cloudy_c23_fg20"`, `"embedded_c23_fg20"`,
     /// or `"embedded_c17_fg11"`).
     pub table_source: String,
     /// Optional filesystem path to the loaded external HDF5 or binary table.
