@@ -1,0 +1,139 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+# Choices for temp_diag, den_diag and extinction_law are tested against the installed PyNeb
+# (pyneb.diags_dict, RedCorr().getLaws()) in scripts/tests/test_lab_pyneb.py.
+id = "pyneb"
+name = "PyNeb"
+summary = "Electron temperature, density and ionic abundances from nebular emission lines"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "pyneb"          # built-in kernel: /api/toolkits/pyneb/run (ratios typed in, no file)
+
+[upstream]
+package = "PyNeb"
+import = "pyneb"
+tested_version = "1.1.32"
+licence = "GPL-3.0"
+redistributable = true
+homepage = "https://github.com/Morisset/PyNeb_devel"
+citation = "Luridiana, Morisset & Shaw 2015, A&A 573, A42"
+bibcode = "2015A&A...573A..42L"
+backend_id = "pyneb"               # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "lines"
+kind = "line_flux_table"
+label = "Line intensities"
+required = true
+extensions = [".dat", ".txt", ".csv", ".tsv"]
+max_bytes = 8_000_000
+help = "PyNeb Observation file: line labels like O3_5007A, optional error rows or columns ending in e"
+example = "examples/demo-synthetic-nebula.dat"
+
+[[options]]
+id = "file_format"
+type = "enum"
+label = "File layout"
+choices = ["lines_in_rows", "lines_in_cols", "lines_in_rows_err_cols"]
+default = "lines_in_rows"
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter"
+choices = ["whitespace", "comma", "tab"]
+default = "whitespace"
+
+[[options]]
+id = "corrected"
+type = "bool"
+label = "Intensities already dereddened"
+default = false
+
+[[options]]
+id = "extinction_law"
+type = "enum"
+label = "Extinction law"
+choices = ["CCM89", "F99", "F99-like", "CCM89 Bal07", "CCM89 oD94", "S79 H83 CCM89", "K76", "SM79 Gal", "G03 LMC", "MCC99 FM90 LMC", "F88 F99 LMC", "Cal00"]
+default = "CCM89"
+when = "corrected == false"
+
+[[options]]
+id = "balmer_ratio"
+type = "float"
+label = "Intrinsic H$\\alpha$/H$\\beta$"
+default = 2.86
+min = 2.0
+max = 4.0
+when = "corrected == false"
+help = "Case B value used for the Balmer decrement"
+
+[[options]]
+id = "temp_diag"
+type = "enum"
+label = "$T_e$ diagnostic"
+choices = ["[NII] 5755/6584", "[NII] 5755/6584+", "[OIII] 4363/5007", "[OIII] 4363/5007+", "[SIII] 6312/9069", "[SII] 4072+/6720+", "[OII] 3727+/7325+", "[ArIII] 5192/7136"]
+default = "[NII] 5755/6584"
+
+[[options]]
+id = "den_diag"
+type = "enum"
+label = "$n_e$ diagnostic"
+choices = ["[SII] 6731/6716", "[OII] 3726/3729", "[ArIV] 4740/4711", "[ClIII] 5538/5518", "[CIII] 1909/1907"]
+default = "[SII] 6731/6716"
+
+[[options]]
+id = "abundances"
+type = "bool"
+label = "Ionic abundances"
+default = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "PyNeb diagnostic plot"
+default = true
+
+[[options]]
+id = "err_default"
+type = "float"
+label = "Default relative error"
+default = 0.10
+min = 0.0
+max = 1.0
+advanced = true
+
+[[options]]
+id = "err_is_relative"
+type = "bool"
+label = "Errors in the file are relative"
+default = true
+advanced = true
+
+[[options]]
+id = "mc_samples"
+type = "int"
+label = "Monte Carlo realisations"
+default = 0
+min = 0
+max = 2000
+advanced = true
+help = "0 gives the value only; more gives 16th to 84th percentile ranges"
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[actions]]
+id = "diagnose"
+label = "Run PyNeb"
+entry = "adapter.py:diagnose"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:te_ne", "table:ionic_abundances", "figure:diagnostics", "json:results"]
+
+[cluster]
+supported = false

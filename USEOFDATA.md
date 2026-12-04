@@ -67,6 +67,8 @@ To keep desktop downloads compact and real-time GPU raymarching smooth without s
 
 HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
 
+The PyNeb lab ships one synthetic line file, `toolkits/pyneb/examples/demo-synthetic-nebula.dat`, offered as Demo file in the lab. PyNeb itself generated it (`make_demo_lines.py` next to it) for two made-up objects with known T_e, n_e, ionic abundances and, for one of them, E(B-V) = 0.20. It is not an observation and exists so tests can check that a lab run recovers the input values.
+
 ### STARFORGE Sub-pc GMC Attribution & Public Data Access (CC-BY 4.0)
 
 - **Scale Placement:** **STARFORGE** occupies the **Sub-pc Giant Molecular Cloud (GMC) & Individual Star-Formation** scale tier ($R_{\rm cloud} \sim 10\text{--}20\,\mathrm{pc}$, $\Delta m \sim 10^{-3}\,M_\odot$, resolving individual `PartType5` protostars, bipolar jets, winds, radiation, and supernovae down to $\sim 10\text{--}100\,\mathrm{AU}$), below kpc-scale ISM disks (`TIGRESS`, `FIRE-2`).

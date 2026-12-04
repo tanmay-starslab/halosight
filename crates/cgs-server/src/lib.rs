@@ -86,6 +86,7 @@ pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
 pub mod pty_api;
+pub mod labs_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
@@ -460,6 +461,7 @@ pub struct AppState {
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
+    pub labs: labs_api::LabsState,
     pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
     /// Per-server 2-slot concurrency semaphore guarding `POST /api/export/fits-2d` before body buffering.
@@ -591,6 +593,7 @@ impl AppState {
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
             upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
+            labs: labs_api::LabsState::default(),
             worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -2121,6 +2124,26 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/upstream/browse",
             get(upstream_runner::upstream_browse_handler),
         )
+        // Shared lab framework: manifest-driven toolkits run their upstream package as jobs
+        .route("/api/labs", get(labs_api::labs_list_handler))
+        .route("/api/labs/run", post(labs_api::lab_run_handler))
+        .route("/api/labs/jobs", get(labs_api::lab_jobs_list_handler))
+        .route("/api/labs/jobs/{id}", get(labs_api::lab_job_get_handler))
+        .route("/api/labs/jobs/{id}/cancel", post(labs_api::lab_job_cancel_handler))
+        .route("/api/labs/jobs/{id}/log", get(labs_api::lab_job_log_handler))
+        .route("/api/labs/jobs/{id}/export", get(labs_api::lab_job_export_handler))
+        .route("/api/labs/jobs/{id}/files/{*path}", get(labs_api::lab_job_file_handler))
+        .route("/api/labs/sessions", get(labs_api::lab_sessions_list_handler))
+        .route(
+            "/api/labs/sessions/{sid}",
+            get(labs_api::lab_session_get_handler).put(labs_api::lab_session_put_handler),
+        )
+        .route(
+            "/api/labs/sessions/{sid}/inputs/{slot}",
+            post(labs_api::lab_upload_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(labs_api::MAX_UPLOAD_BYTES as usize)),
+        )
+        .route("/api/labs/{id}", get(labs_api::lab_get_handler))
         // Phase B3: Real Upstream Photoionization, Radiative Transfer & Nebular Pipeline Wrapper
         .route(
             "/api/upstream-rt/status",

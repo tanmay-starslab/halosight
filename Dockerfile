@@ -49,6 +49,7 @@ COPY --from=rust-builder /build/target/release/cgs /usr/local/bin/cgs
 COPY --from=ui-builder /build/ui/dist /app/ui/dist
 COPY portals/ /app/portals/
 COPY scripts/ /app/scripts/
+COPY toolkits/ /app/toolkits/
 
 RUN mkdir -p /app/.cgs-cache \
     && chown -R halosight:halosight /app
@@ -57,6 +58,7 @@ ENV CGS_BIND="0.0.0.0:8790" \
     CGS_UI_DIR="/app/ui/dist" \
     CGS_PORTALS_DIR="/app/portals" \
     CGS_SCRIPTS_DIR="/app/scripts" \
+    CGS_TOOLKITS_DIR="/app/toolkits" \
     CGS_HDF5_BRIDGE="/app/scripts/hdf5_mmap_bridge.py" \
     CGS_CATALOG_BRIDGE="/app/scripts/tng_catalog_bridge.py" \
     CGS_TNG_SPECTRA_BRIDGE="/app/scripts/tng_spectra_bridge.py" \

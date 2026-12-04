@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  checkOption,
+  defaultOptions,
+  engineBadgeText,
+  formatCell,
+  isOptionVisible,
+  newSessionId,
+  type LabManifest,
+  type LabOptionSpec,
+} from '../labClient';
+
+const readUi = (rel: string): string => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+const opt = (o: Partial<LabOptionSpec>): LabOptionSpec => ({ id: 'x', type: 'float', label: 'X', default: 0, ...o });
+
+describe('lab framework client helpers', () => {
+  it('fills defaults from the manifest', () => {
+    const m = {
+      options: [opt({ id: 'a', default: 1.5 }), opt({ id: 'b', type: 'bool', default: true })],
+    } as unknown as LabManifest;
+    assert.deepEqual(defaultOptions(m), { a: 1.5, b: true });
+  });
+
+  it('applies when conditions and the beginner/advanced split', () => {
+    const law = opt({ id: 'law', type: 'enum', choices: ['CCM89'], default: 'CCM89', when: 'corrected == false' });
+    assert.equal(isOptionVisible(law, { corrected: false }, false), true);
+    assert.equal(isOptionVisible(law, { corrected: true }, false), false);
+    const adv = opt({ id: 'seed', type: 'int', advanced: true });
+    assert.equal(isOptionVisible(adv, {}, false), false);
+    assert.equal(isOptionVisible(adv, {}, true), true);
+  });
+
+  it('checks values the same way the server does', () => {
+    assert.equal(checkOption(opt({ min: 2, max: 4 }), 3), null);
+    assert.notEqual(checkOption(opt({ min: 2, max: 4 }), 5), null);
+    assert.notEqual(checkOption(opt({}), Number.NaN), null);
+    assert.notEqual(checkOption(opt({ type: 'int' }), 1.5), null);
+    assert.equal(checkOption(opt({ type: 'enum', choices: ['a'] }), 'a'), null);
+    assert.notEqual(checkOption(opt({ type: 'enum', choices: ['a'] }), 'a; rm'), null);
+    assert.notEqual(checkOption(opt({ type: 'bool' }), 'true'), null);
+  });
+
+  it('names what actually ran, and never claims upstream without an engine record or install', () => {
+    assert.equal(engineBadgeText([{ step: 's', package: 'PyNeb', version: '1.1.32' }], null, 'PyNeb'), 'PyNeb 1.1.32');
+    assert.equal(
+      engineBadgeText(
+        [
+          { step: 'read', package: 'PyNeb', version: '1.1.32' },
+          { step: 'fit', package: 'Built-in (HaloSight)', version: '0.8.2' },
+        ],
+        null,
+        'PyNeb',
+      ),
+      'Mixed',
+    );
+    assert.equal(engineBadgeText([], { available: false, version: null, python: 'python3' }, 'PyNeb'), 'PyNeb not installed');
+    assert.equal(engineBadgeText([], { available: true, version: '1.1.32', python: 'python3' }, 'PyNeb'), 'PyNeb 1.1.32');
+  });
+
+  it('formats table cells without inventing values', () => {
+    assert.equal(formatCell(null), '');
+    assert.equal(formatCell(Number.NaN), '');
+    assert.equal(formatCell(9998.489541225548), '9998.5');
+    assert.equal(formatCell(1.0001364106899716e-5), '1.000e-5');
+    assert.equal(formatCell('DEMO_A'), 'DEMO_A');
+  });
+
+  it('makes session ids the server accepts', () => {
+    const id = newSessionId();
+    assert.match(id, /^[a-z0-9_-]{8,64}$/);
+  });
+});
+
+describe('LabView placement and safety', () => {
+  const src = readUi('components/LabView.ts');
+  const modal = readUi('components/PynebToolkitModal.ts');
+
+  it('mounts inside the existing PyNeb window, not a new modal', () => {
+    assert.match(modal, /new LabView\('pyneb'/);
+    assert.match(modal, /data-pyneb-tab="lab"/);
+    assert.equal(/role', 'dialog'|aria-modal/.test(src), false, 'LabView must not create its own dialog');
+  });
+
+  it('escapes user-controlled text and uses the single tooltip system', () => {
+    assert.match(src, /escapeHtml\(formatCell\(v\)\)/);
+    assert.equal(/\stitle="/.test(src), false, 'raw title= attributes are not allowed');
+    assert.equal(src.includes('\u00b7') || src.includes('\u2022'), false);
+  });
+
+  it('keeps the built-in kernel reachable', () => {
+    assert.match(src, /Built-in \(HaloSight\)/);
+    assert.match(modal, /onOpenBuiltin/);
+  });
+});
