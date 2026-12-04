@@ -44,6 +44,7 @@ import {TEMET_KEYS, isTemetKey, temetList, temetFieldMeta, computeTemetCube} fro
 import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUDY_EPS_REF,
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
 import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
+import {planDetail, bricksFromMeta, makeLru, needsRebuild} from "./hybrid_zoom.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
 import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
   createLodQueue} from "../../shared/js/progressive_lod.js";
@@ -706,7 +707,7 @@ async function create(app, opts = {}) {
       <div class="v3c-row"><label for="v3-dust-law">dust law</label><select id="v3-dust-law" data-tip="Dust radiative transfer law: SKIRT, Temet MW, Calzetti, CCM89, or Pei"><option value="skirt">SKIRT (THEMIS + HG)</option><option value="temet">Temet MW (Cardelli+89)</option><option value="calzetti">Calzetti+00 starburst</option><option value="cardelli">Milky Way (CCM89)</option><option value="pei">FIRE Studio (Pei+92)</option></select></div>
       <details><summary>star brightness</summary><div class="v3c-row"><label for="v3-mu0">μ₀ base</label><input id="v3-mu0" type="range" min="17" max="26" step="0.1" data-tip="Asinh stretch level, mag/arcsec²; higher shows fainter starlight"><output id="v3-mu0-o" for="v3-mu0"></output></div></details>
       <div class="v3c-row"><label for="v3-lines">lines</label><select id="v3-lines" data-tip="Which sightlines to draw in 3D"><option value="selected">selected only</option><option value="showcase">highlights + your rays</option><option value="all">all</option><option value="none" selected>none</option></select></div>
-      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the R200c ring and the disk normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show a length scale in kpc">scale bar</label></div></section></div>
+      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the R200c ring and the disk normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show a length scale in kpc">scale bar</label><label id="v3-hz-wrap" hidden><input type="checkbox" id="v3-hz" checked data-tip="Compute zoomed-in regions from the native simulation cells">native detail on zoom</label></div></section></div>
     <div class="v3c-col" data-col="b"><section class="v3c-card" data-group="mode" data-tab="view"><h2>Mode</h2>
       <div id="v3-mode" class="v3c-seg" role="radiogroup" aria-label="Render mode"><label><input type="radio" name="v3-mode" value="integral" data-testid="v3-mode-integral" data-tip="Projected map: column or weighted mean along each ray"><span>integral</span></label>
         <label><input type="radio" name="v3-mode" value="emission" data-testid="v3-mode-emission" data-tip="CLOUDY c17.03 line emission surface brightness along each ray"><span>emission</span></label>
@@ -934,6 +935,38 @@ float starDustVal(vec3 p, int l) {
   vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
+  /* hybrid zoom: one RG8 detail cube (R = field, G = weight, hosted log10-u8 encoding) over the box uDetC +- uDetH. Inside
+     that box each segment is marched with the detail voxel as its step and the hosted value is mixed toward the detail one
+     with weight uDetHave (300 ms fade) times an edge feather. uDetHave = 0 leaves every sample exactly as before. */
+  U.uDet = {value: RM.empty1}; U.uDetC = {value: new T.Vector3(0, 0, 0)}; U.uDetH = {value: 1}; U.uDetN = {value: 64}; U.uDetHave = {value: 0};
+  U.uDetW = {value: 0};
+  RM.material.fragmentShader = RM.material.fragmentShader
+    .replace(mustHave("uniform sampler3D uMacro; uniform int uMacN;"), "uniform sampler3D uMacro; uniform int uMacN; uniform sampler3D uDet; uniform vec3 uDetC; uniform float uDetH, uDetN, uDetHave; uniform int uDetW;")
+    .replace(mustHave("vec2 slab(vec3 o, vec3 d, float h) {"), `float detF(vec3 p) { return uDetHave * (1.0 - smoothstep(0.85 * uDetH, uDetH, linf(p - uDetC))); }
+float detAt(vec3 p, int ch, vec2 r) {
+  vec3 g = ((p - uDetC) / (2.0 * uDetH) + 0.5) * uDetN - 0.5, i0 = floor(g), f = g - i0; ivec3 b = ivec3(i0), hi = ivec3(int(uDetN) - 1); float v = 0.0;
+  for (int c = 0; c < 8; c++) { ivec3 o = ivec3(c & 1, (c >> 1) & 1, (c >> 2) & 1); vec3 w = mix(1.0 - f, f, vec3(o)); vec4 t = texelFetch(uDet, clamp(b + o, ivec3(0), hi), 0);
+    v += w.x * w.y * w.z * dec(floor((ch == 0 ? t.r : t.g) * 255.0 + 0.5), r); }
+  return v; }
+vec2 slab(vec3 o, vec3 d, float h) {`)
+    .replace(mustHave("    int k0 = 0;\n"), `    vec2 dsl = uDetHave > 0.0 && !velMode ? slab(o - uDetC, d, uDetH) : vec2(1.0, 0.0);
+    float dA = clamp(dsl.x, ta, ta + tl), dB = clamp(dsl.y, dA, ta + tl); bool detSeg = dB - dA > 1e-5;
+    float taS = ta, tlS = tl, hS = h; int nS = n;
+    for (int sub = 0; sub < 3; sub++) {
+    if (sub > 0 && !detSeg) break;
+    bool inDet = detSeg && sub == 1;
+    float ta = detSeg ? (sub == 0 ? taS : sub == 1 ? dA : dB) : taS, tl = detSeg ? (sub == 0 ? dA - taS : sub == 1 ? dB - dA : taS + tlS - dB) : tlS;
+    if (tl <= 1e-5) continue;
+    float dts = inDet ? min(dt, 2.0 * uDetH / uDetN / uSpv) : dt;
+    int n = detSeg ? max(1, int(ceil(tl / dts))) : nS; float h = detSeg ? tl / float(n) : hS;
+    int k0 = 0;
+`)
+    .replace(mustHave("bool skipOk = uMacN > 0 && uMode == 1"), "bool skipOk = !inDet && uMacN > 0 && uMode == 1")
+    .replace(mustHave("float v = gasVal(p, lg); if (cg >= 0) v = mix(gasVal(p, cg), v, mg);"),
+      "float v = gasVal(p, lg); if (cg >= 0) v = mix(gasVal(p, cg), v, mg); if (inDet) { float df = detF(p); if (df > 0.0) v = mix(v, detAt(p, 0, uGasRange), df); }")
+    .replace(mustHave("if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw);"),
+      "if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); if (inDet && uDetW == 1) { float df = detF(p); if (df > 0.0) w = mix(w, detAt(p, 1, uWRange), df); }")
+    .replace(mustHave("  vec3 gas = vec3(0.0);\n"), "  }\n  vec3 gas = vec3(0.0);\n");   /* closes the sub-segment loop */
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
   U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
@@ -1625,7 +1658,7 @@ void main() {
     if (vel) U.uVelV.value = VELI.V;
     if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
     sWin.forEach((S, i) => { const c = manifest.stars?.cubes?.[S]; if (c) U["uStarRange" + i].value.set(c.vmin, c.vmax); });
-    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (!skipRender) render();
+    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (typeof hzSoon === "function") hzSoon(); if (!skipRender) render();
   }
   function stepFades(now) {
     let active = false;
@@ -1653,6 +1686,7 @@ void main() {
     let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
       `\ngrid ${nCube}^3  GPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
+    if (t && HZ?.state === "loading") t += "\nnative detail …"; else if (t && HZ?.state === "shown" && HZ.cur) t += `\nnative detail ${HZ.cur.n}^3 ${HZ.cur.deposition}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
     if ((species || mode === "emission") && (!wanted || wanted === species)) {
@@ -2326,6 +2360,105 @@ void main() {
   let lastH = 0, endT = 0;
   controls.addEventListener("end", () => { if (disposed) return; const h = hVis(); if (Math.abs(h - lastH) / Math.max(h, 0.05) > 0.02) { lastH = h;
     if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
+  controls.addEventListener("end", () => hzSoon());
+
+  /* ---- hybrid zoom (native detail on zoom): when the camera settles on a region where the hosted voxels are coarser than
+     the native cells, request that region at native resolution from cgs-server (/api/hybrid-zoom, built from the raw cells
+     with the exact kernel integral) and mix it over the hosted levels in the shader. Memory only: the bound texture plus a
+     4-payload LRU; nothing is stored. Hidden when the meta endpoint does not answer (static site, other subhalos). */
+  var HZ = {init: null, meta: null, bricks: [], on: false, cur: null, tex: null, abort: null, want: "", state: "", last: null, lru: makeLru(4), raf: 0, timer: 0};
+  const hzDataset = () => String((app.config?.galaxy || G)?.subhalo_id ?? "");
+  function hzInitOnce() {
+    if (HZ.init) return HZ.init;
+    HZ.init = (async () => {
+      const id = hzDataset();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+      try { const gl = renderer.getContext(); if (gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 16) return; } catch { return; }
+      try {
+        const r = await fetch(`/api/hybrid-zoom/${id}/meta`);
+        if (!r.ok || !(r.headers.get("content-type") || "").includes("json")) return;
+        const m = await r.json(); if (!m?.available) return;
+        HZ.meta = m; HZ.bricks = bricksFromMeta(m);
+      } catch { return; }
+      HZ.on = id === "488530";   /* pilot: default on for this subhalo only */
+      const wrap = q("#v3-hz-wrap"), box = q("#v3-hz");
+      if (wrap && box) { wrap.hidden = false; box.checked = HZ.on;
+        box.addEventListener("change", ev => { HZ.on = ev.target.checked; if (HZ.on) hzPlan(); else hzLeave(); }); }
+    })();
+    return HZ.init;
+  }
+  /* the bound detail was built for another field or mode: drop it before the next frame instead of after the 250 ms
+     debounce, so it is never decoded with the new field's range or mixed into emission */
+  function hzDropStale() {
+    if (!HZ.cur || (HZ.on && HZ.cur.field === species && mode !== "emission" && !isVel(species) && docked !== "thumb")) return;
+    cancelAnimationFrame(HZ.raf); HZ.abort?.abort(); HZ.abort = null; HZ.want = ""; HZ.cur = null; HZ.state = "";
+    U.uDetHave.value = 0; U.uDet.value = RM.empty1; HZ.tex?.dispose(); HZ.tex = null;
+  }
+  function hzSoon() { if (!HZ) return; hzDropStale(); clearTimeout(HZ.timer); HZ.timer = setTimeout(() => { if (!disposed) hzInitOnce().then(hzPlan); }, 250); }
+  function hzFade(to, done) {
+    cancelAnimationFrame(HZ.raf); const from = U.uDetHave.value, t0 = performance.now();
+    const step = now => { const f = reduced() ? 1 : Math.min(1, (now - t0) / 300); U.uDetHave.value = from + (to - from) * f; render();
+      if (f < 1) HZ.raf = requestAnimationFrame(step); else if (done) done(); };
+    HZ.raf = requestAnimationFrame(step);
+  }
+  function hzLeave() {
+    HZ.abort?.abort(); HZ.abort = null; HZ.want = "";
+    if (!HZ.cur) { if (HZ.state) { HZ.state = ""; lodStatus(); } return; }
+    HZ.cur = null; HZ.state = ""; lodStatus();
+    hzFade(0, () => { if (HZ.cur) return; U.uDet.value = RM.empty1; HZ.tex?.dispose(); HZ.tex = null; render(); });
+  }
+  function hzBind(req, buf) {
+    const n = req.n, tex = new T.Data3DTexture(new Uint8Array(buf), n, n, n);
+    tex.format = T.RGFormat; tex.type = T.UnsignedByteType; tex.minFilter = tex.magFilter = T.NearestFilter; tex.unpackAlignment = 1; tex.needsUpdate = true;
+    const same = HZ.cur && HZ.cur.half === req.half_kpc && HZ.cur.center.every((c, k) => c === req.center_kpc[k]);
+    const old = HZ.tex; HZ.tex = tex; U.uDet.value = tex; old?.dispose();
+    U.uDetC.value.set(...req.center_kpc); U.uDetH.value = req.half_kpc; U.uDetN.value = n; U.uDetW.value = req.weight ? 1 : 0;
+    HZ.cur = {center: req.center_kpc, half: req.half_kpc, n, field: req.field, weight: req.weight, deposition: req.deposition};
+    if (same) render();                          /* 64 -> 128 upgrade: same box and physics, no fade */
+    else { U.uDetHave.value = 0; hzFade(1); }   /* a new region fades in over the hosted levels */
+  }
+  async function hzFetch(req, nTarget) {
+    HZ.abort?.abort(); const ac = new AbortController(); HZ.abort = ac;
+    /* ladder: centre-sampled 64^3 and target n first (well under a second), then the exact kernel integral at the target n,
+       which replaces it in place (same box, same totals); an exact build over budget just leaves the fast one */
+    const steps = [...new Set([Math.min(64, nTarget), nTarget])].map(n => [n, "fast"]).concat([[nTarget, "exact"]]);
+    for (const [n, deposition] of steps) {
+      const body = {...req, n, deposition, budget_ms: deposition === "fast" ? 8000 : 60000}, key = JSON.stringify(body);
+      let buf = HZ.lru.get(key);
+      if (!buf) {
+        HZ.state = "loading"; lodStatus();
+        try {
+          const t0 = performance.now();
+          const r = await fetch(`/api/hybrid-zoom/${hzDataset()}/brick`, {method: "POST", signal: ac.signal,
+            headers: {"Content-Type": "application/json", Accept: "application/octet-stream"}, body: JSON.stringify(body)});
+          if (!r.ok) { if (!ac.signal.aborted) { HZ.state = HZ.cur ? "shown" : ""; if (!HZ.cur) HZ.want = ""; lodStatus(); } return; }
+          buf = await r.arrayBuffer();
+          if (buf.byteLength !== 2 * n * n * n) throw new Error("hybrid zoom: bad brick size");
+          HZ.last = {n, deposition, ms: Math.round(performance.now() - t0), serverMs: +r.headers.get("x-cgs-elapsed-ms"), fetchMs: +r.headers.get("x-cgs-fetch-ms"),
+            cells: +r.headers.get("x-cgs-cells"), bytesRead: +r.headers.get("x-cgs-bytes-read")};
+          HZ.lru.set(key, buf);
+        } catch { if (!ac.signal.aborted) { HZ.state = HZ.cur ? "shown" : ""; HZ.want = ""; lodStatus(); } return; }
+      }
+      if (ac.signal.aborted) return;
+      hzBind({...req, n}, buf);
+    }
+    if (HZ.abort === ac) HZ.abort = null;
+    HZ.state = "shown"; lodStatus();
+  }
+  function hzPlan() {
+    const f = HZ.meta?.fields?.find(x => x.name === species);
+    if (!HZ.meta || !HZ.on || !manifest || !species || mode === "emission" || isVel(species) || docked === "thumb" || !f || f.kind === "velocity") { hzLeave(); return; }
+    const t = controls.target, target = [t.dot(Xv), t.dot(Yv), t.dot(Lv)], hv = hVis();
+    const levels = GAS_L.map(L => manifest.levels?.[L]).filter(Boolean).map(L => ({half: L.half_kpc, n: L.n}));
+    const plan = planDetail({target, hv, pxKpc: (2 * hv) / Math.max(stage.clientHeight, 1), lodC: U.uLodC.value.x || 1, levels, bricks: HZ.bricks});
+    if (!plan) { hzLeave(); return; }
+    const wk = wKey(species), weight = wk && wk !== species && HZ.meta.fields.some(x => x.name === wk && x.kind !== "velocity") ? wk : wk === species ? wk : null;
+    const req = {field: species, weight, center_kpc: plan.center, half_kpc: plan.half};
+    const want = JSON.stringify({...req, n: plan.n});
+    if (want === HZ.want) return;
+    if (HZ.cur && !needsRebuild(HZ.cur, plan) && HZ.cur.field === req.field && HZ.cur.weight === req.weight && HZ.cur.n >= plan.n && !HZ.abort) return;
+    HZ.want = want; hzFetch(req, plan.n);
+  }
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
   let calPoll = 0, calQueries = [];
@@ -2542,6 +2675,8 @@ void main() {
   /* ---- picking a line: nearest within 8 px in screen space ---- */
   const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
     lod: LOD_C, uniforms: U,
+    hybridZoom: {get state() { return HZ.state; }, get box() { return HZ.cur; }, get last() { return HZ.last; }, get enabled() { return HZ.on; }, get available() { return !!HZ.meta; },
+      plan: () => hzInitOnce().then(hzPlan), setEnabled(b) { HZ.on = !!b; const box = q("#v3-hz"); if (box) box.checked = HZ.on; if (HZ.on) hzPlan(); else hzLeave(); }},
     presetError: null, loadError: null, get manifest() { return manifest; }, get species() { return species; },
     get res() { const lv = levels(); return GAS_L.filter(L => lv.gas[L] === "bound").pop() || null; }, get wanted() { return wanted; },
     get mode() { return mode; }, get emissionLine() { return emisLine; }, setEmissionLine, get weight() { return velW; }, get weightBound() { return boundW; }, get velocity() { return VELI; }, get message() { return msgEl.textContent; }, get fullscreen() { return isFs(); }, get stars() { return layer.stars; },

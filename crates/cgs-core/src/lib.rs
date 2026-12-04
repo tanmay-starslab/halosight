@@ -90,6 +90,7 @@ pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod maps;
+pub mod native_pack;
 pub mod ppv;
 pub(crate) mod math_util;
 pub mod merger_tree;
