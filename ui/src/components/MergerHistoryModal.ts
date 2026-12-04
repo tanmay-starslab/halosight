@@ -667,23 +667,23 @@ export class MergerHistoryModal {
           </div>
           <div class="mh-header-controls">
             <div class="mh-preset-group" role="group" aria-label="Assembly history presets">
-              <button type="button" class="mh-preset-btn active" data-mh-preset="mw_starforming" aria-pressed="true" title="TNG50-1 Subhalo 488530 Milky Way-like star-forming disk">MW Disk (488530)</button>
-              <button type="button" class="mh-preset-btn" data-mh-preset="quenched_elliptical" aria-pressed="false" title="TNG50-1 Subhalo 342447 SMBH kinetic-mode quenched elliptical">Elliptical (342447)</button>
-              <button type="button" class="mh-preset-btn" data-mh-preset="cluster_bcg" aria-pressed="false" title="TNG-Cluster BCG rich multi-merger hierarchical DAG">Cluster BCG</button>
+              <button type="button" class="mh-preset-btn active" data-mh-preset="mw_starforming" aria-pressed="true" data-tooltip="TNG50-1 Subhalo 488530 Milky Way-like star-forming disk">MW Disk (488530)</button>
+              <button type="button" class="mh-preset-btn" data-mh-preset="quenched_elliptical" aria-pressed="false" data-tooltip="TNG50-1 Subhalo 342447 SMBH kinetic-mode quenched elliptical">Elliptical (342447)</button>
+              <button type="button" class="mh-preset-btn" data-mh-preset="cluster_bcg" aria-pressed="false" data-tooltip="TNG-Cluster BCG rich multi-merger hierarchical DAG">Cluster BCG</button>
             </div>
-            <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" title="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
+            <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" data-tooltip="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
               ${iconSvg('folder', 12)}<span>Load HDF5</span>
             </button>
-            <button type="button" class="mh-action-btn" data-mh-export-csv title="Export Main Progenitor Branch (MPB) timeline as RFC-4180 CSV">
+            <button type="button" class="mh-action-btn" data-mh-export-csv data-tooltip="Export Main Progenitor Branch (MPB) timeline as RFC-4180 CSV">
               ${iconSvg('download', 12)}<span>MPB CSV</span>
             </button>
-            <button type="button" class="mh-action-btn" data-mh-export-mergers-csv title="Export merger catalog as RFC-4180 CSV">
+            <button type="button" class="mh-action-btn" data-mh-export-mergers-csv data-tooltip="Export merger catalog as RFC-4180 CSV">
               ${iconSvg('download', 12)}<span>Mergers CSV</span>
             </button>
-            <button type="button" class="mh-action-btn" data-mh-export-png title="Export high-resolution 3-track timeline and merger DAG PNG">
+            <button type="button" class="mh-action-btn" data-mh-export-png data-tooltip="Export high-resolution 3-track timeline and merger DAG PNG">
               <span>Export PNG</span>
             </button>
-            <button type="button" class="icon-btn" data-mh-close aria-label="Close Cosmic History Explorer" title="Close (Esc)">
+            <button type="button" class="icon-btn" data-mh-close aria-label="Close Cosmic History Explorer" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

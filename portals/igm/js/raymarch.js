@@ -305,6 +305,14 @@ void main() {
        disk at the top of the LUT leaves the screen blend room for the stellar colours */
     vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));
     fragColor = vec4(1.0 - (1.0 - g) * (1.0 - star), uAccW);
+    /* #1436: occlusion changes the hue under the stars, never the brightness. The occluded composite is scaled up to the
+       Rec. 601 luma of the plain screen of the un-occluded gas layer (recovered from g: occ only scales g - uBg), which is
+       monotonic in the starlight, so the isophote where occ ramps up no longer shows as a dark shell around every
+       stellar body. Dark backgrounds (screen blend) only; capped so no channel exceeds 1 (hue kept) */
+    if (starOn && dot(uBg, vec3(0.299, 0.587, 0.114)) <= 0.5) {
+      vec3 c0 = 1.0 - (1.0 - (uBg + (g - uBg) / max(1.0 - occ, 1e-3))) * (1.0 - star);
+      float l = dot(fragColor.rgb, vec3(0.299, 0.587, 0.114)), l0 = dot(c0, vec3(0.299, 0.587, 0.114));
+      if (l0 > l && l > 1e-6) fragColor.rgb *= min(l0 / l, 1.0 / max(fragColor.r, max(fragColor.g, fragColor.b))); }
   } else {
     vec3 base = 1.0 - (1.0 - mix(uBg, gas, gm)) * (1.0 - star);
     vec3 tint = star / max(sm, 1e-4) * max(sm, 0.7 * max(base.r, max(base.g, base.b)));

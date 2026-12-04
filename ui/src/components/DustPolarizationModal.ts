@@ -462,13 +462,13 @@ export class DustPolarizationModal {
                 <option value="active_snapshot">Active Loaded GasSnapshot</option>
               </select>
             </label>
-            <button type="button" class="dustpol-btn" data-action="export-csv" title="Export Stokes, HRO, DCF/ST21 and Zeeman tables as RFC-4180 CSV">
+            <button type="button" class="dustpol-btn" data-action="export-csv" data-tooltip="Export Stokes, HRO, DCF/ST21 and Zeeman tables as RFC-4180 CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
             </button>
-            <button type="button" class="dustpol-btn" data-action="export-latex" title="Export ApJ deluxetable* LaTeX table">
+            <button type="button" class="dustpol-btn" data-action="export-latex" data-tooltip="Export ApJ deluxetable* LaTeX table">
               ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="dustpol-btn" data-action="export-bibtex" title="Export ADS BibTeX references">
+            <button type="button" class="dustpol-btn" data-action="export-bibtex" data-tooltip="Export ADS BibTeX references">
               ${iconSvg('file', 12)}<span>BibTeX</span>
             </button>
             <button type="button" class="dustpol-close-btn" data-action="close" aria-label="Close Dust Polarization Studio">

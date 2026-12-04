@@ -425,10 +425,10 @@ export class GrbAfterglowModal {
                 <option value="grb090510_short">GRB 090510 (On-Axis Short GeV)</option>
               </select>
             </div>
-            <button class="grb-btn" type="button" data-action="export-csv" title="Download multi-band afterglow light curves as RFC-4180 CSV">CSV</button>
-            <button class="grb-btn" type="button" data-action="export-latex" title="Download ApJ deluxetable* LaTeX GRB energetics scorecard">ApJ LaTeX</button>
-            <button class="grb-btn" type="button" data-action="export-bibtex" title="Download ADS BibTeX references">BibTeX</button>
-            <button class="grb-btn" type="button" data-action="reset" title="Reset sliders to active preset values">Reset</button>
+            <button class="grb-btn" type="button" data-action="export-csv" data-tooltip="Download multi-band afterglow light curves as RFC-4180 CSV">CSV</button>
+            <button class="grb-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX GRB energetics scorecard">ApJ LaTeX</button>
+            <button class="grb-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
+            <button class="grb-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active preset values">Reset</button>
             <button class="grb-close-btn" type="button" data-action="close" aria-label="Close Observatory">
               ${iconSvg('close', 14)}
             </button>

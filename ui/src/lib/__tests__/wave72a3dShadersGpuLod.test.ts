@@ -329,7 +329,7 @@ test('unified3d/index.html hardens Doppler ribbon clipping, ortho/HiDPI overlays
   // DPR watcher, auto-orbit WebGPU render hook, SVO AbortController
   assert.match(src, /function watchUnifiedDpr\(\)/);
   assert.match(src, /unifiedDprMq\?\.removeEventListener\("change", handleUnifiedDprChange\)/);
-  assert.match(src, /v\.hooks\.onDraw = \(renderMs\) => \{\s*recordTelemetryFrame\(renderMs\);\s*scheduleWebGpuRenderHook\?\.\(\);\s*\};/);
+  assert.match(src, /v\.hooks\.onDraw = \(renderMs\) => \{\s*recordTelemetryFrame\(renderMs\);\s*scheduleWebGpuRenderHook\?\.\(\);\s*scheduleView3dRules\(\);\s*\};/);
   assert.match(src, /svoBricksAbort\?\.abort\(\);/);
   assert.match(src, /signal: abortCtrl\.signal,/);
 });

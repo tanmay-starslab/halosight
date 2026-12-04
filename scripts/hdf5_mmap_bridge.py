@@ -73,6 +73,8 @@ CGS1_ELEMENT_KEYS = (
 )
 
 SLAB_ROWS = 524_288
+# Gas fields written only by SIMBA/MUFASA-style GIZMO runs (Grackle, dust, decoupled winds, H2 SF).
+SIMBA_GAS_FIELDS = frozenset({"GrackleHI", "Dust_Masses", "NWindLaunches", "FractionH2", "DelayTime"})
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
 ENZO_GRID_RE = re.compile(r"^Grid\d+$")
 
@@ -289,14 +291,12 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     run_label = _attr_str(header.get("RunLabel", "")).lower()
     base_lower = os.path.basename(path).lower()
 
-    # SIMBA / MUFASA check (distinctive dust / Grackle / AGS-Softening / wind launch fields)
-    simba_fields = {"Dust_Masses", "FractionH2", "GrackleHI", "NWindLaunches"}
+    # SIMBA / MUFASA: two or more of the SIMBA-specific gas fields (same rule as Rust
+    # SimCodeKind::detect_from_hdf5_schema, pinned by scripts/tests/simba_detection_cases.json),
+    # or the run name in the header. AGS-Softening alone is generic GIZMO, not SIMBA.
     if (
-        (simba_fields & pt0_keys)
-        or ("AGS-Softening" in pt0_keys and "DelayTime" in pt0_keys)
-        or "simba" in sim_name
-        or "simba" in readme
-        or "simba" in base_lower
+        len(SIMBA_GAS_FIELDS & pt0_keys) >= 2
+        or any(tok in sim_name or tok in readme for tok in ("simba", "mufasa"))
     ):
         return "SIMBA", 3
 
@@ -309,6 +309,12 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         or "ElementAbundance" in pt0_keys
     ):
         return "EAGLE", 4
+
+    # Filename hint only after the field- and header-based rules, and never over TNG/EAGLE fields.
+    if any(tok in base_lower for tok in ("simba", "mufasa")) and not (
+        {"GFM_Metallicity", "GFM_Metals"} & pt0_keys
+    ):
+        return "SIMBA", 3
 
     # GIZMO / FIRE-2 check
     if (
@@ -934,6 +940,20 @@ def _periodic_diff(coords, center, periodic_box: float):
     return d
 
 
+def _bbox_mask(coords, bbox, periodic_box: float):
+    """Rows of `coords` inside `bbox` (xmin,ymin,zmin,xmax,ymax,zmax), wrapping across the
+    periodic box edges so a box that crosses an edge keeps its wrapped part."""
+    import numpy as np
+
+    lo = np.asarray(bbox[:3], dtype=np.float64)
+    hi = np.asarray(bbox[3:], dtype=np.float64)
+    if periodic_box <= 0.0:
+        return np.all((coords >= lo) & (coords <= hi), axis=1)
+    centre = 0.5 * (lo + hi)
+    d = _periodic_diff(coords, centre, periodic_box)
+    return np.all(np.abs(d) <= 0.5 * (hi - lo), axis=1)
+
+
 def _estimate_dense_center(
     shards: list[str],
     active_shard_indices: list[int],
@@ -1025,14 +1045,21 @@ def _plan_shard_slices(
     step: int,
     chunk_rows: int = SLAB_ROWS,
     ranges: Optional[list[tuple[int, int]]] = None,
+    chunked: bool = True,
+    phase: int = 0,
 ) -> list[tuple[int, int, int]]:
     """
-    Plan memory-safe, Lustre/gzip-chunk-friendly read slices `(start, end, local_stride)` for a shard.
+    Plan memory-safe read slices `(start, end, local_stride)` for a shard; callers read the
+    contiguous slab `dset[start:end]` and stride it in memory (`[::local_stride]`), which on
+    Lustre is ~3x faster than an HDF5 strided hyperslab of the same rows.
     - When explicit `.cgs-idx` brick `ranges` are provided, only those intervals are chunked.
-    - When `step > 16` (heavy subsampling of 50M–136M+ cell snapshots without spatial crop),
-      sample evenly-spaced contiguous mini-blocks so gzip-chunked HDF5 files decompress only
-      a handful of chunks instead of scanning the entire multi-GB dataset.
-    - Otherwise read contiguous slabs of `chunk_rows` and stride in memory (`local_stride`).
+    - When `step > 16` on a chunked (usually gzip) dataset, sample up to 8 evenly spaced
+      contiguous blocks so only a handful of chunks are decompressed. This is block sampling,
+      not a stride: rows are usually space-ordered, so coverage is patchy (`sampling="blocks"`).
+    - Otherwise (always for contiguous datasets) take a true stride over the whole shard, in
+      slabs of about `chunk_rows` rows (a multiple of `step`, so the stride is unbroken),
+      starting at local row `phase` so that one stride runs across all shards
+      (pass `(-rows_before_this_shard) % step`).
     """
     if n_sh <= 0:
         return []
@@ -1045,7 +1072,7 @@ def _plan_shard_slices(
             for s0 in range(c0, c1, chunk_rows):
                 out_r.append((s0, min(c1, s0 + chunk_rows), step))
         return out_r
-    if target_for_shard is not None and step > 16 and target_for_shard < n_sh:
+    if chunked and target_for_shard is not None and step > 16 and target_for_shard < n_sh:
         n_blocks = min(8, max(1, target_for_shard // 256))
         block_len = max(1, (target_for_shard + n_blocks - 1) // n_blocks)
         if n_blocks == 1:
@@ -1059,7 +1086,9 @@ def _plan_shard_slices(
             if s1 > s0:
                 out.append((s0, s1, 1))
         return out
-    return [(s0, min(n_sh, s0 + chunk_rows), step) for s0 in range(0, n_sh, chunk_rows)]
+    step = max(1, step)
+    window = -(-chunk_rows // step) * step
+    return [(s0, min(n_sh, s0 + window), step) for s0 in range(phase % max(1, step), n_sh, window)]
 
 
 def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: float):
@@ -1158,7 +1187,7 @@ def _load_stars_multifile(
 
     has_spatial_filter = bbox is not None or radius_kpc is not None
     step = (
-        max(1, total_raw // max_stars)
+        max(1, -(-total_raw // max_stars))  # ceil: the stride alone meets the budget
         if (max_stars is not None and not has_spatial_filter and total_raw > max_stars)
         else 1
     )
@@ -1177,7 +1206,10 @@ def _load_stars_multifile(
     has_explicit_hsml = False
     retained_stars = 0
 
+    rows_before = 0
     for idx, n_sh in zip(indices, shard_counts):
+        phase = -rows_before % step
+        rows_before += n_sh
         if n_sh == 0:
             continue
         sp = shards[idx]
@@ -1186,14 +1218,16 @@ def _load_stars_multifile(
             if (max_stars is not None and not has_spatial_filter and total_raw > max_stars)
             else None
         )
-        plan = _plan_shard_slices(
-            n_sh,
-            target_sh,
-            1 if has_spatial_filter else step,
-            chunk_rows=chunk_rows,
-        )
         with _open_h5(sp) as sf:
             pt4 = sf["PartType4"]
+            plan = _plan_shard_slices(
+                n_sh,
+                target_sh,
+                1 if has_spatial_filter else step,
+                chunk_rows=chunk_rows,
+                chunked=pt4["Coordinates"].chunks is not None,
+                phase=0 if has_spatial_filter else phase,
+            )
             sft_key = _first_present(pt4, ("GFM_StellarFormationTime", "StellarFormationTime", "BirthScaleFactors"))
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
@@ -1206,21 +1240,14 @@ def _load_stars_multifile(
                 has_explicit_hsml = True
 
             for s0, s1, local_stride in plan:
-                c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)
-                if local_stride > 1:
-                    c_raw = c_raw[::local_stride]
+                c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)[::local_stride]
                 c_raw = c_raw * coord_scale
                 if c_raw.shape[0] == 0:
                     continue
 
                 mask = np.ones(c_raw.shape[0], dtype=bool)
                 if bbox is not None:
-                    xmin, ymin, zmin, xmax, ymax, zmax = bbox
-                    mask &= (
-                        (c_raw[:, 0] >= xmin) & (c_raw[:, 0] <= xmax)
-                        & (c_raw[:, 1] >= ymin) & (c_raw[:, 1] <= ymax)
-                        & (c_raw[:, 2] >= zmin) & (c_raw[:, 2] <= zmax)
-                    )
+                    mask &= _bbox_mask(c_raw, bbox, periodic_box)
                     if not np.any(mask):
                         continue
 
@@ -1233,9 +1260,7 @@ def _load_stars_multifile(
 
                 sft_full = None
                 if sft_key is not None:
-                    sft_full = np.asarray(pt4[sft_key][s0:s1], dtype=np.float64)
-                    if local_stride > 1:
-                        sft_full = sft_full[::local_stride]
+                    sft_full = np.asarray(pt4[sft_key][s0:s1], dtype=np.float64)[::local_stride]
                     mask &= sft_full > 0.0
                     if not np.any(mask):
                         continue
@@ -1246,9 +1271,7 @@ def _load_stars_multifile(
                 def read_star_field(key: Optional[str]):
                     if key is None:
                         return None
-                    arr = np.asarray(pt4[key][s0:s1], dtype=np.float64)
-                    if local_stride > 1:
-                        arr = arr[::local_stride]
+                    arr = np.asarray(pt4[key][s0:s1], dtype=np.float64)[::local_stride]
                     return arr[mask]
 
                 hsml_raw = read_star_field(hsml_key)
@@ -1420,12 +1443,7 @@ def _load_black_holes_multifile(
             c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * coord_scale
             mask = np.ones(n_bh, dtype=bool)
             if bbox is not None:
-                xmin, ymin, zmin, xmax, ymax, zmax = bbox
-                mask &= (
-                    (c_raw[:, 0] >= xmin) & (c_raw[:, 0] <= xmax)
-                    & (c_raw[:, 1] >= ymin) & (c_raw[:, 1] <= ymax)
-                    & (c_raw[:, 2] >= zmin) & (c_raw[:, 2] <= zmax)
-                )
+                mask &= _bbox_mask(c_raw, bbox, periodic_box)
             if radius_sq is not None:
                 d_bh = _periodic_diff(c_raw, center, periodic_box)
                 dist2 = d_bh[:, 0] * d_bh[:, 0] + d_bh[:, 1] * d_bh[:, 1] + d_bh[:, 2] * d_bh[:, 2]
@@ -1679,7 +1697,7 @@ def load_parttype0_multifile(
 
     has_spatial_filter = bbox is not None or radius_sq is not None
     step = (
-        max(1, n_total // max_cells)
+        max(1, -(-n_total // max_cells))  # ceil: the stride alone meets the budget
         if (max_cells is not None and not has_spatial_filter and n_total > max_cells)
         else 1
     )
@@ -1704,9 +1722,13 @@ def load_parttype0_multifile(
     dynamic_stride = 1
     cropped_by_radius = False
     strided_by_budget = step > 1
+    block_sampled = False
 
+    rows_before = 0
     for idx in active_shard_indices:
         n_sh = shard_counts[idx]
+        phase = -rows_before % step
+        rows_before += n_sh
         if n_sh == 0:
             continue
         shards_read += 1
@@ -1717,16 +1739,20 @@ def load_parttype0_multifile(
             else None
         )
         sh_ranges = brick_ranges.get(idx) if brick_ranges is not None else None
-        plan = _plan_shard_slices(
-            n_sh,
-            target_sh,
-            1 if has_spatial_filter else step,
-            chunk_rows=chunk_rows,
-            ranges=sh_ranges,
-        )
-
         with _open_h5(sp) as sf:
             pt0 = sf["PartType0"]
+            shard_chunked = pt0["Coordinates"].chunks is not None
+            plan = _plan_shard_slices(
+                n_sh,
+                target_sh,
+                1 if has_spatial_filter else step,
+                chunk_rows=chunk_rows,
+                ranges=sh_ranges,
+                chunked=shard_chunked,
+                phase=phase,
+            )
+            if target_sh is not None and step > 16 and not sh_ranges and shard_chunked:
+                block_sampled = True
             vel_key = _first_present(pt0, ("Velocities", "Velocity"))
             rho_key = _first_present(pt0, ("Density", "Densities"))
             mass_key = _first_present(pt0, ("Masses", "Mass"))
@@ -1782,9 +1808,7 @@ def load_parttype0_multifile(
                     _warn_once("EAGLE StarFormationRate has no CGSConversionFactor, assuming Msun/yr")
 
             for s0, s1, local_stride in plan:
-                c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
-                if local_stride > 1:
-                    c_raw = c_raw[::local_stride]
+                c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[::local_stride]
                 if c_raw.shape[0] == 0:
                     continue
                 raw_cells_scanned += int(c_raw.shape[0])
@@ -1792,12 +1816,7 @@ def load_parttype0_multifile(
 
                 mask = None
                 if bbox is not None:
-                    xmin, ymin, zmin, xmax, ymax, zmax = bbox
-                    mask = (
-                        (c_raw[:, 0] >= xmin) & (c_raw[:, 0] <= xmax)
-                        & (c_raw[:, 1] >= ymin) & (c_raw[:, 1] <= ymax)
-                        & (c_raw[:, 2] >= zmin) & (c_raw[:, 2] <= zmax)
-                    )
+                    mask = _bbox_mask(c_raw, bbox, periodic_box)
                     if not np.any(mask):
                         continue
 
@@ -1851,9 +1870,7 @@ def load_parttype0_multifile(
                 def read_dset(dset):
                     if dset is None:
                         return None
-                    arr = np.asarray(dset[field_s0:field_s1], dtype=np.float64)
-                    if local_stride > 1:
-                        arr = arr[::local_stride]
+                    arr = np.asarray(dset[field_s0:field_s1], dtype=np.float64)[::local_stride]
                     if sub_mask is not None:
                         return arr[sub_mask]
                     if dynamic_stride > 1:
@@ -2174,7 +2191,8 @@ def load_parttype0_multifile(
         )
         xhat, yhat, lhat = build_disk_frame(l_vec)
     else:
-        xhat, yhat, lhat = build_disk_frame(np.array([0.0, 0.0, 1.0]))
+        # Too few cells for an angular-momentum axis: keep the simulation axes (identity).
+        xhat, yhat, lhat = build_disk_frame(np.zeros(3))
 
     rot_mat = np.vstack([xhat, yhat, lhat])
     coords = coords @ rot_mat.T
@@ -2268,6 +2286,8 @@ def load_parttype0_multifile(
         "cells_loaded": int(n),
         "cropped_by_radius": bool(cropped_by_radius),
         "strided_by_budget": bool(strided_by_budget),
+        # "blocks": contiguous-block sample of a gzip-chunked file (patchy); "stride": every k-th row.
+        "sampling": "blocks" if block_sampled else ("stride" if strided_by_budget else "full"),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
         # Header cosmology for z(s), dX and the Hubble flow on the Rust side (CGS1 has no slot).

@@ -4123,3 +4123,59 @@ input[type='range']::-webkit-slider-thumb:hover {
   }
 }
 
+
+/* A toolkit's own pop-out window hides that toolkit's Pop Out button (it would open a duplicate).
+   Hooks are pinned by lib/__tests__/controlRules.test.ts against every *ToolkitModal.ts. */
+:root[data-toolkit] :is(
+  [data-action='popout'],
+  [data-act='popout'],
+  [data-swt-action='popout'],
+  [id$='-tk-popout'],
+  [id$='-popout-btn'],
+  [class*='popout-btn'],
+  [class*='btn-popout'],
+  [data-dsps-popout],
+  [data-galax-popout],
+  [data-gf-popout],
+  [data-pd-popout],
+  [data-ppxf-popout],
+  [data-radex-popout],
+  [data-thor-popout],
+  [data-vpfit-popout]
+) {
+  display: none !important;
+}
+
+/* Controls that do not apply in the current state (lib/controlRules.ts). */
+.settings-row.is-dependent-off .settings-row-text,
+[aria-disabled='true'].segmented-btn,
+[aria-disabled='true'].settings-switch,
+.menu-option[aria-disabled='true'],
+.sb-icon-btn[aria-disabled='true'],
+.terminal-preset-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Tab scope note on keyboard shortcut rows (ShortcutsModal CGM_SHORTCUT_SCOPE). */
+.shortcuts-scope {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-secondary);
+}
+
+.shortcuts-group-title .shortcuts-scope {
+  display: inline;
+  margin: 0 0 0 6px;
+}
+
+.settings-row-off-reason {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}

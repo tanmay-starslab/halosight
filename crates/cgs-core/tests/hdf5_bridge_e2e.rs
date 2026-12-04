@@ -22,6 +22,9 @@ const UNIT_LENGTH_CM: f64 = 3.085_678e21;
 // Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
 const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
 const UNIT_VEL_CMS: f64 = 2.0e5;
+// The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
+const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
+const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
 const A: f64 = 0.5; // Redshift = 1
 const H: f64 = 0.7;
 
@@ -82,6 +85,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
     let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let gizmo_metals = flavor == "fire" || flavor == "simba";
+    let (unit_mass_g, unit_vel_cms) = if flavor == "simba" {
+        (GIZMO_UNIT_MASS_G, GIZMO_UNIT_VEL_CMS)
+    } else {
+        (UNIT_MASS_G, UNIT_VEL_CMS)
+    };
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;
@@ -100,12 +109,12 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         );
 
         let z_frac = 0.0127 * (1.0 + fi) / 64.0;
-        let x_h = if flavor == "fire" {
+        let x_h = if gizmo_metals {
             1.0 - z_frac - FIRE_HELIUM
         } else {
             X_H_DEFAULT
         };
-        let rho_cgs = 5e-7 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let rho_cgs = 5e-7 * (1.0 + fi) * unit_mass_g / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
         let nh = rho_cgs * x_h / M_P;
         assert!(
             rel(snap.nh_cm3[i], nh) < 1e-5,
@@ -115,7 +124,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
         let xe = 1.0 + 0.01 * fi;
         let mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * xe);
-        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * UNIT_VEL_CMS.powi(2) * mu * M_P / K_B;
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * unit_vel_cms.powi(2) * mu * M_P / K_B;
         assert!(
             rel(snap.temp_k[i], temp) < 1e-5,
             "{flavor} cell {i}: T={} want {temp}",
@@ -135,8 +144,16 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             snap.ne_cm3[i]
         );
 
-        if flavor == "fire" {
-            // SmoothingLength = 5 ckpc/h.
+        if flavor == "simba" {
+            // x_HI from NeutralHydrogenAbundance (GrackleHI = 0.5 must not be used); dust from
+            // Dust_Masses = 1e-7 code mass, with the bridge's 1 Msun = 1.98847e33 g.
+            assert!(rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6, "simba cell {i}: x_HI");
+            let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
+            assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
+        }
+
+        if gizmo_metals {
+            // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
                 "{flavor} cell {i}: hsml={}",
@@ -154,6 +171,11 @@ fn hdf5_bridge_tng_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_fire_cutout_units_end_to_end() {
     check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
+}
+
+#[test]
+fn hdf5_bridge_simba_cutout_units_end_to_end() {
+    check_flavor("simba", |f| matches!(f, SimFormat::Simba));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
@@ -178,4 +200,52 @@ fn hdf5_bridge_negative_center_crop_end_to_end() {
     let (snap, stats) = result.expect("bridge should accept a negative crop centre");
     assert_eq!(snap.len(), 4);
     assert_eq!(stats.cells_loaded, 4);
+}
+
+/// Bridge snapshot cache parity: the second open is served from the cache and gives the same
+/// snapshot bytes, meta and stats as the bridge run; touching the source makes it miss again.
+#[test]
+fn hdf5_bridge_snapshot_cache_parity() {
+    use cgs_core::derived_cache::DerivedDiskCache;
+    use cgs_core::io::multifile::load_hdf5_subvolume_cached;
+    let Some(path) = write_fixture("tng", "snapcache") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("cgs_bridge_snapcache_{}", std::process::id()));
+    let cache = DerivedDiskCache::in_dir(&root).with_max_mb(64);
+    let filter = SubvolumeFilter::default();
+    let fresh = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("bridge run");
+    assert_eq!(cache.stats().writes, 1);
+    let hit = load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("cache hit");
+    assert_eq!(cache.stats().hits, 1);
+    let uncached = load_hdf5_subvolume(&path, &filter).expect("no cache");
+    for (label, other) in [("hit", &hit), ("uncached", &uncached)] {
+        assert_eq!(
+            fresh.0.to_cgs1_bytes().unwrap(),
+            other.0.to_cgs1_bytes().unwrap(),
+            "{label}: snapshot arrays differ"
+        );
+        assert_eq!(
+            serde_json::to_string(&fresh.0.meta).unwrap(),
+            serde_json::to_string(&other.0.meta).unwrap(),
+            "{label}: meta differs"
+        );
+        let strip = |s: &cgs_core::StreamingLoadStats| {
+            let mut s = s.clone();
+            s.elapsed_ms = 0.0;
+            serde_json::to_string(&s).unwrap()
+        };
+        assert_eq!(strip(&fresh.1), strip(&other.1), "{label}: stats differ");
+    }
+    assert!(fresh.0.meta.cosmology.is_some(), "cosmology must survive the cache");
+
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(f);
+    load_hdf5_subvolume_cached(&path, &filter, Some(&cache)).expect("rerun after touch");
+    assert_eq!(cache.stats().writes, 2, "touched source must not be served from the cache");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&root);
 }

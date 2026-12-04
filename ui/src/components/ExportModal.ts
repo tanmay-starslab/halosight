@@ -1177,7 +1177,7 @@ export class ExportModal {
               class="icon-btn"
               data-export-close
               aria-label="Close Export Studio"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -1351,28 +1351,28 @@ export class ExportModal {
                     class="primary-btn"
                     style="height:29px;padding:0 12px;font-size:12px;"
                     data-ensemble-copy-latex
-                    title="Copy ready-to-paste ApJ deluxetable LaTeX to clipboard"
+                    data-tooltip="Copy ready-to-paste ApJ deluxetable LaTeX to clipboard"
                   >Copy ApJ LaTeX</button>
                   <button
                     type="button"
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-tex
-                    title="Download ApJ deluxetable .tex file"
+                    data-tooltip="Download ApJ deluxetable .tex file"
                   >Download .tex</button>
                   <button
                     type="button"
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-radial-csv
-                    title="Download binned radial summary table as CSV"
+                    data-tooltip="Download binned radial summary table as CSV"
                   >Radial Stats CSV</button>
                   <button
                     type="button"
                     class="mini-pill-btn"
                     style="height:29px;padding:0 11px;font-size:12px;"
                     data-ensemble-download-catalog-csv
-                    title="Download filtered full sightline catalog CSV"
+                    data-tooltip="Download filtered full sightline catalog CSV"
                   >Full Sightline Catalog CSV</button>
                 </div>
                 <span class="export-status mono" data-ensemble-status role="status" aria-live="polite"></span>
@@ -1438,21 +1438,21 @@ export class ExportModal {
                   class="primary-btn"
                   style="height:30px;padding:0 13px;font-size:12px;"
                   data-export-copy-python
-                  title="Copy self-contained cgs_client Python script to clipboard"
+                  data-tooltip="Copy self-contained cgs_client Python script to clipboard"
                 >Copy Reproducible Python Script</button>
                 <button
                   type="button"
                   class="mini-pill-btn"
                   style="height:30px;padding:0 11px;font-size:12px;"
                   data-export-copy-cli
-                  title="Copy equivalent curl CLI command to clipboard"
+                  data-tooltip="Copy equivalent curl CLI command to clipboard"
                 >Copy CLI curl</button>
                 <button
                   type="button"
                   class="mini-pill-btn"
                   style="height:30px;padding:0 11px;font-size:12px;"
                   data-export-download-py
-                  title="Download reproducible Python script (.py)"
+                  data-tooltip="Download reproducible Python script (.py)"
                 >Download .py</button>
               </div>
               <span class="export-status mono" data-export-script-status role="status" aria-live="polite"></span>
@@ -1465,13 +1465,13 @@ export class ExportModal {
             <div class="export-fits-left">
               <span
                 class="export-fits-badge mono"
-                title="Standards-compliant NASA/GSFC FITS 4.0 Primary HDU with physical kpc WCS headers (DS9, CARTA, Astropy)"
+                data-tooltip="Standards-compliant NASA/GSFC FITS 4.0 Primary HDU with physical kpc WCS headers (DS9, CARTA, Astropy)"
               >FITS 4.0 WCS</span>
               <select
                 class="export-fits-select mono"
                 data-export-fits-field
                 aria-label="FITS physical field layer"
-                title="Physical field or ion layer to export in FITS 4.0 WCS format"
+                data-tooltip="Physical field or ion layer to export in FITS 4.0 WCS format"
               >
                 <option value="nH">nH Density</option>
                 <option value="T">Temperature (T)</option>
@@ -1486,7 +1486,7 @@ export class ExportModal {
                 class="export-fits-select mono"
                 data-export-fits-axis
                 aria-label="2D FITS projection axis"
-                title="Line-of-sight projection axis for 2D FITS map"
+                data-tooltip="Line-of-sight projection axis for 2D FITS map"
               >
                 <option value="z">Z Axis (XY)</option>
                 <option value="y">Y Axis (XZ)</option>
@@ -1498,13 +1498,13 @@ export class ExportModal {
                 type="button"
                 class="mini-pill-btn export-fits-btn"
                 data-export-fits-2d
-                title="Export 128×128 2D projected physical map as standard FITS 4.0 with kpc WCS headers"
+                data-tooltip="Export 128×128 2D projected physical map as standard FITS 4.0 with kpc WCS headers"
               >Download 2D FITS (WCS)</button>
               <button
                 type="button"
                 class="mini-pill-btn export-fits-btn"
                 data-export-fits-cube
-                title="Export 48×48×48 3D voxelized datacube as standard FITS 4.0 (NAXIS=3) with kpc WCS headers"
+                data-tooltip="Export 48×48×48 3D voxelized datacube as standard FITS 4.0 (NAXIS=3) with kpc WCS headers"
               >Download 3D FITS Cube (WCS)</button>
             </div>
           </div>
@@ -1524,35 +1524,35 @@ export class ExportModal {
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-session-load-btn
-              title="Restore workspace from a saved .cgs-session.json file"
+              data-tooltip="Restore workspace from a saved .cgs-session.json file"
             >Load Session</button>
             <button
               type="button"
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-session-save
-              title="Download reproducible .cgs-session.json workspace snapshot"
+              data-tooltip="Download reproducible .cgs-session.json workspace snapshot"
             >Save Session (.json)</button>
             <button
               type="button"
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-export-catalog-csv
-              title="Download RFC-4180 CSV catalog of all sightlines in the active halo"
+              data-tooltip="Download RFC-4180 CSV catalog of all sightlines in the active halo"
             >Export Catalog CSV</button>
             <button
               type="button"
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-export-copy-citations
-              title="Copy verified NASA ADS BibTeX entries for the active galaxy, scale, and atomic data"
+              data-tooltip="Copy verified NASA ADS BibTeX entries for the active galaxy, scale, and atomic data"
             >Copy Citations (BibTeX)</button>
             <button
               type="button"
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
               data-open-vo-interop
-              title="Open IVOA VOTable 1.4, SAMP Hub Bridge (TOPCAT/Aladin/DS9), .cgs.json Session Bundles & Auto-BibTeX"
+              data-tooltip="Open IVOA VOTable 1.4, SAMP Hub Bridge (TOPCAT/Aladin/DS9), .cgs.json Session Bundles & Auto-BibTeX"
             >VO / SAMP / BibTeX</button>
             <span class="export-status mono" data-export-status role="status" aria-live="polite"></span>
             <span class="export-status mono" data-session-status role="status" aria-live="polite" hidden></span>
@@ -3133,7 +3133,7 @@ export class ExportModal {
       const v = document.createElement('span');
       v.className = 'export-summary-val mono';
       v.textContent = row.val;
-      v.title = row.val;
+      v.dataset.tooltip = row.val;
       el.append(k, v);
       frag.appendChild(el);
     }

@@ -18,7 +18,24 @@ describe('3D ray sync carries the hosted sid (#352)', () => {
     assert.equal(viewport.match(/type: 'cgs-sync-ray'/g)?.length, 1);
     const post = method(viewport, 'postSyncRay');
     assert.match(post, /store\.getSelectedSightlineId\(\)/);
-    assert.match(post, /sid: activeSid/);
+    assert.match(method(viewport, 'postSyncRayPayload'), /sid: activeSid/);
+  });
+
+  it('in nearest-match mode sends the matched hosted sid (the ray Spectra casts), not the custom geometry', () => {
+    const post = method(viewport, 'postSyncRay');
+    assert.match(post, /store\.shouldMatchNearestSightline\(\)/);
+    assert.match(post, /selectHostedSightlineEntry\(cat, obj, ray, null, true\)/);
+    assert.match(post, /seq !== this\.syncRaySeq/);
+    assert.doesNotMatch(post, /store\.selectSightline|store\.updateRay/);
+  });
+
+  it('nearest-match mode survives a geometry-only update (what the 3D pick echo does)', () => {
+    const ray = { impactB: 0.3, azimuthDeg: 40, inclinationDeg: 60 };
+    store.updateRay({ ...ray, sid: null });
+    assert.equal(store.shouldMatchNearestSightline(), true);
+    store.updateRay({ ...ray, azimuthDeg: 41 });
+    assert.equal(store.shouldMatchNearestSightline(), true);
+    assert.equal(store.getSelectedSightlineId(), null);
   });
 
   it('uses that payload after an iframe reload as well as on store changes', () => {

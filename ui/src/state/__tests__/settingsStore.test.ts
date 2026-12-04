@@ -964,13 +964,15 @@ describe('settingsStore', () => {
     assert.ok(modalSrc.includes('data-setting-range="terminalFontSize"'));
     assert.ok(modalSrc.includes('data-setting-range="terminalHeightPx"'));
     assert.ok(modalSrc.includes('data-setting="terminalAutoSaveArtifacts"'));
-    assert.ok(modalSrc.includes('data-setting="showBeginnerExplanations"'));
+    // showBeginnerExplanations is derived from experienceMode; Settings keeps one control for it.
+    assert.ok(!modalSrc.includes('data-setting="showBeginnerExplanations"'));
 
     assert.ok(termSrc.includes('--cgs-terminal-font-size'));
     assert.ok(termSrc.includes('--cgs-terminal-height'));
     assert.ok(termSrc.includes('terminalAutoSaveArtifacts'));
 
-    assert.ok(explorerSrc.includes('data-beginner-callout='));
+    // Explorer content is shown whatever experienceMode is, so it carries no beginner-callout hook.
+    assert.ok(!explorerSrc.includes('data-beginner-callout='));
     assert.ok(spectraSrc.includes('data-beginner-callout='));
     assert.ok(labsSrc.includes('data-beginner-callout='));
 
