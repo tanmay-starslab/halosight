@@ -94,6 +94,11 @@ class FindAmrOutputTest(unittest.TestCase):
 
     def test_amr_code_type_distinguishes_enzo_ramses_and_athenapp(self):
         class _FakeDs:
+            dimensionality = 3
+            geometry = "cartesian"
+            index = None
+            derived_field_list = [("gas", "density")]
+
             def __init__(self, dataset_type: str):
                 self.dataset_type = dataset_type
 
@@ -103,6 +108,7 @@ class FindAmrOutputTest(unittest.TestCase):
         self.assertEqual(bridge._amr_code_type_from_yt_dataset(_FakeDs("athena_pp")), 5)
 
         fake_yt = mock.MagicMock()
+        fake_yt.__version__ = "4.4.0"
         fake_yt.load.return_value = _FakeDs("enzo_packed_3d")
         with mock.patch.dict(sys.modules, {"yt": fake_yt}), mock.patch.object(
             bridge, "amr_cells_from_yt", return_value=({"code_type": 10}, {}, None, {})

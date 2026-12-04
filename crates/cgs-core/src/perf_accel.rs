@@ -1060,7 +1060,7 @@ pub fn inspect_hdf5_streaming_plan(
                         FileFormat::Npz => "NPZ",
                         FileFormat::Npy => "NPY",
                         FileFormat::CgsSnap => "CGS1",
-                        FileFormat::AmrYt => "RAMSES/Enzo AMR",
+                        FileFormat::AmrYt => "yt",
                         FileFormat::Unknown => "Unknown",
                     };
                     let code = match manifest.sim_code {

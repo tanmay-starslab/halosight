@@ -339,7 +339,7 @@ export class SpectrumExplainerModal {
               class="explainer-fullscreen-btn"
               data-explainer-fullscreen
               aria-pressed="false"
-              title="Toggle Full Screen (F)"
+              data-tooltip="Toggle Full Screen (F)"
             >
               ${iconSvg('fullscreen', 13)}
               <span>Full Screen</span>
@@ -349,7 +349,7 @@ export class SpectrumExplainerModal {
               class="explainer-close-btn"
               data-explainer-close
               aria-label="Close spectrum explainer"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 13)}</button>
           </div>
         </div>
@@ -440,7 +440,7 @@ export class SpectrumExplainerModal {
     this.cardEl.classList.toggle('is-fullscreen', this.fullscreenState);
     this.fullscreenBtnEl.classList.toggle('active', this.fullscreenState);
     this.fullscreenBtnEl.setAttribute('aria-pressed', this.fullscreenState ? 'true' : 'false');
-    this.fullscreenBtnEl.title = this.fullscreenState
+    this.fullscreenBtnEl.dataset.tooltip = this.fullscreenState
       ? 'Exit Full Screen (F or Esc)'
       : 'Full Screen (F)';
     this.fullscreenBtnEl.innerHTML = this.fullscreenState

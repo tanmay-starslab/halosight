@@ -363,7 +363,7 @@ fn probe_candidates_with_args_and_deadline(
                 available: true,
                 python_path: Some(bin.to_string()),
                 rebound_version: Some(ver_clean.clone()),
-                engine_mode: format!("Native Rust + Local REBOUND {ver_clean}"),
+                engine_mode: format!("Native Rust, REBOUND {ver_clean} detected"),
                 install_hint: "Local Python rebound package detected; export run_rebound.py for full C99 WHFast/IAS15 runs.".to_string(),
             };
         }

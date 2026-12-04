@@ -75,6 +75,8 @@ pub enum SimFormat {
     NumpyNpz,
     Synthetic,
     Enzo,
+    /// Any other code read through yt by the bridge (FLASH, Gadget binary, AMReX, Tipsy, ...).
+    YtGeneric,
 }
 
 impl SimFormat {
@@ -90,6 +92,7 @@ impl SimFormat {
             7 => Self::CgsBinary,
             8 => Self::NumpyNpz,
             10 => Self::Enzo,
+            11 => Self::YtGeneric,
             _ => Self::Synthetic,
         }
     }
@@ -107,6 +110,7 @@ impl SimFormat {
             Self::NumpyNpz => 8,
             Self::Synthetic => 9,
             Self::Enzo => 10,
+            Self::YtGeneric => 11,
         }
     }
 
@@ -126,7 +130,8 @@ impl SimFormat {
             | Self::CgsBinary
             | Self::NumpyNpz
             | Self::Synthetic => true,
-            Self::AthenaPP | Self::Ramses | Self::Enzo => false,
+            // yt-read data carries no SFR, and the code may not use an eEOS: never clamp.
+            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric => false,
         }
     }
 
@@ -2582,7 +2587,7 @@ mod tests {
         ] {
             assert!(fmt.uses_eeos(), "{fmt:?} should allow eEOS");
         }
-        for fmt in [SimFormat::Ramses, SimFormat::Enzo, SimFormat::AthenaPP] {
+        for fmt in [SimFormat::Ramses, SimFormat::Enzo, SimFormat::AthenaPP, SimFormat::YtGeneric] {
             assert!(!fmt.uses_eeos(), "{fmt:?} must skip eEOS");
         }
 
@@ -2787,8 +2792,8 @@ mod tests {
 
     #[test]
     fn test_sim_format_code_id_all_variants_roundtrip() {
-        // Pin every SimFormat code ID (0..=10) so CGS1 binary compatibility can never drift.
-        let expected: [(u32, SimFormat); 11] = [
+        // Pin every SimFormat code ID (0..=11) so CGS1 binary compatibility can never drift.
+        let expected: [(u32, SimFormat); 12] = [
             (0, SimFormat::ArepoTng),
             (1, SimFormat::Gadget4),
             (2, SimFormat::GizmoFire),
@@ -2800,6 +2805,7 @@ mod tests {
             (8, SimFormat::NumpyNpz),
             (9, SimFormat::Synthetic),
             (10, SimFormat::Enzo),
+            (11, SimFormat::YtGeneric),
         ];
         for (id, fmt) in expected {
             assert_eq!(fmt.to_code_id(), id, "to_code_id mismatch for {fmt:?}");

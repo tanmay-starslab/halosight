@@ -715,7 +715,7 @@ export class UniversalImporterModal {
             type="button"
             class="uimp-demo-pill"
             data-demo-id="${escapeHtml(d.id)}"
-            title="${escapeHtml(d.subtitle)}"
+            data-tooltip="${escapeHtml(d.subtitle)}"
           >
             <span class="uimp-demo-code">${escapeHtml(d.code)}</span>
             <span class="uimp-demo-name">${escapeHtml(d.title)}</span>

@@ -517,7 +517,7 @@ fn start_embedded_server(
 }
 
 /// The desktop UI (tauri://localhost) and the embedded server or Vite dev server on loopback.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_app_origin(url: &tauri::Url) -> bool {
     match url.scheme() {
         "tauri" => url.host_str() == Some("localhost"),
@@ -538,10 +538,11 @@ fn main() {
         })
         .plugin(tauri_plugin_updater::Builder::new().build());
 
-    // WebKitGTK has no permission prompt and denies unhandled requests, so Hands-Free (headctl.js) would never
-    // get the camera. Grant the camera only, and only to the app's own pages (the webview can still navigate to
-    // external sites); macOS and Windows keep their native prompts.
-    #[cfg(target_os = "linux")]
+    // Grant the camera only, and only while the webview shows the app's own pages (it can still navigate to
+    // external sites, e.g. the OpenRouter OAuth page). Linux: WebKitGTK has no prompt and denies unhandled
+    // requests, so Hands-Free (headctl.js) would never get the camera. macOS: with no handler, wry's WKUIDelegate
+    // grants every camera/microphone request from any origin or frame. Windows keeps WebView2's native prompt.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let app = app.on_permission_request(|webview, kind| {
         use tauri::webview::{PermissionKind, PermissionResponse};
         match kind {
@@ -764,7 +765,7 @@ mod tests {
         assert!(h2.thread.is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_camera_grant_only_for_app_origins() {
         let ok = |u: &str| is_app_origin(&tauri::Url::parse(u).expect("url"));
@@ -775,6 +776,15 @@ mod tests {
         assert!(!ok("http://127.0.0.1.example.com/"));
         assert!(!ok("tauri://evil.example/"));
         assert!(!ok("file:///tmp/x.html"));
+        // Top-level external pages the app navigates to (OAuth) and look-alike hosts get no camera.
+        assert!(!ok("https://openrouter.ai/auth?callback_url=tauri%3A%2F%2Flocalhost%2F"));
+        assert!(!ok("tauri://localhost.evil.example/"));
+        assert!(!ok("http://127.0.0.1@evil.example/"));
+        assert!(!ok("http://localhost.evil.example:5173/"));
+        assert!(!ok("https://127.0.0.1:38241/"));
+        assert!(!ok("ws://127.0.0.1:38241/"));
+        assert!(!ok("data:text/html,x"));
+        assert!(!ok("about:blank"));
     }
 
     #[test]

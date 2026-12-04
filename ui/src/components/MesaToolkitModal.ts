@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
 export type MesaPresetId =
   | 'solar_1msun'
@@ -501,12 +502,12 @@ export class MesaToolkitModal {
     if (!this.bridgeBadgeEl) return;
     if (this.bridgeStatus?.mesa_dir_configured) {
       const ver = this.bridgeStatus.mesa_version ? ` ${this.bridgeStatus.mesa_version}` : '';
-      this.bridgeBadgeEl.textContent = `Dual-Engine Ready (Native Rust + Local MESA${ver})`;
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `MESA${ver}`);
     } else if (this.bridgeStatus?.py_mesa_reader_available) {
       const ver = this.bridgeStatus.py_mesa_reader_version
         ? ` ${this.bridgeStatus.py_mesa_reader_version}`
         : '';
-      this.bridgeBadgeEl.textContent = `Dual-Engine Ready (Native Rust + py_mesa_reader${ver})`;
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `py_mesa_reader${ver}`);
     } else {
       this.bridgeBadgeEl.textContent = 'Native Rust Engine (Export inlist_project for local MESA)';
     }

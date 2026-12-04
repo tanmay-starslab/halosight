@@ -63,7 +63,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/local-viz/luts/luts.json` | `GET` | Local transfer-function LUT metadata. |
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
 | `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
-| `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+| `/api/local-viz/clipmap` | `POST` | One camera-locked $N^3$ brick around `center_kpc` with half-width `half_size_kpc` (`clipmap.rs`), so voxel size shrinks with zoom at constant VRAM. JSON or `Accept: application/octet-stream` (`u8` voxels, metadata in `x-cgs-*` headers). Reports `source`; `demo-voronoi-cgm` means no snapshot was loaded. Not yet called by the 3D View, which raymarches the nested `manifest_v2` cubes. |
 | `/api/volume/svo-zoom-plan` | `POST` | IGM-to-galaxy zoom ladder on the cached adaptive SVO: per-step LOD depth, VRAM, loaded cells in the view sphere, `.cgs-idx` shard selection for multi-file sources, and a ready `/api/simulation/open` crop request when the loaded sample is too sparse. Caps: 16 steps, zoom scale 0.25 kpc to 100 Mpc. |
 | `/api/svo/benchmark` | `POST` | Deterministic Adaptive Spatial SVO micro-benchmark (octree build, Rayon-parallel brick voxelization, sparse VRAM compression, and multi-ray empty-space-skipping traversal vs. dense equivalence). |
 | `/api/tng/simulations` | `GET` | IllustrisTNG Web API simulation catalog &amp; 39-field search schema. |
@@ -101,10 +101,10 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ## 3C. Dual-Engine Astronomy Toolkits (`/api/toolkits/*`)
 
-`cgs-server` exposes **96 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits**. Every canonical slug implements a uniform dual-engine contract pairing a fast, deterministic pure-Rust physics engine in `cgs-core` with an optional local Python/CLI bridge when installed:
+`cgs-server` exposes **96 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits**. Every canonical slug runs a deterministic pure-Rust engine in `cgs-core` and returns a reproducible upstream script; only pyneb and rbcodes can hand a run to the upstream package itself. The upstream workbenches (`/api/upstream-spec|sed|rt|dynamics/*`) call an installed package where they have a run path for it and report which engine ran in `engine_mode`. [TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md) lists, per toolkit, which engine was observed to run:
 
-- **`GET /api/toolkits/<slug>/status`**: Returns native engine readiness, cached local bridge availability (60 s TTL, bounded probe timeout, zero host-path leakage), and supported presets.
-- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or optional local bridge), and returns structured scientific arrays, derived metrics, and reproducible Python scripts.
+- **`GET /api/toolkits/<slug>/status`**: Returns native engine readiness, whether the upstream package is installed (cached 60 s, bounded probe timeout, zero host-path leakage), and supported presets.
+- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver, and returns structured scientific arrays, derived metrics, and reproducible Python scripts. Every successful response carries a top-level `engine_used` string. `external_pyneb` (pyneb) and `python_rbcodes_bridge` (rbcodes) mean the upstream package computed the result; any other value, including the default `builtin_rust`, means the built-in Rust engine did.
 
 **Additional Legacy / Engine Alias Routes (4):**
 

@@ -408,7 +408,7 @@ export class StarforgeGmcModal {
               <option value="strong_b_magnetized">Strong-B Magnetized Cloud</option>
             </select>
 
-            <label class="sfg-epoch-wrap" title="Cloud evolutionary epoch in free-fall times">
+            <label class="sfg-epoch-wrap" data-tooltip="Cloud evolutionary epoch in free-fall times">
               <span class="sfg-epoch-lbl">${formatMathHtml('$t/t_{\\rm ff}$')}</span>
               <input
                 type="range"
@@ -423,10 +423,10 @@ export class StarforgeGmcModal {
               <span class="sfg-epoch-val mono" data-slot="sfg-epoch-val">1.25</span>
             </label>
 
-            <button type="button" class="sfg-btn sfg-btn-secondary" data-sfg-export="csv" title="Download STARFORGE GMC diagnostics, IMF, N-PDF and SFE(t) as CSV">CSV</button>
-            <button type="button" class="sfg-btn sfg-btn-secondary" data-sfg-export="latex" title="Copy ApJ deluxetable* LaTeX summary to clipboard">LaTeX</button>
-            <button type="button" class="sfg-btn" data-sfg-export="bibtex" title="Copy Grudic+21/22 & Guszejnov+21/22 BibTeX with CC-BY 4.0 attribution">BibTeX</button>
-            <button type="button" class="icon-btn" data-sfg-close aria-label="Close STARFORGE GMC Lab" title="Close (Esc)">
+            <button type="button" class="sfg-btn sfg-btn-secondary" data-sfg-export="csv" data-tooltip="Download STARFORGE GMC diagnostics, IMF, N-PDF and SFE(t) as CSV">CSV</button>
+            <button type="button" class="sfg-btn sfg-btn-secondary" data-sfg-export="latex" data-tooltip="Copy ApJ deluxetable* LaTeX summary to clipboard">LaTeX</button>
+            <button type="button" class="sfg-btn" data-sfg-export="bibtex" data-tooltip="Copy Grudic+21/22 & Guszejnov+21/22 BibTeX with CC-BY 4.0 attribution">BibTeX</button>
+            <button type="button" class="icon-btn" data-sfg-close aria-label="Close STARFORGE GMC Lab" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -1019,7 +1019,7 @@ export class StarforgeGmcModal {
       ${fb.channels
         .map(
           (ch) => `
-        <div class="sfg-bar-row${ch.active ? '' : ' is-disabled'}" title="${escapeHtml(ch.physical_role)}">
+        <div class="sfg-bar-row${ch.active ? '' : ' is-disabled'}" data-tooltip="${escapeHtml(ch.physical_role)}">
           <span class="sfg-bar-lbl">${escapeHtml(ch.label)}${ch.active ? '' : ' (Off)'}</span>
           <div class="sfg-bar-track"><div class="sfg-bar-fill" style="width:${Math.max(ch.active ? 3 : 0, ch.momentum_share_pct).toFixed(1)}%;background:${chColors[ch.id] ?? '#94a3b8'}"></div></div>
           <span class="sfg-bar-val mono">${ch.momentum_share_pct.toFixed(1)}%</span>

@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { detectedOnlyLabel } from '../lib/engineLabel';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -1028,12 +1029,14 @@ export class VpfitToolkitModal {
     if (!r) return;
     const bridgeLabel = this.bridgeStatus
       ? this.bridgeStatus.vpfit.available || this.bridgeStatus.voigtfit.available
-        ? `Native Rust + Local Bridge (${[
-            this.bridgeStatus.vpfit.available ? 'VPFIT' : null,
-            this.bridgeStatus.voigtfit.available ? 'VoigtFit' : null,
-          ]
-            .filter(Boolean)
-            .join(', ')})`
+        ? detectedOnlyLabel(
+            [
+              this.bridgeStatus.vpfit.available ? 'VPFIT' : null,
+              this.bridgeStatus.voigtfit.available ? 'VoigtFit' : null,
+            ]
+              .filter(Boolean)
+              .join(', '),
+          )
         : 'Native Rust (Export Ready)'
       : 'Native Rust';
     this.metricsEl.innerHTML = `
