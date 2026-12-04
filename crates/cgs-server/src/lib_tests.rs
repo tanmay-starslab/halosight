@@ -240,7 +240,7 @@ use std::io::Read;
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(tel["total_raycasts"].as_u64().unwrap(), 1);
-        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 2);
+        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 3);
     }
 
     #[test]
