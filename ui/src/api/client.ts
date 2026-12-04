@@ -2056,6 +2056,27 @@ export interface SyntheticIfuCubeRequest {
   exposure_time_s: number;
 }
 
+/** Simulation PPV emission cube, shared by `/api/ifu/load` (`ppv`) and `/api/science/ppv/fits`. */
+export interface PpvCubeRequest {
+  line: string;
+  instrument?: string;
+  n_pix?: number;
+  n_chan?: number;
+  dv_kms?: number;
+}
+
+/** Build the PPV cube of the active snapshot server-side and return it as FITS with WCS. */
+export async function fetchPpvFits(req: PpvCubeRequest, signal?: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/api/science/ppv/fits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.blob();
+}
+
 export async function fetchSyntheticIfuInstruments(signal?: AbortSignal): Promise<SyntheticIfuInstrument[]> {
   const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/instruments`, { signal });
   if (!res.ok) throw new Error(await readApiError(res));
