@@ -17,6 +17,10 @@ import {
   type RenderStudioPostFxState,
   type RenderStudioState,
 } from '../RenderStudioPanel';
+import {
+  view3dControlRules,
+  // @ts-expect-error -- plain JS shared portal module
+} from '../../../../portals/shared/js/view3d_rules.js';
 
 class FakeClassList {
   private set = new Set<string>();
@@ -154,6 +158,13 @@ class FakeElement {
   }
 
   querySelectorAll(sel: string): FakeElement[] {
+    // One descendant combinator level per space outside [...] (enough for '[data-rs-seg="x"] [data-rs-seg-val]').
+    const parts = sel.trim().split(/\s+(?![^[]*\])/);
+    if (parts.length > 1) {
+      let roots: FakeElement[] = [this];
+      for (const part of parts) roots = [...new Set(roots.flatMap((r) => r.querySelectorAll(part)))];
+      return roots;
+    }
     const out: FakeElement[] = [];
     const walk = (node: FakeElement) => {
       for (const ch of node.children) {
@@ -750,6 +761,99 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       assert.equal(mock.clipCalls.length, clipBefore);
 
       panel.dispose();
+    } finally {
+      dom.cleanup();
+    }
+  });
+});
+
+describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/js/view3d_rules.js)', () => {
+  const facts = {
+    scale: 'IGM',
+    hostR200cKpc: null,
+    blackHole: false,
+    mode: 'integral',
+    species: 'nH',
+    projection: 'ortho',
+    starsOn: false,
+    dustOn: true,
+    rangeAuto: false,
+    rangeSigmaClip: false,
+    orbitOn: false,
+    engineMode: 'volume-raymarch',
+    splatPack: false,
+    compareUnitsMatch: false,
+    backdrop: 'deep-space',
+    webgpuSupported: false,
+    webgpuBricks: false,
+    fields: ['nH', 'T'],
+  };
+  const view = { scale: 'IGM', projection: 'ortho' as const, fov: 22, starsOn: false, dustOn: true, cmap: 'tng_dusk', orbitSpeed: 12, orbitOn: false, mode: 'integral' };
+
+  it('mirrors the drawer so slider emits never flip projection, FOV, stars or the colour map', () => {
+    const dom = installFakeDom();
+    try {
+      const mock = createMockHost();
+      const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
+      const el = panel.el as unknown as FakeElement;
+      assert.equal(mock.renderStudioCalls.length, 0, 'opening the panel must not emit a full state');
+      panel.applyView3dRules({ rules: view3dControlRules(facts), view });
+
+      const speed = el.querySelector('[data-rs-control="cam-speed"]')!;
+      speed.value = '25';
+      speed.dispatchEvent({ type: 'input' });
+      const cam = mock.cameraCalls.at(-1)!;
+      assert.equal(cam.projection, 'ortho');
+      assert.equal(cam.fov, 22);
+
+      const gamma = el.querySelector('[data-rs-control="vol-gamma"]')!;
+      gamma.value = '1.4';
+      gamma.dispatchEvent({ type: 'input' });
+      const st = mock.renderStudioCalls.at(-1)!;
+      assert.equal(st.stars.starsVisible, false);
+      assert.equal(st.volume.colormap, 'tng_dusk');
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('disables dependent controls with the rule reason and restores them when the rule clears', () => {
+    const dom = installFakeDom();
+    try {
+      const mock = createMockHost();
+      const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
+      const root = panel.el as unknown as FakeElement;
+      const el = { querySelector: (sel: string) => root.querySelector(sel) as (FakeElement & { disabled?: boolean }) | null };
+      const fov = el.querySelector('[data-rs-control="cam-fov"]')!;
+      const fovTip = fov.getAttribute('data-tooltip');
+      panel.applyView3dRules({ rules: view3dControlRules(facts), view });
+
+      const expect = (sel: string, reason: string) => {
+        const node = el.querySelector(sel)!;
+        assert.ok(node, sel);
+        assert.equal(node.disabled, true, `${sel} disabled`);
+        assert.equal(node.getAttribute('data-tooltip'), reason, sel);
+      };
+      expect('[data-rs-control="cam-fov"]', 'Perspective only');
+      expect('[data-rs-control="stars-bright"]', 'Turn on stars first');
+      expect('[data-rs-control="dust-strength"]', 'Turn on stars first');
+      expect('[data-rs-control="vol-floor"]', 'Volume mode only');
+      expect('[data-rs-toggle-ctrl="cam-turntable"]', 'Needs Auto-Orbit');
+      expect('[data-rs-seg-val="astro-3dgs"]', 'No splat pack for this dataset');
+      expect('[data-rs-seg-val="beer-lambert"]', 'Applies to splat engines only');
+      expect('[data-rs-toggle-ctrl="ov-virial"]', 'No host halo in a cosmic-web box');
+      expect('[data-rs-cam-bookmark="face-on"]', 'No host halo in a cosmic-web box');
+      assert.notEqual(el.querySelector('[data-rs-cam-bookmark="iso"]')!.disabled, true, 'iso is an axis view, not a halo view');
+      assert.equal(fov.min, '15');
+
+      panel.applyView3dRules({
+        rules: view3dControlRules({ ...facts, scale: 'CGM', hostR200cKpc: 200, projection: 'persp', starsOn: true }),
+        view: { ...view, projection: 'persp' },
+      });
+      assert.equal(fov.disabled, false);
+      assert.equal(fov.getAttribute('data-tooltip'), fovTip);
+      assert.equal(el.querySelector('[data-rs-toggle-ctrl="ov-virial"]')!.disabled, false);
+      assert.equal(el.querySelector('[data-rs-control="stars-bright"]')!.disabled, false);
     } finally {
       dom.cleanup();
     }

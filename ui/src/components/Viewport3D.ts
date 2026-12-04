@@ -15,6 +15,13 @@ import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
+  gateControl,
+  publishView3dRules,
+  type View3dRules,
+  type View3dRulesMessage,
+  type View3dView,
+} from '../lib/controlGate';
+import {
   AdaptiveFpsGovernor,
   probeBrowserDeviceCapabilities,
   probeWebGpuAdapter,
@@ -496,6 +503,11 @@ function ensureCameraPresetStyles(): void {
   background: rgba(24, 24, 27, 0.06);
   color: #18181b;
 }
+.cgs-cam-preset-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: transparent;
+}
 .cgs-cam-preset-btn:active {
   transform: scale(0.96);
 }
@@ -706,6 +718,12 @@ export class Viewport3D {
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
   private pendingRenderStudio: RenderStudioState | null = null;
+  /** Last `cgs:view3d-rules` from the iframe (portals/shared/js/view3d_rules.js), replayed to a lazily built Studio. */
+  private view3dRules: View3dRulesMessage | null = null;
+  /** What the iframe already shows of the Studio state (last sent, or mirrored from the drawer); emits diff against it. */
+  private studioBaseline: RenderStudioState | null = null;
+  /** Studio sections the user has changed since mount (replayed to a reloaded iframe). */
+  private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
@@ -1706,7 +1724,9 @@ export class Viewport3D {
         },
       };
       this.pendingRenderStudio = syncedStudio;
-      this.post({ type: 'cgs:renderStudio', state: syncedStudio });
+      // A new iframe starts from its own drawer defaults: replay only the Studio sections the user changed.
+      const touched = Object.fromEntries([...this.studioTouched].map((k) => [k, syncedStudio[k]]));
+      if (Object.keys(touched).length > 0) this.post({ type: 'cgs:renderStudio', state: touched });
     }
     const userExposure = settingsStore.get().viewportExposure;
     if (this.pendingStudioPostFx) {
@@ -1886,6 +1906,9 @@ export class Viewport3D {
           radiativeTransfer: this.activeSplatRenderMode.radiativeTransfer,
         });
         panel.setHidden(st.uiMode === 'explorer');
+        if (this.view3dRules) panel.applyView3dRules(this.view3dRules);
+        // The iframe has not seen any Studio state yet: the first emit sends only what the user changes.
+        this.studioBaseline = panel.getState();
         this.renderStudioPanel = panel;
         if (this.renderStudioPlaceholderEl) {
           this.renderStudioPlaceholderEl.replaceWith(panel.el);
@@ -1907,6 +1930,7 @@ export class Viewport3D {
   }
 
   applyRenderStudio(state: RenderStudioState): void {
+    const prevStudio = this.studioBaseline;
     const st = store.get();
     const nextState: RenderStudioState = {
       ...state,
@@ -1955,7 +1979,34 @@ export class Viewport3D {
         sightline: nextState.overlays.showSightlines,
       });
     }
-    this.post({ type: 'cgs:renderStudio', state: nextState });
+    // Send only the sections that changed: an opacity move must not re-apply stars, guides or post-FX in the viewer.
+    const changed = prevStudio
+      ? Object.fromEntries(
+          (Object.keys(nextState) as Array<keyof RenderStudioState>)
+            .filter((k) => JSON.stringify(nextState[k]) !== JSON.stringify(prevStudio[k]))
+            .map((k) => [k, nextState[k]]),
+        )
+      : nextState;
+    this.studioBaseline = nextState;
+    for (const k of Object.keys(changed)) this.studioTouched.add(k as keyof RenderStudioState);
+    if (Object.keys(changed).length > 0) this.post({ type: 'cgs:renderStudio', state: changed });
+  }
+
+  /** Apply the shared 3D control rules to the camera rail and the Studio, and re-broadcast them to other surfaces. */
+  private applyView3dRules(msg: View3dRulesMessage): void {
+    this.view3dRules = msg;
+    gateControl(this.presetButtons.get('face-on') ?? null, msg.rules.halo);
+    gateControl(this.presetButtons.get('edge-on') ?? null, msg.rules.halo);
+    if (this.renderStudioPanel) {
+      this.renderStudioPanel.applyView3dRules(msg);
+      this.studioBaseline = this.renderStudioPanel.getState();
+    }
+    publishView3dRules(msg);
+  }
+
+  /** Latest shared 3D control rules (null until the iframe has evaluated them). */
+  getView3dRules(): View3dRulesMessage | null {
+    return this.view3dRules;
   }
 
   onRenderStudioOpenChange(open: boolean): void {
@@ -2392,6 +2443,10 @@ export class Viewport3D {
       const rm = msg.mode;
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
+      }
+    } else if (msg.type === 'cgs:view3d-rules') {
+      if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
+        this.applyView3dRules({ rules: msg.rules as View3dRules, view: msg.view as View3dView });
       }
     } else if (msg.type === 'cgs:splat-render-mode-state') {
       const nextEngine =
