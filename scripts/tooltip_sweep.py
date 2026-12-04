@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Hover every tooltip anchor on every HaloSight surface and assert exactly one tooltip shows.
+
+Surfaces: the four workspace tabs (3D View, 2D Maps, Spectra, Studio) with the embedded 3D frame,
+the top menus, Settings, the Labs Hub and every lab it lists, and every standalone portal page
+(cgm, icm, igm, ism, unified3d, local3d, learn) plus /docs when the server serves it.
+
+For each visible element carrying data-tooltip, data-tip, data-tip-title, data-cgs-title or title,
+the sweep moves the mouse onto it and counts, across all frames:
+  - styled tooltip surfaces that appeared ([role=tooltip], [data-cgs-tooltip], .tip, *tooltip*),
+  - a native browser tooltip (a title attribute or SVG <title> still on the hovered chain),
+  - CSS pseudo-element tooltips (::before/::after with text on the hovered chain).
+More than one is a duplicate and fails the run. Zero is reported as missing (fails with --strict).
+
+  python scripts/tooltip_sweep.py --url http://127.0.0.1:8800
+  python scripts/tooltip_sweep.py --server-bin target/release/cgs-server --port 8800
+
+Needs: pip install playwright && playwright install chromium-headless-shell
+Requests to hosts other than the server are aborted, so the 3D volumes stay offline and the
+page stays responsive under software GL.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+PORTAL_PAGES = [
+    "/portals/cgm/index.html",
+    "/portals/icm/index.html",
+    "/portals/igm/index.html",
+    "/portals/ism/index.html",
+    "/portals/unified3d/index.html",
+    "/portals/local3d/index.html",
+    "/portals/learn/how-a-spectrum-is-made/index.html",
+    "/docs/",
+]
+WORKSPACES = ["cgm", "fits", "spectra", "studio"]
+
+# Injected into every frame. Elements are kept in window.__tsEls so the sweep never mutates the DOM.
+FRAME_JS = r"""
+(() => {
+  if (window.__ts) return;
+  const ANCHORS = '[data-tooltip],[data-tip],[data-tip-title],[data-cgs-title],[title]';
+  const SURFACES = '[role="tooltip"],[data-cgs-tooltip],.tip,[class*="tooltip" i],[id*="tooltip" i]';
+  const SKIP = new Set(['IFRAME', 'SCRIPT', 'STYLE', 'LINK', 'HTML', 'HEAD', 'BODY']);
+  const shown = (e) => {
+    if (!e.isConnected || e.closest('[hidden]')) return false;
+    const r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight) return false;
+    for (let c = e; c && c.nodeType === 1; c = c.parentElement) {
+      const s = getComputedStyle(c);
+      if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) < 0.05) return false;
+    }
+    return true;
+  };
+  const text = (e) => (e.getAttribute('data-tip-title') || e.getAttribute('data-tip') ||
+    e.getAttribute('data-tooltip') || e.getAttribute('data-cgs-title') || e.getAttribute('title') || '').trim();
+  const desc = (e) => {
+    const id = e.id ? '#' + e.id : '';
+    const cls = typeof e.className === 'string' && e.className.trim() ? '.' + e.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+    return `${e.tagName.toLowerCase()}${id}${cls} "${text(e).slice(0, 50)}"`;
+  };
+  const surfaces = () => {
+    const out = [];
+    for (const e of document.querySelectorAll(SURFACES)) {
+      if (!shown(e) || !(e.textContent || '').trim()) continue;
+      if (out.some((o) => o.contains(e))) continue;
+      out.push(e);
+    }
+    return out;
+  };
+  window.__ts = {
+    collect() {
+      window.__tsEls = [...document.querySelectorAll(ANCHORS)].filter((e) => !SKIP.has(e.tagName) && shown(e) && text(e));
+      return window.__tsEls.map(desc);
+    },
+    hovered(i) { const e = window.__tsEls[i]; return !!e && e.isConnected && e.matches(':hover'); },
+    baseline() { window.__tsBase = new Set(surfaces()); },
+    neutral() {
+      // a point whose hit chain has no tooltip anchor, no iframe and no canvas
+      for (let y = innerHeight - 4; y > 4; y -= 23) for (let x = innerWidth - 4; x > 4; x -= 37) {
+        const t = document.elementFromPoint(x, y);
+        if (t && !t.closest(ANCHORS + ',iframe,canvas,a,button,input,select,[role=button]')) return [x, y];
+      }
+      return null;
+    },
+    // tooltips visible now that were not visible at baseline, plus native and pseudo ones on the hover chain
+    count() {
+      const base = window.__tsBase || new Set();
+      const found = surfaces().filter((e) => !base.has(e)).map((e) => 'surface ' + desc(e) + ' ' + (e.textContent || '').trim().slice(0, 40));
+      const hov = [...document.querySelectorAll(':hover')];
+      const deepest = hov[hov.length - 1];
+      if (deepest) {
+        for (let c = deepest; c && c.nodeType === 1; c = c.parentElement) {
+          if (!SKIP.has(c.tagName) && c.hasAttribute('title') && c.getAttribute('title').trim()) { found.push('native title on ' + desc(c)); break; }
+          if (c instanceof SVGElement && [...c.children].some((k) => k.tagName.toLowerCase() === 'title' && k.textContent.trim())) { found.push('native svg <title> in ' + desc(c)); break; }
+        }
+        for (let c = deepest; c && c.nodeType === 1; c = c.parentElement) {
+          for (const p of ['::before', '::after']) {
+            const s = getComputedStyle(c, p);
+            const content = (s.content || '').replace(/^["']|["']$/g, '');
+            if (content.length > 2 && content !== 'none' && content !== 'normal' && (s.position === 'absolute' || s.position === 'fixed') &&
+                s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) >= 0.05)
+              found.push(`pseudo ${p} on ${desc(c)}`);
+          }
+        }
+      }
+      return found;
+    },
+  };
+})();
+"""
+
+
+def frames(page):
+    out = []
+    for f in page.frames:
+        try:
+            f.evaluate(FRAME_JS)
+            out.append(f)
+        except Exception:  # detached or cross-origin frame
+            pass
+    return out
+
+
+def each_frame(page, expr):
+    res = []
+    for f in frames(page):
+        try:
+            res.extend(f.evaluate(expr) or [])
+        except Exception:
+            pass
+    return res
+
+
+def sweep_state(page, name, max_anchors, wait_ms):
+    """Hover each anchor of the current page state. Returns (checked, duplicates, missing)."""
+    fs = frames(page)
+    targets = []
+    for f in fs:
+        try:
+            targets += [(f, i, d) for i, d in enumerate(f.evaluate("window.__ts.collect()"))]
+        except Exception:
+            pass
+    neutral = page.main_frame.evaluate("window.__ts.neutral()") or [2, page.viewport_size["height"] - 2]
+    dups, missing, checked = [], [], 0
+    for f, i, d in targets[:max_anchors] if max_anchors else targets:
+        page.mouse.move(*neutral)
+        page.wait_for_timeout(250)
+        for g in fs:
+            try:
+                g.evaluate("window.__ts.baseline()")
+            except Exception:
+                pass
+        try:
+            handle = f.evaluate_handle("i => window.__tsEls[i]", i).as_element()
+            box = handle.bounding_box() if handle else None
+        except Exception:
+            box = None
+        if not box:
+            continue
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.wait_for_timeout(wait_ms)
+        try:
+            if not f.evaluate("i => window.__ts.hovered(i)", i):
+                continue  # covered by another element: not reachable by a user's pointer here
+        except Exception:
+            continue
+        found = each_frame(page, "window.__ts.count()")
+        checked += 1
+        if len(found) > 1:
+            dups.append({"state": name, "anchor": d, "tooltips": found})
+        elif not found:
+            missing.append({"state": name, "anchor": d})
+    page.mouse.move(*neutral)
+    return checked, dups, missing
+
+
+def open_page(ctx, base, path):
+    page = ctx.new_page()
+    page.goto(base + path, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(2500)
+    return page
+
+
+def js_click(page, selector):
+    """Click without Playwright's rAF-based actionability wait (WebGL frames can starve rAF)."""
+    ok = page.evaluate("s => { const e = [...document.querySelectorAll(s)].find(x => x.offsetParent !== null) || document.querySelector(s); if (e) e.click(); return !!e; }", selector)
+    page.wait_for_timeout(1200)
+    return ok
+
+
+def build_states(ctx, base):
+    """(name, path, [selectors to click]) for every surface."""
+    states = [(f"tab:{w}", "/", [f"#cgs-ws-tab-{w}"]) for w in WORKSPACES]
+    states += [(f"menu:{m}", "/", [f'.menu-trigger[data-menu="{m}"]']) for m in ("file", "view", "help")]
+    states += [("settings", "/", ['[data-rail-util="open-settings"]']), ("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"])]
+    page = open_page(ctx, base, "/")
+    js_click(page, ".menu-trigger[data-cmd=open-labs-hub]")
+    labs = page.evaluate("() => [...new Set([...document.querySelectorAll('.labs-hub-window [data-lab-id][data-action-key]')].map(e => e.dataset.labId))]")
+    page.close()
+    states += [(f"lab:{lab}", "/", [".menu-trigger[data-cmd=open-labs-hub]", f'.labs-hub-window [data-lab-id="{lab}"][data-action-key]']) for lab in labs]
+    for path in PORTAL_PAGES:
+        try:
+            code = urllib.request.urlopen(base + path, timeout=10).status
+        except Exception:
+            code = 0
+        if code == 200:
+            states.append((f"page:{path}", path, []))
+    return states
+
+
+def run(base, max_anchors, wait_ms, shard, only, report_path):
+    from playwright.sync_api import sync_playwright
+
+    local = re.compile(r"^(?!" + re.escape(base) + r")https?://")
+    all_dups, all_missing, total = [], [], 0
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+        ctx.route(local, lambda r: r.abort())
+        states = build_states(ctx, base)
+        if only:
+            states = [s for s in states if re.search(only, s[0])]
+        k, n = shard
+        states = states[k::n]
+        print(f"{len(states)} states", flush=True)
+        for name, path, clicks in states:
+            t0 = time.time()
+            page = open_page(ctx, base, path)
+            try:
+                if not all(js_click(page, sel) for sel in clicks):
+                    print(f"SKIP {name}: control not found", flush=True)
+                    continue
+                checked, dups, missing = sweep_state(page, name, max_anchors, wait_ms)
+            finally:
+                page.close()
+            total += checked
+            all_dups += dups
+            all_missing += missing
+            print(f"{name}: {checked} hovered, {len(dups)} duplicate, {len(missing)} missing ({time.time() - t0:.0f}s)", flush=True)
+            for d in dups:
+                print(f"  DUPLICATE {d['anchor']}: {d['tooltips']}", flush=True)
+        browser.close()
+    if report_path:
+        Path(report_path).write_text(json.dumps({"hovered": total, "duplicates": all_dups, "missing": all_missing}, indent=1, ensure_ascii=False))
+    print(f"\n{total} anchors hovered, {len(all_dups)} duplicates, {len(all_missing)} missing")
+    return all_dups, all_missing
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--url", help="base URL of a running cgs-server")
+    ap.add_argument("--server-bin", help="boot this cgs-server binary instead of --url")
+    ap.add_argument("--port", type=int, default=8800)
+    ap.add_argument("--max-anchors", type=int, default=0, help="cap per state (0 = all)")
+    ap.add_argument("--wait-ms", type=int, default=650, help="hover dwell; tooltip delays are 350-400 ms")
+    ap.add_argument("--only", help="regex on state names, e.g. 'tab:|page:'")
+    ap.add_argument("--shard", default="0/1", help="k/n: run every n-th state starting at k")
+    ap.add_argument("--report", help="write a JSON report here")
+    ap.add_argument("--strict", action="store_true", help="also fail when a hovered anchor shows no tooltip")
+    a = ap.parse_args()
+    k, n = (int(x) for x in a.shard.split("/"))
+
+    server = None
+    base = (a.url or f"http://127.0.0.1:{a.port}").rstrip("/")
+    if a.server_bin:
+        env = dict(os.environ, CGS_BIND=f"127.0.0.1:{a.port}", CGS_UI_DIR=str(ROOT / "ui/dist"),
+                   CGS_PORTALS_DIR=str(ROOT / "portals"), CGS_CACHE_DIR=f"/tmp/cgs-tooltip-sweep-{a.port}")
+        server = subprocess.Popen([a.server_bin], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            try:
+                urllib.request.urlopen(base + "/", timeout=2)
+                break
+            except Exception:
+                time.sleep(1)
+    try:
+        dups, missing = run(base, a.max_anchors, a.wait_ms, (k, n), a.only, a.report)
+    finally:
+        if server:
+            server.terminate()
+            server.wait(timeout=10)
+    return 1 if dups or (a.strict and missing) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
