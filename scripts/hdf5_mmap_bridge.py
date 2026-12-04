@@ -533,12 +533,17 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
     `Parameters` group, then the EAGLE/SWIFT `Units` group, then GIZMO aliases
     (SWIFT: `Unit length in cgs (U_L)`, U_V = U_L / U_t).
-    Every fallback to a default is recorded in `warnings`."""
+    Every fallback to a default is recorded in `warnings`, except the GIZMO defaults on SIMBA
+    files, which go to `notes` (SIMBA writes no Unit* attributes and is always a cosmological run)."""
     header = f["Header"].attrs if "Header" in f else {}
     params = f["Parameters"].attrs if "Parameters" in f else {}
     units_grp = f["Units"].attrs if "Units" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
     warnings: list[str] = []
+    notes: list[str] = []
+    # GIZMO User Guide, "Snapshot & Initial Condition Files > Units": params.txt defaults are
+    # 1 h^-1 kpc, 10^10 h^-1 Msun and 1 km/s, i.e. UNIT_LENGTH_CM, UNIT_MASS_G, UNIT_VEL_CMS.
+    gizmo_default = notes if sim_code == "SIMBA" else warnings
 
     def lookup(*keys):
         for grp in (header, params, units_grp):
@@ -550,7 +555,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     def unit(keys, default, label):
         v = lookup(*keys)
         if v is None:
-            warnings.append(f"{keys[0]} not found, assuming {label}")
+            gizmo_default.append(f"{keys[0]} not found, assuming {label}")
             return default
         return _attr_float(v, default)
 
@@ -599,7 +604,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         if has_cosmo_group or has_nonzero_omega or z > 0.0:
             comoving = True
             if not has_cosmo_group:
-                warnings.append(
+                gizmo_default.append(
                     "ComovingIntegrationOn not found; assuming comoving units from header cosmology "
                     "(set ComovingIntegrationOn=0 for isolated runs)"
                 )
@@ -615,6 +620,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
         "time": _attr_float(header.get("Time", 0.0), 0.0),
         "warnings": warnings,
+        "notes": notes,
     }
 
 
@@ -2224,6 +2230,7 @@ def load_parttype0_multifile(
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
+    full_box = False
     if radius_kpc is not None and radius_kpc > 0.0:
         box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
         rvir_kpc = max(min(r_p90, float(radius_kpc) * 0.85), 1.0)
@@ -2247,6 +2254,12 @@ def load_parttype0_multifile(
     else:
         box_size_kpc = header_box_kpc
         rvir_kpc = max(r_p90, 1.0)
+        # Uncropped cosmological box: keep the simulation axes, since one galaxy's disk
+        # must not set the frame of the whole volume. Isolated runs keep their disk frame.
+        full_box = (
+            units_info["comoving"] and center_kpc is None and cutout_center is None
+            and selected_shards is None and brick_ranges is None
+        )
 
     # Subtract systemic velocity using inner galaxy gas
     r_inner = min(30.0, 0.15 * box_size_kpc * 0.5)
@@ -2264,7 +2277,9 @@ def load_parttype0_multifile(
     disk_mask = inner_mask & (nh_cm3 > 1e-3)
     if int(np.count_nonzero(disk_mask)) < 32:
         disk_mask = inner_mask
-    if int(np.count_nonzero(disk_mask)) >= 32:
+    if full_box:
+        xhat, yhat, lhat = build_disk_frame(np.zeros(3))
+    elif int(np.count_nonzero(disk_mask)) >= 32:
         l_vec = np.sum(
             masses_msun[disk_mask, None] * np.cross(coords[disk_mask], vels[disk_mask]),
             axis=0,
@@ -2375,6 +2390,7 @@ def load_parttype0_multifile(
         "omega_m": None if omega_m is None else float(omega_m),
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
+        "unit_notes": list(units_info["notes"]),
     }
     return meta, arrays, stars, stats
 

@@ -1741,7 +1741,7 @@ mod tests {
     fn test_bridge_header_cosmology_from_stream_stats() {
         let line = |comoving: bool, om: &str| {
             format!(
-                "note\nCGS_STREAM_STATS:{{\"shards_total\": 1, \"comoving\": {comoving}, \"hubble\": 0.6774, \"omega_m\": {om}, \"omega_lambda\": 0.6911, \"unit_warnings\": [\"a, b\"]}}\n"
+                "note\nCGS_STREAM_STATS:{{\"shards_total\": 1, \"comoving\": {comoving}, \"hubble\": 0.6774, \"omega_m\": {om}, \"omega_lambda\": 0.6911, \"unit_warnings\": [\"a, b\"], \"unit_notes\": [\"UnitLength_in_cm not found, assuming kpc/h\", \"ComovingIntegrationOn not found; assuming comoving units\"]}}\n"
             )
         };
         let c = bridge_header_cosmology(&line(true, "0.3089")).unwrap();
