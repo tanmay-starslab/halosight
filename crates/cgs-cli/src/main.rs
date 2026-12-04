@@ -150,16 +150,16 @@ enum Commands {
         #[arg(long, default_value = "0,0,1", allow_hyphen_values = true)]
         direction: String,
         /// Ray path length in kpc.
-        #[arg(long, default_value_t = 400.0)]
+        #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
         length: f64,
         /// Optional fixed step size in kpc (omit for exact SALSA Voronoi bisector ray-tracing).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         step_kpc: Option<f64>,
         /// Resolving power R (e.g. 20000 for COS/FUV, 45000 for HIRES).
-        #[arg(short = 'r', long, default_value_t = 20_000.0)]
+        #[arg(short = 'r', long, default_value_t = 20_000.0, allow_negative_numbers = true)]
         resolving_power: f64,
         /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
-        #[arg(long, default_value_t = 30.0)]
+        #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
         snr: f64,
         /// Run multi-component Voigt fitting.
         #[arg(long, default_value_t = false)]
@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long, default_value = "OVI")]
         ion: String,
         /// Covering fraction column-density threshold log10(N / cm^-2).
-        #[arg(long, default_value_t = 13.5)]
+        #[arg(long, default_value_t = 13.5, allow_negative_numbers = true)]
         threshold: f64,
         /// Impact-parameter bin edges in kpc (comma-separated, e.g. "0,50,100,150,200") or integer bin count (e.g. "5").
         #[arg(long, default_value = "0,50,100,150,200")]
@@ -203,7 +203,7 @@ enum Commands {
         )]
         rays_per_bin: usize,
         /// Ray path length along the line of sight in kpc.
-        #[arg(long, default_value_t = 400.0)]
+        #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
         length: f64,
         /// Output ready-to-paste ApJ AASTeX deluxetable LaTeX.
         #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "json"])]
@@ -224,31 +224,31 @@ enum Commands {
         #[arg(long)]
         grism: Option<String>,
         /// Target redshift z_true.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         z_true: Option<f64>,
         /// Minimum redshift for joint 2D p(z) scan.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         z_min: Option<f64>,
         /// Maximum redshift for joint 2D p(z) scan.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         z_max: Option<f64>,
         /// Comma-separated observing position angles in degrees (e.g. `0,90`).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         pa: Option<String>,
         /// Relative contamination flux strength (`0.0..=3.0`).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         contam_strength: Option<f64>,
         /// Direct-image continuum half-light radius R_e in arcsec.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         r_eff: Option<f64>,
         /// H-alpha line flux in 1e-17 erg s^-1 cm^-2.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         flux_ha: Option<f64>,
         /// [OIII] 5007 line flux in 1e-17 erg s^-1 cm^-2.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         flux_oiii: Option<f64>,
         /// [OII] 3727 line flux in 1e-17 erg s^-1 cm^-2.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         flux_oii: Option<f64>,
         /// Emit full machine-readable JSON output.
         #[arg(long, default_value_t = false)]
@@ -267,22 +267,22 @@ enum Commands {
         #[arg(long, default_value = "planck18_z0")]
         preset: String,
         /// Present-day matter density Omega_m,0.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         omega_m: Option<f64>,
         /// Present-day baryon density Omega_b,0.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         omega_b: Option<f64>,
         /// Dimensionless Hubble parameter h.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         h: Option<f64>,
         /// Matter fluctuation amplitude sigma_8.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         sigma8: Option<f64>,
         /// Primordial scalar spectral index n_s.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         n_s: Option<f64>,
         /// Evaluation redshift z.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Overdensity mass definition (`200m`, `200c`, `500c`, `vir`).
         #[arg(long)]
@@ -309,31 +309,31 @@ enum Commands {
         #[arg(long, default_value = "mw_starforming_z0")]
         preset: String,
         /// Observation redshift z.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Log10 halo mass at t_obs in M_sun.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lgm_halo: Option<f64>,
         /// Diffstar critical halo mass log10(M_crit / M_sun).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lgm_crit: Option<f64>,
         /// Peak main-sequence efficiency log10(eps_ms).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lg_eps_ms: Option<f64>,
         /// Quenching onset cosmic time t_quench in Gyr.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         t_quench: Option<f64>,
         /// Smooth quenching transition width dt_quench in Gyr.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         dt_quench: Option<f64>,
         /// Post-quenching SFR floor log10(q_drop).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lg_q_drop: Option<f64>,
         /// Metallicity log10(Z / Z_sun).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lg_z_solar: Option<f64>,
         /// Dust V-band attenuation A_V in mag.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         a_v: Option<f64>,
         /// Dust attenuation law (`calzetti`, `charlot_fall`).
         #[arg(long)]
@@ -357,28 +357,28 @@ enum Commands {
         #[arg(long)]
         suite: Option<String>,
         /// Total stellar mass log10(M_star / M_sun) (7.0..=12.5).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         log10_mstar: Option<f64>,
         /// Star formation rate in M_sun/yr (0.01..=2000.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         sfr: Option<f64>,
         /// Stellar/gas metallicity Z / Z_sun (0.01..=3.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         metallicity: Option<f64>,
         /// Dust-to-metals ratio DTM (0.05..=0.70).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         dtm: Option<f64>,
         /// Viewing inclination in degrees (0.0..=90.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         inclination: Option<f64>,
         /// Redshift z (0.0..=10.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Dust law (`draine_mw`, `calzetti`, `smc`).
         #[arg(long)]
         dust_law: Option<String>,
         /// Firefly optical spectrum S/N per pixel (5.0..=200.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         firefly_snr: Option<f64>,
         /// Emit full machine-readable JSON output.
         #[arg(long, default_value_t = false)]
@@ -396,25 +396,25 @@ enum Commands {
         #[arg(long)]
         grating: Option<String>,
         /// Optional true redshift override for synthetic NIRSpec MSA observation (0.05..=15.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Optional lower bound override of redshift search grid (0.0..=14.9).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         z_min: Option<f64>,
         /// Optional upper bound override of redshift search grid (0.1..=15.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         z_max: Option<f64>,
         /// Optional continuum SNR per pixel override (2.0..=200.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         snr: Option<f64>,
         /// Optional nebular dust reddening E(B-V) override in mag (0.0..=2.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         dust_ebv: Option<f64>,
         /// Optional emission-line strength scale factor override (0.0..=10.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         line_strength: Option<f64>,
         /// Optional compact-source MSA shutter LSF scale factor override (0.5..=2.5).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lsf_scale: Option<f64>,
         /// Print local Python msaexp bridge status instead of running template fitting.
         #[arg(long, default_value_t = false)]
@@ -432,13 +432,13 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
         /// Optional target redshift override z in [0.0, 6.5].
-        #[arg(short, long)]
+        #[arg(short, long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Optional halo virial radius override R_vir in kpc [30, 600].
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         r_vir_kpc: Option<f64>,
         /// Optional CGM H I covering fraction threshold override log10(N_HI / cm^-2) [12, 21].
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         log_nhi_threshold: Option<f64>,
         /// Optional host galaxy population override (star_forming, quiescent, all).
         #[arg(long)]
@@ -462,25 +462,25 @@ enum Commands {
         #[arg(long)]
         profile: Option<String>,
         /// Optional characteristic halo mass M_0 override in M_sun.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         mass_msun: Option<f64>,
         /// Optional scale radius r_s override in kpc.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         r_s_kpc: Option<f64>,
         /// Optional Dehnen inner logarithmic slope gamma override in [0, 2.5].
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         dehnen_gamma: Option<f64>,
         /// Optional velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.
         #[arg(long)]
         anisotropy: Option<String>,
         /// Optional anisotropy transition radius r_a override in kpc.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         r_a_kpc: Option<f64>,
         /// Optional central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
         #[arg(long, allow_hyphen_values = true)]
         beta_0: Option<f64>,
         /// Optional phase-space / energy truncation radius r_t override in kpc.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         r_t_kpc: Option<f64>,
         /// Disable smooth truncation taper approaching r_t.
         #[arg(long, default_value_t = false)]
@@ -510,31 +510,31 @@ enum Commands {
         #[arg(long, default_value = "quasi_isothermal")]
         df_kind: String,
         /// Hernquist bulge mass in M_sun.
-        #[arg(long, default_value_t = 9.0e9)]
+        #[arg(long, default_value_t = 9.0e9, allow_negative_numbers = true)]
         bulge_mass_msun: f64,
         /// Hernquist bulge scale radius in kpc.
-        #[arg(long, default_value_t = 0.7)]
+        #[arg(long, default_value_t = 0.7, allow_negative_numbers = true)]
         bulge_scale_kpc: f64,
         /// Miyamoto-Nagai disk mass in M_sun.
-        #[arg(long, default_value_t = 5.5e10)]
+        #[arg(long, default_value_t = 5.5e10, allow_negative_numbers = true)]
         disk_mass_msun: f64,
         /// Disk radial scale length in kpc.
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(long, default_value_t = 3.0, allow_negative_numbers = true)]
         disk_scale_r_kpc: f64,
         /// Disk vertical scale height in kpc.
-        #[arg(long, default_value_t = 0.35)]
+        #[arg(long, default_value_t = 0.35, allow_negative_numbers = true)]
         disk_scale_z_kpc: f64,
         /// NFW dark halo characteristic mass in M_sun.
-        #[arg(long, default_value_t = 1.1e12)]
+        #[arg(long, default_value_t = 1.1e12, allow_negative_numbers = true)]
         halo_mass_msun: f64,
         /// NFW dark halo scale radius in kpc.
-        #[arg(long, default_value_t = 18.0)]
+        #[arg(long, default_value_t = 18.0, allow_negative_numbers = true)]
         halo_scale_kpc: f64,
         /// Central radial dispersion sigma_r0 in km/s (QuasiIsothermal).
-        #[arg(long, default_value_t = 95.0)]
+        #[arg(long, default_value_t = 95.0, allow_negative_numbers = true)]
         sigma_r0_kms: f64,
         /// Central vertical dispersion sigma_z0 in km/s (QuasiIsothermal).
-        #[arg(long, default_value_t = 55.0)]
+        #[arg(long, default_value_t = 55.0, allow_negative_numbers = true)]
         sigma_z0_kms: f64,
         /// Number of self-consistent iterations (1..=15).
         #[arg(long, default_value_t = 6)]
@@ -572,16 +572,16 @@ enum Commands {
         #[arg(long)]
         instrument: Option<String>,
         /// Systemic halo redshift z override (0.05..=10.0).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         redshift: Option<f64>,
         /// Neutral hydrogen column density log10(N_HI / cm^-2) override (16..=22).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         log_nhi: Option<f64>,
         /// Radial expansion (>0) or inflow (<0) velocity in km/s (-500..=500).
         #[arg(long, allow_hyphen_values = true)]
         v_exp: Option<f64>,
         /// Dust absorption optical depth tau_dust override (0..=5).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         tau_dust: Option<f64>,
         /// Print local RASCAS/COLT bridge status instead of running synthesis.
         #[arg(long, default_value_t = false, conflicts_with_all = ["python", "cfg"])]
@@ -643,31 +643,31 @@ struct GalapyArgs {
     #[arg(long)]
     sfh: Option<String>,
     /// Optional galaxy age in Gyr (0.01..=13.5).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     age_gyr: Option<f64>,
     /// Optional characteristic SFH timescale tau_star in Gyr (0.01..=10.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     tau_star_gyr: Option<f64>,
     /// Optional peak SFR psi_max in M_sun/yr (0.01..=5000.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     psi_max: Option<f64>,
     /// Optional redshift z (0.0..=12.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     redshift: Option<f64>,
     /// Optional birth-cloud V-band optical depth tau_V_BC (0.0..=15.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     tau_v_bc: Option<f64>,
     /// Optional diffuse ISM V-band optical depth tau_V_ISM (0.0..=10.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     tau_v_ism: Option<f64>,
     /// Optional birth-cloud dust temperature T_BC in K (20.0..=120.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     t_dust_bc: Option<f64>,
     /// Optional diffuse ISM dust temperature T_ISM in K (10.0..=60.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     t_dust_ism: Option<f64>,
     /// Optional MIR PAH luminosity fraction (0.0..=0.35).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     f_pah: Option<f64>,
     /// Disable thermal free-free + synchrotron radio continuum.
     #[arg(long, default_value_t = false)]
@@ -692,16 +692,16 @@ struct GalaxArgs {
     #[arg(long)]
     integrator: Option<String>,
     /// Total integration duration in Gyr (0.05..=10.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     t_total: Option<f64>,
     /// Number of integration steps (50..=4000).
     #[arg(long)]
     n_steps: Option<usize>,
     /// Override NFW halo virial mass M_vir in 10^12 M_sun.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     m_vir: Option<f64>,
     /// Override NFW halo scale radius R_s in kpc.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     r_s: Option<f64>,
     /// Mock tidal stream spray method (chen25 or fardal15).
     #[arg(long)]
@@ -726,13 +726,13 @@ struct LinetoolsArgs {
     #[arg(long, default_value = "cos_halos_lstar")]
     preset: String,
     /// Optional absorber redshift override z_abs (0.0..=12.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     z_abs: Option<f64>,
     /// Optional comma-separated transition IDs (e.g. "HI 1215,OVI 1031,OVI 1037").
     #[arg(long)]
     transitions: Option<String>,
     /// Velocity slice half-width in km/s (30..=1500).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     v_window: Option<f64>,
     /// Lower AODM/EW integration velocity bound in km/s.
     #[arg(long, allow_hyphen_values = true)]
@@ -741,10 +741,10 @@ struct LinetoolsArgs {
     #[arg(long, allow_hyphen_values = true)]
     v_int_max: Option<f64>,
     /// Spectrograph resolving power R (1000..=150000).
-    #[arg(short = 'r', long)]
+    #[arg(short = 'r', long, allow_negative_numbers = true)]
     resolving_power: Option<f64>,
     /// Continuum signal-to-noise ratio per pixel (3..=500).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
     /// Optional Morton 2003 / Cashman+17 catalog lookup query (e.g. "OVI", "SiII", "Cashman").
     #[arg(long)]
@@ -766,7 +766,7 @@ struct SmartArgs {
     #[arg(long, default_value = "ceers_obscured_agn")]
     preset: String,
     /// Optional galaxy redshift override z (0.0..=15.0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     z: Option<f64>,
     /// Number of ensemble MCMC walkers (even, 8..=32).
     #[arg(long)]
@@ -794,13 +794,13 @@ struct VoigtfitArgs {
     #[arg(long, default_value = "dla_z25")]
     preset: String,
     /// Optional systemic absorber redshift z_sys override.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     z_sys: Option<f64>,
     /// Optional spectral resolving power R override.
-    #[arg(short = 'r', long)]
+    #[arg(short = 'r', long, allow_negative_numbers = true)]
     resolving_power: Option<f64>,
     /// Optional continuum SNR override.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
     /// Disable Levenberg-Marquardt fitting (synthesize model only).
     #[arg(long, default_value_t = false)]
@@ -831,13 +831,13 @@ struct ThorArgs {
     #[arg(long)]
     line: Option<String>,
     /// Optional log10(N_ion / cm^-2) column density override.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     log_n: Option<f64>,
     /// Optional radial expansion (>0) or infall (<0) velocity in km/s.
     #[arg(long, allow_hyphen_values = true)]
     v_exp: Option<f64>,
     /// Optional dust optical depth tau_dust override.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     tau_dust: Option<f64>,
     /// Optional number of Voronoi halo cells (32..=2048).
     #[arg(long)]
@@ -883,10 +883,10 @@ struct RbcodesArgs {
     #[arg(long, allow_hyphen_values = true)]
     vmax: Option<f64>,
     /// Continuum S/N per pixel for synthetic spectrum.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
     /// Absorber redshift override.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     z_abs: Option<f64>,
     /// Probe local Python rbcodes bridge status and exit.
     #[arg(long, default_value_t = false, conflicts_with = "python")]
@@ -946,7 +946,7 @@ struct MapsArgs {
     )]
     n_pix: usize,
     /// Full box width in units of R_200c.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     box_rvir: Option<f64>,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
@@ -959,28 +959,28 @@ struct CamelsArgs {
     #[arg(long, default_value = "1P")]
     set_kind: String,
     /// Matter density parameter Omega_m.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     omega_m: Option<f64>,
     /// Power spectrum normalization sigma_8.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     sigma_8: Option<f64>,
     /// Supernova feedback energy factor A_SN1 (> 0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     a_sn1: Option<f64>,
     /// Supernova wind speed factor A_SN2 (> 0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     a_sn2: Option<f64>,
     /// AGN feedback energy factor A_AGN1 (> 0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     a_agn1: Option<f64>,
     /// AGN jet/heating factor A_AGN2 (> 0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     a_agn2: Option<f64>,
     /// Halo mass log10(M_halo / M_sun).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     log10_m_halo: Option<f64>,
     /// Redshift z (>= 0).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     z: Option<f64>,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
@@ -1010,7 +1010,7 @@ struct VoxelizeArgs {
     )]
     resolution: usize,
     /// Half-width of the cubic volume around halo center in kpc.
-    #[arg(long, default_value_t = 180.0)]
+    #[arg(long, default_value_t = 180.0, allow_negative_numbers = true)]
     half_width_kpc: f64,
     /// Emit full machine-readable JSON summary output.
     #[arg(long, default_value_t = false)]
@@ -1220,13 +1220,16 @@ fn validate_raycast_params(
             return Err(format!("--step-kpc must be finite and > 0, got {step}"));
         }
     }
-    if !resolving_power.is_finite() || resolving_power <= 0.0 {
+    // Same ranges the synthesis honours; outside them it would clamp or drop the value silently.
+    let (r_lo, r_hi) = cgs_core::voigt::RESOLVING_POWER_RANGE;
+    if !(r_lo..=r_hi).contains(&resolving_power) {
         return Err(format!(
-            "--resolving-power must be finite and > 0, got {resolving_power}"
+            "--resolving-power must be between {r_lo} and {r_hi}, got {resolving_power}"
         ));
     }
-    if !snr.is_finite() || snr <= 0.0 {
-        return Err(format!("--snr must be finite and > 0, got {snr}"));
+    let (s_lo, s_hi) = cgs_core::voigt::SNR_RESEL_RANGE;
+    if !(s_lo..=s_hi).contains(&snr) {
+        return Err(format!("--snr must be between {s_lo} and {s_hi}, got {snr}"));
     }
     Ok(())
 }
@@ -1432,11 +1435,11 @@ fn run_radial_stats_on_snapshot(
             };
             let rc = idx.cast_ray(snap, &ray);
             let col = rc.column_densities_cm2[ion_id.index()];
-            let log_n = if col.is_finite() && col > 0.0 {
-                col.log10()
-            } else {
-                0.0
-            };
+            if !col.is_finite() || col < 0.0 {
+                return Err(format!("non-finite {ion_name} column {col} at b = {b_kpc:.1} kpc"));
+            }
+            // log10(0) = -inf: the core counts it as a non-detection below every finite N.
+            let log_n = col.log10();
             samples.push(EnsembleSightlineSample { b_kpc, log_n });
         }
     }
@@ -1484,6 +1487,15 @@ impl Cli {
     }
 }
 
+/// `log10 N` of a synthesized ion, or `none` when its column is zero (the core stores 0.0 then).
+fn fmt_log_n(sp: &cgs_core::IonSpectrum, none: &str, prec: usize) -> String {
+    if sp.log10_n_cm2 > 0.0 {
+        format!("{:.prec$}", sp.log10_n_cm2)
+    } else {
+        none.to_string()
+    }
+}
+
 fn format_raycast_csv(
     spectra: &[cgs_core::IonSpectrum],
     kinematics: &[SpectrumKinematics],
@@ -1496,10 +1508,10 @@ fn format_raycast_csv(
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
         lines.push(format!(
-            "{},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.4},{},{}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{}",
             sp.label,
             sp.lambda_a,
-            sp.log10_n_cm2,
+            fmt_log_n(sp, "", 4),
             kin.ew_ma,
             kin.ew_err_ma,
             kin.v_centroid_kms,
@@ -1641,6 +1653,16 @@ fn build_pianistpy_request(
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
+        Err(e) if e.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
+            let code = e.exit_code();
+            let payload = serde_json::json!({
+                "ok": false,
+                "error": e.render().to_string().trim_end(),
+                "exit_code": code,
+            });
+            eprintln!("{payload}");
+            return ExitCode::from(code as u8);
+        }
         Err(e) => e.exit(),
     };
     let json_mode = cli.wants_json();
@@ -1915,6 +1937,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 hubble_flow: false,
             };
             let rc = idx.cast_ray(&snap, &ray);
+            if rc.samples.is_empty() {
+                eprintln!("warning: the sightline crosses no gas cells; every column is zero");
+            }
             let total_dl_kpc: f64 = rc.samples.iter().map(|s| s.dl_kpc).sum();
             let cfg = SynthesisConfig {
                 resolving_power: Some(resolving_power),
@@ -1960,30 +1985,34 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }))?
                 );
             } else {
+                let log_nh = if rc.total_nh_cm2 > 0.0 {
+                    format!("{:.2}", rc.total_nh_cm2.log10())
+                } else {
+                    "---".to_string()
+                };
                 println!(
-                    "Snapshot: {} | Raycast: {:.2} ms | Cells: {} | log10(N_H) = {:.2}",
+                    "Snapshot: {} | Raycast: {:.2} ms | Cells: {} | log10(N_H) = {log_nh}",
                     snap.meta.name,
                     rc.elapsed_ms,
                     rc.samples.len(),
-                    rc.total_nh_cm2.max(1.0).log10()
                 );
                 println!(
                     "{:<12} {:>10} {:>10} {:>10} {:>10} {:>8}",
                     "Ion", "log10(N)", "EW [mA]", "v_cen", "dv90", "FitComp"
                 );
-                for sp in &spectra {
+                for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
                     let n_fit = sp
                         .voigt_fit
                         .as_ref()
                         .map(|f| f.components.len())
                         .unwrap_or(0);
                     println!(
-                        "{:<12} {:>10.2} {:>10.1} {:>10.1} {:>10.1} {:>8}",
+                        "{:<12} {:>10} {:>10.1} {:>10.1} {:>10.1} {:>8}",
                         sp.label,
-                        sp.log10_n_cm2,
-                        sp.ew_angstrom * 1000.0,
-                        sp.v_centroid_kms,
-                        sp.dv90_kms,
+                        fmt_log_n(sp, "---", 2),
+                        kin.ew_ma,
+                        kin.v_centroid_kms,
+                        kin.dv90_kms,
                         n_fit
                     );
                 }
@@ -2049,10 +2078,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             .median_log_n
                             .map(|v| format!("{v:.2}"))
                             .unwrap_or_else(|| "---".to_string());
-                        let iqr = match (bin.p25_log_n, bin.p75_log_n) {
-                            (Some(p25), Some(p75)) => format!("[{p25:.2}, {p75:.2}]"),
-                            _ => "---".to_string(),
-                        };
+                        let q = |v: Option<f64>| v.map_or("---".to_string(), |x| format!("{x:.2}"));
+                        let iqr = format!("[{}, {}]", q(bin.p25_log_n), q(bin.p75_log_n));
                         let fc = format!(
                             "{:.2} (+{:.2}/-{:.2})",
                             bin.covering_fraction,
@@ -2169,7 +2196,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.line_flux_oii_1e17 = v;
             }
 
-            let res = run_grizli_toolkit(&req).map_err(CliError::Runtime)?;
+            let res = run_grizli_toolkit(&req).map_err(CliError::Usage)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2295,7 +2322,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::galapy_toolkit::run_galapy_toolkit(&req)
-                    .map_err(CliError::Runtime)?;
+                    .map_err(CliError::Usage)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -2410,7 +2437,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
 
             let res = run_galax_toolkit(&req)
-                .map_err(|e| CliError::Runtime(format!("galax run failed: {e}")))?;
+                .map_err(|e| CliError::Usage(format!("galax run failed: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if python {
@@ -2552,7 +2579,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.n_mass_bins = n;
             }
 
-            let res = run_halox_toolkit(&req).map_err(CliError::Runtime)?;
+            let res = run_halox_toolkit(&req).map_err(CliError::Usage)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2684,7 +2711,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
             }
 
-            let res = run_dsps_toolkit(&req).map_err(CliError::Runtime)?;
+            let res = run_dsps_toolkit(&req).map_err(CliError::Usage)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2814,7 +2841,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.firefly_snr = v;
             }
 
-            let res = run_powderday_toolkit(&req).map_err(CliError::Runtime)?;
+            let res = run_powderday_toolkit(&req).map_err(CliError::Usage)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2898,7 +2925,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.lsf_scale = v;
             }
             let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
-                .map_err(|e| CliError::Runtime(format!("msaexp error: {e}")))?;
+                .map_err(|e| CliError::Usage(format!("msaexp error: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -3007,7 +3034,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
             }
             let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)
-                .map_err(CliError::Runtime)?;
+                .map_err(CliError::Usage)?;
             if python {
                 print_with_single_trailing_newline(&res.run_pyigm_py);
             } else if json {
@@ -3083,7 +3110,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )?;
 
             let result = run_pianistpy_toolkit(&req)
-                .map_err(|e| CliError::Runtime(format!("pianistpy: {e}")))?;
+                .map_err(|e| CliError::Usage(format!("pianistpy: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -3210,7 +3237,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
 
                 let result = run_agama_toolkit(&req)
-                    .map_err(|e| CliError::Runtime(format!("agama: {e}")))?;
+                    .map_err(|e| CliError::Usage(format!("agama: {e}")))?;
                 if python {
                     print_with_single_trailing_newline(&result.run_agama_py);
                 } else if json {
@@ -3317,7 +3344,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.catalog_query = catalog_query;
 
                 let res = cgs_core::linetools_toolkit::run_linetools_toolkit(&req)
-                    .map_err(CliError::Runtime)?;
+                    .map_err(CliError::Usage)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -3444,7 +3471,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::rascas_toolkit::run_rascas_toolkit(&req)
-                    .map_err(CliError::Runtime)?;
+                    .map_err(CliError::Usage)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -3533,7 +3560,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     req.seed = sd;
                 }
                 let res = cgs_core::smart_toolkit::run_smart_toolkit(&req)
-                    .map_err(|e| CliError::Runtime(format!("SMART toolkit error: {e}")))?;
+                    .map_err(|e| CliError::Usage(format!("SMART toolkit error: {e}")))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
@@ -3609,7 +3636,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.run_lm_fit = false;
             }
             let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)
-                .map_err(CliError::Runtime)?;
+                .map_err(CliError::Usage)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else if latex {
@@ -3728,7 +3755,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::thor_toolkit::run_thor_toolkit(&req)
-                    .map_err(|e| CliError::Runtime(format!("THOR MCRT error: {e}")))?;
+                    .map_err(|e| CliError::Usage(format!("THOR MCRT error: {e}")))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
@@ -3853,7 +3880,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
 
             let res = cgs_core::rbcodes_toolkit::run_rbcodes_toolkit(&req)
-                .map_err(|e| CliError::Runtime(format!("rbcodes analysis failed: {e}")))?;
+                .map_err(|e| CliError::Usage(format!("rbcodes analysis failed: {e}")))?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -5060,6 +5087,13 @@ mod tests {
         assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, f64::INFINITY, 30.0).is_err());
         assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 20_000.0, 0.0).is_err());
         assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 20_000.0, f64::NAN).is_err());
+        // S/N and R outside the range the synthesis honours are rejected, not clamped.
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 300.0, 1.0).is_ok());
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 150_000.0, 1e4).is_ok());
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 299.0, 30.0).is_err());
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 150_001.0, 30.0).is_err());
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 20_000.0, 0.99).is_err());
+        assert!(validate_raycast_params([0.0, 0.0, 1.0], 400.0, None, 20_000.0, 1.0001e4).is_err());
 
         // run_radial_stats_on_snapshot rejects non-finite threshold and non-positive/non-finite length
         let snap = GasSnapshot::generate_synthetic_cgm(256, 42);
