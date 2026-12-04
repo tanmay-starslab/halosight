@@ -1539,6 +1539,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/packfile/entry", get(packfile_api::packfile_entry_handler))
         .route("/api/splats/status", get(splats_api::splats_status_handler))
         .route("/api/splats/prefix", get(splats_api::splats_prefix_handler))
+        .route("/api/splats/range", get(splats_api::splats_range_handler))
         .route(
             "/api/splats/benchmark-summary",
             get(splats_api::splats_benchmark_summary_handler),

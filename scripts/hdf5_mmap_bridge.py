@@ -498,6 +498,27 @@ def _find_eagle_element_group(pt0):
     return None
 
 
+def _detection_shard(shards: list[str]) -> str:
+    """First shard holding PartType0 (multi-file shard 0 can be header-only), else shards[0]."""
+    for sp in shards:
+        try:
+            with _open_h5(sp) as f:
+                if "PartType0" in f:
+                    return sp
+        except OSError:
+            continue
+    return shards[0]
+
+
+def _eagle_element_dset(pt0, element: str):
+    """Return `(dataset, group_name)` for one EAGLE element, smoothed group first, else `(None, None)`."""
+    for grp_name in ("SmoothedElementAbundance", "ElementAbundance"):
+        grp = pt0.get(grp_name) if hasattr(pt0, "get") else None
+        if grp is not None and hasattr(grp, "keys") and element in grp:
+            return grp[element], grp_name
+    return None, None
+
+
 def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
     `Parameters` group, then the EAGLE/SWIFT `Units` group, then GIZMO aliases
@@ -653,8 +674,13 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     primary = shards[0]
     import h5py  # noqa: F401 - ensure module import is outside pure HDF5 header timing
     t_h5 = time.perf_counter()
+    det_shard = _detection_shard(shards) if len(shards) > 1 else primary
+    if det_shard != primary:
+        with _open_h5(det_shard) as fd:
+            sim_code, code_type_id = detect_sim_code(fd, det_shard)
     with _open_h5(primary) as f:
-        sim_code, code_type_id = detect_sim_code(f, primary)
+        if det_shard == primary:
+            sim_code, code_type_id = detect_sim_code(f, primary)
         header = f["Header"].attrs if "Header" in f else {}
         z, _a, h, box_size_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f, sim_code)
 
@@ -1170,7 +1196,7 @@ def _load_stars_multifile(
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
             mass_key = _first_present(pt4, ("Masses", "Mass"))
-            vel_key = _first_present(pt4, ("Velocities",))
+            vel_key = _first_present(pt4, ("Velocities", "Velocity"))
             met_key = _first_present(pt4, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             if vel_key is not None or mass_key is not None or sft_key is not None or met_key is not None:
                 has_star_kinematics = True
@@ -1407,7 +1433,7 @@ def _load_black_holes_multifile(
 
             c_sel = c_raw[mask]
             nb = c_sel.shape[0]
-            vel_key = _first_present(pt5, ("Velocities",))
+            vel_key = _first_present(pt5, ("Velocities", "Velocity"))
             v_sel = (
                 np.asarray(pt5[vel_key][:], dtype=np.float64)[mask] * vel_scale
                 if vel_key is not None
@@ -1499,8 +1525,13 @@ def load_parttype0_multifile(
 
     shards_total = len(shards)
     primary = shards[0]
+    det_shard = _detection_shard(shards) if shards_total > 1 else primary
+    if det_shard != primary:
+        with _open_h5(det_shard) as fd:
+            sim_code, code_type = detect_sim_code(fd, det_shard)
     with _open_h5(primary) as f0:
-        sim_code, code_type = detect_sim_code(f0, primary)
+        if det_shard == primary:
+            sim_code, code_type = detect_sim_code(f0, primary)
         units_info = _resolve_units_and_cosmology(f0, sim_code)
         z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(
             f0, sim_code, units=units_info
@@ -1553,6 +1584,27 @@ def load_parttype0_multifile(
             egy_scale_erg = ((unit_mass_g * (unit_vel_cms ** 2)) / h) / 1.0e53
 
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
+        hdr_num_files = int(_attr_float(header0.get("NumFilesPerSnapshot", 0), 0.0))
+        hdr_n_gas = None
+        nt = _attr_int_list(header0.get("NumPart_Total", []))
+        if nt:
+            nhw = _attr_int_list(header0.get("NumPart_Total_HighWord", []))
+            hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
+
+    # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
+    load_warnings = units_info["warnings"]
+
+    def _warn_once(msg: str) -> None:
+        if msg not in load_warnings:
+            load_warnings.append(msg)
+
+    # Cutouts can keep the parent snapshot's header totals, so skip the completeness checks for them.
+    is_cutout = cutout_center is not None or "cutout" in os.path.basename(primary).lower()
+    if not is_cutout and hdr_num_files > 1 and hdr_num_files != shards_total:
+        _warn_once(
+            f"Header NumFilesPerSnapshot is {hdr_num_files} but {shards_total} shard file(s) were found; "
+            "the snapshot may be incomplete"
+        )
 
     periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
 
@@ -1591,14 +1643,17 @@ def load_parttype0_multifile(
                         has_elem_abund = True
                     elif "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
                         has_elem_abund = True
-                    elif _find_eagle_element_group(pt0_meta) is not None:
-                        eg = _find_eagle_element_group(pt0_meta)
-                        if any(el in eg for el in EAGLE_ELEMENT_NAMES):
-                            has_elem_abund = True
+                    elif any(_eagle_element_dset(pt0_meta, el)[0] is not None for el in EAGLE_ELEMENT_NAMES):
+                        has_elem_abund = True
 
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
         raise ValueError(f"No PartType0 gas cells found in active shards for: {path}")
+    if not is_cutout and selected_shards is None and brick_ranges is None and hdr_n_gas and hdr_n_gas != n_total:
+        _warn_once(
+            f"Header NumPart_Total lists {hdr_n_gas} gas cells but the shards found hold {n_total}; "
+            "the snapshot may be incomplete"
+        )
 
     # Resolve sphere center when radius_kpc is specified
     sphere_center = None
@@ -1670,7 +1725,7 @@ def load_parttype0_multifile(
 
         with _open_h5(sp) as sf:
             pt0 = sf["PartType0"]
-            vel_key = _first_present(pt0, ("Velocities",))
+            vel_key = _first_present(pt0, ("Velocities", "Velocity"))
             rho_key = _first_present(pt0, ("Density", "Densities"))
             mass_key = _first_present(pt0, ("Masses", "Mass"))
             temp_key = _first_present(pt0, ("Temperature", "Temperatures"))
@@ -1681,12 +1736,25 @@ def load_parttype0_multifile(
                 pt0, ("GFM_Metals", "ElementMassFractions", "SmoothedElementMassFractions")
             )
             z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
+            if sim_code == "EAGLE" and "SmoothedMetallicity" in pt0:
+                # Match SmoothedElementAbundance and schema.rs: EAGLE radiative rates use smoothed Z
+                # (EAGLE team 2017, arXiv:1706.09899, Sec. 3.1.2).
+                z_key = "SmoothedMetallicity"
             hsml_key = _first_present(pt0, ("SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             xhi_key = _first_present(pt0, ("NeutralHydrogenAbundance", "GrackleHI"))
             bfield_key = _first_present(pt0, ("MagneticField", "MagneticFields", "BField"))
             sfr_key = _first_present(pt0, ("StarFormationRate", "StarFormationRates", "SFR"))
             dust_key = _first_present(pt0, ("Dust_Masses", "DustMasses", "DustMass"))
-            eagle_elem_grp = _find_eagle_element_group(pt0)
+            eagle_elem: dict = {}
+            if _find_eagle_element_group(pt0) is not None:
+                for el_name in ("Hydrogen",) + EAGLE_ELEMENT_NAMES:
+                    dset_el, grp_el = _eagle_element_dset(pt0, el_name)
+                    if dset_el is None:
+                        _warn_once(f"EAGLE {el_name} abundance not found in SmoothedElementAbundance or ElementAbundance")
+                        continue
+                    if grp_el != "SmoothedElementAbundance" and "SmoothedElementAbundance" in pt0:
+                        _warn_once(f"EAGLE {el_name} read from ElementAbundance (missing in SmoothedElementAbundance)")
+                    eagle_elem[el_name] = dset_el
 
             # Honor per-dataset EAGLE/SWIFT CGSConversionFactor + aexp/h exponents when present
             c_cgs_f = _dataset_cgs_factor(pt0["Coordinates"], a, h)
@@ -1704,11 +1772,12 @@ def load_parttype0_multifile(
             sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
             if sfr_cgs_f is not None:
                 local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
-            elif sim_code == "EAGLE":
-                # Real EAGLE PartType0/StarFormationRate is stored in g/s -> convert to Msun/yr
-                local_sfr_scale = YR_TO_S / MSUN_G
             else:
+                # EAGLE stores Msun/yr: yt sample snap_028_z000p000 has VarDescription "Gas star formation rate in
+                # solar masses / yr" with CGSConversionFactor 6.304e25 = MSUN_G / YR_TO_S.
                 local_sfr_scale = 1.0
+                if sim_code == "EAGLE" and sfr_key is not None:
+                    _warn_once("EAGLE StarFormationRate has no CGSConversionFactor, assuming Msun/yr")
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
@@ -1814,8 +1883,8 @@ def load_parttype0_multifile(
                         xh_sel = xh_raw[:, 0]
                         if xh_key == "GFM_Metals" and xh_raw.shape[1] >= 9:
                             gfm_metals_sel = xh_raw
-                elif eagle_elem_grp is not None and "Hydrogen" in eagle_elem_grp:
-                    xh_sel = read_dset(eagle_elem_grp["Hydrogen"])
+                elif "Hydrogen" in eagle_elem:
+                    xh_sel = read_dset(eagle_elem["Hydrogen"])
                 elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
                     # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
                     fire_metals_sel = read_field(z_key)
@@ -1842,6 +1911,11 @@ def load_parttype0_multifile(
                     u_raw = read_field(u_key)
                     if u_raw is not None:
                         u_int = u_raw * local_u_scale
+                        if xe_raw is None:
+                            _warn_once(
+                                "Temperature and ElectronAbundance not found, T from InternalEnergy assumes "
+                                "fully ionised gas (x_e = 1.16)"
+                            )
                         xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
@@ -1910,10 +1984,10 @@ def load_parttype0_multifile(
                     elif fire_metals_sel is not None:
                         # FIRE-2 Metallicity: [Z_tot, He, C, N, O, Ne, Mg, Si, S, Ca, Fe]
                         elem_sel = np.clip(fire_metals_sel[:, [2, 3, 4, 5, 6, 7, 10]], 0.0, 1.0)
-                    elif eagle_elem_grp is not None:
+                    elif eagle_elem:
                         for j_el, el_name in enumerate(EAGLE_ELEMENT_NAMES):
-                            if el_name in eagle_elem_grp:
-                                arr_el = read_dset(eagle_elem_grp[el_name])
+                            if el_name in eagle_elem:
+                                arr_el = read_dset(eagle_elem[el_name])
                                 if arr_el is not None:
                                     elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
                     elem_abund_parts.append(elem_sel)
