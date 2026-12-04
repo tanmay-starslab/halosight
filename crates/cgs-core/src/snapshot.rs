@@ -1280,81 +1280,93 @@ impl GasSnapshot {
     /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
     /// poison downstream SVO, voxelization, or bounding-box kernels.
     pub fn sanitize_particles(&mut self) {
-        #[inline]
-        fn sanitize_finite(slice: &mut [f32]) {
+        use rayon::prelude::*;
+        #[derive(Clone, Copy)]
+        enum Rule {
+            /// Non-finite -> 0.
+            Finite,
+            /// Non-finite or negative -> 0.
+            NonNeg,
+            /// Non-finite or non-positive -> fallback.
+            Positive(f32),
+            /// Non-finite -> 0, else clamp to [0, 1].
+            Unit,
+        }
+        fn apply(slice: &mut [f32], rule: Rule) {
             for v in slice.iter_mut() {
-                if !v.is_finite() {
-                    *v = 0.0;
+                match rule {
+                    Rule::Finite if !v.is_finite() => *v = 0.0,
+                    Rule::NonNeg if !v.is_finite() || *v < 0.0 => *v = 0.0,
+                    Rule::Positive(fallback) if !v.is_finite() || *v <= 0.0 => *v = fallback,
+                    Rule::Unit => {
+                        *v = if v.is_finite() {
+                            v.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        #[inline]
-        fn sanitize_non_neg(slice: &mut [f32]) {
-            for v in slice.iter_mut() {
-                if !v.is_finite() || *v < 0.0 {
-                    *v = 0.0;
-                }
-            }
-        }
-        #[inline]
-        fn sanitize_positive(slice: &mut [f32], fallback: f32) {
-            for v in slice.iter_mut() {
-                if !v.is_finite() || *v <= 0.0 {
-                    *v = fallback;
-                }
-            }
-        }
+        use Rule::{Finite, NonNeg, Positive, Unit};
 
-        sanitize_finite(&mut self.x_kpc);
-        sanitize_finite(&mut self.y_kpc);
-        sanitize_finite(&mut self.z_kpc);
-        sanitize_finite(&mut self.vx_kms);
-        sanitize_finite(&mut self.vy_kms);
-        sanitize_finite(&mut self.vz_kms);
-        sanitize_positive(&mut self.nh_cm3, 1.0e-12);
-        sanitize_positive(&mut self.temp_k, 1.0e4);
-        sanitize_non_neg(&mut self.metallicity_zsun);
-        sanitize_positive(&mut self.hsml_kpc, 1.0e-3);
-        sanitize_positive(&mut self.mass_msun, 1.0);
-        for v in self.x_hi.iter_mut() {
-            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        }
-        sanitize_finite(&mut self.bx_ug);
-        sanitize_finite(&mut self.by_ug);
-        sanitize_finite(&mut self.bz_ug);
-        sanitize_non_neg(&mut self.ne_cm3);
-        sanitize_non_neg(&mut self.sfr_msun_yr);
-        sanitize_non_neg(&mut self.dust_msun);
-
+        // One task per array in a single fork-join: each element is fixed independently, so the
+        // result is bit-identical to the serial pass whatever the thread count.
+        let mut jobs: Vec<(&mut [f32], Rule)> = vec![
+            (&mut self.x_kpc, Finite),
+            (&mut self.y_kpc, Finite),
+            (&mut self.z_kpc, Finite),
+            (&mut self.vx_kms, Finite),
+            (&mut self.vy_kms, Finite),
+            (&mut self.vz_kms, Finite),
+            (&mut self.nh_cm3, Positive(1.0e-12)),
+            (&mut self.temp_k, Positive(1.0e4)),
+            (&mut self.metallicity_zsun, NonNeg),
+            (&mut self.hsml_kpc, Positive(1.0e-3)),
+            (&mut self.mass_msun, Positive(1.0)),
+            (&mut self.x_hi, Unit),
+            (&mut self.bx_ug, Finite),
+            (&mut self.by_ug, Finite),
+            (&mut self.bz_ug, Finite),
+            (&mut self.ne_cm3, NonNeg),
+            (&mut self.sfr_msun_yr, NonNeg),
+            (&mut self.dust_msun, NonNeg),
+        ];
         if let Some(stars) = &mut self.stars {
-            sanitize_finite(&mut stars.x_kpc);
-            sanitize_finite(&mut stars.y_kpc);
-            sanitize_finite(&mut stars.z_kpc);
-            sanitize_positive(&mut stars.hsml_kpc, 1.0e-3);
-            sanitize_non_neg(&mut stars.lum_g);
-            sanitize_non_neg(&mut stars.lum_r);
-            sanitize_non_neg(&mut stars.lum_i);
-            sanitize_finite(&mut stars.vx_kms);
-            sanitize_finite(&mut stars.vy_kms);
-            sanitize_finite(&mut stars.vz_kms);
-            sanitize_non_neg(&mut stars.mass_msun);
-            sanitize_non_neg(&mut stars.age_gyr);
-            sanitize_non_neg(&mut stars.metallicity_zsun);
+            jobs.extend([
+                (&mut stars.x_kpc[..], Finite),
+                (&mut stars.y_kpc, Finite),
+                (&mut stars.z_kpc, Finite),
+                (&mut stars.hsml_kpc, Positive(1.0e-3)),
+                (&mut stars.lum_g, NonNeg),
+                (&mut stars.lum_r, NonNeg),
+                (&mut stars.lum_i, NonNeg),
+                (&mut stars.vx_kms, Finite),
+                (&mut stars.vy_kms, Finite),
+                (&mut stars.vz_kms, Finite),
+                (&mut stars.mass_msun, NonNeg),
+                (&mut stars.age_gyr, NonNeg),
+                (&mut stars.metallicity_zsun, NonNeg),
+            ]);
         }
-
         if let Some(bhs) = &mut self.black_holes {
-            sanitize_finite(&mut bhs.x_kpc);
-            sanitize_finite(&mut bhs.y_kpc);
-            sanitize_finite(&mut bhs.z_kpc);
-            sanitize_finite(&mut bhs.vx_kms);
-            sanitize_finite(&mut bhs.vy_kms);
-            sanitize_finite(&mut bhs.vz_kms);
-            sanitize_non_neg(&mut bhs.mass_msun);
-            sanitize_non_neg(&mut bhs.mdot_msun_yr);
-            sanitize_non_neg(&mut bhs.cum_egy_therm);
-            sanitize_non_neg(&mut bhs.cum_egy_kin);
-            sanitize_non_neg(&mut bhs.eddington_ratio);
+            jobs.extend([
+                (&mut bhs.x_kpc[..], Finite),
+                (&mut bhs.y_kpc, Finite),
+                (&mut bhs.z_kpc, Finite),
+                (&mut bhs.vx_kms, Finite),
+                (&mut bhs.vy_kms, Finite),
+                (&mut bhs.vz_kms, Finite),
+                (&mut bhs.mass_msun, NonNeg),
+                (&mut bhs.mdot_msun_yr, NonNeg),
+                (&mut bhs.cum_egy_therm, NonNeg),
+                (&mut bhs.cum_egy_kin, NonNeg),
+                (&mut bhs.eddington_ratio, NonNeg),
+            ]);
         }
+        jobs.into_par_iter()
+            .for_each(|(slice, rule)| apply(slice, rule));
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {

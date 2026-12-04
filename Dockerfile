@@ -25,6 +25,7 @@ FROM rust:1-bookworm AS rust-builder
 WORKDIR /build
 
 COPY Cargo.toml ./
+COPY .cargo/ ./.cargo/
 COPY crates/ ./crates/
 COPY scripts/cgs_backends_probe.py ./scripts/cgs_backends_probe.py
 
