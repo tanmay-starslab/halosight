@@ -126,7 +126,13 @@ brick first. The server uses all cores by default.
 - `ui/src/__tests__/hybridZoom.test.ts`: region planning (satellite triggers, centre and wide views do not), clipmap
   hysteresis, helpers, and that the shader patch keeps the old path when the detail cube is off.
 
+Through cgs-server (curl, satellite +-5 kpc, nH, all 32 cores): fast 64^3 0.23 s, fast 128^3 0.32 s, exact 64^3 3.6 s,
+exact 128^3 5.1 s; `x-cgs-fetch-ms` 3.1 ms.
+
 ## Not done / not verified
+
+- Screenshot QA was not completed: the headless (swiftshader) run never got the 3D viewer to finish loading, so the
+  shader patch has not been compiled in a browser yet.
 
 - Parity against the hosted cubes (a native brick at exactly the L2 voxel compared with the hosted L2 cube) was not run,
   so "no popping" rests on using the same per-cell values, kernel support and encoding, not on a measured comparison.
