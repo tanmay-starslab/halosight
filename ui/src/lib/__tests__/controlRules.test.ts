@@ -23,12 +23,13 @@ import {
   scaleHasHostHalo,
   settingsControlRules,
   terminalPresetState,
-  type KeyChord,
 } from '../controlRules';
+import { primaryShortcutAction, type PrimaryShortcutContext, type ShortcutKeyLike } from '../shortcutKeys';
 import { classifyDeviceTier, clampFpsCapToTier } from '../adaptiveFpsGovernor';
 
 const readUi = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
+type KeyChord = ShortcutKeyLike;
 const chord = (key: string, over: Partial<KeyChord> = {}): KeyChord => ({
   key,
   code: over.code ?? '',
@@ -150,7 +151,6 @@ describe('controlRules: scale and workspace context', () => {
 describe('controlRules: Explorer blocks Research shortcuts', () => {
   const blocked: Array<[string, KeyChord]> = [
     ['Ctrl+J (sightline finder, layout=split leak)', chord('j', { ctrlKey: true })],
-    ['Cmd+J', chord('j', { metaKey: true })],
     ['Ctrl+Shift+L (Labs Hub)', chord('L', { ctrlKey: true, shiftKey: true })],
     ['Ctrl+Shift+J (notebook)', chord('J', { ctrlKey: true, shiftKey: true })],
     ['Ctrl+Shift+E (export)', chord('E', { ctrlKey: true, shiftKey: true })],
@@ -196,23 +196,56 @@ describe('controlRules: Explorer blocks Research shortcuts', () => {
     ['Ctrl+Z', chord('z', { ctrlKey: true })],
     ['x (unbound typing)', chord('x')],
   ];
+  const pc: PrimaryShortcutContext = { mac: false, editable: false, cgm: true };
+  // Same call sequence as handleGlobalShortcut.
+  const isResearchOnly = (c: KeyChord, ctx: PrimaryShortcutContext) =>
+    isResearchOnlyShortcut(c, primaryShortcutAction(c, ctx), ctx);
   for (const [name, c] of blocked) {
-    it(`blocks ${name}`, () => assert.equal(isResearchOnlyShortcut(c), true));
+    it(`blocks ${name}`, () => assert.equal(isResearchOnly(c, pc), true));
   }
   for (const [name, c] of allowed) {
-    it(`allows ${name}`, () => assert.equal(isResearchOnlyShortcut(c), false));
+    it(`allows ${name}`, () => assert.equal(isResearchOnly(c, pc), false));
   }
 
-  it('blocked Alt chords are prevented so Alt+Left does not navigate the browser back', () => {
-    assert.match(readUi('main.ts'), /isResearchOnlyShortcut\(e\)\) \{[\s\S]{0,200}if \(e\.metaKey \|\| e\.ctrlKey \|\| e\.altKey\) e\.preventDefault\(\);/);
+  it('matches non-Latin layouts by physical key, as handleGlobalShortcut does', () => {
+    assert.equal(isResearchOnly(chord('о', { ctrlKey: true, code: 'KeyJ' }), pc), true);
+    assert.equal(isResearchOnly(chord('ф', { code: 'KeyA' }), pc), true);
+    assert.equal(isResearchOnly(chord('л', { ctrlKey: true, code: 'KeyK' }), pc), false);
   });
 
-  it('the guard runs before every Ctrl/Cmd branch in handleGlobalShortcut', () => {
+  it('blocks [ ] \\ typed with AltGr or Option (DE / FR layouts)', () => {
+    assert.equal(isResearchOnly(chord('[', { ctrlKey: true, altKey: true, code: 'Digit8' }), pc), true);
+    const mac = { ...pc, mac: true };
+    assert.equal(isResearchOnly(chord('[', { altKey: true, code: 'Digit5' }), mac), true);
+  });
+
+  it('macOS: Ctrl chords stay with Cocoa text editing; Cmd chords are the shortcuts', () => {
+    const mac = { ...pc, mac: true };
+    assert.equal(isResearchOnly(chord('b', { ctrlKey: true }), mac), false);
+    assert.equal(isResearchOnly(chord('o', { ctrlKey: true }), mac), false);
+    assert.equal(isResearchOnly(chord('o', { metaKey: true }), mac), true);
+    assert.equal(isResearchOnly(chord('j', { metaKey: true }), mac), true);
+  });
+
+  it('text fields keep typing, AltGr characters and Option+Arrow word moves', () => {
+    const ed = { ...pc, editable: true };
+    assert.equal(isResearchOnly(chord('a'), ed), false);
+    assert.equal(isResearchOnly(chord('[', { ctrlKey: true, altKey: true, code: 'Digit8' }), ed), false);
+    assert.equal(isResearchOnly(chord('ArrowLeft', { altKey: true }), ed), false);
+    // primary chords that fire in text fields are still blocked
+    assert.equal(isResearchOnly(chord('o', { ctrlKey: true }), ed), true);
+  });
+
+  it('blocked Alt chords are prevented so Alt+Left does not navigate the browser back', () => {
+    assert.match(readUi('main.ts'), /isResearchOnlyShortcut\(e, primaryAction, [\s\S]{0,200}if \(primaryAction \|\| e\.altKey\) e\.preventDefault\(\);/);
+  });
+
+  it('the guard runs before every shortcut branch in handleGlobalShortcut', () => {
     const main = readUi('main.ts');
-    const guard = main.indexOf('isResearchOnlyShortcut(e)');
+    const guard = main.indexOf('isResearchOnlyShortcut(e, primaryAction,');
     assert.ok(guard > 0, 'main.ts must call isResearchOnlyShortcut');
-    assert.ok(guard < main.indexOf("lowerKey === 'j'"), 'guard must precede the Ctrl+J branch');
-    assert.ok(guard < main.indexOf("openSettingsModal();\n      return;"), 'guard must precede the first shortcut branch');
+    const first = main.indexOf('switch (primaryAction) {');
+    assert.ok(first > 0 && guard < first, 'guard must precede the primary shortcut switch');
   });
 });
 

@@ -6351,13 +6351,6 @@ function bootstrap(): void {
       return;
     }
 
-    // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
-    if (store.get().uiMode === 'explorer' && isResearchOnlyShortcut(e)) {
-      // Ctrl/Cmd and Alt chords were always prevented (browser Save, Open, history Back).
-      if (e.metaKey || e.ctrlKey || e.altKey) e.preventDefault();
-      return;
-    }
-
     const isCgmWorkspace = isCgmShortcutWorkspace(workspaceRouter.getActive());
     const target = e.target;
     const isInput =
@@ -6374,6 +6367,15 @@ function bootstrap(): void {
       editable,
       cgm: isCgmWorkspace,
     });
+    // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
+    if (
+      store.get().uiMode === 'explorer' &&
+      isResearchOnlyShortcut(e, primaryAction, { mac: IS_MAC_PLATFORM, editable })
+    ) {
+      // Chords Research claims stay prevented (browser Save, Open, history Back).
+      if (primaryAction || e.altKey) e.preventDefault();
+      return;
+    }
     switch (primaryAction) {
       case null:
         break;

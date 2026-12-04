@@ -8,6 +8,13 @@
 import type { ScaleId } from '../types';
 import type { WorkspaceId } from '../state/workspaceRouter';
 import { scaleHasMass } from './objectFilter';
+import {
+  isTypedCharChord,
+  shortcutKey,
+  type PrimaryShortcutAction,
+  type PrimaryShortcutContext,
+  type ShortcutKeyLike,
+} from './shortcutKeys';
 
 export interface ControlState {
   disabled: boolean;
@@ -202,29 +209,34 @@ export function headerViewTooltips(workspace: WorkspaceId): { split: string; exp
 // Explorer mode: research shortcuts
 // ---------------------------------------------------------------------------
 
-export interface KeyChord {
-  key: string;
-  code: string;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-}
+/** Primary-modifier actions (shortcutKeys.primaryShortcutAction) that Explorer keeps. */
+const EXPLORER_PRIMARY_ACTIONS: ReadonlySet<PrimaryShortcutAction> = new Set([
+  'settings',
+  'palette',
+  'undo',
+  'redo',
+]);
 
 /**
  * True for a bound Research shortcut that must not act while Explorer mode is on (labs,
  * exports, layout and workspace changes, the Ask drawer, comparison tools). Explorer-safe
- * keys (Shift+E, ?, T, Ctrl+K, Ctrl+,, camera 0-3, O, H, R, Space, Shift+1..4, Alt+B, Esc)
- * and unbound keys (typing, Ctrl+C/V) return false.
+ * keys (Shift+E, ?, T, Ctrl+K, Ctrl+,, undo/redo, camera 0-3, O, H, R, Space, Shift+1..4,
+ * Alt+B, Esc) and unbound keys (typing, Ctrl+C/V) return false. Keys are matched with the
+ * same helpers as handleGlobalShortcut; `primary` is its primaryShortcutAction result.
  */
-export function isResearchOnlyShortcut(e: KeyChord): boolean {
-  const k = typeof e.key === 'string' ? e.key.toLowerCase() : '';
-  const mod = e.metaKey || e.ctrlKey;
-  if (mod && !e.altKey) {
-    if (e.shiftKey) return k === 'l' || k === 'j' || k === 'e';
-    return k === 'j' || k === 's' || k === 'o' || k === 'b' || (e.ctrlKey && (e.key === '`' || e.code === 'Backquote'));
-  }
-  if (e.altKey && !mod) {
+export function isResearchOnlyShortcut(
+  e: ShortcutKeyLike,
+  primary: PrimaryShortcutAction | null,
+  ctx: Pick<PrimaryShortcutContext, 'mac' | 'editable'>,
+): boolean {
+  if (primary) return !EXPLORER_PRIMARY_ACTIONS.has(primary);
+  // Text fields keep every other key, as handleGlobalShortcut's isInput guard does.
+  if (ctx.editable) return false;
+  const k = shortcutKey(e);
+  // [ ] \ typed with Option or AltGr: main.ts handles these before the Alt block.
+  if ((k === '[' || k === ']' || k === '\\') && isTypedCharChord(e, ctx.mac)) return true;
+  if (e.metaKey || e.ctrlKey) return false;
+  if (e.altKey) {
     if (e.shiftKey) return /^Digit[1-4]$/.test(e.code);
     if (k === 'b' || e.code === 'KeyB') return false;
     // match by key or code, as handleGlobalShortcut does
@@ -237,20 +249,8 @@ export function isResearchOnlyShortcut(e: KeyChord): boolean {
       k === 's'
     );
   }
-  if (mod || e.altKey) return false;
   if (e.shiftKey) return k === 'b';
   return (
-    k === 'a' ||
-    k === 'e' ||
-    k === 'b' ||
-    k === 'p' ||
-    k === 'f' ||
-    k === 'v' ||
-    k === 'l' ||
-    k === '[' ||
-    k === ']' ||
-    k === '\\' ||
-    e.key === 'ArrowLeft' ||
-    e.key === 'ArrowRight'
+    ['a', 'e', 'b', 'p', 'f', 'v', 'l'].includes(k) || e.key === 'ArrowLeft' || e.key === 'ArrowRight'
   );
 }
