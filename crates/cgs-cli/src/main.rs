@@ -2942,10 +2942,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "z_spec = {:.4} +/- {:.4}  |  chi2_red = {:.2} (dof = {})  |  median R = {:.0}",
                     result.z_spec, result.z_err, result.reduced_chi2, result.dof, result.median_lsf_r
                 );
+                println!("z quality: {}. {}", result.z_quality, result.z_quality_note);
+                for w in &result.warnings {
+                    println!("warning: {w}");
+                }
                 if let (Some(ratio), Some(ebv)) = (result.balmer.ha_hb_ratio, result.balmer.ebv_mag) {
                     println!(
-                        "Balmer decrement: H-alpha/H-beta = {:.2}  |  E(B-V) = {:.3} mag",
-                        ratio, ebv
+                        "Balmer decrement: H-alpha/H-beta = {:.2}  |  E(B-V) = {:.3} +/- {:.3} mag",
+                        ratio,
+                        ebv,
+                        result.balmer.ebv_err_mag.unwrap_or(f64::NAN)
                     );
                 }
                 println!(
