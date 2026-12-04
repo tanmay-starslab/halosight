@@ -296,10 +296,11 @@ export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed
 }
 
 /**
- * Mode map: the only surfaces that Guided/Advanced (experienceMode) and
- * Explorer/Research (uiMode) change. Every other surface (3D View, 2D Maps,
- * Studio, status bar) looks the same in every mode. Tests read this table, and
- * the Settings and palette copy must not promise more than it lists.
+ * Mode map: the only surfaces that Guided/Advanced (experienceMode) changes.
+ * 3D View, 2D Maps, Studio and the status bar look the same in Guided and
+ * Advanced. (Explorer/Research also reshapes the shell; here it only feeds the
+ * default below.) Tests read this table, and the Settings and palette copy must
+ * not promise more than it lists.
  *
  * Default visibility with no override (`shouldDisplayPhysicalIntuition`):
  *
