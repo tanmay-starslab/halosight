@@ -142,7 +142,7 @@ See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*
 
 | Area | Details |
 | :--- | :--- |
-| **Simulation Formats** | IllustrisTNG / AREPO, FIRE-2 / GIZMO, SWIFT / EAGLE, SIMBA, RAMSES, Enzo / FOGGIE, Tipsy / ChaNGa, multi-file `snapdir_*` HDF5, Astropy ECSV, and 2D/3D/4D FITS cubes. |
+| **Simulation Formats** | IllustrisTNG / AREPO, FIRE-2 / GIZMO, SWIFT / EAGLE, SIMBA, RAMSES, Enzo / FOGGIE, Tipsy / ChaNGa, multi-file `snapdir_*` HDF5, Astropy ECSV, 2D/3D/4D FITS cubes, and any other 3D format yt reads (FLASH, Gadget binary, AMReX, ...). |
 | **Core Rust Engine (`cgs-core`)** | 136 public scientific modules: exact Voronoi ray-stepping, Morton Z-order flat BVH multi-sightline queries, FP64 Weideman Voigt profiles, CLOUDY c17.03 ionization and emissivity tables, on-demand `N^3` voxelizer, and Arrow IPC streaming. |
 | **Spectroscopy & Analysis** | 16-ion absorption grids, Ion Zoom Voigt fitting, blind line finding, Bayesian CLOUDY photoionization MCMC, radial/azimuthal profiles, covering fractions, and linked 3D/2D brushing. |
 | **120 Labs Hub Tools & 46 Dual-Engine Toolkits** | 120 categorized astrophysics tools across 5 science domains and 46/46 Dual-Engine Toolkits (`/api/toolkits/<slug>/{status,run}`), pairing pure-Rust kernels with optional local Python/CLI engines across SED synthesis, CGM spectroscopy, galactic dynamics, MCRT, lensing, cosmology, and compact objects. |

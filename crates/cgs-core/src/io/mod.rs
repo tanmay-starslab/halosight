@@ -322,7 +322,10 @@ pub fn inspect_path_fast(path: &Path) -> Result<SimulationManifest, IoError> {
                 {
                     SimCodeKind::EnzoGrid
                 }
-                FileFormat::AmrYt => SimCodeKind::RamsesAmr,
+                FileFormat::AmrYt if multifile::detect_amr_output(&shard_set.root_path).is_some() => {
+                    SimCodeKind::RamsesAmr
+                }
+                FileFormat::AmrYt => SimCodeKind::YtGeneric,
                 _ => SimCodeKind::GenericHdf5,
             },
             display_name: shard_set.display_name,

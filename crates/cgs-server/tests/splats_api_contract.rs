@@ -10,7 +10,8 @@ use cgs_core::gaussian_splat::{
 };
 use cgs_server::splats_api::{
     LoadedSplatPackfilesSummary, SplatsBenchmarkSummaryResponse, SplatsStatusResponse,
-    HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_TOTAL,
+    HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_START, HEADER_SPLAT_TOTAL,
+    MAX_RANGE_RECORDS,
 };
 use cgs_server::{build_router, AppState};
 use http_body_util::BodyExt;
@@ -592,4 +593,100 @@ async fn test_splats_benchmark_summary_contract_and_cached_packfile_index() {
             max_splats: 40,
         }
     );
+}
+
+async fn get_range(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn test_splats_range_slices_rebuild_the_full_pack_byte_for_byte() {
+    let tmp = TempDirGuard::new("splats-range");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    let total = 23usize;
+    let full_bytes = write_splat_pack_to_bytes(&sample_splats(total)).unwrap();
+    std::fs::write(splat_dir.join("halo.cgs-splat"), &full_bytes).unwrap();
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+    let base = "/api/splats/range?pack=halo.cgs-splat";
+    let rec = SPLAT_RECORD_BYTES as usize;
+
+    // count=0: verbatim header only, which tells a client the pack size.
+    let (status, headers, body) = get_range(&app, &format!("{base}&start=0&count=0")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, full_bytes[..SPLAT_PACK_HEADER_SIZE]);
+    assert_eq!(headers.get(HEADER_SPLAT_TOTAL).unwrap(), "23");
+    assert_eq!(headers.get(HEADER_SPLAT_RETURNED).unwrap(), "0");
+
+    // Uneven slices, with the last one overshooting the tail, concatenate to the file.
+    let mut rebuilt = full_bytes[..SPLAT_PACK_HEADER_SIZE].to_vec();
+    for (start, count, returned) in [(0usize, 1usize, 1usize), (1, 7, 7), (8, 10, 10), (18, 100, 5)] {
+        let uri = format!("{base}&start={start}&count={count}");
+        let (status, headers, body) = get_range(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers.get(HEADER_SPLAT_START).unwrap(), start.to_string().as_str());
+        assert_eq!(headers.get(HEADER_SPLAT_RETURNED).unwrap(), returned.to_string().as_str());
+        assert_eq!(headers.get(HEADER_SPLAT_TOTAL).unwrap(), "23");
+        assert_eq!(body[..SPLAT_PACK_HEADER_SIZE], full_bytes[..SPLAT_PACK_HEADER_SIZE]);
+        assert_eq!(body.len(), SPLAT_PACK_HEADER_SIZE + returned * rec);
+        assert_eq!(
+            body[SPLAT_PACK_HEADER_SIZE..],
+            full_bytes[SPLAT_PACK_HEADER_SIZE + start * rec..SPLAT_PACK_HEADER_SIZE + (start + returned) * rec]
+        );
+        rebuilt.extend_from_slice(&body[SPLAT_PACK_HEADER_SIZE..]);
+    }
+    assert_eq!(rebuilt, full_bytes);
+    // The stitched buffer passes the header's payload CRC32 check.
+    let (hdr, splats) = read_splat_pack(&mut Cursor::new(&rebuilt)).expect("rebuilt pack decodes");
+    assert_eq!((hdr.splat_count as usize, splats.len()), (total, total));
+
+    // start == total is an empty tail; start > total and malformed queries are rejected.
+    let (status, _, body) = get_range(&app, &format!("{base}&start=23&count=4")).await;
+    assert_eq!((status, body.len()), (StatusCode::OK, SPLAT_PACK_HEADER_SIZE));
+    for query in ["start=24&count=1", "start=-1&count=1", "start=0", "count=1", "start=0&count=x"] {
+        let (status, _, _) = get_range(&app, &format!("{base}&{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    for uri in [
+        "/api/splats/range?pack=../halo.cgs-splat&start=0&count=1",
+        "/api/splats/range?pack=halo.txt&start=0&count=1",
+    ] {
+        let (status, _, _) = get_range(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let (status, _, _) =
+        get_range(&app, "/api/splats/range?pack=missing.cgs-splat&start=0&count=1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_splats_range_enforces_the_response_cap_where_prefix_returns_413() {
+    let tmp = TempDirGuard::new("splats-range-cap");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    // Sparse pack one record past the per-response cap: a valid header and declared length.
+    let n = MAX_RANGE_RECORDS as u32 + 1;
+    let path = splat_dir.join("big.cgs-splat");
+    std::fs::write(&path, encode_splat_pack_header(n, 0, 1.0, 1.0).unwrap()).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(SPLAT_PACK_HEADER_SIZE as u64 + u64::from(n) * u64::from(SPLAT_RECORD_BYTES))
+        .unwrap();
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    let (status, _, _) = get_range(&app, "/api/splats/prefix?pack=big.cgs-splat&fraction=1.0").await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let over = format!("/api/splats/range?pack=big.cgs-splat&start=0&count={n}");
+    let (status, _, _) = get_range(&app, &over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }

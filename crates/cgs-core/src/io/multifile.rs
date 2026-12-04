@@ -117,7 +117,8 @@ pub enum FileFormat {
     Npz,
     Npy,
     CgsSnap,
-    /// Native RAMSES `output_XXXXX/` or Enzo `DDxxxx` AMR output, read through yt by the bridge.
+    /// Read through yt by the bridge: a native RAMSES `output_XXXXX/` or Enzo `DDxxxx` AMR output,
+    /// or any file or directory the native readers cannot open (FLASH, Gadget binary, AMReX, ...).
     AmrYt,
     Unknown,
 }
@@ -437,12 +438,15 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     }
 
     if path.is_dir() {
-        return resolve_directory_shards(path);
+        return match resolve_directory_shards(path) {
+            Err(IoError::NoShardsFound(_)) => yt_candidate(path),
+            other => other,
+        };
     }
 
     let format = FileFormat::from_path(path);
     if format == FileFormat::Unknown {
-        return Err(IoError::UnsupportedFormat(path.to_path_buf()));
+        return yt_candidate(path);
     }
 
     // For HDF5 files, check if this file is one shard of a sibling multi-file snapshot.
@@ -505,6 +509,35 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     Ok(SnapshotShardSet {
         format,
         display_name,
+        root_path: path.to_path_buf(),
+        shards: vec![path.to_path_buf()],
+        shard_indices: vec![0],
+        total_bytes,
+        is_multifile: false,
+        is_contiguous_from_zero: true,
+    })
+}
+
+/// A file or directory no native reader takes. The bridge hands it to `yt.load`, which either
+/// reads it or reports that yt does not recognise it (`_find_yt_output` in the bridge).
+fn yt_candidate(path: &Path) -> Result<SnapshotShardSet, IoError> {
+    let total_bytes = if path.is_dir() {
+        let files: Vec<PathBuf> = fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        sum_file_bytes(&files)?
+    } else {
+        fs::metadata(path)?.len()
+    };
+    Ok(SnapshotShardSet {
+        format: FileFormat::AmrYt,
+        display_name: path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dataset")
+            .to_string(),
         root_path: path.to_path_buf(),
         shards: vec![path.to_path_buf()],
         shard_indices: vec![0],
@@ -1774,6 +1807,35 @@ mod tests {
         write_dummy(&root.join("RD0001"), 8);
         assert_eq!(detect_amr_output(&root.join("snap_099.hdf5")), None);
         assert_eq!(detect_amr_output(&root.join("RD0001")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_files_without_a_native_reader_go_to_yt() {
+        let root = make_temp_dir("yt_generic");
+        // Gadget binary or FLASH checkpoint: no extension the native readers know.
+        let binary = root.join("snapshot_000");
+        write_dummy(&binary, 64);
+        // AMReX plotfile: a directory without HDF5 shards.
+        let plotfile = root.join("plt00100");
+        fs::create_dir_all(plotfile.join("Level_0")).unwrap();
+        write_dummy(&plotfile.join("Header"), 16);
+        for (target, bytes) in [(&binary, 64), (&plotfile, 16)] {
+            let set = resolve_snapshot_shards(target).unwrap();
+            assert_eq!(set.format, FileFormat::AmrYt, "{target:?}");
+            assert_eq!(set.shards, vec![target.clone()]);
+            assert_eq!(set.total_bytes, bytes);
+            assert_eq!(
+                crate::io::inspect_path_fast(target).unwrap().sim_code,
+                crate::io::SimCodeKind::YtGeneric
+            );
+        }
+        // Known containers keep their native readers.
+        write_dummy(&root.join("cells.npz"), 8);
+        assert_eq!(
+            resolve_snapshot_shards(&root.join("cells.npz")).unwrap().format,
+            FileFormat::Npz
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
