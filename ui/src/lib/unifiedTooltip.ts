@@ -278,9 +278,12 @@ export function menuOpenElsewhere(anchor: Element): boolean {
   const openers = document.querySelectorAll('[aria-haspopup]');
   let open = false;
   for (let i = 0; i < openers.length && !open; i++) {
+    const o = openers[i];
+    // an opener left expanded inside a hidden pane (display:none) must not silence every tooltip
     open =
-      openers[i].getAttribute('aria-haspopup') === 'menu' &&
-      openers[i].getAttribute('aria-expanded') === 'true';
+      o.getAttribute('aria-haspopup') === 'menu' &&
+      o.getAttribute('aria-expanded') === 'true' &&
+      (typeof o.getClientRects !== 'function' || o.getClientRects().length > 0);
   }
   if (!open) return false;
   for (let c: Element | null = anchor; c; c = c.parentElement) {

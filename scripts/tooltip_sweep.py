@@ -97,9 +97,10 @@ FRAME_JS = r"""
     blur() { const a = document.activeElement; if (a && a !== document.body && a.tagName !== 'IFRAME') a.blur(); },
     // a menu is open (here or in the host page) and the anchor is not in it: the app shows no tooltip
     menuOpenElsewhere(i) {
-      const e = window.__tsEls[i], sel = '[aria-haspopup="menu"][aria-expanded="true"]';
-      if (document.querySelector(sel) && !e.closest('[role="menu"]')) return true;
-      try { return window.parent !== window && !!window.parent.document.querySelector(sel); } catch { return false; }
+      const e = window.__tsEls[i];
+      const open = (d) => [...d.querySelectorAll('[aria-haspopup="menu"][aria-expanded="true"]')].some((o) => o.getClientRects().length > 0);
+      if (open(document) && !e.closest('[role="menu"]')) return true;
+      try { return window.parent !== window && open(window.parent.document); } catch { return false; }
     },
     hovered(i) { const e = window.__tsEls[i]; return !!e && e.isConnected && e.matches(':hover'); },
     // scroll an off-screen anchor (inside a scrolling lab or panel) into view; false when something else covers it

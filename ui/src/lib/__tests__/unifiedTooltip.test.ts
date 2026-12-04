@@ -312,6 +312,10 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     mockDoc.dispatch('pointerover', { target: item, pointerType: 'mouse' });
     t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true, 'items inside the open menu keep their tooltip');
+
+    // an opener left expanded inside a hidden pane renders no boxes and must not silence tooltips
+    (trigger as unknown as { getClientRects: () => unknown[] }).getClientRects = () => [];
+    assert.equal(menuOpenElsewhere(other as unknown as Element), false);
   });
 
   it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', (t) => {
