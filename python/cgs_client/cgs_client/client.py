@@ -102,6 +102,10 @@ def decode_binary_payload(raw: bytes) -> Any:
     return walk(head)
 
 
+def _content_type(resp: Any) -> str:
+    return (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+
+
 def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
     if method.upper() in _IDEMPOTENT_HTTP_METHODS:
         return True
@@ -793,8 +797,7 @@ class CgsClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    if binary and raw and ctype == BINARY_MIME:
+                    if binary and raw and _content_type(resp) == BINARY_MIME:
                         parsed = decode_binary_payload(raw)
                     else:
                         parsed = (
