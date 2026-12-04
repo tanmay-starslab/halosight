@@ -62,6 +62,7 @@ describe('88B offline HTML export of the 3D view', () => {
     assert.ok(html.includes('n&lt;H&gt;') && !html.includes('n<H>'), 'label is escaped');
     assert.ok(html.includes('cm<sup>-3</sup>'), 'units exponent as superscript');
     assert.ok(html.includes('Gas only, 8<sup>3</sup> voxels'), 'provenance states what the file holds');
+    assert.ok(html.includes('Volume render of log<sub>10</sub>'), 'caption says it is a volume render, not the integral view');
     assert.ok(html.includes('#version 300 es\\n'), 'GLSL version line ends with a newline escape');
     assert.equal(offlineVolumeFilename(cube), 'halosight-3d-tng50-1-12-nh.html');
   });

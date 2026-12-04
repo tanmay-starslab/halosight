@@ -112,7 +112,7 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
   const title = [c.galaxy.sim, c.galaxy.id !== '' ? String(c.galaxy.id) : '', c.label].filter(Boolean).join(' ');
   const z = c.galaxy.z !== null ? `, z = ${c.galaxy.z.toFixed(2)}` : '';
   const caption =
-    `log<sub>10</sub> ${escHtml(c.label)}${c.units ? ` [${unitsHtml(c.units)}]` : ''}, window ` +
+    `Volume render of log<sub>10</sub> ${escHtml(c.label)}${c.units ? ` [${unitsHtml(c.units)}]` : ''}, window ` +
     `${c.lo.toFixed(2)} to ${c.hi.toFixed(2)}${escHtml(z)}`;
   const provenance =
     `Gas only, ${c.n}<sup>3</sup> voxels over ${(2 * c.half).toFixed(0)} kpc (level ${escHtml(c.level)}, ` +
