@@ -1758,10 +1758,9 @@ print(json.dumps(out))
 
     let powderday_available = powderday_ver.is_some();
     let firefly_available = firefly_ver.is_some();
-    let bridge_mode = if powderday_available && firefly_available {
-        "dual_native_and_python"
-    } else if powderday_available || firefly_available {
-        "partial_python_with_native_fallback"
+    // No run path calls powderday or firefly; installing them only enables the exported script.
+    let bridge_mode = if powderday_available || firefly_available {
+        "python_detected_script_export_only"
     } else {
         "native_rust_fallback"
     };
@@ -1770,7 +1769,7 @@ print(json.dumps(out))
         "Native Rust 3D dust-RT + Firefly inversion active; local Python powderday & firefly detected."
             .to_string()
     } else {
-        "Native Rust 3D dust-RT + Firefly inversion active (install powderday/firefly for full Hyperion MCRT runs)."
+        "Native Rust 3D dust-RT + Firefly inversion active (install powderday/firefly to run the exported Hyperion MCRT script)."
             .to_string()
     };
 

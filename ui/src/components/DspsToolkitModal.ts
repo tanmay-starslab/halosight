@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
 export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
 export type DspsTabId = 'sfh' | 'sed' | 'gradients';
@@ -991,9 +992,11 @@ export class DspsToolkitModal {
       this.bridgeStatus = status;
       const badge = this.overlay?.querySelector<HTMLElement>('[data-dsps-bridge]');
       if (badge && this.bridgeStatus) {
-        badge.textContent = this.bridgeStatus.external_bridge_ready
-          ? `Rust + JAX dsps ${this.bridgeStatus.dsps_version ?? ''}`.trim()
-          : 'Rust Native Autodiff';
+        if (this.bridgeStatus.external_bridge_ready) {
+          setDetectedOnlyBadge(badge, `dsps ${this.bridgeStatus.dsps_version ?? ''}`);
+        } else {
+          badge.textContent = 'Rust Native Autodiff';
+        }
       }
     } catch {
       // Non-fatal

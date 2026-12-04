@@ -188,9 +188,8 @@ function ensureTopHeaderStyles(): void {
     }
     [data-theme='light'] .header-split-toggle.active,
     [data-theme='light'] .header-split-toggle[aria-pressed='true'] {
-      background: #0f4c81;
-      color: #ffffff;
-      border-color: #0f4c81;
+      background: var(--bg-active);
+      border-color: rgba(0, 0, 0, 0.42);
     }
     .header-split-toggle:focus-visible {
       outline: 2px solid var(--accent-border, var(--gold));

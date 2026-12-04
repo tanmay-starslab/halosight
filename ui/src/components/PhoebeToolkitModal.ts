@@ -7,6 +7,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
 export type PhoebePresetId =
@@ -897,7 +898,7 @@ export class PhoebeToolkitModal {
       const badge = this.overlay?.querySelector<HTMLElement>('#phoebe-bridge-badge');
       if (badge) {
         if (status.phoebe_available) {
-          badge.textContent = `Native Rust + PHOEBE ${status.phoebe_version ?? 'local'}`;
+          setDetectedOnlyBadge(badge, `PHOEBE ${status.phoebe_version ?? ''}`);
         } else {
           badge.textContent = 'Native Rust Engine (Local PHOEBE Optional)';
         }

@@ -10,6 +10,7 @@ import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export { fmtSci };
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
@@ -980,7 +981,7 @@ export class GalpyToolkitModal {
       if (s.galpy_available) parts.push(`galpy ${s.galpy_version ?? ''}`.trim());
       if (s.gala_available) parts.push(`gala ${s.gala_version ?? ''}`.trim());
       badge.className = 'galpy-tk-badge bridge-ready';
-      badge.textContent = `Dual-Engine Ready (${parts.join(', ')})`;
+      setDetectedOnlyBadge(badge, parts.join(', '));
     } else {
       badge.className = 'galpy-tk-badge';
       badge.textContent = 'Native Rust Engine (Script Bridge)';
