@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { settingsStore } from '../../state/settings';
 import {
   UnifiedTooltipController,
+  menuOpenElsewhere,
   parseTooltipPayload,
   promoteAncestorTitles,
   promoteNativeTitle,
@@ -276,6 +277,41 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     (globalThis as Record<string, unknown>).document = prevDocument;
     (globalThis as Record<string, unknown>).window = prevWindow;
     (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
+  });
+
+  it('shows no tooltip over an open menu, except on items inside that menu', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const trigger = mockDoc.createElement('button');
+    trigger.setAttribute('data-tip-title', 'View Menu');
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    const menu = mockDoc.createElement('div');
+    menu.setAttribute('role', 'menu');
+    const item = mockDoc.createElement('button');
+    item.setAttribute('data-tooltip', 'Atlas Sidebar');
+    menu.appendChild(item);
+    const other = mockDoc.createElement('button');
+    other.setAttribute('data-tooltip', '2D Maps');
+    mockDoc.body.appendChild(trigger);
+    mockDoc.body.appendChild(menu);
+    mockDoc.body.appendChild(other);
+    controller.install();
+
+    mockDoc.dispatch('pointerover', { target: other, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'closed menu: tooltips behave normally');
+    mockDoc.dispatch('pointerout', { target: other, relatedTarget: null, pointerType: 'mouse' });
+    t.mock.timers.tick(400);
+
+    trigger.setAttribute('aria-expanded', 'true');
+    assert.equal(menuOpenElsewhere(other as unknown as Element), true);
+    assert.equal(menuOpenElsewhere(item as unknown as Element), false);
+    mockDoc.dispatch('pointerover', { target: other, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), false, 'open menu: no second popup on other controls');
+    mockDoc.dispatch('pointerover', { target: item, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'items inside the open menu keep their tooltip');
   });
 
   it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', (t) => {

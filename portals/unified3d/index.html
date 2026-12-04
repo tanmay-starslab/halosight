@@ -2788,8 +2788,20 @@ function hideV3dTooltip() {
   }
 }
 
+// Same rule as menuOpenElsewhere() in ui/src/lib/unifiedTooltip.ts: no tooltip over an open menu,
+// here or in the host page that embeds this frame (same origin).
+const V3D_OPEN_MENU = '[aria-haspopup="menu"][aria-expanded="true"]';
+function v3dMenuOpenElsewhere(anchor) {
+  if (document.querySelector(V3D_OPEN_MENU) && !anchor.closest('[role="menu"]')) return true;
+  try {
+    return window.parent !== window && !!window.parent.document.querySelector(V3D_OPEN_MENU);
+  } catch {
+    return false;
+  }
+}
+
 function showV3dTooltipFor(anchor) {
-  if (!v3dSettings.tooltipsEnabled || !anchor || !anchor.isConnected) {
+  if (!v3dSettings.tooltipsEnabled || !anchor || !anchor.isConnected || v3dMenuOpenElsewhere(anchor)) {
     hideV3dTooltip();
     return;
   }

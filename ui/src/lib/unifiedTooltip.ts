@@ -268,6 +268,27 @@ export function parseTooltipPayload(el: Element): ParsedTooltipPayload | null {
   return parseSingleLineOrMultiline(promotedRaw, explicitPhysics, shortcut, placement);
 }
 
+/**
+ * True while a menu is open (an `aria-haspopup="menu"` opener with `aria-expanded="true"`) and
+ * `anchor` is not inside it. A tooltip never covers an open menu: hovering another menu trigger
+ * switches the menu, and a tooltip on top of that would be a second popup (tips.js does the same).
+ */
+export function menuOpenElsewhere(anchor: Element): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+  const openers = document.querySelectorAll('[aria-haspopup]');
+  let open = false;
+  for (let i = 0; i < openers.length && !open; i++) {
+    open =
+      openers[i].getAttribute('aria-haspopup') === 'menu' &&
+      openers[i].getAttribute('aria-expanded') === 'true';
+  }
+  if (!open) return false;
+  for (let c: Element | null = anchor; c; c = c.parentElement) {
+    if (c.getAttribute('role') === 'menu') return false;
+  }
+  return true;
+}
+
 function findTooltipAnchor(target: EventTarget | null): Element | null {
   if (!isElementLike(target)) return null;
   if (typeof target.closest !== 'function') return null;
@@ -735,7 +756,7 @@ export class UnifiedTooltipController {
     }
 
     const payload = parseTooltipPayload(anchor);
-    if (!payload) {
+    if (!payload || menuOpenElsewhere(anchor)) {
       this.hide();
       return;
     }
