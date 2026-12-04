@@ -4,7 +4,6 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   isMacPlatform,
-  isTextEntryTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -25,10 +24,7 @@ const ev = (key: string, code: string, mods: Partial<ShortcutKeyLike> = {}): Sho
 const ctx = (over: Partial<PrimaryShortcutContext> = {}): PrimaryShortcutContext => ({
   mac: false,
   editable: false,
-  textEntry: false,
   cgm: true,
-  paletteOpen: false,
-  finderOpen: false,
   ...over,
 });
 
@@ -66,22 +62,6 @@ describe('shortcutKey layout fallback', () => {
   it('does not turn dead keys into punctuation shortcuts', () => {
     assert.equal(shortcutKey(ev('Dead', 'BracketLeft')), 'dead'); // AZERTY ^ key
     assert.equal(shortcutKey(ev('Dead', 'Backquote')), 'dead');
-  });
-});
-
-describe('isTextEntryTarget', () => {
-  it('counts text inputs, textareas and contenteditable only', () => {
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'text' }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'search' }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: '' }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'number' }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'TEXTAREA' }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'DIV', isContentEditable: true }), true);
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'range' }), false);
-    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
-    assert.equal(isTextEntryTarget({ tagName: 'SELECT' }), false);
-    assert.equal(isTextEntryTarget({ tagName: 'BUTTON' }), false);
-    assert.equal(isTextEntryTarget(null), false);
   });
 });
 
@@ -146,13 +126,10 @@ describe('primaryShortcutAction platform modifier', () => {
 });
 
 describe('primaryShortcutAction in editable targets', () => {
-  const ed = ctx({ editable: true, textEntry: true });
+  const ed = ctx({ editable: true });
 
-  it('leaves K, O, J, B, Z and Y to the focused editor', () => {
+  it('leaves B, Z and Y to the focused form control', () => {
     for (const [key, code] of [
-      ['k', 'KeyK'],
-      ['o', 'KeyO'],
-      ['j', 'KeyJ'],
       ['b', 'KeyB'],
       ['z', 'KeyZ'],
       ['y', 'KeyY'],
@@ -162,31 +139,14 @@ describe('primaryShortcutAction in editable targets', () => {
     assert.equal(primaryShortcutAction(ev('Z', 'KeyZ', { ctrlKey: true, shiftKey: true }), ed), null);
   });
 
-  it('still closes the palette or finder from their own search fields', () => {
-    assert.equal(
-      primaryShortcutAction(
-        ev('k', 'KeyK', { ctrlKey: true }),
-        ctx({ editable: true, textEntry: true, paletteOpen: true }),
-      ),
-      'palette',
-    );
-    assert.equal(
-      primaryShortcutAction(
-        ev('j', 'KeyJ', { metaKey: true }),
-        ctx({ mac: true, editable: true, textEntry: true, finderOpen: true }),
-      ),
-      'sightlineFinder',
-    );
-  });
-
-  it('keeps K, O and J on focused sliders, checkboxes and selects', () => {
-    const control = ctx({ editable: true, textEntry: false });
-    assert.equal(primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), control), 'palette');
-    assert.equal(primaryShortcutAction(ev('o', 'KeyO', { ctrlKey: true }), control), 'openHdf5');
-    assert.equal(primaryShortcutAction(ev('j', 'KeyJ', { ctrlKey: true }), control), 'sightlineFinder');
-    // older rule unchanged: B, Z and Y are skipped in any form control
-    assert.equal(primaryShortcutAction(ev('b', 'KeyB', { ctrlKey: true }), control), null);
-    assert.equal(primaryShortcutAction(ev('z', 'KeyZ', { ctrlKey: true }), control), null);
+  it('keeps K, O and J in text fields so the browser never gets them (palette, finder close, open)', () => {
+    assert.equal(primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), ed), 'palette');
+    assert.equal(primaryShortcutAction(ev('o', 'KeyO', { ctrlKey: true }), ed), 'openHdf5');
+    assert.equal(primaryShortcutAction(ev('j', 'KeyJ', { ctrlKey: true }), ed), 'sightlineFinder');
+    assert.equal(primaryShortcutAction(ev('k', 'KeyK', { metaKey: true }), ctx({ mac: true, editable: true })), 'palette');
+    // Cocoa kill-line / open-line stay with the macOS text field
+    assert.equal(primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), ctx({ mac: true, editable: true })), null);
+    assert.equal(primaryShortcutAction(ev('o', 'KeyO', { ctrlKey: true }), ctx({ mac: true, editable: true })), null);
   });
 
   it('keeps app-level chords that do not clash with editing', () => {

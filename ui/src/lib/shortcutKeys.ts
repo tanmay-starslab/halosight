@@ -48,30 +48,6 @@ export function shortcutKey(e: Pick<ShortcutKeyLike, 'key' | 'code'>): string {
   return CODE_CHARS[code] ?? key.toLowerCase();
 }
 
-const NON_TEXT_INPUT_TYPES = new Set([
-  'button',
-  'checkbox',
-  'color',
-  'file',
-  'hidden',
-  'image',
-  'radio',
-  'range',
-  'reset',
-  'submit',
-]);
-
-/** Text entry only: sliders, checkboxes and selects keep focus after a click but do not edit text. */
-export function isTextEntryTarget(
-  target: { tagName?: string; type?: string; isContentEditable?: boolean } | null | undefined,
-): boolean {
-  if (!target) return false;
-  if (target.isContentEditable) return true;
-  if (target.tagName === 'TEXTAREA') return true;
-  if (target.tagName !== 'INPUT') return false;
-  return !NON_TEXT_INPUT_TYPES.has(String(target.type || 'text').toLowerCase());
-}
-
 /**
  * True when a punctuation shortcut (`[`, `]`, `\`) was typed with only the modifiers the layout
  * needs to produce it: Option on macOS, AltGr (Ctrl+Alt on Windows) or Alt elsewhere. Cmd, or Ctrl
@@ -102,19 +78,16 @@ export interface PrimaryShortcutContext {
   mac: boolean;
   /** Focus is in any input, textarea, select or contenteditable host-page element. */
   editable: boolean;
-  /** Focus is in a text-entry element (see isTextEntryTarget). */
-  textEntry: boolean;
   /** CGM (3D View) workspace is active. */
   cgm: boolean;
-  paletteOpen: boolean;
-  finderOpen: boolean;
 }
 
 /**
  * Command-modifier chords (Cmd on macOS, Ctrl elsewhere). Returns null when the chord is not a
- * shortcut in this context so the browser or the focused editor keeps the key. In text fields
- * K, O and J are left to the editor (kill-line, open-line, newline) unless they close the palette
- * or finder that owns the field. B, Z and Y keep their older rule: skipped in any form control.
+ * shortcut in this context so the browser or the focused editor keeps the key. B, Z and Y are
+ * skipped in any form control (native bold/undo/redo). K, O and J still fire there: with Cmd as the
+ * macOS command key they no longer clash with Cocoa's Ctrl+K/Ctrl+O, and no text field in the
+ * app binds them, so skipping them would only hand the key to the browser.
  */
 export function primaryShortcutAction(
   e: ShortcutKeyLike,
@@ -134,12 +107,12 @@ export function primaryShortcutAction(
     case 'y':
       return !shift && ctx.cgm && !ctx.editable ? 'redo' : null;
     case 'k':
-      return shift || (ctx.textEntry && !ctx.paletteOpen) ? null : 'palette';
+      return shift ? null : 'palette';
     case 'l':
       return shift ? 'labs' : null;
     case 'j':
       if (shift) return 'notebook';
-      return ctx.cgm && (!ctx.textEntry || ctx.finderOpen) ? 'sightlineFinder' : null;
+      return ctx.cgm ? 'sightlineFinder' : null;
     case 'b':
       return shift || ctx.editable ? null : 'rail';
     case 'e':
@@ -147,7 +120,7 @@ export function primaryShortcutAction(
     case 's':
       return shift ? null : 'exportSession';
     case 'o':
-      return shift || ctx.textEntry ? null : 'openHdf5';
+      return shift ? null : 'openHdf5';
     default:
       return null;
   }

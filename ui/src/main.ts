@@ -130,7 +130,6 @@ import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
 import {
   isMacPlatform,
-  isTextEntryTarget,
   isTypedCharChord,
   primaryShortcutAction,
   shortcutKey,
@@ -6357,10 +6356,7 @@ function bootstrap(): void {
     const primaryAction = primaryShortcutAction(e, {
       mac: IS_MAC_PLATFORM,
       editable,
-      textEntry: !e.fromIframe && isTextEntryTarget(target),
       cgm: isCgmWorkspace,
-      paletteOpen: store.get().paletteOpen,
-      finderOpen: spectra.isSightlineFinderOpen(),
     });
     switch (primaryAction) {
       case null:
