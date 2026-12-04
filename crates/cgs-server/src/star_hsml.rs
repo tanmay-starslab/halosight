@@ -122,6 +122,12 @@ impl DeferredStarHsml {
         }
     }
 
+    /// Hold across a recenter so no fill sees the snapshot detached or under its new buffer
+    /// before [`Self::rebind_after_recenter`] runs.
+    pub fn hold_fills(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.fill_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Recenter may replace the hsml buffer (clone path); point the pending entry at the new one.
     pub fn rebind_after_recenter(&self, state: &AppState, old_ptr: Option<usize>) {
         let Some(old) = old_ptr else { return };
@@ -159,12 +165,15 @@ pub fn ensure_blocking(state: &AppState) -> Result<(), String> {
             None => return Ok(()),
         }
     };
-    let current = state.loaded.read().ok().and_then(|g| g.clone());
-    if !current.is_some_and(|l| matches(&l, num_stars, hsml_ptr)) {
+    let Some(current) = state.loaded.read().ok().and_then(|g| g.clone()) else {
+        return Ok(());
+    };
+    if !matches(&current, num_stars, hsml_ptr) {
         // Another snapshot is loaded; its stars are not ours to fill.
         me.clear_if(hsml_ptr);
         return Ok(());
     }
+    drop(current);
     let hsml = compute_deferred_star_hsml(&coords, num_stars).map_err(|e| e.to_string())?;
     me.fills.fetch_add(1, Ordering::Relaxed);
     install(state, num_stars, hsml_ptr, &hsml)?;
@@ -390,6 +399,25 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(state.star_hsml.fills(), 0);
 
+        // Recenter keeps the fill pending (and pointed at the recentered snapshot). Holding a
+        // reader forces recenter's clone path, which gives the stars a new hsml buffer.
+        let reader = state.loaded.read().unwrap().clone();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/simulation/recenter",
+            Some(serde_json::json!({ "use": "all" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "recenter must succeed on the fixture");
+        let after = state.loaded.read().unwrap().clone().unwrap();
+        assert!(
+            !Arc::ptr_eq(reader.as_ref().unwrap(), &after),
+            "expected the clone path"
+        );
+        drop((reader, after));
+        assert_eq!(state.star_hsml.fills(), 0);
+
         // The first star render fills once; later ones reuse it.
         let (st, stars_deferred) = call(
             &app,
@@ -426,6 +454,9 @@ mod tests {
         let eager_state = AppState::new("ui/dist", dir.join("cache-eager"));
         eager_state.load_snapshot_blocking(eager, path.to_string_lossy().into_owned());
         let eager_app = crate::build_router(eager_state);
+        let rc = serde_json::json!({ "use": "all" });
+        let (st, _) = call(&eager_app, "POST", "/api/simulation/recenter", Some(rc)).await;
+        assert_eq!(st, StatusCode::OK);
         let (st, stars_eager) = call(
             &eager_app,
             "GET",

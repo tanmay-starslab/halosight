@@ -1858,6 +1858,7 @@ pub(crate) async fn simulation_recenter_handler(
     };
     let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
     let res = tokio::task::spawn_blocking(move || {
+        let _no_fills = state.star_hsml.hold_fills();
         let expected_version = loaded.version;
         let star_ptr = crate::star_hsml::loaded_star_ptr(&loaded);
         let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
