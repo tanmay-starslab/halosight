@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate the CLOUDY c23.01 / FG20 ionization and line-emissivity tables embedded in cgs-core.
+"""Generate the CLOUDY c23.01 / FG20 ionization table embedded in cgs-core.
 
 The deck mirrors Dylan Nelson's temet ``cosmo/cloudyGrid.py`` (MIT licence, commit
-47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8), which also produced the embedded c17.03 / FG11
-table (THOR ``cloudy-c17.03-fg11-rahmati2013`` v2 catalog). Only the UV background
-(Faucher-Giguere 2020, ``fg20_spec_nu.dat``) and the CLOUDY version (c23.01) change, so the
-two embedded tables differ only in physics, never in construction:
+47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8) with ``uvb="FG20"``: the embedded c17.03 / FG11
+table carries the same temet-deck provenance string, axes and u8 encoding. Direct c23.01 runs
+in hot dense (CIE) gas, where the UVB is irrelevant, reproduce the c17.03 table to within one
+u8 step, which is consistent with the same construction:
 
 * single zone (``stop zone 1``, ``set dr 0``), ``iterate to convergence``,
   ``no induced processes``, ``abundances GASS10``, ``metals <[Z]> log``,
@@ -349,7 +349,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
         "provenance": {
             "cloudy_version": "c23.01", "cloudy_exe_sha256": exe_sha,
             "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
-            "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "cpu_hours": round(cpu_h, 2),
+            "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "model_wall_hours": round(cpu_h, 2),
             "generator": "scripts/cloudy_c23_fg20_grid.py",
         },
     }
