@@ -1055,7 +1055,7 @@ export class TngApiTab {
       <div class="tng-section-card" data-slot="tng-search-panel">
         <div class="tng-card-head">
           <span class="tng-card-title">Multi-Category Subhalo Search Builder</span>
-          <span class="tng-card-sub mono" data-slot="tng-search-count">6 categories | 39 TNG Subfind fields</span>
+          <span class="tng-card-sub mono" data-slot="tng-search-count">${this.searchCategories.length} categories | ${this.searchFields.length} TNG Subfind fields</span>
         </div>
 
         <div class="tng-presets-strip" data-slot="tng-presets-strip" aria-label="Science search presets"></div>
