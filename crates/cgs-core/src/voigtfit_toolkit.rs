@@ -44,6 +44,9 @@ pub const MAX_VOIGTFIT_PIXELS: usize = 1_200;
 pub const MAX_VOIGTFIT_ITER: usize = 80;
 /// Largest LSF kernel half-width in grid pixels; finer grids are rejected instead of truncating the kernel.
 pub const MAX_LSF_RADIUS_PIX: usize = 4_096;
+/// Largest per-line convolution work (model pixels x kernel taps). The LM evaluates one
+/// convolution per line per Jacobian column, so this bounds the run time of a request.
+pub const MAX_LSF_WORK_PER_LINE: usize = 1_500_000;
 /// Gaussian LSF half-width in units of sigma (the truncated tail holds < 6e-7 of the area).
 const GAUSS_LSF_HALF_WIDTH_SIGMA: f64 = 5.0;
 /// Pixel cap for the widened synthetic H I damping-wing window.
@@ -1144,6 +1147,23 @@ fn build_lsf_kernel(
     Ok((kernel, false))
 }
 
+/// Reject a line whose LSF convolution (model pixels x kernel taps) exceeds `MAX_LSF_WORK_PER_LINE`.
+fn check_lsf_work(
+    line_tag: &str,
+    n_pix: usize,
+    kernel_len: usize,
+    dv_kms: f64,
+) -> Result<(), String> {
+    let work = (n_pix + kernel_len - 1) * kernel_len;
+    if work > MAX_LSF_WORK_PER_LINE {
+        return Err(format!(
+            "{line_tag}: {n_pix} pixels of {dv_kms:.3} km/s with a {kernel_len}-pixel LSF kernel oversample the LSF \
+             (work {work} > {MAX_LSF_WORK_PER_LINE}); use fewer, coarser pixels"
+        ));
+    }
+    Ok(())
+}
+
 /// Model grid for a data grid `vel_kms`: `radius` extra pixels of spacing `dv_kms` on each side,
 /// so the LSF convolution sees the true optical depth beyond the window instead of continuum.
 fn padded_model_grid(vel_kms: &[f64], dv_kms: f64, radius: usize) -> Vec<f64> {
@@ -1474,9 +1494,22 @@ fn evaluate_state_into(
 /// Classify an LM pass in which no damped step lowered chi2. If the predicted Gauss-Newton
 /// decrease `sum_p g_p^2 / H_pp` is below the same 1e-5 relative tolerance used for accepted
 /// steps, theta is at the minimum (`converged`); otherwise the optimizer is `stalled`.
-fn failed_step_termination(jtr: &[f64], jtj: &[f64], n: usize, chi2: f64) -> &'static str {
+/// A parameter on a bound whose step (`+jtr`) points out of the box cannot move, so it is left out.
+fn failed_step_termination(
+    jtr: &[f64],
+    jtj: &[f64],
+    theta: &[f64],
+    bounds: &[(f64, f64)],
+    chi2: f64,
+) -> &'static str {
+    let n = jtr.len();
+    let blocked = |p: usize| {
+        let (lo, hi) = bounds[p];
+        let tol = 1.0e-9 * (hi - lo);
+        (theta[p] <= lo + tol && jtr[p] < 0.0) || (theta[p] >= hi - tol && jtr[p] > 0.0)
+    };
     let predicted: f64 = (0..n)
-        .filter(|&p| jtj[p * n + p] > 0.0)
+        .filter(|&p| jtj[p * n + p] > 0.0 && !blocked(p))
         .map(|p| jtr[p] * jtr[p] / jtj[p * n + p])
         .sum();
     if predicted.is_finite() && predicted < 1.0e-5 * chi2.max(1.0) {
@@ -1899,7 +1932,9 @@ fn run_lm_optimizer(
             lambda = (lambda * 4.0).min(1.0e6);
         }
         if !accepted {
-            stop = Some(failed_step_termination(&jtr, &jtj, n_params, cur_chi2));
+            stop = Some(failed_step_termination(
+                &jtr, &jtj, &theta, &bounds, cur_chi2,
+            ));
         }
     }
 
@@ -2269,6 +2304,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
                 build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
+            check_lsf_work(&spec.line_tag, obs.vel_kms.len(), kernel.len(), dv)?;
             let vel_model = padded_model_grid(&obs.vel_kms, dv, (kernel.len() - 1) / 2);
             work_lines.push(LineWorkData {
                 spec: spec.clone(),
@@ -2303,6 +2339,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
                 build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode)?;
+            check_lsf_work(&spec.line_tag, n, kernel.len(), dv)?;
             let vel_model = padded_model_grid(&vel_kms, dv, (kernel.len() - 1) / 2);
 
             let truth_flux = evaluate_line_model(&vel_model, spec, &req.components, &kernel);
@@ -3141,6 +3178,91 @@ mod tests {
     }
 
     #[test]
+    fn r1_observed_dla_fit_from_a_displaced_start_recovers_truth_on_a_narrow_window() {
+        // Exact data for a DLA (log N = 20.5) plus unsaturated Si II on a +-300 km/s observed
+        // window at R = 6000. The fit starts displaced in v, b and log N and must land on the truth,
+        // which needs the padded model grid in both the residuals and the Jacobian.
+        let truth = vec![VoigtfitComponentInput {
+            v_kms: 0.0,
+            log_t_k: 4.0,
+            b_turb_kms: 10.0,
+            log_n_by_ion: BTreeMap::from([("HI".to_string(), 20.5), ("SiII".to_string(), 13.5)]),
+            tie_kinematics: true,
+        }];
+        let vel: Vec<f64> = (0..301).map(|i| -300.0 + 2.0 * i as f64).collect();
+        let mut req = VoigtfitToolkitRequest {
+            preset_id: "custom".to_string(),
+            z_sys: 2.5,
+            resolving_power: 6_000.0,
+            lsf_mode: VoigtfitLsfMode::Gaussian,
+            line_tags: vec!["HI_1215".to_string(), "SiII_1526".to_string()],
+            components: truth.clone(),
+            fit_temperature: false,
+            max_iter: 80,
+            ..Default::default()
+        };
+        req.observed_lines = req
+            .line_tags
+            .iter()
+            .map(|tag| {
+                let line = find_line_spec(tag).unwrap();
+                let (k, _) = build_lsf_kernel(
+                    line.lambda_rest_a * 3.5,
+                    2.0,
+                    6_000.0,
+                    VoigtfitLsfMode::Gaussian,
+                )
+                .unwrap();
+                let grid = padded_model_grid(&vel, 2.0, (k.len() - 1) / 2);
+                VoigtfitObservedLine {
+                    line_tag: tag.clone(),
+                    vel_kms: vel.clone(),
+                    flux: evaluate_line_model(&grid, &line, &truth, &k),
+                    err: vec![0.01; vel.len()],
+                }
+            })
+            .collect();
+        let c = &mut req.components[0];
+        c.v_kms = 12.0;
+        c.b_turb_kms = 14.0;
+        *c.log_n_by_ion.get_mut("HI").unwrap() = 20.3;
+        *c.log_n_by_ion.get_mut("SiII").unwrap() = 13.2;
+
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let fit = &res.components[0];
+        let ion = |name: &str| fit.ions.iter().find(|i| i.ion == name).unwrap();
+        let (hi, si) = (ion("HI"), ion("SiII"));
+        assert_eq!(res.summary.termination, "converged");
+        // From 12 km/s, 4 km/s and 0.2-0.3 dex away, every parameter lands within 1 sigma of the
+        // truth, and the sigmas are tight enough to make that a real check.
+        assert!(fit.v_kms.abs() < fit.v_err_kms, "v");
+        assert!((fit.b_turb_kms - 10.0).abs() < fit.b_turb_err_kms, "b");
+        assert!((hi.log_n - 20.5).abs() < hi.log_n_err.max(1.0e-3), "N(HI)");
+        assert!((si.log_n - 13.5).abs() < si.log_n_err, "N(SiII)");
+        assert!(
+            fit.b_turb_err_kms < 2.0 && si.log_n_err < 0.05,
+            "errors too wide to test"
+        );
+        // Exact data: the optimum is the truth to well below the error bars.
+        assert!(fit.v_kms.abs() < 0.01 && (fit.b_turb_kms - 10.0).abs() < 0.01);
+        assert!((hi.log_n - 20.5).abs() < 1.0e-3 && (si.log_n - 13.5).abs() < 1.0e-3);
+        assert!(res.summary.chi2 < 1.0e-2, "chi2 = {}", res.summary.chi2);
+    }
+
+    #[test]
+    fn r1_oversampled_lsf_work_is_rejected() {
+        // R = 2000 on 0.67 km/s pixels is ~220 pixels per resolution element: refuse it.
+        let mut req = preset_request("mgii_outflow");
+        req.resolving_power = 2_000.0;
+        req.v_half_kms = 400.0;
+        req.n_pixels = 1_200;
+        let err = run_voigtfit_toolkit(&req).unwrap_err();
+        assert!(err.contains("oversample the LSF"), "{err}");
+        req.v_half_kms = 600.0;
+        assert!(run_voigtfit_toolkit(&req).is_ok());
+    }
+
+    #[test]
     fn r1_dla_mock_hi_window_keeps_metal_pixel_size_and_lsf() {
         let req = VoigtfitToolkitRequest::default();
         let res = run_voigtfit_toolkit(&req).unwrap();
@@ -3211,11 +3333,11 @@ mod tests {
     fn r1_failed_step_is_converged_only_at_a_stationary_point() {
         let jtj = vec![4.0, 0.0, 0.0, 9.0];
         assert_eq!(
-            failed_step_termination(&[1.0e-4, 0.0], &jtj, 2, 100.0),
+            failed_step_termination(&[1.0e-4, 0.0], &jtj, &[0.5, 0.5], &[(0.0, 1.0); 2], 100.0),
             "converged"
         );
         assert_eq!(
-            failed_step_termination(&[5.0, 3.0], &jtj, 2, 100.0),
+            failed_step_termination(&[5.0, 3.0], &jtj, &[0.5, 0.5], &[(0.0, 1.0); 2], 100.0),
             "stalled"
         );
 
