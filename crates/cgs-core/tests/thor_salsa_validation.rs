@@ -190,7 +190,7 @@ fn test_icm_xray_and_cold_ism_line_list_completeness_and_literature_accuracy() {
     let icm_expected = [
         ("OVII_21.6", 21.6019, 0.696, 3.31e12, Some(IonId::OVII)),
         ("OVIII_18.97", 18.9689, 0.416, 2.57e12, Some(IonId::OVIII)),
-        ("FeXVII_15.01", 15.0140, 2.490, 2.70e13, Some(IonId::FeXVII)),
+        ("FeXVII_15.01", 15.0140, 2.31, 2.28e13, Some(IonId::FeXVII)), // NIST ASD
         ("NeIX_13.45", 13.4471, 0.724, 8.87e12, None),
     ];
 
@@ -711,7 +711,7 @@ fn test_salsa_curve_of_growth_three_regimes_analytic_benchmark() {
         );
     }
 
-    // C2. ICM X-ray damping-wing regime (Fe XVII 15.014, Gamma = 2.70e13 s^-1, log N = 18.0;
+    // C2. ICM X-ray damping-wing regime (Fe XVII 15.014, Gamma = 2.28e13 s^-1, log N = 18.0;
     //     a * tau_0 > 200, and ±10,000 km/s = ±0.50 A captures > 98.5% of the Lorentzian wings).
     {
         let ion = IonId::FeXVII;
@@ -810,7 +810,7 @@ fn test_multiregime_demo_snapshots_end_to_end_raycast_and_spectra() {
             &RaySpec {
                 origin_kpc: [0.15 * rvir, 0.0, -rvir],
                 direction: [0.0, 0.0, 1.0],
-                length_kpc: 2.0 * rvir,
+                length_kpc: ScaleLinePreset::Cgm.sightline_length_kpc(rvir, snap.meta.box_size_kpc),
                 step_kpc: None,
                 num_samples: None,
                 redshift: Some(snap.meta.redshift),
@@ -837,7 +837,7 @@ fn test_multiregime_demo_snapshots_end_to_end_raycast_and_spectra() {
             &RaySpec {
                 origin_kpc: [0.1 * rvir, 0.0, -rvir],
                 direction: [0.0, 0.0, 1.0],
-                length_kpc: 2.0 * rvir,
+                length_kpc: ScaleLinePreset::Icm.sightline_length_kpc(rvir, snap.meta.box_size_kpc),
                 step_kpc: None,
                 num_samples: None,
                 redshift: Some(snap.meta.redshift),
@@ -1002,4 +1002,44 @@ fn test_wave95c_asymmetric_off_center_voigt_tail_fraction() {
         err_exact < 0.2 * err_old,
         "Asymmetric tail correction ({err_exact:e}) must be >5x more accurate than old symmetric bound ({err_old:e})"
     );
+}
+
+/// Fe XVII 15.01 (3C, 2p6 1S0 - 2p5 3d 1P1) atomic data pinned to NIST ASD (A_ki = 2.28e13 s^-1,
+/// f = 2.31, accuracy C+), consistent with the EBIT measurement f = 2.32 +/- 0.17 (Kuehn et al.
+/// 2022, PRL 129, 245001), identical in the synthesis (`ION_SPECS`) and fitter (`LINE_ID_CATALOG`)
+/// tables, and self-consistent: Gamma = A_ul = 6.670e15 (g_l / g_u) f / lambda[A]^2 with g_l = 1,
+/// g_u = 3. The older theoretical Verner, Verner & Ferland (1996) Table 1 entry (f = 2.95,
+/// A = 2.91e13) and the previous unsourced pair (f = 2.49, Gamma = 2.70e13) both fail this test.
+#[test]
+fn test_fexvii_atomic_data_nist_and_damping_consistency() {
+    let spec = IonId::FeXVII.spec();
+    let entry = lookup_line("FeXVII_15.01").expect("Fe XVII in LINE_ID_CATALOG");
+    assert!((spec.f_osc - 2.31).abs() < 1.0e-9 && (spec.gamma_s - 2.28e13).abs() < 1.0);
+    assert_eq!(entry.f_osc, spec.f_osc);
+    assert_eq!(entry.gamma_s, spec.gamma_s);
+    assert_eq!(entry.lambda_rest_a, spec.lambda_a);
+    let a_ul = 6.670e15 * (1.0 / 3.0) * spec.f_osc / (spec.lambda_a * spec.lambda_a);
+    let rel = (spec.gamma_s - a_ul).abs() / a_ul;
+    assert!(rel < 2.0e-3, "Gamma vs A_ul(f)={a_ul:e}: rel={rel:e}");
+}
+
+/// Scale-default sightline lengths: 2 R through the halo (CGM, ICM) clamped to the box, one box
+/// crossing for the cold ISM and IGM/WHIM (SALSA convention, Nelson et al. 2025, Sect. 3).
+#[test]
+fn test_scale_sightline_length_defaults() {
+    use ScaleLinePreset::{Cgm, Icm, Igm, Ism};
+    let cases = [
+        (Cgm, 250.0, 35_000.0, 500.0),
+        (Icm, 1_800.0, 3_000.0, 3_000.0),
+        (Icm, 1_200.0, f64::NAN, 2_400.0),
+        (Ism, 250.0, 2.0, 2.0),
+        (Igm, 250.0, 35_000.0, 35_000.0),
+        (Cgm, -1.0, 800.0, 800.0),
+        (Igm, 250.0, 0.0, 0.0),
+        (Cgm, f64::NAN, f64::INFINITY, 0.0),
+    ];
+    for (preset, r_kpc, box_kpc, want) in cases {
+        let got = preset.sightline_length_kpc(r_kpc, box_kpc);
+        assert_eq!(got, want, "{preset:?} R={r_kpc} box={box_kpc}");
+    }
 }

@@ -1988,7 +1988,7 @@ pub fn get_exoplanet_benchmarks() -> ExoplanetBenchmarksBundle {
 
 pub fn format_exoplanet_csv(res: &ExoplanetSpecResult) -> String {
     let mut out = String::with_capacity(20_000);
-    out.push_str("# Cosmic Gas Studio Wave 58B Exoplanet Atmospheric Spectroscopy\n");
+    out.push_str("# HaloSight Wave 58B Exoplanet Atmospheric Spectroscopy\n");
     let _ = writeln!(
         out,
         "# Planet: {} | Instrument: {} | Teq={:.1} K | mu={:.2} amu | H={:.1} km | P_cloud={:.4} bar | N_tr={}",

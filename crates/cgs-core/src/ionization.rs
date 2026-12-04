@@ -166,7 +166,7 @@ pub const T_MAX: f64 = 9.0;
 pub const LOGF_MIN: f64 = -12.0;
 pub const LOGF_MAX: f64 = 0.0;
 
-/// Canonical 16 astrophysical ions tracked by Cosmic Gas Studio.
+/// Canonical 16 astrophysical ions tracked by HaloSight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IonId {
     HI = 0,
@@ -544,8 +544,11 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         name: "FeXVII",
         label: "FeXVII 15.01",
         lambda_a: 15.0140,
-        f_osc: 2.490,
-        gamma_s: 2.70e13,
+        // 3C line 2p6 1S0 - 2p5 3d 1P1: NIST ASD (Kramida et al.), A_ki = 2.28e13 s^-1, f = 2.31
+        // (accuracy C+); EBIT measurement f = 2.32 +/- 0.17 (Kuehn et al. 2022, PRL 129, 245001).
+        // Gamma = A_ki (SALSA, Nelson et al. 2025, Sect. 2.4: sum of Einstein A coefficients).
+        f_osc: 2.31,
+        gamma_s: 2.28e13,
         mass_amu: 55.845,
         solar_abundance: 3.16e-5,
         scales_with_z: true,

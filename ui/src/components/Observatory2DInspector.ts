@@ -305,10 +305,20 @@ export function prepareStretchContext(
   highDynamicRange: boolean,
   contrast: number,
   bias: number,
+  lockedLimits?: readonly [number, number] | null,
 ): StretchContext {
   let lo = baseLo;
   let hi = baseHi;
-  if (mode === 'zscale' && !diverging) {
+  const locked =
+    lockedLimits != null &&
+    Number.isFinite(lockedLimits[0]) &&
+    Number.isFinite(lockedLimits[1]) &&
+    lockedLimits[1] > lockedLimits[0];
+  if (locked) {
+    // DS9 Frame > Match > Scale and Limits: reuse the reference frame's limits verbatim.
+    lo = lockedLimits[0];
+    hi = lockedLimits[1];
+  } else if (mode === 'zscale' && !diverging) {
     const [z1, z2] = computeClientZScale(values, baseLo, baseHi);
     lo = z1;
     hi = z2;
@@ -479,6 +489,8 @@ export class Observatory2DInspector {
   private freezeBtnEl!: HTMLButtonElement;
   private blinkBtnEl!: HTMLButtonElement;
   private blinkRateSelectEl!: HTMLSelectElement;
+  private blinkMatchBtnEl!: HTMLButtonElement;
+  private matchFrameScale = true;
   private ds9FileInputEl!: HTMLInputElement;
   private profMetaEl!: HTMLElement;
   private xSparkCanvas!: HTMLCanvasElement;
@@ -741,6 +753,24 @@ export class Observatory2DInspector {
     if (this.blinkRateSelectEl) {
       this.blinkRateSelectEl.style.display = hasBlinkSource && active ? '' : 'none';
     }
+    if (this.blinkMatchBtnEl) {
+      this.blinkMatchBtnEl.style.display = hasBlinkSource && active ? '' : 'none';
+      this.blinkMatchBtnEl.setAttribute('aria-pressed', String(this.matchFrameScale));
+      this.blinkMatchBtnEl.classList.toggle('active', this.matchFrameScale);
+    }
+  }
+
+  /** DS9 Frame Match: whether blink frames share frame A's scale limits. */
+  isFrameScaleMatched(): boolean {
+    return this.matchFrameScale;
+  }
+
+  setFrameScaleMatched(enabled: boolean, silent = false): void {
+    const next = Boolean(enabled);
+    if (next === this.matchFrameScale) return;
+    this.matchFrameScale = next;
+    this.syncBlinkUi();
+    if (!silent) this.opts.onRedraw();
   }
 
   getRegions(): readonly Region2D[] {
@@ -1767,6 +1797,7 @@ export class Observatory2DInspector {
           <option value="1500">1.5 s</option>
           <option value="2500">2.5 s</option>
         </select>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-blink-match aria-pressed="true" aria-label="Match scale limits across blink frames" data-tooltip="DS9 frame match: show every blink frame with frame A scale limits" style="display:none">Match</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
         ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
         <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
@@ -1813,6 +1844,7 @@ export class Observatory2DInspector {
     this.freezeBtnEl = bar.querySelector('[data-obs2d-freeze]')!;
     this.blinkBtnEl = bar.querySelector('[data-obs2d-blink]')!;
     this.blinkRateSelectEl = bar.querySelector('[data-obs2d-blink-rate]')!;
+    this.blinkMatchBtnEl = bar.querySelector('[data-obs2d-blink-match]')!;
     return bar;
   }
 
@@ -2030,6 +2062,11 @@ export class Observatory2DInspector {
 
     this.blinkBtnEl.addEventListener('click', () => {
       this.toggleBlink();
+    });
+
+    this.blinkMatchBtnEl.addEventListener('click', () => {
+      this.setFrameScaleMatched(!this.matchFrameScale);
+      uisfx.play(this.matchFrameScale ? 'toggle-on' : 'toggle-off');
     });
 
     this.blinkRateSelectEl.addEventListener('change', () => {

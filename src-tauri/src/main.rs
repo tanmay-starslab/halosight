@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_updater::UpdaterExt;
 
 fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let handle = app.handle();
@@ -244,6 +245,73 @@ fn get_embedded_server_config(
         .ok_or_else(|| "embedded server is not ready".to_string())
 }
 
+/// Release builds get the real public key merged into `plugins.updater.pubkey` by the release
+/// workflow; local and unsigned builds keep the empty placeholder and fall back to download links.
+fn updater_pubkey_configured(plugins: &tauri::utils::config::PluginConfig) -> bool {
+    plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("pubkey"))
+        .and_then(|k| k.as_str())
+        .is_some_and(|k| !k.trim().is_empty())
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct DesktopUpdateStatus {
+    enabled: bool,
+    available: bool,
+    version: Option<String>,
+    notes: Option<String>,
+}
+
+#[tauri::command]
+async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStatus, String> {
+    if !updater_pubkey_configured(&app.config().plugins) {
+        return Ok(DesktopUpdateStatus {
+            enabled: false,
+            available: false,
+            version: None,
+            notes: None,
+        });
+    }
+    // Bounded so the dialog never sits on "Checking" when the network stalls (no default timeout).
+    let update = app
+        .updater_builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(DesktopUpdateStatus {
+        enabled: true,
+        available: update.is_some(),
+        version: update.as_ref().map(|u| u.version.clone()),
+        notes: update.and_then(|u| u.body),
+    })
+}
+
+/// Downloads the update, verifies its minisign signature against the embedded public key,
+/// installs it and restarts the app.
+#[tauri::command]
+async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
+    if !updater_pubkey_configured(&app.config().plugins) {
+        return Err("in-app updates are not enabled in this build".to_string());
+    }
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no update available".to_string())?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart()
+}
+
 fn generate_launch_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     #[cfg(unix)]
@@ -429,6 +497,16 @@ fn start_embedded_server(
     }
 }
 
+/// The desktop UI (tauri://localhost) and the embedded server or Vite dev server on loopback.
+#[cfg(target_os = "linux")]
+fn is_app_origin(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    }
+}
+
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
     let server_handle_for_setup = Arc::clone(&server_handle_slot);
@@ -439,8 +517,45 @@ fn main() {
         .manage(EmbeddedServerState {
             config: server_config_slot,
         })
-        .invoke_handler(tauri::generate_handler![get_embedded_server_config])
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    // WebKitGTK has no permission prompt and denies unhandled requests, so Hands-Free (headctl.js) would never
+    // get the camera. Grant the camera only, and only to the app's own pages (the webview can still navigate to
+    // external sites); macOS and Windows keep their native prompts.
+    #[cfg(target_os = "linux")]
+    let app = app.on_permission_request(|webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
+            PermissionKind::Microphone => PermissionResponse::Deny,
+            PermissionKind::Camera if webview.url().is_ok_and(|u| is_app_origin(&u)) => {
+                PermissionResponse::Allow
+            }
+            PermissionKind::Camera => PermissionResponse::Deny,
+            _ => PermissionResponse::Default,
+        }
+    });
+
+    let app = app
+        .invoke_handler(tauri::generate_handler![
+            get_embedded_server_config,
+            desktop_update_check,
+            desktop_update_install
+        ])
         .setup(move |app| {
+            // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.with_webview(|webview| {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        if let Some(settings) = webview.inner().settings() {
+                            settings.set_enable_media_stream(true);
+                        }
+                    });
+                }
+            }
+
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -628,5 +743,46 @@ mod tests {
         h2.shutdown();
         assert!(h1.thread.is_none());
         assert!(h2.thread.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_camera_grant_only_for_app_origins() {
+        let ok = |u: &str| is_app_origin(&tauri::Url::parse(u).expect("url"));
+        assert!(ok("tauri://localhost/"));
+        assert!(ok("http://127.0.0.1:38241/portals/unified3d/index.html"));
+        assert!(ok("http://localhost:5173/"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://127.0.0.1.example.com/"));
+        assert!(!ok("tauri://evil.example/"));
+        assert!(!ok("file:///tmp/x.html"));
+    }
+
+    #[test]
+    fn test_updater_requires_nonempty_pubkey() {
+        let parse = |v: &str| {
+            tauri::utils::config::PluginConfig(serde_json::from_str(v).expect("plugin json"))
+        };
+        assert!(!updater_pubkey_configured(&parse("{}")));
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"  "}}"#
+        )));
+        assert!(updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#
+        )));
+    }
+
+    #[test]
+    fn test_committed_updater_config_has_https_endpoint_and_no_key() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let updater = &conf["plugins"]["updater"];
+        assert_eq!(
+            updater["endpoints"][0],
+            "https://github.com/tanmay-starslab/halosight/releases/latest/download/latest.json"
+        );
+        // The key pair stays out of git; release CI merges the public key in.
+        assert_eq!(updater["pubkey"], "");
+        assert!(conf["bundle"].get("createUpdaterArtifacts").is_none());
     }
 }

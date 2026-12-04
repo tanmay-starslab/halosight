@@ -1,6 +1,6 @@
 /**
  * Lightweight browser WebSocket client syncing `/ws/live` JSON-RPC 2.0 commands
- * between external Python / Jupyter / MCP controllers and the open Cosmic Gas Studio UI.
+ * between external Python / Jupyter / MCP controllers and the open HaloSight UI.
  */
 
 import { API_BASE, getDesktopAuthToken } from './client';
@@ -81,7 +81,9 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
     ? API_BASE.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
 
-  let token = explicitToken?.trim() || '';
+  // The desktop server's /ws/live token is the per-launch token, so it must win over URL or
+  // localStorage values: a stale stored token would otherwise fail the upgrade with 401.
+  let token = explicitToken?.trim() || getDesktopAuthToken();
   if (!token) {
     try {
       const q = new URLSearchParams(window.location.search).get('live_token');
@@ -114,9 +116,6 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
     } catch {
       // ignore
     }
-  }
-  if (!token) {
-    token = getDesktopAuthToken();
   }
 
   return token ? `${base}/ws/live?token=${encodeURIComponent(token)}` : `${base}/ws/live`;

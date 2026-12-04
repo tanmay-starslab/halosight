@@ -18,6 +18,7 @@ import type {
   SightlineAnomalyFlag,
   SightlineProvenanceCapsule,
   SpectraControls,
+  UpdateAsset,
   UpdateCheckResult,
   VoigtComponent,
   VolumeCube,
@@ -246,14 +247,21 @@ export interface EmbeddedServerConfig {
  * Discover the dynamic loopback port and per-launch auth token from the Tauri host
  * via `get_embedded_server_config`. No-op in browser mode.
  */
-export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+function tauriInvoke(): TauriInvoke | null {
   if (!isTauriRuntime() || typeof window === 'undefined') return null;
   const win = window as unknown as {
-    __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
-    __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+    __TAURI__?: { core?: { invoke?: TauriInvoke } };
+    __TAURI_INTERNALS__?: { invoke?: TauriInvoke };
   };
   const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke;
-  if (typeof invoke !== 'function') return null;
+  return typeof invoke === 'function' ? invoke : null;
+}
+
+export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
   try {
     const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
     if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
@@ -350,6 +358,56 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     arch: 'universal',
     status: 'offline',
   };
+}
+
+export interface DesktopUpdateStatus {
+  enabled: boolean;
+  available: boolean;
+  version: string | null;
+  notes: string | null;
+}
+
+/**
+ * Ask the desktop shell's signed updater (`desktop_update_check`). Returns null in the browser,
+ * in older shells, or when the check fails, so callers fall back to download links.
+ */
+export async function desktopUpdateCheck(): Promise<DesktopUpdateStatus | null> {
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<DesktopUpdateStatus>('desktop_update_check');
+  } catch {
+    return null;
+  }
+}
+
+/** Download, verify, install and restart. Rejects with the host's error message on failure. */
+export async function desktopUpdateInstall(): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error('In-app updates need the desktop app');
+  await invoke<void>('desktop_update_install');
+}
+
+/** The release installer matching this desktop's OS and CPU (server reports Rust OS/ARCH names). */
+export function pickInstallerAsset(
+  assets: UpdateAsset[],
+  platform: string,
+  arch: string,
+): UpdateAsset | undefined {
+  const archTag = arch === 'aarch64' ? 'aarch64' : platform === 'linux' ? 'amd64' : 'x64';
+  const exts =
+    platform === 'macos'
+      ? ['.dmg']
+      : platform === 'windows'
+        ? ['-setup.exe', '.msi']
+        : platform === 'linux'
+          ? ['.AppImage']
+          : [];
+  for (const ext of exts) {
+    const hit = assets.find((a) => a.name.endsWith(ext) && a.name.includes(archTag));
+    if (hit) return hit;
+  }
+  return undefined;
 }
 
 /**

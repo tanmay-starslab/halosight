@@ -248,7 +248,7 @@ export const IONS_16: IonTransition[] = [
   { id: 'OVII_21.6', ion: 'OVII', wavelengthA: 21.6019, label: 'OVII 21.6', band: 'X-ray', logTpeak: 6.3, fOsc: 0.696, gamma: 3.31e12, defaultEnabled: true },
   { id: 'OVIII_18.97', ion: 'OVIII', wavelengthA: 18.9689, label: 'OVIII 18.97', band: 'X-ray', logTpeak: 6.5, fOsc: 0.416, gamma: 2.57e12, defaultEnabled: true },
   { id: 'NeIX_13.45', ion: 'NeIX', wavelengthA: 13.447, label: 'NeIX 13.45', band: 'X-ray', logTpeak: 6.6, fOsc: 0.724, gamma: 8.87e12, defaultEnabled: true },
-  { id: 'FeXVII_15.01', ion: 'FeXVII', wavelengthA: 15.014, label: 'FeXVII 15.01', band: 'X-ray', logTpeak: 6.75, fOsc: 2.49, gamma: 2.70e13, defaultEnabled: true },
+  { id: 'FeXVII_15.01', ion: 'FeXVII', wavelengthA: 15.014, label: 'FeXVII 15.01', band: 'X-ray', logTpeak: 6.75, fOsc: 2.31, gamma: 2.28e13, defaultEnabled: true },
 ];
 
 interface RawCatalogEntry {

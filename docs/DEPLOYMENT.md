@@ -6,7 +6,7 @@ A concise guide to deploying **HaloSight (`cgs-server`)** in containers, on Slur
 
 ## 1. Docker (Workstation or Cloud Server)
 
-HaloSight ships a 3-stage [`Dockerfile`](../Dockerfile) (`node:20-bookworm-slim` UI build + `rust:1-bookworm` release binary + non-root `debian:bookworm-slim` runtime with `/api/health` `HEALTHCHECK`).
+HaloSight ships a 3-stage [`Dockerfile`](../Dockerfile) (`node:22-bookworm-slim` UI build + `rust:1-bookworm` release binary + non-root `debian:bookworm-slim` runtime with `/api/health` `HEALTHCHECK`).
 
 ```bash
 # Build the production image from the repository root
@@ -109,3 +109,43 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
 | `CGS_CACHE_DIR` | OS cache / `$TMPDIR` | Writable SSD cache for voxel/catalog tiles |
 | `CGS_SNAPSHOT` | *(unset)* | Optional startup preset (`demo-cgm`) or HDF5/FITS path |
 | `CGS_AUTH_TOKEN` | *(unset)* | Optional bearer token for remote/multi-user security |
+
+---
+
+## 4. Desktop In-App Updates (Tauri Updater)
+
+The desktop app checks `latest.json` on the latest GitHub release and, when a newer signed build
+is listed, offers **Install and restart** in Help > Check for Updates. The download is verified
+against the public key built into the app before it is installed. Builds without a key (local
+builds, or releases made before the key was set) show a download link to the installer for your
+OS and CPU instead.
+
+The release workflow (`.github/workflows/release.yml`) turns on signed updater artifacts only when
+both of these are set in the repository settings:
+
+| Name | Kind | Value |
+| :--- | :--- | :--- |
+| `TAURI_SIGNING_PRIVATE_KEY` | Actions secret | Contents of the private key file |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Actions secret | Its password (leave unset if none) |
+| `TAURI_UPDATER_PUBKEY` | Actions variable | Contents of the `.pub` file |
+
+Generate the key pair once, on your own machine, and never commit it:
+
+```bash
+npx @tauri-apps/cli@2 signer generate -w ~/.tauri/halosight-updater.key
+# writes ~/.tauri/halosight-updater.key (private) and ~/.tauri/halosight-updater.key.pub (public)
+
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/halosight-updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD   # paste the password you chose
+gh variable set TAURI_UPDATER_PUBKEY < ~/.tauri/halosight-updater.key.pub
+```
+
+Keep a backup of the private key. If it is lost, installed apps can no longer verify new builds
+and users must reinstall once from the releases page. The first release after the key is set
+still has to be installed by hand, because older builds have no key; every release after that
+updates in place.
+
+macOS builds are ad-hoc signed, so a manual install still needs `xattr -cr /Applications/HaloSight.app`.
+Removing that step requires a paid Apple Developer ID certificate and notarization
+(`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
+`APPLE_PASSWORD`, `APPLE_TEAM_ID` passed to `tauri-action`). This is not set up.

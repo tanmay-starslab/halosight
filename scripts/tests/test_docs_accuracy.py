@@ -156,7 +156,7 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertNotIn("47 Dual-Engine Astronomy Toolkits", citation)
         self.assertIn(f"{total_tools} Labs Hub", citation)
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
-        self.assertIn("6-Style live-switchable Icon System", citation)
+        self.assertIn("7-Style live-switchable Icon System", citation)
 
     def test_cross_doc_toolkit_and_labs_hub_count_parity(self) -> None:
         labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")

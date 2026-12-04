@@ -709,6 +709,10 @@ pub fn mount_science_lab_routes(
             "/api/volume/svo-bricks",
             post(svo_api::svo_bricks_handler),
         )
+        .route(
+            "/api/volume/svo-zoom-plan",
+            post(svo_api::svo_zoom_plan_handler),
+        )
         .route("/api/svo/benchmark", post(svo_api::svo_benchmark_handler))
         .route(
             "/api/compare/multisim",

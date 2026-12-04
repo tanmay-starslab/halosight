@@ -2551,6 +2551,7 @@ import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
+import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
 import {
   isWebGpuAvailable,
   WebGpuRaymarchEngine,
@@ -6036,6 +6037,16 @@ function rebuildSvoWireframe3D() {
     viewer.scene.add(svoWireframeGroup);
   }
   disposeSvoWireframe3D();
+  // Bricks are in the loaded (disk) frame, like the cube: place them the way viewer3d.js places the volume mesh.
+  const F = isLocalViz ? viewer.frame : null;
+  svoWireframeGroup.matrixAutoUpdate = false;
+  if (F?.xhat && F?.yhat && F?.Lhat) {
+    const V = (a) => new T.Vector3(a[0], a[1], a[2]).normalize();
+    svoWireframeGroup.matrix.makeBasis(V(F.xhat), V(F.yhat), V(F.Lhat));
+  } else {
+    svoWireframeGroup.matrix.identity();
+  }
+  svoWireframeGroup.updateMatrixWorld(true);
 
   if (!adaptiveLodState.wireframeEnabled || !Array.isArray(adaptiveLodState.bricks) || adaptiveLodState.bricks.length === 0) {
     viewer.render?.();
@@ -6129,8 +6140,83 @@ function applyAdaptiveLod3D(msg) {
   adaptiveLodState.focusHotspot = msg.focusHotspot || null;
   rebuildSvoWireframe3D();
   if (typeof syncWebGpuSvoBricksHook === "function") {
-    void syncWebGpuSvoBricksHook();
+    return syncWebGpuSvoBricksHook();
   }
+  return undefined;
+}
+
+// Wave 88C: IGM-to-galaxy zoom over POST /api/volume/svo-zoom-plan. Local (server-backed) stage only: the
+// planner reads the server's loaded snapshot, which is what /api/local-viz draws here; hosted cubes are a
+// different dataset, so the planner never drives them.
+let svoZoomSeq = 0;
+let svoZoomAbort = null;
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+async function runSvoZoom3D(msg) {
+  const seq = ++svoZoomSeq;
+  svoZoomAbort?.abort();
+  const abort = (svoZoomAbort = new AbortController());
+  const status = (state, extra = {}) => postToParent({ type: "cgs:svo-zoom-status", state, ...extra });
+  if (!isLocalViz) return status("skipped", { reason: "hosted cubes are not the server snapshot" });
+  const v = viewer;
+  if (!v?.camera || !v?.controls) return status("skipped", { reason: "3D view not ready" });
+  const isCurrent = () => !cancelled && seq === svoZoomSeq && viewer === v;
+  const target = Array.isArray(msg?.targetKpc) ? msg.targetKpc : null;
+  let plan;
+  try {
+    const resp = await fetch("/api/volume/svo-zoom-plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(svoZoom.buildSvoZoomPlanRequest({ lod: adaptiveLodState, params: qs, targetKpc: target })),
+      signal: abort.signal,
+    });
+    plan = resp.ok ? await resp.json() : null;
+  } catch {
+    plan = null;
+  }
+  if (!isCurrent()) return;
+  const problem = svoZoom.zoomPlanProblem(plan);
+  if (problem) return status("skipped", { reason: problem });
+
+  const stageHalf = Number(v.halfExtent) || Number(app.halfKpc) || 200;
+  const tgt = svoZoom.loadedToScene(plan.target_kpc, v.frame);
+  const result = await svoZoom.runSvoZoomLadder({
+    plan,
+    isCurrent,
+    applyStep: async (step, i) => {
+      const cam = v.camera, ctl = v.controls;
+      const dir = cam.position.clone().sub(ctl.target);
+      if (dir.lengthSq() < 1e-12) dir.set(0, 0, 1);
+      dir.normalize();
+      ctl.target.set(tgt[0], tgt[1], tgt[2]);
+      if (cam.isOrthographicCamera) {
+        cam.zoom = Math.max(1e-3, (cam.top - cam.bottom) / 2 / step.zoom_scale_kpc);
+        cam.updateProjectionMatrix();
+      } else {
+        const d = svoZoom.cameraDistanceForScale(step.zoom_scale_kpc, cam.fov);
+        cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
+      }
+      ctl.update?.();
+      const bricks = svoZoom.stepToLodBricks(step);
+      // Keep the previous rung's bricks when a rung selects none, so the overlay never empties mid-zoom.
+      // Each rung waits for its WebGPU brick upload, so rungs never supersede each other unseen.
+      const upload = applyAdaptiveLod3D({
+        ...adaptiveLodState,
+        domainHalfSizeKpc: stageHalf,
+        bricks: bricks.length ? bricks : adaptiveLodState.bricks,
+        focusHotspot: svoZoom.stepFocus(plan, step, i),
+      });
+      try {
+        await upload;
+      } catch {
+        // brick streaming falls back to the dense path on its own
+      }
+      v.render?.();
+      status("step", { step: i + 1, total: plan.steps.length, zoomScaleKpc: step.zoom_scale_kpc, sampleTooSparse: Boolean(step.sample_too_sparse) });
+      await nextFrame();
+    },
+  });
+  if (!result.aborted) status("done", { total: plan.steps.length, targetSource: plan.target_source });
 }
 
 const adaptiveQualityState = {
@@ -9285,6 +9371,8 @@ function disposeStage() {
   } catch {
     // ignore Astro-3DGS disposal error during navigation
   }
+  svoZoomSeq++;
+  svoZoomAbort?.abort();
   try {
     disposeWebGpuHook?.();
   } catch {
@@ -9602,6 +9690,8 @@ window.addEventListener("message", (ev) => {
     applySubsetMask3D(msg);
   } else if (msg.type === "cgs:set-adaptive-lod") {
     applyAdaptiveLod3D(msg);
+  } else if (msg.type === "cgs:svo-zoom") {
+    void runSvoZoom3D(msg);
   } else if (msg.type === "cgs:set-adaptive-quality") {
     applyAdaptiveQuality3D(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
@@ -9731,6 +9821,15 @@ window.addEventListener("message", (ev) => {
       const isOn = orbBtn.getAttribute("aria-pressed") === "true";
       if (isOn !== msg.value) orbBtn.click();
     }
+  } else if (msg.type === "cgs:export-cube") {
+    let cube = null;
+    try {
+      cube = !viewer ? { error: "The 3D view is still loading" }
+        : typeof viewer.getExportCube === "function" ? viewer.getExportCube() : { error: "Not available for this scale" };
+    } catch (err) {
+      cube = { error: String(err?.message || err) };
+    }
+    postToParent({ type: "cgs:export-cube-result", requestId: msg.requestId ?? null, cube });
   } else if (msg.type === "cgs:capture-frame") {
     capture3dFrameToParent(msg.requestId ?? null);
   } else if (msg.type === "cgs:telemetry-subscribe") {

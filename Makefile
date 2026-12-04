@@ -18,7 +18,7 @@ help:
 	@echo "HaloSight — Makefile Targets"
 	@echo "  make setup    Install UI dependencies and build release workspace + UI bundle"
 	@echo "  make dev      Build UI if needed and start cgs-server on http://127.0.0.1:$(PORT)"
-	@echo "  make check    Full CI parity: cargo clippy (-D warnings), cargo test, ui build+test, invariants, pytest"
+	@echo "  make check    CI parity: workspace + src-tauri clippy/test, ui build+test, invariants, pytest, 3DGS gate"
 	@echo "  make test     Run Rust workspace tests and clippy lints"
 	@echo "  make qa       Run 68-step Playwright visual regression, a11y & SSD cache suite"
 	@echo "  make bench    Run release-mode cgs-cli physics & voxelization benchmarks"
@@ -38,8 +38,11 @@ check:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) test --workspace
 	cd ui && $(NPM) run build && $(NPM) test
+	$(CARGO) clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+	$(CARGO) test --manifest-path src-tauri/Cargo.toml
 	$(PYTHON) scripts/audit_ui_invariants.py
 	$(PYTHON) -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
+	$(PYTHON) scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
 test:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
