@@ -1187,7 +1187,7 @@ export class Viewport3D {
     iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
     iframe.title = 'HaloSight Unified 3D Renderer';
     iframe.referrerPolicy = 'same-origin';
-    iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
+    iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
     this.el.appendChild(iframe);

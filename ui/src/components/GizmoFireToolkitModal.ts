@@ -7,6 +7,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
   | 'm12f_bursty_z2'
@@ -1106,7 +1107,7 @@ export class GizmoFireToolkitModal {
     if (!el || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.external_bridge_ready) {
-      el.textContent = `Local bridge ready: gizmo_analysis ${s.gizmo_analysis_version ?? ''} and fire_studio ${s.fire_studio_version ?? ''}`.trim();
+      setDetectedOnlyBadge(el, `gizmo_analysis ${s.gizmo_analysis_version ?? ''}, fire_studio ${s.fire_studio_version ?? ''}`);
     } else {
       el.textContent = `Native Rust active (install local bridge: ${s.install_command})`;
     }

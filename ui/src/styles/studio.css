@@ -670,6 +670,21 @@ button {
   color: var(--text-muted);
 }
 
+/* Picker controls that do not apply in the current state (rules in lib/objectFilter.ts) */
+.rail-select.is-disabled,
+.rail-sort-select.is-disabled,
+.rail-saved-btn.is-disabled,
+.rail-activity-btn.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rail-saved-btn.is-disabled:hover,
+.rail-select.is-disabled:hover {
+  border-color: var(--border-hairline);
+  color: var(--text-secondary);
+}
+
 .rail-saved-btn {
   height: 30px;
   padding: 0 9px;

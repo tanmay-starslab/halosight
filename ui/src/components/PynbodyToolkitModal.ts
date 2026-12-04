@@ -12,6 +12,7 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -1175,7 +1176,7 @@ export class PynbodyToolkitModal {
     if (!badge || !this.bridgeStatus) return;
     if (this.bridgeStatus.external_bridge_ready) {
       badge.classList.add('bridge-ready');
-      badge.textContent = `Rust + pynbody ${this.bridgeStatus.pynbody_version ?? ''} / tangos ${this.bridgeStatus.tangos_version ?? ''}`.trim();
+      setDetectedOnlyBadge(badge, `pynbody ${this.bridgeStatus.pynbody_version ?? ''}, tangos ${this.bridgeStatus.tangos_version ?? ''}`);
     } else {
       badge.classList.remove('bridge-ready');
       badge.textContent = 'Rust Native Engine (Python export ready)';

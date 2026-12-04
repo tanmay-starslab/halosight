@@ -14,6 +14,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -885,8 +886,7 @@ export class GalfitToolkitModal {
         const parts: string[] = [];
         if (status.galfit_available) parts.push('GALFIT');
         if (status.statmorph_available) parts.push('statmorph');
-        pill.textContent = `Dual-Engine (${parts.join(' + ')})`;
-        pill.dataset.tooltip = status.install_hint;
+        setDetectedOnlyBadge(pill, parts.join(', '));
       } else {
         pill.textContent = 'Native Rust';
         pill.dataset.tooltip = status.install_hint;
