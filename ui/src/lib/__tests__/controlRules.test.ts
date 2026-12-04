@@ -161,6 +161,8 @@ describe('controlRules: Explorer blocks Research shortcuts', () => {
     ['Alt+1 (layout)', chord('1', { altKey: true, code: 'Digit1' })],
     ['Alt+S (swap, mac key)', chord('ß', { altKey: true, code: 'KeyS' })],
     ['Alt+ArrowLeft', chord('ArrowLeft', { altKey: true })],
+    ['Alt+2 by key only', chord('2', { altKey: true })],
+    ['Alt+S by key only', chord('s', { altKey: true })],
     ['A (Ask)', chord('a')],
     ['E (export)', chord('e')],
     ['B', chord('b')],
@@ -200,6 +202,10 @@ describe('controlRules: Explorer blocks Research shortcuts', () => {
   for (const [name, c] of allowed) {
     it(`allows ${name}`, () => assert.equal(isResearchOnlyShortcut(c), false));
   }
+
+  it('blocked Alt chords are prevented so Alt+Left does not navigate the browser back', () => {
+    assert.match(readUi('main.ts'), /isResearchOnlyShortcut\(e\)\) \{[\s\S]{0,200}if \(e\.metaKey \|\| e\.ctrlKey \|\| e\.altKey\) e\.preventDefault\(\);/);
+  });
 
   it('the guard runs before every Ctrl/Cmd branch in handleGlobalShortcut', () => {
     const main = readUi('main.ts');

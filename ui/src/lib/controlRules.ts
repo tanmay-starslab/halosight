@@ -7,6 +7,7 @@
  */
 import type { ScaleId } from '../types';
 import type { WorkspaceId } from '../state/workspaceRouter';
+import { scaleHasMass } from './objectFilter';
 
 export interface ControlState {
   disabled: boolean;
@@ -171,10 +172,11 @@ export function terminalPresetState(enabled: boolean, running: boolean): Control
 // Scale and workspace context
 // ---------------------------------------------------------------------------
 
-/** Only CGM and ICM objects have a host halo (and so an R200c); IGM and ISM boxes do not. */
-export function scaleHasHostHalo(scale: ScaleId): boolean {
-  return scale === 'CGM' || scale === 'ICM';
-}
+/**
+ * Only CGM and ICM objects have a host halo (and so an R200c); IGM and ISM boxes do not.
+ * Same rule as the picker's mass filter, so it is one function.
+ */
+export const scaleHasHostHalo: (scale: ScaleId) => boolean = scaleHasMass;
 
 export function noHostHaloReason(scale: ScaleId): string {
   return `No host halo in ${scale} boxes`;
@@ -225,11 +227,14 @@ export function isResearchOnlyShortcut(e: KeyChord): boolean {
   if (e.altKey && !mod) {
     if (e.shiftKey) return /^Digit[1-4]$/.test(e.code);
     if (k === 'b' || e.code === 'KeyB') return false;
+    // match by key or code, as handleGlobalShortcut does
     return (
       e.key === 'ArrowLeft' ||
       e.key === 'ArrowRight' ||
       /^Digit[0-3]$/.test(e.code) ||
-      e.code === 'KeyS'
+      /^[0-3]$/.test(e.key) ||
+      e.code === 'KeyS' ||
+      k === 's'
     );
   }
   if (mod || e.altKey) return false;

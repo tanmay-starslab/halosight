@@ -4171,3 +4171,10 @@ input[type='range']::-webkit-slider-thumb:hover {
   display: inline;
   margin: 0 0 0 6px;
 }
+
+.settings-row-off-reason {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}

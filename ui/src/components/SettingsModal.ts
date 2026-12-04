@@ -3453,6 +3453,19 @@ export class SettingsModal {
         ctrls.length > 0 &&
         Array.from(ctrls).every((c) => c.getAttribute('aria-disabled') === 'true');
       row.classList.toggle('is-dependent-off', allOff);
+      // Inline reason: a data-tooltip cannot show when the row is off because tooltips are off.
+      const title = row.querySelector<HTMLElement>('.settings-row-title');
+      let note = row.querySelector<HTMLElement>('.settings-row-off-reason');
+      if (allOff && title) {
+        if (!note) {
+          note = document.createElement('span');
+          note.className = 'settings-row-off-reason';
+          title.appendChild(note);
+        }
+        note.textContent = (ctrls[0] as HTMLElement).dataset.tooltip ?? '';
+      } else {
+        note?.remove();
+      }
     });
   }
 

@@ -6344,7 +6344,8 @@ function bootstrap(): void {
 
     // Explorer is a closed set: bound Research shortcuts do nothing there (controlRules.ts).
     if (store.get().uiMode === 'explorer' && isResearchOnlyShortcut(e)) {
-      if (e.metaKey || e.ctrlKey) e.preventDefault();
+      // Ctrl/Cmd and Alt chords were always prevented (browser Save, Open, history Back).
+      if (e.metaKey || e.ctrlKey || e.altKey) e.preventDefault();
       return;
     }
 
