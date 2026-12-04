@@ -1723,13 +1723,86 @@ fn find_cli_on_path(binary: &str, path_os: Option<&std::ffi::OsStr>) -> bool {
     false
 }
 
+/// Well-known per-user and package-manager CLI install directories.
+///
+/// Desktop apps launched from Finder, the Dock, or a Start-menu shortcut
+/// inherit a minimal `PATH` (on macOS `/usr/bin:/bin:/usr/sbin:/sbin`), so
+/// CLIs installed through Homebrew, npm, pipx, cargo, or vendor installers are
+/// invisible to a plain `PATH` scan even though they work in a terminal.
+/// These directories are probed as a fallback with the same pure filesystem
+/// check (no subprocess, no shell).
+fn fallback_cli_dirs(
+    home: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+    app_data: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    }
+    if let Some(home) = home {
+        for rel in [
+            ".local/bin",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".cargo/bin",
+            ".claude/local",
+            "bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
+    }
+    if let Some(lad) = local_app_data {
+        dirs.push(lad.join("Programs").join("Ollama"));
+        dirs.push(lad.join("Microsoft").join("WindowsApps"));
+    }
+    if let Some(ad) = app_data {
+        dirs.push(ad.join("npm"));
+    }
+    dirs
+}
+
+/// Build the CLI search path: inherited `PATH` first, then fallback dirs.
+fn cli_search_path(
+    path_env: Option<&std::ffi::OsStr>,
+    fallback: &[std::path::PathBuf],
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<std::path::PathBuf> = path_env
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    for d in fallback {
+        if !dirs.iter().any(|existing| existing == d) {
+            dirs.push(d.clone());
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn detect_local_clis_blocking() -> Vec<DetectedLocalCli> {
-    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let app_data = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    let fallback = fallback_cli_dirs(
+        home.as_deref(),
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+    );
+    let search = cli_search_path(std::env::var_os("PATH").as_deref(), &fallback);
     ALLOWED_LOCAL_CLIS
         .iter()
         .map(|&id| DetectedLocalCli {
             id: id.to_string(),
-            available: find_cli_on_path(id, path_env.as_deref()),
+            available: find_cli_on_path(id, search.as_deref()),
         })
         .collect()
 }
@@ -8052,6 +8125,63 @@ mod tests {
         assert_eq!(ok_json["status"], "connected");
         assert_eq!(ok_json["http_status"], 200);
         mock_server.abort();
+    }
+
+    #[test]
+    fn fallback_cli_dirs_cover_user_install_locations() {
+        let home = std::path::Path::new("/Users/astro");
+        let dirs = fallback_cli_dirs(Some(home), None, None);
+        assert!(dirs.contains(&home.join(".local/bin")));
+        assert!(dirs.contains(&home.join(".npm-global/bin")));
+        assert!(dirs.contains(&home.join(".claude/local")));
+        #[cfg(unix)]
+        {
+            assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+            assert!(dirs.contains(&std::path::PathBuf::from("/usr/local/bin")));
+        }
+        let lad = std::path::Path::new("C:/Users/a/AppData/Local");
+        let ad = std::path::Path::new("C:/Users/a/AppData/Roaming");
+        let win = fallback_cli_dirs(None, Some(lad), Some(ad));
+        assert!(win.contains(&ad.join("npm")));
+        assert!(win.contains(&lad.join("Programs").join("Ollama")));
+    }
+
+    #[test]
+    fn cli_search_finds_binary_outside_minimal_desktop_path() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-cli-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let user_bin = root.join(".local").join("bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        let bin = user_bin.join("codex");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Minimal PATH as inherited by a Finder-launched macOS app.
+        let first = if cfg!(windows) { "C:\\Windows\\System32" } else { "/usr/bin" };
+        let minimal = std::ffi::OsString::from(if cfg!(windows) {
+            "C:\\Windows\\System32"
+        } else {
+            "/usr/bin:/bin:/usr/sbin:/sbin"
+        });
+        assert!(!find_cli_on_path("codex", Some(minimal.as_os_str())));
+        let fallback = fallback_cli_dirs(Some(&root), None, None);
+        let search = cli_search_path(Some(minimal.as_os_str()), &fallback).unwrap();
+        assert!(find_cli_on_path("codex", Some(search.as_os_str())));
+        // Inherited PATH entries keep precedence and are not duplicated.
+        let parts: Vec<_> = std::env::split_paths(&search).collect();
+        assert_eq!(parts[0], std::path::PathBuf::from(first));
+        let dup = cli_search_path(Some(search.as_os_str()), &fallback).unwrap();
+        assert_eq!(std::env::split_paths(&dup).count(), parts.len());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
