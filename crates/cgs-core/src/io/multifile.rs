@@ -1396,38 +1396,14 @@ pub fn load_hdf5_subvolume(
     })?;
 
     let python = resolve_python_executable();
-    let mut cmd = Command::new(&python);
-    cmd.arg(&bridge_script).arg(path).arg("--emit-stats");
-
-    if let Some([cx, cy, cz]) = clean.center_kpc {
-        cmd.arg("--center").arg(format!("{cx},{cy},{cz}"));
-    }
-    if let Some(r) = clean.radius_kpc {
-        cmd.arg("--radius").arg(format!("{r}"));
-    }
-    if let Some(cap) = clean.max_cells {
-        cmd.arg("--max-cells").arg(cap.to_string());
-    }
-    if let Some(plan) = &cull_plan {
-        if !plan.selected_shards.is_empty() && plan.selected_shards.len() < shards_total {
-            let list = plan
-                .selected_shards
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            cmd.arg("--shards").arg(list);
-        }
-        if !plan.matching_bricks.is_empty() {
-            let ranges = plan
-                .matching_bricks
-                .iter()
-                .map(|b| format!("{}:{}:{}", b.shard_idx, b.cell_offset, b.cell_count))
-                .collect::<Vec<_>>()
-                .join(",");
-            cmd.arg("--brick-ranges").arg(ranges);
-        }
-    }
+    let mut cmd = subvolume_bridge_command(
+        &python,
+        &bridge_script,
+        path,
+        &clean,
+        cull_plan.as_ref(),
+        shards_total,
+    );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = cmd.output().map_err(|e| {
@@ -1525,11 +1501,81 @@ pub fn load_multifile_subvolume(
     }
 }
 
+/// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
+/// so a path starting with `-` can never be parsed as a bridge option (#844).
+fn subvolume_bridge_command(
+    python: &str,
+    bridge_script: &Path,
+    path: &Path,
+    clean: &SubvolumeFilter,
+    cull_plan: Option<&BrickCullPlan>,
+    shards_total: usize,
+) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.arg(bridge_script).arg("--emit-stats");
+
+    if let Some([cx, cy, cz]) = clean.center_kpc {
+        cmd.arg("--center").arg(format!("{cx},{cy},{cz}"));
+    }
+    if let Some(r) = clean.radius_kpc {
+        cmd.arg("--radius").arg(format!("{r}"));
+    }
+    if let Some(cap) = clean.max_cells {
+        cmd.arg("--max-cells").arg(cap.to_string());
+    }
+    if let Some(plan) = cull_plan {
+        if !plan.selected_shards.is_empty() && plan.selected_shards.len() < shards_total {
+            let list = plan
+                .selected_shards
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg("--shards").arg(list);
+        }
+        if !plan.matching_bricks.is_empty() {
+            let ranges = plan
+                .matching_bricks
+                .iter()
+                .map(|b| format!("{}:{}:{}", b.shard_idx, b.cell_offset, b.cell_count))
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg("--brick-ranges").arg(ranges);
+        }
+    }
+    cmd.arg("--").arg(path);
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn subvolume_bridge_command_puts_path_after_double_dash() {
+        let filter = SubvolumeFilter {
+            center_kpc: Some([1.0, 2.0, 3.0]),
+            radius_kpc: Some(50.0),
+            max_cells: Some(1000),
+        };
+        let cmd = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("--inspect"),
+            &filter,
+            None,
+            1,
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "bridge.py");
+        assert_eq!(&args[args.len() - 2..], ["--", "--inspect"]);
+        assert_eq!(args.iter().filter(|a| *a == "--inspect").count(), 1);
+    }
 
     #[test]
     fn eeos_clamp_skips_grid_codes() {
