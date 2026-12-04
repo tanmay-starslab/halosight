@@ -1,6 +1,7 @@
 import type { ExperienceMode, ScaleId, ThemeMode } from '../types';
 import { applyClientCacheQuota } from '../api/coreClient';
 import { setObservatoryPreset } from '../lib/observatories';
+import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
 import { uisfx } from '../utils/uisfx';
 import {
   EXPERIENCE_MODE_STORAGE_KEY,
@@ -1915,6 +1916,8 @@ export class SettingsStore {
   reset(): void {
     const defaults = getDefaultSettings();
     this.applyInternalPatch(defaults);
+    // Reset also drops the per-browser Show/Hide Explanations override.
+    writeShowExplanationsPreference(null);
   }
 
   dispose(): void {

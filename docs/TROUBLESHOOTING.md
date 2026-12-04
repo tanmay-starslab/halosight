@@ -22,7 +22,7 @@ xattr -cr "/Applications/HaloSight.app"
    ```bash
    python3 -c "import numpy, h5py; print(h5py.__version__)"
    ```
-2. Install missing packages (`pip install numpy h5py` or activate your conda environment).
+2. Install missing packages (`pip install numpy h5py scipy`) or activate your conda environment. SciPy is needed for snapshots with more than 10,000 stars and no `StellarHsml` dataset.
 3. If using a specific conda/venv interpreter, point `PATH` to that environment before launching `cgs-server`.
 
 ---
