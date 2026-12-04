@@ -5998,7 +5998,8 @@ export class SpectraPane {
    */
   private adoptHostedAsSelection(hosted: HostedSightlineMeta, castObjectId: string): void {
     const st = store.get();
-    if (st.activeObject.id !== castObjectId || store.isCustomRayActive()) return;
+    // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
+    if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
     if (store.getSelectedSightlineId() === hosted.sid) return;
     store.selectSightline(
       hosted.sid,

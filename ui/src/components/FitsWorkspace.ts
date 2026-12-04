@@ -2219,7 +2219,12 @@ export class FitsWorkspace {
   private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
     const sid = store.getSelectedSightlineId();
     if (!sid && store.isCustomRayActive()) return null;
-    const key = sid ?? '';
+    const r = store.get().ray;
+    const key =
+      sid ??
+      (store.shouldMatchNearestSightline()
+        ? `~${r.impactB.toFixed(4)}|${Math.round(r.azimuthDeg)}|${Math.round(r.inclinationDeg)}`
+        : '');
     const cur = this.hostedRayEntry;
     if (cur && cur.objId === obj.id && cur.sid === key) return cur.entry;
     const pending = { objId: obj.id, sid: key, entry: null as HostedSightlineEntry | null };
@@ -2236,6 +2241,12 @@ export class FitsWorkspace {
         if (st.activeObject.id !== obj.id || store.getSelectedSightlineId()) return;
         const picked = selectHostedSightlineEntry(cat, obj, st.ray, null, store.shouldMatchNearestSightline());
         if (!picked) return;
+        if (store.shouldMatchNearestSightline()) {
+          // Nearest-match mode: draw Spectra's pick for this geometry without pinning a sid (that would end the mode).
+          pending.entry = picked.entry;
+          if (this.active) this.redrawCanvas();
+          return;
+        }
         const e = picked.entry;
         // The store change notifies 'ray', which redraws and resolves this sid.
         store.selectSightline(

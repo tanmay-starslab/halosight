@@ -199,6 +199,22 @@ describe('one sightline for 2D Maps and Spectra', () => {
     assert.match(adopt, /isCustomRayActive\(\)/);
     assert.match(adopt, /store\.selectSightline\(\s*hosted\.sid,/);
   });
+
+  it('nearest-match mode is never ended by pinning a sid; 2D derives the same pick from the ray', async () => {
+    const { store } = await import('../../state/store');
+    // Why: an explicit sid selection ends nearest mode, after which geometry-only ray updates
+    // (request_sightline, beam presets, keyframes) no longer move the hosted ray.
+    store.selectSightline(null, { impactB: 0.2 }, { matchNearest: true });
+    assert.equal(store.shouldMatchNearestSightline(), true);
+    store.selectSightline('rand_b031_a334_s175141482', { impactB: 0.2 });
+    assert.equal(store.shouldMatchNearestSightline(), false);
+    store.selectSightline(null, {});
+    const adopt = method(src('src/components/SpectraPane.ts'), 'adoptHostedAsSelection');
+    assert.match(adopt, /store\.shouldMatchNearestSightline\(\)\) return;/);
+    const resolve = method(src('src/components/FitsWorkspace.ts'), 'resolveHostedRayEntry');
+    assert.match(resolve, /if \(store\.shouldMatchNearestSightline\(\)\) \{[\s\S]{0,200}pending\.entry = picked\.entry;[\s\S]{0,80}return;/);
+    assert.match(resolve, /r\.impactB\.toFixed\(4\)/);
+  });
 });
 
 describe('2D Maps never shows the server demo snapshot as a catalog object', () => {
