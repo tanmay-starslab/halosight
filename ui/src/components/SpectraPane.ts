@@ -565,6 +565,7 @@ const STACK_ION_ORDER: ReadonlyArray<string> = [
   'SiIII_1206',
   'CIII_977',
   'SiIV_1394',
+  'SiIV_1403',
   'CIV_1548',
   'NV_1239',
   'OVI_1032',

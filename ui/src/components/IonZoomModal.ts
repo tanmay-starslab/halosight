@@ -254,6 +254,7 @@ const PREFERRED_METAL_PARTNERS: ReadonlyArray<string> = [
   'OVI_1032',
   'MgII_2796',
   'SiIV_1394',
+  'SiIV_1403',
   'SiIII_1206',
   'CIII_977',
   'CII_1335',
@@ -1770,28 +1771,9 @@ function ensureZoomStyles(): void {
 }
 
 function getAtomicParams(spec: IonSpectrum): AtomicParams {
-  const exact = IONS_16.find((ion) => ion.id === spec.ionId);
-  if (exact) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : exact.wavelengthA,
-      fOsc: exact.fOsc,
-      gammaS: exact.gamma,
-    };
-  }
-  const ionKey = spec.label.split(/\s+/)[0] || spec.ionId.split('_')[0];
-  const byIon = IONS_16.find((ion) => ion.ion.toLowerCase() === ionKey.toLowerCase());
-  if (byIon) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : byIon.wavelengthA,
-      fOsc: byIon.fOsc,
-      gammaS: byIon.gamma,
-    };
-  }
-  return {
-    lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : 1215.67,
-    fOsc: 0.25,
-    gammaS: 3e8,
-  };
+  // Resolve by id and rest wavelength so a hosted 1403 line never picks up the 1394 f and gamma.
+  const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+  return { lam0A: atom.lambda0A, fOsc: atom.fOsc, gammaS: atom.gammaS };
 }
 
 const cachedZoomPalette = createCachedThemePalette<ZoomPalette>((isLight, colorblindSafe) => {
