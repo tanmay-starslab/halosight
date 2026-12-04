@@ -48,6 +48,8 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.match(modalSrc, /exportTab === 'csv'\) return this\.lastResult\.csv_table/);
     assert.match(modalSrc, /voigtfit_components\.csv/);
     assert.ok(!modalSrc.includes('Rust + Python VoigtFit'), 'badge must not claim the fit ran in Python');
+    // The results column is a flex column; without flex-shrink: 0 the table collapsed to 2px.
+    assert.match(modalSrc, /\.vf-tk-table-wrap \{[^}]*flex-shrink: 0;/);
   });
 
   it('formats finite and non-finite KPI values safely', () => {

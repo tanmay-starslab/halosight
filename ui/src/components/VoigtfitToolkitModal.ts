@@ -615,6 +615,8 @@ function ensureStyles(): void {
   display: block;
 }
 .vf-tk-table-wrap {
+  /* A shrinkable flex child with overflow collapses to its border (2px) in the results column. */
+  flex-shrink: 0;
   overflow-x: auto;
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   border-radius: 10px;
