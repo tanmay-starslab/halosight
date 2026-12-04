@@ -116,7 +116,7 @@ impl FlatLcdmCosmology {
             && omega_m <= 1.0
             && omega_l.is_finite()
             && omega_l >= 0.0;
-        (physical && (omega_m + omega_l - 1.0).abs() <= 1.0e-3).then(|| Self {
+        (physical && (omega_m + omega_l - 1.0).abs() <= 1.0e-3).then_some(Self {
             h0_kms_mpc: 100.0 * hubble_h,
             omega_m,
             omega_l: 1.0 - omega_m,
