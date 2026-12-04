@@ -278,7 +278,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-lod-bar{width:38px;height:3px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;flex-shrink:0}
 .v3d-lod-bar>i{display:block;height:100%;width:12%;background:#d9a441;border-radius:99px;transition:width 180ms ease}
 .v3d-lod-hud[data-settled="true"] .v3d-lod-bar{display:none}
-.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:min(560px,calc(100% - 360px))}
+.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,min(560px,calc(100% - 360px)))}
 .v3d-thumb .v3d-lod-hud,.v3d.v3d-suppress-lod-hud .v3d-lod-hud{display:none!important}
 .v3d-tr{position:absolute;right:10px;top:10px;display:none;gap:6px;z-index:3}
 .v3d-tr button{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,0) 70%),var(--s-mat);color:var(--s-ink);border:1px solid var(--s-edge);border-radius:var(--r-s,10px);font-size:12.5px;padding:4px 10px;cursor:pointer;
@@ -479,10 +479,10 @@ body.v3d-noscroll{overflow:hidden}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
    stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
 .v3d{container-type:inline-size}
-@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:calc(100% - 200px)}
+@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,calc(100% - 200px))}
   .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
 @container (max-width:479px){.v3d .v3d-leg{width:min(220px,calc(100% - 150px))}}   /* phones: the colour key stops 12 px short of the ID badge */
-@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:calc(100% - 200px)}.v3d-leg{width:min(220px,62%)}
+@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,calc(100% - 200px))}.v3d-leg{width:min(220px,62%)}
   /* tune3: the scale bar moves to the top-left corner on narrow screens, so it never shares a row with the colour bar */
   .v3d-scale{left:12px;top:12px;bottom:auto;transform:none}
   /* fix-ui V9: in fullscreen with the settings panel open, the panel is opaque and the colour bar under it is hidden */
@@ -1234,6 +1234,13 @@ void main() {
     }
     try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
   }
+  /* no level to report (a failed first load): hide the HUD here and in the host, which also clears the embedded app's
+     "loading" state that hides the stage message */
+  function hideLodHud() {
+    if (lodHudEl) lodHudEl.hidden = true;
+    lodHudState = {stage: "idle", label: "", detail: "", tooltip: "", progress: 1, settled: true, field: species};
+    try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
+  }
   function seedInstantPrior(k, L) {
     if (!manifest || !k || isVel(k) || mode === "emission") return false;
     const gKey = keyOf("gas", k, L);
@@ -1789,12 +1796,16 @@ void main() {
         if (tok !== loadTok || x?.cancelled) return false;
         progMsg = null; viewer.loadError = {key: k, message: x.message};
         /* the placeholder is never left on screen as if it were this field: unbind it, go back to the field shown before */
-        { const realOf = sp => !!sp && GAS_L.some(L => hasRealTex(isVel(sp) ? keyOf("vel", "", L) : keyOf("gas", sp, L)));
-          dropPriors(); if (species && !realOf(species)) species = realOf(prevSpecies) ? prevSpecies : null;
-          if (lodHudEl && lodHudState?.stage === LOD_STAGE_INSTANT_PRIOR) { lodHudEl.hidden = true; lodHudState = null; }
-          bindAll(); syncTfInputs(); applyTf(); }   // range, colour map and legend follow the field shown again
+        const fakeShown = !!species && GAS_L.some(L => TEX.get(keyOf("gas", species, L))?.prior);
+        dropPriors();
+        if (fakeShown) {
+          const realOf = sp => !!sp && GAS_L.some(L => hasRealTex(isVel(sp) ? keyOf("vel", "", L) : keyOf("gas", sp, L)));
+          species = realOf(prevSpecies) ? prevSpecies : null;
+          if (lodHudState?.stage === LOD_STAGE_INSTANT_PRIOR) hideLodHud();
+          bindAll(); syncTfInputs(); applyTf();   // range, colour map and legend follow the field shown again
+        }
         wanted = species; markSpecies(species || null);
-        if (species) ensure().catch(() => {});   // re-plan the field still shown, so the HUD reports its levels, not the failed ones
+        if (fakeShown && species) ensure().catch(() => {});   // re-plan the field still shown, so the HUD reports its levels, not the failed ones
         if (x instanceof HostError) hostMessage(x);
         else say(`Could not load ${lab(k)}: ${String(x.message).replace(/\.?$/, ".")}` + (species ? ` Still showing ${lab(species)}.` : ""), true);
         return false;

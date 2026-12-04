@@ -273,8 +273,11 @@ describe('progressive LOD: viewer3d wiring', () => {
     assert.ok((src.match(/dropPriors\(\)/g) || []).length >= 2);
     assert.ok(!src.includes('Showing coarse preview'));
     // on failure the field shown before comes back with its own range, colour map, legend and level plan
-    assert.ok(src.includes('bindAll(); syncTfInputs(); applyTf(); }'));
-    assert.ok(src.includes('if (species) ensure().catch(() => {});'));
+    assert.ok(src.includes('bindAll(); syncTfInputs(); applyTf();'));
+    // only a placeholder-backed field is reverted; a failure while a real field is shown leaves it alone
+    assert.ok(src.includes('if (fakeShown) {'));
+    assert.ok(src.includes('if (fakeShown && species) ensure().catch(() => {});'));
+    assert.ok(src.includes('function hideLodHud()'));
   });
 
   test('the queue and HUD state come from the tested helpers', () => {

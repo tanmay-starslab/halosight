@@ -2540,12 +2540,16 @@ export class Viewport3D {
     settled: boolean;
   }): void {
     if (this.destroyed) return;
+    if (info.stage === 'idle') {
+      // the viewer has no level to report (a failed first load): no HUD
+      if (this.lodHudEl) this.lodHudEl.hidden = true;
+      return;
+    }
     ensureLodHudStyles();
     if (!this.lodHudEl) {
       const hud = document.createElement('div');
       hud.className = 'cgs-lod-hud';
-      hud.setAttribute('role', 'status');
-      hud.setAttribute('aria-live', 'polite');
+      // not a live region: it is rewritten several times a second; the iframe announces stage changes once
       hud.setAttribute('data-tooltip', info.tooltip);
 
       const dot = document.createElement('span');
