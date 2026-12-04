@@ -169,7 +169,7 @@ export const LINE_LIST_PRESETS: ReadonlyArray<LineListPreset> = [
       { id: 'MgXI_9.17', label: 'Mg XI Heα 9.169', shortLabel: 'Mg XI 9.17', species: 'Mg XI', lambda0A: 9.1688, fOsc: 0.742, kind: 'xray', priority: 2 },
       { id: 'NeX_12.13', label: 'Ne X Lyα 12.134', shortLabel: 'Ne X 12.13', species: 'Ne X', lambda0A: 12.1339, fOsc: 0.416, kind: 'xray', priority: 1 },
       { id: 'NeIX_13.45', label: 'Ne IX Heα 13.447', shortLabel: 'Ne IX 13.45', species: 'Ne IX', lambda0A: 13.4473, fOsc: 0.724, kind: 'xray', priority: 1 },
-      { id: 'FeXVII_15.01', label: 'Fe XVII 15.014', shortLabel: 'Fe XVII 15.01', species: 'Fe XVII', lambda0A: 15.0140, fOsc: 2.490, kind: 'xray', priority: 1 },
+      { id: 'FeXVII_15.01', label: 'Fe XVII 15.014', shortLabel: 'Fe XVII 15.01', species: 'Fe XVII', lambda0A: 15.0140, fOsc: 2.31, kind: 'xray', priority: 1 },
       { id: 'FeXVII_15.26', label: 'Fe XVII 15.261', shortLabel: 'Fe XVII 15.26', species: 'Fe XVII', lambda0A: 15.2610, fOsc: 0.614, kind: 'xray', priority: 2 },
       { id: 'FeXVII_16.78', label: 'Fe XVII 16.780', shortLabel: 'Fe XVII 16.78', species: 'Fe XVII', lambda0A: 16.7800, fOsc: 0.104, kind: 'xray', priority: 2 },
       { id: 'FeXVII_17.05', label: 'Fe XVII 17.051', shortLabel: 'Fe XVII 17.05', species: 'Fe XVII', lambda0A: 17.0510, fOsc: 0.126, kind: 'xray', priority: 2 },

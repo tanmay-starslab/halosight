@@ -38,8 +38,8 @@ describe('Wave 50E Remaining Non-Toolkit Science Modals — Security, Correctnes
     assert.ok(Math.abs(hi.gamma - 6.265e8) < 1e3);
 
     const fe = resolveIonAtomicConstants('FeXVII_15.01', 15.014);
-    assert.ok(Math.abs(fe.fOsc - 2.49) < 1e-6);
-    assert.ok(Math.abs(fe.gamma - 2.7e13) < 1e9);
+    assert.ok(Math.abs(fe.fOsc - 2.31) < 1e-6);
+    assert.ok(Math.abs(fe.gamma - 2.28e13) < 1e9);
 
     // Fallback by nearest wavelengthA when ionId is unknown
     const byWave = resolveIonAtomicConstants('CUSTOM_MGII', 2796.35);
