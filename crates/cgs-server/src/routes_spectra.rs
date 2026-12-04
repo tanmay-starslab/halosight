@@ -1739,6 +1739,12 @@ pub struct CompoundRayCastApiResponse {
     pub sample_redshifts: Vec<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spectra: Option<Vec<IonSpectrumWithKinematics>>,
+    /// Same capsule as `/api/ray/cast`, with CLOUDY LUT clamping judged at each sample's `z(s)`.
+    pub provenance: ProvenanceCapsule,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    /// Cosmology used for `z(s)`, `delta_x` and the Hubble flow.
+    pub cosmology: cgs_core::cosmology::FlatLcdmCosmology,
     pub elapsed_ms: f64,
 }
 
@@ -1809,7 +1815,11 @@ pub(crate) async fn compound_ray_cast_handler(
     }
     let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
     let effective_length_kpc =
-        cgs_core::raycast::effective_compound_ray_length_kpc(z0, req.total_length_kpc);
+        cgs_core::raycast::effective_compound_ray_length_kpc(
+            loaded.snapshot.meta.cosmology_or_planck18(),
+            z0,
+            req.total_length_kpc,
+        );
     let effective_wraps = effective_length_kpc / periodic_box_kpc;
     let periodic = loaded.snapshot.meta.periodic;
     if periodic && effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
@@ -1879,6 +1889,20 @@ pub(crate) async fn compound_ray_cast_handler(
         } else {
             None
         };
+        let diag = {
+            let spec_refs: Vec<&IonSpectrum> =
+                spectra.iter().flatten().map(|s| &s.spectrum).collect();
+            let kin_refs: Vec<&SpectrumKinematics> =
+                spectra.iter().flatten().map(|s| &s.kinematics).collect();
+            cgs_core::diagnostics::flag_compound_ray_anomalies(
+                &loaded.snapshot,
+                &compound.ray.samples,
+                &compound.sample_redshifts,
+                &spec_refs,
+                Some(&kin_refs),
+                compound.z_start,
+            )
+        };
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         counters.set_last_raycast_ms(compound.elapsed_ms);
@@ -1918,6 +1942,9 @@ pub(crate) async fn compound_ray_cast_handler(
             samples,
             sample_redshifts,
             spectra,
+            provenance: diag.provenance,
+            anomalies: diag.anomalies,
+            cosmology: compound.cosmology,
             elapsed_ms,
         })
     })
@@ -2310,8 +2337,19 @@ fn default_ray_samples() -> usize {
     256
 }
 
+/// Default sightline length [kpc]: the per-scale preset (`2 R_vir` for CGM/ICM, one box crossing
+/// for ISM/IGM, clamped to the box) when the scale is known and gives a positive length, otherwise
+/// the historical `1.1 x box`.
+fn default_ray_length_kpc(scale: &str, rvir_kpc: f64, box_size_kpc: f64) -> f64 {
+    cgs_core::ScaleLinePreset::from_name(scale)
+        .map(|p| p.sightline_length_kpc(rvir_kpc, box_size_kpc))
+        .filter(|l| *l > 0.0)
+        .unwrap_or_else(|| box_size_kpc.max(2e-3) * 1.1)
+}
+
 fn build_ray_from_angles(
     box_size_kpc: f64,
+    length_kpc: f64,
     impact_b_frac: f64,
     azimuth_deg: f64,
     inclination_deg: f64,
@@ -2338,7 +2376,7 @@ fn build_ray_from_angles(
 
     let half_box = (box_size_kpc * 0.5).max(1e-3);
     let b_kpc = impact_b_frac.clamp(0.0, 1.5) * half_box * 0.85;
-    let half_len = half_box * 1.1;
+    let half_len = 0.5 * length_kpc;
 
     RaySpec {
         origin_kpc: [
@@ -2461,6 +2499,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let ray = req.ray.unwrap_or_else(|| {
         build_ray_from_angles(
             box_size_kpc,
+            default_ray_length_kpc(&scale_label, loaded.snapshot.meta.rvir_kpc, box_size_kpc),
             req.impact_b,
             req.azimuth_deg,
             req.inclination_deg,
@@ -2741,5 +2780,35 @@ mod wave72e_contract_tests {
                 "expected 400 BAD_REQUEST for POST /api/spectrum body={body}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod default_ray_length_tests {
+    use super::{build_ray_from_angles, default_ray_length_kpc};
+
+    #[test]
+    fn default_ray_length_follows_scale_preset() {
+        // CGM / ICM: 2 R_vir, clamped to the box.
+        assert_eq!(default_ray_length_kpc("CGM", 250.0, 1000.0), 500.0);
+        assert_eq!(default_ray_length_kpc("ICM", 1877.1, 8000.0), 3754.2);
+        assert_eq!(default_ray_length_kpc("cgm", 800.0, 1000.0), 1000.0);
+        // ISM / IGM: one box crossing.
+        assert_eq!(default_ray_length_kpc("IGM", 250.0, 35000.0), 35000.0);
+        assert_eq!(default_ray_length_kpc("ISM", 0.025, 0.05), 0.05);
+        // CGM without a halo radius falls back to one box crossing.
+        assert_eq!(default_ray_length_kpc("CGM", 0.0, 1000.0), 1000.0);
+        // Unknown scale keeps the historical 1.1 x box.
+        assert!((default_ray_length_kpc("Atlas", 250.0, 1000.0) - 1100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn angle_ray_is_centred_on_closest_approach_with_requested_length() {
+        let ray = build_ray_from_angles(1000.0, 500.0, 0.0, 25.0, 60.0, 256);
+        assert_eq!(ray.length_kpc, 500.0);
+        let mid: Vec<f64> = (0..3)
+            .map(|i| ray.origin_kpc[i] + 0.5 * ray.length_kpc * ray.direction[i])
+            .collect();
+        assert!(mid.iter().all(|m| m.abs() < 1e-9), "{mid:?}");
     }
 }

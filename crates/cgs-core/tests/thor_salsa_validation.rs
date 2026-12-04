@@ -158,6 +158,7 @@ fn build_cartesian_slab_snapshot(
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc,
         y_kpc,
@@ -928,9 +929,9 @@ fn test_multiregime_demo_snapshots_end_to_end_raycast_and_spectra() {
         }
 
         // Verify Planck 2018 cosmological absorption path length dX(0 -> 1) > 1.0 and additive
-        let dx_01 = absorption_path_length_dx(0.0, 1.0);
-        let dx_005 = absorption_path_length_dx(0.0, 0.5);
-        let dx_051 = absorption_path_length_dx(0.5, 1.0);
+        let dx_01 = absorption_path_length_dx(cgs_core::cosmology::FlatLcdmCosmology::PLANCK18, 0.0, 1.0);
+        let dx_005 = absorption_path_length_dx(cgs_core::cosmology::FlatLcdmCosmology::PLANCK18, 0.0, 0.5);
+        let dx_051 = absorption_path_length_dx(cgs_core::cosmology::FlatLcdmCosmology::PLANCK18, 0.5, 1.0);
         assert!(
             dx_01 > 1.5 && dx_01 < 2.2,
             "dX(0->1) = {dx_01:.4} out of Planck18 range"

@@ -115,6 +115,29 @@ export function getPhysicalRayBounds(
   };
 }
 
+/**
+ * Default sightline length [kpc] per scale, mirroring `ScaleLinePreset::sightline_length_kpc`
+ * in `cgs-core/src/voigt_fit.rs`: CGM and ICM traverse the halo from -R to +R (catalog
+ * `r200c`, in kpc), ISM and IGM cross the box once (SALSA, Nelson et al. 2025,
+ * arXiv:2510.19904); always clamped to the box. Returns 0 when no finite positive length exists.
+ */
+export function sightlineLengthKpc(scale: string, rHaloKpc: number, boxKpc: number): number {
+  const ok = (x: number) => Number.isFinite(x) && x > 0;
+  let len = Infinity;
+  if ((scale === 'CGM' || scale === 'ICM') && ok(rHaloKpc)) len = 2 * rHaloKpc;
+  if (ok(boxKpc)) len = Math.min(len, boxKpc);
+  return Number.isFinite(len) ? len : 0;
+}
+
+/** Default ray length [kpc] for an object; falls back to the historical 1.1 x box. */
+export function defaultRayLengthKpc(
+  object: Pick<CosmicObject, 'scale' | 'boxSize' | 'unit' | 'r200c'>,
+): number {
+  const bounds = getPhysicalRayBounds(object);
+  const boxKpc = 2 * bounds.halfBox * bounds.toKpc;
+  return sightlineLengthKpc(object.scale, object.r200c ?? NaN, boxKpc) || boxKpc * 1.1;
+}
+
 export function formatPhysicalLength(
   val: number,
   unit: CosmicObject['unit'],
@@ -2405,7 +2428,7 @@ export async function castSightlineRay(params: {
   const bounds = getPhysicalRayBounds(object);
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
-  const halfLenKpc = halfBoxKpc * 1.1;
+  const halfLenKpc = 0.5 * defaultRayLengthKpc(object);
   let originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,

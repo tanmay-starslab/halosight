@@ -1,7 +1,7 @@
 //! Axum HTTP handlers for Wave 43B (GitHub Issue #179) — Bayesian Photoionization &
 //! MCMC / Nested-Sampling Absorber Inference Lab:
 //! - `POST /api/bayesian/infer` (and alias `POST /api/bayes/infer-absorber`):
-//!   Goodman & Weare (2010) affine-invariant ensemble MCMC on CLOUDY c17.03 grid (and its approximate FG20 variant)
+//!   Goodman & Weare (2010) affine-invariant ensemble MCMC on the CLOUDY c17.03 / FG11 and c23.01 / FG20 grids
 //!   with Fumagalli+16 censored upper/lower limit likelihood, 1D/2D corner posteriors,
 //!   derived $(\log U, \log L_{\rm cloud}, \log P/k_B)$, posterior predictive ion checks,
 //!   and optional inline Skilling nested-sampling Bayes factor.

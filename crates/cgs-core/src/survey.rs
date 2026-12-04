@@ -1461,18 +1461,19 @@ pub fn cast_survey_absorber_catalog(
         rays_per_bin[bi] += 1;
     }
 
-    // Compute total Planck 2018 absorption path length Delta X across all survey sightlines
-    // (Bahcall & Peebles 1969, ApJ, 156, L7; Planck 2018).
+    // Compute total absorption path length Delta X across all survey sightlines in the snapshot
+    // cosmology (Bahcall & Peebles 1969, ApJ, 156, L7; Planck 2018 when the header has none).
     // `covered_path_kpc` is physical (proper) path length, so redshift advances via
     // dz / dl_prop = (1 + z) H(z) / c, giving dX / dl_prop = (H0 / c) (1 + z)^3.
     // Sightlines that miss the gas domain (covered_path_kpc <= 0) contribute 0.0 path length.
     let z0 = z_red.max(0.0);
+    let cosmo = snapshot.meta.cosmology_or_planck18();
     let delta_x_total: f64 = rays
         .iter()
         .map(|r| {
             if r.covered_path_kpc.is_finite() && r.covered_path_kpc > 0.0 {
-                let z_end = advance_redshift_proper(z0, r.covered_path_kpc);
-                absorption_path_length_dx(z0, z_end)
+                let z_end = advance_redshift_proper(cosmo, z0, r.covered_path_kpc);
+                absorption_path_length_dx(cosmo, z0, z_end)
             } else {
                 0.0
             }
@@ -2259,7 +2260,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.covered_path_kpc > 0.0)
                 .map(|r| {
-                    let z_end = advance_redshift_proper(z0, r.covered_path_kpc);
+                    let z_end = advance_redshift_proper(crate::cosmology::FlatLcdmCosmology::PLANCK18, z0, r.covered_path_kpc);
                     let z_mid = 0.5 * (z0 + z_end);
                     h0_over_c_per_kpc * (1.0 + z_mid).powi(3) * r.covered_path_kpc
                 })
@@ -2365,8 +2366,8 @@ mod tests {
             .iter()
             .filter(|r| r.covered_path_kpc > 0.0)
             .map(|r| {
-                let z_end = advance_redshift_proper(2.0, r.covered_path_kpc);
-                absorption_path_length_dx(2.0, z_end)
+                let z_end = advance_redshift_proper(crate::cosmology::FlatLcdmCosmology::PLANCK18, 2.0, r.covered_path_kpc);
+                absorption_path_length_dx(crate::cosmology::FlatLcdmCosmology::PLANCK18, 2.0, z_end)
             })
             .sum();
         assert!(

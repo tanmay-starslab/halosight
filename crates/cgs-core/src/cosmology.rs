@@ -55,7 +55,7 @@ pub const Z_SOLAR_ASPLUND09_PHOTOSPHERIC: f64 = 0.0134;
 pub const Z_SOLAR_ASPLUND09_PROTOSOLAR: f64 = 0.0142;
 
 /// Flat $\Lambda$CDM cosmological parameter set.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FlatLcdmCosmology {
     /// Hubble constant $H_0$ [km/s/Mpc].
     pub h0_kms_mpc: f64,
@@ -102,6 +102,26 @@ impl FlatLcdmCosmology {
         omega_m: 0.3,
         omega_l: 0.7,
     };
+
+    /// Cosmology written in a simulation header (`HubbleParam` = h, `Omega0`, `OmegaLambda`).
+    /// `None` when a value is missing or non-physical, or when the header is not flat to 1e-3:
+    /// this type has no curvature term. A flat header gets $\Omega_\Lambda = 1 - \Omega_m$ so
+    /// that $E(0) = 1$ exactly despite rounding in the stored attributes.
+    pub fn from_header(hubble_h: f64, omega_m: f64, omega_l: f64) -> Option<Self> {
+        let physical = hubble_h.is_finite()
+            && hubble_h > 0.0
+            && hubble_h < 2.0
+            && omega_m.is_finite()
+            && omega_m > 0.0
+            && omega_m <= 1.0
+            && omega_l.is_finite()
+            && omega_l >= 0.0;
+        (physical && (omega_m + omega_l - 1.0).abs() <= 1.0e-3).then_some(Self {
+            h0_kms_mpc: 100.0 * hubble_h,
+            omega_m,
+            omega_l: 1.0 - omega_m,
+        })
+    }
 
     /// Hubble time $1/H_0$ in Gyr.
     #[inline]
@@ -399,6 +419,21 @@ pub fn planck18_redshift_from_cosmic_age(t_gyr: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_header_accepts_flat_comoving_headers_only() {
+        // TNG header values (Nelson et al. 2019, ComAC 6, 2).
+        let tng = FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911).unwrap();
+        assert_eq!(tng.h0_kms_mpc, 67.74);
+        assert_eq!(tng.omega_m, 0.3089);
+        assert!((tng.e_z(0.0) - 1.0).abs() < 1e-15);
+        // Isolated-run placeholders, missing Lambda, non-flat and nonsense values are rejected.
+        assert_eq!(FlatLcdmCosmology::from_header(0.7, 0.0, 0.0), None);
+        assert_eq!(FlatLcdmCosmology::from_header(1.0, 0.3, 0.0), None);
+        assert_eq!(FlatLcdmCosmology::from_header(0.7, 0.3, 0.6), None);
+        assert_eq!(FlatLcdmCosmology::from_header(f64::NAN, 0.3, 0.7), None);
+        assert_eq!(FlatLcdmCosmology::from_header(70.0, 0.3, 0.7), None);
+    }
 
     #[test]
     fn planck18_age_and_luminosity_distance_match_reference() {

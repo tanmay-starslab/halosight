@@ -4668,7 +4668,7 @@ use std::io::Read;
         assert_eq!(catalog.models[0].id, "c17-fg11");
         assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
         assert_eq!(catalog.models[1].id, "c23-fg20");
-        assert_eq!(catalog.models[1].label, "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
 
         // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
         let resp_locus_c17 = app
@@ -4705,12 +4705,16 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(locus_c23["model"], "c23-fg20");
-        assert_eq!(locus_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        // Distinct CLOUDY c23.01 / FG20 table: the photoionized O VI peak moves with the UVB
+        // (z=0: -5.9 in c17.03 / FG11, -5.7 in c23.01 / FG20), while the CIE peak does not.
+        let pie_shift = locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+            - locus_c17["pie_peak_log_nh"].as_f64().unwrap();
         assert!(
-            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
-                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
-            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+            pie_shift.abs() > 0.1,
+            "Expected the c23-fg20 OVI PIE peak to differ from c17-fg11, got {pie_shift}"
         );
+        assert_eq!(locus_c23["cie_peak_log_t"], locus_c17["cie_peak_log_t"]);
 
         // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
         let resp_ratio_c23 = app
@@ -4729,7 +4733,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(ratio_c23["model"], "c23-fg20");
-        assert_eq!(ratio_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
         assert_eq!(ratio_c23["ion_num"], "OVI");
         assert_eq!(ratio_c23["ion_den"], "HI");
 
@@ -4805,7 +4809,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_c23["model"], "c23-fg20");
-        assert_eq!(json_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
 
         let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
         let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
@@ -4839,7 +4843,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
-        assert_eq!(json_alias["model_label"], "FG20 approx. (c17.03 + offsets)");
+        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
     }
 
     #[tokio::test]
@@ -5621,6 +5625,36 @@ use std::io::Read;
         for pair in z_samples.windows(2) {
             assert!(pair[1].as_f64().unwrap() > pair[0].as_f64().unwrap());
         }
+        // z = 0.25..0.6 sits inside the CLOUDY table, so no redshift clamp is reported.
+        assert_eq!(j["provenance"]["lut_z_clamped"], false);
+        assert!(j["provenance"]["lut_clamped_fraction"].is_number());
+        // The demo snapshot has no header cosmology: Planck 2018 fallback, reported as used.
+        assert_eq!(j["cosmology"]["h0_kms_mpc"].as_f64(), Some(67.36));
+
+        // 3b. z_start = 3.5 lies past the table's z = 3: reported, not silently clamped.
+        let resp_hi = app
+            .clone()
+            .oneshot(post(
+                "/api/raycast/compound",
+                serde_json::json!({
+                    "origin_kpc": [15.0, -20.0, 5.0],
+                    "direction": [0.8, 0.3, 0.52],
+                    "total_length_kpc": 500.0,
+                    "z_start": 3.5
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::OK);
+        let jh: serde_json::Value =
+            serde_json::from_slice(&resp_hi.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jh["provenance"]["lut_z_clamped"], true);
+        assert!(jh["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "LutBoundaryClamped"));
 
         // 4. Verify ?format=cddf_csv on /api/survey/absorber-catalog
         let resp_cddf_csv = app

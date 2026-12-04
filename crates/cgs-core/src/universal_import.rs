@@ -328,6 +328,10 @@ pub struct UnitConversionSpec {
     pub hydrogen_mass_fraction: f64,
     #[serde(default = "default_zsolar")]
     pub solar_metallicity: f64,
+    /// Header cosmology (`HubbleParam`, `Omega0`, `OmegaLambda`) of a comoving run, carried onto
+    /// `SnapshotMeta::cosmology`; `None` when the header has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
 }
 
 impl Default for UnitConversionSpec {
@@ -362,6 +366,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::AstroKpcMsunKms => Self {
                 preset,
@@ -385,6 +390,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::Gadget4 => Self {
                 preset,
@@ -408,6 +414,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::Swift => Self {
                 preset,
@@ -431,6 +438,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::Ramses => Self {
                 preset,
@@ -454,6 +462,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::Enzo => Self {
                 preset,
@@ -477,6 +486,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
             UnitPreset::Tipsy => Self {
                 preset,
@@ -500,6 +510,7 @@ impl UnitConversionSpec {
                 mu: DEFAULT_MU_IONIZED,
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
+                cosmology: None,
             },
         }
     }
@@ -2585,13 +2596,13 @@ pub fn parse_gadget_swift_json(
         // SWIFT writes no velocity unit: U_V = U_L / U_t.
         units.unit_velocity_cms = units.unit_length_cm / ut;
     }
-    if let Some(h) = cobj
+    let header_h = cobj
         .get("HubbleParam")
         .or_else(|| cobj.get("h"))
         .or_else(|| hdr.get("HubbleParam"))
         .or_else(|| params.get("HubbleParam"))
-        .and_then(|v| v.as_f64())
-    {
+        .and_then(|v| v.as_f64());
+    if let Some(h) = header_h {
         units.hubble_h = h;
     }
 
@@ -2608,22 +2619,23 @@ pub fn parse_gadget_swift_json(
         .or_else(|| params.get("Cosmological run"))
         .and_then(flag_attr);
 
+    let header_omega0 = hdr
+        .get("Omega0")
+        .or_else(|| params.get("Omega0"))
+        .or_else(|| cobj.get("Omega_m"))
+        .and_then(|v| v.as_f64());
+    let header_omega_l = hdr
+        .get("OmegaLambda")
+        .or_else(|| params.get("OmegaLambda"))
+        .or_else(|| cobj.get("Omega_lambda"))
+        .and_then(|v| v.as_f64());
+
     let mut notes = Vec::new();
     let comoving = if let Some(flag) = comoving_flag {
         flag
     } else {
-        let omega0 = hdr
-            .get("Omega0")
-            .or_else(|| params.get("Omega0"))
-            .or_else(|| cobj.get("Omega_m"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let omega_l = hdr
-            .get("OmegaLambda")
-            .or_else(|| params.get("OmegaLambda"))
-            .or_else(|| cobj.get("Omega_lambda"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+        let omega0 = header_omega0.unwrap_or(0.0);
+        let omega_l = header_omega_l.unwrap_or(0.0);
         let has_nonzero_omega = omega0 > 0.0 || omega_l > 0.0;
         let has_positive_z = explicit_redshift.is_some_and(|z| z > 0.0);
         if has_cosmo_group || has_nonzero_omega || has_positive_z {
@@ -2643,6 +2655,13 @@ pub fn parse_gadget_swift_json(
 
     units.comoving_a_scaling = comoving;
     units.little_h_scaling = comoving && !is_swift;
+    // Only header values: a preset's default h must not pose as the file's cosmology.
+    units.cosmology = match (comoving, header_h, header_omega0, header_omega_l) {
+        (true, Some(h), Some(om), Some(ol)) => {
+            crate::cosmology::FlatLcdmCosmology::from_header(h, om, ol)
+        }
+        _ => None,
+    };
 
     let redshift = if comoving {
         if let Some(a) = cobj
@@ -3396,6 +3415,8 @@ pub fn resolve_units_for_mapping(
         }
         Some(ov) => {
             let mut u = ov.clone();
+            // The header cosmology is file data, not a unit choice: keep it if the override lacks it.
+            u.cosmology = u.cosmology.or(raw.inferred_units.cosmology);
             let col_names: Vec<String> = raw.columns.keys().cloned().collect();
             let default_mapping = suggest_schema_mapping(&col_names);
             if mapping.temperature != default_mapping.temperature
@@ -4075,6 +4096,7 @@ pub fn convert_to_gas_snapshot(
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: units.cosmology.filter(|_| units.comoving_a_scaling),
         },
         x_kpc,
         y_kpc,
@@ -5498,6 +5520,49 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert!(raw_cosmo.inferred_units.comoving_a_scaling);
         assert!(raw_cosmo.inferred_units.little_h_scaling);
         assert!(raw_cosmo.notes.iter().any(|n| n.contains("ComovingIntegrationOn")));
+    }
+
+    #[test]
+    fn test_header_cosmology_reaches_snapshot_meta() {
+        // TNG header (Planck 2015: h = 0.6774, Omega_m = 0.3089, Omega_L = 0.6911; Nelson et al.
+        // 2019, ComAC 6, 2) must set SnapshotMeta::cosmology, not fall back to Planck 2018.
+        let tng = serde_json::json!({
+            "Header": {
+                "BoxSize": 35000.0, "Time": 1.0, "Redshift": 0.0, "HubbleParam": 0.6774,
+                "Omega0": 0.3089, "OmegaLambda": 0.6911, "ComovingIntegrationOn": 1
+            },
+            "PartType0": { "Coordinates": [[10.0, -5.0, 0.0]], "Density": [1.0] }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&tng, "tng").unwrap();
+        let c = raw.inferred_units.cosmology.expect("comoving header with Omega0/OmegaLambda");
+        assert_eq!(c.h0_kms_mpc, 67.74);
+        assert_eq!(c.omega_m, 0.3089);
+        assert!((c.omega_l - 0.6911).abs() < 1e-15);
+        let report = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &report.suggested_mapping, &report.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap.meta.cosmology, Some(c));
+        // A units override from the importer UI without the field still keeps the header value.
+        let mut ov = report.suggested_units.clone();
+        ov.cosmology = None;
+        let u = resolve_units_for_mapping(&raw, &report.suggested_mapping, Some(&ov));
+        assert_eq!(u.cosmology, Some(c));
+        assert_eq!(snap.meta.cosmology_or_planck18().h0_kms_mpc, 67.74);
+
+        // Isolated runs carry no cosmology, so they keep the Planck 2018 fallback.
+        let iso = tng.replace("\"ComovingIntegrationOn\":1", "\"ComovingIntegrationOn\":0");
+        let raw_iso = parse_gadget_swift_json(&iso, "iso").unwrap();
+        assert!(!raw_iso.inferred_units.comoving_a_scaling);
+        assert_eq!(raw_iso.inferred_units.cosmology, None);
+
+        // A comoving header without HubbleParam: the preset h is a unit default, not header data.
+        let no_h = tng.replace("\"HubbleParam\":0.6774,", "");
+        assert_ne!(no_h, tng);
+        let raw_no_h = parse_gadget_swift_json(&no_h, "no-h").unwrap();
+        assert!(raw_no_h.inferred_units.comoving_a_scaling);
+        assert_eq!(raw_no_h.inferred_units.cosmology, None);
     }
 
     #[test]

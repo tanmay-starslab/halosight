@@ -694,7 +694,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Bayesian Photoionization & MCMC Absorber Inference Lab',
-      'CLOUDY c17.03 (+ FG20 approx.) affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
+      'CLOUDY c17.03 / c23.01 affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
       'bayesian mcmc cloudy photoionization absorber inference corner triangle plot nested sampling skilling emcee anesthetic fumagalli prochaska cos-halos ccc upper lower limit bayes factor evidence',
       32,
       () => this.extraActions.onOpenBayesianLab?.(),
@@ -1789,9 +1789,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch Ionization Grid: FG20 approx. (c17.03 + offsets)',
-      'Select FG20 approx. (c17.03 table + hand-set offsets) in Analysis & Spectra',
-      'cloudy c23 c23.01 fg20 approx ionization grid switch model phase ratio uvb',
+      'Switch Ionization Grid: CLOUDY c23.01 / FG20',
+      'Select CLOUDY c23.01 / FG20 in Analysis & Spectra',
+      'cloudy c23 c23.01 fg20 ionization grid switch model phase ratio uvb',
       27,
       () => this.extraActions.onSwitchCloudyModel?.('c23-fg20'),
     );

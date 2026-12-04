@@ -1243,6 +1243,7 @@ fn empty_snapshot_for_skipped_subvolume(
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         },
         x_kpc: Vec::new(),
         y_kpc: Vec::new(),
@@ -1268,8 +1269,23 @@ fn empty_snapshot_for_skipped_subvolume(
     }
 }
 
-/// Parse optional `CGS_STREAM_STATS:{...}` flat JSON telemetry emitted on stderr by the HDF5 bridge
-/// without adding a `serde_json` dependency to `cgs-core`.
+/// Header cosmology (`hubble`, `omega_m`, `omega_lambda`) from the bridge's `CGS_STREAM_STATS`
+/// line. `None` for non-comoving runs, missing keys, or values `FlatLcdmCosmology::from_header`
+/// rejects, so callers fall back to Planck 2018 only when the file truly carries no cosmology.
+pub fn bridge_header_cosmology(stderr: &str) -> Option<crate::cosmology::FlatLcdmCosmology> {
+    let line = stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("CGS_STREAM_STATS:"))?;
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("comoving").and_then(|c| c.as_bool()) != Some(true) {
+        return None;
+    }
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    crate::cosmology::FlatLcdmCosmology::from_header(f("hubble")?, f("omega_m")?, f("omega_lambda")?)
+}
+
+/// Parse optional `CGS_STREAM_STATS:{...}` flat JSON telemetry emitted on stderr by the HDF5 bridge.
 fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
     const PREFIX: &str = "CGS_STREAM_STATS:";
     let json_str = stderr
@@ -1420,6 +1436,7 @@ pub fn load_hdf5_subvolume(
 
     let mut snap =
         GasSnapshot::read_cgs1(Cursor::new(output.stdout), shard_set.display_name.clone())?;
+    snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1553,6 +1570,22 @@ fn subvolume_bridge_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bridge_header_cosmology_from_stream_stats() {
+        let line = |comoving: bool, om: &str| {
+            format!(
+                "note\nCGS_STREAM_STATS:{{\"shards_total\": 1, \"comoving\": {comoving}, \"hubble\": 0.6774, \"omega_m\": {om}, \"omega_lambda\": 0.6911, \"unit_warnings\": [\"a, b\"]}}\n"
+            )
+        };
+        let c = bridge_header_cosmology(&line(true, "0.3089")).unwrap();
+        assert_eq!((c.h0_kms_mpc, c.omega_m), (67.74, 0.3089));
+        assert_eq!(bridge_header_cosmology(&line(false, "0.3089")), None);
+        assert_eq!(bridge_header_cosmology(&line(true, "null")), None);
+        assert_eq!(bridge_header_cosmology("no stats"), None);
+        // The legacy stats parser ignores the new keys.
+        assert_eq!(parse_bridge_streaming_stats(&line(true, "0.3089")).unwrap().shards_total, 1);
+    }
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2135,6 +2168,7 @@ mod tests {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
         };
 
         let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);
