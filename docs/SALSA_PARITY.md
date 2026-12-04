@@ -59,3 +59,8 @@ empty results on TNG50-1 at snapshot 99:
 
 `search_fields_map_to_real_tng_api_keys` (in `crates/cgs-server/src/tng_api.rs`) pins every server key to the recorded
 API field list. A UI test keeps the fallback list in `TngApiTab.ts` identical to the server's.
+
+The field list was recorded on TNG50-1. TNG-Cluster, TNG100-1 and Illustris-1 expose the same keys. Dark-matter-only runs
+(for example TNG50-1-Dark) do not expose the baryonic fields (stellar, gas and BH masses, SFR, metallicities,
+photometry), so filtering on those fields there is silently ignored by the API. This was already true before this change.
+`prog_snap` and `desc_snap` accept snapshots up to 135 because Illustris-1 runs to snapshot 135.
