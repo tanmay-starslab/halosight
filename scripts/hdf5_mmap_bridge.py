@@ -1598,10 +1598,12 @@ def load_parttype0_multifile(
         if msg not in load_warnings:
             load_warnings.append(msg)
 
-    if hdr_num_files > 1 and hdr_num_files != shards_total:
+    # Cutouts can keep the parent snapshot's header totals, so skip the completeness checks for them.
+    is_cutout = cutout_center is not None or "cutout" in os.path.basename(primary).lower()
+    if not is_cutout and hdr_num_files > 1 and hdr_num_files != shards_total:
         _warn_once(
             f"Header NumFilesPerSnapshot is {hdr_num_files} but {shards_total} shard file(s) were found; "
-            "the snapshot is incomplete"
+            "the snapshot may be incomplete"
         )
 
     periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
@@ -1647,10 +1649,10 @@ def load_parttype0_multifile(
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
         raise ValueError(f"No PartType0 gas cells found in active shards for: {path}")
-    if selected_shards is None and brick_ranges is None and hdr_n_gas and hdr_n_gas != n_total:
+    if not is_cutout and selected_shards is None and brick_ranges is None and hdr_n_gas and hdr_n_gas != n_total:
         _warn_once(
             f"Header NumPart_Total lists {hdr_n_gas} gas cells but the shards found hold {n_total}; "
-            "the snapshot is incomplete"
+            "the snapshot may be incomplete"
         )
 
     # Resolve sphere center when radius_kpc is specified

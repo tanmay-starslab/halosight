@@ -49,7 +49,7 @@ def _gas_velocity(i):
     return [100.0 * i, 0.0, 0.0]
 
 
-def _write_shard(path, shard, n_files, *, header_only=False, drop=(), sfr_attrs=True, smoothed=None):
+def _write_shard(path, shard, n_files, *, header_only=False, drop=(), sfr_attrs=True, smoothed=None, smoothed_fields=True):
     smoothed = dict(ELEMENTS) if smoothed is None else smoothed
     n_gas = 0 if header_only else N_PER_SHARD
     with h5py.File(path, "w") as f:
@@ -89,16 +89,18 @@ def _write_shard(path, shard, n_files, *, header_only=False, drop=(), sfr_attrs=
             _ds(pt0, "Temperature", np.full(N_PER_SHARD, 2.0e4), 1.0, 0.0, 0.0)
         _ds(pt0, "InternalEnergy", np.full(N_PER_SHARD, 1.0e2), 1.0e10, 0.0, 0.0)
         _ds(pt0, "Metallicity", np.full(N_PER_SHARD, 0.002), 1.0, 0.0, 0.0)
-        _ds(pt0, "SmoothedMetallicity", np.full(N_PER_SHARD, 0.02), 1.0, 0.0, 0.0)
+        if smoothed_fields:
+            _ds(pt0, "SmoothedMetallicity", np.full(N_PER_SHARD, 0.02), 1.0, 0.0, 0.0)
         sfr = pt0.create_dataset("StarFormationRate", data=np.full(N_PER_SHARD, 0.5))
         if sfr_attrs:
             # Stored in Msun/yr for this fixture: factor converts to g/s
             sfr.attrs["CGSConversionFactor"] = br.MSUN_G / br.YR_TO_S
             sfr.attrs["aexp-scale-exponent"] = 0.0
             sfr.attrs["h-scale-exponent"] = 0.0
-        sm = pt0.create_group("SmoothedElementAbundance")
-        for el, val in smoothed.items():
-            _ds(sm, el, np.full(N_PER_SHARD, val), 1.0, 0.0, 0.0)
+        if smoothed_fields:
+            sm = pt0.create_group("SmoothedElementAbundance")
+            for el, val in smoothed.items():
+                _ds(sm, el, np.full(N_PER_SHARD, val), 1.0, 0.0, 0.0)
         pa = pt0.create_group("ElementAbundance")
         for el, val in ELEMENTS.items():
             _ds(pa, el, np.full(N_PER_SHARD, val * 0.5 if el != "Hydrogen" else val), 1.0, 0.0, 0.0)
@@ -232,3 +234,23 @@ def test_eagle_missing_temperature_warns_and_uses_ionised_mu():
         mu = 4.0 / (1.0 + 3.0 * xh + 4.0 * xh * 1.16)
         t = br.GAMMA_MINUS_1 * 1.0e2 * 1.0e10 * mu * br.PROTON_MASS_G / br.BOLTZMANN_K_ERG
         np.testing.assert_allclose(arrays["temp_k"], t, rtol=1e-4)
+
+
+def test_eagle_element_abundance_only_file():
+    with tempfile.TemporaryDirectory() as d:
+        snap = _write_snapshot(d, smoothed_fields=False)
+        meta, arrays, _stars, stats = br.load_parttype0_multifile(snap)
+        assert meta["code_type"] == 4
+        np.testing.assert_allclose(arrays["z_zsun"], 0.002 / br.Z_SOLAR, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_o_frac"], 0.5 * ELEMENTS["Oxygen"], rtol=1e-5)
+        rho = 1.0e2 * M_UNIT_G / MPC_CM**3 * H**2 / A**3
+        np.testing.assert_allclose(arrays["nh_cm3"], rho * 0.70 / br.PROTON_MASS_G, rtol=1e-4)
+        assert not any("ElementAbundance" in w for w in stats["unit_warnings"])
+
+
+def test_eagle_shard_selection_does_not_report_incomplete():
+    with tempfile.TemporaryDirectory() as d:
+        snap = _write_snapshot(d)
+        meta, _arrays, _stars, stats = br.load_parttype0_multifile(snap, selected_shards={0})
+        assert meta["num_cells"] == N_PER_SHARD
+        assert not any("incomplete" in w for w in stats["unit_warnings"])
