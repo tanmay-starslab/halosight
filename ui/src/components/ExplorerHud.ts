@@ -469,7 +469,7 @@ export class ExplorerHud {
         <div class="exp-story-body" data-slot="story-body">
           <div class="exp-story-world-name" data-slot="story-heading">Milky Way Analog</div>
           <p class="exp-story-text" data-slot="story-text"></p>
-          <p class="exp-story-layer-note beginner-callout" data-slot="story-layer-blurb" data-beginner-callout="explorer-layer"></p>
+          <p class="exp-story-layer-note" data-slot="story-layer-blurb"></p>
 
           <div class="exp-scale-box" aria-label="Physical scale">
             <div class="exp-scale-labels">
