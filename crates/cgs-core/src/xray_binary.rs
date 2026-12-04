@@ -1571,7 +1571,7 @@ pub fn get_xray_binary_benchmarks() -> XrayBinaryBenchmarksBundle {
 
 pub fn format_xray_binary_csv(res: &XrayBinaryResult) -> String {
     let mut out = String::with_capacity(24_000);
-    out.push_str("# Cosmic Gas Studio - Relativistic Black Hole X-Ray Binary Observatory\r\n");
+    out.push_str("# HaloSight - Relativistic Black Hole X-Ray Binary Observatory\r\n");
     let _ = write!(
         out,
         "# Target: {} | M_BH={:.2} Msun | a*={:.3} | r_ISCO={:.3} r_g | eta={:.2}% | i={:.1} deg | kT_in={:.3} keV | EW_Fe={:.1} eV | State={}\r\n",
@@ -1653,7 +1653,7 @@ pub fn format_xray_binary_apj_latex(res: &XrayBinaryResult) -> String {
         );
     }
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with Cosmic Gas Studio pure-Rust Kerr BPT72 ISCO, Novikov-Thorne disk blackbody ($f_{\\rm col}=1.7$), thermal Comptonization, and ray-traced Fe~K$\\alpha$ reflection engine.}\n");
+    out.push_str("\\tablecomments{Computed with HaloSight pure-Rust Kerr BPT72 ISCO, Novikov-Thorne disk blackbody ($f_{\\rm col}=1.7$), thermal Comptonization, and ray-traced Fe~K$\\alpha$ reflection engine.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

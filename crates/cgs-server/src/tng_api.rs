@@ -2222,7 +2222,7 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 fn build_shared_no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+        .user_agent(format!("halosight/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(crate::security::global_ip_dns_resolver())
         .connect_timeout(Duration::from_secs(20))
@@ -2236,7 +2236,7 @@ fn shared_loopback_no_redirect_client() -> &'static reqwest::Client {
     static LOOPBACK_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     LOOPBACK_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+            .user_agent(format!("halosight/{}", cgs_core::ENGINE_VERSION))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(20))

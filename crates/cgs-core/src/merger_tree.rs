@@ -402,7 +402,7 @@ impl AssemblyHistory {
         let mut out = String::with_capacity(self.mpb.len() * 180 + self.mergers.len() * 120 + 512);
         let _ = writeln!(
             out,
-            "# Cosmic Gas Studio Assembly History Export | sim={} | subhalo_id={} | source={} | root_snap={}",
+            "# HaloSight Assembly History Export | sim={} | subhalo_id={} | source={} | root_snap={}",
             self.meta.sim_name, self.meta.subhalo_id, self.meta.source_kind, self.meta.root_snap
         );
         out.push_str(

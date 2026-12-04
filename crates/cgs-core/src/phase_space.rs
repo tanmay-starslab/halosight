@@ -883,7 +883,7 @@ pub fn format_phase_space_csv(
     let mut out = String::with_capacity(1024 + sats.len() * 80);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio -- Cluster Phase-Space Infall Lab (Rhee et al. 2017)"
+        "# HaloSight -- Cluster Phase-Space Infall Lab (Rhee et al. 2017)"
     );
     let _ = writeln!(
         out,

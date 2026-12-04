@@ -1446,7 +1446,7 @@ fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
         return Ok(client);
     }
     let client = reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .user_agent(format!("halosight/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(crate::security::global_ip_dns_resolver())
         .build()
@@ -1464,7 +1464,7 @@ fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
 
 fn build_loopback_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .user_agent(format!("halosight/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(timeout)
