@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fe XVII 15.01 atomic data:** f = 2.31 and Gamma = 2.28e13 s^-1 from the NIST ASD (EBIT f = 2.32 +/- 0.17, Kuehn et al. 2022) in the synthesis, fitter and UI tables. The old pair (2.49, 2.70e13) matched no source.
 
 ### Added
+- Lossless binary responses for `/api/ray/cast`, `/api/spectrum`, `/api/ray/bundle`, `/api/maps/render` and `/api/projections/map` via `Accept: application/x-cgs-bin`. Float arrays are sent as raw f64, or as f32 when every value is exactly representable in f32, and `null` is sent as NaN. A 16-ion 2001 px spectrum drops from 3.6 MB to 1.6 MB and a 4 x 512^2 map from 11.7 MB to 4.2 MB. The UI requests binary, the Python SDK offers `binary=True`, and JSON stays the default.
 - `GET /api/splats/range?pack=&start=&count=` returns the pack header plus one record slice (at most 1,048,575 records, under the 64 MiB response cap). The Astro-3DGS stage controller streams packs through it, so packs whose prefix used to return HTTP 413 above about 29% now load to 100%.
 - `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal).
 - Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra: `scripts/build_salsa_compare_fixture.py`, `crates/cgs-core/tests/salsa_spectrum_compare.rs`, `docs/VALIDATION_SALSA_SPECTRA.md`.
