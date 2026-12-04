@@ -497,6 +497,16 @@ fn start_embedded_server(
     }
 }
 
+/// The desktop UI (tauri://localhost) and the embedded server or Vite dev server on loopback.
+#[cfg(target_os = "linux")]
+fn is_app_origin(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    }
+}
+
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
     let server_handle_for_setup = Arc::clone(&server_handle_slot);
@@ -510,11 +520,20 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build());
 
     // WebKitGTK has no permission prompt and denies unhandled requests, so Hands-Free (headctl.js) would never
-    // get the camera. Grant the camera only; macOS and Windows keep their native prompts.
+    // get the camera. Grant the camera only, and only to the app's own pages (the webview can still navigate to
+    // external sites); macOS and Windows keep their native prompts.
     #[cfg(target_os = "linux")]
-    let app = app.on_permission_request(|_, kind| match kind {
-        tauri::webview::PermissionKind::Camera => tauri::webview::PermissionResponse::Allow,
-        _ => tauri::webview::PermissionResponse::Default,
+    let app = app.on_permission_request(|webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
+            PermissionKind::Microphone => PermissionResponse::Deny,
+            PermissionKind::Camera if webview.url().is_ok_and(|u| is_app_origin(&u)) => {
+                PermissionResponse::Allow
+            }
+            PermissionKind::Camera => PermissionResponse::Deny,
+            _ => PermissionResponse::Default,
+        }
     });
 
     let app = app
@@ -724,6 +743,19 @@ mod tests {
         h2.shutdown();
         assert!(h1.thread.is_none());
         assert!(h2.thread.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_camera_grant_only_for_app_origins() {
+        let ok = |u: &str| is_app_origin(&tauri::Url::parse(u).expect("url"));
+        assert!(ok("tauri://localhost/"));
+        assert!(ok("http://127.0.0.1:38241/portals/unified3d/index.html"));
+        assert!(ok("http://localhost:5173/"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://127.0.0.1.example.com/"));
+        assert!(!ok("tauri://evil.example/"));
+        assert!(!ok("file:///tmp/x.html"));
     }
 
     #[test]

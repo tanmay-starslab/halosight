@@ -192,8 +192,10 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     // WebKitGTK: MediaStream is off by default and permission requests are denied unless handled.
     const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
     assert.match(mainRs, /set_enable_media_stream\(true\)/);
-    assert.match(mainRs, /PermissionKind::Camera => tauri::webview::PermissionResponse::Allow/);
-    assert.doesNotMatch(mainRs, /PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow/);
+    // Camera only for the app's own origins (is_app_origin, unit-tested in main.rs); microphone always denied.
+    assert.match(mainRs, /PermissionKind::Camera if webview\.url\(\)\.is_ok_and\(\|u\| is_app_origin\(&u\)\) => \{\s*PermissionResponse::Allow/);
+    assert.match(mainRs, /PermissionKind::Microphone => PermissionResponse::Deny/);
+    assert.doesNotMatch(mainRs, /PermissionKind::Microphone => (tauri::webview::)?PermissionResponse::Allow/);
   });
 
   it('a stale stored live token cannot shadow the rotated desktop launch token on /ws/live', () => {
