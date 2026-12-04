@@ -1,7 +1,7 @@
 //! Output parity across compiler flags (`-C target-cpu=x86-64` vs `x86-64-v2`) and for the
 //! parallel `GasSnapshot::sanitize_particles`.
 //!
-//! `output_fingerprint` hashes the exact bits of a CGS1 round trip, the KD-tree support, a
+//! `output_fingerprint` hashes the exact bits of a CGS1 round trip, the KD-tree max smoothing length, a
 //! voxelized cube, a 512^2 field map and 16-ion spectra (with a Voigt fit) on a deterministic
 //! synthetic snapshot. CI runs it once per build flag set and compares the two files:
 //!   RUSTFLAGS="-C target-cpu=x86-64" CGS_PARITY_OUT=a.json \
@@ -180,23 +180,23 @@ fn output_fingerprint() {
     }
 }
 
-/// Serial reference of the sanitize rules, kept verbatim from the pre-rayon implementation.
-fn sanitize_serial(v: &mut [f32], rule: u8, fallback: f32) {
-    for x in v.iter_mut() {
-        let bad = match rule {
-            0 => !x.is_finite(),
-            1 => !x.is_finite() || *x < 0.0,
-            _ => !x.is_finite() || *x <= 0.0,
-        };
-        if bad {
-            *x = if rule == 2 { fallback } else { 0.0 };
-        }
-    }
+/// Serial reference of the sanitize rules, as in the pre-rayon implementation.
+/// rule 0: non-finite -> 0; 1: non-finite or < 0 -> 0; 2: non-finite or <= 0 -> fallback;
+/// 3: non-finite -> 0, else clamp to [0, 1].
+fn sanitize_serial(src: &[f32], rule: u8, fallback: f32) -> Vec<f32> {
+    src.iter()
+        .map(|&x| match rule {
+            0 if !x.is_finite() => 0.0,
+            1 if !x.is_finite() || x < 0.0 => 0.0,
+            2 if !x.is_finite() || x <= 0.0 => fallback,
+            3 if !x.is_finite() => 0.0,
+            3 => x.clamp(0.0, 1.0),
+            _ => x,
+        })
+        .collect()
 }
 
-#[test]
-fn parallel_sanitize_matches_serial_rules() {
-    let mut snap = GasSnapshot::generate_synthetic_cgm(300_000, 7);
+fn poisoned(n: usize, seed: usize) -> Vec<f32> {
     let specials = [
         f32::NAN,
         f32::INFINITY,
@@ -206,13 +206,22 @@ fn parallel_sanitize_matches_serial_rules() {
         0.0,
         2.5,
         1.0e-45,
+        0.7,
     ];
-    let poison = |v: &mut Vec<f32>| {
-        for (i, x) in v.iter_mut().enumerate() {
-            if i % 7 == 0 {
-                *x = specials[(i / 7) % specials.len()];
-            }
-        }
+    (0..n)
+        .map(|i| specials[(i * 7 + seed) % specials.len()])
+        .collect()
+}
+
+#[test]
+fn parallel_sanitize_matches_serial_rules() {
+    use cgs_core::snapshot::{BlackHoleParticles, StarParticles};
+    let n = 200_000;
+    let mut snap = GasSnapshot::generate_synthetic_cgm(n, 7);
+    let mut k = 0;
+    let mut p = |v: &mut Vec<f32>| {
+        k += 1;
+        *v = poisoned(v.len().max(1000), k);
     };
     for v in [
         &mut snap.x_kpc,
@@ -227,19 +236,56 @@ fn parallel_sanitize_matches_serial_rules() {
         &mut snap.hsml_kpc,
         &mut snap.mass_msun,
         &mut snap.x_hi,
+        &mut snap.bx_ug,
+        &mut snap.by_ug,
+        &mut snap.bz_ug,
+        &mut snap.ne_cm3,
+        &mut snap.sfr_msun_yr,
+        &mut snap.dust_msun,
     ] {
-        poison(v);
+        p(v);
     }
-    if let Some(st) = &mut snap.stars {
-        poison(&mut st.hsml_kpc);
-        poison(&mut st.age_gyr);
+    let mut st = StarParticles::default();
+    for v in [
+        &mut st.x_kpc,
+        &mut st.y_kpc,
+        &mut st.z_kpc,
+        &mut st.hsml_kpc,
+        &mut st.lum_g,
+        &mut st.lum_r,
+        &mut st.lum_i,
+        &mut st.vx_kms,
+        &mut st.vy_kms,
+        &mut st.vz_kms,
+        &mut st.mass_msun,
+        &mut st.age_gyr,
+        &mut st.metallicity_zsun,
+    ] {
+        p(v);
     }
+    let mut bh = BlackHoleParticles::default();
+    for v in [
+        &mut bh.x_kpc,
+        &mut bh.y_kpc,
+        &mut bh.z_kpc,
+        &mut bh.vx_kms,
+        &mut bh.vy_kms,
+        &mut bh.vz_kms,
+        &mut bh.mass_msun,
+        &mut bh.mdot_msun_yr,
+        &mut bh.cum_egy_therm,
+        &mut bh.cum_egy_kin,
+        &mut bh.eddington_ratio,
+    ] {
+        p(v);
+    }
+    snap.stars = Some(st);
+    snap.black_holes = Some(bh);
     let raw = snap.clone();
     snap.sanitize_particles();
 
     let check = |name: &str, got: &[f32], src: &[f32], rule: u8, fallback: f32| {
-        let mut want = src.to_vec();
-        sanitize_serial(&mut want, rule, fallback);
+        let want = sanitize_serial(src, rule, fallback);
         let same = got.len() == want.len()
             && got
                 .iter()
@@ -247,37 +293,82 @@ fn parallel_sanitize_matches_serial_rules() {
                 .all(|(a, b)| a.to_bits() == b.to_bits());
         assert!(same, "{name} differs from the serial sanitize rule");
     };
-    check("x", &snap.x_kpc, &raw.x_kpc, 0, 0.0);
-    check("vz", &snap.vz_kms, &raw.vz_kms, 0, 0.0);
-    check("nh", &snap.nh_cm3, &raw.nh_cm3, 2, 1.0e-12);
-    check("temp", &snap.temp_k, &raw.temp_k, 2, 1.0e4);
-    check(
-        "metallicity",
-        &snap.metallicity_zsun,
-        &raw.metallicity_zsun,
-        1,
-        0.0,
+    let (g, r) = (&snap, &raw);
+    for (name, got, src, rule, fb) in [
+        ("x", &g.x_kpc, &r.x_kpc, 0, 0.0),
+        ("y", &g.y_kpc, &r.y_kpc, 0, 0.0),
+        ("z", &g.z_kpc, &r.z_kpc, 0, 0.0),
+        ("vx", &g.vx_kms, &r.vx_kms, 0, 0.0),
+        ("vy", &g.vy_kms, &r.vy_kms, 0, 0.0),
+        ("vz", &g.vz_kms, &r.vz_kms, 0, 0.0),
+        ("nh", &g.nh_cm3, &r.nh_cm3, 2, 1.0e-12),
+        ("temp", &g.temp_k, &r.temp_k, 2, 1.0e4),
+        (
+            "metallicity",
+            &g.metallicity_zsun,
+            &r.metallicity_zsun,
+            1,
+            0.0,
+        ),
+        ("hsml", &g.hsml_kpc, &r.hsml_kpc, 2, 1.0e-3),
+        ("mass", &g.mass_msun, &r.mass_msun, 2, 1.0),
+        ("x_hi", &g.x_hi, &r.x_hi, 3, 0.0),
+        ("bx", &g.bx_ug, &r.bx_ug, 0, 0.0),
+        ("by", &g.by_ug, &r.by_ug, 0, 0.0),
+        ("bz", &g.bz_ug, &r.bz_ug, 0, 0.0),
+        ("ne", &g.ne_cm3, &r.ne_cm3, 1, 0.0),
+        ("sfr", &g.sfr_msun_yr, &r.sfr_msun_yr, 1, 0.0),
+        ("dust", &g.dust_msun, &r.dust_msun, 1, 0.0),
+    ] {
+        check(name, got, src, rule, fb);
+    }
+    let (gs, rs) = (g.stars.as_ref().unwrap(), r.stars.as_ref().unwrap());
+    for (name, got, src, rule, fb) in [
+        ("star x", &gs.x_kpc, &rs.x_kpc, 0, 0.0),
+        ("star y", &gs.y_kpc, &rs.y_kpc, 0, 0.0),
+        ("star z", &gs.z_kpc, &rs.z_kpc, 0, 0.0),
+        ("star hsml", &gs.hsml_kpc, &rs.hsml_kpc, 2, 1.0e-3),
+        ("star lum_g", &gs.lum_g, &rs.lum_g, 1, 0.0),
+        ("star lum_r", &gs.lum_r, &rs.lum_r, 1, 0.0),
+        ("star lum_i", &gs.lum_i, &rs.lum_i, 1, 0.0),
+        ("star vx", &gs.vx_kms, &rs.vx_kms, 0, 0.0),
+        ("star vy", &gs.vy_kms, &rs.vy_kms, 0, 0.0),
+        ("star vz", &gs.vz_kms, &rs.vz_kms, 0, 0.0),
+        ("star mass", &gs.mass_msun, &rs.mass_msun, 1, 0.0),
+        ("star age", &gs.age_gyr, &rs.age_gyr, 1, 0.0),
+        (
+            "star metallicity",
+            &gs.metallicity_zsun,
+            &rs.metallicity_zsun,
+            1,
+            0.0,
+        ),
+    ] {
+        check(name, got, src, rule, fb);
+    }
+    let (gb, rb) = (
+        g.black_holes.as_ref().unwrap(),
+        r.black_holes.as_ref().unwrap(),
     );
-    check("hsml", &snap.hsml_kpc, &raw.hsml_kpc, 2, 1.0e-3);
-    check("mass", &snap.mass_msun, &raw.mass_msun, 2, 1.0);
-    let want_xhi: Vec<f32> = raw
-        .x_hi
-        .iter()
-        .map(|v| {
-            if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    assert!(snap
-        .x_hi
-        .iter()
-        .zip(&want_xhi)
-        .all(|(a, b)| a.to_bits() == b.to_bits()));
-    if let (Some(s), Some(r)) = (&snap.stars, &raw.stars) {
-        check("star hsml", &s.hsml_kpc, &r.hsml_kpc, 2, 1.0e-3);
-        check("star age", &s.age_gyr, &r.age_gyr, 1, 0.0);
+    for (name, got, src, rule, fb) in [
+        ("bh x", &gb.x_kpc, &rb.x_kpc, 0, 0.0),
+        ("bh y", &gb.y_kpc, &rb.y_kpc, 0, 0.0),
+        ("bh z", &gb.z_kpc, &rb.z_kpc, 0, 0.0),
+        ("bh vx", &gb.vx_kms, &rb.vx_kms, 0, 0.0),
+        ("bh vy", &gb.vy_kms, &rb.vy_kms, 0, 0.0),
+        ("bh vz", &gb.vz_kms, &rb.vz_kms, 0, 0.0),
+        ("bh mass", &gb.mass_msun, &rb.mass_msun, 1, 0.0),
+        ("bh mdot", &gb.mdot_msun_yr, &rb.mdot_msun_yr, 1, 0.0),
+        ("bh egy_therm", &gb.cum_egy_therm, &rb.cum_egy_therm, 1, 0.0),
+        ("bh egy_kin", &gb.cum_egy_kin, &rb.cum_egy_kin, 1, 0.0),
+        (
+            "bh eddington",
+            &gb.eddington_ratio,
+            &rb.eddington_ratio,
+            1,
+            0.0,
+        ),
+    ] {
+        check(name, got, src, rule, fb);
     }
 }
