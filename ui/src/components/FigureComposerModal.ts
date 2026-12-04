@@ -579,7 +579,7 @@ export class FigureComposerModal {
             <div id="cgs-composer-title" class="composer-title">Publication Multi-Panel Figure Composer</div>
             <div class="composer-subtitle mono" data-slot="composer-sub">ApJ / MNRAS Multi-Panel Builder (300 DPI PNG | Vector SVG | LaTeX)</div>
           </div>
-          <button type="button" class="icon-btn" data-composer-close aria-label="Close Figure Composer" title="Close (Esc)">
+          <button type="button" class="icon-btn" data-composer-close aria-label="Close Figure Composer" data-tooltip="Close (Esc)">
             ${iconSvg('close', 14)}
           </button>
         </div>
@@ -596,7 +596,7 @@ export class FigureComposerModal {
                 <button type="button" class="segmented-btn active" data-composer-theme="light" aria-pressed="true">Light Journal</button>
                 <button type="button" class="segmented-btn" data-composer-theme="dark" aria-pressed="false">Dark Slide</button>
               </div>
-              <button type="button" class="mini-pill-btn" data-composer-refresh title="Re-capture live 3D viewport and plots">
+              <button type="button" class="mini-pill-btn" data-composer-refresh data-tooltip="Re-capture live 3D viewport and plots">
                 ${iconSvg('refresh', 12)}<span>Refresh</span>
               </button>
             </div>
@@ -809,8 +809,8 @@ export class FigureComposerModal {
       row.innerHTML = `
         <input type="text" class="composer-slot-tag-input mono" value="${escapeXml(slot.tag)}" data-slot-tag="${i}" aria-label="Panel ${i + 1} label" />
         <span class="composer-slot-name">${escapeXml(slot.title)}</span>
-        <button type="button" class="composer-swap-btn" data-swap-left="${i}" ${i === 0 ? 'disabled' : ''} title="Move panel earlier" aria-label="Move panel ${i + 1} left">←</button>
-        <button type="button" class="composer-swap-btn" data-swap-right="${i}" ${i === activeCount - 1 ? 'disabled' : ''} title="Move panel later" aria-label="Move panel ${i + 1} right">→</button>
+        <button type="button" class="composer-swap-btn" data-swap-left="${i}" ${i === 0 ? 'disabled' : ''} data-tooltip="Move panel earlier" aria-label="Move panel ${i + 1} left">←</button>
+        <button type="button" class="composer-swap-btn" data-swap-right="${i}" ${i === activeCount - 1 ? 'disabled' : ''} data-tooltip="Move panel later" aria-label="Move panel ${i + 1} right">→</button>
       `;
       row.querySelector<HTMLInputElement>('[data-slot-tag]')?.addEventListener('input', (ev) => {
         this.panels[i].tag = (ev.target as HTMLInputElement).value;

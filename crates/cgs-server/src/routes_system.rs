@@ -866,8 +866,10 @@ pub(crate) fn enforce_cache_quota_safely(
         return (0, 0, total_bytes);
     }
 
-    // Oldest-modified first (LRU-like eviction by mtime).
-    files.sort_by_key(|(_, _, mtime)| *mtime);
+    // Oldest-modified first (LRU-like eviction by mtime), but HDF5 bridge snapshot cache entries
+    // go before anything else: they rebuild from local files, downloaded cutouts may not.
+    let snapcache = canonical_root.join("snapcache");
+    files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
 
     let mut evicted_files = 0_u64;
     let mut freed_bytes = 0_u64;
@@ -1886,6 +1888,14 @@ mod bounded_http_tests {
         assert!(!f1.exists());
         assert!(!f2.exists());
         assert!(f3.exists(), "newest file must be retained");
+
+        // A newer snapshot cache entry is evicted before an older downloaded file.
+        let snap = tmp_dir.join("snapcache/ab/entry.cgsbin");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(&snap, vec![0u8; 4096]).unwrap();
+        let (evicted, _, remaining) = enforce_cache_quota_safely(&tmp_dir, 5000);
+        assert_eq!((evicted, remaining), (1, 4096));
+        assert!(!snap.exists() && f3.exists(), "snapcache must go first");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

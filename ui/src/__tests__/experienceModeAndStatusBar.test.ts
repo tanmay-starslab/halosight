@@ -288,7 +288,7 @@ describe('Wave 89A: Dynamic Context-Aware StatusBar in Calm Graphite', () => {
     // Workspace-specific contextual indicators & actions
     assert.match(statusBarSrc, /if \(ws === 'cgm'\)/);
     assert.match(statusBarSrc, /data-slot="gpu-fps"/);
-    assert.match(statusBarSrc, /data-sb-cmd="toggle-orbit"/);
+    assert.match(statusBarSrc, /data-sb-cmd="toggle-virial"/);
 
     assert.match(statusBarSrc, /if \(ws === 'fits'\)/);
     assert.match(statusBarSrc, /data-sb-cmd="cycle-axis"/);

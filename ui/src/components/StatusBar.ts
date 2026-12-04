@@ -23,7 +23,6 @@ export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
 export type SpectraFrameMode = 'rest' | 'obs';
 
 export interface StatusBarActions {
-  onSaveSnapshot?: () => void;
   onCycleProjectionAxis?: (nextAxis: ProjectionAxisId) => void;
   onToggleLive3DSync?: () => void;
   onTogglePvSlit?: () => void;
@@ -66,17 +65,13 @@ const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 18, 'sb-icon');
 const SB_CREDITS_ICON = renderShellGlassIcon('status-credits', 18, 'sb-icon');
 const SB_GITHUB_ICON = renderShellGlassIcon('status-github', 18, 'sb-icon');
 const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 18, 'sb-icon');
-const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 18, 'sb-icon');
 const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 18, 'sb-icon');
-const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 18, 'sb-icon');
 const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 18, 'sb-icon');
 const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 18, 'sb-icon');
 const renderSbPngIcon = () => renderShellGlassIcon('status-png', 18, 'sb-icon');
 const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 18, 'sb-icon');
 const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 18, 'sb-icon');
 const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 18, 'sb-icon');
-const renderSbSoundIcon = (enabled: boolean) =>
-  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 18, 'sb-icon');
 
 const ANGLE_VENDOR_PART_RE =
   /^(?:(?:apple|nvidia|amd|intel|google|ati|microsoft|qualcomm|arm|mesa(?:\/x\.org)?|vmware|parallels|broadcom|imagination|vivante|x\.org|advanced\s+micro\s+devices)(?:\s+(?:technologies|corporation|corp\.?|inc\.?|llc|ltd\.?|co\.?|semiconductor|graphics|electronics))*\.?(?:\s*\([^()]*\))?|inc\.?|corp\.?|llc|ltd\.?)$/i;
@@ -340,7 +335,6 @@ export class StatusBar {
   private activityBtnEl!: HTMLButtonElement;
   private activityLedEl!: HTMLElement;
   private activityCountEl!: HTMLElement;
-  private soundBtnEl!: HTMLButtonElement;
   private remoteHost: string | null = null;
   private activeWorkspace: WorkspaceId;
   private telemetrySample: StatusBarTelemetrySample = { fps: null, renderer: 'WebGL2' };
@@ -359,7 +353,6 @@ export class StatusBar {
   private unsubStore: (() => void) | null = null;
   private unsubActivity: (() => void) | null = null;
   private unsubWorkspace: (() => void) | null = null;
-  private unsubSound: (() => void) | null = null;
   private unsubMacro: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
 
@@ -377,7 +370,6 @@ export class StatusBar {
     this.renderShell();
     this.sync(store.get());
     this.syncActivity(activityStore.get());
-    this.syncSound(tactileSound.isEnabled());
 
     this.unsubStore = store.subscribe((state) => {
       const nextWs = resolveEffectiveWorkspace(workspaceRouter.getActive(), state.layoutMode);
@@ -389,7 +381,6 @@ export class StatusBar {
       this.activeWorkspace = resolveEffectiveWorkspace(ws, store.get().layoutMode);
       this.sync(store.get());
     });
-    this.unsubSound = tactileSound.subscribe((enabled) => this.syncSound(enabled));
     this.unsubMacro = macroStore.subscribe((mState) => {
       this.macroState = mState;
       if (this.activeWorkspace === 'studio') {
@@ -487,17 +478,6 @@ export class StatusBar {
           <span class="sb-btn-label">Activity</span>
           <span class="sb-activity-count" data-slot="activity-count" hidden>0</span>
         </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-action="toggle-tactile-sound"
-          aria-pressed="false"
-          aria-label="Enable Tactile Sound"
-          data-tip-title="Tactile Sound: Off"
-          data-tip="Toggle subtle WebAudio micro-click feedback."
-        >
-          ${renderSbSoundIcon(false)}
-        </button>
         <span class="status-sep sb-sep" aria-hidden="true"></span>
         <a
           class="status-link-btn"
@@ -534,16 +514,10 @@ export class StatusBar {
     this.activityBtnEl = this.el.querySelector('[data-action="toggle-bg-activity"]')!;
     this.activityLedEl = this.el.querySelector('[data-slot="activity-led"]')!;
     this.activityCountEl = this.el.querySelector('[data-slot="activity-count"]')!;
-    this.soundBtnEl = this.el.querySelector('[data-action="toggle-tactile-sound"]')!;
 
     this.activityBtnEl.addEventListener('click', () => {
       const opened = activityStore.toggle();
       uisfx.play(opened ? 'popover-open' : 'click');
-    });
-
-    this.soundBtnEl.addEventListener('click', () => {
-      const next = tactileSound.toggle();
-      this.syncSound(next);
     });
 
     this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
@@ -567,22 +541,12 @@ export class StatusBar {
   private runContextCommand(cmd: string): void {
     const st = store.get();
     switch (cmd) {
-      case 'toggle-orbit': {
-        const next = !st.autoOrbit;
-        tactileSound.playToggle(next);
-        store.patch({ autoOrbit: next });
-        break;
-      }
       case 'toggle-virial': {
         const next = !st.layers.virialShell;
         tactileSound.playToggle(next);
         store.updateLayers({ virialShell: next });
         break;
       }
-      case 'save-snapshot':
-        tactileSound.playClick();
-        this.actions.onSaveSnapshot?.();
-        break;
       case 'cycle-axis': {
         const idx = PROJECTION_AXES.indexOf(this.map2DState.axis);
         const nextAxis = PROJECTION_AXES[(idx + 1) % PROJECTION_AXES.length];
@@ -673,15 +637,6 @@ export class StatusBar {
     }
   }
 
-  private syncSound(enabled: boolean): void {
-    if (!this.soundBtnEl) return;
-    this.soundBtnEl.innerHTML = renderSbSoundIcon(enabled);
-    this.soundBtnEl.setAttribute('aria-pressed', String(enabled));
-    const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
-    this.soundBtnEl.setAttribute('aria-label', label);
-    this.soundBtnEl.dataset.tipTitle = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
-  }
-
   private sync(state: StudioState): void {
     const t = state.telemetry;
     const obj = state.activeObject;
@@ -726,18 +681,6 @@ export class StatusBar {
       this.centerCtxEl.innerHTML = `
         <button
           type="button"
-          class="sb-icon-btn${state.autoOrbit ? ' is-active' : ''}"
-          data-sb-cmd="toggle-orbit"
-          aria-pressed="${String(state.autoOrbit)}"
-          aria-label="Toggle Auto-Orbit"
-          data-tip-title="Toggle Auto-Orbit"
-          data-tip-shortcut="O"
-        >
-          ${renderSbOrbitIcon()}
-          <span class="sb-btn-label">Orbit</span>
-        </button>
-        <button
-          type="button"
           class="sb-icon-btn${state.layers.virialShell ? ' is-active' : ''}"
           data-sb-cmd="toggle-virial"
           aria-pressed="${String(state.layers.virialShell)}"
@@ -746,16 +689,6 @@ export class StatusBar {
         >
           ${renderSbVirialIcon()}
           <span class="sb-btn-label">Virial Ring</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-sb-cmd="save-snapshot"
-          aria-label="Save 3D Snapshot PNG"
-          data-tip-title="Save 3D Snapshot (PNG)"
-        >
-          ${renderSbCameraIcon()}
-          <span class="sb-btn-label">Snapshot</span>
         </button>
       `;
       return;
@@ -933,8 +866,6 @@ export class StatusBar {
     this.unsubActivity = null;
     this.unsubWorkspace?.();
     this.unsubWorkspace = null;
-    this.unsubSound?.();
-    this.unsubSound = null;
     this.unsubMacro?.();
     this.unsubMacro = null;
     this.unsubSettings?.();

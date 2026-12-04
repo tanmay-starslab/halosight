@@ -1,4 +1,10 @@
-import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
+import {
+  fetchHostedCatalog,
+  selectHostedSightlineEntry,
+  toServerAssetUrl,
+  type HostedSightlineEntry,
+} from '../api/coreClient';
+import { hasHostedVizPack } from '../lib/hostedVizCube';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -1169,7 +1175,7 @@ export class Viewport3D {
     iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
     iframe.title = 'HaloSight Unified 3D Renderer';
     iframe.referrerPolicy = 'same-origin';
-    iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
+    iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
     this.el.appendChild(iframe);
@@ -1728,9 +1734,28 @@ export class Viewport3D {
     }
   }
 
+  private syncRaySeq = 0;
+
   /** Send the selected sightline (sid, and survey endpoints when known) so the 3D ray matches the spectra. */
   private postSyncRay(state: StudioState): void {
-    const activeSid = store.getSelectedSightlineId();
+    const seq = ++this.syncRaySeq;
+    const obj = state.activeObject;
+    if (!store.getSelectedSightlineId() && store.shouldMatchNearestSightline() && hasHostedVizPack(obj)) {
+      // Nearest-match mode: draw the hosted ray Spectra casts for this geometry (same pick), without pinning its sid.
+      const ray = { ...state.ray };
+      void fetchHostedCatalog(obj)
+        .then((cat) => (cat ? selectHostedSightlineEntry(cat, obj, ray, null, true)?.entry.id ?? null : null))
+        .catch(() => null)
+        .then((nearestSid) => {
+          if (seq !== this.syncRaySeq || store.get().activeObject.id !== obj.id) return;
+          this.postSyncRayPayload(state, nearestSid);
+        });
+      return;
+    }
+    this.postSyncRayPayload(state, store.getSelectedSightlineId());
+  }
+
+  private postSyncRayPayload(state: StudioState, activeSid: string | null): void {
     const surveyMatch =
       activeSid && this.pendingLocalSurvey
         ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null

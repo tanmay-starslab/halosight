@@ -349,7 +349,7 @@ export class ShortcutsModal {
             class="icon-btn"
             data-shortcuts-close
             aria-label="Close keyboard shortcuts"
-            title="Close (Esc)"
+            data-tooltip="Close (Esc)"
           >${iconSvg('close', 14)}</button>
         </div>
 

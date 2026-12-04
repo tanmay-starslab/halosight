@@ -2533,7 +2533,7 @@ export class AskChatDrawer {
       workspaceBtn.className = 'ask-hdr-btn';
       workspaceBtn.setAttribute('data-ask-workspace', '');
       workspaceBtn.setAttribute('aria-label', 'Open AI Science Workspace');
-      workspaceBtn.title = 'Open Agent Dashboard (Tasks, Artifacts, Skills, Automations, BYO-AI)';
+      workspaceBtn.dataset.tooltip = 'Open Agent Dashboard (Tasks, Artifacts, Skills, Automations, BYO-AI)';
       workspaceBtn.textContent = 'Workspace';
       workspaceBtn.addEventListener('click', () => {
         this.onOpenWorkspace?.();
@@ -2546,7 +2546,7 @@ export class AskChatDrawer {
     this.clearBtnEl.className = 'ask-hdr-btn';
     this.clearBtnEl.setAttribute('data-ask-clear', '');
     this.clearBtnEl.setAttribute('aria-label', 'Clear conversation');
-    this.clearBtnEl.title = 'Clear conversation history';
+    this.clearBtnEl.dataset.tooltip = 'Clear conversation history';
     const clearLabel = document.createElement('span');
     clearLabel.textContent = 'Clear';
     this.clearBtnEl.append(createSvgIcon('clear', 13), clearLabel);
@@ -2556,7 +2556,7 @@ export class AskChatDrawer {
     this.closeBtnEl.className = 'ask-hdr-btn is-icon-only';
     this.closeBtnEl.setAttribute('data-ask-close', '');
     this.closeBtnEl.setAttribute('aria-label', 'Close Ask drawer');
-    this.closeBtnEl.title = 'Close (Esc)';
+    this.closeBtnEl.dataset.tooltip = 'Close (Esc)';
     this.closeBtnEl.appendChild(createSvgIcon('close', 14));
 
     actions.append(this.clearBtnEl, this.closeBtnEl);
@@ -2639,7 +2639,7 @@ export class AskChatDrawer {
     this.sendBtnEl.className = 'ask-send-btn';
     this.sendBtnEl.setAttribute('data-ask-send', '');
     this.sendBtnEl.setAttribute('aria-label', 'Send question');
-    this.sendBtnEl.title = 'Send question (Enter)';
+    this.sendBtnEl.dataset.tooltip = 'Send question (Enter)';
     this.sendBtnEl.appendChild(createSvgIcon('send', 14));
 
     this.formEl.append(inputLabel, this.inputEl, this.sendBtnEl);
@@ -2762,7 +2762,7 @@ export class AskChatDrawer {
     const galaxySpan = document.createElement('span');
     galaxySpan.className = 'ask-ctx-item';
     galaxySpan.textContent = ctx.galaxyName;
-    galaxySpan.title = `${ctx.galaxyName} (${ctx.suite}, z = ${formatRedshift(ctx.redshift)})`;
+    galaxySpan.dataset.tooltip = `${ctx.galaxyName} (${ctx.suite}, z = ${formatRedshift(ctx.redshift)})`;
 
     const sep2 = document.createElement('span');
     sep2.className = 'ask-ctx-sep';
@@ -2813,7 +2813,7 @@ export class AskChatDrawer {
       this.modeDotEl.classList.add('is-remote');
       this.modePillEl.classList.add('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'claude');
-      this.modePillEl.title = 'Connected to Claude AI backend';
+      this.modePillEl.dataset.tooltip = 'Connected to Claude AI backend';
       this.modeLabelEl.textContent = 'Claude AI';
       if (this.quota && this.quota.clientDailyLimit > 0) {
         const remaining = Math.max(0, this.quota.clientDailyLimit - this.quota.clientDailyUsed);
@@ -2822,7 +2822,7 @@ export class AskChatDrawer {
           typeof this.quota.burstRemaining === 'number' && typeof this.quota.burstLimit === 'number'
             ? `, burst ${this.quota.burstRemaining}/${this.quota.burstLimit}`
             : '';
-        this.quotaBadgeEl.title = `Remaining daily Claude AI requests (${this.quota.clientDailyUsed} of ${this.quota.clientDailyLimit} used today${burstText})`;
+        this.quotaBadgeEl.dataset.tooltip = `Remaining daily Claude AI requests (${this.quota.clientDailyUsed} of ${this.quota.clientDailyLimit} used today${burstText})`;
         this.quotaBadgeEl.hidden = false;
       } else {
         this.quotaBadgeEl.hidden = true;
@@ -2831,7 +2831,7 @@ export class AskChatDrawer {
       this.modeDotEl.classList.remove('is-remote');
       this.modePillEl.classList.remove('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'local');
-      this.modePillEl.title =
+      this.modePillEl.dataset.tooltip =
         'Local Physics mode. Set ANTHROPIC_API_KEY on the server or configure a BYO-AI provider in Agent Workspace to enable Claude AI.';
       this.modeLabelEl.textContent = 'Local Physics';
       this.quotaBadgeEl.hidden = true;
@@ -3000,7 +3000,7 @@ export class AskChatDrawer {
           link.target = '_blank';
           link.rel = 'noopener noreferrer';
           link.setAttribute('data-ask-cite-ads', entry.bibcode);
-          link.title = `Open ${entry.shortLabel} (${entry.bibcode}) on NASA ADS`;
+          link.dataset.tooltip = `Open ${entry.shortLabel} (${entry.bibcode}) on NASA ADS`;
           const linkText = document.createElement('span');
           linkText.textContent = entry.shortLabel;
           link.append(linkText, createSvgIcon('external', 10));
@@ -3010,7 +3010,7 @@ export class AskChatDrawer {
           bibBtn.className = 'ask-cite-bib-btn';
           bibBtn.setAttribute('data-ask-cite-bibtex', entry.bibtexKey);
           bibBtn.setAttribute('aria-label', `Copy BibTeX for ${entry.shortLabel}`);
-          bibBtn.title = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
+          bibBtn.dataset.tooltip = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
           bibBtn.textContent = 'BibTeX';
           bibBtn.addEventListener('click', () => {
             uisfx.play('click');
@@ -3037,7 +3037,7 @@ export class AskChatDrawer {
         extLink.target = '_blank';
         extLink.rel = 'noopener noreferrer';
         extLink.setAttribute('data-ask-cite-lodestone', externalBackground.slug);
-        extLink.title = 'External third-party alpha background reading on lodestone.wiki';
+        extLink.dataset.tooltip = 'External third-party alpha background reading on lodestone.wiki';
         const extText = document.createElement('span');
         extText.textContent = 'External: Lodestone (alpha)';
         extLink.append(extText, createSvgIcon('external', 10));

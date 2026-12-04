@@ -196,6 +196,17 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.match(mainRs, /PermissionKind::Camera if webview\.url\(\)\.is_ok_and\(\|u\| is_app_origin\(&u\)\) => \{\s*PermissionResponse::Allow/);
     assert.match(mainRs, /PermissionKind::Microphone => PermissionResponse::Deny/);
     assert.doesNotMatch(mainRs, /PermissionKind::Microphone => (tauri::webview::)?PermissionResponse::Allow/);
+    // macOS too: with no handler, wry's WKUIDelegate grants camera and microphone to any origin or frame.
+    assert.match(
+      mainRs,
+      /#\[cfg\(any\(target_os = "linux", target_os = "macos"\)\)\]\s*let app = app\.on_permission_request\(/,
+    );
+    assert.match(mainRs, /#\[cfg\(any\(target_os = "linux", target_os = "macos"\)\)\]\s*fn is_app_origin\(/);
+    // Hands-Free asks for video only (headctl.js audio:false), so no iframe delegates the microphone.
+    const viewportSrc = readFileSync(resolve(process.cwd(), 'src/components/Viewport3D.ts'), 'utf8');
+    const allowLists = [...viewportSrc.matchAll(/\.allow = '([^']*)'/g)].map((m) => m[1]);
+    assert.ok(allowLists.some((a) => /\bcamera\b/.test(a)), '3D iframe still delegates the camera');
+    for (const allow of allowLists) assert.doesNotMatch(allow, /microphone/);
   });
 
   it('a stale stored live token cannot shadow the rotated desktop launch token on /ws/live', () => {

@@ -875,7 +875,7 @@ export class BlindFinderModal {
                 data-tip="Complete Voigt line list table with one-click CSV and ApJ deluxetable* LaTeX export."
               >4. Line-List Export</button>
             </div>
-            <button class="icon-btn" data-action="close" aria-label="Close Blind Finder" title="Close (Esc)">
+            <button class="icon-btn" data-action="close" aria-label="Close Blind Finder" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>

@@ -942,16 +942,16 @@ export class TimeSeriesStudioModal {
           </div>
           <div class="ts-header-right">
             <span class="ts-export-status" data-slot="export-status" role="status" aria-live="polite"></span>
-            <button type="button" class="ts-btn" data-action="export-webm" title="Record WebM movie using MediaRecorder">
+            <button type="button" class="ts-btn" data-action="export-webm" data-tooltip="Record WebM movie using MediaRecorder">
               ${iconSvg('download', 12)}<span>Export WebM</span>
             </button>
-            <button type="button" class="ts-btn ts-btn-primary" data-action="export-gif" title="Encode 256-color Animated GIF89a with burned-in HUD">
+            <button type="button" class="ts-btn ts-btn-primary" data-action="export-gif" data-tooltip="Encode 256-color Animated GIF89a with burned-in HUD">
               ${iconSvg('download', 12)}<span>Export GIF</span>
             </button>
-            <button type="button" class="ts-btn" data-action="export-pngs" title="Export numbered PNG frames ZIP archive">
+            <button type="button" class="ts-btn" data-action="export-pngs" data-tooltip="Export numbered PNG frames ZIP archive">
               ${iconSvg('download', 12)}<span>Export PNGs</span>
             </button>
-            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close Time-Series Studio" title="Close (Esc)">
+            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close Time-Series Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -980,7 +980,7 @@ export class TimeSeriesStudioModal {
           </div>
 
           <div class="ts-controls-row">
-            <button type="button" class="ts-btn" data-action="toggle-orbit" aria-pressed="true" title="Display smooth orbit angle telemetry in viewport HUD">
+            <button type="button" class="ts-btn" data-action="toggle-orbit" aria-pressed="true" data-tooltip="Display smooth orbit angle telemetry in viewport HUD">
               Orbit HUD: On
             </button>
           </div>
@@ -1041,12 +1041,12 @@ export class TimeSeriesStudioModal {
         <div class="ts-transport">
           <div class="ts-transport-row">
             <div class="ts-transport-left">
-              <button type="button" class="ts-btn ts-btn-primary" data-action="play-pause" title="Play or Pause (Space)">
+              <button type="button" class="ts-btn ts-btn-primary" data-action="play-pause" data-tooltip="Play or Pause (Space)">
                 Play
               </button>
-              <button type="button" class="ts-btn" data-action="step-back" title="Step Backward">Prev</button>
-              <button type="button" class="ts-btn" data-action="step-fwd" title="Step Forward">Next</button>
-              <button type="button" class="ts-btn" data-action="toggle-mode" title="Toggle Loop or Boomerang playback">
+              <button type="button" class="ts-btn" data-action="step-back" data-tooltip="Step Backward">Prev</button>
+              <button type="button" class="ts-btn" data-action="step-fwd" data-tooltip="Step Forward">Next</button>
+              <button type="button" class="ts-btn" data-action="toggle-mode" data-tooltip="Toggle Loop or Boomerang playback">
                 Mode: Loop
               </button>
               <select class="ts-select" data-slot="fps-select" aria-label="Playback FPS">
@@ -1055,7 +1055,7 @@ export class TimeSeriesStudioModal {
                 <option value="24">24 fps</option>
                 <option value="30">30 fps</option>
               </select>
-              <button type="button" class="ts-btn" data-action="toggle-smooth" aria-pressed="true" title="4x temporal subframe interpolation">
+              <button type="button" class="ts-btn" data-action="toggle-smooth" aria-pressed="true" data-tooltip="4x temporal subframe interpolation">
                 4x Subframes: On
               </button>
             </div>
@@ -1506,7 +1506,7 @@ export class TimeSeriesStudioModal {
     this.ticksWrap.innerHTML = epochs
       .map(
         (ep) => `
-          <button type="button" class="ts-epoch-tick" data-epoch-idx="${ep.epoch_idx}" title="Jump to Snap ${ep.snap_num}">
+          <button type="button" class="ts-epoch-tick" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
             <span>z=${ep.redshift.toFixed(2)}</span>
             <span class="ts-tick-sub">${ep.lookback_gyr.toFixed(1)} Gyr</span>
           </button>

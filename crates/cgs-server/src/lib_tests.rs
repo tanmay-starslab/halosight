@@ -3000,6 +3000,8 @@ use std::io::Read;
         assert!(wide.elapsed_ms >= 0.0);
         assert_eq!(wide.vram_bytes, 32 * 32 * 32);
         assert!(wide.quantized_u8_b64.is_none());
+        // No snapshot is loaded, so the brick comes from the tagged synthetic demo.
+        assert_eq!(wide.source, "demo-voronoi-cgm");
 
         // 2. 10x deeper camera-locked zoom brick around off-center focus (half_size = 10 kpc, dim = 32 -> 625 pc)
         let resp_zoom = app
@@ -7225,7 +7227,7 @@ use std::io::Read;
         let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
-            engine_mode: "Native Rust + Local CLOUDY Bridge".to_string(),
+            engine_mode: "Native Rust, CLOUDY detected".to_string(),
             install_hint: "hint".to_string(),
         };
         let redacted = crate::redact_cloudy_bridge_status(raw_status);
@@ -8151,6 +8153,135 @@ use std::io::Read;
         let raw_voxels = r_bin.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(raw_voxels.len(), 16 * 16 * 16);
         assert_eq!(routes_volume::encode_base64(&raw_voxels), b64);
+    }
+
+    async fn post_clipmap(
+        app: &axum::Router,
+        body: serde_json::Value,
+        binary: bool,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/local-viz/clipmap")
+            .header(header::CONTENT_TYPE, "application/json");
+        if binary {
+            req = req.header(header::ACCEPT, "application/octet-stream");
+        }
+        app.clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_clipmap_binary_headers_round_trip_json_at_pc_scale_odd_dim() {
+        let cache_dir = test_temp::unique_test_dir("clipmap-hdr-parity");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let snap = GasSnapshot::generate_synthetic_cgm(2048, 4242);
+        let _ = state.load_snapshot_blocking(snap, "unit-test-cgm".to_string());
+        let app = build_router(state);
+        // 1e-3 kpc / 17 voxels: fixed 6-decimal headers would read 0.000118 (0.3% off).
+        let body = serde_json::json!({
+            "center_kpc": [0.123456789, -1.0e-7, 2.5],
+            "half_size_kpc": 1.0e-3,
+            "dim": 17,
+            "field": "T",
+            "include_data": true
+        });
+        let r_json = post_clipmap(&app, body.clone(), false).await;
+        assert_eq!(r_json.status(), StatusCode::OK);
+        let json_hdr_source = r_json
+            .headers()
+            .get("x-cgs-source")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let j: LocalVizClipmapResponse =
+            serde_json::from_slice(&r_json.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j.source, "unit-test-cgm");
+        assert_eq!(json_hdr_source.as_deref(), Some("unit-test-cgm"));
+        assert_eq!(j.dim, 17);
+
+        let r_bin = post_clipmap(&app, body, true).await;
+        assert_eq!(r_bin.status(), StatusCode::OK);
+        let h = r_bin.headers().clone();
+        let hs = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap().to_string();
+        let hf = |k: &str| hs(k).parse::<f64>().unwrap();
+        assert_eq!(hs("x-cgs-source"), "unit-test-cgm");
+        assert_eq!(hs("x-cgs-dim"), "17");
+        assert_eq!(hs("x-cgs-field"), j.field);
+        // serde_json's default float parser can be 1 ulp off, so compare to 1e-14 relative
+        // (the old fixed-decimal headers were off by percent).
+        let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-14 * b.abs(), "{a} vs {b}");
+        close(hf("x-cgs-voxel-size-kpc"), j.voxel_size_kpc);
+        close(hf("x-cgs-voxel-size-pc"), j.voxel_size_pc);
+        close(hf("x-cgs-half-size-kpc"), j.half_size_kpc);
+        assert_eq!(hf("x-cgs-half-size-kpc"), 1.0e-3);
+        assert_eq!(hf("x-cgs-voxel-size-kpc"), 2.0e-3 / 17.0);
+        let center: Vec<f64> = hs("x-cgs-center-kpc")
+            .split(',')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(center, vec![0.123456789, -1.0e-7, 2.5]);
+        for (a, b) in center.iter().zip(j.center_kpc) {
+            close(*a, b);
+        }
+        assert_eq!(hs("x-cgs-min").parse::<f32>().unwrap(), j.min_val);
+        assert_eq!(hs("x-cgs-max").parse::<f32>().unwrap(), j.max_val);
+        assert_eq!(hs("x-cgs-non-empty-voxels"), j.non_empty_voxels.to_string());
+        assert_eq!(hs("x-cgs-vram-bytes"), (17 * 17 * 17).to_string());
+        let raw = r_bin.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(raw.len(), 17 * 17 * 17);
+        assert_eq!(routes_volume::encode_base64(&raw), j.quantized_u8_b64.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_clipmap_rejects_unknown_field_and_sub_minimum_half_size() {
+        let cache_dir = test_temp::unique_test_dir("clipmap-errors");
+        let app = build_router(AppState::new("ui/dist", &cache_dir));
+        let bad_field = post_clipmap(
+            &app,
+            serde_json::json!({"demo_voronoi": true, "half_size_kpc": 10.0, "field": "not_a_field"}),
+            false,
+        )
+        .await;
+        assert_eq!(bad_field.status(), StatusCode::BAD_REQUEST);
+        let tiny = cgs_core::clipmap::MIN_HALF_SIZE_KPC * 0.5;
+        for hs in [0.0, tiny] {
+            let r = post_clipmap(
+                &app,
+                serde_json::json!({"demo_voronoi": true, "half_size_kpc": hs}),
+                false,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "half_size_kpc={hs}");
+        }
+        let at_min = post_clipmap(
+            &app,
+            serde_json::json!({"demo_voronoi": true, "half_size_kpc": cgs_core::clipmap::MIN_HALF_SIZE_KPC, "dim": 16}),
+            false,
+        )
+        .await;
+        assert_eq!(at_min.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_clipmap_empty_brick_far_from_gas() {
+        let cache_dir = test_temp::unique_test_dir("clipmap-empty");
+        let app = build_router(AppState::new("ui/dist", &cache_dir));
+        let r = post_clipmap(
+            &app,
+            serde_json::json!({"demo_voronoi": true, "center_kpc": [1.0e6, 0.0, 0.0], "half_size_kpc": 5.0, "dim": 16, "include_data": true}),
+            false,
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let j: LocalVizClipmapResponse =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j.source, "demo-voronoi-cgm");
+        assert_eq!(j.cells_in_frustum, 0);
+        assert_eq!(j.non_empty_voxels, 0);
+        let bytes = decode_base64_for_test(j.quantized_u8_b64.as_deref().unwrap()).unwrap();
+        assert!(bytes.iter().all(|&q| q == 0));
     }
 
     #[tokio::test]
