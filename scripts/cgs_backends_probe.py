@@ -322,9 +322,11 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         category="Galaxy, ISM & Stars",
         import_name="spectralradex",
         pip_package="spectralradex",
-        install_cmd="pip install git+https://github.com/uclchem/SpectralRadex.git",
-        upgrade_cmd="pip install --upgrade git+https://github.com/uclchem/SpectralRadex.git",
-        mamba_cmd="pip install git+https://github.com/uclchem/SpectralRadex.git",
+        # PyPI has wheels for CPython 3.9-3.11 only; the git source builds with numpy.distutils
+        # (removed in Python 3.12) and needs a Fortran compiler, so it is not a better default.
+        install_cmd="pip install spectralradex",
+        upgrade_cmd="pip install --upgrade spectralradex",
+        mamba_cmd="pip install spectralradex",
         binary_names=("radex",),
         min_version="0.3.0",
         supported_extensions=(".dat", ".csv", ".fits"),

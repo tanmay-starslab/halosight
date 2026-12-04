@@ -150,13 +150,13 @@ def test_cli_main_emits_valid_json(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 # 89C: these pip names do not exist on PyPI (checked 2026-12-04), so a copied bulk "pip install ..."
-# failed as a whole. spectralradex is on PyPI but ships only cp39-cp311 wheels and no sdist, so it
-# fails on Python 3.12+. They now install from the upstream repository or say there is no pip package.
+# failed as a whole. They now install from the upstream repository or say there is no pip package.
+# spectralradex is on PyPI (wheels for CPython 3.9-3.11 only) and keeps its pip name.
 @pytest.mark.parametrize("pkg_id,expected", [
     ("pyigm", "pip install git+https://github.com/pyigm/pyigm.git"),
     ("rbcodes", "pip install git+https://github.com/rongmon/rbcodes.git"),
     ("cigale", "pip install git+https://gitlab.lam.fr/cigale/cigale.git"),
-    ("radex", "pip install git+https://github.com/uclchem/SpectralRadex.git"),
+    ("radex", "pip install spectralradex"),
     ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git"),
 ])
 def test_install_cmds_point_at_real_sources(pkg_id: str, expected: str) -> None:
