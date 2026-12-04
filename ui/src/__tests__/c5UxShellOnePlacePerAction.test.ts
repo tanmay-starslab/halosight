@@ -46,7 +46,12 @@ describe('c5 UX shell: one visible place per action', () => {
 
 describe('c5 UX shell: one loading indicator in the 3D view', () => {
   it('hides the progress sentence while an unsettled LOD stage is up and sends it as the pill tooltip', () => {
-    assert.match(unified3d, /html\.cgs-lod-live #v3d-stage \.v3d-msg\[data-prog="1"\]\s*\{\s*display:\s*none !important;/);
+    assert.match(
+      unified3d,
+      /@media \(min-width: 480px\) \{\s*html\.cgs-lod-live #v3d-stage \.v3d-msg\[data-prog="1"\]\s*\{\s*display:\s*none !important;/,
+    );
+    // the host hides its pill below the same width, so the sentence must stay there (never zero indicators)
+    assert.match(src('components/Viewport3D.ts'), /cgs-hud-lane-compact', width > 0 && width < 480/);
     assert.match(unified3d, /classList\.toggle\("cgs-lod-live", !info\.settled\)/);
     assert.match(unified3d, /tooltip: sentence/);
     // errors are never tagged as progress, so they still show
