@@ -1533,6 +1533,7 @@ fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String>
 pub(crate) async fn ray_cast_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<RayCastApiRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -1671,7 +1672,7 @@ pub(crate) async fn ray_cast_handler(
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -2126,6 +2127,7 @@ pub struct RayBundleApiRequest {
 
 pub(crate) async fn ray_bundle_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RayBundleApiRequest>,
 ) -> Response {
     let Some(ion_id) = parse_ion_id(&req.ion) else {
@@ -2189,7 +2191,7 @@ pub(crate) async fn ray_bundle_handler(
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(payload) => crate::binary_payload::respond(&headers, payload),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
@@ -2393,7 +2395,11 @@ fn build_ray_from_angles(
     }
 }
 
-async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+async fn execute_spectrum_request(
+    state: AppState,
+    headers: HeaderMap,
+    req: SpectrumPostRequest,
+) -> Response {
     let bad = |msg: String| {
         (
             StatusCode::BAD_REQUEST,
@@ -2477,7 +2483,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         .await
         {
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                return (StatusCode::OK, Json(json_val)).into_response();
+                return crate::binary_payload::respond(&headers, json_val);
             }
         }
     }
@@ -2597,7 +2603,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -2610,6 +2616,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
 
 pub(crate) async fn spectrum_get_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<SpectrumQueryRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -2690,18 +2697,19 @@ pub(crate) async fn spectrum_get_handler(
         include_absorbers: false,
         spice: None,
     };
-    execute_spectrum_request(state, req).await
+    execute_spectrum_request(state, headers, req).await
 }
 
 pub(crate) async fn spectrum_post_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<SpectrumPostRequest>,
 ) -> Response {
     if q.model.is_some() {
         req.model = q.model;
     }
-    execute_spectrum_request(state, req).await
+    execute_spectrum_request(state, headers, req).await
 }
 
 #[cfg(test)]

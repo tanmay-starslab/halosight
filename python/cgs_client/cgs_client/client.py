@@ -53,6 +53,55 @@ _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 
+BINARY_MIME = "application/x-cgs-bin"
+_BINARY_ACCEPT = f"{BINARY_MIME}, application/json;q=0.9"
+_BINARY_MAGIC = b"CGSBIN01"
+_BINARY_DTYPES = {"f32": ("f", 4), "f64": ("d", 8)}
+
+
+def decode_binary_payload(raw: bytes) -> Any:
+    """Decode a CGSBIN01 body to the JSON tree the server would have sent as text.
+
+    Layout: ``crates/cgs-server/src/binary_payload.rs``. Float blocks become lists of ``float``
+    (bit-exact), and NaN becomes ``None``, because JSON writes non-finite numbers as ``null``.
+    """
+    if len(raw) < 12 or raw[:8] != _BINARY_MAGIC:
+        raise ValueError("not a CGSBIN01 payload")
+    (head_len,) = struct.unpack_from("<I", raw, 8)
+    start = 12 + head_len
+    if start > len(raw):
+        raise ValueError("CGSBIN01 header overruns the payload")
+    head = json.loads(raw[12:start].decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+
+    def block(ref: Any) -> list[float | None] | None:
+        if not (isinstance(ref, list) and len(ref) == 3 and ref[0] in _BINARY_DTYPES):
+            return None
+        _, off, n = ref
+        if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (off, n)):
+            return None
+        code, width = _BINARY_DTYPES[ref[0]]
+        lo = start + off
+        if lo + n * width > len(raw):
+            raise ValueError("CGSBIN01 block overruns the payload")
+        vals = array.array(code, raw[lo : lo + n * width])
+        if sys.byteorder != "little":
+            vals.byteswap()
+        return [None if v != v else v for v in vals]
+
+    def walk(v: Any) -> Any:
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            if len(v) == 1 and "$cgsbin" in v:
+                arr = block(v["$cgsbin"])
+                if arr is not None:
+                    return arr
+            return {k: walk(x) for k, x in v.items()}
+        return v
+
+    return walk(head)
+
+
 def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
     if method.upper() in _IDEMPOTENT_HTTP_METHODS:
         return True
@@ -720,6 +769,7 @@ class CgsClient:
         path: str,
         body: dict[str, Any] | None = None,
         query: dict[str, Any] | None = None,
+        binary: bool = False,
     ) -> Any:
         url = f"{self.base_url}{path}"
         if query:
@@ -727,7 +777,7 @@ class CgsClient:
             if clean_q:
                 url = f"{url}?{urllib.parse.urlencode(clean_q)}"
 
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": _BINARY_ACCEPT if binary else "application/json"}
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -743,11 +793,15 @@ class CgsClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    parsed = (
-                        json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
-                        if raw
-                        else {}
-                    )
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if binary and raw and ctype == BINARY_MIME:
+                        parsed = decode_binary_payload(raw)
+                    else:
+                        parsed = (
+                            json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+                            if raw
+                            else {}
+                        )
                     return wrap_response(parsed, endpoint=path)
             except urllib.error.HTTPError as exc:
                 try:
@@ -1033,8 +1087,13 @@ class CgsClient:
         run_voigt_fit: bool = False,
         model: str | None = None,
         include_samples: bool = False,
+        binary: bool = False,
     ) -> dict[str, Any]:
-        """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`."""
+        """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`.
+
+        ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON)
+        and returns the same values.
+        """
         origin_vec = _validate_vec3(origin_kpc, "origin_kpc")
         dir_vec = _validate_vec3(direction, "direction")
         if math.sqrt(dir_vec[0] ** 2 + dir_vec[1] ** 2 + dir_vec[2] ** 2) <= 1e-12:
@@ -1093,7 +1152,8 @@ class CgsClient:
             body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
-        return self._request_json("POST", "/api/ray/cast", body)
+        # Default calls keep the plain signature that callers and test doubles rely on.
+        return self._request_json("POST", "/api/ray/cast", body, **({"binary": True} if binary else {}))
 
     def radial_profiles(
         self,
@@ -1635,12 +1695,18 @@ class CgsClient:
     def maps_render(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        binary: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Render a 2D temet-style field map (`POST /api/maps/render`)."""
+        """Render a 2D temet-style field map (`POST /api/maps/render`).
+
+        ``binary=True`` fetches the pixels as lossless raw floats and returns the same values.
+        """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
-        return self._request_json("POST", "/api/maps/render", body)
+        # Default calls keep the plain signature that callers and test doubles rely on.
+        return self._request_json("POST", "/api/maps/render", body, **({"binary": True} if binary else {}))
 
     def maps_fits(
         self,

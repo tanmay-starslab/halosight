@@ -16,6 +16,7 @@ import {
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 export type ProjectionMapId =
   | 'xray_soft'
   | 'xray_hard'
@@ -756,7 +757,7 @@ export class MultiMessengerModal {
     try {
       const res = await fetch(`${API_BASE}/api/projections/map`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         signal: controller.signal,
         body: JSON.stringify({
           maps: this.panelKinds,
@@ -769,7 +770,7 @@ export class MultiMessengerModal {
         const text = await res.text();
         throw new Error(`HTTP ${res.status}: ${text}`);
       }
-      const data = (await res.json()) as ProjectionMapResponse;
+      const data = await readPayload<ProjectionMapResponse>(res);
       if (seq !== this.mapReqSeq) return;
       this.bundle = data;
       this.cachedMapCanvases = [null, null, null, null];

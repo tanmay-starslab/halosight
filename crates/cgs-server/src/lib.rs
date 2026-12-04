@@ -9,6 +9,7 @@ pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
 pub mod bayesian_api;
+pub(crate) mod binary_payload;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod bounded_http;

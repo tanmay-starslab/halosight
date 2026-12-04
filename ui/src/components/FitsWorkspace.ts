@@ -72,6 +72,7 @@ import {
   prepareStretchContext,
   type StretchContext,
 } from './Observatory2DInspector';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -1800,14 +1801,14 @@ export class FitsWorkspace {
       );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         body: JSON.stringify(reqBody),
         signal: ctrl.signal,
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const resp = (await res.json()) as BackendFieldMapResponse;
+      const resp = await readPayload<BackendFieldMapResponse>(res);
       if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
       const w = Number(resp.width);
       const h = Number(resp.height);

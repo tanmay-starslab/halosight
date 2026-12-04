@@ -148,10 +148,11 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
 /// `POST /api/maps/render` returns a [`FieldMap`] as JSON (NaN pixels serialise as `null`).
 pub async fn maps_render_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     match render(&state, req).await {
-        Ok(map) => Json(map).into_response(),
+        Ok(map) => crate::binary_payload::respond(&headers, map),
         Err(resp) => *resp,
     }
 }
