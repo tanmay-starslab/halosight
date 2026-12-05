@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -215,6 +216,25 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert len(data["corner_marginals"]["pairs_2d"]) == 6
     assert data["reproducible_script"].strip()
     assert "@" in data["bibtex"]
+
+
+@pytest.mark.parametrize("sampler", ["emcee", "dynesty"])
+def test_missing_requested_sampler_is_named_in_the_provenance_note(tmp_path: Path, sampler: str) -> None:
+    for name in ("emcee", "dynesty"):  # hide both, as in a managed env without them
+        (tmp_path / f"{name}.py").write_text("raise ImportError('hidden by test')\n")
+    proc = subprocess.run(
+        [sys.executable, str(WORKER), "--mode", "run"],
+        input=json.dumps({"engine": "bagpipes", "sampler": sampler, "n_walkers": 12, "n_steps": 30, "seed": 3}),
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["sampler_used"] == "builtin_affine_mcmc"
+    assert f"Requested sampler '{sampler}' is not installed" in data["provenance_note"]
 
 
 def test_run_rejects_invalid_engine_and_inverted_priors() -> None:

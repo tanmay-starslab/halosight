@@ -739,12 +739,17 @@ async fn overlay_managed_status(bytes: Vec<u8>, groups: &[(&'static str, String)
         })
         .unwrap_or_default();
     val["any_upstream_available"] = serde_json::json!(!available.is_empty());
-    if !available.is_empty() {
-        val["message"] = serde_json::json!(format!(
+    // Same wording as the worker's `status`, so the message never names an engine the rows deny.
+    val["message"] = serde_json::json!(if available.is_empty() {
+        "No upstream RT/photoionization binaries or packages found in PATH/Python; \
+         native deck generation and analytical physics preview are ready."
+            .to_string()
+    } else {
+        format!(
             "Detected upstream RT/photoionization backends: {}.",
             available.join(", ")
-        ));
-    }
+        )
+    });
     serde_json::to_vec(&val).unwrap_or(bytes)
 }
 
@@ -924,6 +929,25 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_failed_env_probe_leaves_no_message_naming_the_engine() {
+        let base = serde_json::json!({
+            "engines": [{ "id": "pyneb", "available": true, "version": "1.1.32" }],
+            "any_upstream_available": true,
+            "message": "Detected upstream RT/photoionization backends: pyneb.",
+        });
+        let groups = [("cgm", "/nonexistent/halosight-test/python".to_string())];
+        let out = overlay_managed_status(serde_json::to_vec(&base).unwrap(), &groups).await;
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["engines"][0]["available"], false);
+        assert_eq!(v["any_upstream_available"], false);
+        assert!(
+            !v["message"].as_str().unwrap().contains("pyneb"),
+            "{}",
+            v["message"]
+        );
+    }
 
     #[test]
     fn validate_deck_params_accepts_valid_and_rejects_injection() {
