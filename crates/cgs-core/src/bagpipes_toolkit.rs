@@ -2938,6 +2938,10 @@ mod tests {
                 assert!(ok, "{id} seed {seed}: percentiles outside prior {p:?}");
                 assert!(!p.constrained || p.p84 > p.p16, "{id} seed {seed}: zero-width constrained row {p:?}");
             }
+            for name in ["metallicity", "av_mag", "log_u", "veldisp"] {
+                let p = row(&res, name);
+                assert!(p.p84 > p.p16, "{id} seed {seed}: zero-width {p:?}");
+            }
         }
     }
 
@@ -2947,6 +2951,7 @@ mod tests {
         // finite-width interval for the directly fitted rows.
         for (id, seed, snr, res) in sweep(0..4, &[Some(3.0), None, Some(200.0)]) {
             let tag = format!("{id} seed {seed} snr {snr:?}");
+            assert!(!res.posterior_method.contains("not identifiable"), "{tag}: {}", res.posterior_method);
             assert!(res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws inside the prior box")), "{tag}: {}", res.posterior_method);
             for p in &res.posterior {
                 assert!(p.prior_min <= p.p16 && p.p84 <= p.prior_max, "{tag}: {p:?}");
