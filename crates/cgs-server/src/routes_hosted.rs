@@ -1078,16 +1078,20 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
         || rel_inside_portal == "data/catalog.json"
     {
         if portal == "ism" {
-            if let Some(after_data) = rel_inside_portal.strip_prefix("data/") {
-                let base =
-                    "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc";
-                return confined_upstream_url(&format!("{base}/{after_data}"), base);
-            }
+            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+            // `data/gal/<regime>/...` lives at `<regime>/...`; bare `data/...` is the RTML_50pc default.
+            let rel = match rel_inside_portal.strip_prefix("data/gal/") {
+                Some(r) => r.to_string(),
+                None => format!("RTML_50pc/{}", &rel_inside_portal["data/".len()..]),
+            };
+            return confined_upstream_url(&format!("{base}/{rel}"), base);
         }
+        // The github.io project pages now 301 to `http://<scale>.tanmaysingh.uk`, which the hosted
+        // redirect policy rejects (cross-host + HTTP downgrade), so point at the HTTPS hosts directly.
         let base = match portal {
             "cgm" => "https://galaxies.tanmaysingh.uk",
-            "icm" => "https://tanmay-starslab.github.io/icm-atlas/tng50",
-            "igm" => "https://tanmay-starslab.github.io/igm-atlas/igm",
+            "icm" => "https://icm.tanmaysingh.uk/tng50",
+            "igm" => "https://igm.tanmaysingh.uk/igm",
             _ => return None,
         };
         return confined_upstream_url(&format!("{base}/{rel_inside_portal}"), base);
