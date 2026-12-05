@@ -59,6 +59,8 @@ export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
   { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.500, fOsc: 1.63, gammaS: 2.48e9 },
   { id: 'CIII_977', ion: 'CIII', label: 'CIII 977', lambda0A: 977.0201, fOsc: 0.757, gammaS: 1.76e9 },
   { id: 'SiIV_1394', ion: 'SiIV', label: 'SiIV 1394', lambda0A: 1393.7602, fOsc: 0.513, gammaS: 8.80e8 },
+  // lambda0 and f: Morton (2003) as in lineListOverlay.ts; gamma: portal DATA gamma_s for Si IV 1403.
+  { id: 'SiIV_1403', ion: 'SiIV', label: 'SiIV 1403', lambda0A: 1402.7729, fOsc: 0.254, gammaS: 8.63e8 },
   { id: 'CIV_1548', ion: 'CIV', label: 'CIV 1548', lambda0A: 1548.2040, fOsc: 0.1899, gammaS: 2.643e8 },
   { id: 'NV_1239', ion: 'NV', label: 'NV 1239', lambda0A: 1238.821, fOsc: 0.156, gammaS: 3.40e8 },
   { id: 'OVI_1032', ion: 'OVI', label: 'OVI 1032', lambda0A: 1031.9261, fOsc: 0.1325, gammaS: 4.149e8 },
@@ -109,6 +111,13 @@ export function getIonAtomicLine(
     overrideLambda0A > 0;
 
   if (found) {
+    // An override far from the found line means another multiplet member (hosted Si IV is 1403, not 1394).
+    if (hasOverride && Math.abs(overrideLambda0A - found.lambda0A) > 0.5) {
+      const sibling = ION_ATOMIC_TABLE.find(
+        (e) => e.ion === found.ion && Math.abs(e.lambda0A - overrideLambda0A) <= 0.5,
+      );
+      if (sibling) return { ...sibling, lambda0A: overrideLambda0A };
+    }
     return {
       ...found,
       lambda0A: hasOverride ? overrideLambda0A : found.lambda0A,

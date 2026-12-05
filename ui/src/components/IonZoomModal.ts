@@ -78,7 +78,7 @@ import type {
   VoigtComponent,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, spaceIonLabel } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -254,6 +254,7 @@ const PREFERRED_METAL_PARTNERS: ReadonlyArray<string> = [
   'OVI_1032',
   'MgII_2796',
   'SiIV_1394',
+  'SiIV_1403',
   'SiIII_1206',
   'CIII_977',
   'CII_1335',
@@ -1770,28 +1771,9 @@ function ensureZoomStyles(): void {
 }
 
 function getAtomicParams(spec: IonSpectrum): AtomicParams {
-  const exact = IONS_16.find((ion) => ion.id === spec.ionId);
-  if (exact) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : exact.wavelengthA,
-      fOsc: exact.fOsc,
-      gammaS: exact.gamma,
-    };
-  }
-  const ionKey = spec.label.split(/\s+/)[0] || spec.ionId.split('_')[0];
-  const byIon = IONS_16.find((ion) => ion.ion.toLowerCase() === ionKey.toLowerCase());
-  if (byIon) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : byIon.wavelengthA,
-      fOsc: byIon.fOsc,
-      gammaS: byIon.gamma,
-    };
-  }
-  return {
-    lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : 1215.67,
-    fOsc: 0.25,
-    gammaS: 3e8,
-  };
+  // Resolve by id and rest wavelength so a hosted 1403 line never picks up the 1394 f and gamma.
+  const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+  return { lam0A: atom.lambda0A, fOsc: atom.fOsc, gammaS: atom.gammaS };
 }
 
 const cachedZoomPalette = createCachedThemePalette<ZoomPalette>((isLight, colorblindSafe) => {
@@ -4105,19 +4087,24 @@ export class IonZoomModal {
     const { spec } = this.context;
     const ionKey = getCanonicalIonKey(spec);
     const atom = getAtomicParams(spec);
+    // The server CoG has one line per species (Si IV is 1394); another member such as hosted Si IV 1403 uses the TS integrator.
+    const catalogRow = IONS_16.find((ion) => ion.ion === ionKey);
+    const serverLine = catalogRow !== undefined && Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5;
+    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(2)}`;
 
-    const cached = cogDatasetCache.get(ionKey);
+    const cached = cogDatasetCache.get(cacheKey);
     if (cached) {
       this.cogDataset = cached;
       if (cached.source === 'rust') return;
     } else {
       // Immediate fast numerical fallback so Curve of Growth draws with zero blank frames
       const fallback = buildFallbackCogDataset(ionKey, atom);
-      cogDatasetCache.set(ionKey, fallback);
+      cogDatasetCache.set(cacheKey, fallback);
       this.cogDataset = fallback;
     }
 
     const token = ++this.cogFetchToken;
+    if (!serverLine) return;
     void fetchCogDataset(ionKey, atom).then((dataset) => {
       if (token !== this.cogFetchToken || !this.openState || !this.context) return;
       if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
@@ -4924,7 +4911,7 @@ export class IonZoomModal {
     const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
 
     this.titleDotEl.style.background = bandCol;
-    this.titleLabelEl.textContent = spec.label;
+    this.titleLabelEl.textContent = spaceIonLabel(spec.label);
     this.syncBlinkControls();
     this.bandPillEl.textContent = spec.band;
     this.wavePillEl.textContent = `λ ${waveStr} Å`;
@@ -4934,7 +4921,7 @@ export class IonZoomModal {
     const inBand = isInObservatoryBand(lamObsA, obsState.preset);
     if (obsState.zObs > 0.001) {
       this.obsWavePillEl.hidden = false;
-      this.obsWavePillEl.textContent = `λ_obs ${formatObservedWavelengthA(lamObsA)} Å (z=${obsState.zObs.toFixed(2)})`;
+      this.obsWavePillEl.innerHTML = `λ<sub>obs</sub> ${formatObservedWavelengthA(lamObsA)} Å (z = ${obsState.zObs.toFixed(2)})`;
     } else {
       this.obsWavePillEl.hidden = true;
       this.obsWavePillEl.textContent = '';

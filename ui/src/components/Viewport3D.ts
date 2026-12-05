@@ -969,7 +969,8 @@ export class Viewport3D {
       }
 
       if (changed.has('uiMode')) {
-        this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        // Sent before ready too: it only flips the iframe's data-ui-mode, which hides the 3D rail under the Explorer picker.
+        this.postRaw({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
         if (state.uiMode !== 'explorer') {

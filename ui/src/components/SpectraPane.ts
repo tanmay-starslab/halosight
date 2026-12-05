@@ -138,6 +138,7 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import { copyTextWithFeedback } from '../lib/exportUtils';
 import {
   computeAngularDiameterDistanceMpc,
   computeKpcPerArcsec,
@@ -146,7 +147,7 @@ import {
   settingsStore,
 } from '../state/settingsStore';
 import { modelChangeRecasts } from '../lib/castModel';
-import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, measureMathText, spaceIonLabel } from '../utils/mathFormat';
 import {
   inVelocityWindow,
   signedVelocityLabel,
@@ -567,6 +568,7 @@ const STACK_ION_ORDER: ReadonlyArray<string> = [
   'SiIII_1206',
   'CIII_977',
   'SiIV_1394',
+  'SiIV_1403',
   'CIV_1548',
   'NV_1239',
   'OVI_1032',
@@ -1063,6 +1065,8 @@ export class SpectraPane {
   private sourceBadgeEl!: HTMLElement;
   private provenanceBadgeEl!: HTMLElement;
   private provenanceDetailEl!: HTMLElement;
+  private rayIdBtn!: HTMLButtonElement;
+  private loadingEl!: HTMLElement;
   private sightlineNavEl!: HTMLElement;
   private sightlineIndexEl!: HTMLButtonElement;
   private sightlineBEl!: HTMLElement;
@@ -3424,6 +3428,7 @@ export class SpectraPane {
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
         </div>
+        <div class="spectra-loading" data-slot="spectra-loading" role="status">Loading spectra</div>
         <aside
           class="detect-ion-rail"
           data-obs-ion-rail
@@ -3555,9 +3560,10 @@ export class SpectraPane {
 
       <div class="spectra-footer-caption" data-provenance data-slot="provenance-bar">
         <div class="spectra-footer-left">
-          <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
+          <span class="spectra-footer-provenance" data-slot="provenance-badge"></span>
           <span class="v-sep" aria-hidden="true"></span>
-          <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading hosted sightline…</span>
+          <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading spectra</span>
+          <button type="button" class="spectra-footer-ray-id" data-action="copy-ray-id" data-tip-title="Copy ray ID" hidden>Ray ID</button>
           <span class="spectra-anomaly-chip mono" data-spectra-anomaly-chip hidden></span>
         </div>
         <button
@@ -3654,6 +3660,12 @@ export class SpectraPane {
     this.provenanceFooterEl = this.el.querySelector('[data-slot="provenance-bar"]')!;
     this.provenanceBadgeEl = this.el.querySelector('[data-slot="provenance-badge"]')!;
     this.provenanceDetailEl = this.el.querySelector('[data-slot="provenance-detail"]')!;
+    this.rayIdBtn = this.el.querySelector('[data-action="copy-ray-id"]')!;
+    this.loadingEl = this.el.querySelector('[data-slot="spectra-loading"]')!;
+    this.rayIdBtn.addEventListener('click', () => {
+      const id = this.rayIdBtn.dataset.rayId;
+      if (id) void copyTextWithFeedback(id, { button: this.rayIdBtn });
+    });
     this.sightlineNavEl = this.el.querySelector('[data-slot="sightline-nav"]')!;
     this.sightlineIndexEl = this.el.querySelector<HTMLButtonElement>('[data-slot="sightline-index"]')!;
     this.sightlineBEl = this.el.querySelector('[data-slot="sightline-b"]')!;
@@ -3783,7 +3795,7 @@ export class SpectraPane {
         if (activeSpec) {
           const vf = this.getVelocityFrameInfo();
           const vDisp = nextVel * vf.scale;
-          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
+          this.hoverReadout.innerHTML = `<span>${escapeHtml(spaceIonLabel(activeSpec.label))}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
           this.hoverReadout.classList.add('visible');
           window.dispatchEvent(
             new CustomEvent('cgs:highlight-velocity', {
@@ -4786,7 +4798,7 @@ export class SpectraPane {
     ctx.font = `600 12px ${UI_SANS}`;
     let maxLabelW = 0;
     for (const s of ordered) {
-      const lw = ctx.measureText(s.label).width;
+      const lw = ctx.measureText(spaceIonLabel(s.label)).width;
       if (lw > maxLabelW) maxLabelW = lw;
     }
     const leftLabelW = Math.max(84, Math.min(116, Math.ceil(maxLabelW) + 22));
@@ -5035,7 +5047,7 @@ export class SpectraPane {
       <div class="inspector-main">
         <span class="inspector-head">
           <span class="inspector-dot" style="background:${bandCol};"></span>
-          <span class="inspector-label">${escapeHtml(spec.label)}</span>
+          <span class="inspector-label">${escapeHtml(spaceIonLabel(spec.label))}</span>
           <span class="mono inspector-band">${escapeHtml(spec.band)}</span>
         </span>
         <span class="inspector-sep" aria-hidden="true"></span>
@@ -5808,7 +5820,7 @@ export class SpectraPane {
           this.canvas.style.cursor = hit ? 'pointer' : 'default';
           if (hit) {
             const m = computeIonMetrics(hit.spec, store.get());
-            this.hoverReadout.textContent = `${hit.spec.label}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
+            this.hoverReadout.textContent = `${spaceIonLabel(hit.spec.label)}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
             this.hoverReadout.classList.add('visible');
           } else {
             this.hoverReadout.classList.remove('visible');
@@ -5906,14 +5918,14 @@ export class SpectraPane {
             const vf = this.getVelocityFrameInfo();
             const vDisp = this.hoverVel * vf.scale;
             const vDispTxt = formatSignedVelocity(vDisp);
-            this.hoverReadout.textContent = `${spec.label}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
             this.canvas.style.cursor = 'pointer';
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
-            this.hoverReadout.textContent = `${spec.label}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
@@ -5955,7 +5967,7 @@ export class SpectraPane {
             : '';
         const vf = this.getVelocityFrameInfo();
         const vDisp = this.hoverVel * vf.scale;
-        this.hoverReadout.textContent = `${spec.label}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw(true);
@@ -6228,19 +6240,23 @@ export class SpectraPane {
       isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
         ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
+    // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
+    const awaitingData = !salsaProv && this.spectra.length === 0;
     const badgeText = salsaProv
       ? salsaProv.badgeText
-      : isSynthetic
-        ? 'Offline preview'
-        : isHostedActive
-          ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
-          : 'Live Rust SALSA + CLOUDY';
+      : awaitingData
+        ? ''
+        : isSynthetic
+          ? 'Offline preview'
+          : isHostedActive
+            ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+            : 'Live Rust SALSA + CLOUDY';
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
       const badgeTip = salsaProv
         ? salsaProv.title
-        : isSynthetic
+        : isSynthetic || (isHostedActive && !awaitingData)
           ? cleanProvenance
           : '';
       if (badgeTip) {
@@ -6260,7 +6276,16 @@ export class SpectraPane {
     }
 
     if (this.provenanceDetailEl) {
-      if (salsaProv) {
+      const rayId = (isHostedActive || hasLocalSurvey) && this.activeHosted && !awaitingData ? this.activeHosted.sid : '';
+      this.rayIdBtn.hidden = !rayId;
+      this.rayIdBtn.dataset.rayId = rayId;
+      this.rayIdBtn.setAttribute('data-tip', rayId);
+      this.rayIdBtn.setAttribute('aria-label', rayId ? `Copy ray ID ${rayId}` : 'Copy ray ID');
+      if (awaitingData) {
+        this.provenanceDetailEl.textContent = this.retryBarEl?.hidden === false ? 'No spectra' : 'Loading spectra';
+        this.provenanceDetailEl.removeAttribute('data-tip-title');
+        this.provenanceDetailEl.removeAttribute('data-tip');
+      } else if (salsaProv) {
         this.provenanceDetailEl.innerHTML = salsaProv.segments
           .map((seg) => `<span>${escapeHtml(seg)}</span>`)
           .join('<span class="v-sep" aria-hidden="true"></span>');
@@ -6272,12 +6297,12 @@ export class SpectraPane {
         this.provenanceDetailEl.setAttribute('data-tip-title', 'Offline Preview');
         this.provenanceDetailEl.setAttribute('data-tip', 'No server reached: procedural spectra, not simulation data.');
       } else if (isHostedActive && this.activeHosted) {
-        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         const compTxt =
           this.activeHosted.totalComponents > 0
-            ? `${this.activeHosted.totalComponents} comps`
+            ? `${this.activeHosted.totalComponents} components`
             : `${this.spectra.length} ions`;
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${escapeHtml(compTxt)}</span>`;
+        // The ray ID lives in the copy button; b is already in the spectra header.
+        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(compTxt)}</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',
@@ -6285,7 +6310,7 @@ export class SpectraPane {
         );
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',
@@ -6866,6 +6891,8 @@ export class SpectraPane {
         this.retryMsgEl.textContent = msg.slice(0, 90);
         this.retryBarEl.hidden = false;
       }
+      if (this.loadingEl) this.loadingEl.hidden = true;
+      if (this.spectra.length === 0 && this.provenanceDetailEl) this.provenanceDetailEl.textContent = 'No spectra';
     }
   }
 
@@ -7127,6 +7154,8 @@ export class SpectraPane {
   }
 
   draw(hoverOnly = false): void {
+    // The retry bar carries the message when a cast failed, so the loading text steps aside.
+    if (this.loadingEl) this.loadingEl.hidden = this.spectra.length > 0 || this.retryBarEl?.hidden === false;
     if (this.viewMode === 'analysis') return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
@@ -7643,7 +7672,7 @@ export class SpectraPane {
       const leftFontSize = pw >= 165 ? 12.5 : 12;
 
       ctx.font = `600 ${leftFontSize}px ${UI_FONT}`;
-      let leftLabel = spec.label;
+      let leftLabel = spaceIonLabel(spec.label);
       const compactLeftLabel = leftLabel.replace(/\s+\d+(?:\.\d+)?$/, '');
       const compactLeftW = ctx.measureText(compactLeftLabel).width;
 
