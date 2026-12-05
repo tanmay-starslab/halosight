@@ -1458,9 +1458,11 @@ export class TopHeader {
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
     if (themeMenuLabel) themeMenuLabel.textContent = nextThemeLabel;
 
+    // A gated stars/dust item is not drawn, so no check; the stored choice is kept for the next object.
+    const gatedOff: Partial<Record<string, string | null>> = { stars: starReasons.stars, dust: starReasons.dust };
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);
-      if (node) node.textContent = state.layers[key] ? '✓' : '';
+      if (node) node.textContent = state.layers[key] && !gatedOff[key] ? '✓' : '';
     };
     setCheck('stars');
     setCheck('dust');

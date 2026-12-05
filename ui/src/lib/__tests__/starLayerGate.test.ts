@@ -36,6 +36,8 @@ describe('Header stars and dust toggles follow the 3D rules (render.scene.layers
     assert.match(src, /\['toggle-stars', starReasons\.stars\], \['toggle-dust', starReasons\.dust\]/);
     assert.match(src, /window\.addEventListener\(VIEW3D_RULES_EVENT, this\.onView3dRules\)/);
     assert.match(src, /if \(btn\.getAttribute\('aria-disabled'\) === 'true'\) return;/);
+    // A gated item shows no check (not drawn) while the stored choice is kept.
+    assert.match(src, /state\.layers\[key\] && !gatedOff\[key\] \? '✓' : ''/);
   });
 
   it('unified3d reports starsAvailable from the manifest (null until it loads)', () => {
