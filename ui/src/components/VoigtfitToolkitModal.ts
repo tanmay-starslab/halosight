@@ -1478,13 +1478,14 @@ export class VoigtfitToolkitModal {
     });
     ctx.restore();
 
-    // Observed spectrum (stepped)
+    // Observed spectrum (stepped). The mock noise is unclipped, so at low S/N pixels reach past
+    // the flux axis; clamp for display only, as the residuals are, to keep them out of the title.
     ctx.strokeStyle = obsColor;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     for (let i = 0; i < line.vel_kms.length; i++) {
       const x = xOf(line.vel_kms[i]);
-      const y = yFlux(line.obs_flux[i]);
+      const y = yFlux(Math.max(-0.1, Math.min(1.2, line.obs_flux[i])));
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
