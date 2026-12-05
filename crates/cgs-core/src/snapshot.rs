@@ -2301,12 +2301,16 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // CGS_SCRIPTS_DIR first: the desktop app and container images set it to the bundled scripts/.
+    let scripts_dir = std::env::var_os("CGS_SCRIPTS_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("hdf5_mmap_bridge.py"));
     let candidates = [
         PathBuf::from("scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
     ];
-    candidates.into_iter().find(|c| c.exists())
+    scripts_dir.into_iter().chain(candidates).find(|c| c.exists())
 }
 
 struct ParsedNpyArray {
