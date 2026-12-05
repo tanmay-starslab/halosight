@@ -13,7 +13,7 @@ import type {
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, LayerState, StudioState } from '../types';
-import { layerSyncPlan } from '../lib/layerSync';
+import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
   gateControl,
@@ -1003,7 +1003,7 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
-        const prevLayers = this.lastSentLayers;
+        const prevLayers = takeLayerResync() ? null : this.lastSentLayers;
         this.lastSentLayers = state.layers;
         if (this.ignoreNextLayerSync) {
           this.ignoreNextLayerSync = false;

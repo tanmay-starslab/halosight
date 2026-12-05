@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { layerSyncPlan } from '../layerSync';
+import { layerSyncPlan, requestLayerResync, takeLayerResync } from '../layerSync';
 import { DUST_LAWS } from '../../data/catalog';
 import { store } from '../../state/store';
 // @ts-expect-error -- plain JS portal module without type declarations
@@ -36,6 +36,15 @@ test('with nothing sent yet every layer is posted (first sync)', () => {
   const plan = layerSyncPlan(null, next);
   assert.deepEqual(plan.toggles.map((m) => m.layer), ['gas', 'stars', 'dust', 'dustLaw', 'virialShell', 'sightline']);
   assert.deepEqual(plan.starRender, { mix: next.starMix, mu0: next.starMu0, dustStrength: next.dustOpacity });
+});
+
+test('a session restore requests one full resync, so restored layers win over viewer drift', () => {
+  assert.equal(takeLayerResync(), false);
+  requestLayerResync();
+  assert.equal(takeLayerResync(), true);
+  assert.equal(takeLayerResync(), false, 'one-shot');
+  assert.match(read('ui/src/components/Viewport3D.ts'), /const prevLayers = takeLayerResync\(\) \? null : this\.lastSentLayers;/);
+  assert.match(read('ui/src/lib/sessionBundleDispatcher.ts'), /requestLayerResync\(\);\n    store\.updateLayers\(safeLayers\);/);
 });
 
 test('Viewport3D posts the plan against the last sent layers, and the ready sync resets that snapshot', () => {

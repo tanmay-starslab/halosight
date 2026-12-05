@@ -25,3 +25,15 @@ export function layerSyncPlan(prev: LayerState | null, next: LayerState): LayerS
   if (changed('dustOpacity')) starRender.dustStrength = next.dustOpacity;
   return { toggles, starRender: Object.keys(starRender).length ? starRender : null };
 }
+
+let fullResyncRequested = false;
+/** The next layers sync posts every key: a restored session must win over whatever the viewer drifted to. */
+export function requestLayerResync(): void {
+  fullResyncRequested = true;
+}
+/** True once after requestLayerResync(); Viewport3D then plans against null (send all). */
+export function takeLayerResync(): boolean {
+  const r = fullResyncRequested;
+  fullResyncRequested = false;
+  return r;
+}
