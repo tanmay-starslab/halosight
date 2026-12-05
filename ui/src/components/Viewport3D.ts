@@ -12,7 +12,8 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { CosmicObject, StudioState } from '../types';
+import type { CosmicObject, LayerState, StudioState } from '../types';
+import { layerSyncPlan } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
   gateControl,
@@ -726,6 +727,8 @@ export class Viewport3D {
   private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
+  /** store.layers as last sent to the iframe; the layers branch posts only what differs from it. */
+  private lastSentLayers: LayerState | null = null;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
@@ -1000,19 +1003,15 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
+        const prevLayers = this.lastSentLayers;
+        this.lastSentLayers = state.layers;
         if (this.ignoreNextLayerSync) {
           this.ignoreNextLayerSync = false;
         } else {
-          for (const k of ['gas', 'stars', 'dust', 'dustLaw'] as const) {
-            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
-          }
-          this.setStarRender({
-            mix: state.layers.starMix,
-            mu0: state.layers.starMu0,
-            dustStrength: state.layers.dustOpacity,
-          });
-          this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
-          this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+          // Only the keys that changed: re-posting the rest would undo Explorer, drawer and Render Studio choices.
+          const plan = layerSyncPlan(prevLayers, state.layers);
+          for (const msg of plan.toggles) this.post(msg);
+          if (plan.starRender) this.setStarRender(plan.starRender);
         }
         this.renderStudioPanel?.syncExternalState({
           showVirialSphere: state.layers.virialShell,
@@ -1590,6 +1589,7 @@ export class Viewport3D {
 
   private syncLiveStateAfterReady(): void {
     const state = store.get();
+    this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
