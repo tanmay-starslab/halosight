@@ -5148,7 +5148,7 @@ export class SpectraPane {
               .map((c) => `<span class="spectra-fit-chip" style="padding:1px 6px;border-radius:4px;background:var(--bg-surface-2);border:1px solid var(--border-hairline);white-space:nowrap;">${escapeHtml(formatFitComponent(c))}</span>`)
               .join('')
         : failed
-          ? `<span style="color:var(--text-muted);">fit unavailable: ${escapeHtml(failed)}. Fits run in the HaloSight engine (desktop app or local server).</span>`
+          ? `<span style="color:var(--text-muted);">fit unavailable: ${escapeHtml(failed)}</span>`
           : '<span style="color:var(--text-muted);">fitting…</span>';
       const head = fit
         ? `Fit: ${fit.nComp} ${fit.nComp === 1 ? 'comp' : 'comps'}, χ²<sub>ν</sub> ${fit.chi2nu.toFixed(2)}`
@@ -6718,7 +6718,7 @@ export class SpectraPane {
     // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
     const cos =
       !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
-      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? c.uvLsf ?? null : null;
+      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? this.castUvLsf(st) ?? null : null;
     return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
   }
 
@@ -6726,12 +6726,15 @@ export class SpectraPane {
   private ensureFits(st: StudioState): void {
     this.fitShown.clear();
     if (!st.spectraControls.showFitComponents) return;
+    const salsa = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null;
     for (const spec of this.getVisibleSpectra()) {
       if (spec.noisy.length !== spec.velocity.length || spec.velocity.length < 5) continue;
       const inp = this.fitInputFor(spec, st);
       const key = fitCacheKey(inp);
       const hit = this.fitCache.get(key);
-      if (hit) this.fitShown.set(spec.ionId, hit);
+      // SALSA spectra are noiseless flux_lsf with no stated R: nothing honest to fit against.
+      if (salsa) this.fitFailed.set(key, 'SALSA spectra carry no noise or resolving power to fit against');
+      else if (hit) this.fitShown.set(spec.ionId, hit);
       else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) {
         this.fitPending.add(key);
         this.fitQueue.set(key, inp);
@@ -6754,7 +6757,10 @@ export class SpectraPane {
       this.fitPending.delete(key);
       const r = done[i];
       if (r.status === 'fulfilled') this.fitCache.set(key, r.value);
-      else if (!ctl.signal.aborted) this.fitFailed.set(key, String((r.reason as Error)?.message ?? r.reason));
+      else if (!ctl.signal.aborted) {
+        const msg = String((r.reason as Error)?.message ?? r.reason);
+        this.fitFailed.set(key, `${msg}. Fits run in the HaloSight engine (desktop app or local server).`);
+      }
     });
     if (this.fitCache.size > 256) this.fitCache = new Map([...this.fitCache].slice(-128));
     if (ctl.signal.aborted) return;
