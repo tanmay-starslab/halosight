@@ -1049,6 +1049,10 @@ export class PianistpyToolkitModal {
         const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         if (seq !== this.requestSeq) return;
         this.statusEl.textContent = `Validation error: ${String(err.error ?? resp.statusText)}`;
+        // A rejected model must not leave the previous model's KPIs, plots and exports on screen.
+        this.lastResult = null;
+        for (const el of [this.kpiVirialEl, this.kpiMassEl, this.kpiVmaxEl, this.kpiDfEl]) el.textContent = '--';
+        this.drawCanvas();
         return;
       }
       const data = (await resp.json()) as PianistpyToolkitResponse;

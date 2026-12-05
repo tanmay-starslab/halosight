@@ -556,3 +556,33 @@ def test_aodm_v90_cdf_excludes_signed_continuum_noise():
     # Non-negative CDF for v_90 and v_centroid must remain unaffected by F > 1 wing pixels
     assert abs(noisy["summary"]["v_90_kms"] - base["summary"]["v_90_kms"]) < 1.0
     assert abs(noisy["summary"]["v_centroid_kms"] - base["summary"]["v_centroid_kms"]) < 1.0
+
+
+def test_ew_limit_is_builtin_and_its_script_reproduces_the_summary(tmp_path: Path):
+    """The EW-limit step names no upstream package and its export recomputes the same numbers."""
+    wave, flux, err = _make_synthetic_ovi_spectrum()
+    res = usw.handle_run_step(
+        {
+            "step": "ew_limit",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "filename": "sample_qso_ovi.csv",
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "v_min_kms": -150.0,
+            "v_max_kms": 150.0,
+        }
+    )
+    assert res["engine_package"] == "numpy"
+    assert res["engine_mode"] == "builtin_preview"
+    assert "pianistpy" not in json.dumps(res).lower()
+    script = tmp_path / "ew_limit.py"
+    script.write_text(res["python_script"], encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    s = res["summary"]
+    assert f"W_r = {s['ew_rest_ma']:.2f} +/- {s['ew_rest_err_ma']:.2f} mA" in proc.stdout
+    assert f"3-sigma log N < {s['log_n_3sigma_upper']:.3f}" in proc.stdout

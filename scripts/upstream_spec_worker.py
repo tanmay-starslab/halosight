@@ -1668,18 +1668,20 @@ def _step_ew_limit(payload: Dict[str, Any]) -> Dict[str, Any]:
     model_flux = np.ones_like(nf)
     residual = nf - model_flux
 
+    # The in-window pixels are embedded so the script reproduces the numbers without a file reader.
+    w_list = json.dumps([float(x) for x in w_w])
+    nf_list = json.dumps([float(x) for x in nf_w])
+    ne_list = json.dumps([float(x) for x in ne_w])
     script = f'''"""Reproducible built-in EW and 3-sigma upper-limit script (NumPy only)."""
-# Spectrum {fname}, exported as a text table with columns: wave_A flux err continuum
+# {ion_name} at z={z_abs:.6f} from {fname}: continuum-normalised pixels in [{v_min:.1f}, {v_max:.1f}] km/s
 import math
 import numpy as np
 
-wave, flux, err, cont = np.loadtxt({json.dumps(fname)}, unpack=True, usecols=(0, 1, 2, 3))
+wave = np.array({w_list})
+nf = np.array({nf_list})
+ne = np.array({ne_list})
 rest_wave_a, f_osc, z_abs = {rest_wave_a:.4f}, {f_osc:.6g}, {z_abs:.6f}
-v_min, v_max = {v_min:.1f}, {v_max:.1f}
-vel = 299792.458 * (wave / (rest_wave_a * (1.0 + z_abs)) - 1.0)
-win = (vel >= v_min) & (vel <= v_max)
-nf, ne, w = flux[win] / cont[win], err[win] / cont[win], wave[win]
-dw = np.gradient(w)
+dw = np.gradient(wave)
 ew_ma = 1e3 * float(np.sum((1.0 - nf) * dw)) / (1.0 + z_abs)
 ew_err_ma = max(1e3 * float(np.sqrt(np.sum((ne * dw) ** 2))) / (1.0 + z_abs), 1e-3)
 log_n_3sigma = math.log10(1.13e20 * (3.0 * ew_err_ma * 1e-3) / (f_osc * rest_wave_a**2))

@@ -1049,7 +1049,8 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
         let q = q_norm * psi_max;
         let fq = eval_f_q(q);
         q_grid.push(q);
-        f_q_grid.push(if fq.is_finite() { fq } else { 0.0 });
+        // Keep non-finite values: run_pianistpy_toolkit rejects them instead of sampling a zeroed DF.
+        f_q_grid.push(fq);
     }
 
     // 2. Sample 48 diagnostic points for API / UI plotting by interpolating the dense 192-point table.

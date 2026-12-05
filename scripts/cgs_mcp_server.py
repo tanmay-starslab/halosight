@@ -805,7 +805,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_pianistpy_run": {
         "name": "halosight_pianistpy_run",
         "description": (
-            "Solve a spherical velocity-anisotropic phase-space-truncated equilibrium halo "
+            "Solve a spherical velocity-anisotropic, radially tapered equilibrium halo "
             "(NFW/Hernquist/Dehnen/Plummer; Isotropic/Osipkov-Merritt/Cuddeford) and sample "
             "seeded 6D N-body particle ICs with virial ratio 2T/|W| diagnostics via "
             "POST /api/toolkits/pianistpy/run."
@@ -1106,7 +1106,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "halosight_upstream_dynamics_status",
         "description": (
             "Query Phase B4 upstream galactic dynamics wrapper status "
-            "(galpy, gala, galax, agama, PIANISTpy) via GET /api/upstream-dynamics/status."
+            "(galpy, gala, galax, agama) via GET /api/upstream-dynamics/status."
         ),
         "read_only": True,
         "requires_confirmation": False,

@@ -453,7 +453,7 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
         python: bool,
     },
-    /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
+    /// Solve spherical velocity-anisotropic equilibrium halos (radial density taper at r_t) and sample N-body ICs (PIANISTpy).
     Pianistpy {
         /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
         #[arg(long)]
@@ -479,7 +479,7 @@ enum Commands {
         /// Optional central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
         #[arg(long, allow_hyphen_values = true)]
         beta_0: Option<f64>,
-        /// Optional phase-space / energy truncation radius r_t override in kpc.
+        /// Optional outer radius r_t (density taper reaches zero) override in kpc.
         #[arg(long, allow_negative_numbers = true)]
         r_t_kpc: Option<f64>,
         /// Disable smooth truncation taper approaching r_t.

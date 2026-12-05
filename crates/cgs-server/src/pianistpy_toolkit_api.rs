@@ -1,7 +1,7 @@
 //! Axum HTTP handlers for the Dual-Engine PIANISTpy Anisotropic Equilibrium Halo & N-Body IC Studio:
 //! - `GET /api/toolkits/pianistpy/status`: Dual-Engine local bridge probe reporting native
 //!   Rust engine readiness and optional local Python/JAX `pianistpy` availability.
-//! - `POST /api/toolkits/pianistpy/run`: Solves spherical velocity-anisotropic phase-space-truncated
+//! - `POST /api/toolkits/pianistpy/run`: Solves spherical velocity-anisotropic radially tapered
 //!   equilibrium halos (NFW / Hernquist / Dehnen / Plummer; Isotropic / Osipkov-Merritt / Cuddeford),
 //!   computes Eddington/anisotropic DF `f(Q)`, radial/tangential/LOS velocity dispersions,
 //!   seeded 6D N-body particle ICs + virial ratio `2T/|W|` diagnostics, and canonical `run_pianistpy.py` + BibTeX.
