@@ -97,6 +97,10 @@ export function customRayEntry(ray: CustomRayRequest): HostedSightlineEntry {
   };
 }
 
+/** Whether the selected local sightline (not the ray sliders) supplies the b shown in Spectra: a survey, or a lone custom ray. */
+export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean =>
+  entries.length > 1 || entries[0]?.source === CUSTOM_RAY_SOURCE;
+
 export const customRayProvenanceLabel = (n: number): string =>
   n > 1 ? `Custom two-point ray on local cells (${n} rays this session)` : 'Custom two-point ray on local cells';
 

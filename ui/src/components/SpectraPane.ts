@@ -185,6 +185,7 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  localSurveyOwnsImpact,
   rememberCustomRay,
   type CustomRayRequest,
 } from '../lib/customRays';
@@ -6397,7 +6398,7 @@ export class SpectraPane {
       !isExternalSalsaOnly &&
       isLocal &&
       this.localSurveyObjectId === state.activeObject.id &&
-      this.localSurveyEntries.length > 1 &&
+      localSurveyOwnsImpact(this.localSurveyEntries) &&
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
@@ -6478,7 +6479,7 @@ export class SpectraPane {
         );
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} ray${this.localSurveyEntries.length === 1 ? '' : 's'}</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',

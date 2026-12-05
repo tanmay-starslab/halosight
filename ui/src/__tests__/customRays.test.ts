@@ -13,6 +13,7 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  localSurveyOwnsImpact,
   projectEndpointsTo2DMap,
   rememberCustomRay,
   validateCustomRay,
@@ -72,6 +73,10 @@ describe('two-point custom rays', () => {
     assert.ok(Math.abs((e.azimuth_deg ?? -1) - 0) < 1e-9);
     assert.ok(Math.abs((e.inclination_deg ?? -1) - 90) < 1e-9);
     assert.equal(e.source, 'custom-two-point');
+    // a lone custom ray owns the b Spectra shows; a lone non-custom entry still defers to the ray sliders
+    assert.equal(localSurveyOwnsImpact([e]), true);
+    assert.equal(localSurveyOwnsImpact([{ ...e, source: 'local-survey' }]), false);
+    assert.equal(localSurveyOwnsImpact([]), false);
     rememberCustomRay(local.id, e);
     assert.equal(customRayFor(local.id, ID), e);
     assert.equal(customRayFor('other', ID), null);
