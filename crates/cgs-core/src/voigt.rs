@@ -400,7 +400,8 @@ pub struct SynthesisConfig {
     #[serde(default)]
     pub resolving_power_xray: Option<f64>,
     /// Continuum S/N per resolution element (FWHM = c/R, or the COS core FWHM), converted to per-pixel S/N with
-    /// [`snr_per_pixel`] before noise is drawn (2 -- 100; None disables noise).
+    /// [`snr_per_pixel`] before noise is drawn (clamped to [`SNR_RESEL_RANGE`], 1 -- 1e4; the UI
+    /// offers 2 -- 100; None or <= 0 disables noise). See [`SynthesisConfig::snr_pixel_for`].
     pub snr: Option<f64>,
     /// Deterministic RNG seed for photon noise.
     pub noise_seed: u64,
@@ -533,6 +534,19 @@ impl SynthesisConfig {
                 self.resolving_power_for(band)
             }
         }
+    }
+
+    /// Per-pixel continuum S/N that synthesis draws noise at for a line at `lambda_a` on a
+    /// grid of pixel width `dv_kms`, or `None` when noise is off (`snr` absent or <= 0).
+    /// Sanitizes first and clamps to [`SNR_RESEL_RANGE`], so noise and reported errors agree.
+    pub fn snr_pixel_for(&self, lambda_a: f64, dv_kms: f64) -> Option<f64> {
+        let cfg = self.sanitized();
+        let snr = cfg.snr.filter(|&s| s > 0.0)?;
+        Some(snr_per_pixel(
+            snr.clamp(SNR_RESEL_RANGE.0, SNR_RESEL_RANGE.1),
+            dv_kms,
+            cfg.resel_resolving_power(lambda_a),
+        ))
     }
 }
 
@@ -1109,14 +1123,10 @@ fn synthesize_ion_spectrum_impl(
     };
 
     // Deterministic seeded photon noise
-    let (flux_observed, flux_err) = match cfg.snr {
-        Some(snr) if snr > 0.0 => apply_photon_noise(
+    let (flux_observed, flux_err) = match cfg.snr_pixel_for(spec.lambda_a, dv) {
+        Some(snr_pix) => apply_photon_noise(
             &flux_lsf,
-            snr_per_pixel(
-                snr.clamp(SNR_RESEL_RANGE.0, SNR_RESEL_RANGE.1),
-                dv,
-                cfg.resel_resolving_power(spec.lambda_a),
-            ),
+            snr_pix,
             cfg.noise_seed
                 .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
         ),
@@ -2958,6 +2968,61 @@ mod tests {
         // Saturated pixels keep the background floor, scaled by the same normalisation.
         let (_, e0) = apply_photon_noise(&[0.0], snr, 7);
         assert!((e0[0] - 0.15 / (1.0_f64 + 0.15 * 0.15).sqrt() / snr).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_reported_errors_match_scatter_inside_absorption() {
+        // sigma depends on F, so chi2 against the noiseless profile must be ~1 everywhere,
+        // including the saturated trough, not only on the continuum.
+        let n = 200_000;
+        let lsf: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+        let (obs, err) = apply_photon_noise(&lsf, 25.0, 11);
+        let chi2 = |keep: &dyn Fn(f64) -> bool| {
+            let r: Vec<f64> = (0..n)
+                .filter(|&i| keep(lsf[i]))
+                .map(|i| ((obs[i] - lsf[i]) / err[i]).powi(2))
+                .collect();
+            r.iter().sum::<f64>() / r.len() as f64
+        };
+        assert!((chi2(&|_| true) - 1.0).abs() < 0.01);
+        assert!((chi2(&|f| f < 0.3) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_pixel_wider_than_fwhm_keeps_resel_snr() {
+        // R = 20000 (FWHM 15 km/s) on 601 px over 20000 km/s (dv = 33 km/s): one pixel already
+        // holds a whole resolution element, so its S/N is the per-resel S/N.
+        let cfg = SynthesisConfig {
+            v_min_kms: -10_000.0,
+            v_max_kms: 10_000.0,
+            num_pixels: 601,
+            resolving_power: Some(20_000.0),
+            snr: Some(25.0),
+            run_voigt_fit: false,
+            ..SynthesisConfig::default()
+        };
+        let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+        assert!((sp.velocity_kms[1] - sp.velocity_kms[0]) > C_KMS / 20_000.0);
+        assert!((sp.flux_err[0] - 1.0 / 25.0).abs() < 1e-15, "err {}", sp.flux_err[0]);
+    }
+
+    #[test]
+    fn test_snr_pixel_for_matches_the_drawn_noise() {
+        // Unsanitized R and S/N: noise and the helper must both use R -> 300, S/N -> 1.
+        let cfg = SynthesisConfig {
+            resolving_power: Some(100.0),
+            snr: Some(0.5),
+            ..SynthesisConfig::default()
+        };
+        let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+        let dv = sp.velocity_kms[1] - sp.velocity_kms[0];
+        let lam = IonId::OVI.spec().lambda_a;
+        let pix = cfg.snr_pixel_for(lam, dv).unwrap();
+        assert!((pix - snr_per_pixel(1.0, dv, Some(300.0))).abs() < 1e-15);
+        assert!((sp.flux_err[0] * pix - 1.0).abs() < 1e-12);
+        for snr in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(SynthesisConfig { snr, ..cfg.clone() }.snr_pixel_for(lam, dv), None);
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ use cgs_core::{
         RoiBox, RoiHistogramResult,
     },
     snapshot::GasSnapshot,
-    voigt::{snr_per_pixel, synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1360,10 +1360,11 @@ pub struct IonSpectrumWithKinematics {
     pub kinematics: SpectrumKinematics,
 }
 
-/// `snr` is S/N per resolution element (FWHM = c / `resolving_power`), as in [`SynthesisConfig`].
+/// Photon-noise errors use the per-pixel S/N the synthesis drew its noise at
+/// ([`SynthesisConfig::snr_pixel_for`]); a noiseless spectrum (`snr` off) reports zero
+/// statistical error rather than an error for an S/N that was never applied.
 pub(crate) fn attach_kinematics(
     spectra: Vec<IonSpectrum>,
-    snr: f64,
     synthesis: &SynthesisConfig,
 ) -> Vec<IonSpectrumWithKinematics> {
     spectra
@@ -1377,7 +1378,7 @@ pub(crate) fn attach_kinematics(
                 &spectrum.flux_lsf,
                 spec.lambda_a,
                 spec.f_osc,
-                snr_per_pixel(snr, dv, synthesis.resel_resolving_power(spec.lambda_a)),
+                synthesis.snr_pixel_for(spec.lambda_a, dv).unwrap_or(0.0),
             );
             IonSpectrumWithKinematics {
                 spectrum,
@@ -1619,9 +1620,8 @@ pub(crate) async fn ray_cast_handler(
             gate.synthesis_reached.store(true, Ordering::Release);
         }
         let t_voigt = std::time::Instant::now();
-        let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
+        let spectra = attach_kinematics(raw_spectra, &req.synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
@@ -1910,10 +1910,8 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let spectra = if req.include_spectra {
-            let sanitized = req.synthesis.sanitized();
-            let snr = sanitized.snr.unwrap_or(30.0);
             let raw = synthesize_all_16_ions(&compound.ray.samples, &req.synthesis);
-            Some(attach_kinematics(raw, snr, &sanitized))
+            Some(attach_kinematics(raw, &req.synthesis))
         } else {
             None
         };
@@ -2592,13 +2590,7 @@ async fn execute_spectrum_request(
             return None;
         }
         let t_voigt = std::time::Instant::now();
-        let sanitized = synthesis.sanitized();
-        let snr = sanitized.snr.unwrap_or(30.0);
-        let spectra = attach_kinematics(
-            synthesize_all_16_ions(&rc.samples, &synthesis),
-            snr,
-            &sanitized,
-        );
+        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
@@ -2910,6 +2902,45 @@ mod ionization_model_tests {
         assert_ne!(c23.column_densities_cm2[ovi], c17.column_densities_cm2[ovi]);
         for (a, b) in c17.samples.iter().zip(&c23.samples) {
             assert_eq!(a.ion_densities[hi], b.ion_densities[hi]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod kinematics_noise_tests {
+    use super::*;
+
+    /// Reported photon-noise errors use the S/N the noise was drawn at, even for unsanitized
+    /// R (100 -> 300) and S/N (0.5 -> 1), and a noiseless spectrum reports no statistical error.
+    #[test]
+    fn kinematics_errors_use_the_drawn_noise() {
+        for r in [100.0, 20_000.0] {
+            for snr in [0.5, 30.0] {
+                let cfg = SynthesisConfig {
+                    resolving_power: Some(r),
+                    snr: Some(snr),
+                    ..SynthesisConfig::default()
+                };
+                for s in attach_kinematics(synthesize_all_16_ions(&[], &cfg), &cfg) {
+                    let sp = &s.spectrum;
+                    let spec = sp.ion.spec();
+                    let want = compute_kinematics(
+                        &sp.velocity_kms,
+                        &sp.flux_lsf,
+                        spec.lambda_a,
+                        spec.f_osc,
+                        1.0 / sp.flux_err[0],
+                    );
+                    let (got, want) = (s.kinematics.ew_err_stat_ma, want.ew_err_stat_ma);
+                    assert!(want > 0.0);
+                    assert!((got / want - 1.0).abs() < 1e-9, "R={r} snr={snr}: {got} vs {want}");
+                }
+            }
+        }
+        let cfg = SynthesisConfig { snr: None, ..SynthesisConfig::default() };
+        for s in attach_kinematics(synthesize_all_16_ions(&[], &cfg), &cfg) {
+            assert_eq!(s.kinematics.ew_err_stat_ma, 0.0);
+            assert_eq!(s.kinematics.log_n_aod_err_stat, 0.0);
         }
     }
 }

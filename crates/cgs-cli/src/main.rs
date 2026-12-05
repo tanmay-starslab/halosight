@@ -6,7 +6,7 @@
 
 use cgs_core::{
     compute_kinematics, compute_radial_ensemble_stats, format_radial_ensemble_csv,
-    format_radial_ensemble_latex, snr_per_pixel, synthesize_all_16_ions,
+    format_radial_ensemble_latex, synthesize_all_16_ions,
     synthesize_all_16_ions_scalar, voxelize_cube, DerivedCacheKey, DerivedDiskCache,
     EnsembleSightlineSample, GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex,
     SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
@@ -1959,7 +1959,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     let spec = sp.ion.spec();
                     let v = &sp.velocity_kms;
                     let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
-                    let snr_pix = snr_per_pixel(snr, dv, cfg.resel_resolving_power(spec.lambda_a));
+                    let snr_pix = cfg.snr_pixel_for(spec.lambda_a, dv).unwrap_or(0.0);
                     compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();
