@@ -2018,9 +2018,9 @@ pub fn classify_hi_absorber(total_log_n_hi: Option<f64>) -> String {
 ///
 /// Prochaska & Wolfe (1997, ApJ 487, 73; Sect. 2.2) use one unblended low-ion transition whose
 /// strongest feature satisfies 0.1 <= I(v_pk)/I_c <= 0.6 (the 0.6 bound is tied to SNR ~ 30).
-/// Ranking: inside that window first, then low ions (neutral or singly ionised metals) before
-/// high ions, then metals before H I, then the smallest distance of F_min from the window, then
-/// the strongest line, then the tag. F_min is taken from the convolved model. Returns the index
+/// Ranking: metals before H I (H I only when no metal line is fitted), then inside that window
+/// first, then low ions (neutral or singly ionised metals) before high ions, then the smallest
+/// distance of F_min from the window, then the strongest line, then the tag. F_min is taken from the convolved model. Returns the index
 /// and whether the PW97 rule is met (a low-ion line inside the window).
 fn select_delta_v90_line(lines: &[VoigtfitLineResult]) -> Option<(usize, bool)> {
     let key = |l: &VoigtfitLineResult| {
@@ -2033,14 +2033,14 @@ fn select_delta_v90_line(lines: &[VoigtfitLineResult]) -> Option<(usize, bool)> 
             _ => 1,
         };
         let low = metal && matches!(l.ion.get(elem_len..), Some("I" | "II"));
-        (dist > 0.0, !low, !metal, dist, f_min, l.line_tag.clone())
+        (!metal, dist > 0.0, !low, dist, f_min, l.line_tag.clone())
     };
     let (i, k) = lines
         .iter()
         .enumerate()
         .map(|(i, l)| (i, key(l)))
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
-    Some((i, !k.0 && !k.1))
+    Some((i, !k.1 && !k.2))
 }
 
 /// Compute velocity width `Delta v_90` containing 90% of integrated apparent optical depth
@@ -3700,6 +3700,25 @@ mod tests {
         // came first in line_tags.
         let mg = run_voigtfit_toolkit(&no_fit("mgii_outflow")).unwrap();
         assert_ne!(mg.summary.delta_v90_line, "MgII_2796");
+    }
+
+    #[test]
+    fn delta_v90_never_uses_hi_when_a_metal_line_is_fitted() {
+        let res = run_voigtfit_toolkit(&no_fit("cgm_civ_siiv")).unwrap();
+        let mut lines = res.lines.clone();
+        // H I inside the PW97 window, every metal saturated: still a metal, flagged non-PW97.
+        for l in &mut lines {
+            let floor = if l.ion == "HI" { 0.3 } else { 0.01 };
+            l.model_flux.iter_mut().for_each(|f| *f = f.max(floor));
+            if let Some(f) = l.model_flux.iter_mut().min_by(|a, b| a.total_cmp(b)) {
+                *f = floor;
+            }
+        }
+        let (i, pw97) = select_delta_v90_line(&lines).unwrap();
+        assert_ne!(lines[i].ion, "HI");
+        assert!(!pw97);
+        lines.retain(|l| l.ion == "HI");
+        assert_eq!(select_delta_v90_line(&lines).unwrap().0, 0);
     }
 
     #[test]
