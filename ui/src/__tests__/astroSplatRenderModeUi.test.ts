@@ -16,6 +16,7 @@ import {
 } from '../components/RenderStudioPanel';
 import { Viewport3D } from '../components/Viewport3D';
 import { store } from '../state/store';
+import { requestLayerResync, takeLayerResync } from '../lib/layerSync';
 
 class FakeClassList {
   private set = new Set<string>();
@@ -677,6 +678,44 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       });
       viewport.dispose();
     } finally {
+      env.cleanup();
+    }
+  });
+
+  it('posts only the changed layer key to the iframe, and a session resync posts them all once (render.scene.layers)', () => {
+    const env = installFakeBrowserEnv();
+    const prevLayers = { ...store.get().layers };
+    try {
+      // requested while no viewport is mounted: the ready sync serves it, so it must not linger to a later toggle
+      requestLayerResync();
+      const viewport = new Viewport3D();
+      const iframe = (viewport.el as unknown as FakeElement).querySelector('iframe')!;
+      env.dispatchWindowMessage({ type: 'cgs-unified3d-ready', loadId: 1 }, iframe.contentWindow);
+      const layerMsgs = () => env.postedMessages.filter((m) => m.type === 'cgs-toggle-layer' || m.type === 'cgs:set-star-render');
+
+      for (const key of ['sightline', 'virialShell'] as const) {
+        env.postedMessages.length = 0;
+        store.updateLayers({ [key]: !store.get().layers[key] });
+        assert.deepEqual(layerMsgs(), [{ type: 'cgs-toggle-layer', layer: key, value: store.get().layers[key] }]);
+      }
+
+      env.postedMessages.length = 0;
+      store.updateLayers({ dustOpacity: 1.75 });
+      assert.deepEqual(layerMsgs(), [{ type: 'cgs:set-star-render', dustStrength: 1.75 }]);
+
+      env.postedMessages.length = 0;
+      requestLayerResync();
+      store.updateLayers({ sightline: !store.get().layers.sightline });
+      assert.deepEqual(
+        layerMsgs().filter((m) => m.type === 'cgs-toggle-layer').map((m) => m.layer),
+        ['gas', 'stars', 'dust', 'dustLaw', 'virialShell', 'sightline'],
+      );
+      assert.equal(layerMsgs().filter((m) => m.type === 'cgs:set-star-render').length, 1);
+
+      viewport.dispose();
+    } finally {
+      takeLayerResync();
+      store.updateLayers(prevLayers);
       env.cleanup();
     }
   });
