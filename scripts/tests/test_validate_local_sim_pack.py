@@ -285,6 +285,10 @@ def test_validate_pack_filename_rejects_oversized_and_unsafe_names() -> None:
     assert validator.validate_pack_filename(".cgs-pack") is not None
     assert validator.validate_pack_filename("sub/pack.cgs-pack") is not None
     assert validator.validate_pack_filename("pack\x00.cgs-pack") is not None
+    # The pack builder and DREAMS bundles name packs volume.cgspack.
+    assert validator.validate_pack_filename("volume.cgspack") is None
+    assert validator.validate_pack_filename(".cgspack") is not None
+    assert validator.validate_pack_filename("volume.pack") is not None
 
 
 # ---------------------------------------------------------------------------

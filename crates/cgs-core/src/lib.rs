@@ -686,7 +686,8 @@ pub use profiles::{
 };
 pub use project_bundle::{
     build_deeplink_query, build_reproducibility_card, builtin_project_templates,
-    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, parse_deeplink_query,
+    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, halosight_software_bibtex,
+    parse_deeplink_query,
     validate_and_normalize_bundle, CgsProjectBundle, DeepLinkParams, ProjectActiveLabSpec,
     ProjectDatasetSpec, ProjectReproducibilityCard, ProjectSightlineSpec, ProjectTemplateEntry,
     ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,
