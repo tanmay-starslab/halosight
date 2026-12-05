@@ -179,6 +179,16 @@ import {
   type UvLsfId,
 } from '../lib/mapSpectraRules';
 import { dispatchSpectraCast } from './explorerHudModel';
+import {
+  CUSTOM_RAY_SOURCE,
+  customRayEntry,
+  customRayOutcome,
+  customRayProvenanceLabel,
+  customRaySupport,
+  localSurveyOwnsImpact,
+  rememberCustomRay,
+  type CustomRayRequest,
+} from '../lib/customRays';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 const C_KMS = 299792.458;
@@ -6192,10 +6202,79 @@ export class SpectraPane {
       sightlineIndex: Math.max(0, idx),
       entryIds: entries.map((e) => e.id),
       entries,
-      provenanceLabel: `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
+      provenanceLabel:
+        entry.source === CUSTOM_RAY_SOURCE
+          ? customRayProvenanceLabel(entries.filter((e) => e.source === CUSTOM_RAY_SOURCE).length)
+          : `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
       cacheStatus: 'LOCAL-SURVEY',
       componentsByIonId: {},
     };
+  }
+
+  /**
+   * Cast a two-point ray picked in 3D on the active local snapshot's cells. It joins the local sightline list
+   * (so Spectra, 3D and 2D all show it) and resolves once the cast for it finishes; success needs a server
+   * cast whose provenance names real cells.
+   */
+  castCustomRay(
+    ray: CustomRayRequest,
+    onEntries?: (entries: HostedSightlineEntry[], activeId: string) => void,
+  ): Promise<{ ok: boolean; message: string }> {
+    const obj = store.get().activeObject;
+    const support = customRaySupport(obj);
+    if (!support.ok) return Promise.resolve({ ok: false, message: support.text });
+    const entry = customRayEntry(ray);
+    rememberCustomRay(obj.id, entry);
+    const prior = this.localSurveyObjectId === obj.id ? this.localSurveyEntries.filter((e) => e.id !== ray.id) : [];
+    const entries = [...prior, entry];
+    this.localSurveyAbort?.abort();
+    this.localSurveyBusy = false;
+    this.localSurveyObjectId = obj.id;
+    this.localSurveyEntries = entries;
+    this.finderCatalogObjectId = obj.id;
+    this.finderCatalogEntries = entries;
+    this.activeHosted = this.buildLocalSurveyHostedMeta(entry, entries.length - 1);
+    this.pendingCustomRay?.resolve({ ok: false, message: 'superseded by a newer ray' });
+    const done = new Promise<{ ok: boolean; message: string }>((resolve) => {
+      const timer = setTimeout(() => finish({ ok: false, message: 'the cast timed out after 300 s' }), 300_000);
+      const finish = (r: { ok: boolean; message: string }) => {
+        clearTimeout(timer);
+        if (this.pendingCustomRay?.id === ray.id) this.pendingCustomRay = null;
+        resolve(r);
+      };
+      this.pendingCustomRay = { id: ray.id, objectId: obj.id, resolve: finish };
+    });
+    try {
+      onEntries?.(entries, ray.id);
+      this.syncLocalSurveyUi(store.get());
+      this.selectHostedSightline({ sid: ray.id }, { dispatchEvent: true });
+      this.scheduleCast();
+    } catch (err) {
+      console.error('custom ray selection failed', err);
+      this.pendingCustomRay?.resolve({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    }
+    return done;
+  }
+
+  private pendingCustomRay: {
+    id: string;
+    objectId: string;
+    resolve: (r: { ok: boolean; message: string }) => void;
+  } | null = null;
+
+  /** Settle a waiting custom ray once a cast for its sid (and object) has finished. */
+  private settleCustomRay(
+    objectId: string,
+    sid: string | null,
+    res: Parameters<typeof customRayOutcome>[0],
+  ): void {
+    const p = this.pendingCustomRay;
+    if (!p) return;
+    if (p.objectId !== objectId) {
+      p.resolve({ ok: false, message: 'the active object changed before the ray was cast' });
+      return;
+    }
+    if (sid === p.id) p.resolve(customRayOutcome(res));
   }
 
   async castLocalSurvey(nRays?: number): Promise<CastLocalSurveyResponse | null> {
@@ -6319,7 +6398,7 @@ export class SpectraPane {
       !isExternalSalsaOnly &&
       isLocal &&
       this.localSurveyObjectId === state.activeObject.id &&
-      this.localSurveyEntries.length > 1 &&
+      localSurveyOwnsImpact(this.localSurveyEntries) &&
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
@@ -6400,7 +6479,7 @@ export class SpectraPane {
         );
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} ray${this.localSurveyEntries.length === 1 ? '' : 's'}</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',
@@ -7002,6 +7081,7 @@ export class SpectraPane {
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();
+      this.settleCustomRay(st.activeObject.id, selectedSid, res);
       dispatchSpectraCast({
         objectId: st.activeObject.id,
         source: res.source,
@@ -7012,6 +7092,10 @@ export class SpectraPane {
       });
     } catch (err) {
       if (ctrl.signal.aborted) return;
+      this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
+        source: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
       dispatchSpectraCast({
         objectId: st.activeObject.id,
         source: null,

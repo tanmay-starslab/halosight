@@ -4974,6 +4974,19 @@ function bootstrap(): void {
   };
 
   viewport.onRayPick(handleViewportRayPick);
+  viewport.onCustomRay((ray) => {
+    void spectra
+      .castCustomRay(ray, (entries, activeId) => viewport.setLocalSurvey(entries, activeId))
+      .then((r) => {
+        viewport.postCustomRayResult(ray.id, r.ok, r.message);
+        if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else showToast(`Custom ray ${ray.id} not cast`, r.message);
+      })
+      .catch((err: unknown) => {
+        console.error('custom ray failed', err);
+        viewport.postCustomRayResult(ray.id, false, err instanceof Error ? err.message : String(err));
+      });
+  });
   viewport.onRoiSelected(handleViewportRoiSelected);
 
   let paletteInstance: import('./components/CommandPalette').CommandPalette | null = null;
