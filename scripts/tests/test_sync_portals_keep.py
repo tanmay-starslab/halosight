@@ -127,6 +127,17 @@ def test_resync_refuses_to_drop_halosight_modified_files(tmp_path):
     assert (root / "portals" / "ism" / "js" / "app.js").read_text() == "// ism app\n"
 
 
+def test_portal_file_replaced_by_another_portals_synced_copy_is_flagged(tmp_path):
+    # porting a file across portals by copying it: its hash is in the manifest, but under a different path
+    root, src = make_repo(tmp_path)
+    assert sync(root, src).returncode == 0
+    (root / "portals" / "ism" / "js" / "app.js").write_bytes((root / "portals" / "cgm" / "js" / "app.js").read_bytes())
+    before = snapshot(root)
+    run = sync(root, src)
+    assert run.returncode != 0 and "ism/js/app.js" in run.stderr
+    assert snapshot(root) == before
+
+
 def test_manifest_records_provenance_and_lets_pristine_files_update(tmp_path):
     root, src = make_repo(tmp_path)
     for p in PORTALS:

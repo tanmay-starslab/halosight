@@ -256,10 +256,20 @@ if total > budget:
     )
 
 manifest_path = portals_dir / "SYNC_MANIFEST.json"
-known = defaultdict(set)  # basename -> hashes the last sync wrote (dedup may move a file between portal and shared/js)
+known = defaultdict(set)  # path -> hashes the last sync wrote there
 if manifest_path.is_file():
     for rel, h in json.loads(manifest_path.read_text())["files"].items():
-        known[rel.rsplit("/", 1)[-1]].add(h)
+        known[rel].add(h)
+
+
+def last_synced(rel):
+    """Hashes the last sync wrote at rel, or where a dedup move (portal js <-> shared/js) could have taken it.
+    Keyed by path, not basename: a portal file replaced by another portal's synced copy is still a HaloSight edit."""
+    parts = rel.split("/")
+    alts = [rel]
+    if len(parts) == 3 and parts[1] == "js":
+        alts += [f"{p}/js/{parts[2]}" for p in ("cgm", "icm", "igm", "ism")] if parts[0] == "shared" else [f"shared/js/{parts[2]}"]
+    return set().union(*(known[a] for a in alts))
 
 lost = []
 for rel, f in tree(portals_dir).items():
@@ -273,7 +283,7 @@ for rel, f in tree(portals_dir).items():
         moved = new.get(f"shared/js/{parts[2]}")  # served to the portal by the shared/js fallback
         if moved and sha(moved) == h:
             continue
-    if h in known[parts[-1]]:
+    if h in last_synced(rel):
         continue  # unchanged since the last sync: the upstream change or removal is intended
     lost.append(rel)
 
