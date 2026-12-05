@@ -5,7 +5,7 @@
 //! `(s_kpc, dl_kpc, v_los_kms, nH_cm3, T_K, Z_Zsun)` and all 16 ion number densities.
 
 use crate::cosmology::FlatLcdmCosmology;
-use crate::ionization::{all_16_ion_densities, NUM_IONS};
+use crate::ionization::NUM_IONS;
 use crate::snapshot::GasSnapshot;
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use rayon::prelude::*;
@@ -532,12 +532,7 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let mut ion_densities = if let Some(ref lut) = cloudy_lut {
-                    lut.all_16_ion_densities(nh, temp, z_met)
-                } else {
-                    all_16_ion_densities(nh, temp, z_met, z_red)
-                };
-                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
+                let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, cloudy_lut.as_ref());
 
                 RayCellSample {
                     s_kpc: s_mid,
@@ -1894,8 +1889,7 @@ pub fn cast_compound_periodic_ray_cancellable(
             let vz = snapshot.vz_kms[cell_idx] as f64;
             let v_pec = vx * dir[0] + vy * dir[1] + vz * dir[2];
             let z_cell = z_lut.eval(s_mid);
-            let mut ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
-            snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
+            let ion_densities = snapshot.cell_ion_densities(cell_idx, z_cell, None);
 
             (
                 RayCellSample {

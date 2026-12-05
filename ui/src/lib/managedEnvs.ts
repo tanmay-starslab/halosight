@@ -31,11 +31,18 @@ export interface EnvGroup {
 export interface EnvsStatus {
   root: string | null;
   uv: string | null;
+  /** Pinned uv version the next install fetches (sha256-checked) when `uv` is null. */
+  uv_bootstrap?: string | null;
   python: string;
   free_bytes: number | null;
   python_bytes?: number;
   cache_bytes?: number;
   groups: EnvGroup[];
+}
+
+/** Installs can run: a uv is on the server, or the pinned uv will be fetched on the first install. */
+export function envsUvAvailable(s: Pick<EnvsStatus, 'uv' | 'uv_bootstrap'>): boolean {
+  return Boolean(s.uv || s.uv_bootstrap);
 }
 
 export interface EnvOpProgress {

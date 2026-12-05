@@ -16,6 +16,7 @@ use cgs_core::ionization::{
     IonizationModel,
 };
 use cgs_core::raycast::RayCellSample;
+use cgs_core::snapshot::{ElementAbundances, GasSnapshot};
 use cgs_core::voigt::{synthesize_ion_spectrum, SynthesisConfig};
 use serde_json::Value;
 
@@ -64,8 +65,61 @@ fn num(v: &Value, key: &str) -> f64 {
 enum Abundances {
     /// Per-cell `GFM_Metals` element fractions, as SALSA uses for TNG.
     Tracked,
-    /// `Z / Z_sun` times solar ratios: what HaloSight's live ray caster does today.
+    /// `Z / Z_sun` times solar ratios: the ray caster before #1448, and still its fallback for
+    /// snapshots without element fractions.
     SolarScaled,
+    /// The live per-cell rule (`GasSnapshot::cell_ion_densities`, what `cast_ray` calls) on a
+    /// snapshot stored as the HDF5 bridge stores it: f32 fields, element fractions and per-cell X_H.
+    LivePath,
+    /// As `LivePath` for a CGS1 cache written before X_H was stored (0.76 enters `n_X / n_H`).
+    LivePathNoXh,
+}
+
+/// A snapshot holding one cell per ray sample, with the samples' `n_H`, `T`, `Z` and the given
+/// element mass fractions, as CGS1 stores them (f32). Positions are unused by the per-cell rule.
+fn snapshot_like_bridge(samples: &[RayCellSample], el: [&[f64]; 7], x_h: &[f64]) -> GasSnapshot {
+    let n = samples.len();
+    let col = |f: &dyn Fn(&RayCellSample) -> f64| samples.iter().map(|s| f(s) as f32).collect::<Vec<f32>>();
+    let fr = |v: &[f64]| v.iter().map(|&x| x.max(0.0) as f32).collect::<Vec<f32>>();
+    let mut meta = GasSnapshot::load_preset("cgm", Some(64)).expect("preset").meta;
+    meta.format = cgs_core::SimFormat::NumpyNpz;
+    GasSnapshot {
+        meta,
+        x_kpc: vec![0.0; n],
+        y_kpc: vec![0.0; n],
+        z_kpc: vec![0.0; n],
+        vx_kms: vec![0.0; n],
+        vy_kms: vec![0.0; n],
+        vz_kms: vec![0.0; n],
+        nh_cm3: col(&|s| s.nh_cm3),
+        temp_k: col(&|s| s.temp_k),
+        metallicity_zsun: col(&|s| s.z_zsun),
+        hsml_kpc: vec![1.0; n],
+        mass_msun: vec![1.0; n],
+        x_hi: vec![0.0; n], // no H I in the fixture lines; keeps the table H I
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: vec![0.0; n],
+        dust_msun: Vec::new(),
+        stars: None,
+        black_holes: None,
+        element_abundances: Some(ElementAbundances {
+            c_frac: fr(el[0]),
+            n_frac: fr(el[1]),
+            o_frac: fr(el[2]),
+            ne_frac: fr(el[3]),
+            mg_frac: fr(el[4]),
+            si_frac: fr(el[5]),
+            fe_frac: fr(el[6]),
+            // the X_H the bridge built n_H with (same clamp as the bridge and `build_samples`)
+            h_frac: x_h
+                .iter()
+                .map(|&x| if x > 0.3 && x <= 1.0 { x as f32 } else { XH_DEFAULT as f32 })
+                .collect(),
+        }),
+    }
 }
 
 struct Cosmo {
@@ -151,6 +205,7 @@ fn build_samples(sl: &Value, c: &Cosmo, abund: Abundances) -> Vec<RayCellSample>
                 }),
             ),
             Abundances::SolarScaled => all_16_ion_densities(nh, temp, z_zsun, c.z),
+            Abundances::LivePath | Abundances::LivePathNoXh => [0.0; 16], // filled below
         };
         // SALSA places each cell at the cumulative path length to its front face.
         let z_cosmo = c.z_at_offset(cum_ckpc_h / c.h / 1000.0);
@@ -169,7 +224,27 @@ fn build_samples(sl: &Value, c: &Cosmo, abund: Abundances) -> Vec<RayCellSample>
         });
         cum_ckpc_h += dl[i];
     }
+    if matches!(abund, Abundances::LivePath | Abundances::LivePathNoXh) {
+        let mut snap = snapshot_like_bridge(&out, [&xc, &xn, &xo, &xne, &xmg, &xsi, &xfe], &xh);
+        if abund == Abundances::LivePathNoXh {
+            snap.element_abundances.as_mut().unwrap().h_frac.clear();
+        }
+        assert_eq!(snap.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+        for (i, s) in out.iter_mut().enumerate() {
+            s.ion_densities = snap.cell_ion_densities(i, c.z, None);
+        }
+    }
     out
+}
+
+/// Largest per-cell `|log10(X_H / 0.76)|` on a sightline: the most by which a cache without
+/// per-cell X_H may differ from the tracked reference, which uses each cell's X_H.
+fn max_xh_term_dex(sl: &Value) -> f64 {
+    arr(&sl["cells"], "x_H")
+        .iter()
+        .filter(|&&x| x > 0.3 && x <= 1.0)
+        .map(|&x| (x / XH_DEFAULT).log10().abs())
+        .fold(0.0, f64::max)
 }
 
 struct LineResult {
@@ -358,21 +433,11 @@ fn report(tag: &str, res: &[LineResult]) {
     }
 }
 
-/// Matched assumptions (tracked element abundances, as SALSA uses for TNG): every line with
-/// absorption must agree with SALSA within the stated tolerances.
-#[test]
-fn salsa_published_spectra_match_with_tracked_abundances() {
-    let res = run(Abundances::Tracked);
-    report("HaloSight (tracked GFM_Metals abundances) vs SALSA", &res);
-    // For the record only (see the validation doc): the live ray caster's solar-scaled abundances.
-    report(
-        "HaloSight (solar-scaled abundances, live ray-caster default) vs SALSA, not asserted",
-        &run(Abundances::SolarScaled),
-    );
+fn assert_within_tolerance(res: &[LineResult]) {
     // Pinned fixture: 3 sightlines x 3 lines, all absorbing; none may drop out silently.
     assert_eq!(res.len(), 9, "absorbing line comparisons in the fixture");
     let mut fails = Vec::new();
-    for r in &res {
+    for r in res {
         if r.dlog_n.abs() > TOL_DLOG_N
             || r.dlog_ew.abs() > TOL_DLOG_EW
             || r.centroid_kms.abs() > TOL_CENTROID_KMS
@@ -385,4 +450,46 @@ fn salsa_published_spectra_match_with_tracked_abundances() {
         }
     }
     assert!(fails.is_empty(), "outside tolerance:\n{}", fails.join("\n"));
+}
+
+/// Matched assumptions (tracked element abundances, as SALSA uses for TNG): every line with
+/// absorption must agree with SALSA within the stated tolerances.
+#[test]
+fn salsa_published_spectra_match_with_tracked_abundances() {
+    let res = run(Abundances::Tracked);
+    report("HaloSight (tracked GFM_Metals abundances, per-cell X_H) vs SALSA", &res);
+    // For the record only (see the validation doc): solar ratios x Z, the pre-#1448 ray caster.
+    report(
+        "HaloSight (solar-scaled abundances, fallback without element fractions) vs SALSA, not asserted",
+        &run(Abundances::SolarScaled),
+    );
+    assert_within_tolerance(&res);
+}
+
+/// The live ray-caster rule (#1448): the per-cell ion densities `cast_ray` uses, on a snapshot
+/// stored as the importer stores it, must pass the same SALSA tolerances and equal the tracked
+/// reference up to f32 storage.
+#[test]
+fn salsa_published_spectra_match_on_live_ray_caster_path() {
+    let live = run(Abundances::LivePath);
+    report("HaloSight live ray-caster path (GasSnapshot::cell_ion_densities) vs SALSA", &live);
+    assert_within_tolerance(&live);
+    let tracked = run(Abundances::Tracked);
+    for (l, t) in live.iter().zip(&tracked) {
+        assert_eq!((l.index, &l.line), (t.index, &t.line));
+        let d = l.dlog_n - t.dlog_n;
+        assert!(d.abs() < 1e-4, "index {} {}: live - tracked = {d:.5} dex", l.index, l.line);
+    }
+
+    // A CGS1 cache from before X_H was stored uses 0.76: off by at most the X_H term.
+    let old = run(Abundances::LivePathNoXh);
+    report("HaloSight live path, cache without per-cell X_H (X_H = 0.76) vs SALSA, not asserted", &old);
+    let doc = load_fixture();
+    let sls = doc["sightlines"].as_array().expect("sightlines");
+    for (o, t) in old.iter().zip(&tracked) {
+        let sl = sls.iter().find(|s| s["index"].as_i64() == Some(o.index)).expect("sightline");
+        let bound = max_xh_term_dex(sl) + 1e-4;
+        let d = o.dlog_n - t.dlog_n;
+        assert!(d.abs() <= bound, "index {} {}: {d:.4} dex > X_H bound {bound:.4}", o.index, o.line);
+    }
 }

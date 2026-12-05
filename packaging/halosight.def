@@ -88,6 +88,8 @@ Stage: final
     # scipy gives the exact stellar 16-NN smoothing lengths; yt opens RAMSES, Enzo, Athena++ and other non-HDF5 formats.
     python3 -m venv /opt/halosight/venv
     /opt/halosight/venv/bin/pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"
+    # Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
+    /opt/halosight/scripts/fetch_uv.sh --install /usr/local/bin
     chmod 755 /usr/local/bin/cgs-server /usr/local/bin/cgs
     chmod -R a+rX /opt/halosight
 
@@ -215,3 +217,4 @@ EOF
     test -f /opt/halosight/scripts/tng_catalog_bridge.py
     test -f /opt/halosight/scripts/tng_spectra_bridge.py
     /opt/halosight/venv/bin/python -c "import numpy, h5py, scipy.spatial, yt"
+    /usr/local/bin/uv --version

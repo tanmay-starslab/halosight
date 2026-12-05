@@ -89,6 +89,34 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertIn("--port", runscript)
         self.assertIn("CGS_BIND", runscript)
 
+    def test_every_build_ships_the_pinned_sha256_checked_uv(self) -> None:
+        pins = (ROOT / "toolkits" / "envs" / "uv-pins.txt").read_text(encoding="utf-8")
+        lines = [ln for ln in pins.splitlines() if ln.strip() and not ln.startswith("#")]
+        self.assertRegex(lines[0], r"^\d+\.\d+\.\d+$", "first line is the uv version")
+        assets = {ln.split("  ")[1] for ln in lines[1:] if re.match(r"^[0-9a-f]{64}  uv-\S+$", ln)}
+        self.assertEqual(len(assets), len(lines) - 1, "every other line is '<sha256>  <asset>'")
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        for arch in re.findall(r"(?m)^\s+arch:\s*(\S+)", release):
+            arch = arch.replace("-linux-gnu", "-linux-musl")
+            ext = "zip" if "windows" in arch else "tar.gz"
+            self.assertIn(f"uv-{arch}.{ext}", assets, f"no pinned uv for release target {arch}")
+
+        script = ROOT / "scripts" / "fetch_uv.sh"
+        self.assertTrue(os.access(script, os.X_OK), "scripts/fetch_uv.sh must be executable")
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("uv-pins.txt", text)
+        self.assertIn("sha256sum -c", text)
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("/app/scripts/fetch_uv.sh --install /usr/local/bin", docker)
+        apptainer = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+        self.assertIn("/opt/halosight/scripts/fetch_uv.sh --install /usr/local/bin", apptainer)
+        self.assertIn("/usr/local/bin/uv --version", apptainer)
+        # The desktop ships the archive inside the bundled toolkits/ folder.
+        self.assertIn('scripts/fetch_uv.sh --archive "${{ matrix.arch }}" toolkits/envs', release)
+
     def test_halosight_hpc_launcher_executable_help_and_dry_run(self) -> None:
         script = ROOT / "scripts" / "halosight-hpc"
         self.assertTrue(script.is_file(), "Missing scripts/halosight-hpc")

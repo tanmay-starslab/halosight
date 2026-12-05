@@ -98,4 +98,18 @@ describe('BagpipesToolkitModal presets, formatting, and WCAG/registration invari
     assert.ok(mainSrc.includes('onOpenBagpipesToolkit'), 'onOpenBagpipesToolkit missing in main.ts');
     assert.ok(mainSrc.includes("case 'bagpipes-toolkit':"), 'bagpipes-toolkit deep link missing in main.ts');
   });
+
+  it('labels the built-in preview model honestly and exports the mock data run_bagpipes.py loads', () => {
+    const modalSrc = src('components/BagpipesToolkitModal.ts');
+    assert.ok(!modalSrc.includes('Posterior Summary'), 'posterior must name its method');
+    assert.ok(modalSrc.includes('Posterior (Laplace'), 'posterior card must say Laplace');
+    assert.ok(!modalSrc.includes("'Native Rust Engine"), 'engine badge must say preview model');
+    assert.ok(modalSrc.includes('not Bagpipes'), 'preview-model tooltip must say it is not Bagpipes');
+    assert.ok(!modalSrc.includes('Dual-Engine'), 'Run never executes upstream Bagpipes');
+    // load_data(galaxy_id) reads <id>_spectrum.txt and <id>_photometry.txt.
+    assert.ok(modalSrc.includes('_spectrum.txt`') && modalSrc.includes('mock_spectrum_txt'));
+    assert.ok(modalSrc.includes('_photometry.txt`') && modalSrc.includes('mock_photometry_txt'));
+    assert.ok(modalSrc.includes('p.constrained === false'), 'unconstrained rows must be marked');
+    assert.ok(modalSrc.includes('res.clamped'), 'clamped inputs must be surfaced');
+  });
 });

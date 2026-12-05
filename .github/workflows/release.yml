@@ -123,6 +123,12 @@ jobs:
             echo "::notice::TAURI_SIGNING_PRIVATE_KEY secret or TAURI_UPDATER_PUBKEY variable not set; building without in-app updater artifacts."
           fi
 
+      # Shipped in toolkits/envs; the app unpacks it (sha256 checked) on the first environment
+      # install instead of downloading uv.
+      - name: Bundle the pinned uv archive
+        shell: bash
+        run: scripts/fetch_uv.sh --archive "${{ matrix.arch }}" toolkits/envs
+
       - name: Build & publish Tauri desktop installers
         uses: tauri-apps/tauri-action@v0
         env:

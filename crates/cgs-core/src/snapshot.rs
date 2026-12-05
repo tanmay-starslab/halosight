@@ -38,6 +38,9 @@ pub const CGS1_FLAG_STAR_KINEMATICS: u32 = 1 << 4;
 pub const CGS1_FLAG_BLACK_HOLES: u32 = 1 << 5;
 /// CGS1 v4 optional block bitmask: per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]`.
 pub const CGS1_FLAG_ELEMENT_ABUNDANCES: u32 = 1 << 6;
+/// CGS1 v4 optional block bitmask (only with [`CGS1_FLAG_ELEMENT_ABUNDANCES`], written right after
+/// it): per-cell hydrogen mass fraction `X_H`, the one `nh_cm3` was built with.
+pub const CGS1_FLAG_H_MASS_FRACTION: u32 = 1 << 7;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
@@ -288,6 +291,10 @@ impl BlackHoleParticles {
 pub const HI_SOURCE_SNAPSHOT: &str = "snapshot_x_HI";
 /// `hi_source` value: H I from the selected CLOUDY ionization table.
 pub const HI_SOURCE_CLOUDY: &str = "cloudy_table";
+/// `abundance_source` value: metals from the snapshot's per-cell element mass fractions.
+pub const ABUNDANCE_SOURCE_TRACKED: &str = "tracked_element_fractions";
+/// `abundance_source` value: metals from solar ratios scaled by the cell's `Z / Z_sun`.
+pub const ABUNDANCE_SOURCE_SOLAR_SCALED: &str = "solar_scaled_Z";
 
 /// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes,
 /// rays and spectra, `n_e`).
@@ -321,6 +328,9 @@ pub struct ElementAbundances {
     pub mg_frac: Vec<f32>,
     pub si_frac: Vec<f32>,
     pub fe_frac: Vec<f32>,
+    /// Per-cell hydrogen mass fraction `X_H` used for `nh_cm3`; empty when the source did not
+    /// store it (then [`crate::ionization::X_H_DEFAULT`] applies).
+    pub h_frac: Vec<f32>,
 }
 
 impl ElementAbundances {
@@ -344,6 +354,12 @@ impl ElementAbundances {
             && self.mg_frac.len() == num_cells
             && self.si_frac.len() == num_cells
             && self.fe_frac.len() == num_cells
+    }
+
+    /// `X_H` of cell `idx`, NaN when not stored (callers then use the default).
+    #[inline]
+    pub fn h_mass_fraction(&self, idx: usize) -> f64 {
+        self.h_frac.get(idx).map_or(f64::NAN, |&x| x as f64)
     }
 
     #[inline]
@@ -555,6 +571,77 @@ impl GasSnapshot {
     pub fn apply_snapshot_hi(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS]) {
         if let Some(x) = self.snapshot_x_hi(i) {
             dens[crate::ionization::IonId::HI.index()] = (self.nh_cm3[i] as f64).max(1e-12) * x;
+        }
+    }
+
+    /// Per-cell `X_H` from the element block, NaN when not stored.
+    #[inline]
+    fn h_mass_fraction(&self, i: usize) -> f64 {
+        self.element_abundances.as_ref().map_or(f64::NAN, |el| el.h_mass_fraction(i))
+    }
+
+    /// Tracked element mass fractions of cell `i`, when the snapshot carries a complete set.
+    #[inline]
+    fn tracked_elements(&self, i: usize) -> Option<crate::ionization::ElementMassFractions> {
+        let el = self.element_abundances.as_ref()?;
+        if el.is_valid_for(self.len()) {
+            el.cell(i)
+        } else {
+            None
+        }
+    }
+
+    /// Factor turning the solar-scaled density of metal `ion` in cell `i` (evaluated at
+    /// metallicity `z_zsun`) into the cell's tracked abundance; 1.0 without tracked elements.
+    #[inline]
+    pub fn tracked_abundance_scale(&self, i: usize, ion: crate::ionization::IonId, z_zsun: f64) -> f64 {
+        self.tracked_elements(i).map_or(1.0, |el| {
+            crate::ionization::tracked_abundance_scale(ion, z_zsun, self.h_mass_fraction(i), el)
+        })
+    }
+
+    /// Rescale the metal ions in `dens` (solar ratios x `Z/Z_sun`, the table path) to cell `i`'s
+    /// tracked element mass fractions (`GFM_Metals`, FIRE-2 / EAGLE element fractions) when the
+    /// snapshot carries them, so rays, spectra, maps and volumes use the same abundances (#1448).
+    #[inline]
+    pub fn apply_tracked_abundances(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS]) {
+        let Some(el) = self.tracked_elements(i) else { return };
+        let (z, x_h) = (self.metallicity_zsun[i] as f64, self.h_mass_fraction(i));
+        for (d, spec) in dens.iter_mut().zip(crate::ionization::ION_SPECS.iter()) {
+            *d *= crate::ionization::tracked_abundance_scale(spec.id, z, x_h, el);
+        }
+    }
+
+    /// All 16 ion densities [cm^-3] of cell `i` at `redshift`: the one per-cell rule of rays,
+    /// compound rays and surveys. The pre-sliced `lut` when given (its own model and redshift),
+    /// else the CLOUDY c17.03 / FG11 table at `redshift`; then snapshot H I, then tracked metal
+    /// abundances.
+    #[inline]
+    pub fn cell_ion_densities(
+        &self,
+        i: usize,
+        redshift: f64,
+        lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+    ) -> [f64; crate::ionization::NUM_IONS] {
+        let nh = self.nh_cm3[i] as f64;
+        let temp = self.temp_k[i] as f64;
+        let z_met = self.metallicity_zsun[i] as f64;
+        let mut dens = match lut {
+            Some(lut) => lut.all_16_ion_densities(nh, temp, z_met),
+            None => crate::ionization::all_16_ion_densities(nh, temp, z_met, redshift),
+        };
+        self.apply_snapshot_hi(i, &mut dens);
+        self.apply_tracked_abundances(i, &mut dens);
+        dens
+    }
+
+    /// Where metal abundances come from: [`ABUNDANCE_SOURCE_TRACKED`] when the snapshot carries
+    /// per-cell element fractions, else [`ABUNDANCE_SOURCE_SOLAR_SCALED`].
+    pub fn abundance_source(&self) -> &'static str {
+        if self.element_abundances.as_ref().is_some_and(|e| e.is_valid_for(self.len())) {
+            ABUNDANCE_SOURCE_TRACKED
+        } else {
+            ABUNDANCE_SOURCE_SOLAR_SCALED
         }
     }
 
@@ -900,6 +987,9 @@ impl GasSnapshot {
             .is_some_and(|e| e.is_valid_for(self.len()))
         {
             flags |= CGS1_FLAG_ELEMENT_ABUNDANCES;
+            if self.element_abundances.as_ref().is_some_and(|e| e.h_frac.len() == self.len()) {
+                flags |= CGS1_FLAG_H_MASS_FRACTION;
+            }
         }
         flags
     }
@@ -986,6 +1076,11 @@ impl GasSnapshot {
                     &el.fe_frac,
                 ] {
                     for &val in arr {
+                        w.write_f32::<LittleEndian>(val)?;
+                    }
+                }
+                if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                    for &val in &el.h_frac {
                         w.write_f32::<LittleEndian>(val)?;
                     }
                 }
@@ -1171,6 +1266,11 @@ impl GasSnapshot {
                     mg_frac: read_vec(&mut r, num_cells)?,
                     si_frac: read_vec(&mut r, num_cells)?,
                     fe_frac: read_vec(&mut r, num_cells)?,
+                    h_frac: if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                        read_vec(&mut r, num_cells)?
+                    } else {
+                        Vec::new()
+                    },
                 })
             } else {
                 None
@@ -2338,12 +2438,19 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // CGS_SCRIPTS_DIR first: the desktop app and container images set it to the bundled scripts/.
+    let scripts_dir = std::env::var_os("CGS_SCRIPTS_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("hdf5_mmap_bridge.py"));
     let candidates = [
         PathBuf::from("scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
     ];
-    candidates.into_iter().find(|c| c.exists())
+    scripts_dir
+        .into_iter()
+        .chain(candidates)
+        .find(|c| c.exists())
 }
 
 struct ParsedNpyArray {

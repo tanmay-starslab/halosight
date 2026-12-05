@@ -1199,7 +1199,6 @@ pub fn cast_sightline_survey(
             for &(cell_idx, _s_mid, dl_kpc) in &segments {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
                 let temp = snapshot.temp_k[cell_idx] as f64;
-                let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
                 if nh.is_finite() && nh > peak_nh_cm3 {
                     peak_nh_cm3 = nh;
                 }
@@ -1209,8 +1208,7 @@ pub fn cast_sightline_survey(
                 covered_path_kpc += dl_kpc;
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
-                let mut dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
-                snapshot.apply_snapshot_hi(cell_idx, &mut dens);
+                let dens = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
                 for k in 0..NUM_IONS {
                     col_cm2[k] += dens[k] * dl_cm;
                 }
@@ -1367,8 +1365,7 @@ pub fn cast_survey_absorber_catalog(
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 covered_path_kpc += dl_kpc;
                 total_nh_cm2 += nh * dl_cm;
-                let mut ion_densities = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
-                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
+                let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
                 for k in 0..NUM_IONS {
                     col_cm2[k] += ion_densities[k] * dl_cm;
                 }

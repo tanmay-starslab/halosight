@@ -23,4 +23,8 @@ Each directory is one environment group that HaloSight installs with one button
 - Regenerate locks with `scripts/lock_envs.sh [--upgrade] [group]`. Never edit a lock by hand.
 - Where envs go: `CGS_ENVS_DIR`, else `$XDG_DATA_HOME/halosight` (Linux),
   `~/Library/Application Support/HaloSight` (macOS) or `%LOCALAPPDATA%\HaloSight` (Windows).
-  Installs need `uv` (`CGS_UV`, `<root>/tools/uv/uv`, or `PATH`); uv provides CPython 3.12.
+  Installs use `uv` from `CGS_UV`, `<root>/tools/uv/<version>/`, `<root>/tools/uv/uv` or `PATH`; uv provides CPython 3.12.
+  With none of these, the first install fetches the uv pinned in `uv-pins.txt` (version plus a sha256 per
+  platform) into `<root>/tools/uv/<version>/`: from the archive the desktop app ships in this folder, else
+  from the uv GitHub release. The sha256 is checked before anything is unpacked. Docker and Apptainer
+  images put the same pinned uv on `PATH` (`scripts/fetch_uv.sh`).

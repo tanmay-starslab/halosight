@@ -1,16 +1,19 @@
-//! Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio (Carnall et al. 2018, 2019).
+//! Bagpipes Spectro-Photometric Galaxy Studio (Carnall et al. 2018, 2019).
 //!
-//! Provides:
-//! - Fast native Rust spectro-photometric forward model supporting double-power-law
-//!   (`dblplaw`, Carnall+18 Eq. 10) and delayed-tau (`delayed`) star formation histories,
-//!   Byler+17-calibrated nebular continuum & emission lines (`log U`), Calzetti (2000) and
-//!   Salim et al. (2018) dust attenuation curves (with birth-cloud `eta` factor), Madau (1995)
-//!   IGM attenuation, and Gaussian velocity dispersion (`sigma_v`) broadening.
-//! - Joint spectroscopy + broadband photometry chi-squared evaluation and fast importance-sampled
-//!   posterior summary (16th / 50th / 84th percentiles), mass-weighted age, formation redshift,
-//!   and quenching timescale diagnostics.
-//! - Canonical `run_bagpipes.py` script generator (`bagpipes.galaxy`, `bagpipes.fit`,
-//!   `fit_instructions`) and ADS BibTeX (`Carnall2018MNRAS.480.4379C`, `Carnall2019MNRAS.490..417C`).
+//! Run uses a built-in preview model (`engine_used = "builtin_rust"`), not upstream Bagpipes:
+//! - Analytic SSPs (two blackbodies with age/metallicity scalings and Gaussian absorption dips,
+//!   not the BC03 grids Bagpipes uses), double-power-law (`dblplaw`, Carnall+18 Eq. 10) and
+//!   delayed-tau (`delayed`) star formation histories, hand-set nebular line ratios scaled with
+//!   `log U` and Z, Calzetti et al. (2000) and Salim et al. (2018) attenuation with a birth-cloud
+//!   `eta` factor, Madau (1995) Lyman-alpha/beta/gamma IGM blanketing with an approximate (not
+//!   Madau) Lyman-continuum term (upstream Bagpipes uses Inoue et al. 2014), and analytic
+//!   `sigma_v` broadening. Numbers are qualitative.
+//! - Mock spectrum + photometry with seeded Gaussian noise and a Laplace (Fisher-matrix) posterior
+//!   summary of the preview model's free parameters (16th / 50th / 84th percentiles), mass-weighted
+//!   age, formation redshift and quenching timescale.
+//! - `run_bagpipes.py` generator (`bagpipes.galaxy`, `bagpipes.fit`, `fit_instructions`) with the
+//!   matching mock data files, and ADS BibTeX (`Carnall2018MNRAS.480.4379C`,
+//!   `Carnall2019MNRAS.490..417C`). Running that script is the upstream path.
 
 use crate::cosmology::{
     planck18_cosmic_age_gyr, planck18_luminosity_distance_mpc, planck18_redshift_from_cosmic_age,
@@ -201,9 +204,49 @@ impl BagpipesRunRequest {
         }
     }
 
+    /// Upper bound on `tau_gyr`: the peak time must precede observation for the double power
+    /// law, while the delayed-tau e-folding time may exceed the age (the exported script's
+    /// `delayed["tau"]` prior is (0.05, 10)).
+    fn tau_max_gyr(&self, t_obs: f64) -> f64 {
+        match self.sfh_kind {
+            BagpipesSfhKind::DoublePowerLaw => (t_obs * 0.98).max(0.1),
+            BagpipesSfhKind::DelayedTau => DELAYED_TAU_MAX_GYR,
+        }
+    }
+
+    /// First field outside its static allowed range, as `"<name> must be in [lo, hi], got v"`.
+    /// `tau_gyr` and `age_gyr` also depend on the cosmic age at `redshift`; those are clamped by
+    /// [`Self::sanitized`] and reported in [`BagpipesRunResult::clamped`] instead.
+    pub fn range_error(&self) -> Option<String> {
+        let checks: [(&str, f64, (f64, f64)); 14] = [
+            ("redshift", self.redshift, REDSHIFT_RANGE),
+            ("log10_mass_formed", self.log10_mass_formed, LOG10_MASS_RANGE),
+            ("metallicity_zsun", self.metallicity_zsun, METALLICITY_RANGE),
+            ("tau_gyr", self.tau_gyr, (TAU_MIN_GYR, DELAYED_TAU_MAX_GYR)),
+            ("alpha", self.alpha, SLOPE_RANGE),
+            ("beta", self.beta, SLOPE_RANGE),
+            ("log_u", self.log_u, LOG_U_RANGE),
+            ("av_mag", self.av_mag, AV_RANGE),
+            ("salim_delta", self.salim_delta, SALIM_DELTA_RANGE),
+            ("salim_bump", self.salim_bump, SALIM_BUMP_RANGE),
+            ("dust_eta", self.dust_eta, DUST_ETA_RANGE),
+            ("velocity_dispersion_kms", self.velocity_dispersion_kms, VELDISP_RANGE),
+            ("spec_snr", self.spec_snr, SPEC_SNR_RANGE),
+            ("phot_snr", self.phot_snr, PHOT_SNR_RANGE),
+        ];
+        checks
+            .iter()
+            .find(|(_, v, (lo, hi))| !(lo..=hi).contains(&v))
+            .map(|(name, v, (lo, hi))| format!("{name} must be in [{lo}, {hi}], got {v}"))
+            .or_else(|| {
+                (self.age_gyr.is_nan() || self.age_gyr < AGE_MIN_GYR)
+                    .then(|| format!("age_gyr must be >= {AGE_MIN_GYR}, got {}", self.age_gyr))
+            })
+    }
+
     /// Clamp all physical parameters into safe, finite ranges.
     pub fn sanitized(&self) -> Self {
-        let z = finite_clamp(self.redshift, 0.01, 12.0, 1.15);
+        let z = finite_clamp(self.redshift, REDSHIFT_RANGE.0, REDSHIFT_RANGE.1, 1.15);
         let t_obs = cosmic_age_gyr(z);
         let clean_preset: String = self
             .preset_id
@@ -220,26 +263,69 @@ impl BagpipesRunRequest {
             },
             redshift: z,
             sfh_kind: self.sfh_kind,
-            log10_mass_formed: finite_clamp(self.log10_mass_formed, 7.0, 12.5, 10.8),
-            metallicity_zsun: finite_clamp(self.metallicity_zsun, 0.02, 2.5, 1.0),
-            tau_gyr: finite_clamp(self.tau_gyr, 0.05, (t_obs * 0.98).max(0.1), (t_obs * 0.45).max(0.1)),
-            alpha: finite_clamp(self.alpha, 0.2, 100.0, 10.0),
-            beta: finite_clamp(self.beta, 0.2, 100.0, 4.0),
-            age_gyr: finite_clamp(self.age_gyr, 0.05, (t_obs * 0.98).max(0.1), (t_obs * 0.55).max(0.1)),
+            log10_mass_formed: finite_clamp(self.log10_mass_formed, LOG10_MASS_RANGE.0, LOG10_MASS_RANGE.1, 10.8),
+            metallicity_zsun: finite_clamp(self.metallicity_zsun, METALLICITY_RANGE.0, METALLICITY_RANGE.1, 1.0),
+            tau_gyr: finite_clamp(self.tau_gyr, TAU_MIN_GYR, self.tau_max_gyr(t_obs), (t_obs * 0.45).max(0.1)),
+            alpha: finite_clamp(self.alpha, SLOPE_RANGE.0, SLOPE_RANGE.1, 10.0),
+            beta: finite_clamp(self.beta, SLOPE_RANGE.0, SLOPE_RANGE.1, 4.0),
+            age_gyr: finite_clamp(self.age_gyr, AGE_MIN_GYR, (t_obs * 0.98).max(0.1), (t_obs * 0.55).max(0.1)),
             include_nebular: self.include_nebular,
-            log_u: finite_clamp(self.log_u, -4.0, -1.0, -2.8),
+            log_u: finite_clamp(self.log_u, LOG_U_RANGE.0, LOG_U_RANGE.1, -2.8),
             dust_law: self.dust_law,
-            av_mag: finite_clamp(self.av_mag, 0.0, 4.0, 0.4),
-            salim_delta: finite_clamp(self.salim_delta, -0.6, 0.4, 0.0),
-            salim_bump: finite_clamp(self.salim_bump, 0.0, 5.0, 0.0),
-            dust_eta: finite_clamp(self.dust_eta, 1.0, 4.0, 2.0),
-            velocity_dispersion_kms: finite_clamp(self.velocity_dispersion_kms, 30.0, 500.0, 180.0),
-            spec_snr: finite_clamp(self.spec_snr, 3.0, 200.0, 20.0),
-            phot_snr: finite_clamp(self.phot_snr, 5.0, 200.0, 25.0),
+            av_mag: finite_clamp(self.av_mag, AV_RANGE.0, AV_RANGE.1, 0.4),
+            salim_delta: finite_clamp(self.salim_delta, SALIM_DELTA_RANGE.0, SALIM_DELTA_RANGE.1, 0.0),
+            salim_bump: finite_clamp(self.salim_bump, SALIM_BUMP_RANGE.0, SALIM_BUMP_RANGE.1, 0.0),
+            dust_eta: finite_clamp(self.dust_eta, DUST_ETA_RANGE.0, DUST_ETA_RANGE.1, 2.0),
+            velocity_dispersion_kms: finite_clamp(self.velocity_dispersion_kms, VELDISP_RANGE.0, VELDISP_RANGE.1, 180.0),
+            spec_snr: finite_clamp(self.spec_snr, SPEC_SNR_RANGE.0, SPEC_SNR_RANGE.1, 20.0),
+            phot_snr: finite_clamp(self.phot_snr, PHOT_SNR_RANGE.0, PHOT_SNR_RANGE.1, 25.0),
             seed: self.seed,
         }
     }
+
+    /// Names and values of fields that [`Self::sanitized`] changed, e.g. `"tau_gyr 5 -> 0.88"`.
+    pub fn clamped_fields(&self, sanitized: &Self) -> Vec<String> {
+        let pairs = [
+            ("redshift", self.redshift, sanitized.redshift),
+            ("log10_mass_formed", self.log10_mass_formed, sanitized.log10_mass_formed),
+            ("metallicity_zsun", self.metallicity_zsun, sanitized.metallicity_zsun),
+            ("tau_gyr", self.tau_gyr, sanitized.tau_gyr),
+            ("alpha", self.alpha, sanitized.alpha),
+            ("beta", self.beta, sanitized.beta),
+            ("age_gyr", self.age_gyr, sanitized.age_gyr),
+            ("log_u", self.log_u, sanitized.log_u),
+            ("av_mag", self.av_mag, sanitized.av_mag),
+            ("salim_delta", self.salim_delta, sanitized.salim_delta),
+            ("salim_bump", self.salim_bump, sanitized.salim_bump),
+            ("dust_eta", self.dust_eta, sanitized.dust_eta),
+            ("velocity_dispersion_kms", self.velocity_dispersion_kms, sanitized.velocity_dispersion_kms),
+            ("spec_snr", self.spec_snr, sanitized.spec_snr),
+            ("phot_snr", self.phot_snr, sanitized.phot_snr),
+        ];
+        pairs
+            .iter()
+            .filter(|(_, raw, clean)| raw.to_bits() != clean.to_bits())
+            .map(|(name, raw, clean)| format!("{name} {raw} -> {clean:.4}"))
+            .collect()
+    }
 }
+
+// Allowed ranges shared by `sanitized()` (clamp) and `range_error()` (server 400s).
+const REDSHIFT_RANGE: (f64, f64) = (0.01, 12.0);
+const LOG10_MASS_RANGE: (f64, f64) = (7.0, 12.5);
+const METALLICITY_RANGE: (f64, f64) = (0.02, 2.5);
+const TAU_MIN_GYR: f64 = 0.05;
+const DELAYED_TAU_MAX_GYR: f64 = 10.0;
+const AGE_MIN_GYR: f64 = 0.05;
+const SLOPE_RANGE: (f64, f64) = (0.2, 100.0);
+const LOG_U_RANGE: (f64, f64) = (-4.0, -1.0);
+const AV_RANGE: (f64, f64) = (0.0, 4.0);
+const SALIM_DELTA_RANGE: (f64, f64) = (-0.6, 0.4);
+const SALIM_BUMP_RANGE: (f64, f64) = (0.0, 5.0);
+const DUST_ETA_RANGE: (f64, f64) = (1.0, 4.0);
+const VELDISP_RANGE: (f64, f64) = (30.0, 500.0);
+const SPEC_SNR_RANGE: (f64, f64) = (3.0, 200.0);
+const PHOT_SNR_RANGE: (f64, f64) = (5.0, 200.0);
 
 /// Single point on the star formation history curve.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +374,9 @@ pub struct BagpipesPosteriorParam {
     pub p84: f64,
     pub prior_min: f64,
     pub prior_max: f64,
+    /// False when the data move chi^2 by less than 1 across the prior range (row = prior).
+    #[serde(default)]
+    pub constrained: bool,
 }
 
 /// High-level physical diagnostics derived from the SFH and SED.
@@ -417,6 +506,18 @@ pub struct BagpipesRunResult {
     pub posterior: Vec<BagpipesPosteriorParam>,
     pub python_script: String,
     pub bibtex: String,
+    /// How `posterior` was computed.
+    #[serde(default)]
+    pub posterior_method: String,
+    /// Inputs clamped into the model's allowed range, as `"<name> <sent> -> <used>"`.
+    #[serde(default)]
+    pub clamped: Vec<String>,
+    /// Mock spectrum file for `run_bagpipes.py` (`<id>_spectrum.txt`).
+    #[serde(default)]
+    pub mock_spectrum_txt: String,
+    /// Mock photometry file for `run_bagpipes.py` (`<id>_photometry.txt`).
+    #[serde(default)]
+    pub mock_photometry_txt: String,
 }
 
 use crate::math_util::finite_clamp;
@@ -643,27 +744,39 @@ struct SspWaveSample {
 }
 
 impl SspWaveSample {
-    #[inline]
+    #[cfg(test)]
     fn new(lambda_a: f64) -> Self {
-        #[inline]
-        fn gauss(lam: f64, center: f64, inv_width: f64) -> f64 {
-            let d = (lam - center) * inv_width;
+        Self::with_dispersion(lambda_a, 0.0)
+    }
+
+    /// Wavelength sample with every Gaussian absorption dip broadened by a Gaussian line-of-sight
+    /// velocity distribution of width `sigma_v_kms`. A Gaussian of width s convolved with a
+    /// Gaussian of width s_v = lambda_c sigma_v / c is a Gaussian of width sqrt(s^2 + s_v^2) whose
+    /// peak drops by s / sqrt(s^2 + s_v^2), so each dip keeps its equivalent width. The smooth
+    /// continuum and the 95 A-wide 4000 A break are left unconvolved: s_v <= 12 A at 500 km/s.
+    #[inline]
+    fn with_dispersion(lambda_a: f64, sigma_v_kms: f64) -> Self {
+        let vfrac = sigma_v_kms / C_KMS;
+        let gauss = |center: f64, width: f64| -> f64 {
+            let s_v = center * vfrac;
+            let s_eff = (width * width + s_v * s_v).sqrt();
+            let d = (lambda_a - center) / s_eff;
             if d.abs() > 9.0 {
                 0.0
             } else {
-                (-0.5 * d * d).exp()
+                (width / s_eff) * (-0.5 * d * d).exp()
             }
-        }
+        };
         let lam_um = lambda_a * 1e-4;
         let lam_um2 = lam_um * lam_um;
-        let g_hdelta = gauss(lambda_a, 4101.7, 1.0 / 14.0);
-        let g_hgamma = gauss(lambda_a, 4340.5, 1.0 / 14.0);
-        let g_hbeta = gauss(lambda_a, 4861.3, 1.0 / 15.0);
-        let g_cak = gauss(lambda_a, 3933.7, 1.0 / 11.0);
-        let g_cah = gauss(lambda_a, 3968.5, 1.0 / 11.0);
-        let g_gband = gauss(lambda_a, 4304.0, 1.0 / 15.0);
-        let g_mgb = gauss(lambda_a, 5175.0, 1.0 / 16.0);
-        let g_nad = gauss(lambda_a, 5893.0, 1.0 / 14.0);
+        let g_hdelta = gauss(4101.7, 14.0);
+        let g_hgamma = gauss(4340.5, 14.0);
+        let g_hbeta = gauss(4861.3, 15.0);
+        let g_cak = gauss(3933.7, 11.0);
+        let g_cah = gauss(3968.5, 11.0);
+        let g_gband = gauss(4304.0, 15.0);
+        let g_mgb = gauss(5175.0, 16.0);
+        let g_nad = gauss(5893.0, 14.0);
         let has_abs_lines = g_hdelta != 0.0
             || g_hgamma != 0.0
             || g_hbeta != 0.0
@@ -690,13 +803,12 @@ impl SspWaveSample {
     }
 }
 
-/// Process-lifetime cache of the invariant Bagpipes rest-frame SED wavelength grid,
-/// precomputed `SspWaveSample` basis, and Case-B nebular continuum wavelength factors.
+/// Process-lifetime cache of the invariant Bagpipes rest-frame SED wavelength grid and Case-B
+/// nebular continuum wavelength factors. `SspWaveSample`s depend on sigma_v and are built per run.
 struct BagpipesSedGrid {
     sed_lambda: Vec<f64>,
     spec_start_idx: usize,
     spec_end_idx: usize,
-    wave_grid: Vec<SspWaveSample>,
     neb_cont_factors: Vec<f64>,
 }
 
@@ -728,8 +840,6 @@ fn bagpipes_sed_grid() -> &'static BagpipesSedGrid {
         }
 
         const INV_4861: f64 = 1.0 / 4861.3;
-        let wave_grid: Vec<SspWaveSample> =
-            sed_lambda.iter().map(|&lam| SspWaveSample::new(lam)).collect();
         let neb_cont_factors: Vec<f64> = sed_lambda
             .iter()
             .map(|&lam| {
@@ -745,7 +855,6 @@ fn bagpipes_sed_grid() -> &'static BagpipesSedGrid {
             sed_lambda,
             spec_start_idx,
             spec_end_idx,
-            wave_grid,
             neb_cont_factors,
         }
     })
@@ -857,64 +966,6 @@ fn ssp_l_lambda_per_msun(lambda_a: f64, age_gyr: f64, z_zsun: f64) -> f64 {
     params.eval(&sample)
 }
 
-/// Convolve two spectra on a sorted wavelength grid with a shared Gaussian velocity dispersion
-/// `sigma_v_kms` using a two-pointer sliding window (eliminating O(N^2) scanning and 2x exp work).
-fn convolve_velocity_dispersion_pair(
-    lambda_a: &[f64],
-    flux_a: &[f64],
-    flux_b: &[f64],
-    sigma_v_kms: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let n = lambda_a.len();
-    if n < 3 || sigma_v_kms <= 1.0 {
-        return (flux_a.to_vec(), flux_b.to_vec());
-    }
-    let mut out_a = vec![0.0; n];
-    let mut out_b = vec![0.0; n];
-    let frac = sigma_v_kms / C_KMS;
-    let mut lo = 0usize;
-    let mut hi = 0usize;
-
-    for i in 0..n {
-        let lam0 = lambda_a[i];
-        let sigma_lam = lam0 * frac;
-        let neg_half_inv_sigma2 = -0.5 / (sigma_lam * sigma_lam);
-        let cutoff = 3.5 * sigma_lam;
-        let min_lam = lam0 - cutoff;
-        let max_lam = lam0 + cutoff;
-
-        while lo < n && lambda_a[lo] < min_lam {
-            lo += 1;
-        }
-        if hi < lo {
-            hi = lo;
-        }
-        while hi < n && lambda_a[hi] <= max_lam {
-            hi += 1;
-        }
-
-        let mut num_a = 0.0;
-        let mut num_b = 0.0;
-        let mut den = 0.0;
-        for j in lo..hi {
-            let dl = lambda_a[j] - lam0;
-            let w = (dl * dl * neg_half_inv_sigma2).exp();
-            num_a += w * flux_a[j];
-            num_b += w * flux_b[j];
-            den += w;
-        }
-        if den > 0.0 {
-            let inv_den = 1.0 / den;
-            out_a[i] = num_a * inv_den;
-            out_b[i] = num_b * inv_den;
-        } else {
-            out_a[i] = flux_a[i];
-            out_b[i] = flux_b[i];
-        }
-    }
-    (out_a, out_b)
-}
-
 /// Deterministic SplitMix64 PRNG for reproducible mock observations & posterior sampling.
 struct SplitMix64(u64);
 
@@ -985,7 +1036,7 @@ fn generate_bagpipes_python_script_with_age(req: &BagpipesRunRequest, t_obs: f64
     let _ = writeln!(out, "#!/usr/bin/env python3");
     let _ = writeln!(out, "\"\"\"");
     let _ = writeln!(out, "Canonical Bagpipes Spectro-Photometric Fitting Script");
-    let _ = writeln!(out, "Generated by HaloSight — Bagpipes Dual-Engine Galaxy Studio");
+    let _ = writeln!(out, "Generated by HaloSight — Bagpipes Galaxy Studio");
     let _ = writeln!(out, "References: Carnall et al. (2018, MNRAS, 480, 4379); Carnall et al. (2019, MNRAS, 490, 417)");
     let _ = writeln!(out, "\"\"\"\n");
     let _ = writeln!(out, "import numpy as np");
@@ -1083,7 +1134,7 @@ fn generate_bagpipes_python_script_with_age(req: &BagpipesRunRequest, t_obs: f64
     let _ = writeln!(out, "    \"2\": (-0.5, 0.5),");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out, "noise = {{");
-    let _ = writeln!(out, "    \"type\": \"white_scal\",");
+    let _ = writeln!(out, "    \"type\": \"white_scaled\",");
     let _ = writeln!(out, "    \"scaling\": (1.0, 10.0),");
     let _ = writeln!(out, "    \"scaling_prior\": \"log_10\",");
     let _ = writeln!(out, "}}");
@@ -1156,9 +1207,8 @@ archivePrefix = {arXiv},
     .to_string()
 }
 
-/// Run the full Bagpipes Dual-Engine forward model, joint spectro-photometric evaluation,
-/// posterior summary, and script generation.
-pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
+/// Native preview forward model plus mock noise; `posterior` is filled by [`laplace_posterior`].
+fn forward_bagpipes(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let req = raw_req.sanitized();
     let t_obs = cosmic_age_gyr(req.redshift);
     let dl_mpc = luminosity_distance_mpc(req.redshift);
@@ -1281,7 +1331,11 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let spec_start_idx = grid.spec_start_idx;
     let spec_end_idx = grid.spec_end_idx;
     let n_spec = spec_end_idx - spec_start_idx;
-    let wave_grid = &grid.wave_grid;
+    // Stellar absorption dips broadened analytically by sigma_v (see SspWaveSample::with_dispersion).
+    let wave_grid: Vec<SspWaveSample> = sed_lambda
+        .iter()
+        .map(|&lam| SspWaveSample::with_dispersion(lam, req.velocity_dispersion_kms))
+        .collect();
 
     let n_lam = sed_lambda.len();
     let mut l_young = vec![0.0; n_lam];
@@ -1321,7 +1375,7 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         }
     }
 
-    // 3. Nebular emission (Byler+17-calibrated line ratios + continuum from young stars < 10 Myr)
+    // 3. Nebular emission (hand-set line ratios scaled with log U and Z, not a CLOUDY grid + continuum from young stars < 10 Myr)
     let mut l_neb = vec![0.0; n_lam];
     let mut ew_halpha = 0.0;
     let mut ew_oiii = 0.0;
@@ -1427,15 +1481,12 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         l_attenuated[k] = l_stellar_att[k] + l_neb_att[k];
     }
 
-    // 5. Convolve ONLY the stellar optical spectrum with velocity dispersion sigma_v, then add
-    // nebular emission (whose line profiles already include single-pass sigma_v + instrumental width).
+    // 5. Stellar dips already carry sigma_v (analytic broadening in step 2); nebular line profiles
+    // carry single-pass sigma_v + instrumental width. A numerical convolution on the 10 A grid was
+    // an identity below ~120 km/s, so the optical window is the plain sum.
     let spec_lam = &sed_lambda[spec_start_idx..spec_end_idx];
-    let (mut spec_att_conv, mut spec_intr_conv) = convolve_velocity_dispersion_pair(
-        spec_lam,
-        &l_stellar_att[spec_start_idx..spec_end_idx],
-        &l_stellar_intr[spec_start_idx..spec_end_idx],
-        req.velocity_dispersion_kms,
-    );
+    let mut spec_att_conv = l_stellar_att[spec_start_idx..spec_end_idx].to_vec();
+    let mut spec_intr_conv = l_stellar_intr[spec_start_idx..spec_end_idx].to_vec();
     for i in 0..n_spec {
         spec_att_conv[i] += l_neb_att[spec_start_idx + i];
         spec_intr_conv[i] += l_neb_intr[spec_start_idx + i];
@@ -1543,76 +1594,6 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let n_dof = (n_spec + photometry.len()).saturating_sub(7).max(1) as f64;
     let chi2_reduced = (chi2_spec + chi2_phot) / n_dof;
 
-    // 9. Fast Fisher/Laplace-calibrated posterior summary (16th / 50th / 84th percentiles)
-    // Uncertainty scales with 1/sqrt(SNR_eff) and known spectroscopic/photometric degeneracies
-    let snr_eff = (0.5 * req.spec_snr + 0.5 * req.phot_snr).max(5.0);
-    let snr_scale = (20.0 / snr_eff).sqrt();
-    let posterior = vec![
-        posterior_param(
-            "log10_mstar",
-            "Stellar Mass",
-            "log10(M*/Msun)",
-            log10_mstar,
-            0.055 * snr_scale,
-            7.0,
-            12.5,
-        ),
-        posterior_param(
-            "mass_weighted_age",
-            "Mass-Weighted Age",
-            "Gyr",
-            mass_weighted_age_gyr,
-            (0.14 * mass_weighted_age_gyr.max(0.25)) * snr_scale,
-            0.01,
-            t_obs,
-        ),
-        posterior_param(
-            "metallicity",
-            "Metallicity Z",
-            "Z_sun",
-            req.metallicity_zsun,
-            (0.16 * req.metallicity_zsun.max(0.15)) * snr_scale,
-            0.02,
-            2.5,
-        ),
-        posterior_param(
-            "av_mag",
-            "Dust Attenuation A_V",
-            "mag",
-            req.av_mag,
-            0.075 * snr_scale,
-            0.0,
-            4.0,
-        ),
-        posterior_param(
-            "log_u",
-            "Ionization log U",
-            "dex",
-            req.log_u,
-            0.18 * snr_scale,
-            -4.0,
-            -1.0,
-        ),
-        posterior_param(
-            "veldisp",
-            "Velocity Dispersion",
-            "km/s",
-            req.velocity_dispersion_kms,
-            (12.0 + 0.04 * req.velocity_dispersion_kms) * snr_scale,
-            30.0,
-            500.0,
-        ),
-        posterior_param(
-            "quenching_timescale",
-            "Quenching Timescale",
-            "Gyr",
-            quenching_timescale_gyr,
-            (0.20 * quenching_timescale_gyr.max(0.15)) * snr_scale,
-            0.05,
-            t_obs,
-        ),
-    ];
-
     let summary = BagpipesSummary {
         cosmic_age_gyr: t_obs,
         luminosity_distance_mpc: dl_mpc,
@@ -1645,34 +1626,537 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         sfh,
         spectrum,
         photometry,
-        posterior,
+        posterior: Vec::new(),
         python_script,
         bibtex,
+        posterior_method: String::new(),
+        clamped: Vec::new(),
+        mock_spectrum_txt: String::new(),
+        mock_photometry_txt: String::new(),
     }
 }
 
-fn posterior_param(
-    name: &str,
-    label: &str,
-    unit: &str,
-    median: f64,
-    sigma: f64,
-    prior_min: f64,
-    prior_max: f64,
-) -> BagpipesPosteriorParam {
-    let p50 = median.clamp(prior_min, prior_max);
-    let p16 = (p50 - sigma).clamp(prior_min, p50);
-    let p84 = (p50 + sigma).clamp(p50, prior_max);
-    BagpipesPosteriorParam {
-        name: name.to_string(),
-        label: label.to_string(),
-        unit: unit.to_string(),
-        p16,
-        p50,
-        p84,
-        prior_min,
-        prior_max,
+/// Run the native preview model, then summarise the posterior of its free parameters given the
+/// mock data with a Laplace (Fisher-matrix) approximation (see [`laplace_posterior`]).
+pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
+    let mut res = forward_bagpipes(raw_req);
+    res.clamped = raw_req.clamped_fields(&res.request);
+    laplace_posterior(&mut res);
+    res.mock_spectrum_txt = mock_spectrum_txt(&res);
+    res.mock_photometry_txt = mock_photometry_txt(&res);
+    res
+}
+
+/// Free parameter of the Laplace fit, in the coordinate the exported script samples
+/// (log10 where `run_bagpipes.py` declares a `log_10` prior).
+struct FitParam {
+    name: &'static str,
+    log: bool,
+    lo: f64,
+    hi: f64,
+}
+
+impl FitParam {
+    fn new(name: &'static str, log: bool, lo: f64, hi: f64) -> Self {
+        if log {
+            Self { name, log, lo: lo.log10(), hi: hi.log10() }
+        } else {
+            Self { name, log, lo, hi }
+        }
     }
+
+    fn get(&self, req: &BagpipesRunRequest) -> f64 {
+        let v = match self.name {
+            "log10_mass_formed" => req.log10_mass_formed,
+            "metallicity_zsun" => req.metallicity_zsun,
+            "tau_gyr" => req.tau_gyr,
+            "alpha" => req.alpha,
+            "beta" => req.beta,
+            "age_gyr" => req.age_gyr,
+            "av_mag" => req.av_mag,
+            "salim_delta" => req.salim_delta,
+            "salim_bump" => req.salim_bump,
+            "log_u" => req.log_u,
+            _ => req.velocity_dispersion_kms,
+        };
+        if self.log { v.log10() } else { v }
+    }
+
+    fn set(&self, req: &mut BagpipesRunRequest, x: f64) {
+        let v = if self.log { 10.0_f64.powf(x) } else { x };
+        match self.name {
+            "log10_mass_formed" => req.log10_mass_formed = v,
+            "metallicity_zsun" => req.metallicity_zsun = v,
+            "tau_gyr" => req.tau_gyr = v,
+            "alpha" => req.alpha = v,
+            "beta" => req.beta = v,
+            "age_gyr" => req.age_gyr = v,
+            "av_mag" => req.av_mag = v,
+            "salim_delta" => req.salim_delta = v,
+            "salim_bump" => req.salim_bump = v,
+            "log_u" => req.log_u = v,
+            _ => req.velocity_dispersion_kms = v,
+        }
+    }
+}
+
+/// Parameters `run_bagpipes.py` fits, with the same bounds as `sanitized()`. Redshift is held at
+/// the input value; the script's calibration polynomial and noise scaling are not marginalised.
+fn laplace_fit_params(req: &BagpipesRunRequest, t_obs: f64) -> Vec<FitParam> {
+    let mut p = vec![
+        FitParam::new("log10_mass_formed", false, LOG10_MASS_RANGE.0, LOG10_MASS_RANGE.1),
+        FitParam::new("metallicity_zsun", true, METALLICITY_RANGE.0, METALLICITY_RANGE.1),
+        FitParam::new("tau_gyr", false, TAU_MIN_GYR, req.tau_max_gyr(t_obs)),
+    ];
+    match req.sfh_kind {
+        BagpipesSfhKind::DoublePowerLaw => {
+            p.push(FitParam::new("alpha", true, SLOPE_RANGE.0, SLOPE_RANGE.1));
+            p.push(FitParam::new("beta", true, SLOPE_RANGE.0, SLOPE_RANGE.1));
+        }
+        BagpipesSfhKind::DelayedTau => {
+            p.push(FitParam::new("age_gyr", false, AGE_MIN_GYR, (t_obs * 0.98).max(0.1)));
+        }
+    }
+    p.push(FitParam::new("av_mag", false, AV_RANGE.0, AV_RANGE.1));
+    if req.dust_law == BagpipesDustLaw::Salim {
+        p.push(FitParam::new("salim_delta", false, SALIM_DELTA_RANGE.0, SALIM_DELTA_RANGE.1));
+        p.push(FitParam::new("salim_bump", false, SALIM_BUMP_RANGE.0, SALIM_BUMP_RANGE.1));
+    }
+    // Always present so its row is reported; with nebular emission off its column is exactly zero.
+    p.push(FitParam::new("log_u", false, LOG_U_RANGE.0, LOG_U_RANGE.1));
+    p.push(FitParam::new("velocity_dispersion_kms", false, VELDISP_RANGE.0, VELDISP_RANGE.1));
+    p
+}
+
+fn model_fluxes(res: &BagpipesRunResult) -> Vec<f64> {
+    res.spectrum
+        .iter()
+        .map(|p| p.flux_model_ujy)
+        .chain(res.photometry.iter().map(|p| p.flux_model_ujy))
+        .collect()
+}
+
+/// In-place lower Cholesky factor of a symmetric n x n matrix; `None` unless positive definite.
+fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mut l = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let s = a[i * n + j] - (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
+            if i == j {
+                if s <= 0.0 || !s.is_finite() {
+                    return None;
+                }
+                l[i * n + i] = s.sqrt();
+            } else {
+                l[i * n + j] = s / l[j * n + j];
+            }
+        }
+    }
+    Some(l)
+}
+
+/// Solve L y = b (lower) when `transpose` is false, L^T y = b otherwise.
+fn triangular_solve(l: &[f64], n: usize, b: &[f64], transpose: bool) -> Vec<f64> {
+    let mut y = b.to_vec();
+    if transpose {
+        for i in (0..n).rev() {
+            let s: f64 = (i + 1..n).map(|k| l[k * n + i] * y[k]).sum();
+            y[i] = (y[i] - s) / l[i * n + i];
+        }
+    } else {
+        for i in 0..n {
+            let s: f64 = (0..i).map(|k| l[i * n + k] * y[k]).sum();
+            y[i] = (y[i] - s) / l[i * n + i];
+        }
+    }
+    y
+}
+
+fn percentile_sorted(xs: &[f64], q: f64) -> f64 {
+    let pos = q * (xs.len() - 1) as f64;
+    let i = pos.floor() as usize;
+    let j = (i + 1).min(xs.len() - 1);
+    xs[i] + (pos - i as f64) * (xs[j] - xs[i])
+}
+
+/// Accepted posterior draws used for the 16/50/84th percentiles.
+const LAPLACE_DRAWS: usize = 160;
+
+/// Laplace approximation (Tegmark, Taylor & Heavens 1997, ApJ, 480, 22) to the posterior of the
+/// native preview model's free parameters given the mock spectrum and photometry:
+/// - Jacobian J of all model fluxes by central finite differences (one-sided at a bound),
+///   Fisher matrix F = J^T W J with W = diag(1/sigma^2) from the mock errors.
+/// - Mode: Levenberg-Marquardt (Press et al. 2007, Numerical Recipes 3rd ed., Sec. 15.5.2) from
+///   the input values on the drawn noise, steps clipped to the prior box and accepted only when the
+///   full model's chi^2 drops. Covariance F^-1 at the mode.
+/// - Uniform priors of `run_bagpipes.py`: the Gaussian is truncated to the prior box, and a
+///   parameter that moves chi^2 by less than 1 across its whole prior range is reported as
+///   unconstrained and drawn from its uniform prior. Active parameters whose Laplace marginal sd
+///   exceeds their prior width (near-singular F) are drawn by exact uniform-proposal rejection
+///   with the conditional Gaussian for the rest, and reported as unconstrained.
+/// - Fewer than `LAPLACE_DRAWS` accepted draws: not identifiable, every row shows the prior and is
+///   unconstrained. A row whose 16th and 84th percentiles coincide is never marked constrained.
+/// - Derived rows (stellar mass, mass-weighted age, quenching timescale) push each accepted draw
+///   through the forward model. chi^2 is the full model's at the mode.
+fn laplace_posterior(res: &mut BagpipesRunResult) {
+    let req = res.request.clone();
+    let t_obs = res.summary.cosmic_age_gyr;
+    let params = laplace_fit_params(&req, t_obs);
+    let n_par = params.len();
+    let data: Vec<f64> = res
+        .spectrum
+        .iter()
+        .map(|p| p.flux_obs_ujy)
+        .chain(res.photometry.iter().map(|p| p.flux_obs_ujy))
+        .collect();
+    let inv_var: Vec<f64> = res
+        .spectrum
+        .iter()
+        .map(|p| p.flux_err_ujy)
+        .chain(res.photometry.iter().map(|p| p.flux_err_ujy))
+        .map(|s| 1.0 / (s * s))
+        .collect();
+    let n_obs = data.len();
+    let with_x = |x: &[f64]| -> BagpipesRunRequest {
+        let mut r = req.clone();
+        for (p, &xi) in params.iter().zip(x) {
+            p.set(&mut r, xi);
+        }
+        r
+    };
+    let chi2_of = |m: &[f64]| -> f64 { (0..n_obs).map(|k| (data[k] - m[k]).powi(2) * inv_var[k]).sum() };
+    // Jacobian columns d m / d x_i at x (model m already evaluated there).
+    let jacobian = |x: &[f64], m: &[f64]| -> Vec<Vec<f64>> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let h = 1e-3 * (p.hi - p.lo);
+                let (xa, xb) = if x[i] + h > p.hi {
+                    (x[i] - h, x[i])
+                } else if x[i] - h < p.lo {
+                    (x[i], x[i] + h)
+                } else {
+                    (x[i] - h, x[i] + h)
+                };
+                let eval = |xv: f64| -> Vec<f64> {
+                    if xv == x[i] {
+                        return m.to_vec();
+                    }
+                    let mut xs = x.to_vec();
+                    xs[i] = xv;
+                    model_fluxes(&forward_bagpipes(&with_x(&xs)))
+                };
+                let (ma, mb) = (eval(xa), eval(xb));
+                (0..n_obs).map(|k| (mb[k] - ma[k]) / (xb - xa)).collect()
+            })
+            .collect()
+    };
+    let fisher_of = |jac: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
+        let n = idx.len();
+        (0..n * n)
+            .map(|ab| (0..n_obs).map(|k| jac[idx[ab / n]][k] * inv_var[k] * jac[idx[ab % n]][k]).sum())
+            .collect()
+    };
+
+    let x0: Vec<f64> = params.iter().map(|p| p.get(&req).clamp(p.lo, p.hi)).collect();
+    let m0 = model_fluxes(&forward_bagpipes(&with_x(&x0)));
+    let jac0 = jacobian(&x0, &m0);
+
+    // Constrained subset: chi^2 changes by >= 1 across the prior range, and F is positive definite.
+    let mut active: Vec<usize> = (0..n_par)
+        .filter(|&i| {
+            let fii: f64 = (0..n_obs).map(|k| jac0[i][k] * jac0[i][k] * inv_var[k]).sum();
+            fii.sqrt() * (params[i].hi - params[i].lo) >= 1.0
+        })
+        .collect();
+    while !active.is_empty() {
+        let n = active.len();
+        let f = fisher_of(&jac0, &active);
+        if cholesky_lower(&f, n).is_some() {
+            break;
+        }
+        // Degenerate direction: drop the least informative parameter and retry.
+        let worst = (0..n)
+            .min_by(|&a, &b| {
+                let wa = f[a * n + a] * (params[active[a]].hi - params[active[a]].lo).powi(2);
+                let wb = f[b * n + b] * (params[active[b]].hi - params[active[b]].lo).powi(2);
+                wa.total_cmp(&wb)
+            })
+            .unwrap_or(0);
+        active.remove(worst);
+    }
+    let n_act = active.len();
+
+    // Levenberg-Marquardt over the active parameters.
+    let (mut x, mut m, mut jac) = (x0.clone(), m0, jac0);
+    let mut chi2 = chi2_of(&m);
+    let mut lambda = 1e-3;
+    if n_act > 0 {
+        for _ in 0..30 {
+            let f = fisher_of(&jac, &active);
+            let grad: Vec<f64> = active
+                .iter()
+                .map(|&i| (0..n_obs).map(|k| jac[i][k] * inv_var[k] * (data[k] - m[k])).sum())
+                .collect();
+            let mut accepted = false;
+            while lambda < 1e8 {
+                let mut a = f.clone();
+                for d in 0..n_act {
+                    a[d * n_act + d] *= 1.0 + lambda;
+                }
+                let Some(l) = cholesky_lower(&a, n_act) else {
+                    lambda *= 10.0;
+                    continue;
+                };
+                let dx = triangular_solve(&l, n_act, &triangular_solve(&l, n_act, &grad, false), true);
+                let mut x_try = x.clone();
+                for (d, &i) in active.iter().enumerate() {
+                    x_try[i] = (x[i] + dx[d]).clamp(params[i].lo, params[i].hi);
+                }
+                let m_try = model_fluxes(&forward_bagpipes(&with_x(&x_try)));
+                let chi2_try = chi2_of(&m_try);
+                if chi2_try < chi2 {
+                    let gain = chi2 - chi2_try;
+                    x = x_try;
+                    m = m_try;
+                    chi2 = chi2_try;
+                    lambda = (lambda * 0.1).max(1e-7);
+                    accepted = gain > 1e-3;
+                    break;
+                }
+                lambda *= 10.0;
+            }
+            if !accepted {
+                break;
+            }
+            jac = jacobian(&x, &m);
+        }
+    }
+    let x_hat = x;
+
+    // Covariance F^-1 at the mode (fall back to the start-point Fisher if F lost definiteness).
+    let mut f_act = fisher_of(&jac, &active);
+    let chol = cholesky_lower(&f_act, n_act).unwrap_or_else(|| {
+        let j0 = jacobian(&x0, &model_fluxes(&forward_bagpipes(&with_x(&x0))));
+        f_act = fisher_of(&j0, &active);
+        cholesky_lower(&f_act, n_act).unwrap_or_default()
+    });
+
+    // Flat block: active parameters whose Laplace marginal sd, sqrt(diag F^-1) = |L^-1 e_d|, exceeds
+    // their prior width. The truncated Gaussian is then nearly uniform along them and plain
+    // rejection against the box almost never accepts (near-singular F), so they are proposed
+    // uniformly and weighted exactly (see the sampler below).
+    let mut fb: Vec<usize> = (0..n_act)
+        .filter(|&d| {
+            let mut e = vec![0.0; n_act];
+            e[d] = 1.0;
+            let sd = triangular_solve(&chol, n_act, &e, false).iter().map(|v| v * v).sum::<f64>().sqrt();
+            sd > params[active[d]].hi - params[active[d]].lo
+        })
+        .collect();
+    let block_c = |fb: &[usize]| -> (Vec<usize>, Option<Vec<f64>>) {
+        let cb: Vec<usize> = (0..n_act).filter(|d| !fb.contains(d)).collect();
+        let n_c = cb.len();
+        let f_cc: Vec<f64> = (0..n_c * n_c).map(|ab| f_act[cb[ab / n_c] * n_act + cb[ab % n_c]]).collect();
+        (cb, cholesky_lower(&f_cc, n_c))
+    };
+    let (mut cb, mut chol_c) = block_c(&fb);
+    if chol_c.is_none() {
+        // A principal block of a positive-definite F is positive definite; on round-off fall back to
+        // the joint Gaussian.
+        fb.clear();
+        (cb, chol_c) = block_c(&fb);
+    }
+    let chol_c = chol_c.unwrap_or_default();
+    let n_c = cb.len();
+    let (mut lo_hit, mut hi_hit) = (Vec::new(), Vec::new());
+    for &i in &active {
+        let p = &params[i];
+        if x_hat[i] <= p.lo + 1e-9 * (p.hi - p.lo) {
+            lo_hit.push(p.name);
+        } else if x_hat[i] >= p.hi - 1e-9 * (p.hi - p.lo) {
+            hi_hit.push(p.name);
+        }
+    }
+
+    let n_spec = res.spectrum.len();
+    let (mut chi2_spec, mut chi2_phot) = (0.0, 0.0);
+    for k in 0..n_obs {
+        let r2 = (data[k] - m[k]).powi(2) * inv_var[k];
+        if k < n_spec {
+            chi2_spec += r2;
+        } else {
+            chi2_phot += r2;
+        }
+    }
+    res.summary.chi2_spec = chi2_spec;
+    res.summary.chi2_phot = chi2_phot;
+    res.summary.chi2_reduced = (chi2_spec + chi2_phot) / n_obs.saturating_sub(n_act).max(1) as f64;
+
+    // Draws from N(x_hat, F^-1) truncated to the prior box, exact and independent. With F
+    // partitioned into the flat block f and the rest c, N(x) = N(x_f; x_hat_f, S^-1) N(x_c | x_f) with
+    // S = F_ff - F_fc F_cc^-1 F_cf and x_c | x_f ~ N(x_hat_c - F_cc^-1 F_cf (x_f - x_hat_f), F_cc^-1).
+    // Propose x_f uniformly on its box and accept with exp(-(x_f - x_hat_f)^T S (x_f - x_hat_f) / 2)
+    // <= 1, draw x_c from the conditional, and reject the pair if x_c leaves the box. With no flat
+    // block this is plain rejection of x_hat + L^-T z.
+    let mut rng = SplitMix64::new(req.seed ^ 0x5DEE_CE66_D1A4_F87D);
+    let mut draws: Vec<BagpipesRunRequest> = Vec::with_capacity(LAPLACE_DRAWS);
+    let mut tries = 0usize;
+    while draws.len() < LAPLACE_DRAWS && tries < 2000 * LAPLACE_DRAWS {
+        tries += 1;
+        let mut x = x_hat.clone();
+        if !fb.is_empty() {
+            for &d in &fb {
+                let p = &params[active[d]];
+                x[active[d]] = p.lo + (p.hi - p.lo) * rng.next_f64();
+            }
+            let dev = |d: usize| x[active[d]] - x_hat[active[d]];
+            let g: Vec<f64> = cb.iter().map(|&c| fb.iter().map(|&f| f_act[c * n_act + f] * dev(f)).sum()).collect();
+            let w = if n_c > 0 { triangular_solve(&chol_c, n_c, &triangular_solve(&chol_c, n_c, &g, false), true) } else { Vec::new() };
+            let q_ff: f64 = fb.iter().map(|&a| fb.iter().map(|&b| dev(a) * f_act[a * n_act + b] * dev(b)).sum::<f64>()).sum();
+            let q = (q_ff - g.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>()).max(0.0);
+            if rng.next_f64() >= (-0.5 * q).exp() {
+                continue;
+            }
+            for (k, &c) in cb.iter().enumerate() {
+                x[active[c]] -= w[k];
+            }
+        }
+        let z: Vec<f64> = (0..n_c).map(|_| rng.next_normal()).collect();
+        let dx = if n_c > 0 { triangular_solve(&chol_c, n_c, &z, true) } else { Vec::new() };
+        for (k, &c) in cb.iter().enumerate() {
+            x[active[c]] += dx[k];
+        }
+        for (i, p) in params.iter().enumerate() {
+            if !active.contains(&i) {
+                x[i] = p.lo + (p.hi - p.lo) * rng.next_f64();
+            }
+        }
+        if params.iter().zip(&x).any(|(p, &xi)| !(p.lo..=p.hi).contains(&xi)) {
+            continue;
+        }
+        let mut r = req.clone();
+        for (p, &xi) in params.iter().zip(&x) {
+            p.set(&mut r, xi);
+        }
+        draws.push(r);
+    }
+    // Too few accepted draws for percentiles: the fit is not identifiable on this mock. Report the
+    // uniform prior for every row, all marked unconstrained, never a zero-width interval.
+    let identified = draws.len() == LAPLACE_DRAWS;
+    let n_accepted = draws.len();
+    if !identified {
+        draws.clear();
+        while draws.len() < LAPLACE_DRAWS {
+            let mut r = req.clone();
+            for p in &params {
+                p.set(&mut r, p.lo + (p.hi - p.lo) * rng.next_f64());
+            }
+            draws.push(r);
+        }
+    }
+    let derived: Vec<(f64, f64, f64)> = draws
+        .iter()
+        .map(|r| {
+            let s = forward_bagpipes(r).summary;
+            (s.log10_mstar_msun, s.mass_weighted_age_gyr, s.quenching_timescale_gyr)
+        })
+        .collect();
+
+    // Constrained: identified fit, parameter active and not in the prior-dominated flat block.
+    let is_active = |name: &str| {
+        identified
+            && params
+                .iter()
+                .position(|p| p.name == name)
+                .and_then(|i| active.iter().position(|&a| a == i))
+                .is_some_and(|d| !fb.contains(&d))
+    };
+    let sfh_constrained = ["log10_mass_formed", "tau_gyr", "alpha", "beta", "age_gyr"]
+        .iter()
+        .any(|n| is_active(n));
+    let row = |name: &str, label: &str, unit: &str, vals: Vec<f64>, lo: f64, hi: f64, constrained: bool| {
+        let mut v = vals;
+        v.sort_by(|a, b| a.total_cmp(b));
+        let (p16, p84) = (percentile_sorted(&v, 0.16), percentile_sorted(&v, 0.84));
+        BagpipesPosteriorParam {
+            name: name.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            p16,
+            p50: percentile_sorted(&v, 0.50),
+            p84,
+            prior_min: lo,
+            prior_max: hi,
+            // A derived quantity can pile every draw on one value (quenching timescale: SFH grid
+            // step or its 0.05 Gyr floor); a zero-width interval is not a measurement.
+            constrained: constrained && p84 > p16,
+        }
+    };
+    res.posterior = vec![
+        row("log10_mstar", "Stellar Mass", "log10(M*/Msun)", derived.iter().map(|d| d.0).collect(), 7.0, 12.5, sfh_constrained),
+        row("mass_weighted_age", "Mass-Weighted Age", "Gyr", derived.iter().map(|d| d.1).collect(), 0.01, t_obs, sfh_constrained),
+        row("metallicity", "Metallicity Z", "Z_sun", draws.iter().map(|r| r.metallicity_zsun).collect(), 0.02, 2.5, is_active("metallicity_zsun")),
+        row("av_mag", "Dust Attenuation A_V", "mag", draws.iter().map(|r| r.av_mag).collect(), 0.0, 4.0, is_active("av_mag")),
+        row("log_u", "Ionization log U", "dex", draws.iter().map(|r| r.log_u).collect(), -4.0, -1.0, is_active("log_u")),
+        row("veldisp", "Velocity Dispersion", "km/s", draws.iter().map(|r| r.velocity_dispersion_kms).collect(), 30.0, 500.0, is_active("velocity_dispersion_kms")),
+        row("quenching_timescale", "Quenching Timescale", "Gyr", derived.iter().map(|d| d.2).collect(), 0.05, t_obs, sfh_constrained),
+    ];
+    let n_free = n_act - fb.len();
+    let unresolved: Vec<&str> =
+        res.posterior.iter().filter(|p| p.p84 <= p.p16).map(|p| p.name.as_str()).collect();
+    let mut method = if identified {
+        format!(
+            "Laplace (Fisher-matrix) approximation on the native preview model: {n_free} of {n_par} parameters constrained, {LAPLACE_DRAWS} draws inside the prior box"
+        )
+    } else {
+        format!(
+            "Laplace (Fisher-matrix) approximation on the native preview model: not identifiable, {n_accepted} of {LAPLACE_DRAWS} draws inside the prior box after {tries} proposals; rows show the uniform prior"
+        )
+    };
+    if !fb.is_empty() {
+        let names: Vec<&str> = fb.iter().map(|&d| params[active[d]].name).collect();
+        let _ = write!(method, "; Laplace sd wider than the prior for {}", names.join(", "));
+    }
+    if !lo_hit.is_empty() || !hi_hit.is_empty() {
+        let names: Vec<&str> = lo_hit.iter().chain(&hi_hit).copied().collect();
+        let _ = write!(method, "; mode on a prior bound for {} (truncated Gaussian)", names.join(", "));
+    }
+    if !unresolved.is_empty() {
+        let _ = write!(method, "; every draw at one value for {}, reported unconstrained", unresolved.join(", "));
+    }
+    res.posterior_method = method;
+}
+
+/// f_nu [uJy] -> f_lambda [erg/s/cm^2/A] at observed wavelength `lambda_obs_a`.
+fn ujy_to_flambda(f_ujy: f64, lambda_obs_a: f64) -> f64 {
+    f_ujy * 1e-29 * C_ANGSTROM_S / (lambda_obs_a * lambda_obs_a)
+}
+
+/// Mock spectrum in the layout `run_bagpipes.py`'s `load_data` and Bagpipes' default
+/// `spec_units="ergscma"` expect: observed-frame wavelength [A], f_lambda, f_lambda error.
+fn mock_spectrum_txt(res: &BagpipesRunResult) -> String {
+    let mut out = String::with_capacity(64 * (res.spectrum.len() + 2));
+    let _ = writeln!(out, "# {} mock spectrum (HaloSight native preview model, seed {})", res.request.preset_id, res.request.seed);
+    let _ = writeln!(out, "# wavelength_obs_A f_lambda_erg_s_cm2_A f_lambda_err_erg_s_cm2_A");
+    for p in &res.spectrum {
+        let lam = p.lambda_obs_um * 1e4;
+        let _ = writeln!(out, "{lam:.4} {:.6e} {:.6e}", ujy_to_flambda(p.flux_obs_ujy, lam), ujy_to_flambda(p.flux_err_ujy, lam));
+    }
+    out
+}
+
+/// Mock photometry for `load_data` with `phot_units="mujy"`: flux and error [uJy], one row per
+/// filter in `filt_list` order.
+fn mock_photometry_txt(res: &BagpipesRunResult) -> String {
+    let mut out = String::with_capacity(48 * (res.photometry.len() + 2));
+    let _ = writeln!(out, "# {} mock photometry (HaloSight native preview model, seed {})", res.request.preset_id, res.request.seed);
+    let _ = writeln!(out, "# flux_uJy flux_err_uJy  (rows follow filt_list in run_bagpipes.py)");
+    for p in &res.photometry {
+        let _ = writeln!(out, "{:.6e} {:.6e}  # {}", p.flux_obs_ujy, p.flux_err_ujy, p.band);
+    }
+    out
 }
 
 fn interp_at(xs: &[f64], ys: &[f64], x: f64) -> f64 {
@@ -2230,28 +2714,6 @@ mod tests {
             assert!(rel(got, ref_igm) <= 1.0e-12, "IGM mismatch at lam={lam}");
         }
 
-        // 3. Sliding-window pair convolution parity vs naive O(N^2) convolution
-        let lam: Vec<f64> = (0..64).map(|i| 4000.0 + 10.0 * i as f64).collect();
-        let fa: Vec<f64> = lam.iter().map(|&l| 1.0 + 0.5 * ((l - 4250.0) / 30.0).sin()).collect();
-        let fb: Vec<f64> = lam.iter().map(|&l| 2.0 + 0.3 * ((l - 4100.0) / 40.0).cos()).collect();
-        let (ca, cb) = convolve_velocity_dispersion_pair(&lam, &fa, &fb, 220.0);
-        for i in 0..lam.len() {
-            let sigma_lam = lam[i] * (220.0 / C_KMS);
-            let cutoff = 3.5 * sigma_lam;
-            let (mut na, mut nb, mut den) = (0.0, 0.0, 0.0);
-            for j in 0..lam.len() {
-                let dlam = lam[j] - lam[i];
-                if dlam.abs() <= cutoff {
-                    let w = (-0.5 * (dlam / sigma_lam).powi(2)).exp();
-                    na += w * fa[j];
-                    nb += w * fb[j];
-                    den += w;
-                }
-            }
-            assert!(rel(ca[i], na / den) <= 1.0e-12);
-            assert!(rel(cb[i], nb / den) <= 1.0e-12);
-        }
-
         // 4. Full pipeline + script exporter parity
         let res = run_bagpipes_studio(&BagpipesRunRequest::preset("star_forming_z2"));
         assert!(res.python_script.contains("fit_instructions[\"dblplaw\"] = dblplaw"));
@@ -2263,9 +2725,8 @@ mod tests {
     fn test_wave109g_bagpipes_golden_parity() {
         let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1.0e-30) };
 
-        // 1. Verify cached BagpipesSedGrid neb_cont_factors and SspWaveSample::has_abs_lines parity
+        // 1. Verify cached BagpipesSedGrid neb_cont_factors and SspAgeParams::eval parity
         let grid = bagpipes_sed_grid();
-        assert_eq!(grid.sed_lambda.len(), grid.wave_grid.len());
         assert_eq!(grid.sed_lambda.len(), grid.neb_cont_factors.len());
         for (i, &lam) in grid.sed_lambda.iter().enumerate() {
             let ref_fac = if lam >= 912.0 {
@@ -2277,7 +2738,7 @@ mod tests {
                 rel(grid.neb_cont_factors[i], ref_fac) <= 1.0e-12,
                 "neb_cont_factors parity mismatch at lam={lam}"
             );
-            let w = &grid.wave_grid[i];
+            let w = &SspWaveSample::new(lam);
             let p = SspAgeParams::new(0.85, -0.2);
             let got = p.eval(w);
             let ref_val = ssp_l_lambda_per_msun(lam, 0.85, 10.0_f64.powf(-0.2));
@@ -2300,6 +2761,206 @@ mod tests {
                 "dust_eta=2 fast path mismatch at lam={}",
                 a.lambda_rest_a
             );
+        }
+    }
+
+    fn row<'a>(res: &'a BagpipesRunResult, name: &str) -> &'a BagpipesPosteriorParam {
+        res.posterior.iter().find(|p| p.name == name).expect("posterior row")
+    }
+
+    #[test]
+    fn test_laplace_posterior_follows_mock_noise_and_snr() {
+        let base = BagpipesRunRequest::preset("star_forming_z2");
+        // Median = input + Gauss-Newton step on the drawn noise, so it moves with the seed.
+        let mut a = base.clone();
+        a.seed = 7;
+        let mut b = base.clone();
+        b.seed = 8;
+        let (ra, rb) = (run_bagpipes_studio(&a), run_bagpipes_studio(&b));
+        let (pa, pb) = (row(&ra, "av_mag").p50, row(&rb, "av_mag").p50);
+        assert!((pa - pb).abs() > 1e-4, "p50 must depend on the noise draw: {pa} vs {pb}");
+        assert!((pa - base.av_mag).abs() > 1e-6, "p50 must not be the input value");
+        assert!(ra.summary.chi2_reduced > 0.7 && ra.summary.chi2_reduced < 1.3);
+        assert!((ra.summary.chi2_reduced - rb.summary.chi2_reduced).abs() > 1e-6);
+
+        // Width shrinks with S/N (ideally as 1/SNR for an untruncated Gaussian).
+        let width = |snr: f64| {
+            let mut r = base.clone();
+            r.spec_snr = snr;
+            r.phot_snr = snr;
+            let res = run_bagpipes_studio(&r);
+            let p = row(&res, "av_mag");
+            assert!(p.p16 <= p.p50 && p.p50 <= p.p84);
+            p.p84 - p.p16
+        };
+        let (w_lo, w_hi) = (width(5.0), width(100.0));
+        assert!(w_lo / w_hi > 8.0, "A_V width should scale ~1/SNR: {w_lo} at S/N 5 vs {w_hi} at 100");
+        assert!(ra.posterior_method.contains("Laplace"));
+
+        // The mode fits the drawn data at least as well as the input parameters, for every preset,
+        // and chi^2_nu stays near 1.
+        for id in ["quiescent_z1", "star_forming_z2", "post_starburst_z07", "jwst_highz_z6"] {
+            let q = BagpipesRunRequest::preset(id);
+            let (fit, truth) = (run_bagpipes_studio(&q), forward_bagpipes(&q));
+            let chi2_truth: f64 = truth
+                .spectrum
+                .iter()
+                .map(|p| ((p.flux_obs_ujy - p.flux_model_ujy) / p.flux_err_ujy).powi(2))
+                .chain(truth.photometry.iter().map(|p| ((p.flux_obs_ujy - p.flux_model_ujy) / p.flux_err_ujy).powi(2)))
+                .sum();
+            let chi2_hat = fit.summary.chi2_spec + fit.summary.chi2_phot;
+            assert!(chi2_hat <= chi2_truth, "{id}: chi2 at mode {chi2_hat} > chi2 at input {chi2_truth}");
+            assert!(fit.summary.chi2_reduced > 0.7 && fit.summary.chi2_reduced < 1.3, "{id}: {}", fit.summary.chi2_reduced);
+        }
+    }
+
+    #[test]
+    fn test_laplace_unconstrained_parameter_reports_prior() {
+        let mut req = BagpipesRunRequest::preset("star_forming_z2");
+        req.include_nebular = false;
+        let res = run_bagpipes_studio(&req);
+        let p = row(&res, "log_u");
+        assert!(!p.constrained, "log U cannot be constrained without nebular emission");
+        // Uniform prior on [-4, -1]: 16th / 84th percentiles at -3.52 / -1.48 (160 draws).
+        assert!((p.p16 + 3.52).abs() < 0.3 && (p.p84 + 1.48).abs() < 0.3, "{p:?}");
+        assert!(row(&res, "av_mag").constrained);
+    }
+
+    #[test]
+    fn test_stellar_velocity_dispersion_broadens_absorption_dips() {
+        // Equivalent width of each analytically broadened dip is conserved.
+        for sv in [0.0, 60.0, 400.0] {
+            let ew: f64 = (0..4000)
+                .map(|i| SspWaveSample::with_dispersion(3733.7 + 0.1 * i as f64, sv).g_cak * 0.1)
+                .sum();
+            assert!((ew / (11.0 * (2.0 * PI).sqrt()) - 1.0).abs() < 1e-6, "sigma_v={sv}: EW {ew}");
+        }
+        // Stellar-only spectrum: the Ca II K dip gets shallower with sigma_v, even below 120 km/s.
+        let ca_k_depth = |sv: f64| {
+            let mut r = BagpipesRunRequest::preset("quiescent_z1");
+            r.include_nebular = false;
+            r.velocity_dispersion_kms = sv;
+            let s = forward_bagpipes(&r).spectrum;
+            let at = |lam: f64| s.iter().find(|p| (p.lambda_rest_a - lam).abs() < 1e-6).unwrap().flux_model_ujy;
+            1.0 - at(3930.0) / (0.5 * (at(3870.0) + at(4020.0)))
+        };
+        let (d50, d300) = (ca_k_depth(50.0), ca_k_depth(300.0));
+        assert!(d50 > d300 && (d50 - d300) / d50 > 0.02, "Ca K depth {d50} at 50 km/s vs {d300} at 300");
+        assert_ne!(ca_k_depth(30.0).to_bits(), ca_k_depth(60.0).to_bits());
+    }
+
+    #[test]
+    fn test_script_noise_type_and_mock_data_files() {
+        let res = run_bagpipes_studio(&BagpipesRunRequest::preset("star_forming_z2"));
+        // bagpipes/fitting/noise.py dispatches getattr(self, type); the method is `white_scaled`.
+        assert!(res.python_script.contains("\"type\": \"white_scaled\""));
+        assert!(!res.python_script.contains("\"white_scal\""));
+
+        let rows = |txt: &str| -> Vec<Vec<f64>> {
+            txt.lines()
+                .map(|l| l.split('#').next().unwrap().trim())
+                .filter(|l| !l.is_empty())
+                .map(|l| l.split_whitespace().map(|v| v.parse::<f64>().unwrap()).collect())
+                .collect()
+        };
+        let spec = rows(&res.mock_spectrum_txt);
+        assert_eq!(spec.len(), res.spectrum.len());
+        for (r, p) in spec.iter().zip(&res.spectrum) {
+            let lam = p.lambda_obs_um * 1e4;
+            let f_lambda = p.flux_obs_ujy * 1e-29 * 2.997_924_58e18 / (lam * lam);
+            assert_eq!(r.len(), 3);
+            assert!((r[0] - lam).abs() < 1e-3);
+            assert!((r[1] - f_lambda).abs() <= 1e-5 * f_lambda.abs().max(1e-40));
+            assert!(r[2] > 0.0);
+        }
+        let phot = rows(&res.mock_photometry_txt);
+        assert_eq!(phot.len(), STANDARD_FILTERS.len());
+        for (r, p) in phot.iter().zip(&res.photometry) {
+            assert!((r[0] / p.flux_obs_ujy - 1.0).abs() < 1e-5 && (r[1] / p.flux_err_ujy - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_range_error_and_clamped_report() {
+        assert!(BagpipesRunRequest::preset("jwst_highz_z6").range_error().is_none());
+        let mut bad = BagpipesRunRequest::preset("quiescent_z1");
+        bad.redshift = 15.0;
+        assert_eq!(bad.range_error().as_deref(), Some("redshift must be in [0.01, 12], got 15"));
+        let mut slow = BagpipesRunRequest::preset("quiescent_z1");
+        slow.dust_eta = 0.5;
+        assert!(slow.range_error().unwrap().starts_with("dust_eta must be in [1, 4]"));
+
+        // Delayed-tau e-folding time may exceed the age (script prior 0.05..10 Gyr).
+        let mut delayed = BagpipesRunRequest::preset("jwst_highz_z6");
+        delayed.tau_gyr = 5.0;
+        assert_eq!(delayed.sanitized().tau_gyr, 5.0);
+        assert!(run_bagpipes_studio(&delayed).clamped.is_empty());
+
+        // Double power law: the peak time must precede z = 6.2, and the clamp is reported.
+        let mut dpl = BagpipesRunRequest::preset("quiescent_z1");
+        dpl.redshift = 6.2;
+        let res = run_bagpipes_studio(&dpl);
+        assert!(res.clamped.iter().any(|c| c.starts_with("tau_gyr 2.1 -> ")), "{:?}", res.clamped);
+    }
+
+    /// Run every preset over `seeds` at each spectral S/N (`None` = preset default) in parallel.
+    fn sweep(seeds: std::ops::Range<u64>, snrs: &[Option<f64>]) -> Vec<(String, u64, Option<f64>, BagpipesRunResult)> {
+        use rayon::prelude::*;
+        let cases: Vec<_> = ["quiescent_z1", "star_forming_z2", "post_starburst_z07", "jwst_highz_z6"]
+            .iter()
+            .flat_map(|id| seeds.clone().flat_map(move |seed| snrs.iter().map(move |&snr| (id.to_string(), seed, snr))))
+            .collect();
+        cases
+            .into_par_iter()
+            .map(|(id, seed, snr)| {
+                let mut q = BagpipesRunRequest::preset(&id);
+                q.seed = seed;
+                if let Some(s) = snr {
+                    q.spec_snr = s;
+                    q.phot_snr = s.max(PHOT_SNR_RANGE.0);
+                }
+                let res = run_bagpipes_studio(&q);
+                (id, seed, snr, res)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_laplace_seed_sweep_never_collapses() {
+        // Review of #1610: the default preset collapsed to 1 accepted draw (p16 = p50 = p84 with
+        // constrained = true) on about half the seeds. Every preset, seeds 0-39: each row is either a
+        // non-degenerate interval inside the prior or honestly flagged unconstrained.
+        for (id, seed, _, res) in sweep(0..40, &[None]) {
+            assert!(!res.posterior_method.contains("not identifiable"), "{id} seed {seed}: {}", res.posterior_method);
+            assert!(res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws")), "{id} seed {seed}: {}", res.posterior_method);
+            for p in &res.posterior {
+                let ok = p.prior_min <= p.p16 && p.p16 <= p.p50 && p.p50 <= p.p84 && p.p84 <= p.prior_max;
+                assert!(ok, "{id} seed {seed}: percentiles outside prior {p:?}");
+                assert!(!p.constrained || p.p84 > p.p16, "{id} seed {seed}: zero-width constrained row {p:?}");
+            }
+            for name in ["metallicity", "av_mag", "log_u", "veldisp"] {
+                let p = row(&res, name);
+                assert!(p.p84 > p.p16, "{id} seed {seed}: zero-width {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_laplace_full_draws_across_snr() {
+        // Reviewer's regression: S/N 3, preset default and 200, seeds 0-3: all draws accepted and a
+        // finite-width interval for the directly fitted rows.
+        for (id, seed, snr, res) in sweep(0..4, &[Some(3.0), None, Some(200.0)]) {
+            let tag = format!("{id} seed {seed} snr {snr:?}");
+            assert!(!res.posterior_method.contains("not identifiable"), "{tag}: {}", res.posterior_method);
+            assert!(res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws inside the prior box")), "{tag}: {}", res.posterior_method);
+            for p in &res.posterior {
+                assert!(p.prior_min <= p.p16 && p.p84 <= p.prior_max, "{tag}: {p:?}");
+                assert!(!p.constrained || p.p84 > p.p16, "{tag}: {p:?}");
+            }
+            for name in ["metallicity", "av_mag", "log_u", "veldisp"] {
+                let p = row(&res, name);
+                assert!(p.p84 > p.p16, "{tag}: zero-width {p:?}");
+            }
         }
     }
 }
