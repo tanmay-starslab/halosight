@@ -2498,6 +2498,55 @@ use std::io::Read;
         assert_eq!(bundle.summary.ion_name, "OVI");
         assert!(!bundle.summary.v_kms.is_empty());
         assert_eq!(bundle.ray_fluxes.len(), 4);
+        // A catalog object_id is served from a synthesized snapshot and must say so.
+        let bundle_json: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle_json["synthetic"], true);
+        assert_eq!(bundle_json["snapshot_source"], "rust-object:cgm-488530");
+        let hist_json: serde_json::Value = serde_json::from_slice(&bytes_h).unwrap();
+        assert_eq!(hist_json["synthetic"], true);
+    }
+
+    #[tokio::test]
+    async fn test_ray_bundle_reports_loaded_snapshot_provenance() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-provenance-{}",
+            std::process::id()
+        ));
+        let body = serde_json::json!({
+            "roi": { "x0_kpc": -30.0, "y0_kpc": -30.0, "x1_kpc": 30.0, "y1_kpc": 30.0,
+                     "depth_start_frac": 0.0, "depth_end_frac": 1.0 },
+            "grid_n": 2, "ion": "OVI"
+        });
+        // (format override, source label, expected synthetic)
+        let cases = [
+            (Some(cgs_core::SimFormat::NumpyNpz), "user-file.npz", false),
+            (None, "demo-cgm", true),
+        ];
+        for (format, source, expect_synth) in cases {
+            let state = AppState::new("ui/dist", &tmp_cache);
+            let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+            if let Some(f) = format {
+                snap.meta.format = f;
+            }
+            state.load_snapshot_blocking(snap, source.to_string());
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ray/bundle")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["snapshot_source"], source);
+            assert_eq!(json["synthetic"], expect_synth, "source {source}");
+            assert_eq!(json["grid_n"], 2);
+        }
     }
 
     #[tokio::test]
@@ -4667,10 +4716,29 @@ use std::io::Read;
 
         // A spice config alone opts in, so a bad one is rejected rather than ignored.
         let resp = app
+            .clone()
             .oneshot(post(serde_json::json!({ "spice": { "frac": 0.05 } })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // A misspelt key is rejected (axum's JSON data error), not silently defaulted.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_rez": 20 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // SALSA's own keyword names work.
+        let resp = app
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_res": 20, "absorber_min": 13.5 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
+        assert!(absorbers.iter().all(|a| a["log_n"].as_f64().unwrap() >= 13.5));
     }
 
     #[tokio::test]
@@ -6074,6 +6142,29 @@ use std::io::Read;
         assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+        assert!(resolve_portal_fallback_url("ism", "data/gal/../../attacker/p.html").is_none());
+    }
+
+    #[test]
+    fn test_portal_fallback_urls_resolve_per_object_and_https_hosts() {
+        use crate::routes_hosted::resolve_portal_fallback_url;
+        let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/catalog.json").as_deref(),
+            Some(format!("{ism}/RTML_50pc/catalog.json").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/gal/CloudCrush_200pc/s/x.bin").as_deref(),
+            Some(format!("{ism}/CloudCrush_200pc/s/x.bin").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("igm", "data/gal/tng50_cosmic_web/catalog.json").as_deref(),
+            Some("https://igm.tanmaysingh.uk/igm/data/gal/tng50_cosmic_web/catalog.json")
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("icm", "data/catalog.json").as_deref(),
+            Some("https://icm.tanmaysingh.uk/tng50/data/catalog.json")
+        );
     }
 
     #[tokio::test]
@@ -7215,6 +7306,36 @@ use std::io::Read;
             serde_json::from_slice(&bytes_bridge).unwrap();
         assert_eq!(parsed_bridge.toolkit_id, "prospector");
         assert!(!parsed_bridge.active_mode.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_prospector_run_rejects_unknown_filter_instead_of_prior_only_fit() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-prospector-400"));
+        let post = |payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/prospector/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let bad = serde_json::json!({
+            "observed_photometry": [{"filter_id": "F444W", "flux_ujy": 3.0, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.clone().oneshot(post(bad)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("F444W"));
+
+        // Negative (forced-photometry) flux on a known band is accepted and fitted.
+        let ok = serde_json::json!({
+            "observed_photometry": [{"filter_id": "sdss_r0", "flux_ujy": -0.5, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.oneshot(post(ok)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.photometry.iter().filter(|b| b.is_observed).count(), 1);
     }
 
     #[tokio::test]

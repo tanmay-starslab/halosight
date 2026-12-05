@@ -229,7 +229,6 @@ def test_run_rejects_invalid_engine_and_inverted_priors() -> None:
 
 def test_b5_phys_01_age_cannot_exceed_universe_age_at_high_z() -> None:
     import importlib.util
-    import math
 
     spec = importlib.util.spec_from_file_location("upstream_sed_worker", WORKER)
     assert spec is not None and spec.loader is not None

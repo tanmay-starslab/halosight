@@ -27,7 +27,7 @@ import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
 from .jupyter import (
-    CgsResponse,
+    CgsResponse,  # noqa: F401  (re-exported for `from cgs_client.client import CgsResponse`)
     HaloSightWidget,
     embed_workbench,
     render_client_html,

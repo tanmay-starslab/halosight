@@ -971,6 +971,21 @@ function computeThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
 
 function ensureObservatoryStyles(): void {}
 
+/** Sightline-array b range from the menu inputs; blank or non-positive means the server's halo-scale default. */
+export function surveyBRange(
+  minRaw: string | undefined,
+  maxRaw: string | undefined,
+): { b_min_kpc?: number; b_max_kpc?: number } {
+  const num = (raw: string | undefined) => {
+    const v = Number(raw);
+    return raw?.trim() && v > 0 && Number.isFinite(v) ? v : undefined;
+  };
+  const lo = num(minRaw);
+  const hi = num(maxRaw);
+  if (lo !== undefined && hi !== undefined && hi < lo) return { b_min_kpc: hi, b_max_kpc: lo };
+  return { b_min_kpc: lo, b_max_kpc: hi };
+}
+
 export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
@@ -1595,6 +1610,11 @@ export class SpectraPane {
     } else {
       this.pendingAnalysisIonId = ionId;
     }
+  }
+
+  /** True when `sid` is in the hosted catalog that selectHostedSightline resolves ids against. */
+  hasHostedSightline(sid: string): boolean {
+    return this.activeHosted?.entryIds.includes(sid) ?? false;
   }
 
   getActiveAnalysisCatalogEntries(): HostedSightlineEntry[] {
@@ -2910,10 +2930,10 @@ export class SpectraPane {
                 class="mini-pill-btn local-survey-btn"
                 data-action="cast-local-survey"
                 data-slot="local-survey-btn"
-                data-tip-title="Cast Local SALSA Sightline Survey"
-                data-tip="Trace Rayon-parallel exact Voronoi rays across the loaded HDF5 snapshot for radial &amp; azimuthal statistics."
-                data-tip-physics="36 / 64 / 100 exact SALSA Voronoi rays  |  16 ions"
-              ><span data-slot="local-survey-label">Survey 64</span></button>
+                data-tip-title="Sightline Array"
+                data-tip="Cast an array of exact SALSA rays through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
+                data-tip-physics="36 / 64 / 100 rays  |  16 ions"
+              ><span data-slot="local-survey-label">Array 64</span></button>
               <button
                 type="button"
                 class="mini-pill-btn local-survey-caret"
@@ -2921,14 +2941,21 @@ export class SpectraPane {
                 data-slot="local-survey-caret"
                 aria-haspopup="menu"
                 aria-expanded="false"
-                aria-label="Choose local survey ray count"
-                data-tip-title="Survey Ray Count"
-                data-tip="Choose 36 (Fast), 64 (Standard), or 100 (Dense) sightline rays."
+                aria-label="Sightline array settings"
+                data-tip-title="Array Settings"
+                data-tip="Ray count and impact-parameter range."
               >▾</button>
               <div class="local-survey-menu" data-slot="local-survey-menu" role="menu" hidden>
                 <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="36">36 rays <span class="mono">Fast</span></button>
                 <button type="button" class="local-survey-opt active" role="menuitem" data-survey-rays="64">64 rays <span class="mono">Standard</span></button>
                 <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="100">100 rays <span class="mono">Dense</span></button>
+                <div class="local-survey-brange" role="group" aria-label="Impact parameter range in kpc">
+                  <span>b</span>
+                  <input type="number" min="0" step="1" inputmode="decimal" placeholder="auto" data-slot="local-survey-bmin" aria-label="Minimum impact parameter (kpc)" />
+                  <span>to</span>
+                  <input type="number" min="0" step="1" inputmode="decimal" placeholder="auto" data-slot="local-survey-bmax" aria-label="Maximum impact parameter (kpc)" />
+                  <span class="mono">kpc</span>
+                </div>
               </div>
             </div>
             <button
@@ -6021,10 +6048,22 @@ export class SpectraPane {
     return formatHostedImpactKpc(bKpc, state.activeObject, compact);
   }
 
+  private localSurveyBRange(): { b_min_kpc?: number; b_max_kpc?: number } {
+    const read = (slot: string) =>
+      this.localSurveyMenuEl?.querySelector<HTMLInputElement>(`[data-slot="${slot}"]`)?.value;
+    return surveyBRange(read('local-survey-bmin'), read('local-survey-bmax'));
+  }
+
   private setLocalSurveyMenuOpen(open: boolean): void {
     this.localSurveyMenuOpen = open;
     if (this.localSurveyMenuEl) {
       this.localSurveyMenuEl.hidden = !open;
+      if (open && this.localSurveyWrapEl) {
+        // Fixed, because .spectra-row-primary scrolls (overflow-x: auto) and clipped the absolute menu.
+        const r = this.localSurveyWrapEl.getBoundingClientRect();
+        this.localSurveyMenuEl.style.top = `${Math.round(r.bottom + 5)}px`;
+        this.localSurveyMenuEl.style.right = `${Math.round(window.innerWidth - r.right)}px`;
+      }
     }
     if (this.localSurveyCaretBtn) {
       this.localSurveyCaretBtn.setAttribute('aria-expanded', String(open));
@@ -6058,7 +6097,7 @@ export class SpectraPane {
         this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
       } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
         const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
-        this.localSurveyBtn.dataset.tip = `Re-cast survey (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
+        this.localSurveyBtn.dataset.tip = `Re-cast array (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
       } else {
         this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
       }
@@ -6074,7 +6113,7 @@ export class SpectraPane {
         const timeStr = ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
         this.localSurveyLabelEl.textContent = `${this.localSurveyEntries.length} (${timeStr})`;
       } else {
-        this.localSurveyLabelEl.textContent = `Survey ${this.localSurveySelectedCount}`;
+        this.localSurveyLabelEl.textContent = `Array ${this.localSurveySelectedCount}`;
       }
     }
     if (this.localSurveyMenuEl) {
@@ -6137,6 +6176,7 @@ export class SpectraPane {
       const model = this.getSelectedCloudyModel();
       const res = await castLocalSimulationSurvey({
         n_rays: targetRays,
+        ...this.localSurveyBRange(),
         model,
         signal: ctrl.signal,
       });
