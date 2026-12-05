@@ -4667,10 +4667,29 @@ use std::io::Read;
 
         // A spice config alone opts in, so a bad one is rejected rather than ignored.
         let resp = app
+            .clone()
             .oneshot(post(serde_json::json!({ "spice": { "frac": 0.05 } })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // A misspelt key is rejected (axum's JSON data error), not silently defaulted.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_rez": 20 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // SALSA's own keyword names work.
+        let resp = app
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_res": 20, "absorber_min": 13.5 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
+        assert!(absorbers.iter().all(|a| a["log_n"].as_f64().unwrap() >= 13.5));
     }
 
     #[tokio::test]
