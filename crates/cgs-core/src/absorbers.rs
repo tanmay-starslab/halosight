@@ -576,31 +576,41 @@ mod tests {
 
     #[test]
     fn catalog_is_ray_direction_invariant_on_a_many_tier_ray() {
-        // Deterministic LCG: log-uniform densities over 4 dex, v in [-40, 40] km/s, ~20% empty cells.
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let mut s = ray(&[]);
-        for c in s.iter_mut() {
-            let empty = rnd() < 0.2;
-            let dens = 10f64.powf(-12.0 + 4.0 * rnd());
-            c.ion_densities[IonId::HI.index()] = if empty { 0.0 } else { dens };
-            c.v_los_kms = -40.0 + 80.0 * rnd();
+        // Deterministic LCG: log-uniform densities over 4 dex, ~20% empty cells, v a random
+        // walk with +-12 km/s steps. The walk makes long chains of near-velocity pieces, where
+        // the old running-mean merge broke the symmetry on most seeds (uniform v rarely did).
+        for seed in 0..20u64 {
+            let mut state = 0x2545_f491_4f6c_dd1d_u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut s = ray(&[]);
+            let mut v = 0.0;
+            for c in s.iter_mut() {
+                let empty = rnd() < 0.2;
+                let dens = 10f64.powf(-12.0 + 4.0 * rnd());
+                c.ion_densities[IonId::HI.index()] = if empty { 0.0 } else { dens };
+                v += -12.0 + 24.0 * rnd();
+                c.v_los_kms = v;
+            }
+            assert_direction_invariant(&s, seed);
         }
+    }
+
+    fn assert_direction_invariant(s: &[RayCellSample], seed: u64) {
         for frac in [0.8, 0.5, 0.1] {
             let cfg = SpiceConfig {
                 frac,
                 ..Default::default()
             };
-            let fwd = spice_extract(&s, IonId::HI, &cfg);
-            let rev = spice_extract(&reversed(&s), IonId::HI, &cfg);
+            let fwd = spice_extract(s, IonId::HI, &cfg);
+            let rev = spice_extract(&reversed(s), IonId::HI, &cfg);
             assert!(
                 fwd.len() > 3,
-                "frac {frac}: want a non-trivial catalog, got {}",
+                "seed {seed} frac {frac}: want a non-trivial catalog, got {}",
                 fwd.len()
             );
             let mirrored: Vec<(usize, usize)> = rev
@@ -608,7 +618,7 @@ mod tests {
                 .rev()
                 .map(|a| (100 - a.sample_end, 100 - a.sample_start))
                 .collect();
-            assert_eq!(ranges(&fwd), mirrored, "frac {frac}");
+            assert_eq!(ranges(&fwd), mirrored, "seed {seed} frac {frac}");
             for (f, r) in fwd.iter().zip(rev.iter().rev()) {
                 assert!(
                     (f.log_n - r.log_n).abs() < 1e-12 && (f.v_los_kms - r.v_los_kms).abs() < 1e-9
