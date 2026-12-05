@@ -3650,49 +3650,39 @@ fn validate_bagpipes_request(req: &cgs_core::BagpipesRunRequest) -> Result<(), S
             return Err(format!("{name} must be finite, got {val}"));
         }
     }
-    if req.redshift < 0.0 {
-        return Err(format!("redshift must be >= 0, got {}", req.redshift));
-    }
-    if req.metallicity_zsun <= 0.0 {
-        return Err(format!(
-            "metallicity_zsun must be > 0, got {}",
-            req.metallicity_zsun
-        ));
-    }
-    if req.tau_gyr <= 0.0 {
-        return Err(format!("tau_gyr must be > 0, got {}", req.tau_gyr));
-    }
-    if req.age_gyr <= 0.0 {
-        return Err(format!("age_gyr must be > 0, got {}", req.age_gyr));
-    }
-    if req.av_mag < 0.0 {
-        return Err(format!("av_mag must be >= 0, got {}", req.av_mag));
-    }
-    if req.dust_eta <= 0.0 {
-        return Err(format!("dust_eta must be > 0, got {}", req.dust_eta));
-    }
-    if req.velocity_dispersion_kms <= 0.0 {
-        return Err(format!(
-            "velocity_dispersion_kms must be > 0, got {}",
-            req.velocity_dispersion_kms
-        ));
-    }
-    if req.spec_snr <= 0.0 {
-        return Err(format!("spec_snr must be > 0, got {}", req.spec_snr));
-    }
-    if req.phot_snr <= 0.0 {
-        return Err(format!("phot_snr must be > 0, got {}", req.phot_snr));
+    // Same bounds the core clamps to (tau_gyr/age_gyr vs. cosmic age are clamped and reported).
+    if let Some(msg) = req.range_error() {
+        return Err(msg);
     }
     Ok(())
 }
 
-/// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.
+/// POST `/api/toolkits/bagpipes/run` — Bagpipes Spectro-Photometric Galaxy Studio.
+///
+/// Defaults are seeded from `preset_id` (e.g. `{"preset_id": "jwst_highz_z6"}` runs that preset)
+/// and any explicitly supplied JSON keys override them.
 async fn bagpipes_run_handler(
-    axum::Json(req): axum::Json<cgs_core::BagpipesRunRequest>,
+    axum::Json(raw_payload): axum::Json<serde_json::Value>,
 ) -> Result<
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
+    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+        for (k, v) in override_map {
+            if !v.is_null() {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let req: cgs_core::BagpipesRunRequest = serde_json::from_value(base).map_err(|err| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Bagpipes request: {err}") })),
+        )
+    })?;
     if let Err(msg) = validate_bagpipes_request(&req) {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,

@@ -20,6 +20,10 @@ export type BagpipesPresetId =
 export type BagpipesSfhKind = 'double_power_law' | 'delayed_tau';
 export type BagpipesDustLaw = 'calzetti' | 'salim';
 
+const PREVIEW_MODEL_TOOLTIP =
+  'Built-in Rust preview model (analytic SSPs), not Bagpipes. Numbers are qualitative; run run_bagpipes.py with the mock data for a Bagpipes fit.';
+const UNCONSTRAINED_TOOLTIP = 'Not constrained by the data: the row shows the prior';
+
 interface BagpipesSfhPoint {
   cosmic_time_gyr: number;
   lookback_time_gyr: number;
@@ -59,6 +63,8 @@ interface BagpipesPosteriorParam {
   p84: number;
   prior_min: number;
   prior_max: number;
+  /** False when the data move chi^2 by less than 1 across the prior range (row = prior). */
+  constrained?: boolean;
 }
 
 interface BagpipesSummary {
@@ -92,6 +98,12 @@ interface BagpipesRunResult {
   posterior: BagpipesPosteriorParam[];
   python_script: string;
   bibtex: string;
+  request?: { preset_id: string };
+  engine?: string;
+  posterior_method?: string;
+  clamped?: string[];
+  mock_spectrum_txt?: string;
+  mock_photometry_txt?: string;
 }
 
 interface BagpipesEngineStatus {
@@ -416,7 +428,7 @@ export class BagpipesToolkitModal {
       document.head.appendChild(style);
     }
     this.el.innerHTML = `
-      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio" tabindex="-1">
+      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Bagpipes Spectro-Photometric Galaxy Studio" tabindex="-1">
         <header class="sps-header">
           <div class="sps-header-left">
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
@@ -446,7 +458,7 @@ export class BagpipesToolkitModal {
             ${formatMathHtml('1. Joint Spectrum &amp; Photometry')}
           </button>
           <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="sfh">
-            ${formatMathHtml('2. SFH &amp; Posterior Summary')}
+            ${formatMathHtml('2. SFH &amp; Posterior')}
           </button>
           <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="script">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
@@ -627,7 +639,7 @@ export class BagpipesToolkitModal {
               </div>
             </section>
 
-            <section class="sps-panel" data-panel="sfh" role="tabpanel" aria-label="Star Formation History and Posterior Summary">
+            <section class="sps-panel" data-panel="sfh" role="tabpanel" aria-label="Star Formation History and Posterior">
               <div class="sps-canvas-card">
                 <div class="sps-card-head">
                   <span class="sps-card-title">Star Formation History &amp; Cumulative Mass</span>
@@ -640,8 +652,8 @@ export class BagpipesToolkitModal {
 
               <div class="sps-table-card">
                 <div class="sps-card-head">
-                  <span class="sps-card-title">Posterior Summary (16th / 50th / 84th Percentile)</span>
-                  <span class="sps-card-meta">Joint Spectro-Photometric Fit</span>
+                  <span class="sps-card-title">Posterior (Laplace, 16th / 50th / 84th)</span>
+                  <span class="sps-card-meta" data-slot="posterior-meta" data-tooltip="Fisher-matrix approximation on the preview model, fit to the mock spectrum and photometry">Fisher matrix on mock data</span>
                 </div>
                 <div class="sps-table-scroll">
                   <table class="sps-table">
@@ -664,10 +676,12 @@ export class BagpipesToolkitModal {
               <div class="sps-table-card" style="flex:1 1 auto;">
                 <div class="sps-card-head">
                   <span class="sps-card-title">Canonical run_bagpipes.py</span>
-                  <span class="sps-card-meta mono" data-slot="engine-meta">Native Rust Engine</span>
+                  <span class="sps-card-meta mono" data-slot="engine-meta" data-tooltip="${PREVIEW_MODEL_TOOLTIP}">Preview model</span>
                   <div style="display:flex;gap:6px;">
                     <button type="button" class="sps-btn" data-action="copy-python">Copy Script</button>
                     <button type="button" class="sps-btn" data-action="export-python">Download .py</button>
+                    <button type="button" class="sps-btn" data-action="export-mock-spectrum" data-tooltip="Mock spectrum read by load_data (observed A, f_lambda, error)">Spectrum .txt</button>
+                    <button type="button" class="sps-btn" data-action="export-mock-photometry" data-tooltip="Mock photometry read by load_data (uJy, error)">Photometry .txt</button>
                   </div>
                 </div>
                 <pre class="mono" data-slot="script-code" style="margin:0;padding:12px;overflow:auto;font-size:11.5px;line-height:1.45;color:var(--text-primary);max-height:460px;"></pre>
@@ -716,6 +730,13 @@ export class BagpipesToolkitModal {
           break;
         case 'export-bibtex':
           this.downloadTextFile('bagpipes_refs.bib', this.data?.bibtex ?? '', 'application/x-bibtex');
+          break;
+        case 'export-mock-spectrum':
+          // File names match load_data(galaxy_id) in run_bagpipes.py.
+          this.downloadTextFile(`${this.data?.request?.preset_id ?? 'custom'}_spectrum.txt`, this.data?.mock_spectrum_txt ?? '', 'text/plain');
+          break;
+        case 'export-mock-photometry':
+          this.downloadTextFile(`${this.data?.request?.preset_id ?? 'custom'}_photometry.txt`, this.data?.mock_photometry_txt ?? '', 'text/plain');
           break;
       }
     });
@@ -856,14 +877,14 @@ export class BagpipesToolkitModal {
       if (status.external_available && status.external_version) {
         setDetectedOnlyBadge(this.engineMetaEl, `Bagpipes ${status.external_version}`);
       } else {
-        this.engineMetaEl.textContent = 'Native Rust Engine (Export run_bagpipes.py for local Python)';
-        this.engineMetaEl.dataset.tooltip = status.note;
+        this.engineMetaEl.textContent = 'Preview model';
+        this.engineMetaEl.dataset.tooltip = `${PREVIEW_MODEL_TOOLTIP} ${status.note}`;
       }
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted || seq !== this.statusSeq || !this.openFlag) {
         return;
       }
-      this.engineMetaEl.textContent = 'Native Rust Engine';
+      this.engineMetaEl.textContent = 'Preview model';
     } finally {
       if (this.statusAbortController === controller) {
         this.statusAbortController = null;
@@ -904,11 +925,17 @@ export class BagpipesToolkitModal {
           phot_snr: this.params.photSnr,
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(body?.error ?? `HTTP ${resp.status}`);
+      }
       const res = (await resp.json()) as BagpipesRunResult;
       if (seq !== this.reqSeq || !this.openFlag || controller.signal.aborted) return;
       this.data = res;
-      this.statusEl.textContent = res.summary.quenching_state;
+      const clamped = res.clamped ?? [];
+      this.statusEl.textContent = clamped.length ? `${res.summary.quenching_state}, inputs clamped` : res.summary.quenching_state;
+      if (clamped.length) this.statusEl.dataset.tooltip = `Clamped to the model range: ${clamped.join(', ')}`;
+      else delete this.statusEl.dataset.tooltip;
       this.renderKpis(res.summary);
       this.renderTables(res);
       this.scriptCodeEl.textContent = res.python_script;
@@ -990,7 +1017,7 @@ export class BagpipesToolkitModal {
     this.posteriorTableBodyEl.innerHTML = res.posterior
       .map(
         (p) => `
-        <tr>
+        <tr${p.constrained === false ? ` style="color:var(--text-secondary)" data-tooltip="${UNCONSTRAINED_TOOLTIP}"` : ''}>
           <td><strong>${formatBagpipesParamLabelHtml(p.name, p.label)}</strong></td>
           <td class="mono">${fmtNum(p.p16, 2)}</td>
           <td class="mono"><strong>${fmtNum(p.p50, 2)}</strong></td>
