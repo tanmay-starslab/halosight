@@ -171,7 +171,7 @@ pub mod xray_binary;
 pub mod xrism_sz;
 pub mod xspec_toolkit;
 
-pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
+pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, LogNMin, SpiceConfig};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
     GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,

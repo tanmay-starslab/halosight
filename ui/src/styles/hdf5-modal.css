@@ -257,6 +257,20 @@
   color: #b91c1c;
 }
 
+.hdf5-load-warn {
+  display: inline-block;
+  min-height: 24px;
+  line-height: 24px;
+  color: #fbbf24;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+[data-theme='light'] .hdf5-load-warn {
+  color: #92400e;
+}
+
 @media (max-width: 600px) {
   .sim-region-inputs-row {
     grid-template-columns: 1fr;

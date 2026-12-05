@@ -190,6 +190,10 @@ pub struct BackendPackageStatus {
     pub install_cmd: String,
     pub upgrade_cmd: String,
     pub mamba_cmd: String,
+    /// Managed env group this row was probed in (`envs::group_for_toolkit`), when that env is
+    /// installed; `None` means the default interpreter (`python_executable`).
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,7 +267,11 @@ pub struct BackendsState {
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
     persist_lock: Arc<Mutex<()>>,
-    pub(crate) probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
+    /// Last probe, with the managed envs installed at the time (`EnvsManager::installed_envs`),
+    /// so installing or removing an env is seen at once rather than after the TTL.
+    #[allow(clippy::type_complexity)]
+    pub(crate) probe_cache:
+        Arc<Mutex<Option<(Instant, Vec<(&'static str, String)>, BackendsStatusResponse)>>>,
     semaphore: Arc<Semaphore>,
     /// Held for the whole run of one `POST /api/backends/install` (one pip at a time).
     pub(crate) install_lock: Arc<Mutex<()>>,
@@ -620,6 +628,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 install_cmd: format!("pip install {pip_package}"),
                 upgrade_cmd: format!("pip install --upgrade {pip_package}"),
                 mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                env_group: None,
             }
         })
         .collect();
@@ -641,7 +650,84 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
-pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
+/// Env group a catalog row is probed in. The samplers stay on the server's interpreter: SED
+/// workbench runs use them from there (or from their engine's env), so their row and its pip
+/// install keep describing that interpreter.
+fn package_group(p: &BackendPackageStatus) -> Option<&'static str> {
+    if matches!(p.id.as_str(), "emcee" | "dynesty") {
+        return None;
+    }
+    crate::envs::group_for_toolkit(&p.import_name)
+}
+
+/// Replace `installed`/`version` of the rows in `group` with that group interpreter's probe.
+/// If the group probe failed, the rows read "not installed" rather than keep the default
+/// interpreter's answer, since runs of those toolkits use the group env.
+fn apply_group_probe(
+    packages: &mut [BackendPackageStatus],
+    group: &str,
+    probed: &Result<Vec<BackendPackageStatus>, String>,
+) {
+    for pkg in packages
+        .iter_mut()
+        .filter(|p| package_group(p) == Some(group))
+    {
+        let fresh = probed
+            .as_ref()
+            .ok()
+            .and_then(|v| v.iter().find(|q| q.id == pkg.id));
+        pkg.installed = fresh.is_some_and(|q| q.installed);
+        pkg.version = fresh.and_then(|q| q.version.clone());
+        pkg.env_group = Some(group.to_string());
+    }
+}
+
+/// Probe once per installed managed env (only groups that own catalog rows) and overlay the
+/// rows of that group, so the status describes the interpreter a run will actually use.
+/// shortcut: re-probes each installed group on every uncached refresh (TTL cache), not cached
+/// per lock hash; key the cache by lock hash if group probes get slow.
+async fn overlay_group_envs(
+    script: &str,
+    envs: &crate::envs::EnvsManager,
+    resp: &mut BackendsStatusResponse,
+) {
+    let mut groups: Vec<&'static str> = resp.packages.iter().filter_map(package_group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for group in groups {
+        let Some(py) = envs.managed_python_for_group(group) else {
+            continue;
+        };
+        let py = py.to_string_lossy().into_owned();
+        let probed = match run_bounded_command(
+            &py,
+            &["-I", script], // isolated: the env's own packages only
+            PROBE_TIMEOUT,
+            PROBE_MAX_STDOUT_BYTES,
+            PROBE_MAX_STDERR_BYTES,
+        )
+        .await
+        {
+            Ok(out) if out.status.success() && !out.stdout_truncated => {
+                serde_json::from_slice::<ProbeScriptPayload>(&out.stdout)
+                    .map(|p| p.packages)
+                    .map_err(|e| format!("unparsable output: {e}"))
+            }
+            Ok(out) => Err(format!("exited with {}", out.status)),
+            Err(_) => Err("could not run or timed out".to_string()),
+        };
+        if let Err(e) = &probed {
+            tracing::warn!("Backend probe in managed env {group:?} failed: {e}");
+        }
+        apply_group_probe(&mut resp.packages, group, &probed);
+    }
+    resp.installed_packages = resp.packages.iter().filter(|p| p.installed).count();
+}
+
+pub(crate) async fn run_probe_uncached(
+    backends: &BackendsState,
+    envs: &crate::envs::EnvsManager,
+) -> (BackendsStatusResponse, bool) {
     let cache_dir = backends.cache_dir.clone();
     let prep = tokio::task::spawn_blocking(move || {
         let py_bin = resolve_python_executable();
@@ -703,24 +789,23 @@ pub(crate) async fn run_probe_uncached(backends: &BackendsState) -> (BackendsSta
                             pkg.binary_path = Some(sanitize_executable_label(raw_bin));
                         }
                     }
-                    (
-                        BackendsStatusResponse {
-                            ok: true,
-                            python_version: parsed.python_version,
-                            python_executable: sanitize_executable_label(&parsed.python_executable),
-                            env_type: parsed.env_type,
-                            env_name: parsed.env_name,
-                            probe_duration_ms: parsed.probe_duration_ms,
-                            probe_cached: false,
-                            probe_error: None,
-                            total_packages: parsed.total_packages,
-                            installed_packages: parsed.installed_packages,
-                            toolkit_count: parsed.toolkit_count,
-                            modes: BTreeMap::new(),
-                            packages: parsed.packages,
-                        },
-                        true,
-                    )
+                    let mut resp = BackendsStatusResponse {
+                        ok: true,
+                        python_version: parsed.python_version,
+                        python_executable: sanitize_executable_label(&parsed.python_executable),
+                        env_type: parsed.env_type,
+                        env_name: parsed.env_name,
+                        probe_duration_ms: parsed.probe_duration_ms,
+                        probe_cached: false,
+                        probe_error: None,
+                        total_packages: parsed.total_packages,
+                        installed_packages: parsed.installed_packages,
+                        toolkit_count: parsed.toolkit_count,
+                        modes: BTreeMap::new(),
+                        packages: parsed.packages,
+                    };
+                    overlay_group_envs(&script_arg, envs, &mut resp).await;
+                    (resp, true)
                 }
                 Err(err) => (
                     fallback_status(&py_bin, format!("Failed to parse backend probe JSON: {err}")),
@@ -783,10 +868,11 @@ pub async fn backends_status_handler(
     );
     let modes = state.backends.snapshot_modes();
 
+    let envs_now = state.envs.installed_envs();
     if !force_refresh {
         let guard = state.backends.probe_cache.lock().await;
-        if let Some((captured_at, cached)) = guard.as_ref() {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
+        if let Some((captured_at, envs_then, cached)) = guard.as_ref() {
+            if captured_at.elapsed() < PROBE_CACHE_TTL && *envs_then == envs_now {
                 let mut resp = cached.clone();
                 resp.probe_cached = true;
                 return Json(apply_modes_overlay(resp, &modes));
@@ -794,10 +880,10 @@ pub async fn backends_status_handler(
         }
     }
 
-    let (fresh, cacheable) = run_probe_uncached(&state.backends).await;
+    let (fresh, cacheable) = run_probe_uncached(&state.backends, &state.envs).await;
     if cacheable {
         let mut guard = state.backends.probe_cache.lock().await;
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), envs_now, fresh.clone()));
     }
     let latest_modes = state.backends.snapshot_modes();
     Json(apply_modes_overlay(fresh, &latest_modes))
@@ -1003,6 +1089,33 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn group_probe_replaces_only_the_rows_that_run_in_that_env() {
+        let mut rows = fallback_status("python3", "x".into()).packages;
+        for r in rows.iter_mut() {
+            r.installed = true; // the server's interpreter has everything
+        }
+        let mut probed = fallback_status("python3", "x".into()).packages;
+        let lt = probed.iter_mut().find(|p| p.id == "linetools").unwrap();
+        lt.installed = true;
+        lt.version = Some("0.3.2".into());
+        apply_group_probe(&mut rows, "cgm", &Ok(probed));
+        let row = |rows: &[BackendPackageStatus], id: &str| {
+            rows.iter().find(|p| p.id == id).unwrap().clone()
+        };
+        let r = |id: &str| row(&rows, id);
+        assert!(r("linetools").installed);
+        assert_eq!(r("linetools").env_group.as_deref(), Some("cgm"));
+        assert!(!r("trident").installed, "absent from the cgm probe");
+        assert_eq!(r("trident").env_group.as_deref(), Some("cgm"));
+        for id in ["emcee", "dynesty", "agama", "galpy"] {
+            assert!(r(id).installed, "{id} keeps the server interpreter's answer");
+            assert_eq!(r(id).env_group, None, "{id}");
+        }
+        apply_group_probe(&mut rows, "dyn", &Err("crashed".into()));
+        assert!(!row(&rows, "galpy").installed, "a failed group probe reads not installed");
+    }
 
     #[test]
     fn mode_parsing_and_effective_mode_rules() {

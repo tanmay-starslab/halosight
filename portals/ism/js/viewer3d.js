@@ -41,6 +41,7 @@ import {VOL_KEYS, ION_KEYS, DERIVED_KEYS, derivedList, derivedFieldSpec, compute
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
 import {makeMaterial} from "./raymarch.js?v=20261124c";
+import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
@@ -757,7 +758,7 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
-  RM.material.fragmentShader = RM.material.fragmentShader
+  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
@@ -777,8 +778,6 @@ async function create(app, opts = {}) {
   float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
   if (min(min(min(qxp, qxm), min(qyp, qym)), min(qzp, qzm)) < 1.0) return vec3(0.0);
   return s * vec3(qxp - qxm, qyp - qym, qzp - qzm); }`)
-    .replace("float fp = uPxAng * max(length(pm - o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0;",
-      "float fp = uPxAng * max(length(o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0;")
     .replace("vec3 starAt(vec3 p, int l) {", `float decDust(float q) { return q < 0.5 || q >= 254.5 ? 0.0 : exp2(LOG2_10 * (-4.5 + (q - 1.0) * 6.0 / 253.0)); }
 float exactDust(sampler3D s, vec3 p, float h) {
   vec3 g = (p / (2.0 * h) + 0.5) * uN - 0.5, i0 = floor(g), f = g - i0; ivec3 b = ivec3(i0), hi = ivec3(int(uN) - 1); float v = 0.0;
@@ -839,7 +838,7 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.015, 0.09, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
-      "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+      "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
   const half = lv => {
     const h = manifest?.levels?.[lv]?.half_kpc;
     if (Number.isFinite(h) && h > 0) return h;
@@ -1114,6 +1113,8 @@ vec3 starAt(vec3 p, int l) {`)
         keys.push(keyOf("gas", k, L)); if (weighted(k) && mode === "integral" && k !== "nH") keys.push(keyOf("gas", "nH", L));
         const ek = emisKey(k); if (ek && ek !== k) keys.push(keyOf("gas", ek, L)); }
       else if (manifest.stars?.cubes?.[L]) keys.push(keyOf("stars", "", L)); }
+    /* lodWindow keeps S0 in slot 0 of a column once the window slides, so it is needed even where viewPlan skips it */
+    if (layer.stars && manifest.stars?.cubes?.S0 && mode !== "volume" && calcWinIdx() > 0 && !keys.includes(keyOf("stars", "", "S0"))) keys.push(keyOf("stars", "", "S0"));
     let ks = keys.filter(x => { const [kind, kk, L] = x.split("|"); return kind === "stars" || (kind === "vel" ? VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) : fld(kk)?.cubes?.[L]); });
     /* Phase 3 thumbnail: only L0 / L1 of the field (and nH weights) are fetched for it; stars and finer levels are used only
        when the full stage already loaded them */
@@ -1276,10 +1277,12 @@ vec3 starAt(vec3 p, int l) {`)
   const gpuBytes = () => [...TEX.values()].reduce((a, it) => a + it.bytes, 0);
   const SLOT = {gas: ["uGas0", "uGas1", "uGas2"], w: ["uW0", "uW1", "uW2"], stars: ["uStar0", "uStar1", "uStar2"], vel: ["uVel0", "uVel1", "uVel2"]};
   const haveOf = slot => (slot === SLOT.gas ? U.uGasHave.value : slot === SLOT.w ? U.uWHave.value : slot === SLOT.vel ? U.uVelHave.value : U.uStarHave.value);
-  let curWinIdx = 0;
+  let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || !species) return 0;
-    const hv = hVis() / boxScale, vel = isVel(species), emis = mode === "emission";
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const hv = (mode !== "volume" ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis()) / boxScale, vel = isVel(species), emis = mode === "emission";
     const hasG = L => emis ? (TEX.has(keyOf("gas", "nH", L)) && TEX.has(keyOf("gas", "T", L)))
       : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     if (GAS_L.includes("L4") && hv <= 5.5 && hasG("L4") && hasG("L3")) return 2;
@@ -1294,11 +1297,12 @@ vec3 starAt(vec3 p, int l) {`)
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
   function bindAll(wInstant = false, skipRender = false) {
     if (!manifest) return;
-    const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const winIdx = calcWinIdx(); curWinIdx = winIdx;
+    /* a column (integral, emission) keeps L0/S0 in slot 0 so the ray is not cut to the window's box (lodWindow) */
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S");
+    const winChanged = gWin.join() !== curWin; curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? mask0() : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }

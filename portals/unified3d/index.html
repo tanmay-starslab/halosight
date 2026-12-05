@@ -1738,6 +1738,44 @@
     text-align: right;
     color: var(--ink, #f2f2f3);
   }
+  .pk-two-point {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--cg-edge, rgba(127, 127, 140, 0.28));
+  }
+  .pk-two-point h3 {
+    margin: 0 0 4px;
+    font: 600 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--ink, #f2f2f3);
+  }
+  .pk-two-point .pk-source {
+    margin: 0 0 6px;
+    font: 500 12px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--muted, #a1a1aa);
+  }
+  .pk-two-point .pk-read {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 4px 0 6px;
+    font: 500 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted, #a1a1aa);
+  }
+  .pk-two-point .pk-read > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pk-two-point .pk-read b {
+    font-weight: 500;
+  }
+  .pk-two-point .pk-read .num {
+    color: var(--ink, #f2f2f3);
+  }
+  .pk-two-point .pk-source[data-ok="false"] {
+    color: var(--warn, #d9a441);
+  }
   .local-picker-note {
     font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     color: var(--cgs-faint, #8b8b96);
@@ -2572,6 +2610,14 @@
       </svg>
       <span>ROI Probe</span>
     </button>
+    <button type="button" class="v3d-pill-btn" id="pill-two-point" aria-pressed="false" aria-label="Two-point ray: click two points to cast a sightline" data-tip-title="Two-Point Ray" data-tip="Click two points in 3D (or type the endpoints) to cast a new sightline and compute its spectra. Esc stops picking." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="3.5" cy="12.5" r="1.8"/>
+        <circle cx="12.5" cy="3.5" r="1.8"/>
+        <path d="M4.8 11.2l6.4-6.4" stroke-dasharray="2 1.6"/>
+      </svg>
+      <span>Two-Point Ray</span>
+    </button>
     <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
@@ -2588,6 +2634,7 @@ import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
+import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
   isWebGpuAvailable,
   WebGpuRaymarchEngine,
@@ -7630,6 +7677,80 @@ function attachRayPicker() {
   for (const id of ["lp-b", "lp-az", "lp-inc"]) {
     document.getElementById(id)?.addEventListener("input", onInput);
   }
+  attachTwoPointPicker(host);
+}
+
+/* Two-point custom rays: the shared picker (click two points, drag handles, type endpoints, live L/b/theta).
+   The app casts the ray on the active object's own cells and answers with cgs:custom-ray-result; whether this
+   object has cells at all comes from the app (cgs:custom-ray-source), never from a guess here. */
+let twoPoint = null;
+const twoPointState = { source: null, waiting: null };
+/* The 3D world uses simulation box axes about the galaxy centre (the cube is drawn through the frame's xhat, yhat, Lhat
+   rows), while the server's loaded cells sit in that disk frame. Picked points go to the app in the cell frame and come
+   back to the world frame for drawing, so the spectrum and the drawn line are the same segment. */
+function twoPointRows() {
+  const f = viewer?.frame || app.config.frame || {};
+  return [f.xhat || [1, 0, 0], f.yhat || [0, 1, 0], f.Lhat || [0, 0, 1]];
+}
+function worldToCells(p) {
+  return twoPointRows().map((r) => r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+}
+function cellsToWorld(p) {
+  const [x, y, l] = twoPointRows();
+  return [0, 1, 2].map((k) => x[k] * p[0] + y[k] * p[1] + l[k] * p[2]);
+}
+function attachTwoPointPicker(host) {
+  try { twoPoint?.destroy?.(); } catch { /* ignore */ }
+  const box = document.createElement("div");
+  box.className = "pk-two-point";
+  box.innerHTML = `<h3>Two-point ray</h3><p class="pk-source" id="pk-source" aria-live="polite">Checking whether this object has cell data…</p>`;
+  host.appendChild(box);
+  const embedded = Boolean(window.parent && window.parent !== window);
+  const bridge = {
+    config: app.config,
+    getState: () => ({ api: embedded, job: twoPointState.source && !twoPointState.source.ok ? "unavailable" : null, id: app.selectedId }),
+    entry: (id) => app.entry(id),
+    select: () => {},
+    showTab: () => {},
+    async submitCustom({ p0_kpc, p1_kpc }) {
+      let id = null;
+      try { id = await customRayId(p0_kpc, p1_kpc); } catch { id = null; }
+      if (!id) return { status: "error", message: "Could not compute the ray id in this browser." };
+      if (!embedded) return { status: "error", message: "Custom rays are cast by the HaloSight app; open this view there." };
+      clearTimeout(twoPointState.waiting?.timer);
+      twoPointState.waiting = {
+        id,
+        timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 330 s" }), 330_000),
+      };
+      postToParent({ type: "cgs:custom-ray", id, p0_kpc: worldToCells(p0_kpc), p1_kpc: worldToCells(p1_kpc) });
+      // The picker words a queued job for the website's job server; say what happens here instead.
+      setTimeout(() => {
+        const m = box.querySelector("#pk-msg");
+        if (m && m.dataset.kind === "job" && twoPointState.waiting?.id === id) m.textContent = `Casting ${id} on this object's cells…`;
+      }, 0);
+      return { status: "queued", id };
+    },
+  };
+  twoPoint = attachTwoPointPickerUi(viewer, box, bridge);
+  setTwoPointSource(twoPointState.source);
+  postToParent({ type: "cgs:custom-ray-hello" });
+}
+function setTwoPointSource(src) {
+  twoPointState.source = src && typeof src.text === "string" ? { ok: Boolean(src.ok), text: src.text } : null;
+  const el = document.getElementById("pk-source");
+  if (el && twoPointState.source) {
+    el.textContent = twoPointState.source.text;
+    el.dataset.ok = String(twoPointState.source.ok);
+  }
+  window.dispatchEvent(new CustomEvent("tng:backend"));
+}
+function settleTwoPoint(res) {
+  const w = twoPointState.waiting;
+  if (!w || res.id !== w.id) return;
+  clearTimeout(w.timer);
+  twoPointState.waiting = null;
+  const detail = { id: w.id, message: String(res.message || "") };
+  window.dispatchEvent(new CustomEvent(res.ok ? "tng:done" : "tng:error", { detail }));
 }
 
 let drawerOpen = false;
@@ -8797,6 +8918,23 @@ pillRoiModeBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
   setRoiMode(!roiMode);
 });
+document.getElementById("pill-two-point")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (roiMode) setRoiMode(false);
+  setDrawerOpen(true);
+  setDrawerTab("overlays");
+  viewer?.hooks?.togglePick?.();
+  syncTwoPointPill();
+  requestAnimationFrame(() => document.querySelector(".pk-two-point")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+});
+function syncTwoPointPill() {
+  const on = Boolean(viewer?.picking);
+  const btn = document.getElementById("pill-two-point");
+  btn?.classList.toggle("active", on);
+  btn?.setAttribute("aria-pressed", String(on));
+}
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") setTimeout(syncTwoPointPill, 0); });
+document.addEventListener("click", (e) => { if (e.target?.closest?.("#pk-mode")) setTimeout(syncTwoPointPill, 0); });
 
 function forwardKeyToParent(e) {
   if (cancelled) return;
@@ -9955,6 +10093,10 @@ window.addEventListener("message", (ev) => {
         console.warn("PNG export failed:", e);
       }
     }
+  } else if (msg.type === "cgs:custom-ray-source") {
+    setTwoPointSource(msg);
+  } else if (msg.type === "cgs:custom-ray-result") {
+    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message });
   } else if (msg.type === "cgs-local-survey") {
     const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
     const r200 = app.halfKpc || 246.4;
@@ -9966,8 +10108,9 @@ window.addEventListener("message", (ev) => {
         : Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
       const azimuthDeg = Number(row.azimuth_deg ?? row.az_deg ?? 0);
       const inclinationDeg = Number(row.inclination_deg ?? 90);
-      const p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
-      const p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      let p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
+      let p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      if (row.source === "custom-two-point" && p0 && p1) { p0 = cellsToWorld(p0); p1 = cellsToWorld(p1); }
       const geom = p0 && p1
         ? { p0, p1, b_kpc: bKpc }
         : rayEndpoints(app.halfKpc, impactB, azimuthDeg, inclinationDeg);
@@ -10411,6 +10554,7 @@ function view3dFacts() {
     species: viewer?.species || fieldA,
     projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
+    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
@@ -10468,6 +10612,7 @@ function applyView3dRules() {
     scale: facts.scale,
     projection: facts.projection,
     fov: facts.fov,
+    starsAvailable: facts.starsAvailable,
     starsOn: facts.starsOn,
     dustOn: facts.dustOn,
     dustLaw: facts.dustLaw,

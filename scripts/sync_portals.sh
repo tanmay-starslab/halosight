@@ -3,14 +3,23 @@ set -euo pipefail
 
 # Reproducible sync script: copies ONLY the lightweight production web code,
 # metadata, and CLOUDY LUTs from the 4 sibling portal repos (read-only!) into
-# halosight/portals/{cgm,icm,igm,ism}/ while keeping total size < 15 MB.
+# halosight/portals/{cgm,icm,igm,ism}/ while keeping the synced trees < 15 MiB (enforced).
 # Multi-GB 3D cubes, sightline .bin archives, and MediaPipe weights are streamed
 # on demand and cached on local SSD by cgs-server (/api/hf-cache & portal fallback).
+#
+# Usage: scripts/sync_portals.sh [--force] | --dedup-only
+#   A full sync builds the new trees in a staging dir and only swaps them in when every copy succeeded,
+#   the bundle is under budget, and no HaloSight-modified file would be lost. A file counts as
+#   HaloSight-modified when it is not in HALOSIGHT_KEEP, the new trees do not reproduce it byte for byte,
+#   and its hash is not recorded in portals/SYNC_MANIFEST.json (written by the previous sync).
+#   --force overwrites such files anyway (they are listed on stderr).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORTALS_DIR="${REPO_ROOT}/portals"
+HEAD_SNIPPET="${REPO_ROOT}/scripts/portal_assets/head_snippet.html"
+BUDGET_BYTES=$((15 * 1024 * 1024))
 
-PORTALS_SRC_ROOT="${CGS_PORTALS_SRC:-./portals-src}"
+PORTALS_SRC_ROOT="${CGS_PORTALS_SRC:-${REPO_ROOT}/portals-src}"
 declare -A SOURCES=(
   [cgm]="${CGM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/cgm}"
   [icm]="${ICM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/icm}"
@@ -21,9 +30,19 @@ declare -A SOURCES=(
 # Paths (relative to portals/) that HaloSight owns and the sync must not delete or overwrite.
 # shortcut: kept until these changes are upstreamed to the sibling portal repos; then drop them from this list.
 HALOSIGHT_KEEP=(
+  # canonical desktop hf-cache hook with Bearer auth, URL inputs and XHR; head_snippet.html loads it
+  "shared/js/cgs-hf-cache.js"
   "shared/js/progressive_lod.js"
   "cgm/js/viewer3d.js"
   "cgm/js/vizload.js"
+  # LOD-window columns, strict shader patches and shader guards (#1567: the upstream portal repos do not have them yet)
+  "cgm/js/raymarch.js"
+  "icm/js/raymarch.js"
+  "icm/js/viewer3d.js"
+  "igm/js/raymarch.js"
+  "igm/js/viewer3d.js"
+  "ism/js/raymarch.js"
+  "ism/js/viewer3d.js"
   # born in HaloSight, no upstream copy: a re-sync deletes portals/cgm and portals/shared wholesale
   "cgm/js/renderStudioCompat.js"
   "cgm/js/webgpu_engine.js"
@@ -35,59 +54,19 @@ HALOSIGHT_KEEP=(
 )
 
 DEDUP_ONLY=0
-if [[ "${1:-}" == "--dedup-only" ]]; then
-  DEDUP_ONLY=1
-fi
-
-if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
-  missing_sources=0
-  for portal in cgm icm igm ism; do
-    src="${SOURCES[$portal]}"
-    if [[ ! -d "${src}" ]]; then
-      echo "ERROR: Portal source not found for '${portal}': ${src}" >&2
-      missing_sources=1
-    fi
-  done
-  if [[ "${missing_sources}" -ne 0 ]]; then
-    echo "HINT: Set CGS_PORTALS_SRC (or CGM_PORTAL_SRC / ICM_PORTAL_SRC / IGM_PORTAL_SRC / ISM_PORTAL_SRC) to valid portal source directories, or pass --dedup-only." >&2
-    exit 1
-  fi
-  # HaloSight-owned files inside the synced trees: they have no upstream copy yet (progressive LOD, Wave 85A and
-  # its fixes), so they are saved here and put back after the copy instead of being deleted by the re-sync.
-  KEEP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${KEEP_DIR}"' EXIT
-  for rel in "${HALOSIGHT_KEEP[@]}"; do
-    if [[ -f "${PORTALS_DIR}/${rel}" ]]; then
-      mkdir -p "${KEEP_DIR}/$(dirname "${rel}")"
-      cp -p "${PORTALS_DIR}/${rel}" "${KEEP_DIR}/${rel}"
-    fi
-  done
-  rm -rf "${PORTALS_DIR}/cgm" "${PORTALS_DIR}/icm" "${PORTALS_DIR}/igm" "${PORTALS_DIR}/ism" "${PORTALS_DIR}/shared"
-  mkdir -p "${PORTALS_DIR}"
-fi
-
-restore_kept() {
-  for rel in "${HALOSIGHT_KEEP[@]}"; do
-    [[ -f "${KEEP_DIR}/${rel}" ]] || continue
-    dst="${PORTALS_DIR}/${rel}"
-    if [[ -f "${dst}" ]] && ! cmp -s "${dst}" "${KEEP_DIR}/${rel}"; then
-      echo "WARNING: upstream changed ${rel}; keeping the HaloSight copy. Merge the upstream change into it by hand." >&2
-    fi
-    mkdir -p "$(dirname "${dst}")"
-    cp -p "${KEEP_DIR}/${rel}" "${dst}"
-    echo "Kept HaloSight-owned portals/${rel}"
-  done
-}
+FORCE=0
+for arg in "$@"; do
+  case "${arg}" in
+    --dedup-only) DEDUP_ONLY=1 ;;
+    --force) FORCE=1 ;;
+    *) echo "ERROR: unknown argument '${arg}' (usage: $0 [--force] | --dedup-only)" >&2; exit 2 ;;
+  esac
+done
 
 copy_portal() {
   local name="$1"
   local src="${SOURCES[$name]}"
-  local dst="${PORTALS_DIR}/${name}"
-
-  if [[ ! -d "${src}" ]]; then
-    echo "ERROR: Portal source not found: ${src}" >&2
-    exit 1
-  fi
+  local dst="$2/${name}"
 
   echo "Syncing portal '${name}' from ${src} -> ${dst}"
   mkdir -p "${dst}/data/viz" "${dst}/vendor"
@@ -130,56 +109,49 @@ copy_portal() {
     cp -a "${src}/data/viz/luts" "${dst}/data/viz/luts"
   fi
 
-  # Install transparent local SSD Hugging Face cache hook into js/cgs-hf-cache.js
-  cat > "${dst}/js/cgs-hf-cache.js" <<'EOF'
-/* HaloSight: Transparent Local SSD Hugging Face Cache Proxy Hook */
-(function () {
-  if (typeof window === "undefined" || window.__CGS_HF_CACHE_HOOKED__) return;
-  window.__CGS_HF_CACHE_HOOKED__ = true;
-
-  var HF_PREFIX = "https://huggingface.co/datasets/tanmay-starslab/";
-  var origFetch = window.fetch.bind(window);
-
-  window.fetch = function (input, init) {
-    try {
-      var url = typeof input === "string" ? input : (input && input.url) || "";
-      if (url.indexOf(HF_PREFIX) === 0 && window.location.origin && window.location.origin.indexOf("http") === 0) {
-        var proxied = window.location.origin + "/api/hf-cache?url=" + encodeURIComponent(url);
-        if (typeof input === "string") {
-          return origFetch(proxied, init);
-        }
-        var nextReq = new Request(proxied, input);
-        return origFetch(nextReq, init);
-      }
-    } catch (_err) {
-      // Fall through to native fetch on any unexpected input
-    }
-    return origFetch(input, init);
-  };
-})();
-EOF
-
-  # Inject <script src="js/cgs-hf-cache.js"></script> right after <head> in index.html
-  python3 - "${dst}/index.html" <<'PY'
+  # HaloSight head additions (referrer policy, cookie-free Bearer forwarding for desktop WebViews, hf-cache hook tag),
+  # inserted after the leading <meta> tags so <meta charset> stays first. Idempotent via the auth-hook guard name.
+  python3 - "${dst}/index.html" "${HEAD_SNIPPET}" <<'PY'
+import re
 import sys
 from pathlib import Path
 
 p = Path(sys.argv[1])
 html = p.read_text(encoding="utf-8")
-tag = '<script src="js/cgs-hf-cache.js"></script>'
-if tag not in html:
-    if "<head>" in html:
-        html = html.replace("<head>", "<head>\n" + tag, 1)
+snippet = Path(sys.argv[2]).read_text(encoding="utf-8").rstrip("\n")
+if "__CGS_API_AUTH_HOOKED__" not in html:
+    m = re.search(r"<head\b[^>]*>(?:\s*<meta\b[^>]*>)*", html, re.I)
+    if m:
+        html = html[: m.end()] + "\n" + snippet + html[m.end():]
     else:
-        html = tag + "\n" + html
+        # no <head>: never put markup before <!doctype> (that switches the page to quirks mode)
+        d = re.match(r"\s*<!doctype[^>]*>", html, re.I)
+        pos = d.end() if d else 0
+        html = html[:pos] + ("\n" if pos else "") + snippet + "\n" + html[pos:].lstrip("\n")
     p.write_text(html, encoding="utf-8")
 PY
 }
 
+restore_kept() {
+  local out="$1"
+  for rel in "${HALOSIGHT_KEEP[@]}"; do
+    [[ -f "${PORTALS_DIR}/${rel}" ]] || continue
+    dst="${out}/${rel}"
+    if [[ -f "${dst}" ]] && ! cmp -s "${dst}" "${PORTALS_DIR}/${rel}"; then
+      echo "WARNING: upstream changed ${rel}; keeping the HaloSight copy. Merge the upstream change into it by hand." >&2
+    fi
+    mkdir -p "$(dirname "${dst}")"
+    cp -p "${PORTALS_DIR}/${rel}" "${dst}"
+    echo "Kept HaloSight-owned portals/${rel}"
+  done
+}
+
+# $1 = portals tree to dedup; $2 = space-separated shared/js names HaloSight owns (full sync only: their fresh upstream
+# portal copies are dropped so the HaloSight copy serves every portal).
 dedup_portal_js() {
   echo ""
   echo "=== Deduplicating Byte-Identical Portal JS Modules (SHA-256) ==="
-  python3 - "${PORTALS_DIR}" <<'PY'
+  python3 - "$1" "${2:-}" <<'PY'
 import hashlib
 import shutil
 import sys
@@ -187,6 +159,7 @@ from collections import defaultdict
 from pathlib import Path
 
 portals_dir = Path(sys.argv[1])
+shared_keep = set(sys.argv[2].split())
 portals = ["cgm", "icm", "igm", "ism"]
 shared_js = portals_dir / "shared" / "js"
 shared_js.mkdir(parents=True, exist_ok=True)
@@ -213,17 +186,22 @@ bytes_saved = 0
 
 for name in sorted(by_name):
     groups = by_name[name]
-    # If already present in portals/shared/js/ with matching hash, prune any remaining portal copy
-    if name in existing_shared and existing_shared[name] in groups:
+    if name in existing_shared:
         canon_hash = existing_shared[name]
-        matching = groups[canon_hash]
         sample_data = (shared_js / name).read_bytes()
         line_count = sample_data.count(b"\n") + (1 if sample_data and not sample_data.endswith(b"\n") else 0)
-        for p in matching:
-            (portals_dir / p / "js" / name).unlink()
-            removed_copies += 1
-            lines_saved += line_count
-            bytes_saved += len(sample_data)
+        for h, ps in groups.items():
+            if h == canon_hash or name in shared_keep:
+                if h != canon_hash:
+                    print(f"WARNING: dropping upstream js/{name} from {','.join(ps)}; HaloSight owns shared/js/{name}", file=sys.stderr)
+                for p in ps:
+                    (portals_dir / p / "js" / name).unlink()
+                    removed_copies += 1
+                    lines_saved += line_count
+                    bytes_saved += len(sample_data)
+            else:
+                # never overwrite an existing shared module: the portal copies stay and shadow it for those portals
+                print(f"WARNING: js/{name} in {','.join(ps)} differs from shared/js/{name}; left both in place", file=sys.stderr)
         continue
 
     best_h, best_portals = max(
@@ -257,14 +235,153 @@ print(
 PY
 }
 
-if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
-  for portal in cgm icm igm ism; do
-    copy_portal "${portal}"
-  done
-  restore_kept
-fi
+# Budget, lost-work guard and SYNC_MANIFEST.json for the staged trees. Exits non-zero (staging discarded) on failure.
+check_stage() {
+  local args=()
+  for portal in cgm icm igm ism; do args+=("${portal}=${SOURCES[$portal]}"); done
+  python3 - "${PORTALS_DIR}" "$1" "${FORCE}" "${BUDGET_BYTES}" "${HALOSIGHT_KEEP[*]}" "${args[@]}" <<'PY'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
 
-dedup_portal_js
+portals_dir, stage = Path(sys.argv[1]), Path(sys.argv[2])
+force, budget = sys.argv[3] == "1", int(sys.argv[4])
+keep = set(sys.argv[5].split())
+sources = dict(a.split("=", 1) for a in sys.argv[6:])
+SYNCED = ["cgm", "icm", "igm", "ism", "shared"]
+
+
+def tree(root):
+    return {f.relative_to(root).as_posix(): f for d in SYNCED for f in sorted((root / d).rglob("*")) if f.is_file()}
+
+
+def sha(f):
+    return hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+new = tree(stage)
+total = sum(f.stat().st_size for f in new.values())
+if total > budget:
+    big = sorted(new.items(), key=lambda kv: -kv[1].stat().st_size)[:5]
+    sys.exit(
+        f"ERROR: synced portal trees are {total / 2**20:.1f} MiB, over the {budget / 2**20:.0f} MiB budget. Largest: "
+        + ", ".join(f"{rel} ({f.stat().st_size / 2**20:.1f} MiB)" for rel, f in big)
+    )
+
+manifest_path = portals_dir / "SYNC_MANIFEST.json"
+known = defaultdict(set)  # path -> hash the last sync wrote there; keyed by path so a cross-portal copy is still an edit
+if manifest_path.is_file():
+    for rel, h in json.loads(manifest_path.read_text())["files"].items():
+        known[rel].add(h)
+
+
+lost = []
+for rel, f in tree(portals_dir).items():
+    if rel in keep:
+        continue
+    h = sha(f)
+    if rel in new and sha(new[rel]) == h:
+        continue
+    parts = rel.split("/")
+    if len(parts) == 3 and parts[1] == "js" and parts[0] != "shared":
+        moved = new.get(f"shared/js/{parts[2]}")  # served to the portal by the shared/js fallback
+        if moved and sha(moved) == h:
+            continue
+    if h in known[rel]:
+        continue  # unchanged since the last sync: the upstream change or removal is intended
+    lost.append(rel)
+
+if lost:
+    print(f"{'WARNING' if force else 'ERROR'}: the re-sync would overwrite or delete {len(lost)} HaloSight-modified "
+          "file(s) under portals/:", file=sys.stderr)
+    for rel in lost:
+        print(f"  {rel}", file=sys.stderr)
+    if not force:
+        sys.exit("Upstream these changes to the sister portal repos, add HaloSight-owned files to HALOSIGHT_KEEP in "
+                 "scripts/sync_portals.sh, or rerun with --force to discard them. portals/ was not modified.")
+
+
+def git(src, *cmd):
+    r = subprocess.run(["git", "-C", src, *cmd], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+prov = {}
+for name, src in sorted(sources.items()):
+    top = git(src, "rev-parse", "--show-toplevel")
+    # a plain directory under portals-src/ would otherwise report HaloSight's own HEAD as the upstream commit
+    commit = git(src, "rev-parse", "HEAD") if top and Path(top).resolve() != portals_dir.parent.resolve() else None
+    prov[name] = {
+        # the manifest is committed: drop any user:token@ from the remote URL
+        "repo": re.sub(r"(://)[^/@]*@", r"\1", git(src, "remote", "get-url", "origin") or "") or None if commit else None,
+        "subpath": git(src, "rev-parse", "--show-prefix") if commit else None,
+        "commit": commit,
+        "dirty": bool(git(src, "status", "--porcelain", "--", ".")) if commit else None,
+    }
+manifest = {
+    "generated_by": "scripts/sync_portals.sh",
+    "sources": prov,
+    "files": {rel: sha(f) for rel, f in new.items()},
+}
+(stage / "SYNC_MANIFEST.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+print(f"Staged {len(new)} files, {total / 2**20:.2f} MiB (budget {budget / 2**20:.0f} MiB).")
+PY
+}
+
+if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
+  # Validate everything before touching portals/.
+  missing_sources=0
+  for portal in cgm icm igm ism; do
+    src="${SOURCES[$portal]}"
+    if [[ ! -f "${src}/index.html" ]]; then
+      echo "ERROR: Portal source for '${portal}' has no index.html: ${src}" >&2
+      missing_sources=1
+    fi
+  done
+  if [[ "${missing_sources}" -ne 0 ]]; then
+    echo "HINT: Set CGS_PORTALS_SRC (default: ${REPO_ROOT}/portals-src) to a directory holding cgm, icm, igm, ism" \
+      "(symlinks are fine) pointing at cgm-atlas/docs/tng50, icm-atlas/docs, igm-atlas/docs/igm and" \
+      "multiphase-ism/docs/ism, or set CGM_PORTAL_SRC / ICM_PORTAL_SRC / IGM_PORTAL_SRC / ISM_PORTAL_SRC." \
+      "Pass --dedup-only to skip the copy." >&2
+    exit 1
+  fi
+  if [[ ! -f "${HEAD_SNIPPET}" ]]; then
+    echo "ERROR: missing ${HEAD_SNIPPET}" >&2
+    exit 1
+  fi
+
+  # Stage inside portals/ so the final swap is a same-filesystem mv.
+  mkdir -p "${PORTALS_DIR}"
+  STAGE="$(mktemp -d "${PORTALS_DIR}/.sync-stage.XXXXXX")"
+  trap 'rm -rf "${STAGE}"' EXIT
+  for portal in cgm icm igm ism; do
+    copy_portal "${portal}" "${STAGE}"
+  done
+  restore_kept "${STAGE}"
+  if [[ ! -f "${STAGE}/shared/js/cgs-hf-cache.js" ]]; then
+    echo "ERROR: portals/shared/js/cgs-hf-cache.js is missing; head_snippet.html loads it. Restore it from git." >&2
+    exit 1
+  fi
+  shared_keep=()
+  for rel in "${HALOSIGHT_KEEP[@]}"; do
+    [[ "${rel}" == shared/js/* ]] && shared_keep+=("${rel#shared/js/}")
+  done
+  dedup_portal_js "${STAGE}" "${shared_keep[*]}"
+  check_stage "${STAGE}"
+
+  for d in cgm icm igm ism shared; do
+    rm -rf "${PORTALS_DIR:?}/${d}"
+    if [[ -d "${STAGE}/${d}" ]]; then mv "${STAGE}/${d}" "${PORTALS_DIR}/${d}"; fi
+  done
+  mv "${STAGE}/SYNC_MANIFEST.json" "${PORTALS_DIR}/SYNC_MANIFEST.json"
+  echo "Wrote portals/SYNC_MANIFEST.json"
+else
+  dedup_portal_js "${PORTALS_DIR}"
+fi
 
 echo ""
 echo "=== Synced Portal Bundle Sizes ==="

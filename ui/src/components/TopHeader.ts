@@ -15,6 +15,7 @@ import { tactileSound } from '../utils/tactileSound';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
+import { latestView3dRules, starToggleReasons, VIEW3D_RULES_EVENT } from '../lib/controlGate';
 import { WorkspaceBar } from './WorkspaceBar';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
 
@@ -344,6 +345,8 @@ export class TopHeader {
       this.closeMenuAndRestoreFocus();
     }
   };
+
+  private readonly onView3dRules = (): void => this.sync(store.get());
 
   constructor(actions: TopHeaderActions) {
     ensureTopHeaderStyles();
@@ -880,6 +883,7 @@ export class TopHeader {
 
     window.addEventListener('click', this.onWindowClick);
     window.addEventListener('keydown', this.onWindowKeyDown);
+    window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
   }
 
   private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
@@ -1402,6 +1406,15 @@ export class TopHeader {
       if (hasHalo) delete virialItem.dataset.tooltip;
       else virialItem.dataset.tooltip = noHostHaloReason(state.activeObject.scale);
     }
+    // Stars and dust follow the shared 3D rules (no star particles; dust needs stars), like the drawer.
+    const starReasons = starToggleReasons(latestView3dRules()?.rules);
+    for (const [cmd, reason] of [['toggle-stars', starReasons.stars], ['toggle-dust', starReasons.dust]] as const) {
+      const item = this.el.querySelector<HTMLElement>(`[data-cmd="${cmd}"]`);
+      if (!item) continue;
+      item.setAttribute('aria-disabled', String(Boolean(reason)));
+      if (reason) item.dataset.tooltip = reason;
+      else delete item.dataset.tooltip;
+    }
 
     const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');
     if (uiModeMenuLabel) {
@@ -1445,9 +1458,11 @@ export class TopHeader {
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
     if (themeMenuLabel) themeMenuLabel.textContent = nextThemeLabel;
 
+    // A gated stars/dust item is not drawn, so no check; the stored choice is kept for the next object.
+    const gatedOff: Partial<Record<string, string | null>> = { stars: starReasons.stars, dust: starReasons.dust };
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);
-      if (node) node.textContent = state.layers[key] ? '✓' : '';
+      if (node) node.textContent = state.layers[key] && !gatedOff[key] ? '✓' : '';
     };
     setCheck('stars');
     setCheck('dust');
@@ -1548,6 +1563,7 @@ export class TopHeader {
     this.unsubSettings = null;
     window.removeEventListener('click', this.onWindowClick);
     window.removeEventListener('keydown', this.onWindowKeyDown);
+    window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.workspaceBar?.destroy();
     this.el.remove();
   }
