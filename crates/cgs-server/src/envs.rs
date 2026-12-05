@@ -143,6 +143,135 @@ impl GroupSpec {
     }
 }
 
+/// Toolkit to env group, keyed by lowercase backend id, worker engine name or import root. A key
+/// is listed only when the package it names is a member of that group's bundled lock (a test
+/// checks every self-test import); anything absent has no managed env.
+const TOOLKIT_GROUPS: &[(&str, &str)] = &[
+    ("specutils", "cgm"),
+    ("linetools", "cgm"),
+    ("voigtfit", "cgm"),
+    ("rbcodes", "cgm"),
+    ("pyigm", "cgm"),
+    ("yt", "cgm"),
+    ("trident", "cgm"),
+    ("trident-yt", "cgm"),
+    ("salsa", "cgm"),
+    ("osyris", "cgm"),
+    ("swiftsimio", "cgm"),
+    ("pynbody", "cgm"),
+    ("pynbody-tangos", "cgm"),
+    ("tangos", "cgm"),
+    ("pyneb", "cgm"),
+    ("colossus", "cgm"),
+    ("emcee", "cgm"),
+    ("dynesty", "cgm"),
+    ("emcee-dynesty", "cgm"),
+    ("fsps", "sed"),
+    ("sedpy", "sed"),
+    ("prospect", "sed"),
+    ("prospector", "sed"),
+    ("bagpipes", "sed"),
+    ("nautilus", "sed"),
+    ("eazy", "sed"),
+    ("eazy-sextractor", "sed"),
+    ("photutils", "sed"),
+    ("statmorph", "sed"),
+    ("sep", "sed"),
+    ("galpy", "dyn"),
+    ("gala", "dyn"),
+    ("galpy-gala", "dyn"),
+    ("camb", "dyn"),
+    ("classy", "dyn"),
+    ("camb-class", "dyn"),
+    ("lenstronomy", "dyn"),
+    ("rebound", "dyn"),
+    ("halotools", "dyn"),
+    ("halomod", "dyn"),
+    ("hmf", "dyn"),
+    ("jax", "jax"),
+    ("galax", "jax"),
+    ("halox", "jax"),
+    ("dsps", "jax"),
+    ("diffstar", "jax"),
+    ("pianistpy", "jax"),
+];
+
+/// Env group of a toolkit id, engine name or (dotted) module path.
+pub fn group_for_toolkit(id: &str) -> Option<&'static str> {
+    let root = id.trim().split('.').next()?.to_ascii_lowercase();
+    TOOLKIT_GROUPS
+        .iter()
+        .find(|(k, _)| *k == root)
+        .map(|(_, g)| *g)
+}
+
+/// Keep a managed interpreter from importing the server's own packages (`PYTHONPATH`, user
+/// site), which would make it report and run software that is not in its lock.
+pub fn isolate_managed_python(cmd: &mut tokio::process::Command, group: Option<&str>) {
+    if group.is_some() {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
+/// Overlay one managed env's probe onto a worker status payload. `rows_key` holds an array or
+/// a map of row objects named by `id_key`; rows that `route` sends to `group` take `flag` and
+/// `version` from the same row of `probe` and gain `env_group`. A failed group probe makes those
+/// rows read not installed, since runs of those toolkits use that env.
+pub fn overlay_status_rows(
+    base: &mut Value,
+    probe: &Result<Value, String>,
+    group: &str,
+    (rows_key, id_key, flag): (&str, &str, &str),
+    route: impl Fn(&str) -> Option<&'static str>,
+) {
+    fn rows(v: &mut Value) -> Vec<&mut Value> {
+        match v {
+            Value::Array(a) => a.iter_mut().collect(),
+            Value::Object(o) => o.values_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
+    let fresh: Vec<Value> = match probe {
+        Ok(p) => p.get(rows_key).map_or_else(Vec::new, |r| match r {
+            Value::Array(a) => a.clone(),
+            Value::Object(o) => o.values().cloned().collect(),
+            _ => Vec::new(),
+        }),
+        Err(_) => Vec::new(),
+    };
+    let Some(base_rows) = base.get_mut(rows_key) else {
+        return;
+    };
+    for row in rows(base_rows) {
+        let Some(id) = row.get(id_key).and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if route(&id) != Some(group) {
+            continue;
+        }
+        let same = fresh
+            .iter()
+            .find(|f| f.get(id_key).and_then(Value::as_str) == Some(id.as_str()));
+        row[flag] = same
+            .and_then(|f| f.get(flag))
+            .cloned()
+            .unwrap_or(json!(false));
+        row["version"] = same
+            .and_then(|f| f.get("version"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        row["env_group"] = json!(group);
+    }
+}
+
 pub fn bundled_groups() -> Vec<GroupSpec> {
     BUNDLED
         .iter()
@@ -663,13 +792,55 @@ impl EnvsManager {
         dir.is_dir().then_some(dir)
     }
 
-    /// Interpreter for a group: `CGS_PYTHON` overrides every group (HPC deployments, fixtures),
-    /// else the group's managed env once installed.
-    pub fn python_for_group(&self, id: &str) -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("CGS_PYTHON").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(p));
+    /// Interpreter of a group's installed managed env. `None` when `CGS_PYTHON` is set (it
+    /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
+    /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
+    pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return None;
         }
         Some(venv_python(&self.current_dir(id)?)).filter(|p| p.is_file())
+    }
+
+    /// Group and interpreter of the installed managed env a toolkit runs in (see
+    /// `managed_python_for_group`); `None` also when the toolkit has no group.
+    pub fn managed_python_for_toolkit(&self, id: &str) -> Option<(&'static str, PathBuf)> {
+        let group = group_for_toolkit(id)?;
+        Some((group, self.managed_python_for_group(group)?))
+    }
+
+    /// Interpreter a run of toolkit `id` uses: its installed managed env, else `fallback()` (the
+    /// old chain, which honours `CGS_PYTHON`). The group is `None` for the fallback.
+    pub fn toolkit_python(
+        &self,
+        id: &str,
+        fallback: impl FnOnce() -> String,
+    ) -> (String, Option<&'static str>) {
+        match self.managed_python_for_toolkit(id) {
+            Some((g, p)) => (p.to_string_lossy().into_owned(), Some(g)),
+            None => (fallback(), None),
+        }
+    }
+
+    /// Every installed managed env (group, interpreter): a cache key for probes.
+    pub fn installed_envs(&self) -> Vec<(&'static str, String)> {
+        self.managed_groups(TOOLKIT_GROUPS.iter().map(|(k, _)| *k))
+    }
+
+    /// Installed managed envs (group, interpreter) that any of `ids` runs in, once per group.
+    pub fn managed_groups<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        for id in ids {
+            if let Some((g, p)) = self.managed_python_for_toolkit(id) {
+                if !out.iter().any(|(h, _)| *h == g) {
+                    out.push((g, p.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        out
     }
 
     /// uv binary: test override, `CGS_UV`, the pinned `<root>/tools/uv/<version>/uv`,

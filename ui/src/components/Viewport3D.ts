@@ -5,6 +5,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -12,7 +13,8 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { CosmicObject, StudioState } from '../types';
+import type { CosmicObject, LayerState, StudioState } from '../types';
+import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
   gateControl,
@@ -726,6 +728,8 @@ export class Viewport3D {
   private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
+  /** store.layers as last sent to the iframe; the layers branch posts only what differs from it. */
+  private lastSentLayers: LayerState | null = null;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
@@ -761,6 +765,7 @@ export class Viewport3D {
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private customRayListeners = new Set<(ray: CustomRayRequest) => void>();
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
@@ -1000,19 +1005,15 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
+        const prevLayers = takeLayerResync() ? null : this.lastSentLayers;
+        this.lastSentLayers = state.layers;
         if (this.ignoreNextLayerSync) {
           this.ignoreNextLayerSync = false;
         } else {
-          for (const k of ['gas', 'stars', 'dust', 'dustLaw'] as const) {
-            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
-          }
-          this.setStarRender({
-            mix: state.layers.starMix,
-            mu0: state.layers.starMu0,
-            dustStrength: state.layers.dustOpacity,
-          });
-          this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
-          this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+          // Only the keys that changed: re-posting the rest would undo Explorer, drawer and Render Studio choices.
+          const plan = layerSyncPlan(prevLayers, state.layers);
+          for (const msg of plan.toggles) this.post(msg);
+          if (plan.starRender) this.setStarRender(plan.starRender);
         }
         this.renderStudioPanel?.syncExternalState({
           showVirialSphere: state.layers.virialShell,
@@ -1590,6 +1591,7 @@ export class Viewport3D {
 
   private syncLiveStateAfterReady(): void {
     const state = store.get();
+    this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
@@ -1606,6 +1608,7 @@ export class Viewport3D {
     });
     this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
     this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+    takeLayerResync(); // every layer key was just sent: a resync requested while unmounted must not fire on a later toggle
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -2404,6 +2407,25 @@ export class Viewport3D {
       if (lost.changed) {
         this.post({ type: 'cgs:set-adaptive-quality', ...lost.directive });
       }
+    } else if (msg.type === 'cgs:custom-ray-hello') {
+      this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject) });
+    } else if (msg.type === 'cgs:custom-ray') {
+      const v = validateCustomRay(msg);
+      if (!v.ok) {
+        this.postCustomRayResult(typeof msg.id === 'string' ? msg.id : '', false, v.error);
+      } else if (this.customRayListeners.size === 0) {
+        this.postCustomRayResult(v.ray.id, false, 'custom rays are not available in this view');
+      } else {
+        for (const cb of this.customRayListeners) {
+          try {
+            cb(v.ray);
+          } catch (err) {
+            // never leave the picker waiting on a listener that threw
+            console.error('custom ray failed', err);
+            this.postCustomRayResult(v.ray.id, false, err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
     } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
       const nx = Number(msg.nx);
       const ny = Number(msg.ny);
@@ -2723,6 +2745,19 @@ export class Viewport3D {
     return () => {
       this.rayPickListeners.delete(cb);
     };
+  }
+
+  /** Two-point rays submitted from the 3D picker card (already validated). */
+  onCustomRay(cb: (ray: CustomRayRequest) => void): () => void {
+    this.customRayListeners.add(cb);
+    return () => {
+      this.customRayListeners.delete(cb);
+    };
+  }
+
+  /** Tell the 3D picker card how its ray went (it shows the message and stops waiting). */
+  postCustomRayResult(id: string, ok: boolean, message: string): void {
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message });
   }
 
   onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {

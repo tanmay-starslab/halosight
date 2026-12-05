@@ -103,6 +103,12 @@ function convolveLsfDirect(flux: ArrayLike<number>, sigmaPix: number): Float64Ar
   return out;
 }
 
+/** Per-pixel sigma of `apply_photon_noise`: 1/snr on the continuum, a 0.15 floor inside absorption. */
+export function photonSigma(f: number, snr: number): number {
+  const s = Math.min(Math.max(snr, 1e-3), 1e4);
+  return Math.sqrt((Math.max(f, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
+}
+
 /** Exact port of `apply_photon_noise` (SplitMix64 + Box-Muller, sigma_bg = 0.15). */
 export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: bigint): Float64Array {
   let state = (seed + GOLDEN) & M64;
@@ -113,11 +119,10 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
     z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & M64;
     return Number((z ^ (z >> 31n)) >> 11n) / 2 ** 53;
   };
-  const s = Math.min(Math.max(snr, 1e-3), 1e4);
   const out = new Float64Array(flux.length);
   for (let i = 0; i < flux.length; i++) {
     const f = flux[i];
-    const sigma = Math.sqrt((Math.max(f, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
+    const sigma = photonSigma(f, snr);
     const u1 = Math.max(nextF64(), 1e-12);
     const u2 = nextF64();
     out[i] = f + Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * sigma;
@@ -144,5 +149,6 @@ export function reconvolveServerSpectrum(
   const lsf = r > 0 ? convolveLsf(flux, dv, r) : Float64Array.from(flux);
   const snrPix = snr > 0 ? snrPerPixel(Math.min(Math.max(snr, 1), 1e4), dv, r) : 0;
   const noisy = snrPix > 0 ? applyPhotonNoise(lsf, snrPix, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
-  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy) };
+  const fluxErr = snrPix > 0 ? Float32Array.from(lsf, (f) => photonSigma(f, snrPix)) : undefined;
+  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy), fluxErr };
 }

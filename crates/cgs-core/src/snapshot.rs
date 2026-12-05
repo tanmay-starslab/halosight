@@ -1436,13 +1436,23 @@ impl GasSnapshot {
 
     /// Pure-Rust `.npz` reader supporting standard astrophysical array names.
     pub fn load_npz_file(path: &Path) -> Result<Self, SnapshotError> {
-        Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS)
+        Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut Vec::new())
+    }
+
+    /// [`Self::load_npz_file`] plus one message per column that was missing and filled with a
+    /// placeholder value.
+    pub fn load_npz_file_reporting(path: &Path) -> Result<(Self, Vec<String>), SnapshotError> {
+        let mut defaulted = Vec::new();
+        let snap =
+            Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut defaulted)?;
+        Ok((snap, defaulted))
     }
 
     fn load_npz_file_with_limits(
         path: &Path,
         max_entry_bytes: u64,
         max_cells: usize,
+        defaulted: &mut Vec<String>,
     ) -> Result<Self, SnapshotError> {
         let file = File::open(path)?;
         let mut archive = zip::ZipArchive::new(file)?;
@@ -1528,41 +1538,68 @@ impl GasSnapshot {
             }
             split_vec3_npy(&vels, "Velocities")?
         } else {
+            defaulted.push("NPZ velocities not found; set to 0 km/s".to_string());
             (vec![0.0; n], vec![0.0; n], vec![0.0; n])
         };
 
-        let mut read_checked_col =
-            |label: &str, names: &[&str], default_val: f32| -> Result<Vec<f32>, SnapshotError> {
-                match read_npy(names)? {
-                    Some(col) => {
-                        if col.data.len() != n {
+        // `native` names are simulation-file names whose values carry code units (Density in
+        // g/cm^3 or code units, Metallicity as a mass fraction, Masses in 1e10 Msun/h, a cell radius
+        // rather than the kernel support radius H), so they are refused instead of read as physical.
+        let mut read_checked_col = |label: &str,
+                                    names: &[&str],
+                                    native: &[&str],
+                                    default_val: f32|
+         -> Result<Vec<f32>, SnapshotError> {
+            match read_npy(names)? {
+                Some(col) => {
+                    if col.data.len() != n {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ column '{label}' length {} does not match x_kpc length {n}",
+                            col.data.len()
+                        )));
+                    }
+                    Ok(col.data)
+                }
+                None => {
+                    for &nat in native {
+                        if read_npy(&[nat])?.is_some() {
                             return Err(SnapshotError::InvalidFormat(format!(
-                                "NPZ column '{label}' length {} does not match x_kpc length {n}",
-                                col.data.len()
+                                "NPZ column '{nat}' is a simulation-native name in code units; \
+                                 convert it and store it as '{label}'"
                             )));
                         }
-                        Ok(col.data)
                     }
-                    None => Ok(vec![default_val; n]),
+                    if label != "x_hi" {
+                        defaulted.push(format!(
+                            "NPZ column {label} not found; placeholder {default_val} for every cell"
+                        ));
+                    }
+                    Ok(vec![default_val; n])
                 }
-            };
+            }
+        };
 
-        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "Density", "nh"], 1e-4)?;
-        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], 1e5)?;
+        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], 1e-4)?;
+        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], 1e5)?;
         let metallicity_zsun = read_checked_col(
             "metallicity_zsun",
-            &["metallicity_zsun", "Z", "Metallicity", "Z_Zsun"],
+            &["metallicity_zsun", "Z", "Z_Zsun"],
+            &["Metallicity"],
             0.3,
         )?;
         let hsml_kpc = read_checked_col(
             "hsml_kpc",
-            &["hsml_kpc", "SmoothingLength", "hsml", "cell_radius_kpc"],
+            &["hsml_kpc", "hsml"],
+            &["SmoothingLength", "cell_radius_kpc"],
             2.0,
         )?;
-        let mass_msun =
-            read_checked_col("mass_msun", &["mass_msun", "Masses", "mass"], 1e5)?;
-        let x_hi =
-            read_checked_col("x_hi", &["x_hi", "NeutralHydrogenAbundance", "xHI"], 0.0)?;
+        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], 1e5)?;
+        let x_hi = read_checked_col(
+            "x_hi",
+            &["x_hi", "NeutralHydrogenAbundance", "xHI"],
+            &[],
+            0.0,
+        )?;
 
         let name = path
             .file_name()
@@ -3169,6 +3206,76 @@ mod tests {
     }
 
     #[test]
+    fn test_npz_refuses_native_names_and_reports_placeholder_columns() {
+        let col = |v: &[f32]| {
+            let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            build_npy_bytes("<f4", false, &format!("({},)", v.len()), &raw)
+        };
+        let write = |tag: &str, entries: &[(String, Vec<u8>)]| {
+            let path = std::env::temp_dir().join(format!(
+                "cgs_npz_units_{tag}_{}_{}.npz",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut zw = zip::ZipWriter::new(File::create(&path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                zw.start_file(name.as_str(), opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        };
+        let xyz = || {
+            vec![
+                ("x_kpc.npy".to_string(), col(&[1.0, 2.0])),
+                ("y_kpc.npy".to_string(), col(&[0.0, 0.0])),
+                ("z_kpc.npy".to_string(), col(&[0.0, 0.0])),
+            ]
+        };
+
+        // Only coordinates: every physical column is a placeholder, and each one is reported.
+        let p = write("bare", &xyz());
+        let (_snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let joined = defaulted.join("\n");
+        for label in ["velocities", "nh_cm3", "temp_k", "metallicity_zsun", "hsml_kpc", "mass_msun"] {
+            assert!(joined.contains(label), "{label} missing from {defaulted:?}");
+        }
+
+        // Physical names load with nothing reported for them.
+        let mut full = xyz();
+        for name in ["nh_cm3.npy", "temp_k.npy", "metallicity_zsun.npy", "hsml_kpc.npy", "mass_msun.npy"] {
+            full.push((name.to_string(), col(&[1.0, 1.0])));
+        }
+        let p = write("full", &full);
+        let (snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(defaulted, vec!["NPZ velocities not found; set to 0 km/s".to_string()]);
+        assert_eq!(snap.hsml_kpc, vec![1.0, 1.0]);
+
+        // Simulation-native names carry code units and are refused with the name to use instead.
+        for (native, want) in [
+            ("Density", "nh_cm3"),
+            ("Metallicity", "metallicity_zsun"),
+            ("Masses", "mass_msun"),
+            ("SmoothingLength", "hsml_kpc"),
+            ("cell_radius_kpc", "hsml_kpc"),
+        ] {
+            let mut entries = xyz();
+            entries.push((format!("{native}.npy"), col(&[0.02, 0.02])));
+            let p = write(native, &entries);
+            let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(native) && err.contains(want), "{native}: {err}");
+        }
+    }
+
+    #[test]
     fn test_read_cgs1_bounds_chunking_and_non_finite_headers() {
         let build_cgs1_header = |version: u32,
                                  num_cells: u64,
@@ -3301,7 +3408,7 @@ mod tests {
             zw.write_all(&big).unwrap();
             zw.finish().unwrap();
         }
-        let err = GasSnapshot::load_npz_file_with_limits(&bomb_path, 16 * 1024, MAX_CGS1_CELLS)
+        let err = GasSnapshot::load_npz_file_with_limits(&bomb_path, 16 * 1024, MAX_CGS1_CELLS, &mut Vec::new())
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::InvalidFormat(_))
@@ -3347,6 +3454,7 @@ mod tests {
             &over_cells_path,
             MAX_NPZ_ENTRY_BYTES,
             5,
+            &mut Vec::new(),
         )
         .unwrap_err();
         assert!(

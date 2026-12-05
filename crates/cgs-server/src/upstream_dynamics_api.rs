@@ -60,8 +60,12 @@ fn dynamics_run_semaphore() -> &'static Semaphore {
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (Instant, Vec<(&'static str, String)>, serde_json::Value);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -382,12 +386,33 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok(buf)
 }
 
+/// Toolkit a run uses: `auto` is resolved as the worker does (colossus for the HMF, else agama).
+fn run_toolkit(req: &UpstreamDynamicsRunRequest) -> String {
+    let engine = req.engine.trim().to_ascii_lowercase();
+    match engine.as_str() {
+        "auto" if req.workflow.trim().eq_ignore_ascii_case("hmf") => "colossus".into(),
+        "auto" => "agama".into(),
+        _ => engine,
+    }
+}
+
+/// Status rows that name a run engine (not the `jax`/`astropy` dependency rows) follow its env.
+fn engine_group(name: &str) -> Option<&'static str> {
+    VALID_ENGINES
+        .contains(&name)
+        .then(|| crate::envs::group_for_toolkit(name))
+        .flatten()
+}
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn run_worker_command(
+    python: (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<String>,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     run_worker_command_with_semaphore(
+        python,
         subcommand,
         stdin_json,
         timeout_secs,
@@ -398,6 +423,7 @@ async fn run_worker_command(
 }
 
 async fn run_worker_command_with_semaphore(
+    (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<String>,
     timeout_secs: u64,
@@ -420,9 +446,7 @@ async fn run_worker_command_with_semaphore(
         })?;
 
     let script = locate_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let python = resolve_python_executable();
-
-    let mut cmd = Command::new(&python);
+    let mut cmd = Command::new(python);
     cmd.arg(&script)
         .arg(subcommand)
         .stdin(if stdin_json.is_some() {
@@ -442,6 +466,7 @@ async fn run_worker_command_with_semaphore(
         }
     }
     cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     #[cfg(unix)]
     {
@@ -550,19 +575,45 @@ pub async fn status_handler(
             .into_response();
     }
 
+    let groups = state.envs.managed_groups(VALID_ENGINES.iter().copied());
     if !query.refresh {
         let guard = status_cache().lock().await;
-        if let Some((ts, cached)) = guard.as_ref() {
-            if ts.elapsed() < STATUS_CACHE_TTL {
+        if let Some((ts, g, cached)) = guard.as_ref() {
+            if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
                 return (StatusCode::OK, Json(cached.clone())).into_response();
             }
         }
     }
 
-    match run_worker_command("status", None, SHORT_TIMEOUT_SECS).await {
-        Ok(val) => {
+    let default_python = resolve_python_executable();
+    match run_worker_command((&default_python, None), "status", None, SHORT_TIMEOUT_SECS).await {
+        Ok(mut val) => {
+            // Rows of engines that run in an installed managed env describe that env.
+            for (g, py) in &groups {
+                let probe = run_worker_command((py, Some(g)), "status", None, SHORT_TIMEOUT_SECS)
+                    .await
+                    .map_err(|(_, e)| e);
+                crate::envs::overlay_status_rows(
+                    &mut val,
+                    &probe,
+                    g,
+                    ("libraries", "name", "installed"),
+                    engine_group,
+                );
+            }
+            if !groups.is_empty() {
+                let any = val["libraries"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["installed"] == true
+                            && r["name"]
+                                .as_str()
+                                .is_some_and(|n| VALID_ENGINES.contains(&n))
+                    })
+                });
+                val["any_upstream_installed"] = serde_json::json!(any);
+            }
             let mut guard = status_cache().lock().await;
-            *guard = Some((Instant::now(), val.clone()));
+            *guard = Some((Instant::now(), groups, val.clone()));
             (StatusCode::OK, Json(val)).into_response()
         }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
@@ -670,7 +721,16 @@ pub async fn load_ic_handler(
         }
     };
 
-    match run_worker_command("load-ic", Some(payload_str), SHORT_TIMEOUT_SECS).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match run_worker_command(
+        (&default_python, None),
+        "load-ic",
+        Some(payload_str),
+        SHORT_TIMEOUT_SECS,
+    )
+    .await
+    {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
@@ -709,8 +769,16 @@ pub async fn run_handler(
         }
     };
 
-    match run_worker_command("run", Some(payload_str), RUN_TIMEOUT_SECS).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    let (python, group) = state
+        .envs
+        .toolkit_python(&run_toolkit(&req), resolve_python_executable);
+    match run_worker_command((&python, group), "run", Some(payload_str), RUN_TIMEOUT_SECS).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -1031,6 +1099,7 @@ mod tests {
         let fast_timeout = Duration::from_millis(50);
 
         let status_res = run_worker_command_with_semaphore(
+            ("python3", None),
             "status",
             None,
             SHORT_TIMEOUT_SECS,
@@ -1041,6 +1110,7 @@ mod tests {
         assert_eq!(status_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
 
         let load_res = run_worker_command_with_semaphore(
+            ("python3", None),
             "load-ic",
             None,
             SHORT_TIMEOUT_SECS,

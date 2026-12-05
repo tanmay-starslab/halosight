@@ -805,8 +805,8 @@ async function create(app, opts = {}) {
   RM.uniforms.uEmisOffset = {value: cloudySbOffset(0)};
   RM.uniforms.uDust = {value: 1.0};
   /* #1436: 1 once the object's star cubes carry deposited dust (any level, or a cgs-core stars_gri vizpack, which never
-     writes the a = 255 sentinel). A level without dust codes then means "no dust there", not "draw the analytic disk",
-     so one edge-on ray can never mix the analytic sheet of one level with the deposited dust of another (two sheets) */
+     writes the a = 255 sentinel). A level without dust codes means "no dust there": like the IGM and ISM viewers, dustDiskKv
+     draws no analytic disk for objects without deposited dust (a fixed 22 kpc sheet is not a measurement) */
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
@@ -814,14 +814,10 @@ async function create(app, opts = {}) {
   RM.uniforms.uStarBloom = {value: 0.0};
   RM.uniforms.uGasIsNH = {value: 1};
   RM.uniforms.uL1Half = {value: 100};
-  /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
+  /* every shader patch target must exist, or a patch would be dropped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
-    /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
-       that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
-    .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
-      "bool starEmpty = !starsOn || (m.g < 0.5 && !(uDust > 0.0 && lo.z < 0.6 && hi.z > -0.6 && length(clamp(vec2(0.0), lo.xy, hi.xy)) < 22.0));")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
   s *= hl(1) / hl(l);
@@ -859,13 +855,7 @@ float starDustAt(vec3 p, int l) {
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
   if (uDustObj == 1) return 0.0;
-  float rDisk = length(p.xy);
-  if (rDisk > 22.0 || abs(p.z) > 0.6) return 0.0;
-  float mid = exp(-0.5 * (p.z / 0.12) * (p.z / 0.12));
-  float gasKv = gv > 0.08 ? clamp(1.8 * pow(gv - 0.08, 0.75), 0.0, 4.0) : 0.0;
-  float yb = max(sv.b - 0.65 * sv.r, 0.0);
-  float sfKv = yb > 1e3 ? clamp(0.45 * (log2(yb) / LOG2_10 - 3.0), 0.0, 2.2) : 0.0;
-  return mid * (gasKv + sfKv);
+  return 0.0;
 }
 vec3 starAt(vec3 p, int l) {`)
     .replace(mustHave("vec3 starVal(vec3 p, int l) { vec3 v = starAt(p, l); float f = hv(uStarHave, l);\n  if (f < 0.999) { int c = pick(uStarHave, p, l); v = mix(c >= 0 ? starAt(p, c) : vec3(0.0), v, f); } return v; }"),

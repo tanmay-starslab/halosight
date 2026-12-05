@@ -73,6 +73,9 @@ pub struct EngineProbeEntry {
     pub default_mode: String,
     pub install_hint: String,
     pub deck_filename: String,
+    /// Managed env this engine was probed in (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +304,9 @@ pub struct RunRtResponse {
     pub line_ratios: Vec<LineRatioRow>,
     pub emergent_spectrum: Vec<EmergentSpectrumPoint>,
     pub stdout_tail: String,
+    /// Managed env the run used (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 fn worker_semaphore() -> &'static Semaphore {
@@ -308,8 +314,16 @@ fn worker_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_RT_WORKERS))
 }
 
-fn status_cache() -> &'static Mutex<Option<(Instant, UpstreamRtStatusResponse)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, UpstreamRtStatusResponse)>>> = OnceLock::new();
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (
+    Instant,
+    Vec<(&'static str, String)>,
+    UpstreamRtStatusResponse,
+);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -439,13 +453,14 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_rt_worker(
+    (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
     let script = resolve_worker_script().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let python = resolve_python_executable();
 
     let _permit = tokio::time::timeout(Duration::from_secs(3), worker_semaphore().acquire())
         .await
@@ -462,7 +477,7 @@ async fn invoke_rt_worker(
             )
         })?;
 
-    let mut cmd = Command::new(&python);
+    let mut cmd = Command::new(python);
     cmd.arg(&script)
         .arg(subcommand)
         .stdin(if stdin_json.is_some() {
@@ -474,6 +489,7 @@ async fn invoke_rt_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -649,20 +665,29 @@ pub async fn upstream_rt_status_handler(
             .into_response();
     }
 
+    let groups = state
+        .envs
+        .managed_groups(SUPPORTED_RT_ENGINES.iter().copied());
     if !query.refresh {
         let guard = status_cache().lock().await;
-        if let Some((ts, cached)) = guard.as_ref() {
-            if ts.elapsed() < STATUS_CACHE_TTL {
+        if let Some((ts, g, cached)) = guard.as_ref() {
+            if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
                 return (StatusCode::OK, Json(cached.clone())).into_response();
             }
         }
     }
 
-    match invoke_rt_worker("status", None, STATUS_TIMEOUT).await {
+    let default_python = resolve_python_executable();
+    let status =
+        match invoke_rt_worker((&default_python, None), "status", None, STATUS_TIMEOUT).await {
+            Ok(bytes) => Ok(overlay_managed_status(bytes, &groups).await),
+            Err(e) => Err(e),
+        };
+    match status {
         Ok(bytes) => match serde_json::from_slice::<UpstreamRtStatusResponse>(&bytes) {
             Ok(parsed) => {
                 let mut guard = status_cache().lock().await;
-                *guard = Some((Instant::now(), parsed.clone()));
+                *guard = Some((Instant::now(), groups, parsed.clone()));
                 (StatusCode::OK, Json(parsed)).into_response()
             }
             Err(e) => (
@@ -675,6 +700,52 @@ pub async fn upstream_rt_status_handler(
         },
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
+}
+
+/// Engines that run in an installed managed env (PyNeb in `cgm`) report that env; the summary
+/// fields follow. Returns the worker bytes unchanged when no env applies.
+async fn overlay_managed_status(bytes: Vec<u8>, groups: &[(&'static str, String)]) -> Vec<u8> {
+    if groups.is_empty() {
+        return bytes;
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return bytes;
+    };
+    for (g, py) in groups {
+        let probe = invoke_rt_worker((py, Some(g)), "status", None, STATUS_TIMEOUT)
+            .await
+            .map_err(|(_, e)| e)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        crate::envs::overlay_status_rows(
+            &mut val,
+            &probe,
+            g,
+            ("engines", "id", "available"),
+            crate::envs::group_for_toolkit,
+        );
+    }
+    let available: Vec<String> = val["engines"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|e| e["available"] == true)
+                .filter_map(|e| e["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    val["any_upstream_available"] = serde_json::json!(!available.is_empty());
+    // Same wording as the worker's `status`, so the message never names an engine the rows deny.
+    val["message"] = serde_json::json!(if available.is_empty() {
+        "No upstream RT/photoionization binaries or packages found in PATH/Python; \
+         native deck generation and analytical physics preview are ready."
+            .to_string()
+    } else {
+        format!(
+            "Detected upstream RT/photoionization backends: {}.",
+            available.join(", ")
+        )
+    });
+    serde_json::to_vec(&val).unwrap_or(bytes)
 }
 
 /// `POST /api/upstream-rt/generate-deck`
@@ -713,7 +784,16 @@ pub async fn upstream_rt_generate_deck_handler(
         }
     };
 
-    match invoke_rt_worker("generate-deck", Some(&payload), DECK_TIMEOUT).await {
+    // Writing a deck needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match invoke_rt_worker(
+        (&default_python, None),
+        "generate-deck",
+        Some(&payload),
+        DECK_TIMEOUT,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<GenerateDeckResponse>(&bytes) {
             Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
             Err(e) => (
@@ -816,9 +896,16 @@ pub async fn upstream_rt_run_handler(
         }
     };
 
-    match invoke_rt_worker("run", Some(&payload), RUN_TIMEOUT).await {
+    let (python, group) = state.envs.toolkit_python(
+        &req.engine.trim().to_ascii_lowercase(),
+        resolve_python_executable,
+    );
+    match invoke_rt_worker((&python, group), "run", Some(&payload), RUN_TIMEOUT).await {
         Ok(bytes) => match serde_json::from_slice::<RunRtResponse>(&bytes) {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Ok(mut resp) => {
+                resp.env_group = group.map(str::to_string);
+                (StatusCode::OK, Json(resp)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -837,6 +924,25 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_failed_env_probe_leaves_no_message_naming_the_engine() {
+        let base = serde_json::json!({
+            "engines": [{ "id": "pyneb", "available": true, "version": "1.1.32" }],
+            "any_upstream_available": true,
+            "message": "Detected upstream RT/photoionization backends: pyneb.",
+        });
+        let groups = [("cgm", "/nonexistent/halosight-test/python".to_string())];
+        let out = overlay_managed_status(serde_json::to_vec(&base).unwrap(), &groups).await;
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["engines"][0]["available"], false);
+        assert_eq!(v["any_upstream_available"], false);
+        assert!(
+            !v["message"].as_str().unwrap().contains("pyneb"),
+            "{}",
+            v["message"]
+        );
+    }
 
     #[test]
     fn validate_deck_params_accepts_valid_and_rejects_injection() {

@@ -226,6 +226,9 @@ pub struct UpstreamJobSnapshot {
     pub artifacts: Vec<String>,
     pub created_at_ms: u64,
     pub finished_at_ms: Option<u64>,
+    /// Managed env group the job ran in (`envs`); `None` means the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 struct UpstreamJobRecord {
@@ -244,6 +247,7 @@ struct UpstreamJobRecord {
     artifacts: Vec<String>,
     created_at_ms: u64,
     finished_at_ms: Option<u64>,
+    env_group: Option<String>,
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 }
@@ -268,6 +272,7 @@ impl UpstreamJobRecord {
             artifacts: self.artifacts.clone(),
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
+            env_group: self.env_group.clone(),
         }
     }
 }
@@ -1230,6 +1235,9 @@ pub(crate) async fn upstream_run_handler(
     let job_id = runner.next_job_id();
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(Notify::new());
+    let (python, group) = state
+        .envs
+        .toolkit_python(&module, resolve_python_executable);
 
     let record = UpstreamJobRecord {
         job_id: job_id.clone(),
@@ -1247,6 +1255,7 @@ pub(crate) async fn upstream_run_handler(
         artifacts: Vec::new(),
         created_at_ms: now_epoch_ms(),
         finished_at_ms: None,
+        env_group: group.map(str::to_string),
         cancel_requested: cancel_requested.clone(),
         cancel_notify: cancel_notify.clone(),
     };
@@ -1259,6 +1268,7 @@ pub(crate) async fn upstream_run_handler(
         execute_upstream_job(
             runner,
             spawn_job_id,
+            (python, group),
             script_path,
             module,
             method,
@@ -1345,6 +1355,7 @@ async fn kill_child_process_group(child: &mut tokio::process::Child) {
 async fn execute_upstream_job(
     runner: UpstreamRunnerState,
     job_id: String,
+    (python, group): (String, Option<&'static str>),
     script_path: PathBuf,
     module: String,
     method: String,
@@ -1398,7 +1409,6 @@ async fn execute_upstream_job(
 
     runner.mark_running(&job_id);
 
-    let python = resolve_python_executable();
     let mut cmd = Command::new(&python);
     cmd.arg(&script_path)
         .arg("--mode")
@@ -1418,6 +1428,7 @@ async fn execute_upstream_job(
         cmd.env("CGS_ALLOWED_ROOTS", joined_roots);
     }
     configure_sanitized_python_env(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.current_dir(&output_dir)
@@ -1738,7 +1749,9 @@ pub(crate) async fn upstream_inspect_handler(
         }
     };
 
-    let python = resolve_python_executable();
+    let (python, group) = state
+        .envs
+        .toolkit_python(&module, resolve_python_executable);
     let mut cmd = Command::new(&python);
     cmd.arg(&script_path)
         .arg("--mode")
@@ -1752,6 +1765,7 @@ pub(crate) async fn upstream_inspect_handler(
         cmd.arg("--max-symbols").arg(max_s.clamp(1, 500).to_string());
     }
     configure_sanitized_python_env(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.stdin(Stdio::null())
@@ -1833,7 +1847,12 @@ pub(crate) async fn upstream_inspect_handler(
             }
             if status.success() {
                 match serde_json::from_slice::<serde_json::Value>(&stdout_bytes) {
-                    Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                    Ok(mut val) => {
+                        if let Some(o) = val.as_object_mut() {
+                            o.insert("env_group".into(), serde_json::json!(group));
+                        }
+                        (StatusCode::OK, Json(val)).into_response()
+                    }
                     Err(e) => (
                         StatusCode::BAD_GATEWAY,
                         Json(serde_json::json!({
@@ -2649,6 +2668,7 @@ else:
             artifacts: Vec::new(),
             created_at_ms: 1,
             finished_at_ms: Some(2),
+            env_group: None,
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
         };
@@ -2744,6 +2764,7 @@ else:
                 artifacts: Vec::new(),
                 created_at_ms: now_epoch_ms(),
                 finished_at_ms: None,
+                env_group: None,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 cancel_notify: Arc::new(Notify::new()),
             };
@@ -2765,6 +2786,7 @@ else:
             artifacts: Vec::new(),
             created_at_ms: now_epoch_ms(),
             finished_at_ms: None,
+            env_group: None,
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
         };
