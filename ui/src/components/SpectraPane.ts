@@ -5140,7 +5140,10 @@ export class SpectraPane {
     let fitHtml = '';
     if (st.spectraControls.showFitComponents) {
       const fit = this.fitShown.get(spec.ionId);
-      const failed = this.fitFailed.get(fitCacheKey(this.fitInputFor(spec, st)));
+      // SALSA spectra are noiseless flux_lsf with no stated R or noise: nothing honest to fit against.
+      const failed = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null
+        ? 'SALSA spectra carry no noise or resolving power to fit against'
+        : this.fitFailed.get(fitCacheKey(this.fitInputFor(spec, st)));
       const body = fit
         ? fit.nComp === 0
           ? '<span>no significant absorption (one component lowers the BIC by less than 6)</span>'
@@ -6726,15 +6729,13 @@ export class SpectraPane {
   private ensureFits(st: StudioState): void {
     this.fitShown.clear();
     if (!st.spectraControls.showFitComponents) return;
-    const salsa = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null;
+    if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null) return;
     for (const spec of this.getVisibleSpectra()) {
       if (spec.noisy.length !== spec.velocity.length || spec.velocity.length < 5) continue;
       const inp = this.fitInputFor(spec, st);
       const key = fitCacheKey(inp);
       const hit = this.fitCache.get(key);
-      // SALSA spectra are noiseless flux_lsf with no stated R: nothing honest to fit against.
-      if (salsa) this.fitFailed.set(key, 'SALSA spectra carry no noise or resolving power to fit against');
-      else if (hit) this.fitShown.set(spec.ionId, hit);
+      if (hit) this.fitShown.set(spec.ionId, hit);
       else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) {
         this.fitPending.add(key);
         this.fitQueue.set(key, inp);
