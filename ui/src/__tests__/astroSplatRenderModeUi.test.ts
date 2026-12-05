@@ -113,6 +113,10 @@ class FakeElement {
     return this.attributes.get(name) ?? null;
   }
 
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
   removeAttribute(name: string): void {
     this.attributes.delete(name);
     if (name === 'title') this.title = '';
@@ -645,6 +649,49 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
 
       panel.dispose();
     } finally {
+      env.cleanup();
+    }
+  });
+
+  it('mirrors the viewer star layer from cgs:view3d-rules into the store without echoing it (render.scene.layers F5)', () => {
+    const env = installFakeBrowserEnv();
+    const prevLayers = { ...store.get().layers };
+    const prevMode = store.get().uiMode;
+    try {
+      store.setUiMode('research');
+      store.updateLayers({ stars: true, dust: true, dustLaw: 'skirt' });
+      const viewport = new Viewport3D();
+      const iframe = (viewport.el as unknown as FakeElement).querySelector('iframe')!;
+      env.dispatchWindowMessage({ type: 'cgs-unified3d-ready', loadId: 1 }, iframe.contentWindow);
+      const rulesMsg = (view: Record<string, unknown>) =>
+        env.dispatchWindowMessage({ type: 'cgs:view3d-rules', rules: {}, view }, iframe.contentWindow);
+      const layerPosts = () =>
+        env.postedMessages.filter((m) => m.type === 'cgs-toggle-layer' || m.type === 'cgs:set-star-render');
+
+      // Render Studio picked Calzetti and the drawer turned dust off: the store follows, the iframe hears nothing.
+      env.postedMessages.length = 0;
+      rulesMsg({ starsAvailable: true, starsOn: true, dustOn: false, dustLaw: 'calzetti' });
+      assert.equal(store.get().layers.dust, false);
+      assert.equal(store.get().layers.dustLaw, 'calzetti');
+      assert.deepEqual(layerPosts(), [], 'the back-sync must not be posted back to the iframe');
+
+      // The next user change is still sent.
+      store.updateLayers({ sightline: !store.get().layers.sightline });
+      assert.ok(layerPosts().some((m) => m.layer === 'sightline'), 'later layer changes still reach the iframe');
+
+      // Star-less object, loading object, Explorer: the user's stars choice survives.
+      env.postedMessages.length = 0;
+      rulesMsg({ starsAvailable: false, starsOn: false, dustOn: false, dustLaw: 'calzetti' });
+      rulesMsg({ starsAvailable: null, starsOn: false, dustOn: false, dustLaw: 'calzetti' });
+      assert.equal(store.get().layers.stars, true);
+      store.setUiMode('explorer');
+      rulesMsg({ starsAvailable: true, starsOn: false, dustOn: true, dustLaw: 'skirt' });
+      assert.equal(store.get().layers.stars, true);
+      assert.equal(store.get().layers.dustLaw, 'calzetti');
+      viewport.dispose();
+    } finally {
+      store.setUiMode(prevMode);
+      store.updateLayers(prevLayers);
       env.cleanup();
     }
   });

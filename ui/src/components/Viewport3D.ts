@@ -17,6 +17,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
   gateControl,
   publishView3dRules,
+  starLayerBackSync,
   type View3dRules,
   type View3dRulesMessage,
   type View3dView,
@@ -2457,7 +2458,16 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:view3d-rules') {
       if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
-        this.applyView3dRules({ rules: msg.rules as View3dRules, view: msg.view as View3dView });
+        const view = msg.view as View3dView;
+        // The viewer is the truth for the star layer (drawer, Render Studio): mirror it so the menu and saved
+        // sessions match, without echoing it back to the iframe.
+        const st = store.get();
+        const starPatch = starLayerBackSync(view, st.layers, st.uiMode);
+        if (starPatch) {
+          this.ignoreNextLayerSync = true;
+          store.updateLayers(starPatch);
+        }
+        this.applyView3dRules({ rules: msg.rules as View3dRules, view });
       }
     } else if (msg.type === 'cgs:splat-render-mode-state') {
       const nextEngine =
