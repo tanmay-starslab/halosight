@@ -6053,6 +6053,12 @@ export class SpectraPane {
     this.localSurveyMenuOpen = open;
     if (this.localSurveyMenuEl) {
       this.localSurveyMenuEl.hidden = !open;
+      if (open && this.localSurveyWrapEl) {
+        // Fixed, because .spectra-row-primary scrolls (overflow-x: auto) and clipped the absolute menu.
+        const r = this.localSurveyWrapEl.getBoundingClientRect();
+        this.localSurveyMenuEl.style.top = `${Math.round(r.bottom + 5)}px`;
+        this.localSurveyMenuEl.style.right = `${Math.round(window.innerWidth - r.right)}px`;
+      }
     }
     if (this.localSurveyCaretBtn) {
       this.localSurveyCaretBtn.setAttribute('aria-expanded', String(open));

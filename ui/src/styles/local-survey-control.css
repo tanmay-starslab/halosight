@@ -69,9 +69,8 @@
 }
 
 .local-survey-menu {
-  position: absolute;
-  top: calc(100% + 5px);
-  right: 0;
+  /* top/right are set from the button on open (SpectraPane.setLocalSurveyMenuOpen) */
+  position: fixed;
   z-index: var(--z-menu);
   min-width: 148px;
   padding: 4px;
