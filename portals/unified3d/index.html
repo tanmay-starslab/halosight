@@ -7686,7 +7686,7 @@ function attachTwoPointPicker(host) {
       clearTimeout(twoPointState.waiting?.timer);
       twoPointState.waiting = {
         id,
-        timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 150 s" }), 150_000),
+        timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 330 s" }), 330_000),
       };
       postToParent({ type: "cgs:custom-ray", id, p0_kpc, p1_kpc });
       // The picker words a queued job for the website's job server; say what happens here instead.

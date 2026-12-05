@@ -2418,8 +2418,10 @@ export class Viewport3D {
         for (const cb of this.customRayListeners) {
           try {
             cb(v.ray);
-          } catch {
-            // isolate custom-ray listeners
+          } catch (err) {
+            // never leave the picker waiting on a listener that threw
+            console.error('custom ray failed', err);
+            this.postCustomRayResult(v.ray.id, false, err instanceof Error ? err.message : String(err));
           }
         }
       }

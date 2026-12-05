@@ -6185,7 +6185,7 @@ export class SpectraPane {
     this.activeHosted = this.buildLocalSurveyHostedMeta(entry, entries.length - 1);
     this.pendingCustomRay?.resolve({ ok: false, message: 'superseded by a newer ray' });
     const done = new Promise<{ ok: boolean; message: string }>((resolve) => {
-      const timer = setTimeout(() => finish({ ok: false, message: 'the cast timed out after 120 s' }), 120_000);
+      const timer = setTimeout(() => finish({ ok: false, message: 'the cast timed out after 300 s' }), 300_000);
       const finish = (r: { ok: boolean; message: string }) => {
         clearTimeout(timer);
         if (this.pendingCustomRay?.id === ray.id) this.pendingCustomRay = null;
@@ -6193,10 +6193,15 @@ export class SpectraPane {
       };
       this.pendingCustomRay = { id: ray.id, objectId: obj.id, resolve: finish };
     });
-    onEntries?.(entries, ray.id);
-    this.syncLocalSurveyUi(store.get());
-    this.selectHostedSightline({ sid: ray.id }, { dispatchEvent: true });
-    this.scheduleCast();
+    try {
+      onEntries?.(entries, ray.id);
+      this.syncLocalSurveyUi(store.get());
+      this.selectHostedSightline({ sid: ray.id }, { dispatchEvent: true });
+      this.scheduleCast();
+    } catch (err) {
+      console.error('custom ray selection failed', err);
+      this.pendingCustomRay?.resolve({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    }
     return done;
   }
 
