@@ -220,6 +220,9 @@
       white-space: nowrap;
       transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
+    .spectra-layer-check[data-toggle='fit'] {
+      grid-column: span 2;
+    }
     .spectra-layer-check:hover {
       border-color: var(--border-strong);
       color: var(--text-primary);

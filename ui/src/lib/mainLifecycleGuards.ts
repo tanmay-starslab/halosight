@@ -11,6 +11,7 @@ import type {
   TransferState,
 } from '../types';
 import type { WorkspaceId } from '../state/workspaceRouter';
+import { DUST_OPACITY_RANGE, STAR_MU0_RANGE } from './layerSync';
 
 export const VALID_FIELD_IDS: ReadonlySet<string> = new Set<FieldId>([
   'nH',
@@ -267,13 +268,13 @@ export function sanitizeLayersImport(raw: unknown): Partial<LayerState> {
   if (typeof obj.stars === 'boolean') out.stars = obj.stars;
   const starMix = clampFinite(obj.starMix, 0, 1);
   if (starMix !== null) out.starMix = starMix;
-  const starMu0 = clampFinite(obj.starMu0, 17, 26);
+  const starMu0 = clampFinite(obj.starMu0, ...STAR_MU0_RANGE);
   if (starMu0 !== null) out.starMu0 = starMu0;
   if (typeof obj.dust === 'boolean') out.dust = obj.dust;
   if (typeof obj.dustLaw === 'string' && VALID_DUST_LAWS.has(obj.dustLaw)) {
     out.dustLaw = obj.dustLaw as DustLawId;
   }
-  const dustOpacity = clampFinite(obj.dustOpacity, 0, 1.5);
+  const dustOpacity = clampFinite(obj.dustOpacity, ...DUST_OPACITY_RANGE);
   if (dustOpacity !== null) out.dustOpacity = dustOpacity;
   if (typeof obj.virialShell === 'boolean') out.virialShell = obj.virialShell;
   if (typeof obj.sightline === 'boolean') out.sightline = obj.sightline;

@@ -131,7 +131,7 @@ test('HaloSight store defaults and Viewport3D bridge match CGM Atlas stellar par
   assert.match(vpSrc, /type:\s*'cgs:set-star-render'/, 'Viewport3D must emit cgs:set-star-render postMessage');
   assert.match(
     vpSrc,
-    /changed\.has\('layers'\)[\s\S]{0,400}this\.setStarRender\(\{/,
+    /changed\.has\('layers'\)[\s\S]{0,800}this\.setStarRender\(plan\.starRender\)/,
     'Layer updates must route star render settings through setStarRender() so they queue before iframe readiness',
   );
   assert.match(

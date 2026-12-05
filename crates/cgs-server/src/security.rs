@@ -771,6 +771,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_deblend.status(), StatusCode::BAD_REQUEST);
+        // ... and > MAX_VOIGT_FIT_TRANSITIONS velocity-space transitions
+        let (vel, flux, err) = (vec![0.0; 8], vec![1.0; 8], vec![0.1; 8]);
+        let tr = serde_json::json!({"vel_kms": vel, "flux": flux, "flux_err": err,
+            "lambda_rest_a": 1031.9261, "f_osc": 0.1325});
+        let too_many_tr = vec![tr; cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS + 1];
+        let resp_deblend_tr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/auto-deblend")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"line_ids": [], "transitions": too_many_tr}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_deblend_tr.status(), StatusCode::BAD_REQUEST);
 
         // 5. /api/simulation/inspect and /api/simulation/open: reject traversal, leading '-', and outside roots
         for bad_path in ["../etc/passwd", "-inspect.hdf5", "/etc/hosts"] {

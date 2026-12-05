@@ -339,14 +339,21 @@ impl LabsState {
             .or_else(locate_toolkits_dir)
     }
 
-    /// Interpreter for a lab. shortcut: one interpreter for every lab; the managed per-group
-    /// envs (`toolkits/envs/<env>`) replace this once the install lane lands.
-    fn python_for(&self, _m: &LabManifest) -> String {
-        self.python_override
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_else(resolve_python_executable)
+    /// Interpreter for a lab and the managed env group it lives in: the test override, else the
+    /// installed managed env named by the manifest's `env`, else the default chain (group `None`).
+    fn python_for(
+        &self,
+        envs: &crate::envs::EnvsManager,
+        m: &LabManifest,
+    ) -> (String, Option<String>) {
+        if let Some(py) = self.python_override.lock().ok().and_then(|g| g.clone()) {
+            return (py, None);
+        }
+        m.env
+            .as_deref()
+            .and_then(|g| Some((envs.managed_python_for_group(g)?, g)))
+            .map(|(p, g)| (p.to_string_lossy().into_owned(), Some(g.to_string())))
+            .unwrap_or_else(|| (resolve_python_executable(), None))
     }
 
     fn is_active(&self, id: &str) -> bool {
@@ -418,7 +425,10 @@ fn has_allowed_ext(name: &str, slot: &LabInput) -> bool {
 // ---------------------------------------------------------------- engine probe
 
 /// Version of the upstream distribution in the lab interpreter, without importing it.
-async fn probe_upstream(python: &str, m: &LabManifest) -> Value {
+/// `env_group` is the managed env it was probed in (`None`: the default interpreter), and
+/// `env` the group the manifest asks for, so the UI can offer that install.
+async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabManifest) -> Value {
+    let python = python.as_str();
     let mut cmd = Command::new(python);
     cmd.arg("-I")
         .arg("-c")
@@ -438,6 +448,8 @@ async fn probe_upstream(python: &str, m: &LabManifest) -> Value {
         "available": !version.is_empty(),
         "version": (!version.is_empty()).then_some(version),
         "python": security::sanitized_path_label(Path::new(python)),
+        "env_group": env_group,
+        "env": m.env,
     })
 }
 
@@ -451,7 +463,7 @@ pub(crate) async fn labs_list_handler(State(state): State<AppState>) -> Response
     for m in list_manifests(&dir) {
         match m {
             Ok(m) => {
-                let engine = probe_upstream(&state.labs.python_for(&m), &m).await;
+                let engine = probe_upstream(state.labs.python_for(&state.envs, &m), &m).await;
                 labs.push(
                     json!({ "id": m.id, "name": m.name, "summary": m.summary, "engine": engine }),
                 );
@@ -474,7 +486,7 @@ pub(crate) async fn lab_get_handler(
         Ok(m) => m,
         Err(e) => return err(StatusCode::NOT_FOUND, e),
     };
-    let engine = probe_upstream(&state.labs.python_for(&m), &m).await;
+    let engine = probe_upstream(state.labs.python_for(&state.envs, &m), &m).await;
     Json(json!({ "manifest": m, "engine": engine })).into_response()
 }
 
@@ -814,10 +826,11 @@ pub(crate) async fn lab_run_handler(
         "inputs": inputs, "options": options,
     });
     let _ = std::fs::write(job_dir.join("request.json"), request.to_string());
+    let (python, env_group) = state.labs.python_for(&state.envs, &m);
     let record = json!({
         "job_id": job_id, "toolkit": m.id, "action": action.id, "status": "queued",
         "session_id": req.session_id, "options": options, "timeout_s": timeout_s,
-        "created_ms": now_ms(), "target": "local",
+        "created_ms": now_ms(), "target": "local", "env_group": env_group,
     });
     write_state(&job_dir, &record);
 
@@ -826,7 +839,6 @@ pub(crate) async fn lab_run_handler(
     if let Ok(mut g) = state.labs.active.lock() {
         g.insert(job_id.clone(), (cancel.clone(), notify.clone()));
     }
-    let python = state.labs.python_for(&m);
     let runtime = toolkits.join("_runtime").join("halosight_lab_run.py");
     let st = state.clone();
     let id = job_id.clone();

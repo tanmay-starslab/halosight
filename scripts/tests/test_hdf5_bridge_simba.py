@@ -236,8 +236,9 @@ def test_simba_gizmo_default_units_are_notes_not_warnings(br, tmp_path: Path) ->
     hdf5_fixture.write_fixture(str(simba), "simba")
     hdf5_fixture.write_fixture(str(fire), "fire")
     *_, stats = br.load_parttype0_multifile(str(simba))
-    assert stats["unit_warnings"] == []
-    notes = "\n".join(stats["unit_notes"])
+    # The fixture has no Velocities on purpose (identity disk frame); that is the only warning left.
+    assert stats["unit_warnings"] == ["Gas Velocities not found; velocities set to 0 km/s"]
+    notes ="\n".join(stats["unit_notes"])
     for key in ("UnitLength_in_cm", "UnitMass_in_g", "UnitVelocity_in_cm_per_s", "ComovingIntegrationOn"):
         assert key in notes
     # Other codes keep the same fallbacks as warnings.
