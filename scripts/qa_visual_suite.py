@@ -8560,7 +8560,6 @@ def run_suite(args: argparse.Namespace) -> int:
                             dialog.locator("[data-slot='path-input']").fill(str(modal_inspect_target))
                             dialog.locator("[data-action='inspect-path']").click(timeout=10000)
 
-                            inspect_card = dialog.locator("[data-sim-inspect-card]").first
                             page.wait_for_function(
                                 """() => {
                                     const card = document.querySelector("[data-sim-inspect-card]");

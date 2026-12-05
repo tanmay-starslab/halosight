@@ -85,7 +85,7 @@ def test_trident_bridge_extract_lightray_h5(tmp_path: Path) -> None:
         dens.attrs["units"] = "g/cm**3"
         temp = g.create_dataset("temperature", data=np.full(n, 3.0e5))
         temp.attrs["units"] = "K"
-        met = g.create_dataset("metallicity", data=np.full(n, 0.00635))  # 0.5 Zsun
+        g.create_dataset("metallicity", data=np.full(n, 0.00635))  # 0.5 Zsun
         vel = g.create_dataset("velocity_los", data=np.linspace(-120e5, 120e5, n))
         vel.attrs["units"] = "cm/s"
         g.create_dataset("O_p5_number_density", data=np.full(n, 1.5e-8))

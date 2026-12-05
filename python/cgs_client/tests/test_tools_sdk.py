@@ -432,7 +432,7 @@ def test_stringified_annotation_fallback_with_unresolvable_return() -> None:
     # Unresolvable return annotation forces get_type_hints() to fail;
     # per-parameter resolution must still resolve x: int and label: Optional[str].
     @halosight_tool(registry=reg)
-    def partial_hints(x: int, label: Optional[str] = None) -> "NonExistentReturnType":  # type: ignore[name-defined]
+    def partial_hints(x: int, label: Optional[str] = None) -> "NonExistentReturnType":  # type: ignore[name-defined]  # noqa: F821
         return {"x": x, "label": label}
 
     spec = reg.get("partial_hints")
