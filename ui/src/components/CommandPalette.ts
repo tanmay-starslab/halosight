@@ -2110,8 +2110,8 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Native Voronoi Super-Res',
-      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
-      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      'Switch 3D stage between Native Voronoi raytracer and Nested LOD volume',
+      'voronoi superres super resolution raytrace clipmap nested lod slice salsa rust 3d render mode',
       27,
       () => this.extraActions.onToggleVoronoiSuperres?.(),
     );

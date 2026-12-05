@@ -4676,7 +4676,7 @@ function bootstrap(): void {
     viewport.setRenderMode(next);
     uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
     showToast(
-      next === 'voronoi' ? 'Exact Voronoi Inspector' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Exact Voronoi Inspector' : 'Nested LOD volume',
       next === 'voronoi' ? 'Rust SALSA Voronoi bisector projection' : 'WebGL2 multi-level volume',
     );
   };

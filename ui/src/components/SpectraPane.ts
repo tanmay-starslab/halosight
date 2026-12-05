@@ -1612,6 +1612,11 @@ export class SpectraPane {
     }
   }
 
+  /** True when `sid` is in the hosted catalog that selectHostedSightline resolves ids against. */
+  hasHostedSightline(sid: string): boolean {
+    return this.activeHosted?.entryIds.includes(sid) ?? false;
+  }
+
   getActiveAnalysisCatalogEntries(): HostedSightlineEntry[] {
     if (this.analysisView) {
       return this.analysisView.getActiveCatalogEntries();
