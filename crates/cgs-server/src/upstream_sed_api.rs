@@ -541,7 +541,13 @@ async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
     val["upstream_engines_available"] = rows
         .iter()
         .filter(installed)
-        .filter(|p| p["category"] != "sampler")
+        .filter(|p| {
+            // the worker's own rule (`handle_status`)
+            matches!(
+                p["category"].as_str(),
+                Some("jwst_spectroscopy" | "sed_modeling" | "spectroscopy" | "cosmology_lensing")
+            )
+        })
         .map(|p| p["name"].clone())
         .collect();
 }

@@ -650,7 +650,13 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
+/// Env group a catalog row is probed in. The samplers stay on the server's interpreter: SED
+/// workbench runs use them from there (or from their engine's env), so their row and its pip
+/// install keep describing that interpreter.
 fn package_group(p: &BackendPackageStatus) -> Option<&'static str> {
+    if matches!(p.id.as_str(), "emcee" | "dynesty") {
+        return None;
+    }
     crate::envs::group_for_toolkit(&p.import_name)
 }
 
@@ -1083,6 +1089,33 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn group_probe_replaces_only_the_rows_that_run_in_that_env() {
+        let mut rows = fallback_status("python3", "x".into()).packages;
+        for r in rows.iter_mut() {
+            r.installed = true; // the server's interpreter has everything
+        }
+        let mut probed = fallback_status("python3", "x".into()).packages;
+        let lt = probed.iter_mut().find(|p| p.id == "linetools").unwrap();
+        lt.installed = true;
+        lt.version = Some("0.3.2".into());
+        apply_group_probe(&mut rows, "cgm", &Ok(probed));
+        let row = |rows: &[BackendPackageStatus], id: &str| {
+            rows.iter().find(|p| p.id == id).unwrap().clone()
+        };
+        let r = |id: &str| row(&rows, id);
+        assert!(r("linetools").installed);
+        assert_eq!(r("linetools").env_group.as_deref(), Some("cgm"));
+        assert!(!r("trident").installed, "absent from the cgm probe");
+        assert_eq!(r("trident").env_group.as_deref(), Some("cgm"));
+        for id in ["emcee", "dynesty", "agama", "galpy"] {
+            assert!(r(id).installed, "{id} keeps the server interpreter's answer");
+            assert_eq!(r(id).env_group, None, "{id}");
+        }
+        apply_group_probe(&mut rows, "dyn", &Err("crashed".into()));
+        assert!(!row(&rows, "galpy").installed, "a failed group probe reads not installed");
+    }
 
     #[test]
     fn mode_parsing_and_effective_mode_rules() {
