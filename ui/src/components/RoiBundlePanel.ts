@@ -1268,6 +1268,11 @@ export class RoiBundlePanel {
   }
 
   private renderAll(): void {
+    const exportBtn = this.el.querySelector<HTMLButtonElement>('[data-action="export-roi-csv"]');
+    if (exportBtn) {
+      exportBtn.disabled =
+        (this.activeTab === '3d-cells' && !this.hist3D) || (this.activeTab === 'bundle' && !this.bundleData);
+    }
     this.updateDimsBadge();
     this.syncTabButtons();
     this.renderSubControls();
