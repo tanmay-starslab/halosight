@@ -198,7 +198,9 @@ impl AdaptiveClipmapBrick {
             }
             let val_lin =
                 crate::volume::evaluate_cell_linear_snapshot(field, snapshot, cid, z_red);
-            if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
+            // A zero density (no star formation, no H2) still carries volume weight, so it
+            // dilutes its neighbours instead of letting them fill its space.
+            if !val_lin.is_finite() || (is_extensive && val_lin < 0.0) {
                 return;
             }
 
@@ -1036,7 +1038,7 @@ mod tests {
                 }
                 let val_lin =
                     crate::volume::evaluate_cell_linear_snapshot(field, &snap, cid, z_red);
-                if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
+                if !val_lin.is_finite() || (is_extensive && val_lin < 0.0) {
                     continue;
                 }
                 let (num, den) = if is_extensive {
@@ -1550,6 +1552,28 @@ mod tests {
         assert!((mixed / fine - 1.0).abs() < 0.01, "fine-grid mean {fine:.4e}, mixed {mixed:.4e}");
         let rel = mixed / 1.5e-3 - 1.0;
         assert!(rel.abs() < 0.05, "mean n_H {mixed:.4e}, rel error {rel:.3e}");
+    }
+
+    #[test]
+    fn zero_valued_cells_dilute_densities_instead_of_vanishing() {
+        // Checkerboard of star-forming (SFR 1e-3 Msun/yr) and non-star-forming cells of equal
+        // volume: the zero cells must enter the normalisation, so the volume mean is half the
+        // star-forming density. Dropping them made every voxel read the full density.
+        let s = 5.0;
+        let k = 12;
+        let mut snap = lattice_snapshot(k, s, [-27.5; 3], |_| s * s * s, |_| 1e-3);
+        snap.sfr_msun_yr = (0..snap.len())
+            .map(|c| if (c % k + (c / k) % k + c / (k * k)) % 2 == 0 { 1e-3 } else { 0.0 })
+            .collect();
+        let rho_sf = crate::volume::evaluate_cell_linear_snapshot(VolumeField::Sfr, &snap, 0, 0.0);
+        assert!((rho_sf / (1e-3 / (s * s * s)) - 1.0).abs() < 1e-3, "rho_sf {rho_sf}");
+        assert_eq!(crate::volume::evaluate_cell_linear_snapshot(VolumeField::Sfr, &snap, 1, 0.0), 0.0);
+        let brick = AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 10.0, 32, VolumeField::Sfr, None);
+        assert_eq!(brick.non_empty_voxels, 32 * 32 * 32);
+        let mean = brick.values.iter().map(|&v| 10f64.powf(v as f64)).sum::<f64>()
+            / brick.values.len() as f64;
+        let ratio = mean / rho_sf;
+        assert!((ratio - 0.5).abs() < 0.05, "volume mean / rho_sf = {ratio}");
     }
 
     /// Lattice medium (2 kpc spacing, n_H = 1e-3) plus one cell of n_H = 1e-2 whose `hsml`
