@@ -6390,7 +6390,7 @@ use std::io::Read;
         assert_eq!(json["request"]["redshift"].as_f64(), Some(6.2));
         assert_eq!(json["request"]["log10_mass_formed"].as_f64(), Some(9.25));
         assert_eq!(json["request"]["sfh_kind"], "delayed_tau");
-        assert_eq!(json["engine"], "native_preview");
+        assert_eq!(json["engine_used"], "builtin_rust");
 
         // Supplied keys override the preset.
         let (_, json) = post(serde_json::json!({ "preset_id": "jwst_highz_z6", "av_mag": 0.5 })).await;

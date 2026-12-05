@@ -99,7 +99,6 @@ interface BagpipesRunResult {
   python_script: string;
   bibtex: string;
   request?: { preset_id: string };
-  engine?: string;
   posterior_method?: string;
   clamped?: string[];
   mock_spectrum_txt?: string;

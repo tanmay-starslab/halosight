@@ -1,6 +1,6 @@
 //! Bagpipes Spectro-Photometric Galaxy Studio (Carnall et al. 2018, 2019).
 //!
-//! Run uses a built-in preview model (`engine = "native_preview"`), not upstream Bagpipes:
+//! Run uses a built-in preview model (`engine_used = "builtin_rust"`), not upstream Bagpipes:
 //! - Analytic SSPs (two blackbodies with age/metallicity scalings and Gaussian absorption dips,
 //!   not the BC03 grids Bagpipes uses), double-power-law (`dblplaw`, Carnall+18 Eq. 10) and
 //!   delayed-tau (`delayed`) star formation histories, hand-set nebular line ratios scaled with
@@ -506,10 +506,6 @@ pub struct BagpipesRunResult {
     pub posterior: Vec<BagpipesPosteriorParam>,
     pub python_script: String,
     pub bibtex: String,
-    /// Engine that produced this result. Always `native_preview`: the built-in Rust preview
-    /// model (analytic SSPs), not upstream Bagpipes; run `python_script` for a Bagpipes fit.
-    #[serde(default)]
-    pub engine: String,
     /// How `posterior` was computed.
     #[serde(default)]
     pub posterior_method: String,
@@ -1633,7 +1629,6 @@ fn forward_bagpipes(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         posterior: Vec::new(),
         python_script,
         bibtex,
-        engine: "native_preview".to_string(),
         posterior_method: String::new(),
         clamped: Vec::new(),
         mock_spectrum_txt: String::new(),
@@ -1791,19 +1786,19 @@ const LAPLACE_DRAWS: usize = 160;
 /// native preview model's free parameters given the mock spectrum and photometry:
 /// - Jacobian J of all model fluxes by central finite differences (one-sided at a bound),
 ///   Fisher matrix F = J^T W J with W = diag(1/sigma^2) from the mock errors.
-/// - Mean: one Gauss-Newton step from the input values on the drawn noise,
-///   x_hat = x0 + F^-1 J^T W (d - m(x0)); covariance F^-1.
+/// - Mode: Levenberg-Marquardt (Press et al. 2007, Numerical Recipes 3rd ed., Sec. 15.5.2) from
+///   the input values on the drawn noise, steps clipped to the prior box and accepted only when the
+///   full model's chi^2 drops. Covariance F^-1 at the mode.
 /// - Uniform priors of `run_bagpipes.py`: the Gaussian is truncated to the prior box by rejection,
 ///   and a parameter that moves chi^2 by less than 1 across its whole prior range is reported as
 ///   unconstrained and drawn from its uniform prior.
 /// - Derived rows (stellar mass, mass-weighted age, quenching timescale) push each accepted draw
-///   through the forward model. chi^2 is evaluated at x_hat (linearised).
+///   through the forward model. chi^2 is the full model's at the mode.
 fn laplace_posterior(res: &mut BagpipesRunResult) {
     let req = res.request.clone();
     let t_obs = res.summary.cosmic_age_gyr;
     let params = laplace_fit_params(&req, t_obs);
     let n_par = params.len();
-    let m0 = model_fluxes(res);
     let data: Vec<f64> = res
         .spectrum
         .iter()
@@ -1817,89 +1812,139 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         .chain(res.photometry.iter().map(|p| p.flux_err_ujy))
         .map(|s| 1.0 / (s * s))
         .collect();
-    let n_obs = m0.len();
-    let x0: Vec<f64> = params.iter().map(|p| p.get(&req)).collect();
-
-    // Jacobian columns d m / d x_i.
-    let mut jac = vec![vec![0.0; n_obs]; n_par];
-    for (i, p) in params.iter().enumerate() {
-        let h = 1e-3 * (p.hi - p.lo);
-        let (xa, xb) = if x0[i] + h > p.hi {
-            (x0[i] - h, x0[i])
-        } else if x0[i] - h < p.lo {
-            (x0[i], x0[i] + h)
-        } else {
-            (x0[i] - h, x0[i] + h)
-        };
-        let eval = |x: f64| -> Vec<f64> {
-            if x == x0[i] {
-                return m0.clone();
-            }
-            let mut r = req.clone();
-            p.set(&mut r, x);
-            model_fluxes(&forward_bagpipes(&r))
-        };
-        let (ma, mb) = (eval(xa), eval(xb));
-        for k in 0..n_obs {
-            jac[i][k] = (mb[k] - ma[k]) / (xb - xa);
+    let n_obs = data.len();
+    let with_x = |x: &[f64]| -> BagpipesRunRequest {
+        let mut r = req.clone();
+        for (p, &xi) in params.iter().zip(x) {
+            p.set(&mut r, xi);
         }
-    }
-    let fisher = |a: usize, b: usize| -> f64 {
-        (0..n_obs).map(|k| jac[a][k] * inv_var[k] * jac[b][k]).sum()
+        r
     };
+    let chi2_of = |m: &[f64]| -> f64 { (0..n_obs).map(|k| (data[k] - m[k]).powi(2) * inv_var[k]).sum() };
+    // Jacobian columns d m / d x_i at x (model m already evaluated there).
+    let jacobian = |x: &[f64], m: &[f64]| -> Vec<Vec<f64>> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let h = 1e-3 * (p.hi - p.lo);
+                let (xa, xb) = if x[i] + h > p.hi {
+                    (x[i] - h, x[i])
+                } else if x[i] - h < p.lo {
+                    (x[i], x[i] + h)
+                } else {
+                    (x[i] - h, x[i] + h)
+                };
+                let eval = |xv: f64| -> Vec<f64> {
+                    if xv == x[i] {
+                        return m.to_vec();
+                    }
+                    let mut xs = x.to_vec();
+                    xs[i] = xv;
+                    model_fluxes(&forward_bagpipes(&with_x(&xs)))
+                };
+                let (ma, mb) = (eval(xa), eval(xb));
+                (0..n_obs).map(|k| (mb[k] - ma[k]) / (xb - xa)).collect()
+            })
+            .collect()
+    };
+    let fisher_of = |jac: &[Vec<f64>], idx: &[usize]| -> Vec<f64> {
+        let n = idx.len();
+        (0..n * n)
+            .map(|ab| (0..n_obs).map(|k| jac[idx[ab / n]][k] * inv_var[k] * jac[idx[ab % n]][k]).sum())
+            .collect()
+    };
+
+    let x0: Vec<f64> = params.iter().map(|p| p.get(&req).clamp(p.lo, p.hi)).collect();
+    let m0 = model_fluxes(&forward_bagpipes(&with_x(&x0)));
+    let jac0 = jacobian(&x0, &m0);
 
     // Constrained subset: chi^2 changes by >= 1 across the prior range, and F is positive definite.
     let mut active: Vec<usize> = (0..n_par)
-        .filter(|&i| fisher(i, i).sqrt() * (params[i].hi - params[i].lo) >= 1.0)
+        .filter(|&i| {
+            let fii: f64 = (0..n_obs).map(|k| jac0[i][k] * jac0[i][k] * inv_var[k]).sum();
+            fii.sqrt() * (params[i].hi - params[i].lo) >= 1.0
+        })
         .collect();
-    let (chol, f_act) = loop {
+    while !active.is_empty() {
         let n = active.len();
-        let f_act: Vec<f64> = (0..n * n).map(|ab| fisher(active[ab / n], active[ab % n])).collect();
-        if n == 0 {
-            break (Vec::new(), f_act);
-        }
-        if let Some(l) = cholesky_lower(&f_act, n) {
-            break (l, f_act);
+        let f = fisher_of(&jac0, &active);
+        if cholesky_lower(&f, n).is_some() {
+            break;
         }
         // Degenerate direction: drop the least informative parameter and retry.
         let worst = (0..n)
             .min_by(|&a, &b| {
-                let wa = f_act[a * n + a] * (params[active[a]].hi - params[active[a]].lo).powi(2);
-                let wb = f_act[b * n + b] * (params[active[b]].hi - params[active[b]].lo).powi(2);
+                let wa = f[a * n + a] * (params[active[a]].hi - params[active[a]].lo).powi(2);
+                let wb = f[b * n + b] * (params[active[b]].hi - params[active[b]].lo).powi(2);
                 wa.total_cmp(&wb)
             })
             .unwrap_or(0);
         active.remove(worst);
-    };
-    let n_act = active.len();
-    let _ = f_act;
-
-    // Gauss-Newton step on the drawn noise.
-    let resid: Vec<f64> = (0..n_obs).map(|k| data[k] - m0[k]).collect();
-    let grad: Vec<f64> = active
-        .iter()
-        .map(|&i| (0..n_obs).map(|k| jac[i][k] * inv_var[k] * resid[k]).sum())
-        .collect();
-    let step = if n_act > 0 {
-        triangular_solve(&chol, n_act, &triangular_solve(&chol, n_act, &grad, false), true)
-    } else {
-        Vec::new()
-    };
-    let mut x_hat = x0.clone();
-    for (a, &i) in active.iter().enumerate() {
-        x_hat[i] = x0[i] + step[a];
     }
+    let n_act = active.len();
 
-    // chi^2 at x_hat (linearised model m0 + J dx).
+    // Levenberg-Marquardt over the active parameters.
+    let (mut x, mut m, mut jac) = (x0.clone(), m0, jac0);
+    let mut chi2 = chi2_of(&m);
+    let mut lambda = 1e-3;
+    if n_act > 0 {
+        for _ in 0..30 {
+            let f = fisher_of(&jac, &active);
+            let grad: Vec<f64> = active
+                .iter()
+                .map(|&i| (0..n_obs).map(|k| jac[i][k] * inv_var[k] * (data[k] - m[k])).sum())
+                .collect();
+            let mut accepted = false;
+            while lambda < 1e8 {
+                let mut a = f.clone();
+                for d in 0..n_act {
+                    a[d * n_act + d] *= 1.0 + lambda;
+                }
+                let Some(l) = cholesky_lower(&a, n_act) else {
+                    lambda *= 10.0;
+                    continue;
+                };
+                let dx = triangular_solve(&l, n_act, &triangular_solve(&l, n_act, &grad, false), true);
+                let mut x_try = x.clone();
+                for (d, &i) in active.iter().enumerate() {
+                    x_try[i] = (x[i] + dx[d]).clamp(params[i].lo, params[i].hi);
+                }
+                let m_try = model_fluxes(&forward_bagpipes(&with_x(&x_try)));
+                let chi2_try = chi2_of(&m_try);
+                if chi2_try < chi2 {
+                    let gain = chi2 - chi2_try;
+                    x = x_try;
+                    m = m_try;
+                    chi2 = chi2_try;
+                    lambda = (lambda * 0.1).max(1e-7);
+                    accepted = gain > 1e-3;
+                    break;
+                }
+                lambda *= 10.0;
+            }
+            if !accepted {
+                break;
+            }
+            jac = jacobian(&x, &m);
+        }
+    }
+    let x_hat = x;
+
+    // Covariance F^-1 at the mode (fall back to the start-point Fisher if F lost definiteness).
+    let chol = cholesky_lower(&fisher_of(&jac, &active), n_act).unwrap_or_else(|| {
+        let j0 = jacobian(&x0, &model_fluxes(&forward_bagpipes(&with_x(&x0))));
+        cholesky_lower(&fisher_of(&j0, &active), n_act).unwrap_or_default()
+    });
+
     let n_spec = res.spectrum.len();
     let (mut chi2_spec, mut chi2_phot) = (0.0, 0.0);
     for k in 0..n_obs {
-        let dm: f64 = active.iter().enumerate().map(|(a, &i)| jac[i][k] * step[a]).sum();
-        let r = resid[k] - dm;
+        let r2 = (data[k] - m[k]).powi(2) * inv_var[k];
         if k < n_spec {
-            chi2_spec += r * r * inv_var[k];
+            chi2_spec += r2;
         } else {
-            chi2_phot += r * r * inv_var[k];
+            chi2_phot += r2;
         }
     }
     res.summary.chi2_spec = chi2_spec;
@@ -1932,8 +1977,8 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         }
         draws.push(r);
     }
-    // shortcut: if every Gaussian draw falls outside the prior box (x_hat far outside it), report
-    // the clamped Gauss-Newton point alone; a truncated-normal sampler would be the upgrade.
+    // shortcut: if every Gaussian draw falls outside the prior box (mode on an edge with a wide
+    // covariance), report the mode alone; a truncated-normal sampler would be the upgrade.
     if draws.is_empty() {
         let mut r = req.clone();
         for (p, &xi) in params.iter().zip(&x_hat) {
@@ -2650,7 +2695,22 @@ mod tests {
         let (w_lo, w_hi) = (width(5.0), width(100.0));
         assert!(w_lo / w_hi > 8.0, "A_V width should scale ~1/SNR: {w_lo} at S/N 5 vs {w_hi} at 100");
         assert!(ra.posterior_method.contains("Laplace"));
-        assert_eq!(ra.engine, "native_preview");
+
+        // The mode fits the drawn data at least as well as the input parameters, for every preset,
+        // and chi^2_nu stays near 1.
+        for id in ["quiescent_z1", "star_forming_z2", "post_starburst_z07", "jwst_highz_z6"] {
+            let q = BagpipesRunRequest::preset(id);
+            let (fit, truth) = (run_bagpipes_studio(&q), forward_bagpipes(&q));
+            let chi2_truth: f64 = truth
+                .spectrum
+                .iter()
+                .map(|p| ((p.flux_obs_ujy - p.flux_model_ujy) / p.flux_err_ujy).powi(2))
+                .chain(truth.photometry.iter().map(|p| ((p.flux_obs_ujy - p.flux_model_ujy) / p.flux_err_ujy).powi(2)))
+                .sum();
+            let chi2_hat = fit.summary.chi2_spec + fit.summary.chi2_phot;
+            assert!(chi2_hat <= chi2_truth, "{id}: chi2 at mode {chi2_hat} > chi2 at input {chi2_truth}");
+            assert!(fit.summary.chi2_reduced > 0.7 && fit.summary.chi2_reduced < 1.3, "{id}: {}", fit.summary.chi2_reduced);
+        }
     }
 
     #[test]
