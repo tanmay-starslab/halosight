@@ -81,6 +81,7 @@ function injectLabStyles(): void {
     @media (prefers-reduced-motion: reduce) { .lab-progress[data-indeterminate="1"] > div { animation: none; width: 100%; opacity: 0.5; } }
     .lab-log { max-height: 160px; overflow: auto; margin: 0; padding: 8px; border-radius: 6px; background: var(--bg-panel, #0b1220); font-family: var(--font-mono, monospace); font-size: 11px; white-space: pre-wrap; }
     .lab-error { color: #f87171; }
+    [data-theme='light'] .lab-error, [data-theme='light'] .lab-field .lab-err { color: #b91c1c; }
     .lab-error .lab-btn { margin-left: 8px; }
     .lab-pre { max-height: 140px; overflow: auto; margin: 4px 0 0; padding: 6px; border-radius: 6px; background: var(--bg-panel, #0b1220); font-family: var(--font-mono, monospace); font-size: 11px; white-space: pre; }
   `;
@@ -267,7 +268,7 @@ export class LabView {
       <div class="lab-field" data-lab-input="${escapeHtml(slot)}">
         <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required ? '' : ' (optional)'}</span>
         <div class="lab-file">
-          <label class="lab-btn">Open file<input type="file" accept="${escapeHtml(accept)}" data-lab-file="${escapeHtml(slot)}" hidden /></label>
+          <button type="button" class="lab-btn" data-lab-pick>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${escapeHtml(slot)}" hidden tabindex="-1" aria-hidden="true" />
           ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${escapeHtml(slot)}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
         </div>
         ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${cur.bytes ? ` (${escapeHtml(Number(cur.bytes).toLocaleString())} bytes)` : ''}</span>` : '<span>No file</span>'}
@@ -419,6 +420,10 @@ export class LabView {
         const f = el.files?.[0];
         if (f) void this.uploadFile(el.dataset.labFile ?? '', f);
       });
+    });
+    // The file input is hidden; a real button keeps the picker reachable by keyboard.
+    root.querySelectorAll<HTMLElement>('[data-lab-pick]').forEach((el) => {
+      el.addEventListener('click', () => (el.nextElementSibling as HTMLInputElement | null)?.click());
     });
     root.querySelectorAll<HTMLElement>('[data-lab-example]').forEach((el) => {
       el.addEventListener('click', () => {

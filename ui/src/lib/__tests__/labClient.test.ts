@@ -102,4 +102,11 @@ describe('LabView placement and safety', () => {
     assert.match(errBranch, /data-lab-builtin/);
     assert.match(errBranch, /addEventListener\('click', \(\) => this\.opts\.onOpenBuiltin/);
   });
+
+  it('keeps the file picker keyboard reachable and error text readable in light theme', () => {
+    const src = readUi('components/LabView.ts');
+    assert.doesNotMatch(src, /<label class="lab-btn">Open file<input/);
+    assert.match(src, /<button type="button" class="lab-btn" data-lab-pick>Open file<\/button><input type="file"/);
+    assert.match(src, /\[data-theme='light'\] \.lab-error, \[data-theme='light'\] \.lab-field \.lab-err \{ color: #b91c1c; \}/);
+  });
 });
