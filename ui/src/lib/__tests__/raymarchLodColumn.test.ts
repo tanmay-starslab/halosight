@@ -79,6 +79,11 @@ for (const portal of VIEWER_PORTALS) {
     assert.ok(viewer.includes('lodWindow(winIdx, mode !== "volume")'));
     assert.equal(/\["L0", "L1", "L2", "L3", "L4"\]\.slice\(winIdx/.test(viewer), false, 'no window slice that drops L0 in a column');
     assert.ok(viewer.includes('U.uMask0.value = gWin[0] === "L0"'), 'r_mask sphere stays on while slot 0 holds L0');
+    // slot 1 of a column window is the inner box: slide only once the whole frame fits in it, or its edge drops to L0
+    const win = viewer.slice(viewer.indexOf('function calcWinIdx'), viewer.indexOf('const isBound'));
+    assert.ok(win.includes('mode !== "volume"') && win.includes('hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length()'),
+      'column window gated on the frame half-diagonal and target offset');
+    assert.ok(viewer.includes('mode !== "volume" && calcWinIdx() > 0 && !keys.includes(keyOf("stars", "", "S0"))'), 'S0 requested for a slid column');
   });
 }
 

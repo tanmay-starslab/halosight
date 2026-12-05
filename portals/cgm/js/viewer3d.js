@@ -1585,7 +1585,9 @@ void main() {
   let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || (!species && mode !== "emission")) return 0;
-    const hv = hVis(), emis = mode === "emission", vel = !emis && isVel(species);
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const hv = mode !== "volume" ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis(), emis = mode === "emission", vel = !emis && isVel(species);
     const hasG = L => emis ? TEX.has(keyOf("cloudy", emisLine, L)) : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     const th1 = (curWinIdx >= 1 ? 0.96 : 0.84) * half("L2");
     const th2 = (curWinIdx >= 2 ? 0.96 : 0.84) * half("L3");

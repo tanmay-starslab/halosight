@@ -1250,12 +1250,14 @@ vec3 starAt(vec3 p, int l) {`)
   let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || !species) return 0;
-    const hvPhys = hVis(), vel = isVel(species);
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const col = mode !== "volume", hvPhys = col ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis(), vel = isVel(species);
     const hasG = L => mode === "emission" && !vel ? TEX.has(keyOf("emis", emisLine, L))
       : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     const h2 = half("L2"), h3 = half("L3");
-    const th2 = H0 === 400 ? 0.88 * h3 : 1.2 * h3;
-    const th1 = H0 === 400 ? 0.88 * h2 : 1.2 * h2;
+    const th2 = H0 === 400 || col ? 0.88 * h3 : 1.2 * h3;
+    const th1 = H0 === 400 || col ? 0.88 * h2 : 1.2 * h2;
     if (GAS_L.includes("L4") && hvPhys <= th2 && hasG("L4") && hasG("L3")) return 2;
     if (GAS_L.includes("L3") && hvPhys <= th1 && hasG("L3")) return 1;
     return 0;

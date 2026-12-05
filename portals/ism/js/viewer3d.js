@@ -1280,7 +1280,9 @@ vec3 starAt(vec3 p, int l) {`)
   let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || !species) return 0;
-    const hv = hVis() / boxScale, vel = isVel(species), emis = mode === "emission";
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const hv = (mode !== "volume" ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis()) / boxScale, vel = isVel(species), emis = mode === "emission";
     const hasG = L => emis ? (TEX.has(keyOf("gas", "nH", L)) && TEX.has(keyOf("gas", "T", L)))
       : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     if (GAS_L.includes("L4") && hv <= 5.5 && hasG("L4") && hasG("L3")) return 2;
