@@ -910,7 +910,10 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         std::fs::create_dir_all(bundled.join("_runtime")).unwrap();
 
-        assert_eq!(resolve_toolkits_dir_from_candidates(std::slice::from_ref(&empty)), None);
+        assert_eq!(
+            resolve_toolkits_dir_from_candidates(std::slice::from_ref(&empty)),
+            None
+        );
         assert_eq!(
             resolve_toolkits_dir_from_candidates(&[empty, bundled.clone()]),
             Some(bundled)
