@@ -553,12 +553,7 @@ pub fn locate_inspect_script(override_path: Option<&Path>) -> Result<PathBuf, St
             return Ok(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/cgs_upstream_inspect.py"),
-        PathBuf::from("../scripts/cgs_upstream_inspect.py"),
-        PathBuf::from("../../scripts/cgs_upstream_inspect.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_upstream_inspect.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("cgs_upstream_inspect.py");
     for c in candidates {
         if c.is_file() {
             return Ok(std::fs::canonicalize(&c).unwrap_or(c));

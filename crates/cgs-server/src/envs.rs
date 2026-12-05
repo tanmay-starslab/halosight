@@ -10,6 +10,8 @@
 //! - Installs are `uv sync --frozen` against the bundled lock (sha256 for every registry file,
 //!   commit SHA for git sources) with uv-managed CPython 3.12, `UV_NO_CONFIG=1` and a cleared
 //!   environment, so user `uv.toml`/`pip.conf`/`UV_*`/`PIP_*` settings cannot steer them.
+//! - No uv on the machine: the op first fetches the uv pinned in `toolkits/envs/uv-pins.txt`
+//!   (bundled archive, else the release download), sha256-checked, into `<root>/tools/uv/<ver>/`.
 //! - Requests name a group id only; specs, paths and arguments come from the bundled table.
 //! - The bundled lock differing from the installed one means "update available"; nothing
 //!   updates on its own.
@@ -43,6 +45,11 @@ const MAX_CONCURRENT_OPS: usize = 2;
 /// shortcut: rough wheel-to-disk unpack factor for the free-space check; measure per group later.
 const UNPACK_FACTOR: u64 = 3;
 const NET_TIMEOUT: Duration = Duration::from_secs(6);
+/// Pinned uv release used when no uv is found; see the file's header.
+const UV_PINS: &str = include_str!("../../../toolkits/envs/uv-pins.txt");
+const UV_RELEASES: &str = "https://github.com/astral-sh/uv/releases/download";
+/// Refuse a uv download larger than this (the archives are about 20 MB).
+const UV_MAX_DOWNLOAD: usize = 256 << 20;
 
 /// Groups bundled with this build. Each entry is one uv project; see `toolkits/envs/README.md`.
 macro_rules! bundled {
@@ -510,6 +517,170 @@ pub struct Step {
     pub args: Vec<OsString>,
 }
 
+/// One pinned uv release asset (`toolkits/envs/uv-pins.txt`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvPin {
+    pub version: String,
+    pub asset: String,
+    pub sha256: String,
+    pub url: String,
+}
+
+/// The uv release asset for this host; Linux uses the static musl build (no glibc floor).
+pub fn host_uv_asset() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "uv-x86_64-unknown-linux-musl.tar.gz",
+        ("linux", "aarch64") => "uv-aarch64-unknown-linux-musl.tar.gz",
+        ("macos", "x86_64") => "uv-x86_64-apple-darwin.tar.gz",
+        ("macos", "aarch64") => "uv-aarch64-apple-darwin.tar.gz",
+        ("windows", "x86_64") => "uv-x86_64-pc-windows-msvc.zip",
+        ("windows", "aarch64") => "uv-aarch64-pc-windows-msvc.zip",
+        _ => return None,
+    })
+}
+
+/// Parse a pins file (version line, then `<sha256>  <asset>` lines) for one asset.
+pub fn uv_pin_for(pins: &str, asset: &str) -> Option<UvPin> {
+    let mut lines = pins
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let version = lines.next()?.to_string();
+    let sha256 = lines.find_map(|l| {
+        let (h, a) = l.split_once("  ")?;
+        (a.trim() == asset && h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| h.to_ascii_lowercase())
+    })?;
+    Some(UvPin {
+        url: format!("{UV_RELEASES}/{version}/{asset}"),
+        version,
+        asset: asset.to_string(),
+        sha256,
+    })
+}
+
+fn uv_exe() -> &'static str {
+    if cfg!(windows) {
+        "uv.exe"
+    } else {
+        "uv"
+    }
+}
+
+/// Check `bytes` against the pin's sha256, then unpack only the `uv` binary into
+/// `<tools_dir>/<version>/` through a staging dir named by `tag`. Nothing is unpacked on a
+/// mismatch, and a failure leaves no partial dir. A dir already in place (another op won) is kept.
+pub fn install_uv_archive(
+    bytes: &[u8],
+    pin: &UvPin,
+    tools_dir: &Path,
+    tag: &str,
+) -> Result<PathBuf, String> {
+    let got = cgs_core::derived_cache::sha256_hex(bytes);
+    if got != pin.sha256 {
+        return Err(format!(
+            "{} failed its sha256 check (expected {}, got {got}); nothing was installed.",
+            pin.asset, pin.sha256
+        ));
+    }
+    let dest = tools_dir.join(&pin.version);
+    let exe = dest.join(uv_exe());
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let tmp = tools_dir.join(format!(".{}-{tag}", pin.version));
+    let res = (|| -> Result<(), String> {
+        let data = archive_member(bytes, &pin.asset, uv_exe())?;
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        std::fs::write(tmp.join(uv_exe()), data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.join(uv_exe()), std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    match res {
+        Ok(()) => Ok(exe),
+        Err(_) if exe.is_file() => Ok(exe),
+        Err(e) => Err(format!("Could not unpack {}: {e}", pin.asset)),
+    }
+}
+
+/// The bytes of the regular file whose last path component is `name`, from a `.zip` or `.tar.gz`.
+fn archive_member(bytes: &[u8], asset: &str, name: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let last = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    if asset.ends_with(".zip") {
+        let mut zip =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+            if f.is_file() && last(f.name()) == name {
+                let mut out = Vec::new();
+                f.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+        }
+    } else {
+        // Minimal ustar/GNU reader: 512-byte headers, octal size, data padded to 512.
+        let mut r = flate2::read::GzDecoder::new(bytes);
+        let mut hdr = [0u8; 512];
+        loop {
+            r.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            if hdr.iter().all(|b| *b == 0) {
+                break;
+            }
+            let field = |a: usize, b: usize| {
+                String::from_utf8_lossy(&hdr[a..b])
+                    .trim_matches(|c: char| c == '\0' || c == ' ')
+                    .to_string()
+            };
+            let size = u64::from_str_radix(&field(124, 136), 8)
+                .map_err(|_| "corrupt tar header".to_string())?;
+            let padded = size.div_ceil(512) * 512;
+            if matches!(hdr[156], b'0' | 0) && last(&field(0, 100)) == name {
+                let mut out = vec![0u8; size as usize];
+                r.read_exact(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+            std::io::copy(&mut (&mut r).take(padded), &mut std::io::sink())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Err(format!("{asset} has no {name}"))
+}
+
+/// GET `url` into memory, capped at `UV_MAX_DOWNLOAD`.
+async fn download_capped(url: &str) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(NET_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Download of {url} failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download of {url} failed: {e}"))?
+    {
+        out.extend_from_slice(&chunk);
+        if out.len() > UV_MAX_DOWNLOAD {
+            return Err(format!(
+                "Download of {url} is larger than expected; refused."
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Test hook for the reachability check.
 #[derive(Clone, Debug)]
 pub enum NetCheck {
@@ -529,6 +700,12 @@ pub struct EnvsManager {
     root: Option<PathBuf>,
     groups: Vec<GroupSpec>,
     uv_override: Option<PathBuf>,
+    /// uv to fetch when none is found; `None` on hosts without a pinned build.
+    uv_pin: Option<UvPin>,
+    /// Dir that may hold the pinned archive shipped with the app (`toolkits/envs`), used before
+    /// any download.
+    uv_bundle_dir: Option<PathBuf>,
+    uv_search_path: bool,
     net: NetCheck,
     timeout: Duration,
     ops: Mutex<HashMap<String, Arc<Op>>>,
@@ -548,6 +725,9 @@ impl EnvsManager {
             root,
             groups,
             uv_override: None,
+            uv_pin: host_uv_asset().and_then(|a| uv_pin_for(UV_PINS, a)),
+            uv_bundle_dir: None,
+            uv_search_path: true,
             net: NetCheck::Real,
             timeout: UV_TIMEOUT,
             ops: Mutex::new(HashMap::new()),
@@ -556,7 +736,21 @@ impl EnvsManager {
     }
 
     pub fn from_env() -> Self {
-        Self::new(default_root(), bundled_groups())
+        let mut m = Self::new(default_root(), bundled_groups());
+        m.uv_bundle_dir = crate::labs_api::locate_toolkits_dir().map(|d| d.join("envs"));
+        m
+    }
+
+    /// Test hook: no `CGS_UV` or `PATH` lookup, and fetch uv from `pin` (bundle dir first).
+    pub fn with_uv_bootstrap_only(
+        mut self,
+        pin: Option<UvPin>,
+        bundle_dir: Option<PathBuf>,
+    ) -> Self {
+        self.uv_pin = pin;
+        self.uv_bundle_dir = bundle_dir;
+        self.uv_search_path = false;
+        self
     }
 
     pub fn with_uv(mut self, uv: PathBuf) -> Self {
@@ -649,28 +843,81 @@ impl EnvsManager {
         out
     }
 
-    /// uv binary: test override, `CGS_UV`, `<root>/tools/uv/uv`, then `PATH`.
+    /// uv binary: test override, `CGS_UV`, the pinned `<root>/tools/uv/<version>/uv`,
+    /// `<root>/tools/uv/uv`, then `PATH`. `None` means the next op fetches the pinned uv.
     pub fn find_uv(&self) -> Option<PathBuf> {
         if let Some(p) = &self.uv_override {
             return Some(p.clone());
         }
-        if let Some(p) = std::env::var_os("CGS_UV")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
+        if let Some(p) = self.cgs_uv().map(PathBuf::from) {
             return p.is_file().then_some(p);
         }
-        let exe = if cfg!(windows) { "uv.exe" } else { "uv" };
-        if let Some(p) = self
-            .root
-            .as_ref()
-            .map(|r| r.join("tools").join("uv").join(exe))
-        {
-            if p.is_file() {
-                return Some(p);
+        if let Some(tools) = self.root.as_ref().map(|r| r.join("tools").join("uv")) {
+            let pinned = self.uv_pin.as_ref().map(|p| tools.join(&p.version));
+            for dir in pinned.into_iter().chain([tools.clone()]) {
+                let p = dir.join(uv_exe());
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
-        find_on_path("uv")
+        self.uv_search_path.then(|| find_on_path("uv")).flatten()
+    }
+
+    /// `CGS_UV`, unless the test hook turned host lookups off.
+    fn cgs_uv(&self) -> Option<OsString> {
+        std::env::var_os("CGS_UV").filter(|v| self.uv_search_path && !v.is_empty())
+    }
+
+    /// The uv the next op would fetch: only when none is found, and never when `CGS_UV` is set
+    /// (a wrong `CGS_UV` stays an error rather than silently triggering a download).
+    fn bootstrap_pin(&self) -> Option<UvPin> {
+        if self.cgs_uv().is_some() || self.find_uv().is_some() {
+            return None;
+        }
+        self.uv_pin.clone()
+    }
+
+    /// Fetch the pinned uv: the archive shipped in `toolkits/envs` if present, else the release
+    /// download; either way the sha256 is checked before anything is unpacked.
+    async fn bootstrap_uv(
+        &self,
+        pin: &UvPin,
+        tag: &str,
+        cancel: &CancellationToken,
+        frame: &mut impl FnMut(Value),
+    ) -> Result<PathBuf, (String, bool)> {
+        let tools = self
+            .root
+            .as_ref()
+            .ok_or(("No app data directory".to_string(), false))?
+            .join("tools")
+            .join("uv");
+        std::fs::create_dir_all(&tools).map_err(|e| (e.to_string(), false))?;
+        let bundled = self
+            .uv_bundle_dir
+            .as_ref()
+            .map(|d| d.join(&pin.asset))
+            .filter(|p| p.is_file());
+        let bytes = if let Some(p) = bundled {
+            frame(
+                json!({ "t": "log", "line": format!("Using the bundled uv {} ({})", pin.version, p.display()) }),
+            );
+            std::fs::read(&p).map_err(|e| (e.to_string(), false))?
+        } else {
+            frame(
+                json!({ "t": "log", "line": format!("uv not found; downloading uv {} from {}", pin.version, pin.url) }),
+            );
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(("Cancelled".into(), true)),
+                r = download_capped(&pin.url) => r.map_err(|e| (e, false))?,
+            }
+        };
+        let exe = install_uv_archive(&bytes, pin, &tools, tag).map_err(|e| (e, false))?;
+        frame(
+            json!({ "t": "log", "line": format!("sha256 ok; uv {} installed at {}", pin.version, exe.display()) }),
+        );
+        Ok(exe)
     }
 
     /// The commands that build `env_dir` from the group's bundled lock. Pure; exposed for tests.
@@ -897,6 +1144,7 @@ impl EnvsManager {
         let mut out = json!({
             "root": root.map(|r| r.display().to_string()),
             "uv": self.find_uv().map(|p| p.display().to_string()),
+            "uv_bootstrap": self.bootstrap_pin().map(|p| p.version),
             "python": PYTHON_VERSION,
             "free_bytes": root.and_then(free_bytes),
             "groups": groups,
@@ -990,10 +1238,15 @@ impl EnvsManager {
             StatusCode::NOT_FOUND,
             format!("Unknown environment {group:?}"),
         ))?;
-        let uv = self.find_uv().ok_or((
-            StatusCode::CONFLICT,
-            "uv was not found. Install uv (https://docs.astral.sh/uv/) or set CGS_UV.".to_string(),
-        ))?;
+        let uv = self.find_uv();
+        let bootstrap = self.bootstrap_pin();
+        if uv.is_none() && bootstrap.is_none() {
+            return Err((
+                StatusCode::CONFLICT,
+                "uv was not found. Install uv (https://docs.astral.sh/uv/) or set CGS_UV."
+                    .to_string(),
+            ));
+        }
         let root = self.ensure_root().map_err(|e| (StatusCode::CONFLICT, e))?;
         let pkgs = parse_lock(&spec.lock);
         let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
@@ -1009,7 +1262,8 @@ impl EnvsManager {
                 ));
             }
         }
-        let needs_github = pkgs.iter().any(|p| p.git) || !root.join("python").is_dir();
+        let needs_github =
+            pkgs.iter().any(|p| p.git) || !root.join("python").is_dir() || bootstrap.is_some();
         self.check_network(needs_github)
             .await
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -1060,7 +1314,7 @@ impl EnvsManager {
             })?;
         let mgr = self.clone();
         let op_id = op.id.clone();
-        tokio::spawn(async move { mgr.run_op(op, spec, uv, log).await });
+        tokio::spawn(async move { mgr.run_op(op, spec, uv, bootstrap, log).await });
         Ok(op_id)
     }
 
@@ -1068,7 +1322,8 @@ impl EnvsManager {
         self: Arc<Self>,
         op: Arc<Op>,
         spec: GroupSpec,
-        uv: PathBuf,
+        uv: Option<PathBuf>,
+        bootstrap: Option<UvPin>,
         mut log: std::fs::File,
     ) {
         let mut frame = |v: Value| {
@@ -1086,12 +1341,27 @@ impl EnvsManager {
                 .map_err(|e| (e.to_string(), false))?;
             std::fs::write(project.join("uv.lock"), &spec.lock)
                 .map_err(|e| (e.to_string(), false))?;
-            let steps = self.plan(&uv, &env_dir);
             let deadline = tokio::time::Instant::now() + self.timeout;
+            let extra = usize::from(bootstrap.is_some());
+            let total = self.plan(Path::new("uv"), &env_dir).len() + extra;
+            let uv = match (uv, &bootstrap) {
+                (Some(uv), _) => uv,
+                (None, Some(pin)) => {
+                    frame(json!({ "t": "phase", "phase": "uv", "step": 1, "of": total }));
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.bootstrap_uv(pin, &op.id, &op.cancel, &mut frame),
+                    )
+                    .await
+                    .map_err(|_| ("Timed out fetching uv".to_string(), false))??
+                }
+                (None, None) => return Err(("uv was not found".into(), false)),
+            };
+            let steps = self.plan(&uv, &env_dir);
             let env = self.step_env(&env_dir);
             for (i, step) in steps.iter().enumerate() {
                 frame(
-                    json!({ "t": "phase", "phase": step.phase, "step": i + 1, "of": steps.len() }),
+                    json!({ "t": "phase", "phase": step.phase, "step": i + 1 + extra, "of": total }),
                 );
                 let mut cmd = tokio::process::Command::new(&step.program);
                 cmd.args(&step.args)

@@ -2,6 +2,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import {
   cancelEnvOp,
   clearEnvCache,
+  envsUvAvailable,
   fetchEnvs,
   followEnvOp,
   formatBytes,
@@ -263,7 +264,7 @@ export class ManagedEnvsSection {
       this.host.innerHTML = `<div class="settings-backends-empty">${escapeHtml(this.loadError ? `Environments unavailable (${this.loadError})` : 'Loading environments...')}</div>`;
       return;
     }
-    const uvMissing = !s.uv;
+    const uvMissing = !envsUvAvailable(s);
     const ready = s.groups.filter((g) => g.state === 'ready' || g.state === 'update-available').length;
     const notes: string[] = [];
     if (!s.root) notes.push('No app data directory on the server. Set CGS_ENVS_DIR.');
@@ -278,7 +279,7 @@ export class ManagedEnvsSection {
       <div class="settings-backends-env-head">
         <div class="settings-backends-env-title">
           <span class="settings-row-title">Managed Environments</span>
-          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}` : 'Not available')}">uv, Python ${escapeHtml(s.python)}</span>
+          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}${!s.uv && s.uv_bootstrap ? `. The first install fetches uv ${s.uv_bootstrap} (sha256-checked)` : ''}` : 'Not available')}">uv, Python ${escapeHtml(s.python)}</span>
         </div>
         <div class="settings-backends-summary-pill" role="status">${ready} of ${s.groups.length} installed</div>
       </div>

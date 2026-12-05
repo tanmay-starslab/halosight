@@ -36,6 +36,28 @@ pub fn sanitized_file_label(path: &Path) -> String {
         .to_string()
 }
 
+/// Places a bundled `scripts/<name>` may live, in order: `CGS_SCRIPTS_DIR` (set by the desktop app
+/// and the container images), then cwd- and source-relative `scripts/` for dev runs.
+pub fn script_candidates(name: &str) -> Vec<PathBuf> {
+    script_candidates_in(std::env::var_os("CGS_SCRIPTS_DIR"), name)
+}
+
+fn script_candidates_in(scripts_dir: Option<std::ffi::OsString>, name: &str) -> Vec<PathBuf> {
+    let dirs = [
+        PathBuf::from("scripts"),
+        PathBuf::from("../scripts"),
+        PathBuf::from("../../scripts"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+    ];
+    scripts_dir
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(dirs)
+        .map(|d| d.join(name))
+        .collect()
+}
+
 /// Locate the bundled `scripts/tng_catalog_bridge.py` helper script from `CGS_CATALOG_BRIDGE`
 /// or standard relative/manifest-relative locations.
 pub fn locate_catalog_bridge_script() -> Option<PathBuf> {
@@ -45,12 +67,7 @@ pub fn locate_catalog_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../../scripts/tng_catalog_bridge.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tng_catalog_bridge.py"),
-    ];
+    let candidates = script_candidates("tng_catalog_bridge.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 
@@ -118,6 +135,18 @@ mod tests {
         assert_eq!(sanitized_file_label(Path::new("catalog.csv")), "catalog.csv");
         assert_eq!(sanitized_file_label(Path::new("")), "file");
         assert_eq!(sanitized_file_label(Path::new("/")), "file");
+    }
+
+    #[test]
+    fn script_candidates_put_the_scripts_dir_first_and_ignore_an_empty_one() {
+        let c = script_candidates_in(Some("/opt/hs/scripts".into()), "w.py");
+        assert_eq!(c[0], PathBuf::from("/opt/hs/scripts/w.py"));
+        assert_eq!(c[1], PathBuf::from("scripts/w.py"));
+        assert_eq!(c.len(), 5);
+        let none = script_candidates_in(Some("".into()), "w.py");
+        assert_eq!(none, script_candidates_in(None, "w.py"));
+        assert_eq!(none[0], PathBuf::from("scripts/w.py"));
+        assert!(none.iter().all(|p| p.ends_with("w.py")));
     }
 
     #[test]

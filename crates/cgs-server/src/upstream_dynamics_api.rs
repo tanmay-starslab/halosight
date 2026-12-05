@@ -238,12 +238,7 @@ pub fn locate_worker_script() -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_dynamics_worker.py"),
-        PathBuf::from("../scripts/upstream_dynamics_worker.py"),
-        PathBuf::from("../../scripts/upstream_dynamics_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_dynamics_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_dynamics_worker.py");
     for candidate in candidates {
         if candidate.is_file() {
             return Ok(candidate);
