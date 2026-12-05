@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { RoiBundlePanel, provenanceLabel } from '../RoiBundlePanel';
+import { surveyBRange } from '../SpectraPane';
 
 type FetchServer = (path: string, extra: Record<string, unknown>) => Promise<unknown>;
 
@@ -113,5 +114,15 @@ describe('ROI Probe never shows invented data', () => {
     const src = readFileSync(resolve(process.cwd(), 'src/components/RoiBundlePanel.ts'), 'utf8');
     assert.doesNotMatch(src, /Hosted Atlas/);
     assert.doesNotMatch(src, /buildFallbackBundle|deriveHosted3DHistogram/);
+  });
+});
+
+describe('Sightline array b range', () => {
+  it('passes positive values, drops blanks, and orders the pair', () => {
+    assert.deepEqual(surveyBRange('', ''), { b_min_kpc: undefined, b_max_kpc: undefined });
+    assert.deepEqual(surveyBRange('20', '150'), { b_min_kpc: 20, b_max_kpc: 150 });
+    assert.deepEqual(surveyBRange('150', '20'), { b_min_kpc: 20, b_max_kpc: 150 });
+    assert.deepEqual(surveyBRange('0', 'abc'), { b_min_kpc: undefined, b_max_kpc: undefined });
+    assert.deepEqual(surveyBRange(undefined, '80'), { b_min_kpc: undefined, b_max_kpc: 80 });
   });
 });

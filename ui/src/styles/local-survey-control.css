@@ -122,6 +122,28 @@
   color: var(--accent-text);
 }
 
+.local-survey-brange {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 4px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border-subtle, var(--border-strong));
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.local-survey-brange input {
+  width: 56px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input, transparent);
+  color: var(--text-primary);
+  font: inherit;
+}
+
 [data-theme='light'] .local-survey-btn,
 [data-theme='light'] .local-survey-caret {
   background: rgba(154, 101, 8, 0.12);
