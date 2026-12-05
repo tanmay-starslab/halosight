@@ -142,7 +142,9 @@ describe('two-point custom rays', () => {
     const html = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
     assert.match(html, /from "\/portals\/shared\/js\/picker\.js"/);
     assert.match(html, /attachTwoPointPickerUi\(viewer, box, bridge\)/);
-    assert.match(html, /type: "cgs:custom-ray", id, p0_kpc, p1_kpc/);
+    // picked points are box axes in the 3D world; the server's cells are in the disk frame
+    assert.match(html, /type: "cgs:custom-ray", id, p0_kpc: worldToCells\(p0_kpc\), p1_kpc: worldToCells\(p1_kpc\)/);
+    assert.match(html, /row\.source === "custom-two-point" && p0 && p1\) \{ p0 = cellsToWorld\(p0\); p1 = cellsToWorld\(p1\); \}/);
     assert.match(html, /msg\.type === "cgs:custom-ray-result"/);
     assert.match(html, /id="pill-two-point"/);
   });

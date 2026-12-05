@@ -7665,6 +7665,20 @@ function attachRayPicker() {
    object has cells at all comes from the app (cgs:custom-ray-source), never from a guess here. */
 let twoPoint = null;
 const twoPointState = { source: null, waiting: null };
+/* The 3D world uses simulation box axes about the galaxy centre (the cube is drawn through the frame's xhat, yhat, Lhat
+   rows), while the server's loaded cells sit in that disk frame. Picked points go to the app in the cell frame and come
+   back to the world frame for drawing, so the spectrum and the drawn line are the same segment. */
+function twoPointRows() {
+  const f = viewer?.frame || app.config.frame || {};
+  return [f.xhat || [1, 0, 0], f.yhat || [0, 1, 0], f.Lhat || [0, 0, 1]];
+}
+function worldToCells(p) {
+  return twoPointRows().map((r) => r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+}
+function cellsToWorld(p) {
+  const [x, y, l] = twoPointRows();
+  return [0, 1, 2].map((k) => x[k] * p[0] + y[k] * p[1] + l[k] * p[2]);
+}
 function attachTwoPointPicker(host) {
   try { twoPoint?.destroy?.(); } catch { /* ignore */ }
   const box = document.createElement("div");
@@ -7688,7 +7702,7 @@ function attachTwoPointPicker(host) {
         id,
         timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 330 s" }), 330_000),
       };
-      postToParent({ type: "cgs:custom-ray", id, p0_kpc, p1_kpc });
+      postToParent({ type: "cgs:custom-ray", id, p0_kpc: worldToCells(p0_kpc), p1_kpc: worldToCells(p1_kpc) });
       // The picker words a queued job for the website's job server; say what happens here instead.
       setTimeout(() => {
         const m = box.querySelector("#pk-msg");
@@ -8889,6 +8903,7 @@ document.getElementById("pill-two-point")?.addEventListener("click", (e) => {
   setDrawerTab("overlays");
   viewer?.hooks?.togglePick?.();
   syncTwoPointPill();
+  requestAnimationFrame(() => document.querySelector(".pk-two-point")?.scrollIntoView({ block: "start", behavior: "smooth" }));
 });
 function syncTwoPointPill() {
   const on = Boolean(viewer?.picking);
@@ -10069,8 +10084,9 @@ window.addEventListener("message", (ev) => {
         : Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
       const azimuthDeg = Number(row.azimuth_deg ?? row.az_deg ?? 0);
       const inclinationDeg = Number(row.inclination_deg ?? 90);
-      const p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
-      const p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      let p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
+      let p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      if (row.source === "custom-two-point" && p0 && p1) { p0 = cellsToWorld(p0); p1 = cellsToWorld(p1); }
       const geom = p0 && p1
         ? { p0, p1, b_kpc: bKpc }
         : rayEndpoints(app.halfKpc, impactB, azimuthDeg, inclinationDeg);

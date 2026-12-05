@@ -4975,6 +4975,7 @@ function bootstrap(): void {
       .then((r) => {
         viewport.postCustomRayResult(ray.id, r.ok, r.message);
         if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else showToast(`Custom ray ${ray.id} not cast`, r.message);
       })
       .catch((err: unknown) => {
         console.error('custom ray failed', err);
