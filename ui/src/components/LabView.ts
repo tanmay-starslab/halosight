@@ -264,7 +264,7 @@ export class LabView {
           <label class="lab-btn">Open file<input type="file" accept="${escapeHtml(accept)}" data-lab-file="${escapeHtml(slot)}" hidden /></label>
           ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${escapeHtml(slot)}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
         </div>
-        ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${cur.bytes ? ` (${cur.bytes.toLocaleString()} bytes)` : ''}</span>` : '<span>No file</span>'}
+        ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${cur.bytes ? ` (${escapeHtml(Number(cur.bytes).toLocaleString())} bytes)` : ''}</span>` : '<span>No file</span>'}
         ${cur?.preview?.length ? `<details><summary>Preview</summary><pre class="lab-pre">${escapeHtml(cur.preview.join('\n'))}</pre></details>` : ''}
       </div>`;
   }
