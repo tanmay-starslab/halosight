@@ -1691,6 +1691,154 @@
   text-overflow: ellipsis;
 }
 
+/* Managed toolkit environments (uv): rows reuse the backend item styles. */
+.settings-envs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-env-item {
+  flex-wrap: wrap;
+}
+
+.settings-env-item .settings-backend-main {
+  flex: 1 1 0;
+}
+
+.settings-env-size {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.settings-env-btn {
+  min-width: 72px;
+  min-height: 26px;
+  justify-content: center;
+}
+
+.settings-env-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.settings-env-btn.is-danger {
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fca5a5;
+}
+
+[data-theme='light'] .settings-env-btn.is-danger {
+  border-color: rgba(185, 28, 28, 0.5);
+  color: #991b1b;
+}
+
+.settings-backend-badge.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+}
+
+[data-theme='light'] .settings-backend-badge.is-warn {
+  background: rgba(180, 83, 9, 0.11);
+  color: #92400e;
+}
+
+.settings-env-progress {
+  flex: 1 0 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.settings-env-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-surface-1);
+  overflow: hidden;
+}
+
+.settings-env-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--text-secondary);
+  transition: width 200ms ease;
+}
+
+.settings-env-error {
+  flex: 1 0 100%;
+  font-size: 11.5px;
+  color: #fca5a5;
+}
+
+[data-theme='light'] .settings-env-error {
+  color: #991b1b;
+}
+
+.settings-env-details {
+  flex: 1 0 100%;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.settings-env-details > summary {
+  cursor: pointer;
+  min-height: 24px;
+  line-height: 24px;
+}
+
+.settings-env-pkgs {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 2px 16px;
+}
+
+.settings-env-pkgs > li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-env-pkgs > li > span:first-child {
+  color: var(--text-primary);
+}
+
+.settings-env-sub {
+  margin-top: 8px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-env-selftest {
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.settings-env-log {
+  max-height: 160px;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg-surface-1);
+  border-radius: 6px;
+}
+
+.settings-envs-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 /* Wave 84E: Offline Data Packs & Local Cache Manager (Calm Graphite) */
 .settings-offline-packs-section {
   margin-top: 12px;

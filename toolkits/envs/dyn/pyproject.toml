@@ -1,0 +1,21 @@
+# Managed environment "dyn": Galactic dynamics, cosmology and halo models.
+# Relock with `scripts/lock_envs.sh dyn` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-dyn"
+version = "0"
+description = "Galactic dynamics, cosmology and halo models"
+requires-python = "==3.12.*"
+dependencies = [
+    "galpy",
+    "gala",
+    "camb",
+    "classy",
+    "lenstronomy",
+    "rebound",
+    "halotools",
+    "halomod",
+    "hmf",
+]
+
+[tool.halosight]
+selftest-imports = ["galpy", "gala", "camb", "classy", "lenstronomy", "rebound", "halotools", "halomod", "hmf"]

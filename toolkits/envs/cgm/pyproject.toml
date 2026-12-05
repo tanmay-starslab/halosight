@@ -1,0 +1,32 @@
+# Managed environment "cgm": CGM absorption-line analysis and simulation readers.
+# Relock with `scripts/lock_envs.sh cgm` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-cgm"
+version = "0"
+description = "CGM absorption-line analysis and simulation readers"
+requires-python = "==3.12.*"
+dependencies = [
+    "specutils",
+    "linetools",
+    "VoigtFit",
+    "rbcodes @ git+https://github.com/rongmon/rbcodes@d8034ac0c6640e07f817095406a77858d34a4433",
+    "pyigm @ git+https://github.com/pyigm/pyigm@fef47716146bdafbf073c43603a5e24511ff3e38",
+    "yt",
+    "trident",
+    "astro-salsa",
+    # astro-salsa imports mpi4py, whose wheels load libmpi from the env: ship MPICH from PyPI.
+    "mpich; sys_platform != 'win32'",
+    "impi-rt; sys_platform == 'win32'",
+    "osyris",
+    "swiftsimio",
+    "pynbody",
+    "tangos",
+    "PyNeb",
+    "colossus",
+    "emcee",
+    "dynesty",
+]
+
+[tool.halosight]
+# trident is checked by version only: its first import writes a config and may prompt to download the ion table.
+selftest-imports = ["specutils", "linetools", "VoigtFit", "rbcodes", "pyigm", "yt", "salsa", "osyris", "swiftsimio", "pynbody", "tangos", "pyneb", "colossus", "emcee", "dynesty"]

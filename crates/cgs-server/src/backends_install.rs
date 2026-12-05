@@ -160,24 +160,33 @@ pub async fn run_pip<F: FnMut(String)>(
     Ok(status.code())
 }
 
+/// Gate shared by every install route (this one and `/api/envs`): loopback bind, plus
+/// `CGS_AUTH_TOKEN` or the terminal opt-in. Returns the refusal, or `None` when allowed.
+pub(crate) fn install_gate(state: &AppState) -> Option<Response> {
+    if !crate::jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr()) {
+        return Some(json_error(
+            StatusCode::FORBIDDEN,
+            "Installing packages is only allowed when cgs-server is bound to loopback (127.0.0.1).",
+        ));
+    }
+    // Loopback alone is every user on a shared node: also require a token or the terminal opt-in.
+    let token_set = state.auth_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+    if !token_set && !state.terminal.is_opt_in_enabled() {
+        return Some(json_error(
+            StatusCode::FORBIDDEN,
+            "Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.",
+        ));
+    }
+    None
+}
+
 /// `POST /api/backends/install`
 pub async fn backends_install_handler(
     State(state): State<AppState>,
     Json(req): Json<InstallRequest>,
 ) -> Response {
-    if !crate::jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr()) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Installing packages is only allowed when cgs-server is bound to loopback (127.0.0.1).",
-        );
-    }
-    // Loopback alone is every user on a shared node: also require a token or the terminal opt-in.
-    let token_set = state.auth_token.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
-    if !token_set && !state.terminal.is_opt_in_enabled() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.",
-        );
+    if let Some(resp) = install_gate(&state) {
+        return resp;
     }
     let id = req.id.trim().to_ascii_lowercase();
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {

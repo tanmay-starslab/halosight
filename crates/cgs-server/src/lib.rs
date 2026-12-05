@@ -9,6 +9,7 @@ pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
 pub mod backends_install;
+pub mod envs;
 pub mod bayesian_api;
 pub(crate) mod binary_payload;
 pub mod blazar_neutrino_api;
@@ -465,6 +466,8 @@ pub struct AppState {
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
     pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
+    /// App-managed Python environments for upstream toolkits (`/api/envs*`).
+    pub envs: Arc<envs::EnvsManager>,
     /// Per-server 2-slot concurrency semaphore guarding `POST /api/export/fits-2d` before body buffering.
     pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
@@ -597,6 +600,7 @@ impl AppState {
             upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
             worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
+            envs: Arc::new(envs::EnvsManager::from_env()),
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -706,6 +710,12 @@ impl AppState {
     /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
     pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
         self.remote_ssh = manager;
+        self
+    }
+
+    /// Override the managed-environments manager (tests use a temp root and a fake uv).
+    pub fn with_envs_manager(mut self, envs: envs::EnvsManager) -> Self {
+        self.envs = Arc::new(envs);
         self
     }
 
@@ -1566,6 +1576,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
         .route("/api/backends/install", post(backends_install::backends_install_handler))
+        .route("/api/envs", get(envs::envs_status_handler))
+        .route("/api/envs/cache", delete(envs::envs_clear_cache_handler))
+        .route("/api/envs/ops/{op}/events", get(envs::envs_events_handler))
+        .route("/api/envs/ops/{op}/cancel", post(envs::envs_cancel_handler))
+        .route("/api/envs/{group}/{action}", post(envs::envs_action_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
