@@ -177,10 +177,8 @@ class TestDocsAccuracy(unittest.TestCase):
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
         py_readme = (ROOT / "python" / "cgs_client" / "README.md").read_text(encoding="utf-8")
 
-        self.assertIn(f"{total_tools} Labs Hub Tools & {toolkit_count} Dual-Engine Astronomy Toolkits", readme)
-        self.assertIn(f"**{total_tools} astrophysics tools**", readme)
-        self.assertIn(f"{total_tools} categorized astrophysics tools", readme)
-        self.assertNotIn("114 Labs Hub", readme)
+        # The README carries no Labs Hub or toolkit counts; a stale one must not come back.
+        self.assertNotRegex(readme, r"\d+ Labs Hub|\d+ Dual-Engine")
 
         self.assertIn(f"**{toolkit_count} Dual-Engine Astronomy Toolkits**", api_md)
         self.assertIn(f"{toolkit_count}/46 Dual-Engine", guide)
@@ -226,11 +224,9 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
 
     def test_render_studio_and_icon_styles_documented(self) -> None:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
 
         for tab in ("Volume", "Stars", "Camera", "Post-FX", "Slice", "Presets"):
-            self.assertIn(tab, readme, f"Missing Render Studio tab '{tab}' in README.md")
             self.assertIn(tab, guide, f"Missing Render Studio tab '{tab}' in docs/GUIDE.md")
 
         ss = (ROOT / "ui" / "src" / "state" / "settingsStore.ts").read_text(encoding="utf-8")
@@ -239,7 +235,6 @@ class TestDocsAccuracy(unittest.TestCase):
         labels = re.findall(r"label:\s*'([^']+)'", m.group(1))
         self.assertEqual(len(labels), 7)
         for label in labels:
-            self.assertIn(label, readme, f"Missing icon style '{label}' in README.md")
             self.assertIn(label, guide, f"Missing icon style '{label}' in docs/GUIDE.md")
 
     def test_guide_four_workspace_tabs_and_shortcuts(self) -> None:
@@ -280,16 +275,18 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertEqual(pv["unresolved_citations"], [])
         self.assertEqual(pv["unused_bib_entries"], [])
 
-    def test_readme_16_ion_consistency(self) -> None:
+    def test_readme_media_all_present_and_used(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("### 3D Volumetric Halo and Linked 16-Ion Spectra", readme)
-        self.assertNotIn("Linked 12-Ion Spectra", readme)
-        self.assertIn("16-ion absorption spectra grid", readme)
-        self.assertIn("16-ion synthetic absorption grid", readme)
+        used = set(re.findall(r"""(?:src|srcset)=["'](docs/readme/[^"']+)["']""", readme))
+        on_disk = {f"docs/readme/{p.name}" for p in (ROOT / "docs" / "readme").iterdir()}
+        self.assertEqual(sorted(used - on_disk), [], "README references missing media")
+        self.assertEqual(sorted(on_disk - used), [], "docs/readme has media the README does not use")
+        for name in on_disk:
+            self.assertLessEqual((ROOT / name).stat().st_size, 10 * 1024 * 1024, f"{name} is over 10 MB")
 
     def test_all_relative_markdown_links_resolve(self) -> None:
         md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
-        html_link_re = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
+        html_link_re = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
         docs = [
             ROOT / "README.md",
             ROOT / "docs" / "GUIDE.md",

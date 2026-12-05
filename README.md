@@ -1,227 +1,202 @@
 <p align="center">
-  <img src="docs/media/halosight-icon.png" alt="HaloSight Prismatic Halo app icon" width="112" height="112">
+  <img src="docs/media/halosight-icon.png" alt="HaloSight icon" width="96" height="96">
 </p>
 
 <h1 align="center">HaloSight</h1>
 
 <p align="center">
-  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml"><img src="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml/badge.svg" alt="GitHub Actions CI"></a>
+  <strong>See and measure the gas around galaxies.</strong><br>
+  Open a simulation, fly through its gas, dust and stars, and read the absorption spectrum along any sightline.
 </p>
 
 <p align="center">
-  <strong>Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, and multiphase gas analysis for cosmological hydrodynamical simulations.</strong>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Rust%20Test%20%26%20Clippy&label=rust&style=flat" alt="Rust tests and clippy"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Python%20Bridge%20%26%20Client%20Tests&label=python&style=flat" alt="Python tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Vite%20TypeScript%20Build&label=ui&style=flat" alt="UI build and tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Tauri%20Desktop%20Check%20%26%20Tests&label=desktop&style=flat" alt="Desktop check and tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ruff.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/tanmay-starslab/halosight/ruff.yml?branch=main&label=ruff&style=flat" alt="Ruff lint"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><img src="https://img.shields.io/github/v/release/tanmay-starslab/halosight?style=flat" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/tanmay-starslab/halosight?style=flat" alt="License"></a>
 </p>
 
 <p align="center">
-  Written in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2 (<code>ui/</code>), and Tauri 2.0.
+  <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><b>Download</b></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="docs/GUIDE.md"><b>Guide</b></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://galaxies.tanmaysingh.uk"><b>Web atlas</b></a>
 </p>
 
 <p align="center">
-  <em>Actively developed in the open — new physics modules, simulation adapters, and desktop releases ship regularly; feedback and pull requests are always welcome.</em>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/hero-dark.jpg">
+    <img src="docs/readme/hero-light.jpg" alt="HaloSight 3D View: FIRE-2 halo m12f face-on, hydrogen column density with g, r, i stars" width="960">
+  </picture>
+  <br>
+  <sub>FIRE-2 m12f, face-on. Hydrogen column density with resolved stars, rendered in the app.</sub>
 </p>
 
-<p align="center">
-  <img src="docs/media/halosight-hero.gif" alt="HaloSight real-time WebGL2 FIRE-2 m12f high-speed 3D orbit and zoom film showing volumetric gas, dark dust lanes, resolved stars, linked CGM sightline spectra, and Dual-Engine astronomy toolkits" width="760">
-</p>
-
-<p align="center">
-  <em>HaloSight real-time WebGL2 science film on FIRE-2 <code>m12f</code>: high-speed 3D orbit and zoom through multiphase volumetric gas, dark dust lanes, and resolved stars, linked to live CGM sightline absorption spectra and Dual-Engine astronomy toolkits.</em>
-</p>
+<p align="center"><em>Under active development. Feedback and pull requests are welcome.</em></p>
 
 ---
 
-## Overview
-
-HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo/FOGGIE, Tipsy, and FITS cubes) into a local Rust engine and links 3D volumetric rendering directly to synthetic absorption spectra, 2D projected field maps, and phase-space diagnostics.
-
-- **Volumetric 3D, Progressive LOD & Astro-3DGS:** Interactive WebGL2/WebGPU raymarching over nested `256^3` grids, **Google-Earth Progressive 3D LOD (`CGSPACK1`)** streaming, and **Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1`)** with WebGPU compute EWA splatting and WebGL2 fallback. Astro-3DGS is used strictly for real-time 3D/2D rendering, while 1D QSO absorption spectroscopy always samples native simulation gas cell/particle properties directly via SALSA Voronoi bisector ray-stepping in `cgs-core` (exact Voronoi cells for Voronoi meshes and the induced Voronoi tessellation over particle seeds for SPH inputs, never splat surrogates). Paired with the **6-Tab Pro 3D Render Studio** (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`).
-- **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
-- **Crisp `yt`-Grade `256^3` 2D Maps, DS9 `.reg` & Blink:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps at crisp `yt`-grade `256^3` resolution with halo-centric `R_vir` framing, DS9 `.reg` region overlays, multi-frame Blink comparison, radial `N(b)` profiles, and sightline `T-n_H` phase diagrams.
-- **120 Labs Hub Tools & 46 Dual-Engine Astronomy Toolkits:** Unified access to **120 astrophysics tools** across 5 science categories, including **46 Dual-Engine Toolkits** that run fast pure-Rust numerical kernels and export reproducible scripts for the upstream Python/CLI packages (`GalaPy`, `rbcodes`, `galax`, `halox`, `DSPS / Diffstar`, `Powderday / Firefly`, `grizli`, `msaexp`, `pyigm`, `PIANISTpy`, `Agama`, `linetools`, `RASCAS / COLT`, `SMART`, `VoigtFit`, `THOR`, `CLOUDY`, `Prospector`, `BAGPIPES`, `CIGALE`, `SKIRT`, `pPXF`, `RADEX`, `PyNeb`, `XSPEC`, and more).
-- **Scripting, MCP & Reproducible Benchmarks:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 38-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 28-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, FITS/CSV/LaTeX exports, and the reproducible *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) and [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)).
-- **Calm Graphite Workbench UX, Zero-CDN `/docs` & Workspace Modes:** Built on the **Calm Graphite** Dark (`#171717` / `#212121` / `#2a2a2a`) and **Warm-Neutral** Light (`#f9f9f9` / `#ffffff` / `#f4f4f4`) theme system (`T`), an offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and a **7-Style live-switchable Icon System** (`Monochrome Integrated` default, plus `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
-
-### Physics Scope and Assumptions
-
-- **Ionization Tables:** Embedded CLOUDY c17.03 lookup tables assume steady-state collisional and photoionization equilibrium (CIE + PIE) under a spatially uniform Faucher-Giguère (2011) UV background with density self-shielding. Non-equilibrium ionization (NEI), local ionizing radiation from star clusters or AGN, and cosmic-ray ionization are not modeled in the default tables.
-- **Line Emission:** 2D line surface brightness maps integrate optically thin volume emissivity; resonance-line radiative transfer (such as Lyα scattering) is not applied in the 2D projection integrator.
-- **Astro-3DGS Rendering Scope:** Training-free, moment-conserving hierarchical Gaussian splats (`CGSSPLT1`, WebGPU compute EWA + WebGL2 fallback) are used strictly for real-time 3D and 2D rendering; 1D QSO absorption spectroscopy never uses splat surrogates and instead samples native simulation gas cell/particle properties directly via SALSA Voronoi bisector ray-stepping (exact Voronoi geometry for Voronoi meshes and the induced Voronoi tessellation over particle seeds for SPH inputs, rather than SPH smoothing-kernel integration).
-- **Benchmarks vs. Simulations:** Synthetic presets such as `demo-cgm` are explicitly labeled in the UI and CLI and kept separate from cosmological simulation cutouts. See [USEOFDATA.md](USEOFDATA.md) for simulation DOIs, atomic data references, and quantization bounds.
-
----
-
-## Research Workspace
-
-All screenshots below are un-retouched captures from Research Mode and adapt to GitHub Light and Dark themes.
-
-### 3D Volumetric Halo and Linked 16-Ion Spectra
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/studio-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/readme/studio-light.png">
-  <img src="docs/readme/studio-dark.png" alt="HaloSight Research Mode showing the Atlas catalog sidebar, 3D WebGL2 TNG50-1 halo, and 16-ion absorption spectra grid (12-ion subset visible in viewport)" width="100%">
-</picture>
-
-*Split Research workspace: simulation Atlas (left), 3D volumetric gas density with active quasar sightline (center), and 16-ion synthetic absorption grid (showing 12 ions in the default viewport) with column density readouts and instrument LSF controls (right).*
-
-### High-Resolution Ion Zoom and Voigt Component Decomposition
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/ion-zoom-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/readme/ion-zoom-light.png">
-  <img src="docs/readme/ion-zoom-dark.png" alt="Ion Zoom modal displaying CIV 1548 Voigt profile fit, 8 velocity components, normalized residuals, and component parameter table" width="100%" loading="lazy">
-</picture>
-
-*Per-ion inspection modal (`CIV 1548`): composite and individual Voigt components, `(O - C) / σ` residuals, `W_r`, `Δv_90`, saturated-line AOD lower limits, and direct LaTeX, PNG, CSV, FITS, and ASCII export.*
-
-### 2D Projected Field Maps and Phase Diagnostics
+## What it does
 
 <table>
 <tr>
-<td width="50%" valign="top">
-<b>2D Field Maps (Projected Column Density &amp; Thermodynamics)</b><br><br>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/field-maps-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/readme/field-maps-light.png">
-  <img src="docs/readme/field-maps-dark.png" alt="2D Field Maps panel showing projected Hydrogen column density across 2.00 R_vir next to the 3D halo" width="100%" loading="lazy">
-</picture>
-<br><sub>Halo-centric 2D projections and slices with configurable weighting, viewing axis, <code>R_vir</code> field of view, and PNG/FITS export.</sub>
+<td width="40%" valign="top">
+
+### Spectra along any sightline
+
+Cast a ray through the halo and every ion updates at once, from H I to O VII, with a mock HST/COS line spread function and noise.
+
 </td>
-<td width="50%" valign="top">
-<b>Radial Column Density &amp; Sightline T–n<sub>H</sub> Phase Locus</b><br><br>
+<td width="60%">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/analysis-phase-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/readme/analysis-phase-light.png">
-  <img src="docs/readme/analysis-phase-dark.png" alt="Analysis panel showing radial log10 N(CIV) versus impact parameter b across 672 sightlines and sightline T-nH phase diagram with CLOUDY ionization contours" width="100%" loading="lazy">
+  <source srcset="docs/readme/spectra.webp" type="image/webp">
+  <img src="docs/readme/spectra.jpg" alt="Spectra tab on one FIRE-2 m12f sightline: hovering the twelve absorption panels, then switching from the grid to the stacked velocity view" width="100%">
 </picture>
-<br><sub>Click any sightline in the radial <code>N(b)</code> scatter plot to jump the 3D ray and spectra; inspect cell-level <code>T–n<sub>H</sub></code> loci against CLOUDY c17.03 ionization contours.</sub>
+</td>
+</tr>
+<tr>
+<td width="60%">
+<picture>
+  <source srcset="docs/readme/ionzoom.webp" type="image/webp">
+  <img src="docs/readme/ionzoom.jpg" alt="Ion Zoom on C IV 1548: Voigt components, residuals and component table" width="100%">
+</picture>
+</td>
+<td width="40%" valign="top">
+
+### Fit and inspect one line
+
+Ion Zoom shows the Voigt components, residuals, W<sub>r</sub>, &Delta;v<sub>90</sub> and AOD column, and exports to LaTeX, CSV and FITS.
+
+</td>
+</tr>
+<tr>
+<td width="40%" valign="top">
+
+### Maps linked to the sightline
+
+Project gas fields along XY, XZ or YZ. The active sightline is drawn on the map and stays in sync with the 3D view.
+
+</td>
+<td width="60%">
+<picture>
+  <source srcset="docs/readme/maps.webp" type="image/webp">
+  <img src="docs/readme/maps.jpg" alt="2D Maps of m12f: O VI and H I column density projections with the sightline overlaid, switching between the XY and XZ axes" width="100%">
+</picture>
+</td>
+</tr>
+<tr>
+<td width="60%">
+<picture>
+  <source srcset="docs/readme/regions.webp" type="image/webp">
+  <img src="docs/readme/regions.jpg" alt="Drawing a circular region on the H I map with region statistics and histogram" width="100%">
+</picture>
+</td>
+<td width="40%" valign="top">
+
+### Regions and photometry
+
+Draw circles, boxes, annuli or polygons for region statistics, cursor profiles and DS9 region files.
+
+</td>
+</tr>
+<tr>
+<td width="40%" valign="top">
+
+### Galaxies, clusters and the cosmic web
+
+The same view opens FIRE-2 and TNG50 halos, TNG-Cluster halos and TNG100 cosmic-web boxes.
+
+</td>
+<td width="60%">
+<img src="docs/readme/scales.jpg" alt="3D renders: FIRE-2 m12f edge-on, TNG50 subhalo 488530 with a sightline, a TNG-Cluster halo, and a TNG100 cosmic-web box" width="100%">
 </td>
 </tr>
 </table>
 
----
+## Screenshots
 
-## Quick Start
+<table>
+<tr>
+<td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/spectra-grid-dark.jpg">
+  <img src="docs/readme/spectra-grid-light.jpg" alt="Spectra grid: twelve CGM transitions along one TNG50 sightline with Voigt fits" width="100%">
+</picture>
+<p align="center"><sub>One sightline through TNG50 subhalo 488530, mock COS line spread function at S/N 25</sub></p>
+</td>
+<td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/ion-zoom-dark.jpg">
+  <img src="docs/readme/ion-zoom-light.jpg" alt="Ion Zoom on a saturated C IV 1548 absorber with eight Voigt components" width="100%">
+</picture>
+<p align="center"><sub>Saturated C IV 1548 absorber, eight Voigt components</sub></p>
+</td>
+</tr>
+</table>
 
-**Prerequisites:** Rust 1.85+ (`cargo`), Node.js 22+ (`npm`), and optionally Python 3 (`numpy`, `h5py` for native `.hdf5`/`.h5` simulation streaming).
+## Also in the box
+
+- Open your own snapshots: IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo, Tipsy, multi-file HDF5 and FITS cubes
+- Ionization from CLOUDY tables, spectra from native gas cells along the ray
+- Render Studio for publication figures: camera presets, stars, slices and PDF or PNG export
+- Remote compute over SSH and Slurm
+- `cgs` command line, a 95-method Python SDK and a 38-tool MCP server for scripting and agents
+- FITS, CSV, LaTeX and VOTable export, plus SAMP and TAP
+- Explorer mode for teaching and outreach
+
+## Install
+
+**Desktop.** Download the installer for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest): `.dmg` for macOS (Apple silicon or Intel), `.msi` or `-setup.exe` for Windows, `.AppImage`, `.deb` or `.rpm` for Linux.
+
+> [!NOTE]
+> macOS builds are not notarized yet. After moving HaloSight to Applications, run `xattr -cr /Applications/HaloSight.app` once.
+
+**From source.** Needs stable Rust and Node.js 22, as in CI. Python 3 with `numpy` and `h5py` is optional, for native HDF5 snapshots.
 
 ```bash
-# 1. Install frontend dependencies and build release binaries + UI bundle
-make setup
-
-# 2. Launch the local workstation server on http://127.0.0.1:8790 (preloads demo-cgm)
-make dev
-
-# 3. Run full local verification (cargo clippy, cargo test, tsc + Vite build)
-make check
-
-#    Run frontend unit tests separately:
-#    cd ui && npm test
+git clone https://github.com/tanmay-starslab/halosight.git
+cd halosight
+make setup   # build the UI and release binaries
+make dev     # serve on http://127.0.0.1:8790
 ```
 
-### Headless CLI (`cgs`)
+`make check` runs clippy, the Rust tests and the UI tests. The [Guide](docs/GUIDE.md) covers the workflow and keyboard shortcuts, and [docs/API.md](docs/API.md) the HTTP API, CLI and SDK.
 
-```bash
-# Cast a 3D SALSA Voronoi sightline and emit an ApJ-formatted LaTeX table
-./target/release/cgs raycast \
-  --snapshot demo-cgm \
-  --origin 25,0,-200 --direction 0,0,1 --length 400 \
-  --latex
+## Physics scope
 
-# Run Dual-Engine Astronomy Toolkits directly from the CLI (16 toolkit subcommands)
-./target/release/cgs galapy --preset highz_dsfg --json
-./target/release/cgs rbcodes --preset cos_ovi_cgm --json
-./target/release/cgs dsps --preset mw_starforming_z0 --json
-```
-
-See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 95-method Python SDK, and 38-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
-
----
-
-## Capabilities and Supported Data
-
-| Area | Details |
-| :--- | :--- |
-| **Simulation Formats** | IllustrisTNG / AREPO, FIRE-2 / GIZMO, SWIFT / EAGLE, SIMBA, RAMSES, Enzo / FOGGIE, Tipsy / ChaNGa, multi-file `snapdir_*` HDF5, Astropy ECSV, 2D/3D/4D FITS cubes, and any other 3D format yt reads (FLASH, Gadget binary, AMReX, ...). |
-| **Core Rust Engine (`cgs-core`)** | 136 public scientific modules: exact Voronoi ray-stepping, Morton Z-order flat BVH multi-sightline queries, FP64 Weideman Voigt profiles, CLOUDY c17.03 ionization and emissivity tables, on-demand `N^3` voxelizer, and Arrow IPC streaming. |
-| **Spectroscopy & Analysis** | 16-ion absorption grids, Ion Zoom Voigt fitting, blind line finding, Bayesian CLOUDY photoionization MCMC, radial/azimuthal profiles, covering fractions, and linked 3D/2D brushing. |
-| **120 Labs Hub Tools & 46 Dual-Engine Toolkits** | 120 categorized astrophysics tools across 5 science domains and 46/46 Dual-Engine Toolkits (`/api/toolkits/<slug>/{status,run}`), running pure-Rust kernels (upstream execution for pyneb and rbcodes; see [docs/TOOLKIT_UPSTREAM_MATRIX.md](docs/TOOLKIT_UPSTREAM_MATRIX.md)) across SED synthesis, CGM spectroscopy, galactic dynamics, MCRT, lensing, cosmology, and compact objects. |
-| **3D Render Studio, LOD & Astro-3DGS** | 6-Tab Pro 3D Render Studio (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`), Google-Earth Progressive 3D LOD (`CGSPACK1`), Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1`, WebGPU compute EWA + WebGL2 fallback for 3D/2D rendering only), crisp `yt`-grade `256^3` 2D maps, DS9 `.reg` overlays, and Frame Blink. |
-| **Calm Graphite Workbench & Zero-CDN `/docs`** | Calm Graphite Dark / Warm-Neutral Light themes, quiet borderless chrome, offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and 7-Style live-switchable Icon System (`Monochrome Integrated` default, `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). |
-| **Remote Compute, SDK & Benchmarks** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 38-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), live IVOA TAP/ADQL queries, and the *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)). |
-
----
-
-## Architecture
-
-HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum HTTP + WebSocket workstation server (`cgs-server`) and the lazy code-split TypeScript + WebGL2/WebGPU frontend (`ui/`), with off-thread WebWorker binary volume decoding. See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants (C1–C6), binary wire formats (`CGS1`, `CGS3`, `TNGS`), and ADRs, and [docs-site/index.html](docs-site/index.html) for `CGSPACK1` / `CGSSPLT1` offline pack specifications.
-
-<img src="assets/diagrams/architecture.svg" alt="HaloSight four-tier architecture diagram" width="900">
+- Ionization uses CLOUDY c17.03 equilibrium tables (collisional plus photoionization) under a uniform Faucher-Gigu&egrave;re (2011) UV background with self-shielding. Non-equilibrium and local radiation fields are not modelled.
+- Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
+- Gaussian splats are used for 3D and 2D rendering only. Spectra always sample the native simulation cells.
+- Synthetic presets are labelled `demo-*` and kept apart from simulation data.
 
 <details>
-<summary><b>Radiative-Transfer Physics Pipeline</b></summary>
+<summary>Architecture and benchmarks</summary>
 
 <br>
 
-<img src="assets/diagrams/physics-pipeline.svg" alt="Six-stage radiative-transfer pipeline from snapshot to Voigt kinematics" width="900">
+A pure-Rust engine (`cgs-core`) does the ray casting, Voigt profiles and ionization, `cgs-server` serves it over HTTP, and a TypeScript and WebGL2 interface runs in the browser or the Tauri desktop app. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+<img src="assets/diagrams/architecture.svg" alt="HaloSight architecture" width="900">
+
+Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/benchmark_summary.md) and [paper/paper.md](paper/paper.md). `make bench` reproduces the local ray-cast and voxelizer timings.
 
 </details>
 
----
-
-## Measured Performance
-
-Release builds (`cargo build --release --workspace`) measured against `cgs-server` endpoints and local simulation cutouts ([paper/paper.md](paper/paper.md) documents the workstation timing measurements, `make bench` reproduces local raycast and voxelizer timings, [paper/benchmark_summary.md](paper/benchmark_summary.md) covers the 10 automated physics-accuracy verification benchmarks, and [scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py) reproduce the *Astronomy & Computing* Astro-3DGS moment-conservation benchmarks and paper figures):
-
-| Operation | Dataset / Scope | Measured Result |
-| :--- | :--- | ---: |
-| **Adaptive SVO Ray Traversal** (`POST /api/svo/benchmark`) | Empty-space skipping sparse brick octree vs. dense grid | `203x` speedup |
-| **BVH Multi-Sightline Ray Query** | 64 parallel sightlines across Rayon threads | `10.89x` speedup (`205 Mcells/s`) |
-| **SALSA Voronoi Ray Cast** (`POST /api/ray/cast`) | 2,028,706-cell TNG50-1 HDF5 cutout (`512` samples) | `1.01 ms` |
-| **16-Ion FP64 Weideman Voigt Synthesis** | 2,028,706-cell TNG50-1 cutout (`501` velocity pixels) | `58.06 ms` |
-| **Local SSD Cache Hit** (`X-CGS-Cache: HIT`) | Repeat cube and sightline fetches | `< 1 ms` |
-| **Simulation Header Inspect** (`POST /api/simulation/inspect`) | Multi-file FIRE-2 snapdir, FITS 3D cube, 31 GB SIMBA | `2–75 ms` |
-| **On-Demand `N^3` Voxelizer** (`Pth`, `K`, `EM`, `tcool`, `Mach`, `SB`) | `demo-cgm` `128^3` / TNG50 2.03M `128^3` | `103–127 ms` / `477–679 ms` |
-
----
-
-## Desktop Releases
-
-Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and the WebGL2 UI with no Rust or Python toolchain required. Download from [GitHub Releases](https://github.com/tanmay-starslab/halosight/releases).
-
-| Platform | Architecture | Installer Format |
-| :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64`) / Intel (`x86_64`) | `.dmg` |
-| **Windows** | 64-bit (`x86_64`) | `.msi`, `-setup.exe` |
-| **Linux** | 64-bit (`x86_64`) | `.AppImage`, `.deb`, `.rpm` |
-
-> **macOS First Launch:** Release `.dmg` builds are ad-hoc signed rather than Apple-notarized. After moving **HaloSight.app** to `/Applications`, run once in Terminal:
-> ```bash
-> xattr -cr "/Applications/HaloSight.app"
-> ```
-
----
-
 ## Documentation
 
-| Document | Scope |
+| | |
 | :--- | :--- |
-| [docs/README.md](docs/README.md) | Documentation index |
-| [docs-site/index.html](docs-site/index.html) | Offline Zero-CDN `/docs` workstation documentation portal |
-| [docs/GUIDE.md](docs/GUIDE.md) | User guide, Research and Explorer workflows, keyboard shortcuts |
-| [docs/API.md](docs/API.md) | REST HTTP and WebSocket (`/ws/telemetry`, `/ws/live`) API reference |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | System invariants, crate/UI layout, wire contracts, and ADRs |
-| [USEOFDATA.md](USEOFDATA.md) | Simulation DOIs, CLOUDY c17.03 provenance, and physical limits |
-| [paper/paper.md](paper/paper.md) | JOSS manuscript draft and verification benchmarks ([summary](paper/benchmark_summary.md)) |
-| [docs/QA.md](docs/QA.md) | Automated Playwright visual regression and cache QA harness |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | macOS Gatekeeper, HDF5 bridge, WebGL2, and port troubleshooting |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Developer workflow and repository invariants |
+| [Guide](docs/GUIDE.md) | Workflows and shortcuts |
+| [API](docs/API.md) | HTTP, WebSocket, CLI, SDK and MCP reference |
+| [Use of data](USEOFDATA.md) | Simulation DOIs, CLOUDY provenance and limits |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | macOS Gatekeeper, HDF5, WebGL2 and ports |
+| [Contributing](CONTRIBUTING.md) | Developer workflow and repository rules |
 
----
+## Citation
 
-## Citation and License
-
-If HaloSight contributes to your research, please cite [CITATION.cff](CITATION.cff) alongside the simulation suites and CLOUDY tables documented in [USEOFDATA.md](USEOFDATA.md):
+If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cff), together with the simulations and CLOUDY tables listed in [USEOFDATA.md](USEOFDATA.md).
 
 ```bibtex
 @software{Singh2026HaloSight,
@@ -235,4 +210,6 @@ If HaloSight contributes to your research, please cite [CITATION.cff](CITATION.c
 }
 ```
 
-MIT License (`Copyright (c) 2026 Tanmay Singh (StarsLab)`). See [LICENSE](LICENSE).
+## License
+
+MIT. See [LICENSE](LICENSE). Simulation data and tables keep their own terms: [USEOFDATA.md](USEOFDATA.md).

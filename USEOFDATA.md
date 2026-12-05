@@ -86,3 +86,23 @@ Researchers citing quantitative measurements from HaloSight should note the foll
 - **Emission Table Redshift Baseline:** `cloudy_emissivity_z0.bin` stores emissivities tabulated at $z = 0$ UVB while scaling surface brightness by cosmological $(1+z)^{-4}$; high-redshift ($z > 1$) photoionized emission lines should therefore be interpreted with caution when the UVB intensity differs significantly from $z = 0$.
 - **Single-Element Solar Abundance Ratios:** Ion densities scale linearly with total metallicity $Z/Z_\odot$ assuming solar relative abundance patterns (Asplund et al. 2009 / GASS10) rather than individual tracked nucleosynthetic yields (`[alpha/Fe]`, `[C/O]`) unless provided directly per cell.
 - **Line-of-Sight Kinematics:** Voigt synthesis incorporates bulk cell peculiar velocity $v_{\mathrm{LOS}}$ and thermal broadening $b_{\mathrm{th}} = \sqrt{2 k_B T / m_{\mathrm{ion}}}$; unresolved sub-grid microturbulence is not added artificially unless configured by the user.
+
+---
+
+## 6. Data Attribution & Third-Party Simulation Notice
+
+The MIT License in [LICENSE](LICENSE) applies exclusively to the first-party source code,
+documentation, and vector brand assets of HaloSight.
+
+Hosted volumetric cubes, sightline catalogs, photoionization/emission tables,
+and any locally loaded simulation snapshots remain the scientific intellectual
+property of their respective collaborations and authors, including:
+IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) & TNG-Cluster, Illustris-1, FIRE-2,
+SIMBA, EAGLE / Swift-EAGLE, Auriga, CAMELS, AGORA, TIGRESS, STARFORGE / SILCC,
+Enzo / FOGGIE, Athena++, RAMSES, and CLOUDY c17.03 (Ferland et al. 2017; FG11
+UVB; GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
+1996 atomic data).
+
+Publications using derived visualizations, column densities, equivalent widths,
+or synthetic spectra produced with HaloSight must cite the relevant
+upstream simulation papers and CLOUDY release listed in this document.
