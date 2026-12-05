@@ -280,6 +280,19 @@
   grid-column: span 2;
 }
 
+.uimp-units-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.uimp-select:disabled,
+.uimp-num-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .uimp-select,
 .uimp-num-input {
   height: 27px;
