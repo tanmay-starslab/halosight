@@ -7,15 +7,16 @@
 //! local Python/JAX (`pianistpy`) bridge probe:
 //!
 //! - **Spherical Halo Density Profiles**:
-//!   NFW, Hernquist, general Dehnen ($\gamma \in [0, 2.5]$), and Plummer profiles with
-//!   optional smooth energy/radius truncation at $r_t$.
+//!   NFW, Hernquist, general Dehnen ($\gamma \in [0, 2)$), and Plummer profiles with
+//!   a radial density taper at $r_t$. The taper is a HaloSight approximation, not
+//!   PIANISTpy's phase-space (lowered-DF) truncation; the exported script calls upstream for that.
 //! - **Velocity Anisotropy $\beta(r)$**:
 //!   Isotropic ($\beta = 0$), Osipkov-Merritt ($\beta(r) = r^2 / (r^2 + r_a^2)$), and
 //!   Cuddeford ($\beta(r) = (r^2 + \beta_0 r_a^2) / (r^2 + r_a^2)$).
 //! - **Self-Consistent Potential & Eddington / Anisotropic DF $f(E, L)$**:
 //!   Numerical Poisson integration on a high-resolution logarithmic radial grid,
-//!   Eddington / Osipkov-Merritt / Cuddeford Abel inversion for $f(Q)$ with non-negativity
-//!   checks, spherical Jeans radial/tangential velocity dispersions $\sigma_r(r), \sigma_t(r)$,
+//!   Eddington / Osipkov-Merritt / Cuddeford Abel inversion for $f(Q)$; a model whose $f(Q)$
+//!   is negative anywhere on the dense table is rejected, as upstream raises `UnphysicalModelError`, spherical Jeans radial/tangential velocity dispersions $\sigma_r(r), \sigma_t(r)$,
 //!   and projected surface density $\Sigma(R)$ + line-of-sight dispersion $\sigma_{\rm LOS}(R)$.
 //! - **Seeded N-Body Particle IC Sampler & Virial Check**:
 //!   Deterministic inverse-CDF radial sampling + bound anisotropic velocity sampling with
@@ -36,7 +37,8 @@ const MIN_RADIAL_BINS: usize = 24;
 const MAX_RADIAL_BINS: usize = 160;
 const INTERNAL_GRID_N: usize = 384;
 const MAX_PRESET_ID_LEN: usize = 64;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// Importing jax + pianistpy takes ~2 s on an idle node; leave headroom for a loaded one.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PianistpyBridgeStatus)>>> = OnceLock::new();
@@ -110,7 +112,7 @@ pub struct PianistpyToolkitRequest {
     pub mass_msun: f64,
     /// Scale radius `r_s` in `kpc` (range `[1e-4, 5000.0]`).
     pub r_s_kpc: f64,
-    /// Inner logarithmic slope `gamma` for Dehnen profile (range `[0.0, 2.5]`).
+    /// Inner logarithmic slope `gamma` for Dehnen profile (range `[0.0, 2.0)`).
     pub dehnen_gamma: f64,
     /// Velocity anisotropy model (`isotropic`, `osipkov_merritt`, `cuddeford`).
     pub anisotropy: AnisotropyModel,
@@ -118,9 +120,10 @@ pub struct PianistpyToolkitRequest {
     pub r_a_kpc: f64,
     /// Central anisotropy `beta_0` for Cuddeford model (range `[-0.5, 0.5]`).
     pub beta_0: f64,
-    /// Phase-space / energy truncation radius `r_t` in `kpc` (must be `> 1.5 * r_s_kpc`).
+    /// Outer radius `r_t` in `kpc` where the density taper reaches zero (must be `> 1.5 * r_s_kpc`).
     pub r_t_kpc: f64,
-    /// Enable smooth exponential-sech truncation taper approaching `r_t_kpc`.
+    /// Smooth radial density taper `cos^2(pi r / 2 r_t) exp(-r^2 / 2 r_t^2)` (HaloSight approximation);
+    /// `false` cuts the density sharply at `r_t`.
     pub smooth_truncation: bool,
     /// Number of radial profile sample points (range `[24, 160]`).
     pub n_radial: usize,
@@ -288,7 +291,7 @@ pub fn pianistpy_presets() -> Vec<PianistpyPreset> {
         PianistpyPreset {
             id: "mw_nfw_om".to_string(),
             name: "Milky Way NFW (Osipkov-Merritt)".to_string(),
-            summary: "Phase-space truncated NFW dark halo with Osipkov-Merritt radial anisotropy transition at r_a = 25 kpc.".to_string(),
+            summary: "Radially tapered NFW dark halo with Osipkov-Merritt radial anisotropy transition at r_a = 25 kpc.".to_string(),
             request: PianistpyToolkitRequest {
                 preset_id: "mw_nfw_om".to_string(),
                 profile: HaloProfileKind::Nfw,
@@ -386,8 +389,9 @@ fn validate_request(req: &PianistpyToolkitRequest) -> Result<(), String> {
     if !req.r_s_kpc.is_finite() || req.r_s_kpc < 1.0e-4 || req.r_s_kpc > 5_000.0 {
         return Err("r_s_kpc must be finite and in [1e-4, 5000] kpc".to_string());
     }
-    if !req.dehnen_gamma.is_finite() || req.dehnen_gamma < 0.0 || req.dehnen_gamma > 2.5 {
-        return Err("dehnen_gamma must be finite and in [0.0, 2.5]".to_string());
+    // gamma >= 2 makes the central potential diverge (as upstream DoublePowerLaw requires gamma < 2).
+    if !req.dehnen_gamma.is_finite() || req.dehnen_gamma < 0.0 || req.dehnen_gamma >= 2.0 {
+        return Err("dehnen_gamma must be finite and in [0.0, 2.0)".to_string());
     }
     if !req.r_a_kpc.is_finite() || req.r_a_kpc < 1.0e-4 || req.r_a_kpc > 1.0e5 {
         return Err("r_a_kpc must be finite and in [1e-4, 1e5] kpc".to_string());
@@ -400,6 +404,20 @@ fn validate_request(req: &PianistpyToolkitRequest) -> Result<(), String> {
             "r_t_kpc must be finite, strictly greater than 1.5 * r_s_kpc, and <= 50000 kpc"
                 .to_string(),
         );
+    }
+    // Cusp-slope / central-anisotropy theorem (An & Evans 2006): a non-negative DF needs gamma >= 2 beta_0.
+    if req.anisotropy == AnisotropyModel::Cuddeford {
+        let gamma = match req.profile {
+            HaloProfileKind::Nfw | HaloProfileKind::Hernquist => 1.0,
+            HaloProfileKind::Dehnen => req.dehnen_gamma,
+            HaloProfileKind::Plummer => 0.0,
+        };
+        if gamma < 2.0 * req.beta_0 {
+            return Err(format!(
+                "unphysical model: inner slope gamma = {gamma} is below 2 beta_0 = {} (An & Evans 2006); lower beta_0",
+                2.0 * req.beta_0
+            ));
+        }
     }
     if req.n_radial < MIN_RADIAL_BINS || req.n_radial > MAX_RADIAL_BINS {
         return Err(format!(
@@ -450,7 +468,7 @@ fn eval_raw_density(
     }
 }
 
-/// Smooth energy/radius truncation taper factor in `[0, 1]`.
+/// Smooth radial density taper factor in `[0, 1]` (HaloSight approximation).
 #[cfg(test)]
 fn truncation_taper(r: f64, r_t: f64, smooth: bool) -> f64 {
     if r >= r_t {
@@ -1431,12 +1449,16 @@ fn generate_pianistpy_script(req: &PianistpyToolkitRequest) -> String {
     };
     format!(
         r#"#!/usr/bin/env python3
-"""Executable PIANISTpy anisotropic phase-space-truncated halo IC generator.
-Generated by HaloSight Dual-Engine PIANISTpy Studio.
+"""Anisotropic spherical halo N-body ICs, exported by HaloSight PIANISTpy Studio.
 
-Uses the external `pianistpy` + JAX engine when installed and falls back to a
-self-consistent NumPy/SciPy Eddington/Osipkov-Merritt/Cuddeford DF sampler so
-running this script always writes the configured 6D N-body IC table to disk.
+With `pianistpy` installed (pip install pianistpy; Python >= 3.11) the model is solved
+and sampled by upstream PIANISTpy (Chiang, van den Bosch & Schive 2026, arXiv:2610.28758),
+which truncates the distribution function in phase space at r_t. Its particles therefore
+differ from the in-app native solver, whose truncation is a radial density taper, and
+SMOOTH_TRUNCATION is ignored. Any upstream error stops the script.
+
+Without pianistpy the script falls back to a NumPy Eddington/Osipkov-Merritt/Cuddeford
+DF sampler with the native radial taper. The last line printed names the engine used.
 """
 import csv
 import math
@@ -1489,34 +1511,41 @@ def truncated_density(r: np.ndarray) -> np.ndarray:
 
 
 def sample_with_pianistpy() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Invoke external PIANISTpy + JAX when installed and API-compatible."""
+    """Solve and sample with upstream PIANISTpy; None only when it is not installed."""
     try:
-        import jax
-        import pianistpy
+        import pianistpy as pp
     except ImportError as exc:
-        print(f"Optional external PIANISTpy/JAX not installed ({{exc}}); using NumPy DF fallback.")
-        print("Install via: pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git")
+        print(f"pianistpy not installed ({{exc}}); using the NumPy DF fallback.")
+        print("Install with: pip install pianistpy  (Python >= 3.11)")
         return None
 
-    print(f"Loaded PIANISTpy {{getattr(pianistpy, '__version__', 'installed')}} with JAX {{jax.__version__}}")
-    sampler_cls = getattr(pianistpy, "Sampler", None)
-    if sampler_cls is not None and hasattr(pianistpy, "models"):
-        try:
-            model_fn = getattr(pianistpy.models, PROFILE, None)
-            if callable(model_fn):
-                model = model_fn(
-                    mass=MASS_MSUN,
-                    r_s=R_S_KPC,
-                    r_t=R_T_KPC,
-                    r_a=R_A_KPC,
-                    beta_0=BETA_0 if ANISOTROPY == "cuddeford" else 0.0,
-                )
-                sampler = sampler_cls(model)
-                pos, vel, mass = sampler.sample(N_PARTICLES, seed=SEED)
-                return np.asarray(pos, dtype=float), np.asarray(vel, dtype=float), np.asarray(mass, dtype=float)
-        except Exception as exc:
-            print(f"PIANISTpy high-level call adapted via self-consistent DF solver ({{exc}}).")
-    return None
+    if PROFILE == "nfw":
+        profile = pp.DoublePowerLaw.nfw()
+    elif PROFILE == "hernquist":
+        profile = pp.DoublePowerLaw.hernquist()
+    elif PROFILE == "plummer":
+        profile = pp.DoublePowerLaw.plummer()
+    else:
+        profile = pp.DoublePowerLaw(rho_alpha=1.0, rho_beta=4.0, rho_gamma=DEHNEN_GAMMA)
+    if ANISOTROPY == "isotropic":
+        anisotropy = pp.Anisotropy()
+    else:
+        beta_c = BETA_0 if ANISOTROPY == "cuddeford" else 0.0
+        anisotropy = pp.Anisotropy(beta_c=beta_c, r_a=R_A_KPC / R_S_KPC, kind="I")
+    model = pp.solve(pp.Component(profile, anisotropy), pp.Truncation(r_t=R_T_KPC / R_S_KPC))
+    particles = pp.Sampler(model).sample(N_PARTICLES, seed=SEED)
+
+    # Internal units: G = r_0 = 1 and Psi(0) = 1. MASS_MSUN is the untruncated profile mass
+    # (NFW: inside 10 r_s), the same normalisation as the HaloSight native solver.
+    m_ref = float(profile.mass(10.0)) if PROFILE == "nfw" else float(profile.mass_total)
+    m_unit = MASS_MSUN / m_ref
+    v_unit = math.sqrt(G_KPC_KMS2_MSUN * m_unit / R_S_KPC)
+    print(f"PIANISTpy {{pp.__version__}} solved the model (validation tier {{model.validation.tier}})")
+    return (
+        np.asarray(particles.position, dtype=float) * R_S_KPC,
+        np.asarray(particles.velocity, dtype=float) * v_unit,
+        np.asarray(particles.mass, dtype=float) * m_unit,
+    )
 
 
 def sample_df_equilibrium() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1564,6 +1593,7 @@ def sample_df_equilibrium() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         * math.gamma(0.5 + beta0)
     ) if (1e-3 < alpha < 1.0 - 1e-3) else 1.0 / (2.0 * math.pi**2)
     u_quad = np.linspace(0.0, 1.0, 65)
+    trapezoid = np.trapezoid if hasattr(np, "trapezoid") else np.trapz  # np.trapz is gone in NumPy >= 2.4
     for idx, q in enumerate(q_grid[1:], start=1):
         if alpha <= 1e-3:
             f_q[idx] = float(np.interp(q, psi_inc, drho)) / (2.0 * math.pi**2)
@@ -1573,7 +1603,7 @@ def sample_df_equilibrium() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             one_m_a = 1.0 - alpha
             psi_vals = q * (1.0 - u_quad ** (1.0 / one_m_a))
             d2_vals = np.interp(psi_vals, psi_inc, d2rho)
-            integ = (q**one_m_a / one_m_a) * float(getattr(np, "trapezoid", np.trapz)(d2_vals, u_quad))
+            integ = (q**one_m_a / one_m_a) * float(trapezoid(d2_vals, u_quad))
             f_q[idx] = pref * (integ + drho[0] / (q**alpha))
     f_q = np.maximum(f_q, 0.0)
 
@@ -1624,8 +1654,10 @@ def sample_df_equilibrium() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def main() -> None:
     res = sample_with_pianistpy()
+    engine = "pianistpy"
     if res is None:
         pos, vel, masses = sample_df_equilibrium()
+        engine = "numpy-fallback"
     else:
         pos, vel, masses = res
 
@@ -1651,7 +1683,7 @@ def main() -> None:
                 f"{{vel[idx, 2]:.4f}}",
                 f"{{masses[idx]:.6e}}",
             ])
-    print(f"Wrote {{len(masses)}} {{PROFILE}} ({{ANISOTROPY}}) particles to {{OUTPUT_CSV}} (2T/|W| = {{virial:.3f}})")
+    print(f"Wrote {{len(masses)}} {{PROFILE}} ({{ANISOTROPY}}) particles to {{OUTPUT_CSV}} (engine={{engine}}, 2T/|W| = {{virial:.3f}}, M = {{float(np.sum(masses)):.4e}} Msun)")
 
 
 if __name__ == "__main__":
@@ -1673,11 +1705,15 @@ if __name__ == "__main__":
 }
 
 fn pianistpy_bibtex() -> String {
-    r#"@misc{ChiangPIANISTpy,
-  author       = {Chiang, Barry T.},
-  title        = {{PIANISTpy}: Particle Initial conditions with ANISoTropy},
-  howpublished = {GitHub repository, \url{https://github.com/barrytchiang/PIANISTpy}},
-  year         = {2024}
+    r#"@article{Chiang2026PIANISTpy,
+  author        = {Chiang, Barry T. and van den Bosch, Frank C. and Schive, Hsi-Yu},
+  title         = {{PIANISTpy}: A JAX-based Python package for velocity-anisotropic astrophysical equilibrium models},
+  journal       = {arXiv e-prints},
+  year          = {2026},
+  eprint        = {2610.28758},
+  archivePrefix = {arXiv},
+  doi           = {10.48550/arXiv.2610.28758},
+  url           = {https://github.com/barrytchiang/PIANISTpy}
 }
 
 @book{BinneyTremaine2008,
@@ -1708,6 +1744,15 @@ pub fn run_pianistpy_toolkit(
 
     let grid = build_halo_grid(req);
     let df = compute_df_profile(req, &grid);
+    // No silent clamping: a negative f(Q) means no equilibrium exists for these inputs.
+    if let Some(k) = df.f_q_grid.iter().position(|&f| f < 0.0 || !f.is_finite()) {
+        let q_max = df.q_grid.last().copied().unwrap_or(1.0).max(1.0e-300);
+        return Err(format!(
+            "unphysical model: the distribution function f(Q) is negative at Q / Psi_0 = {:.3}; \
+             no equilibrium exists (raise r_a, lower beta_0, or use the smooth taper)",
+            df.q_grid[k] / q_max
+        ));
+    }
     let los_profile = compute_los_profile(&grid, req.n_radial);
     let (particles, virial) = sample_particles_and_virial(req, &grid, &df);
     let df_profile = df.points;
@@ -1797,7 +1842,7 @@ pub fn detect_local_pianistpy_bridge() -> PianistpyBridgeStatus {
         scipy_available: false,
         scipy_version: None,
         external_bridge_ready: false,
-        install_command: "pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git".to_string(),
+        install_command: "pip install pianistpy  # Python >= 3.11; pulls jax < 0.10.2".to_string(),
     };
 
     let probe_script = r#"import json, sys
@@ -1957,7 +2002,7 @@ mod tests {
     fn bridge_status_reports_native_available() {
         let status = detect_local_pianistpy_bridge();
         assert!(status.native_available);
-        assert!(status.install_command.contains("PIANISTpy"));
+        assert!(status.install_command.starts_with("pip install pianistpy"));
     }
 
     #[test]
@@ -2026,6 +2071,11 @@ mod tests {
         assert!(res.run_pianistpy_py.contains("sample_with_pianistpy"));
         assert!(res.run_pianistpy_py.contains("sample_df_equilibrium"));
         assert!(res.run_pianistpy_py.contains("csv.writer"));
+        // pianistpy 1.0.2 API (no `pianistpy.models`), and no eager np.trapz (removed in NumPy 2.4).
+        assert!(res.run_pianistpy_py.contains("pp.solve(pp.Component(profile, anisotropy), pp.Truncation(r_t="));
+        assert!(res.run_pianistpy_py.contains("pp.Sampler(model).sample(N_PARTICLES, seed=SEED)"));
+        assert!(!res.run_pianistpy_py.contains("pianistpy.models"));
+        assert!(!res.run_pianistpy_py.contains("getattr(np, \"trapezoid\", np.trapz)"));
     }
 
     #[test]
@@ -2219,5 +2269,173 @@ mod tests {
                 assert!(rel(grid.sigma_r[i], sr_ref) <= 1.0e-12, "sigma_r mismatch in {}", preset.id);
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod physics_pin_tests {
+    use super::*;
+
+    /// Isotropic Hernquist with r_t = 5e4 a, effectively untruncated.
+    fn hernquist_untruncated() -> PianistpyToolkitRequest {
+        PianistpyToolkitRequest {
+            preset_id: "pin_hernquist".to_string(),
+            profile: HaloProfileKind::Hernquist,
+            anisotropy: AnisotropyModel::Isotropic,
+            mass_msun: 1.0e10,
+            r_s_kpc: 1.0,
+            r_t_kpc: 5.0e4,
+            smooth_truncation: true,
+            ..PianistpyToolkitRequest::default()
+        }
+    }
+
+    #[test]
+    fn hernquist_isotropic_df_matches_hernquist_1990_closed_form() {
+        // Hernquist (1990) eq. 17; Binney & Tremaine (2008) eq. 4.51. Shape cross-checked against
+        // pianistpy.df.analytic.hernquist_df (constant ratio over E).
+        let req = hernquist_untruncated();
+        let grid = build_halo_grid(&req);
+        let df = compute_df_profile(&req, &grid);
+        let (m, a) = (req.mass_msun, req.r_s_kpc);
+        let v_g = (G_KPC_KMS2_MSUN * m / a).sqrt();
+        let psi_max = *df.q_grid.last().unwrap();
+        let mut worst: f64 = 0.0;
+        for &q_norm in &[0.02, 0.05, 0.1, 0.2, 0.4, 0.64] {
+            let q = q_norm * psi_max;
+            let f_native = interp_increasing(&df.q_grid, &df.f_q_grid, q);
+            // Native Psi is measured from Phi(r_t); the analytic E from Phi(infinity) = 0.
+            let e = (q - grid.phi_trunc) / (v_g * v_g);
+            let s = e.sqrt();
+            let f_exact = m / (8.0 * 2.0_f64.sqrt() * PI.powi(3) * a.powi(3) * v_g.powi(3))
+                * (1.0 - e).powf(-2.5)
+                * (3.0 * s.asin() + s * (1.0 - e).sqrt() * (1.0 - 2.0 * e) * (8.0 * e * e - 8.0 * e - 3.0));
+            let rel = (f_native / f_exact - 1.0).abs();
+            worst = worst.max(rel);
+            assert!(rel < 0.02, "f(E) at Q/Psi0 = {q_norm}: native {f_native:e} vs exact {f_exact:e} ({rel:.4})");
+        }
+        eprintln!("Hernquist f(E) worst relative error {worst:.4}");
+    }
+
+    #[test]
+    fn hernquist_isotropic_sigma_r_matches_hernquist_1990_closed_form() {
+        // Hernquist (1990) eq. 10.
+        let req = hernquist_untruncated();
+        let grid = build_halo_grid(&req);
+        let (m, a) = (req.mass_msun, req.r_s_kpc);
+        for &x in &[0.1_f64, 0.5, 1.0, 2.0, 5.0] {
+            let s2 = G_KPC_KMS2_MSUN * m / (12.0 * a)
+                * (12.0 * x * (1.0 + x).powi(3) * ((1.0 + x) / x).ln()
+                    - x / (1.0 + x) * (25.0 + 52.0 * x + 42.0 * x * x + 12.0 * x.powi(3)));
+            let native = interp_increasing(&grid.r, &grid.sigma_r, x * a);
+            let rel = (native / s2.sqrt() - 1.0).abs();
+            assert!(rel < 0.01, "sigma_r({x} a): native {native} vs exact {} ({rel:.4})", s2.sqrt());
+        }
+    }
+
+    #[test]
+    fn unphysical_models_are_rejected_not_clamped() {
+        // Cusp-slope theorem: Plummer (gamma = 0) cannot host beta_0 = 0.5.
+        let mut plummer = pianistpy_presets()[3].request.clone();
+        plummer.beta_0 = 0.5;
+        let err = run_pianistpy_toolkit(&plummer).expect_err("Plummer beta_0 = 0.5 must be rejected");
+        assert!(err.contains("2 beta_0"), "{err}");
+
+        // Osipkov-Merritt r_a far inside the core: f(Q) < 0 (upstream raises UnphysicalModelError).
+        let mut om = pianistpy_presets()[1].request.clone();
+        om.anisotropy = AnisotropyModel::OsipkovMerritt;
+        om.r_a_kpc = 1.0e-4;
+        let err = run_pianistpy_toolkit(&om).expect_err("Hernquist OM r_a = 1e-4 kpc must be rejected");
+        assert!(err.contains("negative"), "{err}");
+
+        // gamma >= 2: the central potential diverges.
+        let mut dehnen = pianistpy_presets()[2].request.clone();
+        dehnen.dehnen_gamma = 2.4;
+        assert!(run_pianistpy_toolkit(&dehnen).is_err());
+
+        // Every accepted preset has f(Q) >= 0 on the whole dense table.
+        for preset in pianistpy_presets() {
+            let res = run_pianistpy_toolkit(&preset.request).expect("preset must solve");
+            assert!(res.virial.df_non_negative, "{}", preset.id);
+        }
+    }
+
+    fn python_with_numpy() -> Option<String> {
+        ["python3", "python"].into_iter().map(String::from).find(|bin| {
+            Command::new(bin)
+                .args(["-c", "import numpy"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+    }
+
+    fn run_script(python: &str, script: &str, hide_pianistpy: bool) -> (String, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-pianistpy-script-{}-{}",
+            std::process::id(),
+            hide_pianistpy
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run_pianistpy.py"), script).unwrap();
+        let runner = if hide_pianistpy {
+            "import runpy, sys; sys.modules['pianistpy'] = None; runpy.run_path('run_pianistpy.py', run_name='__main__')"
+        } else {
+            "import runpy; runpy.run_path('run_pianistpy.py', run_name='__main__')"
+        };
+        let out = Command::new(python).arg("-c").arg(runner).current_dir(&dir).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "script failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let csv_name = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().ends_with("_ic.csv"))
+            .expect("script must write the IC CSV")
+            .path();
+        let rows = std::fs::read_to_string(&csv_name).unwrap().lines().map(String::from).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (stdout, rows)
+    }
+
+    #[test]
+    fn exported_script_numpy_fallback_runs_on_installed_numpy() {
+        // CI installs the current NumPy (>= 2.4, no np.trapz), which is the case that used to crash.
+        let Some(python) = python_with_numpy() else {
+            eprintln!("skipping: no python with numpy on PATH");
+            return;
+        };
+        let mut req = pianistpy_presets()[2].request.clone(); // Dehnen + Cuddeford exercises the trapezoid path
+        req.n_particles = 200;
+        let res = run_pianistpy_toolkit(&req).unwrap();
+        let (stdout, rows) = run_script(&python, &res.run_pianistpy_py, true);
+        assert!(stdout.contains("engine=numpy-fallback"), "{stdout}");
+        assert_eq!(rows.len(), req.n_particles + 1);
+    }
+
+    #[test]
+    fn exported_script_runs_upstream_pianistpy_when_available() {
+        // Opt-in (an upstream solve takes about a minute): CGS_PIANISTPY_PYTHON=/path/to/python with pianistpy.
+        let Ok(python) = std::env::var("CGS_PIANISTPY_PYTHON") else {
+            eprintln!("skipping: set CGS_PIANISTPY_PYTHON to a python with pianistpy installed");
+            return;
+        };
+        let mut req = pianistpy_presets()[1].request.clone(); // dwarf Hernquist, isotropic
+        req.n_particles = 300;
+        let res = run_pianistpy_toolkit(&req).unwrap();
+        let (stdout, rows) = run_script(&python, &res.run_pianistpy_py, false);
+        assert!(stdout.contains("engine=pianistpy"), "{stdout}");
+        assert_eq!(rows.len(), req.n_particles + 1);
+        // Upstream mass_t = 0.6828 M0 for r_t = 12.5 a; the native taper gives 0.6854 M0.
+        let mass: f64 = rows[1..]
+            .iter()
+            .map(|r| r.rsplit(',').next().unwrap().parse::<f64>().unwrap())
+            .sum();
+        let rel = (mass / res.virial.total_mass_msun - 1.0).abs();
+        assert!(rel < 0.02, "upstream mass {mass:e} vs native {:e}", res.virial.total_mass_msun);
     }
 }

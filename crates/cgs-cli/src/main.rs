@@ -467,7 +467,7 @@ enum Commands {
         /// Optional scale radius r_s override in kpc.
         #[arg(long, allow_negative_numbers = true)]
         r_s_kpc: Option<f64>,
-        /// Optional Dehnen inner logarithmic slope gamma override in [0, 2.5].
+        /// Optional Dehnen inner logarithmic slope gamma override in [0, 2).
         #[arg(long, allow_negative_numbers = true)]
         dehnen_gamma: Option<f64>,
         /// Optional velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.

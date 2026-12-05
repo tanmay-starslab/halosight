@@ -824,7 +824,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
                 "mass_msun": {"type": "number", "description": "Characteristic halo mass M_0 in M_sun."},
                 "r_s_kpc": {"type": "number", "description": "Scale radius r_s in kpc."},
-                "dehnen_gamma": {"type": "number", "description": "Dehnen inner slope gamma in [0, 2.5]."},
+                "dehnen_gamma": {"type": "number", "description": "Dehnen inner slope gamma in [0, 2)."},
                 "anisotropy": {
                     "type": "string",
                     "enum": ["isotropic", "osipkov_merritt", "cuddeford"],
