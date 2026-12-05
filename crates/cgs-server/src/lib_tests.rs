@@ -6074,6 +6074,29 @@ use std::io::Read;
         assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+        assert!(resolve_portal_fallback_url("ism", "data/gal/../../attacker/p.html").is_none());
+    }
+
+    #[test]
+    fn test_portal_fallback_urls_resolve_per_object_and_https_hosts() {
+        use crate::routes_hosted::resolve_portal_fallback_url;
+        let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/catalog.json").as_deref(),
+            Some(format!("{ism}/RTML_50pc/catalog.json").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/gal/CloudCrush_200pc/s/x.bin").as_deref(),
+            Some(format!("{ism}/CloudCrush_200pc/s/x.bin").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("igm", "data/gal/tng50_cosmic_web/catalog.json").as_deref(),
+            Some("https://igm.tanmaysingh.uk/igm/data/gal/tng50_cosmic_web/catalog.json")
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("icm", "data/catalog.json").as_deref(),
+            Some("https://icm.tanmaysingh.uk/tng50/data/catalog.json")
+        );
     }
 
     #[tokio::test]
