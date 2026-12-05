@@ -27,6 +27,7 @@ pub mod compare_api;
 pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
+pub mod dreams_api;
 pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
@@ -2318,7 +2319,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(emcee_dynesty_api::emcee_dynesty_status_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
-        .route("/api/camels/export", post(camels_api::camels_export_handler));
+        .route("/api/camels/export", post(camels_api::camels_export_handler))
+        // The DREAMS Project & Mass-Varied Suite (arXiv:2612.02576)
+        .route("/api/dreams/catalog", get(dreams_api::dreams_catalog_handler))
+        .route(
+            "/api/dreams/globus-plan",
+            post(dreams_api::dreams_globus_plan_handler),
+        )
+        .route(
+            "/api/dreams/scaling-reconstruct",
+            post(dreams_api::dreams_scaling_reconstruct_handler),
+        );
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())

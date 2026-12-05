@@ -52,6 +52,7 @@ pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
+pub mod dreams_suite;
 pub mod dsps_toolkit;
 pub mod dust_pol;
 pub mod eazy_sextractor_toolkit;
@@ -241,6 +242,18 @@ pub use camels_suite::{
     analyze_camels_suite, format_camels_apj_latex, format_camels_csv, CamelsAnalyzeRequest,
     CamelsAnalyzeResult, CamelsParamsResolved, CamelsPkPoint, CamelsRadialPoint, CamelsSetKind,
     CamelsSuite, CamelsSuitePrediction, CamelsSuiteSummary, CAMELS_H, CAMELS_OMEGA_B,
+};
+pub use dreams_suite::{
+    build_dreams_globus_plan, dreams_catalog, reconstruct_dreams_scaling_relation,
+    scan_local_dreams_dir, validate_safe_box_idx, validate_safe_endpoint_id,
+    validate_safe_local_path, wdm_log10_half_mode_mass, DreamsCatalog, DreamsCode, DreamsCodeInfo,
+    DreamsDmModel, DreamsDmModelInfo, DreamsError, DreamsGlobusAccessPlan, DreamsGlobusCommands,
+    DreamsGlobusGuide, DreamsGlobusPlanRequest, DreamsLocalScanReport, DreamsReference,
+    DreamsScalingParamsResolved, DreamsScalingPoint, DreamsScalingReconstructRequest,
+    DreamsScalingReconstructResult, DreamsScalingRelation, DreamsScalingSummary, DreamsSimType,
+    DreamsSimTypeInfo, DreamsSuiteEntry, DREAMS_DATA_ACCESS_URL, DREAMS_FB_COSMIC,
+    DREAMS_GLOBUS_COLLECTION_PLACEHOLDER, DREAMS_LOCAL_ENDPOINT_PLACEHOLDER,
+    DREAMS_MASS_VARIED_ARXIV_ID, DREAMS_MASS_VARIED_ARXIV_URL,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
