@@ -2310,7 +2310,10 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
         PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
         PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
     ];
-    scripts_dir.into_iter().chain(candidates).find(|c| c.exists())
+    scripts_dir
+        .into_iter()
+        .chain(candidates)
+        .find(|c| c.exists())
 }
 
 struct ParsedNpyArray {
