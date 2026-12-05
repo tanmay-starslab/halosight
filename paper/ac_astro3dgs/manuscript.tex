@@ -256,7 +256,7 @@ Complementing the \astrogs{} suite, \halosight{}'s deterministic physics verific
   \item \texttt{Firefly} \citep{Gurvich2023} excels at browser-based interactive 3D exploration and public outreach for millions of point particles, but renders isotropic billboards rather than moment-conserving anisotropic EWA Gaussians coupled to 1D absorption spectroscopy.
   \item \texttt{FIREstudio} \citep{Gurvich2022} produces high-quality publication-grade 2D SPH gas and mock Hubble stellar images in batch Python, but is not an interactive WebGPU 3D observatory or 1D Voigt spectroscopy workbench.
   \item \texttt{Trident} \citep{Hummels2017} and \texttt{SALSA} \citep{Boyd2020} provide mature, extensively validated Python frameworks for batch synthetic QSO absorption-line surveys and clump extraction over \texttt{yt}; \halosight{} adopts exact SALSA-style \citep{Nelson2026salsa} Voronoi bisector ray-stepping in pure Rust for millisecond interactive sightlines and interoperates via IVOA SAMP \citep{Taylor2015} and Python script export.
-  \item \texttt{THOR} \citep{Byrohl2026} is a GPU-accelerated, MPI-parallel Monte Carlo radiative-transfer code for resonant emission lines that runs on grid-based and gridless simulation data (and inspired \halosight{}'s nested $256^3$ volumetric studio), whereas \halosight{} adds training-free moment-conserving \astrogs{} for multi-code SPH/Voronoi/dust splatting, offline \cgspack{}/\cgssplt{} streaming, and coupled 1D spectroscopy.
+  \item \texttt{THOR} \citep{Byrohl2026} is a GPU-accelerated, MPI-parallel radiative-transfer code for resonant emission lines that runs on grid-based and gridless simulation data (and inspired \halosight{}'s nested $256^3$ volumetric studio), whereas \halosight{} adds training-free moment-conserving \astrogs{} for multi-code SPH/Voronoi/dust splatting, offline \cgspack{}/\cgssplt{} streaming, and coupled 1D spectroscopy.
   \item \texttt{temet} \citep{NelsonTemet} provides deep, domain-specialized AREPO/IllustrisTNG catalog analysis, tracer tracking, and batch visualization in Python; \halosight{} provides an interactive cross-suite 3D/1D front end spanning 11 simulation suites alongside local HDF5 snapshots.
 \end{itemize}
 
@@ -287,8 +287,8 @@ Software & Primary Focus & 3D Rendering Engine & LOD / Streaming & 1D QSO Spectr
 \texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & Voronoi/AMR & Python / \texttt{yt} / \\
 \citep{Boyd2020} & clump extraction & (batch) &  & clump spectra & \texttt{Trident} \\
 \addlinespace
-\texttt{THOR} & Resonant-line & Monte Carlo & Grid-based and & Ly$\alpha$, Mg\,\textsc{ii} & C++ / MPI / \\
-\citep{Byrohl2026} & radiative transfer & photon transport & gridless inputs & emission & CPU + GPU \\
+\texttt{THOR} & Resonant-line & N/A & Grid-based and & Ly$\alpha$, Mg\,\textsc{ii} & C++ / MPI / \\
+\citep{Byrohl2026} & radiative transfer & (RT code) & gridless inputs & emission & CPU + GPU \\
 \addlinespace
 \texttt{temet} & AREPO / TNG analysis & Offscreen 2D/3D & TNG snapshot / & Auxiliary & Python / C / \\
 \citep{NelsonTemet} & \& batch visualization & SPH/Voronoi maps & subfind chunks & pipelines & HDF5 \\
