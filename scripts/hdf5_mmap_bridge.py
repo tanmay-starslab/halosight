@@ -60,6 +60,9 @@ CGS1_FLAG_DUST = 1 << 3
 CGS1_FLAG_STAR_KINEMATICS = 1 << 4
 CGS1_FLAG_BLACK_HOLES = 1 << 5
 CGS1_FLAG_ELEMENT_ABUNDANCES = 1 << 6
+# Per-cell hydrogen mass fraction X_H (the one n_H was built with), so n_X / n_H = (X_el / X_H)(m_H / m_X)
+# is exact downstream (#1448). Written right after the element block; readers without it use 0.76.
+CGS1_FLAG_H_MASS_FRACTION = 1 << 7
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -2146,6 +2149,8 @@ def load_parttype0_multifile(
                                 arr_el = read_dset(eagle_elem[el_name])
                                 if arr_el is not None:
                                     elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
+                    # 8th column: the X_H used for n_H above (per cell, or XH_DEFAULT)
+                    elem_sel = np.column_stack([elem_sel, np.broadcast_to(xh_sel, (ns,))])
                     elem_abund_parts.append(elem_sel)
 
                 coords_parts.append(c_sel)
@@ -2419,6 +2424,7 @@ def load_parttype0_multifile(
     if elem_abund is not None:
         for j_el, key_el in enumerate(CGS1_ELEMENT_KEYS):
             arrays[key_el] = np.ascontiguousarray(elem_abund[:, j_el], dtype="<f4")
+        arrays["elem_h_frac"] = np.ascontiguousarray(elem_abund[:, 7], dtype="<f4")
     if black_holes is not None:
         arrays["_black_holes"] = black_holes
 
@@ -3005,6 +3011,8 @@ def write_cgs1(
         flags |= CGS1_FLAG_DUST
     if all(k in arrays for k in CGS1_ELEMENT_KEYS):
         flags |= CGS1_FLAG_ELEMENT_ABUNDANCES
+        if "elem_h_frac" in arrays:
+            flags |= CGS1_FLAG_H_MASS_FRACTION
     num_stars = int(stars["x_kpc"].shape[0]) if stars is not None else 0
     has_star_kin = bool(stars is not None and num_stars > 0 and stars.get("has_kinematics"))
     if has_star_kin:
@@ -3067,6 +3075,8 @@ def write_cgs1(
     if flags & CGS1_FLAG_ELEMENT_ABUNDANCES:
         for key in CGS1_ELEMENT_KEYS:
             stream.write(_checked_bytes(key, arrays[key], num_cells))
+        if flags & CGS1_FLAG_H_MASS_FRACTION:
+            stream.write(_checked_bytes("elem_h_frac", arrays["elem_h_frac"], num_cells))
 
     # Disk frame (xhat, yhat, lhat) + optional PartType4 star particles
     xh = meta["xhat"]

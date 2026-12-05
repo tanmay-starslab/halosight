@@ -1372,37 +1372,70 @@ pub fn all_16_ion_densities_with_elements(
     if nh_pos == 0.0 {
         return out;
     }
-    let x_h = if x_h_mass_frac.is_finite() && x_h_mass_frac > 0.1 && x_h_mass_frac <= 1.0 {
-        x_h_mass_frac
-    } else {
-        0.76
-    };
-    const M_H_AMU: f64 = 1.00794;
     let z_pos = metallicity_zsun.max(0.0);
     for (idx, spec) in ION_SPECS.iter().enumerate() {
-        if !spec.scales_with_z {
+        let Some(n_x_over_n_h) = tracked_number_ratio(spec.id, x_h_mass_frac, el) else {
             continue;
-        }
-        if let Some(x_elem) = el.mass_fraction_for_ion(spec.id) {
-            if x_elem.is_finite() && x_elem > 0.0 {
-                let n_x_over_n_h = (x_elem / x_h) * (M_H_AMU / spec.mass_amu);
-                if z_pos > 0.0 && spec.solar_abundance > 0.0 {
-                    out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
-                } else {
-                    let f_ion = ion_fraction_cloudy_with_model(
-                        spec.id,
-                        nh_pos,
-                        temp_k,
-                        metallicity_zsun,
-                        redshift,
-                        model,
-                    );
-                    out[idx] = nh_pos * n_x_over_n_h * f_ion;
-                }
-            }
+        };
+        if z_pos > 0.0 && spec.solar_abundance > 0.0 {
+            out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
+        } else {
+            let f_ion = ion_fraction_cloudy_with_model(
+                spec.id,
+                nh_pos,
+                temp_k,
+                metallicity_zsun,
+                redshift,
+                model,
+            );
+            out[idx] = nh_pos * n_x_over_n_h * f_ion;
         }
     }
     out
+}
+
+/// Hydrogen mass fraction used when a snapshot does not store it per cell (CGS1 keeps `n_H` but
+/// not `X_H`); same value as `XH_DEFAULT` in `scripts/hdf5_mmap_bridge.py` and SALSA's temet
+/// `n_H = 0.76 rho / m_p` (`docs/VALIDATION_SALSA_SPECTRA.md`).
+pub const X_H_DEFAULT: f64 = 0.76;
+
+/// Cell number ratio `n_X / n_H = (X_elem / X_H) (m_H / m_X)` of the parent element of metal
+/// `ion`, from tracked element mass fractions. `None` for H I, untracked or non-positive fractions.
+#[inline]
+pub fn tracked_number_ratio(ion: IonId, x_h_mass_frac: f64, el: ElementMassFractions) -> Option<f64> {
+    let spec = ion.spec();
+    if !spec.scales_with_z {
+        return None;
+    }
+    let x_elem = el.mass_fraction_for_ion(ion)?;
+    if !(x_elem.is_finite() && x_elem > 0.0) {
+        return None;
+    }
+    let x_h = if x_h_mass_frac.is_finite() && x_h_mass_frac > 0.1 && x_h_mass_frac <= 1.0 {
+        x_h_mass_frac
+    } else {
+        X_H_DEFAULT
+    };
+    const M_H_AMU: f64 = 1.00794;
+    Some((x_elem / x_h) * (M_H_AMU / spec.mass_amu))
+}
+
+/// Factor turning a solar-scaled density of `ion` (`n_H (n_X/n_H)_sun (Z/Z_sun) f_ion`) into the
+/// tracked one (`n_H (n_X/n_H)_cell f_ion`); 1.0 when the ion is untracked.
+/// shortcut: returns 1.0 for `Z <= 0`, where the solar-scaled density is 0 and cannot be rescaled;
+/// use [`all_16_ion_densities_with_elements`] if metal-free cells with tracked metals matter.
+#[inline]
+pub fn tracked_abundance_scale(
+    ion: IonId,
+    metallicity_zsun: f64,
+    x_h_mass_frac: f64,
+    el: ElementMassFractions,
+) -> f64 {
+    let solar = ion.spec().solar_abundance;
+    match tracked_number_ratio(ion, x_h_mass_frac, el) {
+        Some(r) if metallicity_zsun > 0.0 && solar > 0.0 => r / (solar * metallicity_zsun),
+        _ => 1.0,
+    }
 }
 
 /// Compute all 16 ion number densities [cm^-3] under the specified [`IonizationModel`].

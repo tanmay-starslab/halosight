@@ -131,6 +131,7 @@ fn apply_ionization_model_to_raycast(
             model,
         );
         snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
+        snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
             *col += sample.ion_densities[i] * dl_cm;
@@ -1393,6 +1394,8 @@ pub struct RayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
     pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -1653,6 +1656,7 @@ pub(crate) async fn ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),
+            abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -1723,6 +1727,8 @@ pub struct CompoundRayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
     pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub z_start: f64,
     pub z_end: f64,
     pub delta_z: f64,
@@ -1897,6 +1903,7 @@ pub(crate) async fn compound_ray_cast_handler(
                     model,
                 );
                 loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
+                loaded.snapshot.apply_tracked_abundances(sample.cell_index, &mut dens);
                 sample.ion_densities = dens;
                 let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
                 for i in 0..16 {
@@ -1951,6 +1958,7 @@ pub(crate) async fn compound_ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),
+            abundance_source: loaded.snapshot.abundance_source(),
             z_start: compound.z_start,
             z_end: compound.z_end,
             delta_z: compound.delta_z,
@@ -2355,6 +2363,8 @@ pub struct SpectrumApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
     pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2636,6 +2646,7 @@ async fn execute_spectrum_request(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),
+            abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2911,5 +2922,51 @@ mod ionization_model_tests {
         for (a, b) in c17.samples.iter().zip(&c23.samples) {
             assert_eq!(a.ion_densities[hi], b.ion_densities[hi]);
         }
+    }
+
+    /// Re-evaluating a ray under c23.01/FG20 keeps the snapshot's tracked element fractions
+    /// (#1448): carbon at twice the solar-scaled abundance doubles C IV under either model.
+    #[test]
+    fn model_reevaluation_keeps_tracked_abundances() {
+        let mut base = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
+        base.meta.format = cgs_core::SimFormat::NumpyNpz;
+        base.sfr_msun_yr = vec![0.0; base.len()];
+        let mut tracked = base.clone();
+        let frac = |ion: IonId, k: f64| -> Vec<f32> {
+            let s = ion.spec();
+            base.metallicity_zsun
+                .iter()
+                .map(|&z| (k * s.solar_abundance * z as f64 * (s.mass_amu / 1.00794) * 0.76) as f32)
+                .collect()
+        };
+        tracked.element_abundances = Some(cgs_core::snapshot::ElementAbundances {
+            c_frac: frac(IonId::CIV, 2.0),
+            n_frac: frac(IonId::NV, 1.0),
+            o_frac: frac(IonId::OVI, 1.0),
+            ne_frac: frac(IonId::NeVIII, 1.0),
+            mg_frac: frac(IonId::MgII, 1.0),
+            si_frac: frac(IonId::SiIV, 1.0),
+            fe_frac: frac(IonId::FeII, 1.0),
+            h_frac: Vec::new(),
+        });
+        let index = SpatialIndex::build(&base);
+        let c = base.effective_center_kpc();
+        let spec = RaySpec {
+            origin_kpc: [c[0] + 20.0, c[1], c[2] - 200.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 400.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let civ = IonId::CIV.index();
+        let mut n0 = index.cast_ray(&base, &spec);
+        let mut n1 = index.cast_ray(&tracked, &spec);
+        apply_ionization_model_to_raycast(&mut n0, &base, 0.0, IonizationModel::Cloudy23Fg20);
+        apply_ionization_model_to_raycast(&mut n1, &tracked, 0.0, IonizationModel::Cloudy23Fg20);
+        let (a, b) = (n0.column_densities_cm2[civ], n1.column_densities_cm2[civ]);
+        assert!(a > 0.0 && ((b - 2.0 * a) / b).abs() < 1e-5, "{b} vs 2 x {a}");
+        assert_eq!(tracked.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
     }
 }

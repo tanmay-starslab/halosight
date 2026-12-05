@@ -491,14 +491,15 @@ pub fn evaluate_cell_linear_snapshot_with_lut(
         VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
         VolumeField::Ion(ion) => {
             // H I follows the shared rule (`neutral_hydrogen_fraction`): the snapshot's own x_HI
-            // when present, else the selected CLOUDY table, exactly as the ray caster does.
+            // when present, else the selected CLOUDY table, exactly as the ray caster does. Metals
+            // use tracked element fractions when present, also as the ray caster does.
             let x_hi = if ion == IonId::HI { snapshot.snapshot_x_hi(cid) } else { None };
             let n = if let Some(x) = x_hi {
                 nh * x
             } else if let Some(lut) = cloudy_lut {
-                lut.ion_number_density(ion, nh, t, z)
+                lut.ion_number_density(ion, nh, t, z) * snapshot.tracked_abundance_scale(cid, ion, z)
             } else {
-                ion_number_density(ion, nh, t, z, redshift)
+                ion_number_density(ion, nh, t, z, redshift) * snapshot.tracked_abundance_scale(cid, ion, z)
             };
             n.max(1e-30)
         }

@@ -398,6 +398,8 @@ def test_eagle_units_group_cgs_attrs_sfr_and_nested_elements():
         # Per-element mass fractions extracted
         np.testing.assert_allclose(arrays["elem_o_frac"], 6.0e-3, rtol=1e-5)
         np.testing.assert_allclose(arrays["elem_fe_frac"], 1.3e-3, rtol=1e-5)
+        # X_H travels with the elements (n_X / n_H needs the X_H that built n_H, #1448)
+        np.testing.assert_allclose(arrays["elem_h_frac"], 0.72, rtol=1e-6)
 
 
 def test_fire2_mhd_bfield_gauss_to_ug_and_elements():
@@ -435,6 +437,8 @@ def test_fire2_mhd_bfield_gauss_to_ug_and_elements():
         np.testing.assert_allclose(arrays["elem_c_frac"], 2.1e-3, rtol=1e-5)
         np.testing.assert_allclose(arrays["elem_o_frac"], 5.8e-3, rtol=1e-5)
         np.testing.assert_allclose(arrays["elem_fe_frac"], 1.1e-3, rtol=1e-5)
+        # FIRE: X_H = 1 - Z - Y
+        np.testing.assert_allclose(arrays["elem_h_frac"], 1.0 - 0.0127 - 0.25, rtol=1e-6)
 
 
 if __name__ == "__main__":
