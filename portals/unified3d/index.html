@@ -87,6 +87,15 @@
   }
 })();
 </script>
+<script>
+/* Set theme and UI mode before first paint: the module script runs after the rail markup is drawn,
+   so an Explorer load showed the 3D rail under the host's object picker until then. */
+(function () {
+  var q = new URLSearchParams(location.search), t = q.get("theme");
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  document.documentElement.dataset.uiMode = q.get("ui_mode") === "explorer" ? "explorer" : "research";
+})();
+</script>
 <link rel="stylesheet" href="/portals/cgm/css/tokens.css">
 <link rel="stylesheet" href="/portals/cgm/css/page.css">
 <script src="/portals/cgm/js/cgs-hf-cache.js"></script>
