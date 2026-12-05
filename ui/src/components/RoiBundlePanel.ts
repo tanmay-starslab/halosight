@@ -1,5 +1,4 @@
 import '../styles/roi-bundle-panel.css';
-import { hashSeed } from '../utils/sharedHelpers';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
@@ -618,14 +617,6 @@ function computeClientHistogram(
   };
 }
 
-function seededUnit(seed: number): () => number {
-  let state = (seed >>> 0) || 1;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 4294967296;
-  };
-}
-
 
 function resolveIonTransition(ionNameOrId: string): IonTransition {
   const key = String(ionNameOrId ?? '').trim().toLowerCase();
@@ -684,6 +675,7 @@ function sanitizeFilenamePart(raw: string): string {
 const HOSTED_NO_CELLS_NOTE = 'No simulation cells for this object. Open a local snapshot to cast rays.';
 const NO_SNAPSHOT_NOTE = 'No snapshot loaded on the server.';
 const SERVER_FAILED_NOTE = 'Server unavailable.';
+const NO_PIXELS_NOTE = 'Drag an ROI on the 3D view.';
 
 function roiRequestBox(r: RoiBoxPayload) {
   const { x0_kpc, y0_kpc, x1_kpc, y1_kpc, depth_start_frac, depth_end_frac } = r;
@@ -715,7 +707,8 @@ export class RoiBundlePanel {
   private activeObject: CosmicObject | null = null;
   private engineMode: EngineMode = 'hf-cloud';
 
-  private hist2D: RoiHistogramDist;
+  /** Null until the viewport sends real ROI pixel samples. */
+  private hist2D: RoiHistogramDist | null = null;
   private hist3D: RoiHistogramResponse | null = null;
   private bundleData: RoiBundleResponse | null = null;
   private loading = false;
@@ -744,8 +737,6 @@ export class RoiBundlePanel {
     this.apiBase = options.apiBase ?? API_BASE;
     this.activeObject = options.getActiveObject?.() ?? null;
     this.engineMode = options.getEngineMode?.() ?? 'hf-cloud';
-
-    this.hist2D = this.deriveDefault2DHistogram(this.roiBox);
 
     this.el = document.createElement('aside');
     this.el.id = 'roi-bundle-panel';
@@ -1001,7 +992,7 @@ export class RoiBundlePanel {
         28,
       );
     } else {
-      this.hist2D = this.deriveDefault2DHistogram(this.roiBox);
+      this.hist2D = null;
     }
     this.hist3D = null;
     this.bundleData = null;
@@ -1073,7 +1064,9 @@ export class RoiBundlePanel {
 
     if (this.activeTab === '2d-pixels') {
       this.loading = false;
-      this.statusNote = `2D ROI pixels (${formatCount(this.hist2D.sample_count)} samples)`;
+      this.statusNote = this.hist2D
+        ? `2D ROI pixels (${formatCount(this.hist2D.sample_count)} samples)`
+        : NO_PIXELS_NOTE;
       this.renderAll();
       return;
     }
@@ -1136,6 +1129,7 @@ export class RoiBundlePanel {
     if (this.activeTab === '2d-pixels') {
       filename = `halosight_roi_2d_pixels_${objSlug}.csv`;
       const d = this.hist2D;
+      if (!d) return;
       const lines = [
         `# field=${d.field},unit=${d.unit},samples=${d.sample_count},median=${d.median.toFixed(6)},p16=${d.p16.toFixed(6)},p84=${d.p84.toFixed(6)},sigma_clipped_mean=${d.sigma_clipped_mean.toFixed(6)}`,
         'bin_lo,bin_center,bin_hi,count',
@@ -1199,10 +1193,12 @@ export class RoiBundlePanel {
 
   // ===== Network Helpers =====
 
-  /** Local snapshots live in the server (`state.loaded`); hosted catalog objects have no cells there. */
+  /** Local snapshots live in the server (`state.loaded`); hosted catalog objects have no cells there.
+   *  Same predicate as the store's engine mode, but keyed on the object so a hosted object never
+   *  borrows another file's cells. */
   private isLocalObject(): boolean {
     const obj = this.activeObject;
-    return this.engineMode === 'rust-local' || Boolean(obj?.hdf5Path) || Boolean(obj?.id.startsWith('native-'));
+    return Boolean(obj?.hdf5Path) || Boolean(obj?.id.startsWith('native-'));
   }
 
   /** POST an ROI request for the loaded snapshot; returns the payload or the reason it cannot be shown. */
@@ -1221,26 +1217,13 @@ export class RoiBundlePanel {
       });
       if (!res.ok) return SERVER_FAILED_NOTE;
       const json = await readPayload<T>(res);
-      if (String(json.snapshot_source ?? '').startsWith('rust-object:')) return NO_SNAPSHOT_NOTE;
+      // Fail closed: a payload without provenance (older server) is not shown as a ray cast.
+      if (typeof json.snapshot_source !== 'string') return SERVER_FAILED_NOTE;
+      if (json.snapshot_source.startsWith('rust-object:')) return NO_SNAPSHOT_NOTE;
       return json;
     } catch {
       return SERVER_FAILED_NOTE;
     }
-  }
-
-  private deriveDefault2DHistogram(roi: RoiBoxPayload): RoiHistogramDist {
-    const seed = hashSeed(
-      `2d_${roi.x0_kpc.toFixed(1)}_${roi.y0_kpc.toFixed(1)}_${roi.x1_kpc.toFixed(1)}_${roi.y1_kpc.toFixed(1)}`,
-    );
-    const rng = seededUnit(seed);
-    const vals: number[] = [];
-    for (let i = 0; i < 480; i += 1) {
-      const u1 = Math.max(1e-7, rng());
-      const u2 = rng();
-      const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-      vals.push(-3.4 + g * 0.68);
-    }
-    return computeClientHistogram(roi.fieldLabel ?? 'log nₕ', roi.fieldUnit ?? 'cm⁻³', vals, 28);
   }
 
   // ===== Rendering =====
@@ -1271,7 +1254,9 @@ export class RoiBundlePanel {
     const exportBtn = this.el.querySelector<HTMLButtonElement>('[data-action="export-roi-csv"]');
     if (exportBtn) {
       exportBtn.disabled =
-        (this.activeTab === '3d-cells' && !this.hist3D) || (this.activeTab === 'bundle' && !this.bundleData);
+        (this.activeTab === '2d-pixels' && !this.hist2D) ||
+        (this.activeTab === '3d-cells' && !this.hist3D) ||
+        (this.activeTab === 'bundle' && !this.bundleData);
     }
     this.updateDimsBadge();
     this.syncTabButtons();
@@ -1431,6 +1416,10 @@ export class RoiBundlePanel {
   private renderStats(): void {
     if (this.activeTab === '2d-pixels') {
       const d = this.hist2D;
+      if (!d) {
+        this.statsGridEl.innerHTML = '';
+        return;
+      }
       this.statsGridEl.innerHTML = this.buildStatCards([
         { label: 'Samples', value: formatCount(d.sample_count) },
         { label: 'Median', value: formatNum(d.median, 2), accent: true },
@@ -1523,6 +1512,11 @@ export class RoiBundlePanel {
     ctx.fillRect(0, 0, cssW, cssH);
 
     if (this.activeTab === '2d-pixels') {
+      if (!this.hist2D) {
+        this.drawUnavailable(ctx, cssW, cssH, palette.muted);
+        ctx.restore();
+        return;
+      }
       this.canvasEl.setAttribute(
         'aria-label',
         `2D pixel histogram for ${this.roiBox.fieldLabel ?? 'projected field'}`,

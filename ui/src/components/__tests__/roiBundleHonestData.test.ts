@@ -56,6 +56,23 @@ describe('ROI Probe never shows invented data', () => {
     assert.match(res as string, /No simulation cells/);
   });
 
+  it('a hosted object stays hosted even while the engine reports rust-local', async () => {
+    let calls = 0;
+    const res = await withFetch((async () => {
+      calls += 1;
+      return jsonResponse({ ...BUNDLE, snapshot_source: '/data/other.hdf5', synthetic: false });
+    }) as typeof fetch, () => panelFor({ id: 'cgm-488530' }, 'rust-local')('/api/ray/bundle', {}));
+    assert.equal(calls, 0);
+    assert.match(res as string, /No simulation cells/);
+  });
+
+  it('a payload without snapshot_source is not shown as a ray cast', async () => {
+    const res = await withFetch((async () => jsonResponse(BUNDLE)) as typeof fetch, () =>
+      panelFor({ id: 'native-x' }, 'rust-local')('/api/ray/bundle', {}),
+    );
+    assert.equal(res, 'Server unavailable.');
+  });
+
   it('local objects POST /api/ray/bundle same-origin without object_id', async () => {
     let url = '';
     let body: Record<string, unknown> = {};
@@ -110,10 +127,10 @@ describe('ROI Probe never shows invented data', () => {
     assert.equal(http500, 'Server unavailable.');
   });
 
-  it('the fabricated "Hosted Atlas" fallback is gone from the source', () => {
+  it('the fabricated "Hosted Atlas" fallback and the seeded 2D placeholder are gone from the source', () => {
     const src = readFileSync(resolve(process.cwd(), 'src/components/RoiBundlePanel.ts'), 'utf8');
     assert.doesNotMatch(src, /Hosted Atlas/);
-    assert.doesNotMatch(src, /buildFallbackBundle|deriveHosted3DHistogram/);
+    assert.doesNotMatch(src, /buildFallbackBundle|deriveHosted3DHistogram|deriveDefault2DHistogram|seededUnit/);
   });
 });
 
