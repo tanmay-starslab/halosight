@@ -557,8 +557,10 @@ def test_swift_unit_fallbacks_and_missing_box_size_warn():
         p = os.path.join(d, "nobox.hdf5")
         _write(p, {"Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}, params={"ComovingIntegrationOn": 0},
                pt0=_gas())
-        _, _arr, stats = _load(p)
+        meta, _arr, stats = _load(p)
         assert any("BoxSize not found" in w for w in stats["unit_warnings"])
+        # Box comes from the loaded cells (< 1 kpc here, floored to 1).
+        assert meta["box_size_kpc"] <= 1.0
 
 
 if __name__ == "__main__":

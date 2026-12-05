@@ -2322,6 +2322,9 @@ def load_parttype0_multifile(
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
+    if not has_box_size:
+        # No header box: size from the loaded cells, not the 1000-code-unit fallback.
+        header_box_kpc = max(2.0 * float(np.max(r_all)), 1.0) if n > 0 else 1.0
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
