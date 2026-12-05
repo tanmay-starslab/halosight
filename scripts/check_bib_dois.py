@@ -37,9 +37,11 @@ _ENTRY_RE = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s]+)\s*,")
 
 def _field(raw: str, name: str) -> str | None:
     """Value of a brace-delimited BibTeX field (nested braces allowed)."""
-    m = re.search(rf"\b{name}\s*=\s*\{{", raw, re.IGNORECASE)
+    m = re.search(rf"\b{name}\s*=\s*(\S)", raw, re.IGNORECASE)
     if not m:
         return None
+    if m.group(1) != "{":  # a quoted or bare value would otherwise skip the check silently
+        raise ValueError(f"{name} field must be brace-delimited: {raw[m.start() : m.end() + 40]!r}")
     depth, start = 1, m.end()
     for i in range(start, len(raw)):
         depth += {"{": 1, "}": -1}.get(raw[i], 0)

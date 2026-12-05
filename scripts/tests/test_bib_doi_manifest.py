@@ -63,8 +63,8 @@ class TestBibDoiManifest(unittest.TestCase):
     def test_salsa_style_claims_cite_nelson2026(self) -> None:
         for path, cite in ((PAPER_MD, "@Nelson2026salsa"), (MANUSCRIPT, r"\citep{Nelson2026salsa}")):
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if "SALSA-style" in line:
-                    self.assertIn(cite, line, f"{path.name}:{n} claims SALSA-style stepping without citing Nelson+2026")
+                if "SALSA-style" in line or ("SALSA" in line and "Voronoi" in line):
+                    self.assertIn(cite, line, f"{path.name}:{n} claims SALSA Voronoi stepping without citing Nelson+2026")
 
     def test_thor_not_described_as_voronoi_renderer(self) -> None:
         for path in (PAPER_MD, MANUSCRIPT):
@@ -128,6 +128,10 @@ class TestMatcher(unittest.TestCase):
         self.assertFalse(
             cbd.titles_match("pyigm: tools", "linetools/linetools: Third Minor Release", "10.5281/zenodo.1036773")
         )
+
+    def test_unbraced_field_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            cbd.parse_bib('@article{X,\n  title = {T},\n  doi = "10.1/x"\n}\n')
 
     def test_first_surname_formats(self) -> None:
         self.assertEqual(cbd.first_surname("Boyd, Brendan and Silvia, Devin"), "Boyd")

@@ -284,11 +284,11 @@ Software & Primary Focus & 3D Rendering Engine & LOD / Streaming & 1D QSO Spectr
 \texttt{Trident} & Synthetic absorption & Via \texttt{yt} & Via \texttt{yt} & Full multi-ion & Python / \texttt{yt} / \\
 \citep{Hummels2017} & spectrum generation & (batch) &  & Voigt + LSF & CLOUDY tables \\
 \addlinespace
-\texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & Voronoi/AMR & Python / \texttt{yt} / \\
-\citep{Boyd2020} & clump extraction & (batch) &  & clump spectra & \texttt{Trident} \\
+\texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & \texttt{Trident} spectra, & Python / \texttt{yt} / \\
+\citep{Boyd2020} & clump extraction & (batch) &  & absorber catalogs & \texttt{Trident} \\
 \addlinespace
-\texttt{THOR} & Resonant-line & N/A & Grid-based and & Ly$\alpha$, Mg\,\textsc{ii} & C++ / MPI / \\
-\citep{Byrohl2026} & radiative transfer & (RT code) & gridless inputs & emission & CPU + GPU \\
+\texttt{THOR} & Resonant-line & N/A & Grid-based and & Ly$\alpha$ forest; & C++ / MPI / \\
+\citep{Byrohl2026} & radiative transfer & (RT code) & gridless inputs & Ly$\alpha$/Mg\,\textsc{ii} emission & CPU + GPU \\
 \addlinespace
 \texttt{temet} & AREPO / TNG analysis & Offscreen 2D/3D & TNG snapshot / & Auxiliary & Python / C / \\
 \citep{NelsonTemet} & \& batch visualization & SPH/Voronoi maps & subfind chunks & pipelines & HDF5 \\
