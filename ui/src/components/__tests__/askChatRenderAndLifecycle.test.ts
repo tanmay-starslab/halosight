@@ -250,7 +250,9 @@ describe('Ask chat records and undoes assistant actions', () => {
     await ask('raise the S/N');
     const notices = byAttr(d.logEl, 'data-ask-notice');
     assert.equal(notices.length, 1);
-    assert.match(notices[0].textContent, /^Stopped\. Already applied: Updated spectrograph\.$/);
+    assert.match(notices[0].textContent, /^Stopped\. Already ran: Updated spectrograph\.$/);
+    const plain = (d.formatReplyPlainText as (r: unknown) => string).call(d, { notice: notices[0].textContent, paragraphs: [] });
+    assert.equal(plain, notices[0].textContent, 'Copy on the stopped bubble copies the notice');
     const undo = byAttr(d.logEl, 'data-ask-undo');
     assert.equal(undo.length, 1);
     undo[0].dispatch('click');

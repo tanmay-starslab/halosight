@@ -13,6 +13,7 @@ const ENTRIES: HostedSightlineEntry[] = [
 
 function makeHost() {
   const selected: string[] = [];
+  const tab = { current: 'spectra' };
   const host = {
     spectra: {
       el: {},
@@ -24,11 +25,16 @@ function makeHost() {
       },
     },
     viewport: { setCameraPreset: () => {} },
-    getActiveRightTab: () => 'spectra',
-    setActiveRightTab: () => {},
+    getActiveRightTab: () => tab.current,
+    setActiveRightTab: (_el: unknown, t: string) => void (tab.current = t),
     showToast: () => {},
   } as unknown as AskAgentDispatcherHost;
-  return { host, selected };
+  return { host, selected, tab };
+}
+
+/** Top-level store keys whose JSON differs between two states. */
+function diffKeys(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
+  return Object.keys({ ...a, ...b }).filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
 }
 
 /** Everything the snapshot promises to restore, read through public store APIs. */
@@ -60,11 +66,12 @@ describe('snapshotAskState', () => {
     store.selectObject(a);
     store.selectSightline('face_b050_a000', { impactB: 0.3, azimuthDeg: 10, inclinationDeg: 70 });
     store.updateSpectraControls({ rUV: 20000, snr: 30 });
-    store.patch({ layoutMode: 'spectra', renderMode: 'volume' });
+    store.patch({ layoutMode: 'spectra', renderMode: 'volume', searchQuery: 'tng', zoomHalfExtent: 123 });
     const before = observable();
+    const beforeAll = JSON.parse(JSON.stringify(store.get())) as Record<string, unknown>;
     assert.equal(before.sid, 'face_b050_a000');
 
-    const { host, selected } = makeHost();
+    const { host, selected, tab } = makeHost();
     const h = createAskAgentHandlers(host);
     const snap = h.snapshotAskState();
     assert.equal(snap.changed(), false);
@@ -74,15 +81,34 @@ describe('snapshotAskState', () => {
     assert.equal((await h.handleAskToolCall('set_instrument', { R: { uv: 60000 }, snr: 50, vhw: 800 })).ok, true);
     await h.handleAskToolCall('request_sightline', { orientation: 'edge-on', b_kpc: 80, azimuth_deg: 45 });
     await h.handleAskToolCall('show_3d', { tf, mode: 'slice' });
+    await h.handleAskToolCall('set_view', { tab: 'detectability' });
+    assert.equal(tab.current, 'detectability');
     const after = observable();
     assert.notEqual(after.objectId, before.objectId);
     assert.notEqual(after.layoutMode, before.layoutMode);
     assert.equal(snap.changed(), true);
 
+    const selectedBeforeRestore = selected.length;
     snap.restore();
     assert.deepEqual(observable(), before);
     assert.equal(snap.changed(), false);
-    assert.equal(selected.at(-1), 'face_b050_a000', 'the hosted sightline is re-selected through the pane');
+    assert.equal(tab.current, 'spectra');
+    // telemetry is live renderer output, not user state.
+    assert.deepEqual(diffKeys(JSON.parse(JSON.stringify(store.get())), beforeAll).filter((k) => k !== 'telemetry'), []);
+    assert.equal(selected.length, selectedBeforeRestore, 'after an object switch the pane catalog is stale, so only the store is used');
+  });
+
+  it('re-selects a hosted sightline through the pane when the object did not change', async () => {
+    store.selectSightline('face_b050_a000');
+    const before = observable();
+    const { host, selected } = makeHost();
+    const h = createAskAgentHandlers(host);
+    const snap = h.snapshotAskState();
+    await h.handleAskToolCall('select_sightline', { id: 'edge_b100_a090' });
+    assert.equal(store.getSelectedSightlineId(), 'edge_b100_a090');
+    snap.restore();
+    assert.deepEqual(observable(), before);
+    assert.equal(selected.at(-1), 'face_b050_a000');
   });
 
   it('restores a custom ray without inventing a sightline id', async () => {

@@ -3095,6 +3095,8 @@ export class AskChatDrawer {
       sections.push(reply.points.map((pt) => `${pt.label}: ${pt.detail}`).join('\n'));
     }
     if (reply.note) sections.push(reply.note);
+    // A notice-only bubble (a stopped turn) copies its notice rather than nothing.
+    if (sections.length === 0 && reply.notice) sections.push(reply.notice);
     return sections.join('\n\n');
   }
 
@@ -3855,7 +3857,7 @@ export class AskChatDrawer {
     if (aborted || turnController.signal.aborted || !reply) {
       // Tools may already have changed the app before the stop; say so instead of leaving no trace.
       if (turn.tools.length > 0) {
-        this.appendBotMessage({ notice: `Stopped. Already applied: ${turn.tools.join(', ')}.`, paragraphs: [], undo });
+        this.appendBotMessage({ notice: `Stopped. Already ran: ${turn.tools.join(', ')}.`, paragraphs: [], undo });
       }
       return;
     }
