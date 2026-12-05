@@ -1128,6 +1128,7 @@ function bootstrap(): void {
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
+    onControlStatus: (status) => statusBarRef?.setSpectraState(status),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
@@ -1398,6 +1399,8 @@ function bootstrap(): void {
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
   });
   statusBarRef = statusBar;
+  const spectraStatus = spectra.getControlStatus();
+  if (spectraStatus) statusBar.setSpectraState(spectraStatus);
   viewport.onTelemetry(({ fps, renderer }) => {
     statusBar.setTelemetry({ fps, renderer });
   });
@@ -2311,8 +2314,6 @@ function bootstrap(): void {
       new m.RoiBundlePanel({
         getActiveObject: () => store.get().activeObject,
         getEngineMode: () => store.get().engineMode,
-        getHostedSightlines: () => spectra.getActiveAnalysisCatalogEntries(),
-        getActiveSpectra: () => spectra.getActiveSpectra(),
         onClose: () => {
           roiModeActive = false;
           viewport.setRoiMode(false);
@@ -4694,7 +4695,6 @@ function bootstrap(): void {
     if (next) {
       void roiBundlePanel.openWith((inst) => {
         inst.setActiveObject(store.get().activeObject, store.get().engineMode);
-        inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
         inst.open();
       });
       showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
@@ -4847,7 +4847,6 @@ function bootstrap(): void {
 
     void roiBundlePanel.openWith((inst) => {
       inst.setActiveObject(obj, st.engineMode);
-      inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
       inst.setRoiBox(payload, { openPanel: true });
     });
     uisfx.play('popover-open');
@@ -5399,7 +5398,6 @@ function bootstrap(): void {
     ).detail;
     if (!detail || !Array.isArray(detail.entries)) return;
     viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
-    roiBundlePanel.getInstance()?.setHostedSightlines(detail.entries);
     const nRays = detail.nRays ?? detail.entries.length;
     const ms = detail.elapsedMs ?? 0;
     const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;

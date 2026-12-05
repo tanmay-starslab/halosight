@@ -23,6 +23,7 @@ import {
   sanitizeSpectraControlsImport,
   sanitizeTransferImport,
 } from './mainLifecycleGuards';
+import { requestLayerResync } from './layerSync';
 import {
   applyWorkspaceSession,
   captureWorkspaceSession,
@@ -107,6 +108,7 @@ export async function handleImportSessionAction(
   }
   const safeLayers = sanitizeLayersImport(session.layers);
   if (Object.keys(safeLayers).length > 0) {
+    requestLayerResync();
     store.updateLayers(safeLayers);
   }
   const safeTransfer = sanitizeTransferImport(session.transfer);

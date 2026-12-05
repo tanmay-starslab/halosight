@@ -62,6 +62,11 @@
   border-color: var(--accent-border);
 }
 
+#roi-bundle-panel .roi-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 #roi-bundle-panel .roi-select,
 #roi-bundle-panel .roi-thresh-input {
   font-family: var(--font-sans);

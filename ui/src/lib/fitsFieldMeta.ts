@@ -48,8 +48,8 @@ export const MAP_2D_FIELD_BY_ID: Readonly<Record<Map2DFieldId, Map2DFieldMeta>> 
     {} as Record<Map2DFieldId, Map2DFieldMeta>,
   );
 
-/** Map a 3D View `FieldId` to the closest supported backend 2D projection field. */
-export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
+/** Map a 3D View `FieldId` to the same 2D field, or null when 2D Maps has no map of that quantity (never a proxy). */
+export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId | null {
   switch (field) {
     case 'nH':
     case 'HI':
@@ -63,15 +63,7 @@ export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
     case 'Pth':
     case 'K':
       return field;
-    case 'EM':
-      return 'OVII';
-    case 'tcool':
-      return 'T';
-    case 'Mach':
-      return 'velsigma_los';
-    case 'NeVIII':
-      return 'OVI';
     default:
-      return 'nH';
+      return null;
   }
 }

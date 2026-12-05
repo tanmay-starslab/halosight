@@ -2583,7 +2583,7 @@
 
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
-import { view3dControlRules, firstExplorerField, gateControl, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
@@ -7772,6 +7772,8 @@ let homeCameraPose = null;
 let camAnimToken = 0;
 let explorerLayerSeq = 0;
 let explorerSavedGasMix = null;
+// Gas mix parked by the gas layer toggle (gasLayerMix); 0.85 until the first toggle-off records the real one.
+let gasLayerParkedMix = 0.85;
 let camAnimRaf = 0;
 let pendingCameraPreset = null;
 let currentCameraPreset = null;
@@ -9869,7 +9871,9 @@ window.addEventListener("message", (ev) => {
     postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
   } else if (msg.type === "cgs-toggle-layer") {
     if (msg.layer === "gas" && typeof msg.value === "boolean") {
-      viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });
+      const g = gasLayerMix(msg.value, viewer?.getSceneSnapshot?.()?.layers?.gasMix, gasLayerParkedMix);
+      gasLayerParkedMix = g.parked;
+      viewer?.setStars?.({ gasMix: g.gasMix });
     } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ on: msg.value });
     } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
