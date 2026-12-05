@@ -1093,8 +1093,12 @@ async fn run_step(
     {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // Bytes, not `lines()`: one non-UTF-8 line would end the reader and SIGPIPE the build.
+            let mut lines = BufReader::new(pipe).split(b'\n');
+            while let Ok(Some(raw)) = lines.next_segment().await {
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches('\r')
+                    .to_string();
                 if tx.send(line).is_err() {
                     break;
                 }

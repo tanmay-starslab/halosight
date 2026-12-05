@@ -309,6 +309,7 @@ case "$1" in
     echo "Resolved 3 packages"
     if [ "$MODE" = fail ]; then echo "error: hash mismatch" >&2; exit 1; fi
     if [ "$MODE" = sleep ]; then echo "syncing"; sleep 30; fi
+    if [ "$MODE" = latin1 ]; then printf 'caf\351 compiler note\n'; printf 'warn \377\n' >&2; sleep 0.3; fi
     mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
     printf '#!/bin/sh\nfor last; do :; done\necho "{{\\"ok\\": true}}" > "$last"\necho "import numpy: ok"\n' > "$UV_PROJECT_ENVIRONMENT/bin/python"
     chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"
@@ -448,6 +449,28 @@ async fn a_failed_install_leaves_nothing_behind() {
     );
     assert!(fake_uv::env_dirs(&m, "mini").is_empty());
     assert_eq!(fake_uv::state(&m), "absent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_build_output_is_logged_and_does_not_break_the_install() {
+    // Compilers in a non-UTF-8 locale (MSVC code pages, latin-1) must not end the pipe reader:
+    // a closed pipe kills the build with SIGPIPE on its next write.
+    let (dir, uv) = fake_uv::setup("envs-latin1");
+    std::fs::write(dir.join("mode"), "latin1").unwrap();
+    let m = fake_uv::manager(&dir, &uv, mini());
+    let op = m.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m, &op).await;
+    assert_eq!(done["ok"], true, "{done}");
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    for line in [
+        "caf\u{FFFD} compiler note",
+        "warn \u{FFFD}",
+        "Installed 3 packages",
+    ] {
+        assert!(log.contains(line), "missing {line:?} in {log}");
+    }
+    assert_eq!(fake_uv::state(&m), "ready");
 }
 
 #[cfg(unix)]
