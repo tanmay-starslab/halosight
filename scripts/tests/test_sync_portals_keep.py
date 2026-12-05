@@ -231,3 +231,34 @@ def test_dedup_only_keeps_divergent_portal_copies(tmp_path):
     assert shared.read_text() == "A\n"
     for p in ("cgm", "icm"):
         assert (root / "portals" / p / "js" / "a.js").read_text() == "B\n"
+
+
+def test_plain_source_dirs_inside_the_repo_record_no_commit(tmp_path):
+    root, src = make_repo(tmp_path)
+    git(root, "init", "-q")
+    git(root, "commit", "-q", "--allow-empty", "-m", "halosight")
+    shutil.move(str(src), str(root / "portals-src"))  # the default CGS_PORTALS_SRC, copied rather than symlinked
+    run = subprocess.run(
+        ["bash", str(root / "scripts" / "sync_portals.sh")],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    sources = json.loads((root / "portals" / "SYNC_MANIFEST.json").read_text())["sources"]
+    assert all(s["commit"] is None and s["repo"] is None for s in sources.values()), sources
+
+
+def test_injection_is_idempotent_when_upstream_already_has_the_block(tmp_path):
+    html = "<!doctype html>\n<html><head>\n<meta charset=\"utf-8\">\n" + SNIPPET.read_text() + "</head></html>\n"
+    root, src = make_repo(tmp_path, html=html)
+    assert sync(root, src).returncode == 0
+    for p in PORTALS:
+        assert (root / "portals" / p / "index.html").read_text() == html, p
+
+
+def test_committed_synced_trees_fit_the_budget():
+    budget = int(re.search(r"BUDGET_BYTES=\$\(\((\d+) \* 1024 \* 1024\)\)", SCRIPT.read_text()).group(1)) * 2**20
+    total = sum(f.stat().st_size for d in ("cgm", "icm", "igm", "ism", "shared") for f in (REPO / "portals" / d).rglob("*") if f.is_file())
+    assert total <= budget, f"portals/ synced trees are {total / 2**20:.1f} MiB, budget {budget / 2**20:.0f} MiB"

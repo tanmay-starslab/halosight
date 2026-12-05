@@ -294,7 +294,9 @@ def git(src, *cmd):
 
 prov = {}
 for name, src in sorted(sources.items()):
-    commit = git(src, "rev-parse", "HEAD")
+    top = git(src, "rev-parse", "--show-toplevel")
+    # a plain directory under portals-src/ would otherwise report HaloSight's own HEAD as the upstream commit
+    commit = git(src, "rev-parse", "HEAD") if top and Path(top).resolve() != portals_dir.parent.resolve() else None
     prov[name] = {
         "repo": git(src, "remote", "get-url", "origin") if commit else None,
         "subpath": git(src, "rev-parse", "--show-prefix") if commit else None,
