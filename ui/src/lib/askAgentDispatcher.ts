@@ -66,8 +66,9 @@ export function auditToolArgs(
   const ignored: string[] = [];
   const unsupported: string[] = [];
   for (const key of Object.keys(input)) {
-    if (input[key] === undefined || spec.applied.includes(key)) continue;
-    if (spec.unsupported && key in spec.unsupported) unsupported.push(key);
+    // null means "not set" (no filter), so it must not fail the call as an unsupported filter.
+    if (input[key] == null || spec.applied.includes(key)) continue;
+    if (spec.unsupported && Object.hasOwn(spec.unsupported, key)) unsupported.push(key);
     else ignored.push(key);
   }
   return { ignored, unsupported };
@@ -673,11 +674,15 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         setBounded('rEUV', take(rObj.euv, 'R.euv'));
         setBounded('rXray', take(rObj.xray, 'R.xray'));
         for (const k of Object.keys(rObj)) if (!['uv', 'euv', 'xray'].includes(k)) ignored.push(`R.${k}`);
+      } else if (input.R != null) {
+        ignored.push('R');
       }
       setBounded('snr', take(input.snr, 'snr'));
       setBounded('velWindow', take(input.vhw, 'vhw'));
       if (typeof input.fit === 'boolean') {
         patch.showVoigtFit = input.fit;
+      } else if (input.fit != null) {
+        ignored.push('fit');
       }
       if (Object.keys(patch).length === 0) {
         if (Object.keys(input).length === 0) return { ok: true, spectraControls: store.get().spectraControls };
@@ -734,10 +739,10 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     name: string,
     input: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
-    if (name in ASK_UNSUPPORTED_TOOLS) {
+    if (Object.hasOwn(ASK_UNSUPPORTED_TOOLS, name)) {
       return { ok: false, error: ASK_UNSUPPORTED_TOOLS[name] };
     }
-    const spec = ASK_TOOL_ARGS[name];
+    const spec = Object.hasOwn(ASK_TOOL_ARGS, name) ? ASK_TOOL_ARGS[name] : undefined;
     const audit = spec ? auditToolArgs(input, spec) : { ignored: [], unsupported: [] };
     const query = input.query;
     const querySpec = ASK_TOOL_ARGS[`${name}.query`];

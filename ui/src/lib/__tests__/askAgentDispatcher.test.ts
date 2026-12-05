@@ -147,6 +147,9 @@ describe('set_instrument', () => {
     assert.match(String(res.note), /Not applied/);
     const only = await handleAskToolCall('set_instrument', { layout: '4', ions: ['OVI'] });
     assert.equal(only.ok, false);
+    const malformed = await handleAskToolCall('set_instrument', { R: 20000, fit: 'yes', snr: 30 });
+    assert.equal(malformed.ok, true);
+    assert.deepEqual([...(malformed.ignored as string[])].sort(), ['R', 'fit']);
   });
 });
 
@@ -157,6 +160,15 @@ describe('list_galaxies and request_sightline', () => {
       const res = await handleAskToolCall('list_galaxies', input);
       assert.equal(res.ok, false, JSON.stringify(input));
     }
+  });
+
+  it('treats null filters as not set rather than unsupported', async () => {
+    const { handleAskToolCall } = createAskAgentHandlers(makeHost().host);
+    const list = await handleAskToolCall('list_galaxies', { gas_poor: null, spectra: null, limit: 3 });
+    assert.equal(list.ok, true);
+    const search = await handleAskToolCall('search_sightlines', { query: { ion: 'OVI', sep_kms: null, b_min: null } });
+    assert.equal(search.ok, true);
+    assert.equal(search.ignored, undefined);
   });
 
   it('reports seed and random orientation as not applied', async () => {
