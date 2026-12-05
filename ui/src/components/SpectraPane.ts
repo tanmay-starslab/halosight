@@ -7742,14 +7742,14 @@ export class SpectraPane {
         ctx.fillRect(plotX, plotY, plotW, plotH);
         ctx.globalAlpha = 1;
         ctx.font = `500 11px ${UI_FONT}`;
-        ctx.fillStyle = pal.textSecondary;
         ctx.textAlign = 'center';
-        ctx.fillText(
-          `outside ${obsState.preset.shortName} at z = ${obsState.zObs.toFixed(2)}`,
-          plotX + plotW / 2,
-          plotY + plotH - 6,
-          plotW - 8,
-        );
+        const oobText = `outside ${obsState.preset.shortName} at z = ${obsState.zObs.toFixed(2)}`;
+        const oobW = Math.min(plotW - 8, ctx.measureText(oobText).width) + 8;
+        // Opaque chip so the label never runs into a trough drawn underneath.
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fillRect(plotX + (plotW - oobW) / 2, plotY + plotH - 19, oobW, 16);
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(oobText, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
         ctx.restore();
       }
       let isSaturated = false;
