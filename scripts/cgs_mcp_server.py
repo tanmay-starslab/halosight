@@ -805,7 +805,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_pianistpy_run": {
         "name": "halosight_pianistpy_run",
         "description": (
-            "Solve a spherical velocity-anisotropic phase-space-truncated equilibrium halo "
+            "Solve a spherical velocity-anisotropic, radially tapered equilibrium halo "
             "(NFW/Hernquist/Dehnen/Plummer; Isotropic/Osipkov-Merritt/Cuddeford) and sample "
             "seeded 6D N-body particle ICs with virial ratio 2T/|W| diagnostics via "
             "POST /api/toolkits/pianistpy/run."
@@ -824,7 +824,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
                 "mass_msun": {"type": "number", "description": "Characteristic halo mass M_0 in M_sun."},
                 "r_s_kpc": {"type": "number", "description": "Scale radius r_s in kpc."},
-                "dehnen_gamma": {"type": "number", "description": "Dehnen inner slope gamma in [0, 2.5]."},
+                "dehnen_gamma": {"type": "number", "description": "Dehnen inner slope gamma in [0, 2)."},
                 "anisotropy": {
                     "type": "string",
                     "enum": ["isotropic", "osipkov_merritt", "cuddeford"],
@@ -1106,7 +1106,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "halosight_upstream_dynamics_status",
         "description": (
             "Query Phase B4 upstream galactic dynamics wrapper status "
-            "(galpy, gala, galax, agama, PIANISTpy) via GET /api/upstream-dynamics/status."
+            "(galpy, gala, galax, agama) via GET /api/upstream-dynamics/status."
         ),
         "read_only": True,
         "requires_confirmation": False,

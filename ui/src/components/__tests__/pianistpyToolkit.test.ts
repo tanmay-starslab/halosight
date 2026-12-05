@@ -16,7 +16,7 @@ import {
 } from '../PianistpyToolkitModal';
 
 describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
-  it('exposes valid defaults, preset IDs, and deterministic CSV/Gadget-2 exporters', () => {
+  it('exposes valid defaults, preset IDs, and deterministic CSV/ASCII exporters', () => {
     const req = defaultPianistpyRequest();
     assert.equal(req.preset_id, 'mw_nfw_om');
     assert.equal(req.profile, 'nfw');
@@ -63,7 +63,7 @@ describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
       particles: [sampleParticle],
     } as unknown as PianistpyToolkitResponse;
     const gadget = formatParticlesGadgetAscii(mockResp);
-    assert.ok(gadget.includes('GADGET-2 ASCII'));
+    assert.ok(gadget.includes('ASCII particle table (not a GADGET IC file)'));
     assert.ok(gadget.includes('Virial_2T_over_W=1.00200'));
     assert.ok(gadget.includes('1.000000e-1'));
   });

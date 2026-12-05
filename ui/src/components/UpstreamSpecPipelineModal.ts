@@ -11,7 +11,7 @@
  *   1. Load Real FITS / ASCII / HDF5 Spectrum
  *   2. Continuum Normalization (rbcodes / linetools)
  *   3. Line Identification (linetools)
- *   4. Voigt / AODM / Trident / PIANISTpy Fitting
+ *   4. Voigt / AODM / Trident / EW limit
  *   5. Export FITS-ready CSV, AASTeX LaTeX, and Reproducible Python Script
  *
  * UI invariants:
@@ -33,7 +33,7 @@ export type UpstreamStepName =
   | 'aodm'
   | 'voigt_fit'
   | 'trident_ray'
-  | 'pianist_ew';
+  | 'ew_limit';
 
 export type PipelineStageId = 1 | 2 | 3 | 4 | 5;
 
@@ -48,7 +48,7 @@ export const PIPELINE_STEPS: readonly PipelineStageMeta[] = [
   { id: 1, shortLabel: '1. Load', title: 'Load Real FITS / ASCII Spectrum', packages: 'astropy / h5py' },
   { id: 2, shortLabel: '2. Continuum', title: 'Continuum Normalization', packages: 'rbcodes / linetools' },
   { id: 3, shortLabel: '3. Line ID', title: 'Line Identification', packages: 'linetools' },
-  { id: 4, shortLabel: '4. Fit', title: 'Voigt / AODM / Trident / PIANISTpy', packages: 'VoigtFit / rbcodes / trident / pianistpy' },
+  { id: 4, shortLabel: '4. Fit', title: 'Voigt / AODM / Trident / EW limit', packages: 'VoigtFit / rbcodes / trident / numpy' },
   { id: 5, shortLabel: '5. Export', title: 'Export CSV / LaTeX / Python / FITS', packages: 'astropy / reproducible script' },
 ] as const;
 
@@ -58,7 +58,6 @@ export const UPSTREAM_SPEC_PACKAGES = [
   'VoigtFit',
   'rbcodes',
   'pyigm',
-  'pianistpy',
   'astropy',
 ] as const;
 
@@ -339,7 +338,7 @@ export function buildCombinedPythonScript(
     'aodm',
     'voigt_fit',
     'trident_ray',
-    'pianist_ew',
+    'ew_limit',
   ];
   const sections: string[] = [];
   for (const key of ordered) {
@@ -759,7 +758,7 @@ export class UpstreamSpecPipelineModal {
   private spectrum: LoadedSpectrumPayload | null = null;
   private stepResults: Partial<Record<UpstreamStepName, RunStepResponse>> = {};
   private lastStep: RunStepResponse | null = null;
-  private selectedFitStep: 'voigt_fit' | 'aodm' | 'trident_ray' | 'pianist_ew' = 'voigt_fit';
+  private selectedFitStep: 'voigt_fit' | 'aodm' | 'trident_ray' | 'ew_limit' = 'voigt_fit';
   private busy = false;
   private statusMessage = 'Load a local FITS, HDF5, or ASCII/CSV spectrum to begin.';
   private statusIsError = false;
@@ -874,7 +873,7 @@ export class UpstreamSpecPipelineModal {
         <div class="usp-header">
           <div>
             <h2 class="usp-title" id="usp-modal-title">Upstream Absorption Spectroscopy Pipeline</h2>
-            <p class="usp-subtitle">Real FITS / HDF5 / ASCII spectra through Trident, linetools, VoigtFit, rbcodes, pyigm, and PIANISTpy</p>
+            <p class="usp-subtitle">Real FITS / HDF5 / ASCII spectra through Trident, linetools, VoigtFit, rbcodes, and pyigm</p>
           </div>
           <div class="usp-header-actions">
             <span class="usp-provenance-badge" id="usp-provenance-badge" data-tooltip="Execution provenance of the active spectroscopy step">Awaiting Step</span>
@@ -1167,7 +1166,7 @@ export class UpstreamSpecPipelineModal {
         this.stepResults.voigt_fit ||
           this.stepResults.aodm ||
           this.stepResults.trident_ray ||
-          this.stepResults.pianist_ew,
+          this.stepResults.ew_limit,
       );
     }
     return false;
@@ -1265,14 +1264,14 @@ export class UpstreamSpecPipelineModal {
     } else if (this.activeStage === 4) {
       stageHtml = `
         <div class="usp-card">
-          <h3 class="usp-card-title">Step 4: Voigt / AODM / Trident / PIANISTpy</h3>
+          <h3 class="usp-card-title">Step 4: Voigt / AODM / Trident / EW limit</h3>
           <div class="usp-field">
             <label for="usp-fit-method">Upstream Engine Operation</label>
             <select id="usp-fit-method" class="usp-select">
               <option value="voigt_fit" ${this.selectedFitStep === 'voigt_fit' ? 'selected' : ''}>VoigtFit Multi-Component Profile Fit</option>
               <option value="aodm" ${this.selectedFitStep === 'aodm' ? 'selected' : ''}>rbcodes AODM Column Density & v90</option>
               <option value="trident_ray" ${this.selectedFitStep === 'trident_ray' ? 'selected' : ''}>Trident Synthetic Ray Overlay</option>
-              <option value="pianist_ew" ${this.selectedFitStep === 'pianist_ew' ? 'selected' : ''}>PIANISTpy Equivalent Width & Upper Limit</option>
+              <option value="ew_limit" ${this.selectedFitStep === 'ew_limit' ? 'selected' : ''}>Built-in Equivalent Width & 3σ Upper Limit</option>
             </select>
           </div>
           <div class="usp-row-2">
@@ -1404,7 +1403,7 @@ export class UpstreamSpecPipelineModal {
     const fitMethodEl = sb.querySelector<HTMLSelectElement>('#usp-fit-method');
     fitMethodEl?.addEventListener('change', () => {
       const v = fitMethodEl.value;
-      if (v === 'voigt_fit' || v === 'aodm' || v === 'trident_ray' || v === 'pianist_ew') {
+      if (v === 'voigt_fit' || v === 'aodm' || v === 'trident_ray' || v === 'ew_limit') {
         this.selectedFitStep = v;
         this.renderSidebar();
       }

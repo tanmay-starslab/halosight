@@ -74,7 +74,6 @@ ROUTES = {
     "rbcodes": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "aodm"}, "spec aodm")],
     "voigtfit": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "voigt_fit"}, "spec voigt_fit")],
     "trident": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
-    "pianistpy": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "pianist_ew"}, "spec pianist_ew")],
     **{e: [("upstream_rt_worker.py", ["run"], {"engine": e, **_RT}, f"rt {e}")]
        for e in ("cloudy", "pyneb", "rascas", "powderday", "thor", "smart")},
     "agama": [("upstream_dynamics_worker.py", ["run"], {"engine": "agama", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics agama orbit")],
