@@ -2450,8 +2450,8 @@
         <span class="v3d-superres-title">Exact Voronoi Inspector</span>
         <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS</span>
       </div>
-      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Exact Voronoi render mode">
-        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" data-tip-title="60 FPS Adaptive Clipmap" data-tip="Real-time WebGL2 multi-level 256³ volume raymarcher for smooth 60 FPS orbiting." data-tip-physics="5-level nested clipmap  |  GPU raymarching">60 FPS Clipmap</button>
+      <div class="v3d-render-seg" role="group" aria-label="Nested LOD or Exact Voronoi render mode">
+        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" data-tip-title="Nested LOD volume" data-tip="WebGL2 raymarcher over nested cubes centred on the object, finer toward the centre." data-tip-physics="Fixed-origin nested levels  |  GPU raymarching">Nested LOD</button>
         <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" data-tip-title="Exact Voronoi Inspector" data-tip="Progressive Rust SALSA Voronoi cell bisector projection rendered automatically when camera settles." data-tip-physics="Exact ungridded AREPO Voronoi polyhedra">Exact Voronoi</button>
         <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" data-tip-title="Exact Voronoi Slice" data-tip="Zero-blur focal-plane cross-section through the native unstructured Voronoi mesh." data-tip-physics="Exact cell-by-cell midplane slice">Voronoi Slice</button>
       </div>
@@ -2494,7 +2494,7 @@
         <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
       </div>
       <div class="v3d-render-seg" id="v3d-gpu-toggle-row" role="group" aria-label="Select WebGL2 or WebGPU Compute renderer" hidden style="display:none;">
-        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level raymarcher">WebGL2</button>
         <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" data-tooltip="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
       </div>
       <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
@@ -2526,7 +2526,7 @@
       </svg>
       <span>Cycle Field</span>
     </button>
-    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 clipmap raymarching and WebGPU HDR compute." data-tip-placement="right">
+    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 raymarching and WebGPU HDR compute." data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="4" y="4" width="8" height="8" rx="1.5"/>
         <path d="M6.5 6.5h3v3h-3zM6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6h2.2M1.8 10h2.2M12 6h2.2M12 10h2.2"/>
