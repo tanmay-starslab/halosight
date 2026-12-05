@@ -455,10 +455,10 @@ export class BagpipesToolkitModal {
 
         <nav class="sps-tabs" role="tablist" aria-label="Bagpipes Studio Views">
           <button type="button" class="sps-tab-btn active" role="tab" aria-selected="true" data-tab="joint">
-            ${formatMathHtml('1. Joint Spectrum &amp; Photometry')}
+            ${formatMathHtml('1. Joint Spectrum & Photometry')}
           </button>
           <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="sfh">
-            ${formatMathHtml('2. SFH &amp; Posterior')}
+            ${formatMathHtml('2. SFH & Posterior')}
           </button>
           <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="script">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
@@ -1017,7 +1017,7 @@ export class BagpipesToolkitModal {
     this.posteriorTableBodyEl.innerHTML = res.posterior
       .map(
         (p) => `
-        <tr${p.constrained === false ? ` style="color:var(--text-secondary)" data-tooltip="${UNCONSTRAINED_TOOLTIP}"` : ''}>
+        <tr${p.constrained === false ? ` class="sps-row-prior" data-tooltip="${UNCONSTRAINED_TOOLTIP}"` : ''}>
           <td><strong>${formatBagpipesParamLabelHtml(p.name, p.label)}</strong></td>
           <td class="mono">${fmtNum(p.p16, 2)}</td>
           <td class="mono"><strong>${fmtNum(p.p50, 2)}</strong></td>
