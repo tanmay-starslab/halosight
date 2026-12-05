@@ -1,6 +1,6 @@
 # HaloSight — 68-Step Playwright QA & Regression Suite
 
-HaloSight ships a timeout-guarded, zero-leak **68-step** end-to-end Playwright visual regression, accessibility, and SSD cache benchmark harness in [`scripts/qa_visual_suite.py`](../scripts/qa_visual_suite.py).
+HaloSight ships a timeout-guarded, zero-leak **69-step** end-to-end Playwright visual regression, accessibility, and SSD cache benchmark harness in [`scripts/qa_visual_suite.py`](../scripts/qa_visual_suite.py).
 
 ---
 

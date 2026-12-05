@@ -64,7 +64,7 @@ Chromium:
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & c23.01 FG20 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
+Asserts (69 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & c23.01 FG20 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses

@@ -1515,8 +1515,8 @@ mod tests {
     /// 22.7 voxels (coarse grid only), so every voxel mixes the fine and coarse grids.
     fn two_path_lattice(nh_even: f64, nh_odd: f64) -> GasSnapshot {
         let s = 5.0;
-        let vol = move |p: usize| if p % 2 == 0 { 0.5 * s * s * s } else { 1.5 * s * s * s };
-        let nh = move |p: usize| if p % 2 == 0 { nh_even } else { nh_odd };
+        let vol = move |p: usize| if p.is_multiple_of(2) { 0.5 * s * s * s } else { 1.5 * s * s * s };
+        let nh = move |p: usize| if p.is_multiple_of(2) { nh_even } else { nh_odd };
         lattice_snapshot(10, s, [-22.5; 3], vol, nh)
     }
 
@@ -1563,7 +1563,7 @@ mod tests {
         let k = 12;
         let mut snap = lattice_snapshot(k, s, [-27.5; 3], |_| s * s * s, |_| 1e-3);
         snap.sfr_msun_yr = (0..snap.len())
-            .map(|c| if (c % k + (c / k) % k + c / (k * k)) % 2 == 0 { 1e-3 } else { 0.0 })
+            .map(|c| if (c % k + (c / k) % k + c / (k * k)).is_multiple_of(2) { 1e-3 } else { 0.0 })
             .collect();
         let rho_sf = crate::volume::evaluate_cell_linear_snapshot(VolumeField::Sfr, &snap, 0, 0.0);
         assert!((rho_sf / (1e-3 / (s * s * s)) - 1.0).abs() < 1e-3, "rho_sf {rho_sf}");
