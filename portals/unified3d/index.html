@@ -1753,6 +1753,26 @@
     font: 500 12px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     color: var(--muted, #a1a1aa);
   }
+  .pk-two-point .pk-read {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 4px 0 6px;
+    font: 500 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted, #a1a1aa);
+  }
+  .pk-two-point .pk-read > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pk-two-point .pk-read b {
+    font-weight: 500;
+  }
+  .pk-two-point .pk-read .num {
+    color: var(--ink, #f2f2f3);
+  }
   .pk-two-point .pk-source[data-ok="false"] {
     color: var(--warn, #d9a441);
   }
