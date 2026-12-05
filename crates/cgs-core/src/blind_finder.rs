@@ -1684,7 +1684,8 @@ pub struct AutoDeblendRequest {
     /// Optional preset ID if caller wants to deblend a preset directly without resending arrays.
     #[serde(default)]
     pub preset: Option<String>,
-    /// Absorber redshift $z_{\rm abs}$.
+    /// Absorber redshift $z_{\rm abs}$ (default `0`).
+    #[serde(default)]
     pub redshift: f64,
     /// Transition line IDs to jointly deblend (e.g. `["CIV_1548", "CIV_1551"]`).
     pub line_ids: Vec<String>,
@@ -1703,6 +1704,17 @@ pub struct AutoDeblendRequest {
     /// Optional object/target name for export metadata.
     #[serde(default)]
     pub object_name: Option<String>,
+    /// Velocity-space transitions with their own atomic data, used instead of
+    /// `wave_a`/`line_ids` (e.g. a synthetic sightline whose ion is not in the line catalog).
+    #[serde(default)]
+    pub transitions: Vec<TransitionSpectrumInput>,
+    /// Optional tabulated HST/COS LSF, passed to [`fit_voigt_lm`] for covered transitions.
+    #[serde(default)]
+    pub lsf: Option<crate::cos_lsf::CosLsf>,
+    /// Also test the no-absorption model ($k = 0$, $\mathrm{BIC} = \chi^2_0$) and return zero
+    /// components when one component does not lower the BIC by `delta_bic_threshold`.
+    #[serde(default)]
+    pub null_test: bool,
 }
 
 fn default_v_window() -> f64 {
@@ -1763,6 +1775,9 @@ pub struct AutoDeblendResult {
     pub log10_n_total_err: f64,
     pub converged: bool,
     pub bic_curve: Vec<BicModelPoint>,
+    /// $\mathrm{BIC}(0) = \chi^2_0$ of the no-absorption model when `null_test` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bic_null: Option<f64>,
     pub components: Vec<DeblendedComponent>,
     pub transitions: Vec<TransitionFitOutput>,
     pub elapsed_ms: f64,
@@ -1879,7 +1894,17 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     let v_win = req.v_window_kms.clamp(60.0, 1200.0);
 
     // Resolve spectrum arrays (either supplied directly or from preset)
-    let (wave_a, flux_norm, flux_norm_err, r_default, obj_default) = if !req.wave_a.is_empty()
+    let (wave_a, flux_norm, flux_norm_err, r_default, obj_default) = if !req.transitions.is_empty() {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            req.resolving_power,
+            req.object_name
+                .clone()
+                .unwrap_or_else(|| "Sightline".to_string()),
+        )
+    } else if !req.wave_a.is_empty()
         && !req.flux_norm.is_empty()
     {
         (
@@ -1914,13 +1939,13 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         return Err("Provide either (wave_a, flux_norm, flux_norm_err) or a preset ID".into());
     };
 
-    if req.line_ids.is_empty() {
+    if req.line_ids.is_empty() && req.transitions.is_empty() {
         return Err("Provide at least one transition line_id to deblend".into());
     }
-    if req.line_ids.len() > MAX_VOIGT_FIT_TRANSITIONS {
+    if req.line_ids.len().max(req.transitions.len()) > MAX_VOIGT_FIT_TRANSITIONS {
         return Err(format!(
             "Too many transition line_ids ({}, maximum allowed is {MAX_VOIGT_FIT_TRANSITIONS})",
-            req.line_ids.len()
+            req.line_ids.len().max(req.transitions.len())
         ));
     }
 
@@ -1928,7 +1953,43 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     let mut primary_ion = String::new();
     let mut resolved_ids: Vec<String> = Vec::new();
 
+    for t in &req.transitions {
+        let cat = t.line_id.as_deref().and_then(lookup_line);
+        let lambda = t
+            .lambda_rest_a
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .or(cat.map(|c| c.lambda_rest_a));
+        let f_osc = t
+            .f_osc
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .or(cat.map(|c| c.f_osc));
+        let (Some(lambda), Some(f_osc)) = (lambda, f_osc) else {
+            return Err("Each transition needs lambda_rest_a and f_osc, or a catalog line_id".into());
+        };
+        if t.vel_kms.len().min(t.flux.len()) < 5 {
+            return Err("Each transition needs at least 5 velocity/flux pixels".into());
+        }
+        let id = t
+            .line_id
+            .clone()
+            .or_else(|| t.label.clone())
+            .unwrap_or_else(|| format!("LINE_{lambda:.2}"));
+        if primary_ion.is_empty() {
+            primary_ion = t.label.clone().unwrap_or_else(|| id.clone());
+        }
+        resolved_ids.push(id);
+        transitions.push(TransitionSpectrumInput {
+            lambda_rest_a: Some(lambda),
+            f_osc: Some(f_osc),
+            gamma_s: t.gamma_s.or(cat.map(|c| c.gamma_s)),
+            ..t.clone()
+        });
+    }
+
     for lid in &req.line_ids {
+        if !req.transitions.is_empty() {
+            break;
+        }
         if let Some(entry) = lookup_line(lid) {
             if let Some(slice) = extract_transition_slice(
                 &wave_a,
@@ -1955,9 +2016,13 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         ));
     }
 
-    let primary_entry = lookup_line(&resolved_ids[0]).unwrap_or(&LINE_ID_CATALOG[7]);
-    let lambda_cm = primary_entry.lambda_rest_a * 1e-8;
-    let coeff_tau = SQRT_PI_E2_OVER_MEC * primary_entry.f_osc * lambda_cm;
+    // Seed column densities from the primary transition's own atomic data (both paths fill it).
+    let lambda_cm = transitions[0]
+        .lambda_rest_a
+        .unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a)
+        * 1e-8;
+    let coeff_tau =
+        SQRT_PI_E2_OVER_MEC * transitions[0].f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
 
     // Seed k = 1 at deepest smoothed optical depth peak of primary transition
     let p_vel = &transitions[0].vel_kms;
@@ -1989,7 +2054,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         let mut best_fit_k = fit_voigt_lm(&VoigtLmRequest {
             transitions: transitions.clone(),
             resolving_power: r_default,
-            lsf: None,
+            lsf: req.lsf,
             initial_components: current_guesses.clone(),
             max_iterations: Some(70),
             v_fit_min_kms: None,
@@ -2023,7 +2088,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
                     if let Ok(alt_fit) = fit_voigt_lm(&VoigtLmRequest {
                         transitions: transitions.clone(),
                         resolving_power: r_default,
-                        lsf: None,
+                        lsf: req.lsf,
                         initial_components: split_guesses,
                         max_iterations: Some(70),
                         v_fit_min_kms: None,
@@ -2093,6 +2158,52 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             }
             current_guesses = next_guesses;
         }
+    }
+
+    // k = 0: no absorption, model F = 1 with no free parameters, so BIC(0) = chi2_0 on the same pixels.
+    let bic_null = req.null_test.then(|| {
+        fit_results[0]
+            .transitions
+            .iter()
+            .flat_map(|t| t.flux_obs.iter().zip(t.flux_err.iter()))
+            .map(|(&f, &e)| ((f - 1.0) / e).powi(2))
+            .sum::<f64>()
+    });
+    if let Some(b0) = bic_null.filter(|&b0| bic_points[0].bic - b0 > -delta_bic_thresh) {
+        let mut transitions = fit_results[0].transitions.clone();
+        for t in &mut transitions {
+            t.residuals_sigma = t
+                .flux_obs
+                .iter()
+                .zip(&t.flux_err)
+                .map(|(&f, &e)| (f - 1.0) / e)
+                .collect();
+            t.model_flux = vec![1.0; t.model_flux.len()];
+            t.component_fluxes.clear();
+        }
+        let n_pix = fit_results[0].n_data;
+        return Ok(AutoDeblendResult {
+            object_name: obj_default,
+            ion: primary_ion,
+            redshift: req.redshift,
+            line_ids: resolved_ids,
+            resolving_power: r_default,
+            optimal_n_comp: 0,
+            delta_bic_threshold: delta_bic_thresh,
+            n_pix,
+            chi2: b0,
+            chi2_red: b0 / n_pix.max(1) as f64,
+            bic: b0,
+            aic: b0,
+            log10_n_total: 0.0,
+            log10_n_total_err: 0.0,
+            converged: true,
+            bic_curve: bic_points,
+            bic_null,
+            components: Vec::new(),
+            transitions,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
     }
 
     bic_points[optimal_idx].selected = true;
@@ -2165,6 +2276,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         log10_n_total_err: best.log10_n_total_err,
         converged: best.converged,
         bic_curve: bic_points,
+        bic_null,
         components: deblended_comps,
         transitions: best.transitions.clone(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2718,6 +2830,9 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
                 max_components: req.max_components,
                 delta_bic_threshold: req.delta_bic_threshold,
                 object_name: Some(object_name.clone()),
+                transitions: Vec::new(),
+                lsf: None,
+                null_test: false,
             })
             .ok()
         } else {
