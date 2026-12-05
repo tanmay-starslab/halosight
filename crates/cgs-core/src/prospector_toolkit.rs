@@ -3239,6 +3239,45 @@ mod tests {
     }
 
     #[test]
+    fn r3_exported_continuity_ratios_reproduce_native_bin_masses() {
+        // prospect.models.transforms.logsfr_ratios_to_masses on the exported agebins:
+        // coeff_i = prod(dt[1..=i]) / (prod(sratio[..i]) * prod(dt[..i])), M_i = 10**logmass * coeff_i / sum.
+        let mut req = ProspectorRunRequest::from_preset("star_forming_disk");
+        req.logsfr_ratios = [0.4, -0.3, 0.7, -1.1];
+        let bins = run_prospector_studio(&req).sfh_bins;
+        let edges = continuity_edges_gyr(req.redshift);
+        let log_edge = |i: usize| if i == 0 { 0.0 } else { (edges[i] * 1.0e9).log10() };
+        let dt: Vec<f64> =
+            (0..5).map(|i| 10f64.powf(log_edge(i + 1)) - 10f64.powf(log_edge(i))).collect();
+        let coeffs: Vec<f64> = (0..5)
+            .map(|i| {
+                let sr: f64 = req.logsfr_ratios[..i].iter().map(|r| 10f64.powf(*r)).product();
+                let num: f64 = dt[1..=i].iter().product();
+                let den: f64 = dt[..i].iter().product();
+                num / (sr * den)
+            })
+            .collect();
+        let total = 10f64.powf(req.log_mass);
+        let csum: f64 = coeffs.iter().sum();
+        for (b, c) in bins.iter().zip(&coeffs) {
+            let upstream = total * c / csum;
+            // only difference: upstream's youngest bin starts at 1 yr, not 0
+            assert!((b.mass_formed_msun / upstream - 1.0).abs() < 1e-6, "{} vs {upstream}", b.mass_formed_msun);
+        }
+    }
+
+    #[test]
+    fn r3_uppercase_filter_id_is_validated_and_fitted() {
+        let req = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("SDSS_G0", 40.0, 2.0)],
+            ..Default::default()
+        };
+        assert_eq!(req.observed_photometry_error(), None);
+        let res = run_prospector_studio(&req);
+        assert_eq!(res.photometry.iter().filter(|b| b.is_observed).count(), 1);
+    }
+
+    #[test]
     fn r3_delayed_tau_script_sets_linear_mass_not_dead_logmass() {
         let mut req = ProspectorRunRequest::from_preset("star_forming_disk");
         req.sfh_model = ProspectorSfhModel::DelayedTau;
