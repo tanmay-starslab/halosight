@@ -215,7 +215,7 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
-    /// Run the Dual-Engine grizli JWST/HST slitless grism forward-modeling, p(z) fitting & 2D line-map toolkit.
+    /// Run the synthetic grizli-style JWST/HST slitless grism forward model, p(z) fit and line fluxes (not upstream grizli).
     Grizli {
         /// Preset (`niriss_glass_z185`, `nircam_fresco_z52`, `nircam_eiger_z61`, `hst_wfc3_g141_z135`).
         #[arg(long, default_value = "niriss_glass_z185")]
@@ -253,7 +253,7 @@ enum Commands {
         /// Emit full machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
-        /// Print local Python grizli bridge status instead of running the solver.
+        /// Print whether Python grizli is installed instead of running the forward model.
         #[arg(long, default_value_t = false)]
         status: bool,
     },
@@ -2171,6 +2171,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(v) = z_max {
                 req.z_max = v;
             }
+            // A --z-true outside the preset's scan range recentres the scan, as the studio does.
+            if z_min.is_none()
+                && z_max.is_none()
+                && (req.z_true < req.z_min || req.z_true > req.z_max)
+            {
+                req.z_min = (req.z_true - 1.2).max(0.1);
+                req.z_max = req.z_true + 1.2;
+            }
             if let Some(ref s) = pa {
                 let mut parsed = Vec::new();
                 for tok in s.split(',') {
@@ -2205,27 +2213,32 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
+                let zf = &res.redshift_fit;
+                let z_text = if zf.n_lines_detected > 0 {
+                    format!("z_MAP={:.4} (+{:.4}/-{:.4})", zf.z_map, zf.z_err_plus, zf.z_err_minus)
+                } else {
+                    "no line detected (S/N < 5)".to_string()
+                };
                 println!(
-                    "grizli {} preset={} z_true={:.4} z_MAP={:.4} (+{:.4}/-{:.4}) dchi2={:.1} contam={:.1}%",
+                    "grizli (synthetic forward model) {} preset={} z_true={:.4} {} dchi2={:.1} contam={:.1}%",
                     res.grism_label,
                     res.preset_id,
-                    res.redshift_fit.z_true,
-                    res.redshift_fit.z_map,
-                    res.redshift_fit.z_err_plus,
-                    res.redshift_fit.z_err_minus,
-                    res.redshift_fit.delta_chi2,
+                    zf.z_true,
+                    z_text,
+                    zf.delta_chi2,
                     res.mean_contam_fraction * 100.0
                 );
                 println!(
-                    "{:<12} {:>8} {:>10} {:>8} {:>9} {:>10}",
-                    "Line", "obs_um", "F_1e-17", "S/N", "Re_line", "Re_ratio"
+                    "{:<12} {:>8} {:>10} {:>8} {:>8} {:>9} {:>10}",
+                    "Line", "obs_um", "F_1e-17", "err", "S/N", "Re_line", "Re_ratio"
                 );
                 for lm in &res.line_maps {
                     println!(
-                        "{:<12} {:>8.3} {:>10.2} {:>8.1} {:>9.3} {:>10.2}",
+                        "{:<12} {:>8.3} {:>10.2} {:>8.2} {:>8.1} {:>9.3} {:>10.2}",
                         lm.line_id,
                         lm.obs_wave_um,
                         lm.flux_recovered_1e17,
+                        lm.flux_err_1e17,
                         lm.snr,
                         lm.r_eff_line_arcsec,
                         lm.r_eff_ratio

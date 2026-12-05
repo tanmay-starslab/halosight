@@ -490,9 +490,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_grizli_run": {
         "name": "halosight_grizli_run",
         "description": (
-            "Run Dual-Engine grizli JWST NIRISS/NIRCam WFSS & HST WFC3 slitless 2D dispersed grism "
-            "forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line "
-            "maps (H-alpha, [OIII], [OII]) via POST /api/toolkits/grizli/run."
+            "Run HaloSight's synthetic slitless grism forward model (not upstream grizli) for JWST "
+            "NIRISS/NIRCam WFSS & HST WFC3: multi-PA 2D beams, contamination subtraction, template p(z) "
+            "fit and line fluxes measured from the fit, plus a run_grizli.py export, via "
+            "POST /api/toolkits/grizli/run."
         ),
         "read_only": True,
         "requires_confirmation": False,
