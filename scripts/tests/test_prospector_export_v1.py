@@ -5,7 +5,7 @@ with prospect itself. Generate the scripts first:
 
     CGS_PROSPECTOR_SCRIPT_DIR=/tmp/rp cargo test -p cgs-core --lib r3_dump_scripts_for_python_check
 
-Needs astro-prospector<2 and astro-sedpy (python-fsps is not needed: build_sps is not
+Needs astro-prospector<2, 'dynesty<3' and astro-sedpy (python-fsps is not needed: build_sps is not
 called; without SPS_HOME the model is built as a ProspectorParams). Skipped when they are missing or CGS_PROSPECTOR_SCRIPT_DIR is unset.
 """
 
@@ -88,3 +88,31 @@ def test_dynesty_kwargs_are_accepted_by_prospector_1x(name):
     accepted = inspect.signature(run_dynesty_sampler).parameters
     keys = re.findall(r'"(nested_\w+)":', src)
     assert keys and all(k in accepted for k in keys), keys
+
+
+def test_continuity_uses_fast_step_basis_and_delayed_tau_csp():
+    # FastStepBasis feeds agebins/mass to FSPS as a tabular SFH; CSPSpecBasis would
+    # treat the 5 bin masses as independent components.
+    assert "return FastStepBasis(zcontinuous=1)" in _load("continuity")[1]
+    assert "return CSPSpecBasis(zcontinuous=1)" in _load("delayed_tau")[1]
+
+
+@pytest.mark.parametrize("name", ["continuity", "delayed_tau"])
+def test_dynesty_sampler_runs_with_exported_kwargs(name):
+    """Run Prospector's own sampler wrapper on a toy 2-D Gaussian with the script's
+    nested_* settings (budget shrunk). Prospector 1.4.1 crashes here on dynesty 3."""
+    from dynesty.dynamicsampler import stopping_function, weight_function
+    from prospect.fitting.nested import run_dynesty_sampler
+
+    mod, src = _load(name)  # executes the script's version guards
+    kw = {k: v for k, v in re.findall(r'"(nested_\w+)": ("[^"]*"|[\d.]+)', src)}
+    kw = {k: (v.strip('"') if v.startswith('"') else float(v)) for k, v in kw.items()}
+    kw.update(nested_nlive_init=50, nested_nlive_batch=50, nested_dlogz_init=0.5, nested_maxcall=3000)
+    res = run_dynesty_sampler(
+        lambda x: -0.5 * np.sum((x - 0.5) ** 2 / 0.01), lambda u: u, 2,
+        verbose=False, print_progress=False,
+        stop_function=stopping_function, wt_function=weight_function,
+        nested_stop_kwargs={"target_n_effective": 300}, **kw,
+    )
+    w = np.exp(res.logwt - res.logz[-1])
+    np.testing.assert_allclose(np.average(res.samples, axis=0, weights=w), 0.5, atol=0.05)

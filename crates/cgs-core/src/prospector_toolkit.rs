@@ -3,7 +3,7 @@
 //! Pure-Rust, zero-external-C-dependency stellar population synthesis (SPS) and
 //! broadband SED forward-modeling + Laplace/MCMC posterior uncertainty engine paired
 //! with a canonical Python `run_prospector.py` script generator (`prospect.models`,
-//! `prospect.sources.CSPSpecBasis`, `dynesty`).
+//! `prospect.sources.FastStepBasis` / `CSPSpecBasis`, `dynesty`).
 //!
 //! Physics components:
 //! - Planck18 flat LCDM cosmology (`age_of_universe_gyr`, `luminosity_distance_mpc`).
@@ -361,6 +361,20 @@ impl ProspectorRunRequest {
                 n - valid.len()
             ));
         }
+        let mut seen: Vec<String> = Vec::with_capacity(valid.len());
+        let mut dup: Vec<&str> = Vec::new();
+        for p in &valid {
+            let id = p.filter_id.to_ascii_lowercase();
+            if seen.contains(&id) {
+                dup.push(p.filter_id.as_str());
+            } else {
+                seen.push(id);
+            }
+        }
+        if !dup.is_empty() {
+            // The fit uses one point per band; a repeat would be dropped silently.
+            return Some(format!("duplicate filter_id(s): {}; give one point per band", dup.join(", ")));
+        }
         let unknown: Vec<&str> = valid
             .iter()
             .map(|p| p.filter_id.as_str())
@@ -561,7 +575,8 @@ _out.flush()\n";
         active_mode,
         // The exported script uses the 1.x fit_model API; v2 (GitHub main) changed it.
         // PyPI names: python-fsps ships as `fsps`, and `sedpy` on PyPI is an unrelated tool.
-        install_hint: "pip install 'astro-prospector<2' fsps dynesty astro-sedpy".to_string(),
+        // Prospector 1.4.1's run_dynesty_sampler crashes on dynesty 3.x (delta_logz is None).
+        install_hint: "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy".to_string(),
     };
 
     if let Ok(mut guard) = lock.lock() {
@@ -2245,6 +2260,13 @@ pub fn generate_run_prospector_py(
         ),
     };
 
+    // Binned (agebins/mass) SFHs need FastStepBasis, which feeds FSPS a tabular SFH;
+    // CSPSpecBasis would treat the 5 bin masses as 5 independent tage/sfh components.
+    let (sps_class, sps_doc) = match req.sfh_model {
+        ProspectorSfhModel::ContinuityLeja19 => ("FastStepBasis", "tabular SFH from agebins and mass"),
+        ProspectorSfhModel::DelayedTau => ("CSPSpecBasis", "parametric delayed-tau SFH"),
+    };
+
     let neb_block = if req.add_neb_emission {
         format!(
             r#"    model_params.update(TemplateLibrary["nebular"])
@@ -2330,16 +2352,17 @@ Reference:
     Johnson, B. D., Leja, J., Conroy, C., & Speagle, J. S. (2021), ApJS, 254, 22
     Bibcode: Johnson2021ApJS..254...22J
 
-Requires the released Prospector 1.x API: pip install 'astro-prospector<2'
+Requires the released Prospector 1.x API: pip install 'astro-prospector<2' 'dynesty<3'
 """
 
 import inspect
 
+import dynesty
 import numpy as np
 from sedpy.observate import load_filters
 from prospect.models import SpecModel, priors, transforms
 from prospect.models.templates import TemplateLibrary
-from prospect.sources import CSPSpecBasis
+from prospect.sources import CSPSpecBasis, FastStepBasis
 from prospect.fitting import fit_model
 from prospect.io import write_results as writer
 
@@ -2347,6 +2370,11 @@ if "dynesty" not in inspect.signature(fit_model).parameters:
     raise SystemExit(
         "This script uses the Prospector 1.x fit_model API; "
         "install it with: pip install 'astro-prospector<2'"
+    )
+if int(dynesty.__version__.split(".")[0]) >= 3:
+    raise SystemExit(
+        "Prospector 1.x's dynesty sampler does not run on dynesty 3; "
+        "install it with: pip install 'dynesty<3'"
     )
 
 
@@ -2421,8 +2449,8 @@ def build_model():
 
 
 def build_sps():
-    """Initialize FSPS Composite Stellar Population basis."""
-    return CSPSpecBasis(zcontinuous=1)
+    """Initialize the FSPS basis ({sps_class}: {sps_doc})."""
+    return {sps_class}(zcontinuous=1)
 
 
 def main():
@@ -2461,6 +2489,8 @@ if __name__ == "__main__":
         dust1_frac = req.dust1_fraction,
         neb_block = neb_block,
         agn_block = agn_block,
+        sps_class = sps_class,
+        sps_doc = sps_doc,
     )
 }
 
@@ -3227,6 +3257,7 @@ mod tests {
         assert!(py.contains(r#"model_params["agebins"]["N"] = 5"#));
         assert!(py.contains(r#"model_params["mass"]["N"] = 5"#));
         assert!(py.contains(r#"model_params["logsfr_ratios"]["N"] = 4"#));
+        assert!(py.contains("    return FastStepBasis(zcontinuous=1)"), "binned SFH needs FastStepBasis");
         assert!(py.contains("mean=np.zeros(4), scale=np.full(4, 0.3), df=np.full(4, 2)"));
         // agebins come from the same edges the native engine evaluated
         assert_eq!(res.sfh_bins.len(), 5);
@@ -3285,6 +3316,7 @@ mod tests {
         req.tau_gyr = 0.05; // native lower bound must sit inside the exported prior
         let py = run_prospector_studio(&req).run_prospector_py;
         assert!(py.contains(r#"TemplateLibrary["parametric_sfh"]"#));
+        assert!(py.contains("    return CSPSpecBasis(zcontinuous=1)"));
         assert!(!py.contains("logmass"), "parametric_sfh has no logmass parameter");
         assert!(py.contains(r#"model_params["mass"]["init"] = 10.0**10.420"#));
         assert!(py.contains(r#"model_params["tau"]["init"] = 0.050"#));
@@ -3315,8 +3347,10 @@ mod tests {
         assert!(!py.contains("nested_method"), "nested_method is not a Prospector kwarg");
         assert!(py.contains("if \"dynesty\" not in inspect.signature(fit_model).parameters:"));
         assert!(py.contains("astro-prospector<2"));
+        assert!(py.contains("if int(dynesty.__version__.split(\".\")[0]) >= 3:"));
         let hint = detect_prospector_bridge().install_hint;
         assert!(hint.contains("'astro-prospector<2'") && hint.contains("astro-sedpy"), "{hint}");
+        assert!(hint.contains("'dynesty<3'"), "{hint}");
         assert!(!hint.contains("python-fsps") && !hint.contains(" sedpy"), "{hint}");
     }
 
@@ -3369,6 +3403,11 @@ mod tests {
             ..Default::default()
         };
         assert!(many.observed_photometry_error().unwrap().contains("at most 64"));
+        let dup = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("sdss_g0", 1.0, 1.0), sdss_point("SDSS_G0", 2.0, 1.0)],
+            ..Default::default()
+        };
+        assert!(dup.observed_photometry_error().unwrap().contains("duplicate filter_id(s): SDSS_G0"));
     }
 
     #[test]
