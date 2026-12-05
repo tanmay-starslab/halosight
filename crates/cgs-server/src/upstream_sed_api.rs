@@ -95,6 +95,9 @@ pub struct UpstreamSedPackageStatus {
     pub installed: bool,
     pub version: Option<String>,
     pub install_command: String,
+    /// Managed env this row was probed in (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +274,9 @@ pub struct UpstreamSedRunResponse {
     pub corner_marginals: CornerMarginals,
     pub reproducible_script: String,
     pub bibtex: String,
+    /// Managed env the run used (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 /// Resolve `scripts/upstream_sed_worker.py` across repo root, crate test dir, or env override.
@@ -298,7 +304,19 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     )
 }
 
+/// Managed env a run of `engine` uses: only run engines route; samplers run inside the
+/// engine's interpreter.
+fn engine_group(engine: &str) -> Option<&'static str> {
+    let e = engine.trim().to_ascii_lowercase();
+    ALLOWED_SED_ENGINES
+        .contains(&e.as_str())
+        .then(|| crate::envs::group_for_toolkit(&e))
+        .flatten()
+}
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
+    (python_exe, group): (&str, Option<&str>),
     mode: &str,
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
@@ -320,9 +338,7 @@ async fn invoke_worker(
     };
 
     let script = resolve_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let python_exe = resolve_python_executable();
-
-    let mut cmd = Command::new(&python_exe);
+    let mut cmd = Command::new(python_exe);
     cmd.arg(&script)
         .arg("--mode")
         .arg(mode)
@@ -343,6 +359,7 @@ async fn invoke_worker(
         }
     }
     cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     #[cfg(unix)]
     {
@@ -468,17 +485,71 @@ pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Respo
             .into_response();
     }
 
-    match invoke_worker("status", None, PROBE_TIMEOUT_SECS).await {
-        Ok(bytes) => match serde_json::from_slice::<UpstreamSedStatusResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
-            )
-                .into_response(),
-        },
-        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    let default_python = resolve_python_executable();
+    let parsed = invoke_worker((&default_python, None), "status", None, PROBE_TIMEOUT_SECS)
+        .await
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Invalid worker status JSON: {e}"),
+                )
+            })
+        });
+    let mut val = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+    };
+    overlay_managed_status(&state, &mut val).await;
+    match serde_json::from_value::<UpstreamSedStatusResponse>(val) {
+        Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
+        )
+            .into_response(),
     }
+}
+
+/// Rows of engines that run in an installed managed env describe that env; the engine list and
+/// count follow. Sampler rows stay those of the default interpreter.
+async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
+    let groups = state
+        .envs
+        .managed_groups(ALLOWED_SED_ENGINES.iter().copied());
+    if groups.is_empty() {
+        return;
+    }
+    for (g, py) in groups {
+        let probe = invoke_worker((&py, Some(g)), "status", None, PROBE_TIMEOUT_SECS)
+            .await
+            .map_err(|(_, e)| e)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        crate::envs::overlay_status_rows(
+            val,
+            &probe,
+            g,
+            ("packages", "name", "installed"),
+            engine_group,
+        );
+    }
+    let rows = val["packages"].as_array().cloned().unwrap_or_default();
+    let installed = |p: &&serde_json::Value| p["installed"] == true;
+    val["installed_count"] = serde_json::json!(rows.iter().filter(installed).count());
+    val["upstream_engines_available"] = rows
+        .iter()
+        .filter(installed)
+        .filter(|p| {
+            // the worker's own rule (`handle_status`)
+            matches!(
+                p["category"].as_str(),
+                Some("jwst_spectroscopy" | "sed_modeling" | "spectroscopy" | "cosmology_lensing")
+            )
+        })
+        .map(|p| p["name"].clone())
+        .collect();
 }
 
 /// `POST /api/upstream-sed/load-photometry`
@@ -560,7 +631,16 @@ pub async fn upstream_sed_load_photometry_handler(
         }
     };
 
-    match invoke_worker("load-photometry", Some(&payload), PROBE_TIMEOUT_SECS).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match invoke_worker(
+        (&default_python, None),
+        "load-photometry",
+        Some(&payload),
+        PROBE_TIMEOUT_SECS,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<LoadPhotometryResponse>(&bytes) {
             Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
             Err(e) => (
@@ -688,9 +768,19 @@ pub async fn upstream_sed_run_handler(
     } else {
         RUN_TIMEOUT_SECS
     };
-    match invoke_worker("run", Some(&payload), timeout).await {
+    let (python, group) = match engine_group(&req.engine) {
+        Some(_) => state.envs.toolkit_python(
+            &req.engine.trim().to_ascii_lowercase(),
+            resolve_python_executable,
+        ),
+        None => (resolve_python_executable(), None),
+    };
+    match invoke_worker((&python, group), "run", Some(&payload), timeout).await {
         Ok(bytes) => match serde_json::from_slice::<UpstreamSedRunResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+            Ok(mut parsed) => {
+                parsed.env_group = group.map(str::to_string);
+                (StatusCode::OK, Json(parsed)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("Invalid SED run JSON: {e}") })),

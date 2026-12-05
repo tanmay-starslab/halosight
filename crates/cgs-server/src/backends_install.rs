@@ -192,10 +192,18 @@ pub async fn backends_install_handler(
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {
         return json_error(StatusCode::CONFLICT, "Another install is running.");
     };
-    let cached = state.backends.probe_cache.lock().await.as_ref().map(|(_, s)| s.clone());
+    let envs_now = state.envs.installed_envs();
+    let cached = state
+        .backends
+        .probe_cache
+        .lock()
+        .await
+        .as_ref()
+        .filter(|(_, envs_then, _)| *envs_then == envs_now)
+        .map(|(_, _, s)| s.clone());
     let status = match cached {
         Some(s) => s,
-        None => run_probe_uncached(&state.backends).await.0,
+        None => run_probe_uncached(&state.backends, &state.envs).await.0,
     };
     if let Some(err) = status.probe_error.as_deref() {
         return json_error(
@@ -210,6 +218,16 @@ pub async fn backends_install_handler(
         return json_error(
             StatusCode::BAD_REQUEST,
             format!("{} is a binary; install it with: {}", pkg.name, pkg.install_cmd),
+        );
+    }
+    if let Some(group) = pkg.env_group.as_deref() {
+        // Runs use the locked group env, so a pip install elsewhere would change nothing.
+        return json_error(
+            StatusCode::CONFLICT,
+            format!(
+                "{} runs in the managed {group} environment; update or repair that environment instead.",
+                pkg.name
+            ),
         );
     }
     let requirements = match pip_requirements(&pkg.install_cmd) {
