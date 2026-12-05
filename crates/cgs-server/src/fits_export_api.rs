@@ -1237,6 +1237,14 @@ mod tests {
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
         assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
         assert!(hdr_sky.cdelt[0] < 0.0, "default East-left parity");
+        // z = 0.01 > 1e-4: the scale is the Planck18 D_A one, not a fallback distance.
+        let want = (100.0 / 8.0) / cgs_core::regions::wcs_kpc_per_arcsec(0.01) / 3600.0;
+        assert!(
+            (hdr_sky.cdelt[1] / want - 1.0).abs() < 1e-6,
+            "{:?}",
+            hdr_sky.cdelt
+        );
+        assert!((hdr_sky.cdelt[0] / -want - 1.0).abs() < 1e-6);
 
         // 3. A source cube with RA growing along x (PPV) keeps that parity on export.
         let resp_ppv = app

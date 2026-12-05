@@ -27,3 +27,13 @@ test('an extent plus z > 1e-4 or a distance is a stated scale', () => {
   const d = directFitsSkyFields({ ...sky, redshift: 0, distanceMpc: 16.5 });
   assert.equal(d.dec_deg, 2);
 });
+
+test('a rotated CD matrix is not read as a pixel scale', () => {
+  const s = 2.5e-4;
+  const [c, n] = [Math.cos(Math.PI / 6), Math.sin(Math.PI / 6)];
+  const wcs = { cd1_1: -s * c, cd1_2: s * n, cd2_1: s * n, cd2_2: s * c };
+  const z = directFitsSkyFields({ ...sky, redshift: 0.1, wcs });
+  assert.equal(z.cdelt_deg, undefined);
+  assert.equal(z.ra_deg, 150);
+  assert.deepEqual(directFitsSkyFields({ ...sky, redshift: 0, wcs }), { ra_increases_with_x: false });
+});
