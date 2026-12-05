@@ -696,6 +696,34 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
     }
   });
 
+  it('a cgs:view3d-rules before the ready sync cannot overwrite the user star layer (render.scene.layers F5)', () => {
+    const env = installFakeBrowserEnv();
+    const prevLayers = { ...store.get().layers };
+    const prevMode = store.get().uiMode;
+    try {
+      store.setUiMode('research');
+      store.updateLayers({ stars: false, dust: true, dustLaw: 'calzetti' });
+      const viewport = new Viewport3D();
+      const iframe = (viewport.el as unknown as FakeElement).querySelector('iframe')!;
+      // Viewer defaults reported before the host has sent its layers.
+      env.dispatchWindowMessage(
+        { type: 'cgs:view3d-rules', rules: {}, view: { starsAvailable: true, starsOn: true, dustOn: true, dustLaw: 'skirt' } },
+        iframe.contentWindow,
+      );
+      assert.equal(store.get().layers.stars, false);
+      assert.equal(store.get().layers.dustLaw, 'calzetti');
+      env.dispatchWindowMessage({ type: 'cgs-unified3d-ready', loadId: 1 }, iframe.contentWindow);
+      const sent = env.postedMessages.filter((m) => m.type === 'cgs:set-star-render').at(-1);
+      assert.equal(sent?.on, false, 'the ready sync sends the user value, not the viewer default');
+      assert.equal(sent?.dustLaw, 'calzetti');
+      viewport.dispose();
+    } finally {
+      store.setUiMode(prevMode);
+      store.updateLayers(prevLayers);
+      env.cleanup();
+    }
+  });
+
   it('wires cgs:set-splat-render-mode in portals/unified3d/index.html and syncs incoming cgs:splat-render-mode-state', () => {
     const portalHtml = readFileSync(
       resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html'),

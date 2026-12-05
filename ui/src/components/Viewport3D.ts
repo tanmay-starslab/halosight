@@ -2460,9 +2460,10 @@ export class Viewport3D {
       if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
         const view = msg.view as View3dView;
         // The viewer is the truth for the star layer (drawer, Render Studio): mirror it so the menu and saved
-        // sessions match, without echoing it back to the iframe.
+        // sessions match, without echoing it back to the iframe. Not before the ready sync: until then the viewer
+        // holds its defaults, and copying them would make the ready sync post them over the user's layers.
         const st = store.get();
-        const starPatch = starLayerBackSync(view, st.layers, st.uiMode);
+        const starPatch = this.iframeReady ? starLayerBackSync(view, st.layers, st.uiMode) : null;
         if (starPatch) {
           this.ignoreNextLayerSync = true;
           store.updateLayers(starPatch);
