@@ -4087,19 +4087,24 @@ export class IonZoomModal {
     const { spec } = this.context;
     const ionKey = getCanonicalIonKey(spec);
     const atom = getAtomicParams(spec);
+    // The server CoG has one line per species (Si IV is 1394); another member such as hosted Si IV 1403 uses the TS integrator.
+    const catalogRow = IONS_16.find((ion) => ion.ion === ionKey);
+    const serverLine = catalogRow !== undefined && Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5;
+    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(2)}`;
 
-    const cached = cogDatasetCache.get(ionKey);
+    const cached = cogDatasetCache.get(cacheKey);
     if (cached) {
       this.cogDataset = cached;
       if (cached.source === 'rust') return;
     } else {
       // Immediate fast numerical fallback so Curve of Growth draws with zero blank frames
       const fallback = buildFallbackCogDataset(ionKey, atom);
-      cogDatasetCache.set(ionKey, fallback);
+      cogDatasetCache.set(cacheKey, fallback);
       this.cogDataset = fallback;
     }
 
     const token = ++this.cogFetchToken;
+    if (!serverLine) return;
     void fetchCogDataset(ionKey, atom).then((dataset) => {
       if (token !== this.cogFetchToken || !this.openState || !this.context) return;
       if (getCanonicalIonKey(this.context.spec) !== ionKey) return;

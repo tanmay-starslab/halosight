@@ -37,6 +37,12 @@ describe('c5 UX labels', () => {
     assert.match(explorer, /CAMERA_LABELS\[obj\.scale\]/);
   });
 
+  it('Ion Zoom curve of growth: a non-catalog member (hosted Si IV 1403) never takes the server per-species curve', () => {
+    const zoom = src('components/IonZoomModal.ts');
+    assert.match(zoom, /const serverLine = catalogRow !== undefined && Math\.abs\(catalogRow\.wavelengthA - atom\.lam0A\) <= 0\.5;/);
+    assert.match(zoom, /const token = \+\+this\.cogFetchToken;\n\s*if \(!serverLine\) return;/);
+  });
+
   it('Explorer picker cannot sit on the 3D icon rail: the iframe hides the rail from first paint', () => {
     // Browser check: URL entry on all four scales, and a Research -> Explorer click while the 3D view loads.
     const unified3d = repo('portals/unified3d/index.html');
