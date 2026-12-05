@@ -232,10 +232,10 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     id: 'upstream-spec-pipeline',
     actionKey: 'onOpenUpstreamSpecPipeline',
     title: 'Upstream Spectroscopy Pipeline',
-    description: '5-step pipeline on real FITS/HDF5/ASCII spectra using Trident, linetools, VoigtFit, rbcodes, pyigm, and PIANISTpy.',
+    description: '5-step pipeline on real FITS/HDF5/ASCII spectra using Trident, linetools, VoigtFit, rbcodes, and pyigm, plus a built-in EW limit.',
     category: 'cgm-spectroscopy',
     icon: 'explainer',
-    keywords: ['upstream', 'fits', 'x1d', 'spec1d', 'trident', 'linetools', 'voigtfit', 'rbcodes', 'pyigm', 'pianistpy', 'continuum', 'optical-depth', 'spectroscopy'],
+    keywords: ['upstream', 'fits', 'x1d', 'spec1d', 'trident', 'linetools', 'voigtfit', 'rbcodes', 'pyigm', 'equivalent-width', 'continuum', 'optical-depth', 'spectroscopy'],
   },
   {
     id: 'voigtfit',

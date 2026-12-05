@@ -3,12 +3,12 @@
 
 Subcommands (JSON on stdin -> JSON on stdout):
   --status         Probe real installed versions of trident, linetools, VoigtFit,
-                   rbcodes, pyigm, pianistpy, astropy (plus numpy/scipy/h5py).
+                   rbcodes, pyigm, astropy (plus numpy/scipy/h5py).
   --load-spectrum  Load a real user-supplied local FITS (x1d/spec1d/1D WCS/table),
                    HDF5, or ASCII/CSV/TSV spectrum and return wave_a, flux, err,
                    continuum, snr_median, and metadata.
   --run-step       Execute a step-by-step upstream spectroscopy operation:
-                     continuum_fit | line_id | aodm | voigt_fit | trident_ray | pianist_ew
+                     continuum_fit | line_id | aodm | voigt_fit | trident_ray | ew_limit
                    using the real installed upstream Python package when available,
                    or falling back cleanly with explicit engine_mode ("upstream" |
                    "builtin_preview") provenance and exact reproducible Python script.
@@ -78,13 +78,6 @@ UPSTREAM_PACKAGES: List[Dict[str, str]] = [
         "dist_name": "pyigm",
         "role": "IGM/CGM absorber catalogs, DLA/LLS surveys & ionization",
         "pip_install": "pip install git+https://github.com/pyigm/pyigm.git",
-    },
-    {
-        "name": "pianistpy",
-        "import_name": "pianistpy",
-        "dist_name": "pianistpy",
-        "role": "PIANISTpy multi-window equivalent width & upper limits",
-        "pip_install": "pip install pianistpy",
     },
     {
         "name": "astropy",
@@ -180,7 +173,7 @@ def handle_status() -> Dict[str, Any]:
             "aodm",
             "voigt_fit",
             "trident_ray",
-            "pianist_ew",
+            "ew_limit",
         ],
     }
 
@@ -1634,7 +1627,8 @@ print(f"Loaded {{len(lines)}} Trident lines; target log10 N={log_n:.2f}, b={b_km
     }
 
 
-def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _step_ew_limit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Built-in multi-window EW and 3-sigma upper limit (NumPy only; no upstream package)."""
     wave, flux, err, cont = _extract_arrays(payload)
     rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
     f_osc = _opt_float(payload, "f_osc", 0.4164)
@@ -1644,18 +1638,9 @@ def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
     ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
     fname = _safe_filename(payload)
 
-    pi_ok, _ = _probe_module("pianistpy", "pianistpy")
-    warnings: List[str] = []
+    warnings: List[str] = ["Built-in EW and 3-sigma upper-limit estimator (NumPy); no upstream package is involved."]
     engine_mode = "builtin_preview"
     engine_version: Optional[str] = None
-    if pi_ok:
-        warnings.append(
-            "Executed Built-in Preview multi-window EW & 3-sigma upper-limit estimator; export the reproducible Python script to run pianistpy directly."
-        )
-    else:
-        warnings.append(
-            "pianistpy not installed locally; executed Built-in Preview multi-window EW & 3-sigma upper-limit estimator."
-        )
 
     vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
     in_win = (vel >= v_min) & (vel <= v_max)
@@ -1683,20 +1668,30 @@ def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
     model_flux = np.ones_like(nf)
     residual = nf - model_flux
 
-    script = f'''"""Reproducible PIANISTpy Equivalent Width Script (Phase B2)."""
-# Load spectrum {fname} and evaluate multi-window EW for {ion_name} at z={z_abs:.6f}
+    # The in-window pixels are embedded so the script reproduces the numbers without a file reader.
+    w_list = json.dumps([float(x) for x in w_w])
+    nf_list = json.dumps([float(x) for x in nf_w])
+    ne_list = json.dumps([float(x) for x in ne_w])
+    script = f'''"""Reproducible built-in EW and 3-sigma upper-limit script (NumPy only)."""
+# {ion_name} at z={z_abs:.6f} from {fname}: continuum-normalised pixels in [{v_min:.1f}, {v_max:.1f}] km/s
+import math
 import numpy as np
 
-rest_wave_a = {rest_wave_a:.4f}
-z_abs = {z_abs:.6f}
-v_window_kms = ({v_min:.1f}, {v_max:.1f})
-print(f"PIANISTpy EW window: {{v_window_kms}} km/s around {{rest_wave_a * (1 + z_abs):.3f}} A")
+wave = np.array({w_list})
+nf = np.array({nf_list})
+ne = np.array({ne_list})
+rest_wave_a, f_osc, z_abs = {rest_wave_a:.4f}, {f_osc:.6g}, {z_abs:.6f}
+dw = np.gradient(wave)
+ew_ma = 1e3 * float(np.sum((1.0 - nf) * dw)) / (1.0 + z_abs)
+ew_err_ma = max(1e3 * float(np.sqrt(np.sum((ne * dw) ** 2))) / (1.0 + z_abs), 1e-3)
+log_n_3sigma = math.log10(1.13e20 * (3.0 * ew_err_ma * 1e-3) / (f_osc * rest_wave_a**2))
+print(f"{ion_name}: W_r = {{ew_ma:.2f}} +/- {{ew_err_ma:.2f}} mA, 3-sigma log N < {{log_n_3sigma:.3f}}")
 '''
 
     return {
-        "step": "pianist_ew",
+        "step": "ew_limit",
         "engine_mode": engine_mode,
-        "engine_package": "pianistpy",
+        "engine_package": "numpy",
         "engine_version": engine_version,
         "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
         "summary": {
@@ -1731,7 +1726,7 @@ def handle_run_step(payload: Dict[str, Any]) -> Dict[str, Any]:
         "aodm": _step_aodm,
         "voigt_fit": _step_voigt_fit,
         "trident_ray": _step_trident_ray,
-        "pianist_ew": _step_pianist_ew,
+        "ew_limit": _step_ew_limit,
     }
     if step not in handlers:
         raise ValueError(
