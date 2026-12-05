@@ -240,6 +240,47 @@ fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
     resolved
 }
 
+fn resolve_toolkits_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
+    // Same marker cgs_server::labs_api::locate_toolkits_dir checks.
+    candidates
+        .iter()
+        .find(|dir| dir.join("_runtime").is_dir())
+        .cloned()
+}
+
+/// Points the embedded server's lab framework at the bundled `toolkits/` unless the user's
+/// `CGS_TOOLKITS_DIR` already names a valid one; its fallbacks are cwd-relative, which a shipped app lacks.
+fn export_toolkits_dir(app: &tauri::App) {
+    let user_set = std::env::var_os("CGS_TOOLKITS_DIR")
+        .is_some_and(|p| PathBuf::from(p).join("_runtime").is_dir());
+    if user_set {
+        return;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("toolkits"));
+        candidates.push(res_dir.join("_up_").join("toolkits"));
+        candidates.push(res_dir.join("resources").join("toolkits"));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("toolkits"));
+            candidates.push(exe_dir.join("../Resources/toolkits"));
+            candidates.push(exe_dir.join("../Resources/_up_/toolkits"));
+            candidates.push(exe_dir.join("../lib/HaloSight/toolkits"));
+            candidates.push(exe_dir.join("../lib/halosight/toolkits"));
+        }
+    }
+    candidates.push(PathBuf::from("../toolkits"));
+    candidates.push(PathBuf::from("toolkits"));
+    match resolve_toolkits_dir_from_candidates(&candidates) {
+        Some(dir) => std::env::set_var("CGS_TOOLKITS_DIR", dir),
+        None => eprintln!(
+            "HaloSight desktop warning: no bundled toolkits/ folder found; upstream labs are unavailable"
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct EmbeddedServerConfig {
     port: u16,
@@ -585,6 +626,8 @@ fn main() {
 
             let portals_dir = resolve_portals_dir(app);
             let docs_dir = resolve_docs_dir(app);
+            // Before the server thread starts, so no other thread reads the environment meanwhile.
+            export_toolkits_dir(app);
             let handle =
                 start_embedded_server(portals_dir, docs_dir, Some(100_000)).map_err(|err| {
                     std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
@@ -853,6 +896,34 @@ mod tests {
         assert!(updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#
         )));
+    }
+
+    #[test]
+    fn test_resolve_toolkits_dir_needs_runtime_folder() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-tauri-toolkits-test-{stamp}"));
+        let empty = root.join("toolkits");
+        let bundled = root.join("_up_").join("toolkits");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(bundled.join("_runtime")).unwrap();
+
+        assert_eq!(resolve_toolkits_dir_from_candidates(&[empty.clone()]), None);
+        assert_eq!(
+            resolve_toolkits_dir_from_candidates(&[empty, bundled.clone()]),
+            Some(bundled)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The desktop bundle ships the lab framework, else the PyNeb window opens on a 503.
+    #[test]
+    fn test_bundle_ships_toolkits() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        assert_eq!(conf["bundle"]["resources"]["../toolkits"], "toolkits");
     }
 
     #[test]

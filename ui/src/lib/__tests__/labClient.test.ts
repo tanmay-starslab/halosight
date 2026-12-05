@@ -95,4 +95,11 @@ describe('LabView placement and safety', () => {
     assert.match(src, /Built-in \(HaloSight\)/);
     assert.match(modal, /onOpenBuiltin/);
   });
+
+  it('offers the built-in kernel when the lab cannot load (no toolkits/ folder)', () => {
+    const errBranch = src.slice(src.indexOf('if (!m) {'), src.indexOf('const steps ='));
+    assert.match(errBranch, /Lab unavailable: \$\{escapeHtml\(this\.loadError\)\}\$\{builtin\}/);
+    assert.match(errBranch, /data-lab-builtin/);
+    assert.match(errBranch, /addEventListener\('click', \(\) => this\.opts\.onOpenBuiltin/);
+  });
 });

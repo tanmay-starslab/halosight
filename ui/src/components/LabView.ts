@@ -81,6 +81,7 @@ function injectLabStyles(): void {
     @media (prefers-reduced-motion: reduce) { .lab-progress[data-indeterminate="1"] > div { animation: none; width: 100%; opacity: 0.5; } }
     .lab-log { max-height: 160px; overflow: auto; margin: 0; padding: 8px; border-radius: 6px; background: var(--bg-panel, #0b1220); font-family: var(--font-mono, monospace); font-size: 11px; white-space: pre-wrap; }
     .lab-error { color: #f87171; }
+    .lab-error .lab-btn { margin-left: 8px; }
     .lab-pre { max-height: 140px; overflow: auto; margin: 4px 0 0; padding: 6px; border-radius: 6px; background: var(--bg-panel, #0b1220); font-family: var(--font-mono, monospace); font-size: 11px; white-space: pre; }
   `;
   document.head.appendChild(style);
@@ -206,9 +207,14 @@ export class LabView {
   private renderInner(): void {
     const m = this.manifest;
     if (!m) {
+      // The built-in tabs need no toolkits/ folder, so offer them when the upstream lab cannot load.
+      const builtin = this.opts.onOpenBuiltin
+        ? '<button type="button" class="lab-btn" data-lab-builtin data-tooltip="Built-in HaloSight kernel">Built-in (HaloSight)</button>'
+        : '';
       this.el.innerHTML = this.loadError
-        ? `<div class="lab-card lab-error" role="alert">Lab unavailable: ${escapeHtml(this.loadError)}</div>`
+        ? `<div class="lab-card lab-error" role="alert">Lab unavailable: ${escapeHtml(this.loadError)}${builtin}</div>`
         : '<div class="lab-empty">Loading lab</div>';
+      this.el.querySelector('[data-lab-builtin]')?.addEventListener('click', () => this.opts.onOpenBuiltin?.());
       return;
     }
     const steps = this.jobView?.engines ?? [];
