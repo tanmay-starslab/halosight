@@ -222,6 +222,10 @@ export interface IonSpectrum {
   logNTotal: number;
   ewMilliA: number;
   components: VoigtComponent[];
+  /** 1 sigma per pixel that `noisy` was drawn with (the automatic Voigt fit uses it). */
+  fluxErr?: Float32Array;
+  /** Atomic data the spectrum was synthesized with, when it differs from the app table. */
+  atom?: { lam0_A: number; f: number; gamma_s: number };
 }
 
 export interface RayGeometry {
@@ -240,6 +244,8 @@ export interface SpectraControls {
   showIntrinsic: boolean;
   showNoise: boolean;
   showVoigtFit: boolean;
+  /** Automatic Rust Voigt fit of the noisy spectrum ("Fitted components"). */
+  showFitComponents?: boolean;
   bandFilter: 'ALL' | SpectralBand;
 }
 

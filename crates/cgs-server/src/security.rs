@@ -772,7 +772,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp_deblend.status(), StatusCode::BAD_REQUEST);
         // ... and > MAX_VOIGT_FIT_TRANSITIONS velocity-space transitions
-        let tr = serde_json::json!({"vel_kms": [0.0; 8], "flux": [1.0; 8], "flux_err": [0.1; 8],
+        let (vel, flux, err) = (vec![0.0; 8], vec![1.0; 8], vec![0.1; 8]);
+        let tr = serde_json::json!({"vel_kms": vel, "flux": flux, "flux_err": err,
             "lambda_rest_a": 1031.9261, "f_osc": 0.1325});
         let too_many_tr = vec![tr; cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS + 1];
         let resp_deblend_tr = app

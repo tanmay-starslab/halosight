@@ -2251,6 +2251,8 @@ export function buildHostedIonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      ...(compsData.atomic[ionKey] ? { atom: compsData.atomic[ionKey] } : {}),
     });
   }
 
@@ -2350,6 +2352,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
       intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
       noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
+      ...(Array.isArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err as number[]) } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(
@@ -2795,6 +2798,8 @@ export function synthesize16IonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      atom: { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
     };
   });
 }
