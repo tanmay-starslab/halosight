@@ -43,7 +43,7 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
 import {TEMET_KEYS, isTemetKey, temetList, temetFieldMeta, computeTemetCube} from "./temet.js";
 import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUDY_EPS_REF,
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
-import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
+import {makeMaterial, applyEmissionMode, macroMax, packMacro, lodWindow, strictPatch} from "./raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
 import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
   createLodQueue} from "../../shared/js/progressive_lod.js";
@@ -816,7 +816,7 @@ async function create(app, opts = {}) {
   RM.uniforms.uL1Half = {value: 100};
   /* every shader patch target must exist, or a patch would be dropped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
-  RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
+  RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader))
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
@@ -913,17 +913,17 @@ float starDustVal(vec3 p, int l) {
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
-      "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+      "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
   U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
   U.uClipMax = {value: new T.Vector3(1, 1, 1)};
-  RM.material.fragmentShader = RM.material.fragmentShader
+  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
     .replace("uniform vec2 uDepthBounds;", "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;")
     .replace("vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;",
       `vec2 tb = slab(o, d, uHalf.x);
   vec3 cDir = mix(d, vec3(1e-12), lessThan(abs(d), vec3(1e-12)));
   vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
-  float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
+  float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`).src;
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
   U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
@@ -1334,6 +1334,8 @@ void main() {
         keys.push(keyOf("gas", k, L)); if (weighted(k) && mode === "integral") keys.push(keyOf("gas", "nH", L));
         const ek = emisKey(k); if (ek && ek !== k) keys.push(keyOf("gas", ek, L)); }
       else if (manifest.stars?.cubes?.[L]) keys.push(keyOf("stars", "", L)); }
+    /* lodWindow keeps S0 in slot 0 of a column once the window slides, so it is needed even where viewPlan skips it */
+    if (layer.stars && manifest.stars?.cubes?.S0 && mode !== "volume" && calcWinIdx() > 0 && !keys.includes(keyOf("stars", "", "S0"))) keys.push(keyOf("stars", "", "S0"));
     let ks = keys.filter(x => { const [kind, kk, L] = x.split("|"); return kind === "stars" || (kind === "cloudy" ? !!(fld("nH")?.cubes?.[L] && fld("T")?.cubes?.[L]) : kind === "vel" ? VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) : fld(kk)?.cubes?.[L]); });
     /* Phase 3 thumbnail: only L0 / L1 of the field (and nH weights) are fetched for it; stars and finer levels are used only
        when the full stage already loaded them */
@@ -1570,10 +1572,12 @@ void main() {
   }
   volMesh.onBeforeRender = () => syncMacro();     // every path that draws the volume (frames, compare, export) sees current bindings
   const haveOf = slot => (slot === SLOT.gas ? U.uGasHave.value : slot === SLOT.w ? U.uWHave.value : slot === SLOT.vel ? U.uVelHave.value : U.uStarHave.value);
-  let curWinIdx = 0;
+  let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || (!species && mode !== "emission")) return 0;
-    const hv = hVis(), emis = mode === "emission", vel = !emis && isVel(species);
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const hv = mode !== "volume" ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis(), emis = mode === "emission", vel = !emis && isVel(species);
     const hasG = L => emis ? TEX.has(keyOf("cloudy", emisLine, L)) : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     const th1 = (curWinIdx >= 1 ? 0.96 : 0.84) * half("L2");
     const th2 = (curWinIdx >= 2 ? 0.96 : 0.84) * half("L3");
@@ -1589,11 +1593,12 @@ void main() {
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
   function bindAll(wInstant = false, skipRender = false) {
     if (disposed || !manifest) return;
-    const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const winIdx = calcWinIdx(); curWinIdx = winIdx;
+    /* a column (integral, emission) keeps L0/S0 in slot 0 so the ray is not cut to the window's box (lodWindow) */
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S");
+    const winChanged = gWin.join() !== curWin; curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
@@ -3160,10 +3165,9 @@ void main() {
     species = specObj.isEmis ? prevSpecies : specObj.speciesKey;
     if (specObj.isEmis) emisLine = specObj.lineId;
     const winIdx = calcWinIdx(); curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S"); curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
     const setSlot = (slot, i, tex, ok) => {
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       FADE.delete(slot[i]);

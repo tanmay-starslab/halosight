@@ -101,6 +101,17 @@ export class FakeElement {
     if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
     this.parent = null;
   }
+  append(...nodes: FakeElement[]): void {
+    for (const n of nodes) this.appendChild(n);
+  }
+  insertBefore(child: FakeElement, ref: FakeElement | null): FakeElement {
+    child.remove();
+    const at = ref ? this.children.indexOf(ref) : -1;
+    child.parent = this;
+    if (at < 0) this.children.push(child);
+    else this.children.splice(at, 0, child);
+    return child;
+  }
   contains(other: unknown): boolean {
     for (let n = other as FakeElement | null; n; n = n.parent) if (n === this) return true;
     return false;
@@ -173,6 +184,7 @@ const fakeDocument = {
   body: new FakeElement('body'),
   documentElement: new FakeElement('html'),
   createElement: (tag: string) => new FakeElement(tag),
+  createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
   createDocumentFragment: () => new FakeElement('#fragment'),
   addEventListener: () => {},
   removeEventListener: () => {},

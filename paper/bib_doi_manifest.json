@@ -1,0 +1,270 @@
+{
+  "10.1007/s41114-019-0024-0": {
+    "title": "Kilonovae",
+    "first_author": "Metzger"
+  },
+  "10.1016/b978-012387582-2/50038-1": {
+    "title": "ParaView: An End-User Tool for Large-Data Visualization",
+    "first_author": "AHRENS"
+  },
+  "10.1016/j.ascom.2014.12.007": {
+    "title": "SAMP, the Simple Application Messaging Protocol: Letting applications talk to each other",
+    "first_author": "Taylor"
+  },
+  "10.1016/j.physrep.2006.08.002": {
+    "title": "Cosmology at low frequencies: The 21cm transition and the high-redshift Universe",
+    "first_author": "Furlanetto"
+  },
+  "10.1038/s41586-020-2300-2": {
+    "title": "A census of baryons in the Universe from localized fast radio bursts",
+    "first_author": "Macquart"
+  },
+  "10.1046/j.1365-8711.2003.06206.x": {
+    "title": "Cosmological smoothed particle hydrodynamics simulations: a hybrid multiphase model for star formation",
+    "first_author": "Springel"
+  },
+  "10.1051/0004-6361/201423978": {
+    "title": "Using Lyman-<i>α</i>to detect galaxies that leak Lyman continuum",
+    "first_author": "Verhamme"
+  },
+  "10.1051/0004-6361/201833910": {
+    "title": "<i>Planck</i> 2018 results",
+    "first_author": ""
+  },
+  "10.1051/0004-6361/201834961": {
+    "title": "RASCAS: RAdiation SCattering in Astrophysical Simulations",
+    "first_author": "Michel-Dansac"
+  },
+  "10.1051/0004-6361/202346978": {
+    "title": "GalaPy: A highly optimised C<sub>++</sub>/Python spectral modelling tool for galaxies",
+    "first_author": "Ronconi"
+  },
+  "10.1051/0004-6361/202348608": {
+    "title": "Introducing the TNG-Cluster simulation: Overview and the physical properties of the gaseous intracluster medium",
+    "first_author": "Nelson"
+  },
+  "10.1051/0004-6361/202556517": {
+    "title": "THOR: A GPU-accelerated and MPI-parallel radiative transfer code",
+    "first_author": "Byrohl"
+  },
+  "10.1051/0004-6361:20052990": {
+    "title": "Faraday rotation measure synthesis",
+    "first_author": "Brentjens"
+  },
+  "10.1063/1.1835238": {
+    "title": "Nested Sampling",
+    "first_author": "Skilling"
+  },
+  "10.1071/as11052": {
+    "title": "Type-Ia Supernova Rates and the Progenitor Problem: A Review",
+    "first_author": "Maoz"
+  },
+  "10.1086/168375": {
+    "title": "The transfer of resonance-line radiation in static astrophysical media",
+    "first_author": "Neufeld"
+  },
+  "10.1086/170498": {
+    "title": "The analysis of apparent optical depth profiles for interstellar absorption lines",
+    "first_author": "Savage"
+  },
+  "10.1086/309250": {
+    "title": "A Simple Model for the Absorption of Starlight by Dust in Galaxies",
+    "first_author": "Charlot"
+  },
+  "10.1088/0004-637x/703/2/1416": {
+    "title": "A NEW CALCULATION OF THE IONIZING BACKGROUND SPECTRUM AND THE EFFECTS OF He II REIONIZATION",
+    "first_author": "Faucher-Giguère"
+  },
+  "10.1088/0004-637x/786/1/54": {
+    "title": "A BUDGET AND ACCOUNTING OF METALS AT <i>z</i> ∼ 0: RESULTS FROM THE COS-HALOS SURVEY",
+    "first_author": "Peeples"
+  },
+  "10.1088/0004-637x/802/2/99": {
+    "title": "MOMENTUM INJECTION BY SUPERNOVAE IN THE INTERSTELLAR MEDIUM",
+    "first_author": "Kim"
+  },
+  "10.1088/0067-0049/192/1/9": {
+    "title": "yt: A MULTI-CODE ANALYSIS TOOLKIT FOR ASTROPHYSICAL SIMULATION DATA",
+    "first_author": "Turk"
+  },
+  "10.1088/0067-0049/210/1/14": {
+    "title": "THE AGORA HIGH-RESOLUTION GALAXY SIMULATIONS COMPARISON PROJECT",
+    "first_author": "Kim"
+  },
+  "10.1093/mnras/staa302": {
+    "title": "A cosmic UV/X-ray background model update",
+    "first_author": "Faucher-Giguère"
+  },
+  "10.1093/mnras/stab1347": {
+    "title": "STARFORGE: Towards a comprehensive numerical model of star cluster formation and feedback",
+    "first_author": "Grudić"
+  },
+  "10.1093/mnras/stad456": {
+    "title": "DSPS: Differentiable stellar population synthesis",
+    "first_author": "Hearin"
+  },
+  "10.1093/mnras/stae1141": {
+    "title": "SMART: spectral energy distributions Markov chain analysis with radiative transfer models",
+    "first_author": "Varnava"
+  },
+  "10.1093/mnras/stu1536": {
+    "title": "Introducing the Illustris Project: simulating the coevolution of dark and visible matter in the Universe",
+    "first_author": "Vogelsberger"
+  },
+  "10.1093/mnras/stu2058": {
+    "title": "The EAGLE project: simulating the evolution and assembly of galaxies and their environments",
+    "first_author": "Schaye"
+  },
+  "10.1093/mnras/stv2616": {
+    "title": "The physical properties of<i>z</i>&gt; 2 Lyman limit systems: new constraints for feedback and accretion models",
+    "first_author": "Fumagalli"
+  },
+  "10.1093/mnras/stx071": {
+    "title": "The Auriga Project: the properties and formation mechanisms of disc galaxies across cosmic time",
+    "first_author": "Grand"
+  },
+  "10.1093/mnras/sty1690": {
+    "title": "FIRE-2 simulations: physics versus numerics in galaxy formation",
+    "first_author": "Hopkins"
+  },
+  "10.1093/mnras/sty2672": {
+    "title": "AGAMA: action-based galaxy modelling architecture",
+    "first_author": "Vasiliev"
+  },
+  "10.1093/mnras/stz2338": {
+    "title": "First results from the TNG50 simulation: the evolution of stellar and gaseous discs across cosmic time",
+    "first_author": "Pillepich"
+  },
+  "10.1093/mnras/stz937": {
+    "title": "simba: Cosmological simulations with black hole growth and feedback",
+    "first_author": "Davé"
+  },
+  "10.1103/physrevlett.117.201101": {
+    "title": "Radial Acceleration Relation in Rotationally Supported Galaxies",
+    "first_author": "McGaugh"
+  },
+  "10.1109/visual.2001.964490": {
+    "title": "EWA volume splatting",
+    "first_author": "Zwicker"
+  },
+  "10.1111/j.1365-2966.2007.12692.x": {
+    "title": "Feedback heating by cosmic rays in clusters of galaxies",
+    "first_author": "Guo"
+  },
+  "10.1137/0731077": {
+    "title": "Computation of the Complex Error Function",
+    "first_author": "Weideman"
+  },
+  "10.1145/166117.166151": {
+    "title": "Imaging vector fields using line integral convolution",
+    "first_author": "Cabral"
+  },
+  "10.1145/3592433": {
+    "title": "3D Gaussian Splatting for Real-Time Radiance Field Rendering",
+    "first_author": "Kerbl"
+  },
+  "10.1146/annurev-astro-081811-125514": {
+    "title": "Magnetic Fields in Molecular Clouds",
+    "first_author": "Crutcher"
+  },
+  "10.1146/annurev-astro-091916-055240": {
+    "title": "The Circumgalactic Medium",
+    "first_author": "Tumlinson"
+  },
+  "10.1186/s40668-019-0028-x": {
+    "title": "The IllustrisTNG simulations: public data release",
+    "first_author": "Nelson"
+  },
+  "10.21105/joss.01414": {
+    "title": "anesthetic: nested sampling visualisation",
+    "first_author": "Handley"
+  },
+  "10.21105/joss.02581": {
+    "title": "SALSA: A Python Package for Constructing Synthetic Quasar Absorption Line Catalogs from Astrophysical Hydrodynamic Simulations",
+    "first_author": "Boyd"
+  },
+  "10.2140/camcos.2010.5.65": {
+    "title": "Ensemble samplers with affine invariance",
+    "first_author": "Goodman"
+  },
+  "10.33232/001c.175274": {
+    "title": "The Synthetic Absorption Line Spectral Almanac (SALSA)",
+    "first_author": "Nelson"
+  },
+  "10.3847/0004-6256/152/6/157": {
+    "title": "SPARC: MASS MODELS FOR 175 DISK GALAXIES WITH SPITZER PHOTOMETRY AND ACCURATE ROTATION CURVES",
+    "first_author": "Lelli"
+  },
+  "10.3847/1538-4357/aa7e2d": {
+    "title": "Trident: A Universal Tool for Generating Synthetic Absorption Spectra from Astrophysical Simulations",
+    "first_author": "Hummels"
+  },
+  "10.3847/1538-4357/aa8599": {
+    "title": "Three-phase Interstellar Medium in Galaxies Resolving Evolution with Star Formation and Supernova Feedback (TIGRESS): Algorithms, Fiducial Model, and Convergence",
+    "first_author": "Kim"
+  },
+  "10.3847/1538-4357/ab0654": {
+    "title": "Figuring Out Gas &amp; Galaxies in Enzo (FOGGIE). I. Resolving Simulated Circumgalactic Absorption at 2 ≤ z ≤ 2.5",
+    "first_author": "Peeples"
+  },
+  "10.3847/1538-4357/abf7ba": {
+    "title": "The CAMELS Project: Cosmology and Astrophysics with Machine-learning Simulations",
+    "first_author": "Villaescusa-Navarro"
+  },
+  "10.3847/1538-4357/ad6567": {
+    "title": "FLIMFLAM DR1: The First Constraints on the Cosmic Baryon Distribution from Eight Fast Radio Burst Sight Lines",
+    "first_author": "Khrykin"
+  },
+  "10.3847/1538-4365/ab929b": {
+    "title": "The Athena++ Adaptive Mesh Refinement Framework: Design and Magnetohydrodynamic Solvers",
+    "first_author": "Stone"
+  },
+  "10.3847/1538-4365/abc487": {
+    "title": "powderday: Dust Radiative Transfer for Galaxy Simulations",
+    "first_author": "Narayanan"
+  },
+  "10.3847/1538-4365/acb59f": {
+    "title": "Firefly: A Browser-based Interactive 3D Data Visualization Tool for Millions of Data Points",
+    "first_author": "Gurvich"
+  },
+  "10.3847/2041-8213/aaf741": {
+    "title": "The Disk Substructures at High Angular Resolution Project (DSHARP). I. Motivation, Sample, Calibration, and Overview",
+    "first_author": "Andrews"
+  },
+  "10.48550/arxiv.2509.22478": {
+    "title": "halox: Dark matter halo properties and large-scale structure calculations using JAX",
+    "first_author": "Kéruzoré"
+  },
+  "10.48550/arxiv.2610.28758": {
+    "title": "PIANISTpy: A JAX-based Python package for velocity-anisotropic astrophysical equilibrium models",
+    "first_author": "Chiang"
+  },
+  "10.5281/zenodo.1036773": {
+    "title": "linetools/linetools: Third Minor Release",
+    "first_author": "J. Xavier Prochaska"
+  },
+  "10.5281/zenodo.1045480": {
+    "title": "Pyigm/Pyigm: Initial Release For Publications",
+    "first_author": "J. Xavier Prochaska"
+  },
+  "10.5281/zenodo.11553485": {
+    "title": "GalacticDynamics/galax: v0.0.2",
+    "first_author": "Nathaniel Starkman"
+  },
+  "10.5281/zenodo.3377984": {
+    "title": "CARTA: The Cube Analysis and Rendering Tool for Astronomy",
+    "first_author": "Angus Comrie"
+  },
+  "10.5281/zenodo.6079263": {
+    "title": "rongmon/rbcodes: rbcodes v1.0.0",
+    "first_author": "Bordoloi"
+  },
+  "10.5281/zenodo.7299500": {
+    "title": "msaexp: NIRSpec analyis tools",
+    "first_author": "Brammer"
+  },
+  "10.5479/ads/bib/2019ivoa.spec.1021o": {
+    "title": "VOTable Format Definition Version 1.4",
+    "first_author": "Ochsenbein"
+  }
+}

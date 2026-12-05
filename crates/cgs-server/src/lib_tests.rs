@@ -4732,6 +4732,7 @@ use std::io::Read;
 
         // SALSA's own keyword names work.
         let resp = app
+            .clone()
             .oneshot(post(serde_json::json!({ "spice": { "velocity_res": 20, "absorber_min": 13.5 } })))
             .await
             .unwrap();
@@ -4739,6 +4740,42 @@ use std::io::Read;
         let v = json(resp.into_body().collect().await.unwrap().to_bytes());
         let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
         assert!(absorbers.iter().all(|a| a["log_n"].as_f64().unwrap() >= 13.5));
+
+        let resp = app.clone().oneshot(post(serde_json::json!({ "include_absorbers": true }))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let default_absorbers = json(resp.into_body().collect().await.unwrap().to_bytes())["absorbers"]
+            .as_array()
+            .expect("absorbers array when requested")
+            .clone();
+
+        // Per-ion map: O VI gets its own limit, every other ion keeps its default.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "log_n_min": { "O VI": 14.0 } } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
+        assert!(!absorbers.is_empty());
+        for a in absorbers {
+            let ion = cgs_core::IonId::from_name(a["ion"].as_str().unwrap()).unwrap();
+            let min = if ion == cgs_core::IonId::OVI { 14.0 } else { cgs_core::default_log_n_min(ion) };
+            assert!(a["log_n"].as_f64().unwrap() >= min, "{ion:?} below its limit");
+        }
+        // The map must act: the default run has O VI below 14 (gone above), other ions are unchanged.
+        let is_ovi = |a: &&serde_json::Value| a["ion"].as_str().and_then(cgs_core::IonId::from_name) == Some(cgs_core::IonId::OVI);
+        let weak_ovi = default_absorbers.iter().filter(is_ovi).filter(|a| a["log_n"].as_f64().unwrap() < 14.0).count();
+        assert!(weak_ovi > 0, "fixture needs an O VI absorber below 14 for this check");
+        let others = |v: &[serde_json::Value]| v.iter().filter(|a| !is_ovi(a)).cloned().collect::<Vec<_>>();
+        assert_eq!(others(absorbers), others(&default_absorbers));
+
+        // An unknown ion name in the map is a 400, not a silently unused entry.
+        let resp = app
+            .oneshot(post(serde_json::json!({ "spice": { "log_n_min": { "SiIIII": 12.0 } } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -5536,6 +5573,8 @@ use std::io::Read;
             serde_json::json!({ "num_rays": 16, "spice": { "frac": 1.5 } }),
             serde_json::json!({ "num_rays": 16, "spice": { "velocity_res_kms": -5.0 } }),
             serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": 30.0 } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": { "SiIII": 30.0 } } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": { "NotAnIon": 12.0 } } }),
             serde_json::json!({ "num_rays": 16, "ions": [] }),
             serde_json::json!({ "num_rays": 16, "ions": ["NotAnIon"] }),
             serde_json::json!({ "num_rays": 16, "radial_bins": 0 }),

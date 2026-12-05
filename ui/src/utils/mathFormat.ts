@@ -613,9 +613,11 @@ export function formatInlineLatexHtml(text: string): string {
       continue;
     }
 
-    // Handle **bold** while formatting math inside and outside bold
-    const boldRe = /(\*\*[^*]+\*\*)/g;
-    const bParts = seg.split(boldRe);
+    // \( x \) and \[ x \] (common in Claude replies) become $$x$$, which has no currency or spacing rules.
+    const mathSeg = seg.replace(/\\\[\s*([\s\S]+?)\s*\\\]|\\\(\s*([\s\S]+?)\s*\\\)/g, (_m, d?: string, i?: string) => `$$${d ?? i}$$`);
+    // Handle **bold** (a single * inside is allowed, e.g. M*) while formatting math inside and outside bold
+    const boldRe = /(\*\*(?:[^*]|\*(?!\*))+?\*\*)/g;
+    const bParts = mathSeg.split(boldRe);
     for (const bp of bParts) {
       if (!bp) continue;
       if (bp.startsWith('**') && bp.endsWith('**') && bp.length >= 4) {
