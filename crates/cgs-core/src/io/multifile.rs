@@ -69,6 +69,10 @@ pub struct StreamingLoadStats {
     pub cropped_by_radius: bool,
     pub strided_by_budget: bool,
     pub elapsed_ms: f64,
+    /// Bridge `unit_warnings`: every unit fallback and every placeholder value used for a missing
+    /// field, so the load status can show that the data are not all from the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_warnings: Vec<String>,
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -1193,6 +1197,7 @@ impl SubvolumeChunkAccumulator {
             cropped_by_radius: self.cropped_by_radius,
             strided_by_budget: self.strided_by_budget,
             elapsed_ms,
+            unit_warnings: Vec::new(),
         };
         (snap, stats)
     }
@@ -1388,6 +1393,11 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             _ => {}
         }
     }
+    // The flat split above cannot read a string array, so take the warnings from real JSON.
+    stats.unit_warnings = serde_json::from_str::<serde_json::Value>(json_str)
+        .ok()
+        .and_then(|v| serde_json::from_value(v.get("unit_warnings")?.clone()).ok())
+        .unwrap_or_default();
     parsed_any.then_some(stats)
 }
 
@@ -1757,6 +1767,7 @@ fn load_hdf5_subvolume_impl(
                 cropped_by_radius: true,
                 strided_by_budget: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                unit_warnings: Vec::new(),
             };
             return Ok((snap, stats, None));
         }
@@ -1809,6 +1820,7 @@ fn load_hdf5_subvolume_impl(
             cropped_by_radius: clean.radius_kpc.is_some(),
             strided_by_budget: clean.max_cells.is_some_and(|m| snap.len() <= m),
             elapsed_ms,
+            unit_warnings: Vec::new(),
         }
     });
     stats.shards_total = shards_total;
@@ -1856,6 +1868,7 @@ pub fn load_multifile_subvolume(
                         cropped_by_radius: true,
                         strided_by_budget: false,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        unit_warnings: Vec::new(),
                     };
                     return Ok((snap, stats));
                 }
@@ -1867,8 +1880,9 @@ pub fn load_multifile_subvolume(
         }
         FileFormat::Npz => {
             let clean = filter.sanitized();
-            let raw = GasSnapshot::load_npz_file(&shard_set.shards[0])?;
+            let (raw, defaulted) = GasSnapshot::load_npz_file_reporting(&shard_set.shards[0])?;
             let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
+            stats.unit_warnings = defaulted;
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
         }
@@ -1942,8 +1956,41 @@ mod tests {
         assert_eq!(bridge_header_cosmology(&line(false, "0.3089")), None);
         assert_eq!(bridge_header_cosmology(&line(true, "null")), None);
         assert_eq!(bridge_header_cosmology("no stats"), None);
-        // The legacy stats parser ignores the new keys.
-        assert_eq!(parse_bridge_streaming_stats(&line(true, "0.3089")).unwrap().shards_total, 1);
+        let stats = parse_bridge_streaming_stats(&line(true, "0.3089")).unwrap();
+        assert_eq!(stats.shards_total, 1);
+        // unit_warnings survive (commas and colons inside the strings included); notes are not warnings.
+        assert_eq!(stats.unit_warnings, vec!["a, b".to_string()]);
+    }
+
+    #[test]
+    fn test_unit_warnings_reach_stats_through_both_parsers() {
+        let w = "ComovingIntegrationOn not found; assuming comoving: see header, Cosmology";
+        let line = format!(
+            "CGS_STREAM_STATS:{{\"shards_total\": 2, \"shards_read\": 2, \"shards_skipped\": 0, \
+             \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
+             \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
+             \"unit_warnings\": [\"{w}\", \"Gas Density not found\"], \"unit_notes\": []}}"
+        );
+        let want = vec![w.to_string(), "Gas Density not found".to_string()];
+        let stderr = format!("progress\n{line}\n");
+        let core = parse_bridge_streaming_stats(&stderr).unwrap();
+        assert_eq!(core.unit_warnings, want);
+        assert_eq!(core.cells_loaded, 10);
+        // The server parses the same line with serde (routes_simulation.rs).
+        let serde: StreamingLoadStats =
+            serde_json::from_str(line.strip_prefix("CGS_STREAM_STATS:").unwrap()).unwrap();
+        assert_eq!(serde.unit_warnings, want);
+        // And the field reaches the JSON load response; empty lists stay out of it.
+        let j = serde_json::to_value(&serde).unwrap();
+        assert_eq!(j["unit_warnings"][1], "Gas Density not found");
+        let none = serde_json::to_value(StreamingLoadStats::default()).unwrap();
+        assert!(none.get("unit_warnings").is_none());
+        let old: StreamingLoadStats = serde_json::from_str(
+            "{\"shards_total\":1,\"shards_read\":1,\"shards_skipped\":0,\"raw_cells_scanned\":1,\
+             \"cells_loaded\":1,\"cropped_by_radius\":false,\"strided_by_budget\":false,\"elapsed_ms\":0}",
+        )
+        .unwrap();
+        assert!(old.unit_warnings.is_empty());
     }
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
