@@ -21,7 +21,7 @@ make dev
 
 ### `0:00 – 0:25` | Multi-Scale 3D Halo & Linked Quasar Sightline
 - **Click:** Drag to orbit the 3D gas halo, click **`Edge`** (`E`) then **`Face`** (`F`) on the camera preset pill, and **`Shift+Click`** directly on a filament in the CGM halo.
-- **Say:** *"HaloSight unifies 901 simulated objects spanning 10 orders of magnitude — from 31 AU ISM filaments to 303 Mpc IGM volumes — inside one pure-Rust and WebGL2 workstation. `Shift+Clicking` anywhere on the halo aims a live quasar sightline and immediately updates all 16 UV, EUV, and X-ray absorption profiles."*
+- **Say:** *"HaloSight unifies 901 simulated objects spanning 12 orders of magnitude — from 31 AU ISM filaments to 303 Mpc IGM volumes — inside one pure-Rust and WebGL2 workstation. `Shift+Clicking` anywhere on the halo aims a live quasar sightline and immediately updates all 16 UV, EUV, and X-ray absorption profiles."*
 
 ### `0:25 – 0:50` | Velocity Stack, `Shift+Drag` Caliper & 3-Way Brushing
 - **Click:** Switch Spectra from `Grid` to **`Stack`** (`V`), hover across an `O VI` / `C IV` absorption trough to show the linked **3D ray-parcel callout marker** illuminating along the beam in WebGL2, then drag a velocity caliper `[v_min, v_max]` across one velocity component.

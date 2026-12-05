@@ -3,6 +3,8 @@
  * evaluates it against the live viewer and posts `cgs:view3d-rules` ({rules, view}). Host surfaces (Render Studio, the
  * camera rail, the Explorer bar) only apply the result through gateControl, so they never disagree with the drawer.
  */
+import type { LayerState, UiMode } from '../types';
+import { VALID_DUST_LAWS } from './mainLifecycleGuards';
 
 /** Control key -> reason it does not apply in the current state (its tooltip), or null when it applies. */
 export type View3dRules = Record<string, string | null>;
@@ -12,6 +14,8 @@ export interface View3dView {
   scale?: string;
   projection?: 'persp' | 'ortho';
   fov?: number | null;
+  /** The object's manifest has star particles; null while it loads. */
+  starsAvailable?: boolean | null;
   starsOn?: boolean;
   dustOn?: boolean;
   dustLaw?: string | null;
@@ -41,6 +45,32 @@ export function publishView3dRules(msg: View3dRulesMessage): void {
 /** The latest published rules, for surfaces built after the iframe evaluated them. */
 export function latestView3dRules(): View3dRulesMessage | null {
   return latest;
+}
+
+/** Why the header Stars and Dust menu toggles do not apply (null = they do), from the latest rules. */
+export function starToggleReasons(rules: View3dRules | null | undefined): { stars: string | null; dust: string | null } {
+  const stars = rules?.starsToggle ?? null;
+  return { stars, dust: stars ?? rules?.starDependents ?? null };
+}
+
+/**
+ * Store patch that makes store.layers match the star layer the viewer reports (the drawer or Render Studio may have
+ * changed it), or null. Only when the object has stars: on a star-less or still-loading object the viewer forces stars
+ * off, and copying that would erase the user's choice for the next object. Explorer layers force stars on, so not there.
+ */
+export function starLayerBackSync(
+  view: View3dView,
+  layers: Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>,
+  uiMode: UiMode,
+): Partial<Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>> | null {
+  if (uiMode === 'explorer' || view.starsAvailable !== true) return null;
+  const patch: Partial<Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>> = {};
+  if (typeof view.starsOn === 'boolean' && view.starsOn !== layers.stars) patch.stars = view.starsOn;
+  if (typeof view.dustOn === 'boolean' && view.dustOn !== layers.dust) patch.dust = view.dustOn;
+  if (typeof view.dustLaw === 'string' && VALID_DUST_LAWS.has(view.dustLaw) && view.dustLaw !== layers.dustLaw) {
+    patch.dustLaw = view.dustLaw as LayerState['dustLaw'];
+  }
+  return Object.keys(patch).length ? patch : null;
 }
 
 /** Same contract as gateControl in view3d_rules.js: disable with the reason as tooltip, or restore the element's own state. */
