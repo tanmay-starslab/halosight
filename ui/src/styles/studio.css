@@ -143,6 +143,18 @@ html.theme-switching *::after {
   transition: none !important;
 }
 
+/* Mobile browsers size vh to the viewport with the toolbar hidden; the shell never scrolls, so the
+   toolbar stays and vh-sized boxes run under it. dvh is the visible height. */
+:root {
+  --vh: 100vh;
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --vh: 100dvh;
+  }
+}
+
 html {
   font-size: calc(16px * var(--cgs-font-scale, 1));
 }

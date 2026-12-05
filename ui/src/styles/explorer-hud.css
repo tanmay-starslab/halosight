@@ -107,7 +107,7 @@
 .exp-picker-popover {
   margin-top: 8px;
   width: 312px;
-  max-height: calc(100vh - 150px);
+  max-height: calc(var(--vh, 100vh) - 150px);
   overflow-y: auto;
   border-radius: 14px;
   padding: 10px;
@@ -178,7 +178,7 @@
   top: 14px;
   right: 16px;
   width: 316px;
-  max-height: calc(100vh - 156px);
+  max-height: calc(var(--vh, 100vh) - 156px);
   overflow-y: auto;
   border-radius: 14px;
   padding: 12px 14px;

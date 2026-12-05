@@ -3,7 +3,7 @@
 @media (max-width: 1180px) {
   #roi-bundle-panel {
     width: min(416px, calc(100vw - 24px));
-    max-height: min(490px, calc(100vh - 88px));
+    max-height: min(490px, calc(var(--vh, 100vh) - 88px));
     right: 12px;
     bottom: 36px;
   }

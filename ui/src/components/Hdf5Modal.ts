@@ -528,7 +528,7 @@ function ensureBrowserStyles(): void {
   style.textContent = `
     .sim-modal-card {
       width: min(680px, calc(100vw - 32px));
-      max-height: calc(100vh - 10vh);
+      max-height: calc(var(--vh, 100vh) - 10vh);
       overflow-y: auto;
       padding: 16px;
       gap: 10px;
