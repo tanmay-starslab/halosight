@@ -22,7 +22,7 @@ export type BagpipesDustLaw = 'calzetti' | 'salim';
 
 const PREVIEW_MODEL_TOOLTIP =
   'Built-in Rust preview model (analytic SSPs), not Bagpipes. Numbers are qualitative; run run_bagpipes.py with the mock data for a Bagpipes fit.';
-const UNCONSTRAINED_TOOLTIP = 'Not constrained by the data: the row shows the prior';
+const UNCONSTRAINED_TOOLTIP = 'Not constrained by the data: the interval is the prior or unresolved';
 
 interface BagpipesSfhPoint {
   cosmic_time_gyr: number;

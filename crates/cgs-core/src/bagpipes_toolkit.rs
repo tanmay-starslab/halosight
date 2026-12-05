@@ -1789,9 +1789,13 @@ const LAPLACE_DRAWS: usize = 160;
 /// - Mode: Levenberg-Marquardt (Press et al. 2007, Numerical Recipes 3rd ed., Sec. 15.5.2) from
 ///   the input values on the drawn noise, steps clipped to the prior box and accepted only when the
 ///   full model's chi^2 drops. Covariance F^-1 at the mode.
-/// - Uniform priors of `run_bagpipes.py`: the Gaussian is truncated to the prior box by rejection,
-///   and a parameter that moves chi^2 by less than 1 across its whole prior range is reported as
-///   unconstrained and drawn from its uniform prior.
+/// - Uniform priors of `run_bagpipes.py`: the Gaussian is truncated to the prior box, and a
+///   parameter that moves chi^2 by less than 1 across its whole prior range is reported as
+///   unconstrained and drawn from its uniform prior. Active parameters whose Laplace marginal sd
+///   exceeds their prior width (near-singular F) are drawn by exact uniform-proposal rejection
+///   with the conditional Gaussian for the rest, and reported as unconstrained.
+/// - Fewer than `LAPLACE_DRAWS` accepted draws: not identifiable, every row shows the prior and is
+///   unconstrained. A row whose 16th and 84th percentiles coincide is never marked constrained.
 /// - Derived rows (stellar mass, mass-weighted age, quenching timescale) push each accepted draw
 ///   through the forward model. chi^2 is the full model's at the mode.
 fn laplace_posterior(res: &mut BagpipesRunResult) {
@@ -1932,10 +1936,49 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
     let x_hat = x;
 
     // Covariance F^-1 at the mode (fall back to the start-point Fisher if F lost definiteness).
-    let chol = cholesky_lower(&fisher_of(&jac, &active), n_act).unwrap_or_else(|| {
+    let mut f_act = fisher_of(&jac, &active);
+    let chol = cholesky_lower(&f_act, n_act).unwrap_or_else(|| {
         let j0 = jacobian(&x0, &model_fluxes(&forward_bagpipes(&with_x(&x0))));
-        cholesky_lower(&fisher_of(&j0, &active), n_act).unwrap_or_default()
+        f_act = fisher_of(&j0, &active);
+        cholesky_lower(&f_act, n_act).unwrap_or_default()
     });
+
+    // Flat block: active parameters whose Laplace marginal sd, sqrt(diag F^-1) = |L^-1 e_d|, exceeds
+    // their prior width. The truncated Gaussian is then nearly uniform along them and plain
+    // rejection against the box almost never accepts (near-singular F), so they are proposed
+    // uniformly and weighted exactly (see the sampler below).
+    let mut fb: Vec<usize> = (0..n_act)
+        .filter(|&d| {
+            let mut e = vec![0.0; n_act];
+            e[d] = 1.0;
+            let sd = triangular_solve(&chol, n_act, &e, false).iter().map(|v| v * v).sum::<f64>().sqrt();
+            sd > params[active[d]].hi - params[active[d]].lo
+        })
+        .collect();
+    let block_c = |fb: &[usize]| -> (Vec<usize>, Option<Vec<f64>>) {
+        let cb: Vec<usize> = (0..n_act).filter(|d| !fb.contains(d)).collect();
+        let n_c = cb.len();
+        let f_cc: Vec<f64> = (0..n_c * n_c).map(|ab| f_act[cb[ab / n_c] * n_act + cb[ab % n_c]]).collect();
+        (cb, cholesky_lower(&f_cc, n_c))
+    };
+    let (mut cb, mut chol_c) = block_c(&fb);
+    if chol_c.is_none() {
+        // A principal block of a positive-definite F is positive definite; on round-off fall back to
+        // the joint Gaussian.
+        fb.clear();
+        (cb, chol_c) = block_c(&fb);
+    }
+    let chol_c = chol_c.unwrap_or_default();
+    let n_c = cb.len();
+    let (mut lo_hit, mut hi_hit) = (Vec::new(), Vec::new());
+    for &i in &active {
+        let p = &params[i];
+        if x_hat[i] <= p.lo + 1e-9 * (p.hi - p.lo) {
+            lo_hit.push(p.name);
+        } else if x_hat[i] >= p.hi - 1e-9 * (p.hi - p.lo) {
+            hi_hit.push(p.name);
+        }
+    }
 
     let n_spec = res.spectrum.len();
     let (mut chi2_spec, mut chi2_phot) = (0.0, 0.0);
@@ -1951,17 +1994,39 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
     res.summary.chi2_phot = chi2_phot;
     res.summary.chi2_reduced = (chi2_spec + chi2_phot) / n_obs.saturating_sub(n_act).max(1) as f64;
 
-    // Draws: x = x_hat + L^-T z has covariance F^-1; reject draws outside the prior box.
+    // Draws from N(x_hat, F^-1) truncated to the prior box, exact and independent. With F
+    // partitioned into the flat block f and the rest c, N(x) = N(x_f; x_hat_f, S^-1) N(x_c | x_f) with
+    // S = F_ff - F_fc F_cc^-1 F_cf and x_c | x_f ~ N(x_hat_c - F_cc^-1 F_cf (x_f - x_hat_f), F_cc^-1).
+    // Propose x_f uniformly on its box and accept with exp(-(x_f - x_hat_f)^T S (x_f - x_hat_f) / 2)
+    // <= 1, draw x_c from the conditional, and reject the pair if x_c leaves the box. With no flat
+    // block this is plain rejection of x_hat + L^-T z.
     let mut rng = SplitMix64::new(req.seed ^ 0x5DEE_CE66_D1A4_F87D);
     let mut draws: Vec<BagpipesRunRequest> = Vec::with_capacity(LAPLACE_DRAWS);
     let mut tries = 0usize;
-    while draws.len() < LAPLACE_DRAWS && tries < 200 * LAPLACE_DRAWS {
+    while draws.len() < LAPLACE_DRAWS && tries < 2000 * LAPLACE_DRAWS {
         tries += 1;
-        let z: Vec<f64> = (0..n_act).map(|_| rng.next_normal()).collect();
-        let dx = if n_act > 0 { triangular_solve(&chol, n_act, &z, true) } else { Vec::new() };
         let mut x = x_hat.clone();
-        for (a, &i) in active.iter().enumerate() {
-            x[i] += dx[a];
+        if !fb.is_empty() {
+            for &d in &fb {
+                let p = &params[active[d]];
+                x[active[d]] = p.lo + (p.hi - p.lo) * rng.next_f64();
+            }
+            let dev = |d: usize| x[active[d]] - x_hat[active[d]];
+            let g: Vec<f64> = cb.iter().map(|&c| fb.iter().map(|&f| f_act[c * n_act + f] * dev(f)).sum()).collect();
+            let w = if n_c > 0 { triangular_solve(&chol_c, n_c, &triangular_solve(&chol_c, n_c, &g, false), true) } else { Vec::new() };
+            let q_ff: f64 = fb.iter().map(|&a| fb.iter().map(|&b| dev(a) * f_act[a * n_act + b] * dev(b)).sum::<f64>()).sum();
+            let q = (q_ff - g.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>()).max(0.0);
+            if rng.next_f64() >= (-0.5 * q).exp() {
+                continue;
+            }
+            for (k, &c) in cb.iter().enumerate() {
+                x[active[c]] -= w[k];
+            }
+        }
+        let z: Vec<f64> = (0..n_c).map(|_| rng.next_normal()).collect();
+        let dx = if n_c > 0 { triangular_solve(&chol_c, n_c, &z, true) } else { Vec::new() };
+        for (k, &c) in cb.iter().enumerate() {
+            x[active[c]] += dx[k];
         }
         for (i, p) in params.iter().enumerate() {
             if !active.contains(&i) {
@@ -1977,14 +2042,19 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         }
         draws.push(r);
     }
-    // shortcut: if every Gaussian draw falls outside the prior box (mode on an edge with a wide
-    // covariance), report the mode alone; a truncated-normal sampler would be the upgrade.
-    if draws.is_empty() {
-        let mut r = req.clone();
-        for (p, &xi) in params.iter().zip(&x_hat) {
-            p.set(&mut r, xi.clamp(p.lo, p.hi));
+    // Too few accepted draws for percentiles: the fit is not identifiable on this mock. Report the
+    // uniform prior for every row, all marked unconstrained, never a zero-width interval.
+    let identified = draws.len() == LAPLACE_DRAWS;
+    let n_accepted = draws.len();
+    if !identified {
+        draws.clear();
+        while draws.len() < LAPLACE_DRAWS {
+            let mut r = req.clone();
+            for p in &params {
+                p.set(&mut r, p.lo + (p.hi - p.lo) * rng.next_f64());
+            }
+            draws.push(r);
         }
-        draws.push(r);
     }
     let derived: Vec<(f64, f64, f64)> = draws
         .iter()
@@ -1994,23 +2064,34 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         })
         .collect();
 
-    let is_active = |name: &str| params.iter().position(|p| p.name == name).is_some_and(|i| active.contains(&i));
+    // Constrained: identified fit, parameter active and not in the prior-dominated flat block.
+    let is_active = |name: &str| {
+        identified
+            && params
+                .iter()
+                .position(|p| p.name == name)
+                .and_then(|i| active.iter().position(|&a| a == i))
+                .is_some_and(|d| !fb.contains(&d))
+    };
     let sfh_constrained = ["log10_mass_formed", "tau_gyr", "alpha", "beta", "age_gyr"]
         .iter()
         .any(|n| is_active(n));
     let row = |name: &str, label: &str, unit: &str, vals: Vec<f64>, lo: f64, hi: f64, constrained: bool| {
         let mut v = vals;
         v.sort_by(|a, b| a.total_cmp(b));
+        let (p16, p84) = (percentile_sorted(&v, 0.16), percentile_sorted(&v, 0.84));
         BagpipesPosteriorParam {
             name: name.to_string(),
             label: label.to_string(),
             unit: unit.to_string(),
-            p16: percentile_sorted(&v, 0.16),
+            p16,
             p50: percentile_sorted(&v, 0.50),
-            p84: percentile_sorted(&v, 0.84),
+            p84,
             prior_min: lo,
             prior_max: hi,
-            constrained,
+            // A derived quantity can pile every draw on one value (quenching timescale: SFH grid
+            // step or its 0.05 Gyr floor); a zero-width interval is not a measurement.
+            constrained: constrained && p84 > p16,
         }
     };
     res.posterior = vec![
@@ -2022,10 +2103,30 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         row("veldisp", "Velocity Dispersion", "km/s", draws.iter().map(|r| r.velocity_dispersion_kms).collect(), 30.0, 500.0, is_active("velocity_dispersion_kms")),
         row("quenching_timescale", "Quenching Timescale", "Gyr", derived.iter().map(|d| d.2).collect(), 0.05, t_obs, sfh_constrained),
     ];
-    res.posterior_method = format!(
-        "Laplace (Fisher-matrix) approximation on the native preview model: {n_act} of {n_par} parameters constrained, {} draws inside the prior box",
-        draws.len()
-    );
+    let n_free = n_act - fb.len();
+    let unresolved: Vec<&str> =
+        res.posterior.iter().filter(|p| p.p84 <= p.p16).map(|p| p.name.as_str()).collect();
+    let mut method = if identified {
+        format!(
+            "Laplace (Fisher-matrix) approximation on the native preview model: {n_free} of {n_par} parameters constrained, {LAPLACE_DRAWS} draws inside the prior box"
+        )
+    } else {
+        format!(
+            "Laplace (Fisher-matrix) approximation on the native preview model: not identifiable, {n_accepted} of {LAPLACE_DRAWS} draws inside the prior box after {tries} proposals; rows show the uniform prior"
+        )
+    };
+    if !fb.is_empty() {
+        let names: Vec<&str> = fb.iter().map(|&d| params[active[d]].name).collect();
+        let _ = write!(method, "; Laplace sd wider than the prior for {}", names.join(", "));
+    }
+    if !lo_hit.is_empty() || !hi_hit.is_empty() {
+        let names: Vec<&str> = lo_hit.iter().chain(&hi_hit).copied().collect();
+        let _ = write!(method, "; mode on a prior bound for {} (truncated Gaussian)", names.join(", "));
+    }
+    if !unresolved.is_empty() {
+        let _ = write!(method, "; every draw at one value for {}, reported unconstrained", unresolved.join(", "));
+    }
+    res.posterior_method = method;
 }
 
 /// f_nu [uJy] -> f_lambda [erg/s/cm^2/A] at observed wavelength `lambda_obs_a`.
@@ -2802,4 +2903,59 @@ mod tests {
         assert!(res.clamped.iter().any(|c| c.starts_with("tau_gyr 2.1 -> ")), "{:?}", res.clamped);
     }
 
+    /// Run every preset over `seeds` at each spectral S/N (`None` = preset default) in parallel.
+    fn sweep(seeds: std::ops::Range<u64>, snrs: &[Option<f64>]) -> Vec<(String, u64, Option<f64>, BagpipesRunResult)> {
+        use rayon::prelude::*;
+        let cases: Vec<_> = ["quiescent_z1", "star_forming_z2", "post_starburst_z07", "jwst_highz_z6"]
+            .iter()
+            .flat_map(|id| seeds.clone().flat_map(move |seed| snrs.iter().map(move |&snr| (id.to_string(), seed, snr))))
+            .collect();
+        cases
+            .into_par_iter()
+            .map(|(id, seed, snr)| {
+                let mut q = BagpipesRunRequest::preset(&id);
+                q.seed = seed;
+                if let Some(s) = snr {
+                    q.spec_snr = s;
+                    q.phot_snr = s.max(PHOT_SNR_RANGE.0);
+                }
+                let res = run_bagpipes_studio(&q);
+                (id, seed, snr, res)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_laplace_seed_sweep_never_collapses() {
+        // Review of #1610: the default preset collapsed to 1 accepted draw (p16 = p50 = p84 with
+        // constrained = true) on about half the seeds. Every preset, seeds 0-39: each row is either a
+        // non-degenerate interval inside the prior or honestly flagged unconstrained.
+        for (id, seed, _, res) in sweep(0..40, &[None]) {
+            assert!(!res.posterior_method.contains("not identifiable"), "{id} seed {seed}: {}", res.posterior_method);
+            assert!(res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws")), "{id} seed {seed}: {}", res.posterior_method);
+            for p in &res.posterior {
+                let ok = p.prior_min <= p.p16 && p.p16 <= p.p50 && p.p50 <= p.p84 && p.p84 <= p.prior_max;
+                assert!(ok, "{id} seed {seed}: percentiles outside prior {p:?}");
+                assert!(!p.constrained || p.p84 > p.p16, "{id} seed {seed}: zero-width constrained row {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_laplace_full_draws_across_snr() {
+        // Reviewer's regression: S/N 3, preset default and 200, seeds 0-3: all draws accepted and a
+        // finite-width interval for the directly fitted rows.
+        for (id, seed, snr, res) in sweep(0..4, &[Some(3.0), None, Some(200.0)]) {
+            let tag = format!("{id} seed {seed} snr {snr:?}");
+            assert!(res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws inside the prior box")), "{tag}: {}", res.posterior_method);
+            for p in &res.posterior {
+                assert!(p.prior_min <= p.p16 && p.p84 <= p.prior_max, "{tag}: {p:?}");
+                assert!(!p.constrained || p.p84 > p.p16, "{tag}: {p:?}");
+            }
+            for name in ["metallicity", "av_mag", "log_u", "veldisp"] {
+                let p = row(&res, name);
+                assert!(p.p84 > p.p16, "{tag}: zero-width {p:?}");
+            }
+        }
+    }
 }
