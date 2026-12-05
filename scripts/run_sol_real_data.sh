@@ -12,6 +12,8 @@
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}" || exit 2
 export CGS_SOL_DATA_DIR="${CGS_SOL_DATA_DIR:-/scratch/tsingh65}"
+# Build on node-local disk, never on /scratch or /home (Slurm sets TMPDIR to the job's local dir).
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/hs-sol-real-data-target}"
 jobs="${CARGO_BUILD_JOBS:-${SLURM_CPUS_PER_TASK:-2}}"
 out=$(mktemp)
 cargo test --release -j "$jobs" -p cgs-core --test sol_real_datasets --test sol_cohesion_audit \

@@ -123,7 +123,7 @@ impl SimFormat {
     ///
     /// GIZMO/FIRE-2 has no effective equation of state either: gas cools explicitly to ~10 K and
     /// stars form only in self-gravitating, self-shielding gas above n_H = 1000 cm^-3
-    /// (Hopkins et al. 2018, MNRAS 480, 800, Sec. 2), so its cell temperatures are kept as is.
+    /// (Hopkins et al. 2018, MNRAS 480, 800), so its cell temperatures are kept as is.
     /// SIMBA stays on the list pending the owner decision in #1485.
     pub const fn uses_eeos(self) -> bool {
         match self {

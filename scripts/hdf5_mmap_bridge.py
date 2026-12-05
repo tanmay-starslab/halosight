@@ -1056,7 +1056,7 @@ def _bbox_mask(coords, bbox, periodic_box: float):
 
 
 def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
-    """Shrinking-sphere centre (Power et al. 2003, MNRAS 338, 14, Sec. 2.3): weighted mean of the
+    """Shrinking-sphere centre (Power et al. 2003, MNRAS 338, 14): weighted mean of the
     points inside a sphere that shrinks by 2.5% per step, until fewer than min(1000, 1% of the
     input) points remain (at least 8). Distances are minimum-image around `start`, so a
     clump that straddles a periodic edge is not split, and the result is wrapped into the box."""

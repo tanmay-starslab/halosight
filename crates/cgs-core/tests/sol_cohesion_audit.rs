@@ -230,16 +230,16 @@ fn assert_voigt_and_aod_cohesion(
         "[{label}] invalid AOD log10_n_a={}",
         aod.strong.log10_n_a
     );
-    // Both estimators are checked against the known input column. Unsaturated (min flux > 0.1):
-    // LM within `lm_tol_dex` and AOD within 0.1 dex of the truth. Saturated: the AOD column is a
-    // lower bound (Savage & Sembach 1991), so it may not exceed the truth by more than 0.05 dex.
+    // Both estimators are checked against the known input column: LM always within `lm_tol_dex`.
+    // AOD within 0.1 dex when unsaturated (min flux > 0.1); when saturated it is a lower bound
+    // (Savage & Sembach 1991), so it may not exceed the truth by more than 0.05 dex.
+    assert!(
+        (fit.log10_n_total - truth_log_n).abs() < lm_tol_dex,
+        "[{label}] LM log N {:.3} vs truth {truth_log_n:.3} (tol {lm_tol_dex} dex)",
+        fit.log10_n_total
+    );
     let min_flux = flux.iter().copied().fold(f64::INFINITY, f64::min);
     if min_flux > 0.1 {
-        assert!(
-            (fit.log10_n_total - truth_log_n).abs() < lm_tol_dex,
-            "[{label}] LM log N {:.3} vs truth {truth_log_n:.3} (tol {lm_tol_dex} dex)",
-            fit.log10_n_total
-        );
         assert!(
             (aod.strong.log10_n_a - truth_log_n).abs() < 0.1,
             "[{label}] AOD log N {:.3} vs truth {truth_log_n:.3} (unsaturated, tol 0.1 dex)",
