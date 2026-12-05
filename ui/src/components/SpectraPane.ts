@@ -6509,13 +6509,10 @@ export class SpectraPane {
       gateControl(opt, reason);
       if (reason && !rules.uvLsf) optionReasons.push(`${opt.textContent}: ${reason}`);
     });
-    // Disabled options never show a tooltip, so the select carries their reasons.
+    // Disabled options never show a tooltip, so the select title carries their reasons (bodies are opt-in).
     gateControl(this.uvLsfSelect, rules.uvLsf);
     if (!rules.uvLsf) {
-      this.uvLsfSelect.setAttribute(
-        'data-tip',
-        ['Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900–2150 Å.', ...optionReasons].join(' '),
-      );
+      this.uvLsfSelect.setAttribute('data-tip-title', optionReasons.length > 0 ? optionReasons.join('. ') : 'UV Line Spread Function');
     }
     gateControl(this.rUvInput, rules.rUV);
     gateControl(this.rEuvInput, rules.rEUV);

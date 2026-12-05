@@ -22,7 +22,7 @@ export const FITS_MODE_REASON = 'The loaded FITS image fixes the map mode';
 export const COLUMN_INTENSIVE_REASON = 'Column integral is only defined for densities; use Density-Weighted or Slice';
 export const SLICE_DEPTH_REASON = 'Depth offset needs a volume cube';
 export const FIELD_NEEDS_SNAPSHOT_REASON = 'Needs a loaded snapshot';
-export const BLINK_NEEDS_REFERENCE_REASON = 'Blink needs a second real map: change the field or axis first';
+export const BLINK_NEEDS_REFERENCE_REASON = 'Blink needs a second real map; change the field or axis first';
 
 export interface Maps2DFacts {
   /** A real simulation or FITS map is shown (not null, not the procedural placeholder). */

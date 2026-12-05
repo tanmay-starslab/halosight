@@ -62,9 +62,12 @@ export interface StatusBarSpectraState {
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
 
-/** disabled + data-tooltip reason for a control the rule tables say does not apply (empty when it applies). */
-const ruleAttrs = (reason: string | null | undefined): string =>
-  reason ? ` disabled data-tip="${escapeHtml(reason)}"` : '';
+/**
+ * Tooltip title, or disabled with the reason as title when the rule tables say the control does not apply.
+ * The reason takes the title slot because tooltip bodies are opt-in (Settings), so a reason in data-tip stays hidden.
+ */
+const ruleTitle = (title: string, reason: string | null | undefined): string =>
+  reason ? `disabled data-tip-title="${escapeHtml(reason)}"` : `data-tip-title="${title}"`;
 
 const WORKSPACE_STATUS_LABELS: Readonly<Record<WorkspaceId, string>> = {
   cgm: '3D View',
@@ -238,6 +241,12 @@ function ensureStatusBarStyles(): void {
       background: var(--accent-soft);
       border-color: var(--accent-border);
       color: var(--accent-text);
+    }
+    /* Rule-table gated (ruleTitle): same look as [data-rule-off]:disabled in studio.css. */
+    .status-bar .sb-icon-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      background: transparent;
     }
     .status-bar .sb-activity-btn:focus-visible,
     .status-bar .sb-icon-btn:focus-visible {
@@ -745,7 +754,7 @@ export class StatusBar {
           data-sb-cmd="toggle-pv-slit"
           aria-pressed="${String(this.map2DState.pvSlitActive)}"
           aria-label="Toggle Position-Velocity Slit"
-          data-tip-title="Toggle PV Slit Inspector"${ruleAttrs(this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
+          ${ruleTitle('Toggle PV Slit Inspector', this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
         >
           ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
           <span class="sb-btn-label">PV Slit</span>
@@ -755,7 +764,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-fits"
           aria-label="Export 2D Map as FITS"
-          data-tip-title="Export FITS"${ruleAttrs(this.map2DState.exportReason)}
+          ${ruleTitle('Export FITS', this.map2DState.exportReason)}
         >
           ${renderSbFitsIcon()}
           <span class="sb-btn-label">FITS</span>
@@ -765,7 +774,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-map-png"
           aria-label="Export 2D Map as PNG"
-          data-tip-title="Export PNG"${ruleAttrs(this.map2DState.exportReason)}
+          ${ruleTitle('Export PNG', this.map2DState.exportReason)}
         >
           ${renderSbPngIcon()}
           <span class="sb-btn-label">PNG</span>
@@ -803,7 +812,7 @@ export class StatusBar {
           data-sb-cmd="toggle-spectra-frame"
           aria-pressed="${String(isObs)}"
           aria-label="Toggle Rest or Observed Wavelength Frame"
-          data-tip-title="Switch Rest / Observed Frame"${ruleAttrs(frameReason)}
+          ${ruleTitle('Switch Rest / Observed Frame', frameReason)}
         >
           ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
