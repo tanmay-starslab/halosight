@@ -2815,8 +2815,22 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
+      // A loaded sky image keeps its own angular pixel scale instead of a kpc round trip.
+      const srcCdelt1 = map.wcs?.cdelt1 ?? map.wcs?.cd1_1;
+      const srcCdelt2 = map.wcs?.cdelt2 ?? map.wcs?.cd2_2;
+      const hasSrcScale =
+        Number.isFinite(srcCdelt1) && Number.isFinite(srcCdelt2) && !!srcCdelt1 && !!srcCdelt2;
+      const hasExtent = Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0;
+      const hasDistance =
+        (Number.isFinite(map.distanceMpc) && (map.distanceMpc ?? 0) > 0) ||
+        (Number.isFinite(map.redshift) && map.redshift > 1e-4);
+      // The server refuses a sky WCS without a stated scale; fall back to the kpc WCS then.
       const exportCelestial =
-        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
+        !map.projectionAxis &&
+        Number.isFinite(map.raDeg) &&
+        Number.isFinite(map.decDeg) &&
+        (hasSrcScale || (hasExtent && hasDistance));
+      const cdeltDeg = exportCelestial && hasSrcScale ? [srcCdelt1, srcCdelt2] : undefined;
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2832,13 +2846,21 @@ export class Observatory2DInspector {
           ra_increases_with_x: exportCelestial && (map.wcs?.cdelt1 ?? -1) > 0,
           nx: map.width,
           ny: map.height,
-          half_extent_kpc: map.halfExtentKpc,
-          redshift: map.redshift,
+          cdelt_deg: cdeltDeg,
+          half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
+          redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
+          distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
           values: payloadVals,
         }),
       });
       if (this.destroyed || exportCtrl.signal.aborted) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const detail = await res
+          .json()
+          .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error : ''))
+          .catch(() => '');
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
 
       const blob = await res.blob();
       if (this.destroyed || exportCtrl.signal.aborted) return;
