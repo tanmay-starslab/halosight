@@ -18,7 +18,7 @@ import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariants', () => {
-  it('defines all 5 interactive spectroscopy stages and 7 probed upstream packages', () => {
+  it('defines all 5 interactive spectroscopy stages and 6 probed upstream packages', () => {
     assert.equal(PIPELINE_STEPS.length, 5);
     assert.deepEqual(
       PIPELINE_STEPS.map((s) => s.id),
@@ -30,7 +30,6 @@ describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariant
       'VoigtFit',
       'rbcodes',
       'pyigm',
-      'pianistpy',
       'astropy',
     ]);
     assert.equal(provenanceLabelForMode('upstream'), 'Native Upstream');

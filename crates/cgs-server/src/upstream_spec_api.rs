@@ -2,12 +2,12 @@
 //!
 //! Endpoints:
 //! - `GET  /api/upstream-spec/status`        — Probes real installed versions of `trident`,
-//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `pianistpy`, and `astropy`.
+//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, and `astropy`.
 //! - `POST /api/upstream-spec/load-spectrum` — Path-confined loader for real local FITS
 //!   (`x1d`/`spec1d`/1D WCS/table), HDF5, or ASCII/CSV/TSV spectra returning
 //!   `{wave_a, flux, err, continuum, snr_median, metadata}`.
 //! - `POST /api/upstream-spec/run-step`      — Executes step-by-step spectroscopy operations
-//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `pianist_ew`) using
+//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `ew_limit`) using
 //!   the real installed upstream Python package when available, with explicit
 //!   `engine_mode: "upstream" | "builtin_preview"` provenance and reproducible Python script.
 
@@ -42,7 +42,7 @@ const ALLOWED_STEPS: &[&str] = &[
     "aodm",
     "voigt_fit",
     "trident_ray",
-    "pianist_ew",
+    "ew_limit",
 ];
 
 #[derive(Debug, Deserialize, Default)]
@@ -86,7 +86,7 @@ pub struct RunStepRequest {
     pub n_iter: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
-    // Line ID / AODM / Voigt / Trident / PIANIST params
+    // Line ID / AODM / Voigt / Trident / EW-limit params
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_abs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -690,7 +690,7 @@ mod tests {
     async fn api_upstream_spec_status_load_and_pipeline_steps() {
         let (app, tmp) = make_test_app();
 
-        // 1. GET /api/upstream-spec/status probes all 7 packages
+        // 1. GET /api/upstream-spec/status probes all 6 packages
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/upstream-spec/status")
@@ -706,7 +706,6 @@ mod tests {
             "VoigtFit",
             "rbcodes",
             "pyigm",
-            "pianistpy",
             "astropy",
         ] {
             assert!(
@@ -714,7 +713,7 @@ mod tests {
                 "Missing package probe entry for {pkg}"
             );
         }
-        assert_eq!(status_val["total_packages_count"], 7);
+        assert_eq!(status_val["total_packages_count"], 6);
 
         // 2. POST /api/upstream-spec/load-spectrum with real CSV file inside allowed roots
         let csv_path = write_sample_csv(&tmp);
@@ -780,7 +779,7 @@ mod tests {
             "aodm",
             "voigt_fit",
             "trident_ray",
-            "pianist_ew",
+            "ew_limit",
         ] {
             let step_body = serde_json::json!({
                 "step": step,

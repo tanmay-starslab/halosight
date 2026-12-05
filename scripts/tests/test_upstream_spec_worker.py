@@ -29,10 +29,10 @@ def _make_synthetic_ovi_spectrum(n: int = 160) -> tuple[np.ndarray, np.ndarray, 
     return wave, flux, err
 
 
-def test_status_probes_all_seven_packages():
+def test_status_probes_all_six_packages():
     res = usw.handle_status()
-    assert res["total_packages_count"] == 7
-    for pkg in ("trident", "linetools", "VoigtFit", "rbcodes", "pyigm", "pianistpy", "astropy"):
+    assert res["total_packages_count"] == 6
+    for pkg in ("trident", "linetools", "VoigtFit", "rbcodes", "pyigm", "astropy"):
         assert pkg in res["packages"]
         entry = res["packages"][pkg]
         assert isinstance(entry["installed"], bool)
@@ -43,7 +43,7 @@ def test_status_probes_all_seven_packages():
         "aodm",
         "voigt_fit",
         "trident_ray",
-        "pianist_ew",
+        "ew_limit",
     }
 
 
@@ -125,7 +125,7 @@ def test_load_spectrum_hdf5(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "step",
-    ["continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "pianist_ew"],
+    ["continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "ew_limit"],
 )
 def test_run_step_all_six_operations(step: str):
     wave, flux, err = _make_synthetic_ovi_spectrum(140)
@@ -173,7 +173,7 @@ def test_cli_roundtrip_status_and_invalid_step():
     )
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
-    assert data["total_packages_count"] == 7
+    assert data["total_packages_count"] == 6
 
     bad = subprocess.run(
         [sys.executable, str(WORKER), "--run-step"],
@@ -251,7 +251,7 @@ def test_load_spectrum_rebin_preserves_narrow_absorption_and_full_res_source(tmp
     assert len(aodm_full["plot"]["x_values"]) > 20
 
 
-@pytest.mark.parametrize("step", ["aodm", "voigt_fit", "trident_ray", "pianist_ew"])
+@pytest.mark.parametrize("step", ["aodm", "voigt_fit", "trident_ray", "ew_limit"])
 def test_run_step_rejects_out_of_coverage_transition(step: str):
     """P1 regression: out-of-coverage transition must raise ValueError instead of grabbing edge pixels."""
     wave, flux, err = _make_synthetic_ovi_spectrum(140)
@@ -272,7 +272,7 @@ def test_run_step_rejects_out_of_coverage_transition(step: str):
         usw.handle_run_step(payload)
 
 
-@pytest.mark.parametrize("step", ["continuum_fit", "aodm", "voigt_fit", "pianist_ew"])
+@pytest.mark.parametrize("step", ["continuum_fit", "aodm", "voigt_fit", "ew_limit"])
 def test_builtin_steps_never_claim_upstream_when_package_only_importable(
     monkeypatch: pytest.MonkeyPatch, step: str
 ):
@@ -305,7 +305,7 @@ def test_builtin_steps_never_claim_upstream_when_package_only_importable(
 
 def test_b2_sec_01_rejects_ion_name_code_injection():
     wave, flux, err = _make_synthetic_ovi_spectrum(100)
-    for step in ("aodm", "voigt_fit", "trident_ray", "pianist_ew"):
+    for step in ("aodm", "voigt_fit", "trident_ray", "ew_limit"):
         with pytest.raises(ValueError, match="ion_name"):
             usw.handle_run_step(
                 {
@@ -408,10 +408,10 @@ def test_b2_phys_02_aodm_unbiased_on_pure_noise_and_pianist_upper_limit():
     # Signed tau_a must include negative values for F > 1
     assert min(aodm["tau_a"]) < 0.0
 
-    # B2-PHYS-05: PIANISTpy non-detection reports log_n_3sigma_upper and None for log_n_linear_cog
+    # B2-PHYS-05: built-in EW-limit non-detection reports log_n_3sigma_upper and None for log_n_linear_cog
     pianist = usw.handle_run_step(
         {
-            "step": "pianist_ew",
+            "step": "ew_limit",
             "wave_a": wave.tolist(),
             "flux": flux.tolist(),
             "err": err.tolist(),
