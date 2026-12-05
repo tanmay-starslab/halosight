@@ -32,6 +32,14 @@ HALOSIGHT_KEEP=(
   "igm/js/viewer3d.js"
   "ism/js/raymarch.js"
   "ism/js/viewer3d.js"
+  # born in HaloSight, no upstream copy: a re-sync deletes portals/cgm and portals/shared wholesale
+  "cgm/js/renderStudioCompat.js"
+  "cgm/js/webgpu_engine.js"
+  "shared/js/view3d_rules.js"
+  "shared/js/svo_zoom_ladder.js"
+  "shared/js/astroSplatStageController.js"
+  "shared/js/gaussianSplatRenderer.js"
+  "shared/js/gaussianSplatWebGPU.js"
 )
 
 DEDUP_ONLY=0
