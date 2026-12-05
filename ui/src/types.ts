@@ -274,10 +274,10 @@ export interface LayerState {
   gas: boolean;
   stars: boolean;
   starMix: number;       // 0.0..1.0 Lupton starlight mix
-  starMu0: number;       // 17.0..26.0 mag/arcsec^2 Lupton asinh base
+  starMu0: number;       // 14.0..28.0 mag/arcsec^2 Lupton asinh base (STAR_MU0_RANGE)
   dust: boolean;
   dustLaw: DustLawId;    // SKIRT, Temet MW, Calzetti+00, CCM89, Pei+92
-  dustOpacity: number;   // 0.0..1.5
+  dustOpacity: number;   // 0.0..2.0 (DUST_OPACITY_RANGE)
   virialShell: boolean;
   sightline: boolean;
   boundingBox: boolean;
