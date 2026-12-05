@@ -7177,6 +7177,36 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_prospector_run_rejects_unknown_filter_instead_of_prior_only_fit() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-prospector-400"));
+        let post = |payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/prospector/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let bad = serde_json::json!({
+            "observed_photometry": [{"filter_id": "F444W", "flux_ujy": 3.0, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.clone().oneshot(post(bad)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("F444W"));
+
+        // Negative (forced-photometry) flux on a known band is accepted and fitted.
+        let ok = serde_json::json!({
+            "observed_photometry": [{"filter_id": "sdss_r0", "flux_ujy": -0.5, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.oneshot(post(ok)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.photometry.iter().filter(|b| b.is_observed).count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
         let app = build_router(state);

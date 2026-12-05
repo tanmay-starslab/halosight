@@ -3757,6 +3757,12 @@ async fn prospector_run_handler(
             axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {err}") })),
         )
     })?;
+    if let Some(msg) = req.observed_photometry_error() {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {msg}") })),
+        ));
+    }
 
     let resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req))
         .await
