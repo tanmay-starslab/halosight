@@ -50,6 +50,10 @@ describe('c5 UX labels', () => {
     assert.match(unified3d, /\[data-ui-mode="explorer"\] #v3d-left-rail,/);
     assert.match(unified3d, /document\.documentElement\.dataset\.uiMode = uiModeParam === "explorer"/);
     assert.match(viewport, /params\.set\('ui_mode', state\.uiMode\)/);
+    // The module script is deferred, so the mode must be set by a classic head script before the rail markup paints.
+    const earlyMode = unified3d.indexOf('document.documentElement.dataset.uiMode = q.get("ui_mode")');
+    assert.ok(earlyMode > 0 && earlyMode < unified3d.indexOf('</head>'), 'ui mode set in <head>');
+    assert.ok(earlyMode < unified3d.indexOf('id="v3d-left-rail"'), 'ui mode set before the rail markup');
     // Entering Explorer while the 3D view is still loading must not wait for the iframe's ready message.
     assert.match(viewport, /this\.postRaw\(\{ type: 'cgs-set-ui-mode', mode: state\.uiMode \}\)/);
   });
