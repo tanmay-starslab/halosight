@@ -21,7 +21,10 @@
 //!   velocities by gas density times dl;
 //! - an absorber is kept when log N >= `log_n_min`; SALSA requires log N > `absorber_min`;
 //! - a cell whose v_los, T, n_H or Z is not finite is left out of that quantity's mean
-//!   (a segment with no finite v_los never forces a split); SALSA would propagate NaN.
+//!   (a segment with no finite v_los never forces a split); SALSA would propagate NaN;
+//! - two touching earlier absorbers stay split when a later cut encloses both. In SALSA
+//!   the empty segment between them has a 0/0 (NaN) mean, which never splits, so they
+//!   are re-joined whatever their velocities.
 //!
 //! SALSA's own keyword names `velocity_res` and `absorber_min` are accepted as aliases.
 
@@ -553,6 +556,22 @@ mod tests {
             (fwd[0].log_n - rev[1].log_n).abs() < 1e-12
                 && (fwd[1].log_n - rev[0].log_n).abs() < 1e-12
         );
+    }
+
+    #[test]
+    fn earlier_split_survives_a_later_enclosing_cut() {
+        // Passes cut C (1e15, v=18), then B (1e14, v=9, joins C), then A (2e13, v=0,
+        // split from BC at 17.2 km/s), then D (4e12, v=0, joins A). The pass-4 cut
+        // encloses A and BC; they stay split (SALSA's 0/0 segment would re-join them).
+        let per_cell = |nn: f64| nn / KPC_TO_CM;
+        let s = ray(&[
+            (39, 40, per_cell(4e12), 0.0),
+            (40, 41, per_cell(2e13), 0.0),
+            (41, 42, per_cell(1e14), 9.0),
+            (42, 43, per_cell(1e15), 18.0),
+        ]);
+        let abs = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&abs), vec![(39, 41), (41, 43)]);
     }
 
     #[test]
