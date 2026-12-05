@@ -53,7 +53,9 @@ const GAUSS_LSF_HALF_WIDTH_SIGMA: f64 = 5.0;
 /// Pixel cap for the widened synthetic H I damping-wing window.
 const MAX_HI_MOCK_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// `import VoigtFit` pulls in matplotlib and lmfit: 3.2-4.4 s on sc112's trident env, so 3 s
+// reported it missing. A missing package fails fast, and the result is cached.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, VoigtfitBridgeStatus)>>> = OnceLock::new();
