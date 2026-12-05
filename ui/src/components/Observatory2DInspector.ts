@@ -917,7 +917,8 @@ export class Observatory2DInspector {
       this.frozenYProfile = null;
       uisfx.play('toggle-off');
     } else {
-      const map = this.opts.getActiveMap();
+      // The F shortcut must refuse what the disabled Freeze button refuses (no real map).
+      const map = this.ruleReasons.regionTools ? null : this.opts.getActiveMap();
       if (map) {
         const target = this.hoverPix ?? {
           ix: Math.floor(map.width * 0.5),

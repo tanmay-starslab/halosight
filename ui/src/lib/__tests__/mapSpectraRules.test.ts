@@ -207,6 +207,8 @@ describe('surfaces read the rule table', () => {
     assert.match(inspectorSrc, /if \(this\.tool === next \|\| this\.toolReason\(next\)\) return;/);
     assert.match(inspectorSrc, /if \(this\.ruleReasons\.blink && !this\.blinkCtrl\.isActive\(\)\) return false;/);
     assert.doesNotMatch(fitsSrc, /fallbackBlinkRefMap/);
+    assert.match(inspectorSrc, /const map = this\.ruleReasons\.regionTools \? null : this\.opts\.getActiveMap\(\);/);
+    assert.match(fitsSrc, /rules\['mode:column'\] \? `\$\{base\}\. Column: \$\{rules\['mode:column'\]\}` : base/);
   });
 
   it('finding 15: the FITS export keeps its icon', () => {

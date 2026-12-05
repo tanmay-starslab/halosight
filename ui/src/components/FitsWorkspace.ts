@@ -1292,6 +1292,15 @@ export class FitsWorkspace {
       }
       gateControl(this.ytModeSelectEl, rules.mode);
       gateControl(this.ytModeSelectEl.querySelector<HTMLElement>('option[value="column"]'), rules['mode:column']);
+      // Disabled options never show a tooltip, so the select carries the Column reason.
+      if (!rules.mode) {
+        const base =
+          'Choose yt 2D map mode: Column Projection (LOS integral), Density-Weighted Projection, 1-voxel SlicePlot, or Max-Intensity Projection';
+        this.ytModeSelectEl.setAttribute(
+          'data-tooltip',
+          rules['mode:column'] ? `${base}. Column: ${rules['mode:column']}` : base,
+        );
+      }
     }
     if (this.sliceOffsetGroupEl) {
       this.sliceOffsetGroupEl.hidden = !(this.ytMode === 'slice' && snap.loadedFitsPath === null);
