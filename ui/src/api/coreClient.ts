@@ -320,6 +320,8 @@ export interface StreamingLoadStats {
   cropped_by_radius: boolean;
   strided_by_budget: boolean;
   elapsed_ms: number;
+  /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
+  unit_warnings?: string[];
 }
 
 export interface SnapshotOpenResponse {

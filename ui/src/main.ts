@@ -644,7 +644,9 @@ function installWindowHdf5DropOverlay(
         voxelizeLatencyMs: res.latencyMs,
         lastError: null,
       });
-      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)`);
+      const nWarn = res.streamingStats?.unit_warnings?.length ?? 0;
+      const warnTxt = nWarn > 0 ? `, ${nWarn} import ${nWarn === 1 ? 'warning' : 'warnings'}` : '';
+      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)${warnTxt}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       openHdf5ModalPrefilled(fullPath, `Failed to open dropped simulation: ${msg}`);
