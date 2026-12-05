@@ -7,7 +7,6 @@ HDF5 grid (HDF5 without PartType0). Set YT_SAMPLE_DIR to a directory holding the
 Run: python3 -m pytest -q scripts/tests/test_yt_formats_bridge.py
 """
 
-import io
 import os
 import struct
 import subprocess

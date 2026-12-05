@@ -102,6 +102,8 @@ export interface VoigtfitFitSummary {
   total_log_n_by_ion: Record<string, number>;
   absorber_class: string;
   delta_v90_kms: number;
+  delta_v90_line?: string;
+  delta_v90_pw97?: boolean;
 }
 
 export interface VoigtfitBridgeStatus {
@@ -221,11 +223,11 @@ const PRESET_MAP: Record<VoigtfitPresetId, { label: string; summary: string; req
     },
   },
   cgm_civ_siiv: {
-    label: 'Warm-Hot CGM (z = 0.24, HST/COS)',
-    summary: 'Multi-phase H I + C IV + Si IV cloud convolved with tabulated COS G160M LSF.',
+    label: 'Warm-Hot CGM (z = 0.13, HST/COS)',
+    summary: 'Multi-phase H I + C IV + Si IV cloud. COS G160M LSF on C IV and Si IV; H I lies below G160M and uses R.',
     request: {
       preset_id: 'cgm_civ_siiv',
-      z_sys: 0.2415,
+      z_sys: 0.13,
       resolving_power: 18000,
       lsf_mode: 'cos_g160m_lp4',
       snr: 25,
@@ -1303,6 +1305,13 @@ export class VoigtfitToolkitModal {
     const nhi = res.summary.total_log_n_by_ion.HI;
     setText('#vf-kpi-nhi', typeof nhi === 'number' ? fmtFinite(nhi, 2) : 'N/A');
     setText('#vf-kpi-dv90', fmtFinite(res.summary.delta_v90_kms, 1));
+    const dv90El = this.q<HTMLElement>('#vf-kpi-dv90');
+    if (dv90El) {
+      const tag = res.summary.delta_v90_line ?? '';
+      const note = res.summary.delta_v90_pw97 ? '' : ' (no low-ion line has 0.1 \u2264 F_min \u2264 0.6)';
+      if (tag) dv90El.setAttribute('data-tooltip', `Measured on ${tag.replace('_', ' ')}${note}`);
+      else dv90El.removeAttribute('data-tooltip');
+    }
     setText(
       '#vf-kpi-iter',
       res.summary.iterations === 0 && !res.summary.converged
@@ -1469,13 +1478,14 @@ export class VoigtfitToolkitModal {
     });
     ctx.restore();
 
-    // Observed spectrum (stepped)
+    // Observed spectrum (stepped). The mock noise is unclipped, so at low S/N pixels reach past
+    // the flux axis; clamp for display only, as the residuals are, to keep them out of the title.
     ctx.strokeStyle = obsColor;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     for (let i = 0; i < line.vel_kms.length; i++) {
       const x = xOf(line.vel_kms[i]);
-      const y = yFlux(line.obs_flux[i]);
+      const y = yFlux(Math.max(-0.1, Math.min(1.2, line.obs_flux[i])));
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }

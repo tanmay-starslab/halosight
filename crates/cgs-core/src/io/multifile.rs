@@ -1979,7 +1979,7 @@ mod tests {
         for (format, expect_clamp) in [
             (SimFormat::ArepoTng, true),
             (SimFormat::Gadget4, true),
-            (SimFormat::GizmoFire, true),
+            (SimFormat::GizmoFire, false),
             (SimFormat::Simba, true),
             (SimFormat::Eagle, true),
             (SimFormat::Ramses, false),

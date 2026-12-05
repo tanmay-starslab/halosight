@@ -91,14 +91,14 @@ interface ChatQuotaInfo {
   perHourLimit?: number;
 }
 
-type RemoteContentBlock =
+export type RemoteContentBlock =
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
   | { type: 'thinking'; thinking: string; signature: string }
   | { type: 'redacted_thinking'; data: string };
 
-interface RemoteMessage {
+export interface RemoteMessage {
   role: 'user' | 'assistant';
   content: string | RemoteContentBlock[];
 }
@@ -133,6 +133,9 @@ const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
 const MAX_QUESTION_CHARS = 2000;
 const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
+/** Byte budget for the messages of one request; the server rejects more than 49,152 (chat.rs max_bytes). */
+export const REMOTE_REQUEST_BYTES = 45_000;
+const TRUNCATED_TOOL_RESULT = '{"truncated":true,"note":"older tool result removed to fit the request size limit"}';
 export const MAX_COMPOSER_HEIGHT_PX = 120;
 
 export const ASK_STARTER_PROMPTS = [
@@ -584,27 +587,90 @@ export function resolveConfiguredApiBase(explicit?: string): string | null {
 }
 
 export function safeSerializeToolResult(value: unknown, maxChars = 7800): string {
-  const seen = new WeakSet<object>();
+  // Objects on the path from the root: only these make a cycle; repeated shared objects are fine.
+  const ancestors: object[] = [];
   try {
-    const raw = JSON.stringify(value ?? { ok: true }, (_key, val: unknown) => {
+    const raw = JSON.stringify(value ?? { ok: true }, function (this: unknown, _key, val: unknown) {
       if (typeof val === 'bigint') {
         return val.toString();
       }
       if (val !== null && typeof val === 'object') {
-        if (seen.has(val)) {
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+        if (ancestors.includes(val)) {
           return '[Circular]';
         }
-        seen.add(val);
+        ancestors.push(val);
       }
       return val;
     });
     if (typeof raw === 'string') {
-      return raw.slice(0, maxChars);
+      return raw.length <= maxChars ? raw : truncateJson(JSON.parse(raw) as unknown, maxChars);
     }
   } catch {
     // Fall through to safe fallback payload.
   }
   return JSON.stringify({ ok: false, error: 'Tool result could not be serialized' });
+}
+
+/** Shorten arrays and strings until the JSON fits, so the model always gets valid JSON marked truncated. */
+function truncateJson(value: unknown, maxChars: number): string {
+  const shrink = (v: unknown, items: number, chars: number, depth: number): unknown => {
+    if (typeof v === 'string') return v.length > chars ? `${v.slice(0, chars)}…` : v;
+    if (Array.isArray(v)) return v.slice(0, items).map((x) => shrink(x, items, chars, depth + 1));
+    if (v !== null && typeof v === 'object') {
+      if (depth > 6) return '[…]';
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x, items, chars, depth + 1)]));
+    }
+    return v;
+  };
+  const isPlainObject = value !== null && typeof value === 'object' && !Array.isArray(value);
+  for (let items = 1000, chars = 4000; items >= 1; items = Math.floor(items * 0.7), chars = Math.floor(chars * 0.7)) {
+    const small = shrink(value, items, chars, 0);
+    const out = JSON.stringify(
+      isPlainObject ? { ...(small as Record<string, unknown>), truncated: true } : { truncated: true, value: small },
+    );
+    if (out.length <= maxChars) return out;
+  }
+  const ok = isPlainObject ? (value as Record<string, unknown>).ok : undefined;
+  return JSON.stringify({ ...(typeof ok === 'boolean' ? { ok } : {}), truncated: true, note: 'tool result too large to return' });
+}
+
+function utf8Bytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+function isPlainUserTurn(m: RemoteMessage): boolean {
+  return m.role === 'user' && !(Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'));
+}
+
+/**
+ * Fit the messages of one request into `maxBytes` (UTF-8 JSON, as the server measures them): drop the
+ * oldest whole turns first, then replace tool results with a stub, oldest first. Tool use and result
+ * pairs and the final user message stay intact, so the server's pairing checks still pass.
+ */
+export function fitRemoteMessages(messages: RemoteMessage[], maxBytes = REMOTE_REQUEST_BYTES): RemoteMessage[] {
+  let out = messages;
+  while (utf8Bytes(out) > maxBytes) {
+    const next = out.findIndex((m, i) => i > 0 && isPlainUserTurn(m));
+    if (next < 0) break;
+    out = out.slice(next);
+  }
+  if (utf8Bytes(out) <= maxBytes) return out;
+  out = out.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((b) => ({ ...b })) : m.content }));
+  for (const m of out) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type !== 'tool_result' || b.content === TRUNCATED_TOOL_RESULT) continue;
+      b.content = TRUNCATED_TOOL_RESULT;
+      if (utf8Bytes(out) <= maxBytes) return out;
+    }
+  }
+  return out;
+}
+
+/** The server's 422 for a request over its message count or byte limit (chat.rs validate_messages). */
+export function isRemoteSizeError(status: number, detail: string): boolean {
+  return status === 422 && /^(messages exceed \d+ bytes|at most \d+ messages)$/.test(detail.trim());
 }
 
 export function splitMarkdownBlocks(text: string): string[] {
@@ -3261,10 +3327,12 @@ export class AskChatDrawer {
       { role: 'user', content: `${prefix}\n${question}` },
     ];
     const executedTools: string[] = [];
+    let droppedHistory = false;
 
     try {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         if (turnSignal.aborted) return { kind: 'aborted' };
+        working.splice(0, working.length, ...fitRemoteMessages(working));
         const { res } = await this.postChatTurn(working, turnSignal);
         if (turnSignal.aborted) return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
@@ -3295,6 +3363,16 @@ export class AskChatDrawer {
               : typeof errJson?.error === 'string'
                 ? errJson.error
                 : '';
+          const turnStart = working.findIndex(isPlainUserTurn);
+          const lastQuestion = working.length - 1 - [...working].reverse().findIndex(isPlainUserTurn);
+          if (!droppedHistory && isRemoteSizeError(res.status, detail) && lastQuestion > turnStart) {
+            // Too much history: forget earlier turns and resend this one; tools that ran are not re-run.
+            droppedHistory = true;
+            this.remoteHistory = [];
+            working.splice(0, lastQuestion);
+            round -= 1;
+            continue;
+          }
           return {
             kind: 'error',
             reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`,

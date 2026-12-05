@@ -276,7 +276,7 @@ impl UpstreamJobRecord {
 pub struct UpstreamRunnerState {
     jobs: Arc<RwLock<HashMap<String, UpstreamJobRecord>>>,
     job_order: Arc<Mutex<VecDeque<String>>>,
-    concurrency_sem: Arc<Semaphore>,
+    pub(crate) concurrency_sem: Arc<Semaphore>,
     inspect_sem: Arc<Semaphore>,
     next_job_seq: Arc<AtomicU64>,
     artifacts_root: PathBuf,
@@ -1290,7 +1290,7 @@ pub(crate) async fn upstream_run_handler(
 /// Strip sensitive server credentials and API keys from spawned Python subprocesses
 /// while preserving scientific/HPC runtime environment variables (`PATH`, `HOME`,
 /// `VIRTUAL_ENV`, `CONDA_PREFIX`, `LD_LIBRARY_PATH`, `TMPDIR`, etc.).
-fn configure_sanitized_python_env(cmd: &mut Command) {
+pub(crate) fn configure_sanitized_python_env(cmd: &mut Command) {
     const EXPLICIT_SENSITIVE_VARS: &[&str] = &[
         "CGS_AUTH_TOKEN",
         "OPENAI_API_KEY",
