@@ -10,10 +10,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml"><img src="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Rust%20Test%20%26%20Clippy&label=rust&style=flat" alt="Rust tests and clippy"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Python%20Bridge%20%26%20Client%20Tests&label=python&style=flat" alt="Python tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Vite%20TypeScript%20Build&label=ui&style=flat" alt="UI build and tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?nameFilter=Tauri%20Desktop%20Check%20%26%20Tests&label=desktop&style=flat" alt="Desktop check and tests"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ruff.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/tanmay-starslab/halosight/ruff.yml?branch=main&label=ruff&style=flat" alt="Ruff lint"></a>
   <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><img src="https://img.shields.io/github/v/release/tanmay-starslab/halosight?style=flat" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%2C%20Windows%2C%20Linux-lightgrey?style=flat" alt="macOS, Windows, Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/tanmay-starslab/halosight?style=flat" alt="License"></a>
 </p>
 
 <p align="center">
@@ -209,4 +212,4 @@ If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cf
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Simulation data and tables keep their own terms: [USEOFDATA.md](USEOFDATA.md).
