@@ -168,6 +168,16 @@ import type {
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
+import { gateControl } from '../lib/controlGate';
+import {
+  effectiveUvLsf,
+  rayLabels,
+  scaleHasDisk,
+  spectraControlRules,
+  spectraLsfLabel,
+  type SpectraFacts,
+  type UvLsfId,
+} from '../lib/mapSpectraRules';
 import { dispatchSpectraCast } from './explorerHudModel';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
 
@@ -529,6 +539,8 @@ export interface SpectraPaneOptions {
   onClearSalsaSightlines?: () => void;
   /** Defer initial `/api/ray` / hosted-catalog fetch until the Spectra pane becomes visible. */
   deferInitialCast?: boolean;
+  /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
+  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
 }
 
 interface GridLayout {
@@ -1154,6 +1166,8 @@ export class SpectraPane {
   private salsaClearBtn!: HTMLButtonElement;
   private externalSalsaPayload: TngSpectrumPayload | null = null;
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
+  private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
+  private onControlStatus?: SpectraPaneOptions['onControlStatus'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
@@ -1251,6 +1265,7 @@ export class SpectraPane {
     this.onIonFocusChange = opts?.onIonFocusChange;
     this.onOpenExplainer = opts?.onOpenExplainer;
     this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
+    this.onControlStatus = opts?.onControlStatus;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
@@ -1315,6 +1330,7 @@ export class SpectraPane {
         this.lastAppliedObsPresetId = obsState.presetId;
         this.applyObservatoryPresetToStore(obsState.preset);
       }
+      this.syncControls(store.get());
       this.syncInspector();
       this.syncDetectabilityIonRail();
       this.syncEmissionSbStrip(store.get());
@@ -1332,9 +1348,9 @@ export class SpectraPane {
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('lsfMode')) {
         const st = store.get();
+        this.syncControls(st);
         this.lastLsfKey = this.buildLsfKey(st);
-        const hasTabulatedUvLsf =
-          Boolean(st.spectraControls.uvLsf) && settings.lsfMode !== 'none';
+        const hasTabulatedUvLsf = Boolean(this.castUvLsf(st));
         if (this.lastSource === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(st);
           this.syncInspector();
@@ -1412,8 +1428,7 @@ export class SpectraPane {
       const nextLsfKey = this.buildLsfKey(state);
       const lsfChanged = nextLsfKey !== this.lastLsfKey;
       this.lastLsfKey = nextLsfKey;
-      const hasTabulatedUvLsf =
-        Boolean(state.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+      const hasTabulatedUvLsf = Boolean(this.castUvLsf(state));
       // Server spectra carry flux_true, so R and S/N changes skip the raycast only when Gaussian/bypass LSF is active.
       // When tabulated COS UV LSF is selected, re-cast on the server so tabulated LSF wings are preserved.
       const reconvolve = lsfChanged && this.lastSource === 'rust-local' && !hasTabulatedUvLsf;
@@ -2809,7 +2824,7 @@ export class SpectraPane {
   /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true (when Gaussian). */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr, c.uvLsf ?? '', settingsStore.get().lsfMode].join('|');
+    return [c.rUV, c.rEUV, c.rXray, c.snr, this.castUvLsf(st) ?? '', settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
@@ -3275,11 +3290,11 @@ export class SpectraPane {
                       <input type="range" class="studio-range" min="0" max="226" step="1" data-slider="impactB" />
                     </label>
                     <label class="slider-control">
-                      <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
+                      <span class="slider-header"><span data-slot="azimuth-label">Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
                       <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
                     </label>
                     <label class="slider-control">
-                      <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
+                      <span class="slider-header"><span data-slot="inclination-label">Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
                       <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
                     </label>
                   </div>
@@ -3971,11 +3986,43 @@ export class SpectraPane {
   }
 
   private applyObservatoryPresetToStore(preset: ObservatoryPreset): void {
+    // The tabulated COS LSFs belong to HST/COS only; another observatory's R replaces them.
+    const uvLsf = preset.id === 'hst-cos' ? store.get().spectraControls.uvLsf : undefined;
     if (preset.studioBand === 'X-ray') {
-      store.updateSpectraControls({ rXray: preset.R, snr: preset.snr });
+      store.updateSpectraControls({ rXray: preset.R, snr: preset.snr, uvLsf });
     } else {
-      store.updateSpectraControls({ rUV: preset.R, snr: preset.snr });
+      store.updateSpectraControls({ rUV: preset.R, snr: preset.snr, uvLsf });
     }
+  }
+
+  /** Last LSF label and frame reason sent to onControlStatus (for surfaces built after the first sync). */
+  getControlStatus(): { lsfLabel: string; frameReason: string | null } | null {
+    return this.lastControlStatus;
+  }
+
+  /** Facts the Spectra control rules depend on (lib/mapSpectraRules.ts). */
+  private spectraFacts(st: StudioState, hosted: boolean): SpectraFacts {
+    const obs = getObservatoryState();
+    const bandObservable: Partial<Record<'UV' | 'EUV' | 'X-ray', boolean>> = {};
+    for (const sp of this.spectra) {
+      const inBand = isInObservatoryBand(observedWavelengthA(sp.wavelengthA, obs.zObs), obs.preset);
+      bandObservable[sp.band] = Boolean(bandObservable[sp.band]) || inBand;
+    }
+    return {
+      presetName: obs.preset.shortName,
+      bandObservable,
+      lsfMode: settingsStore.get().lsfMode,
+      salsaFixed: this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null,
+      hosted,
+      zObs: getObservatoryState().zObs,
+      showNoise: st.spectraControls.showNoise,
+      uvLinesRestA: this.spectra.filter((sp) => sp.band === 'UV').map((sp) => sp.wavelengthA),
+    };
+  }
+
+  /** The tabulated UV LSF a live cast applies (hosted spectra never read it). */
+  private castUvLsf(st: StudioState): UvLsfId | undefined {
+    return effectiveUvLsf(st.spectraControls.uvLsf, getObservatoryState().presetId, this.spectraFacts(st, false));
   }
 
   private syncObservatoryUi(obsState: ObservatoryState): void {
@@ -5166,7 +5213,10 @@ export class SpectraPane {
     });
     this.uvLsfSelect.addEventListener('change', () => {
       const v = this.uvLsfSelect.value;
-      store.updateSpectraControls({ uvLsf: v === 'cos_g130m_lp4' || v === 'cos_g160m_lp4' ? v : undefined });
+      const uvLsf = v === 'cos_g130m_lp4' || v === 'cos_g160m_lp4' ? v : undefined;
+      store.updateSpectraControls({ uvLsf });
+      // A COS kernel implies the HST/COS observatory (its window and R); the preset keeps the chosen kernel.
+      if (uvLsf && getObservatoryState().presetId !== 'hst-cos') setObservatoryPreset('hst-cos');
     });
     this.rEuvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rEUV: logSliderToR(Number(this.rEuvInput.value)) });
@@ -6481,7 +6531,35 @@ export class SpectraPane {
     const physB = Math.max(0, Math.min(bounds.maxImpact, r.impactB * bounds.halfBox));
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
-    this.uvLsfSelect.value = c.uvLsf ?? '';
+    const facts = this.spectraFacts(state, this.activeHosted !== null);
+    const rules = spectraControlRules(facts);
+    const shownUvLsf = this.activeHosted
+      ? undefined
+      : effectiveUvLsf(c.uvLsf, getObservatoryState().presetId, facts);
+    this.uvLsfSelect.value = shownUvLsf ?? '';
+    const optionReasons: string[] = [];
+    this.uvLsfSelect.querySelectorAll<HTMLOptionElement>('option[value]').forEach((opt) => {
+      if (!opt.value) return;
+      const reason = rules[`uvLsf:${opt.value}`] ?? null;
+      gateControl(opt, reason);
+      if (reason && !rules.uvLsf) optionReasons.push(`${opt.textContent}: ${reason}`);
+    });
+    // Disabled options never show a tooltip, so the select title carries their reasons (bodies are opt-in).
+    gateControl(this.uvLsfSelect, rules.uvLsf);
+    if (!rules.uvLsf) {
+      this.uvLsfSelect.setAttribute('data-tip-title', optionReasons.length > 0 ? optionReasons.join('. ') : 'UV Line Spread Function');
+    }
+    gateControl(this.rUvInput, rules.rUV);
+    gateControl(this.rEuvInput, rules.rEUV);
+    gateControl(this.rXrayInput, rules.rXray);
+    gateControl(this.snrInput, rules.snr);
+    gateControl(this.obsPresetSelect, rules.preset);
+    gateControl(this.spectraObsPresetSelect, rules.preset);
+    const labels = rayLabels(state.activeObject.scale);
+    const azLabel = this.el.querySelector('[data-slot="azimuth-label"]');
+    if (azLabel) azLabel.textContent = labels.azimuth;
+    const incLabel = this.el.querySelector('[data-slot="inclination-label"]');
+    if (incLabel) incLabel.textContent = labels.inclination;
     // The COS LSF only reaches FUV lines; R (UV) still sets NUV lines and the fits, so it stays visible.
     const lsfRow = this.uvLsfSelect.closest<HTMLElement>('.obs-popover-row');
     if (lsfRow) lsfRow.style.display = c.bandFilter === 'EUV' || c.bandFilter === 'X-ray' ? 'none' : '';
@@ -6506,7 +6584,7 @@ export class SpectraPane {
     this.incInput.value = String(Math.round(r.inclinationDeg));
 
     if (this.impactLabelEl) {
-      this.impactLabelEl.textContent = `Impact b (${bounds.unit})`;
+      this.impactLabelEl.textContent = `${labels.impact} (${bounds.unit})`;
     }
 
     const setVal = (key: string, txt: string) => {
@@ -6524,17 +6602,36 @@ export class SpectraPane {
     setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
     setVal('inclination', `${Math.round(r.inclinationDeg)}°`);
 
+    const salsa = facts.salsaFixed && this.externalSalsaPayload
+      ? { instrument: this.externalSalsaPayload.instrument }
+      : null;
+    const lsfLabel = spectraLsfLabel({
+      lsfMode: facts.lsfMode,
+      uvLsf: shownUvLsf,
+      bandFilter: c.bandFilter,
+      rActive: c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV,
+      salsa,
+    });
     if (this.telemetryPillEl) {
-      const rActive =
-        c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
-      const cosLsf = c.uvLsf && (c.bandFilter === 'ALL' || c.bandFilter === 'UV');
-      const rText = cosLsf ? (c.uvLsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R ${formatCompactR(rActive)}`;
-      this.telemetryPillEl.innerHTML = `<span>${rText}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+      this.telemetryPillEl.innerHTML = `<span>${escapeHtml(lsfLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+    }
+    const status = { lsfLabel, frameReason: rules.frame };
+    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason) {
+      this.lastControlStatus = status;
+      this.onControlStatus?.(status);
     }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
+      // Keep the active filter clickable so the user can always see what it selects.
+      gateControl(btn, btn.dataset.band === c.bandFilter ? null : (rules[`band:${btn.dataset.band}`] ?? null));
     });
+    const frameText = this.el.querySelector('[data-slot="intuition-lead"]');
+    if (frameText) {
+      frameText.textContent = scaleHasDisk(state.activeObject.scale)
+        ? 'Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.'
+        : 'Dips in normalized flux trace intervening gas absorbing background quasar light.';
+    }
 
     this.syncProvenance(state);
 
@@ -6826,7 +6923,7 @@ export class SpectraPane {
         engineMode: st.engineMode,
         object: st.activeObject,
         ray: st.ray,
-        controls: st.spectraControls,
+        controls: { ...st.spectraControls, uvLsf: this.castUvLsf(st) },
         sightlineId: selectedSid,
         customRay: store.isCustomRayActive(),
         matchRayGeometry: store.shouldMatchNearestSightline(),
@@ -6854,8 +6951,7 @@ export class SpectraPane {
       // R or S/N moved while this cast was in flight: catch up without dropping the result.
       const curSt = store.get();
       if (this.buildLsfKey(curSt) !== sentLsfKey) {
-        const hasTabulatedUvLsf =
-          Boolean(curSt.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+        const hasTabulatedUvLsf = Boolean(this.castUvLsf(curSt));
         if (res.source === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(curSt);
         } else {
@@ -7673,6 +7769,24 @@ export class SpectraPane {
       const obsState = getObservatoryState();
       const lamObs = observedWavelengthA(spec.wavelengthA, obsState.zObs);
       const outOfBand = !isInObservatoryBand(lamObs, obsState.preset);
+      if (outOfBand) {
+        // Not observable with this instrument at z_obs: dim the profile and say why.
+        ctx.save();
+        ctx.globalAlpha = 0.6;
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fillRect(plotX, plotY, plotW, plotH);
+        ctx.globalAlpha = 1;
+        ctx.font = `500 11px ${UI_FONT}`;
+        ctx.textAlign = 'center';
+        const oobText = `outside ${obsState.preset.shortName} at z = ${obsState.zObs.toFixed(2)}`;
+        const oobW = Math.min(plotW - 8, ctx.measureText(oobText).width) + 8;
+        // Opaque chip so the label never runs into a trough drawn underneath.
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fillRect(plotX + (plotW - oobW) / 2, plotY + plotH - 19, oobW, 16);
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(oobText, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
+        ctx.restore();
+      }
       let isSaturated = false;
       const checkFlux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
       for (let fi = 0; fi < checkFlux.length; fi++) {

@@ -364,6 +364,7 @@ export interface Live2DSyncSnapshot {
   field: Map2DFieldId;
   loadedFitsPath: string | null;
   dataSource: Map2DDataSource;
+  unsyncedStoreField: FieldId | null;
 }
 
 /**
@@ -376,9 +377,12 @@ export class Live2DSyncController {
   private field: Map2DFieldId;
   private loadedFitsPath: string | null = null;
   private dataSource: Map2DDataSource = 'procedural-fallback';
+  /** 3D field with no 2D map while synced: the 2D field is kept and the sync pill says so. */
+  private unsyncedStoreField: FieldId | null = null;
 
   constructor(initialField: FieldId = 'OVI', initialAxis: Map2DAxisId = 'xy') {
-    this.field = mapStoreFieldTo2DField(initialField);
+    this.field = mapStoreFieldTo2DField(initialField) ?? 'OVI';
+    this.unsyncedStoreField = mapStoreFieldTo2DField(initialField) ? null : initialField;
     this.axis = initialAxis;
   }
 
@@ -389,6 +393,7 @@ export class Live2DSyncController {
       field: this.field,
       loadedFitsPath: this.loadedFitsPath,
       dataSource: this.dataSource,
+      unsyncedStoreField: this.unsyncedStoreField,
     };
   }
 
@@ -444,9 +449,7 @@ export class Live2DSyncController {
     if (this.loadedFitsPath !== null) {
       this.loadedFitsPath = null;
       this.syncWith3D = true;
-      if (currentStoreField) {
-        this.field = mapStoreFieldTo2DField(currentStoreField);
-      }
+      if (currentStoreField) this.adoptStoreField(currentStoreField);
       return {
         syncWith3D: true,
         returnedFromFits: true,
@@ -455,9 +458,7 @@ export class Live2DSyncController {
     }
 
     this.syncWith3D = !this.syncWith3D;
-    if (this.syncWith3D && currentStoreField) {
-      this.field = mapStoreFieldTo2DField(currentStoreField);
-    }
+    if (this.syncWith3D && currentStoreField) this.adoptStoreField(currentStoreField);
     return {
       syncWith3D: this.syncWith3D,
       returnedFromFits: false,
@@ -469,11 +470,17 @@ export class Live2DSyncController {
     if (!this.isLiveSynced()) {
       return { changed: false, shouldFetch: false };
     }
-    const mapped = mapStoreFieldTo2DField(nextStoreField);
-    if (mapped === this.field) {
+    const prev = this.field;
+    this.adoptStoreField(nextStoreField);
+    if (this.field === prev) {
       return { changed: false, shouldFetch: false };
     }
-    this.field = mapped;
     return { changed: true, shouldFetch: true };
+  }
+
+  private adoptStoreField(storeField: FieldId): void {
+    const mapped = mapStoreFieldTo2DField(storeField);
+    this.unsyncedStoreField = mapped ? null : storeField;
+    if (mapped) this.field = mapped;
   }
 }
