@@ -199,3 +199,36 @@ fn stored_per_cell_x_h_sets_the_number_ratio() {
     }
     assert_eq!(a[IonId::HI.index()], b[IonId::HI.index()]);
 }
+
+#[test]
+fn fits_ion_export_uses_tracked_element_fractions() {
+    // The FITS ion map must carry the same abundances as the in-app map and ray (#1448).
+    use cgs_core::fits_export::{project_snapshot_2d_fits_field, Fits2DField, FitsProjectionAxis};
+    let base = snapshot();
+    let tracked = with_fractions(base.clone(), 2.0, 0.5);
+    let (c, z) = (base.effective_center_kpc(), base.meta.redshift);
+    let map = |s: &GasSnapshot, ion: IonId| -> f64 {
+        project_snapshot_2d_fits_field(
+            s,
+            Fits2DField::Ion(ion),
+            FitsProjectionAxis::Z,
+            32,
+            32,
+            150.0,
+            c,
+            z,
+        )
+        .iter()
+        .map(|&v| v as f64)
+        .sum()
+    };
+    for (ion, k) in [
+        (IonId::CIV, 2.0),
+        (IonId::OVI, 0.5),
+        (IonId::MgII, 1.0),
+        (IonId::HI, 1.0),
+    ] {
+        let (a, b) = (map(&base, ion), map(&tracked, ion));
+        assert!(a > 0.0 && rel(b, k * a) < 1e-4, "{ion:?}: {b} vs {k} x {a}");
+    }
+}

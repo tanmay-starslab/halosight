@@ -129,8 +129,11 @@ The first run failed the centroid limit on five lines, and the RMS limit on one.
   fractions (`GasSnapshot::element_abundances`), but the ray caster (`raycast.rs`,
   `all_16_ion_densities`) never used them for ion densities. CGS1 also did not keep the per-cell
   X_H that n_H was built with. Both are fixed: the importer writes an X_H block
-  (`CGS1_FLAG_H_MASS_FRACTION`), and every ray, survey, map and volume path rescales the table's
-  solar-scaled metals to the cell's own n_X / n_H.
+  (`CGS1_FLAG_H_MASS_FRACTION`). Rays, compound rays, surveys, 2D maps, 3D volumes and the 2D FITS
+  ion export rescale the table's solar-scaled metals to the cell's own n_X / n_H. Still solar x Z:
+  selection ion thresholds and parcels (`selection.rs`), `multisim_compare.rs`, the Trident export
+  (`io/trident.rs`), the outflows down-the-barrel profiles (`outflows.rs`) and
+  `volume::evaluate_cell_field` (no snapshot).
 
 ## Not covered
 
