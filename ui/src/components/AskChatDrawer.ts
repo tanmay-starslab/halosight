@@ -714,6 +714,40 @@ function appendInlineFormatted(target: HTMLElement, text: string): void {
   target.innerHTML = formatInlineLatexHtml(text);
 }
 
+const isPipeRow = (s: string): boolean => /^\|.*\|$/.test(s);
+const isTableSeparator = (s: string): boolean => /^\|(\s*:?-+:?\s*\|)+$/.test(s);
+
+function splitTableCells(row: string): string[] {
+  return row
+    .slice(1, -1)
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
+function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'ask-msg-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'ask-msg-table';
+  const addRow = (parent: HTMLElement, cells: string[], tag: 'th' | 'td') => {
+    const tr = document.createElement('tr');
+    for (const cell of cells) {
+      const el = document.createElement(tag);
+      appendInlineFormatted(el, cell);
+      tr.appendChild(el);
+    }
+    parent.appendChild(tr);
+  };
+  const thead = document.createElement('thead');
+  addRow(thead, header, 'th');
+  const tbody = document.createElement('tbody');
+  for (const r of rows) addRow(tbody, r, 'td');
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
+}
+
 export function appendMarkdownParagraph(container: HTMLElement, block: string): void {
   const rawLines = block.replace(/\r\n?/g, '\n').split('\n');
   if (rawLines.every((l) => l.trim() === '')) return;
@@ -758,7 +792,8 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
     fenceLines = [];
   };
 
-  for (const rawLine of rawLines) {
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
     const trimmed = rawLine.trim();
     if (!inFence) {
       const openFenceMatch = trimmed.match(/^```([^`]*)$/);
@@ -787,8 +822,34 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
       continue;
     }
 
+    // A pipe row is a table only when a |---| separator follows, so prose like |b| < 30 stays text.
+    if (isPipeRow(trimmed) && isTableSeparator(rawLines[i + 1]?.trim() ?? '')) {
+      flushPara();
+      flushList();
+      const rows: string[][] = [];
+      for (i += 2; i < rawLines.length && isPipeRow(rawLines[i].trim()); i++) {
+        rows.push(splitTableCells(rawLines[i].trim()));
+      }
+      i -= 1;
+      container.appendChild(buildMarkdownTable(splitTableCells(trimmed), rows));
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+?)(?:\s+#+)?$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      const p = document.createElement('p');
+      p.className = 'ask-msg-p ask-msg-h';
+      const strong = document.createElement('strong');
+      appendInlineFormatted(strong, headingMatch[1]);
+      p.appendChild(strong);
+      container.appendChild(p);
+      continue;
+    }
+
     const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    const olMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
     if (ulMatch) {
       flushPara();
       if (curListKind !== 'ul') {
@@ -807,9 +868,11 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
         curList = document.createElement('ol');
         curList.className = 'ask-msg-list';
         curListKind = 'ol';
+        const start = Number.parseInt(olMatch[1], 10);
+        if (start !== 1) (curList as HTMLOListElement).start = start;
       }
       const li = document.createElement('li');
-      appendInlineFormatted(li, olMatch[1]);
+      appendInlineFormatted(li, olMatch[2]);
       curList!.appendChild(li);
     } else {
       flushList();
@@ -1366,6 +1429,39 @@ function ensureAskDrawerStyles(): void {
 
     .ask-msg-list li {
       line-height: 1.48;
+    }
+
+    .ask-msg-table-wrap {
+      max-width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+    }
+
+    .ask-msg-table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-table th,
+    .ask-msg-table td {
+      padding: 4px 8px;
+      text-align: left;
+      white-space: nowrap;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .ask-msg-table th {
+      font-weight: 600;
+      background: color-mix(in srgb, var(--bg-surface-2) 60%, transparent);
+    }
+
+    .ask-msg-table tbody tr:last-child td {
+      border-bottom: 0;
     }
 
     .ask-msg-points {
@@ -2787,6 +2883,12 @@ export class AskChatDrawer {
 
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        // Escape that cancels an IME composition belongs to the input method, not the drawer.
+        // stopPropagation keeps the global Escape handler (modalManager) from closing the drawer instead.
+        if (e.isComposing || e.keyCode === 229) {
+          e.stopPropagation();
+          return;
+        }
         consumeEscapeEvent(e);
         this.close();
         return;
@@ -3161,17 +3263,16 @@ export class AskChatDrawer {
     copyBtn.append(createSvgIcon('copy', 12), copyLabel);
     copyBtn.addEventListener('click', () => {
       const plain = this.formatReplyPlainText(reply);
-      const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-      if (nav?.clipboard?.writeText) {
-        void nav.clipboard.writeText(plain).catch(() => {});
-      }
       uisfx.play('click');
-      copyBtn.classList.add('is-copied');
-      copyLabel.textContent = 'Copied';
-      window.setTimeout(() => {
-        copyBtn.classList.remove('is-copied');
-        copyLabel.textContent = 'Copy';
-      }, 1500);
+      // Clipboard API is missing on plain-http LAN origins; report what really happened.
+      void copyTextToClipboard(plain).then((ok) => {
+        copyBtn.classList.toggle('is-copied', ok);
+        copyLabel.textContent = ok ? 'Copied' : 'Copy failed';
+        window.setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          copyLabel.textContent = 'Copy';
+        }, 1500);
+      });
     });
     tools.appendChild(copyBtn);
 
@@ -3277,7 +3378,7 @@ export class AskChatDrawer {
   private async postChatTurn(
     messages: RemoteMessage[],
     turnSignal: AbortSignal,
-  ): Promise<{ res: Response; timedOut: boolean }> {
+  ): Promise<{ res: Response; payload: unknown }> {
     const controller = new AbortController();
     let timedOut = false;
     const onTurnAbort = () => controller.abort();
@@ -3297,7 +3398,16 @@ export class AskChatDrawer {
         body: JSON.stringify({ messages }),
         signal: controller.signal,
       });
-      return { res, timedOut };
+      // Read the body while the timer and turn abort are still armed; a stalled body must not hang the turn.
+      const payload = await new Promise<unknown>((resolve) => {
+        if (controller.signal.aborted) return resolve(null);
+        controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+        res.json().then(resolve, () => resolve(null));
+      });
+      if (timedOut && !turnSignal.aborted) {
+        throw Object.assign(new Error('Request timed out'), { isTimeout: true });
+      }
+      return { res, payload };
     } catch (err) {
       if (timedOut && !turnSignal.aborted) {
         throw Object.assign(new Error('Request timed out'), { isTimeout: true });
@@ -3333,7 +3443,7 @@ export class AskChatDrawer {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         if (turnSignal.aborted) return { kind: 'aborted' };
         working.splice(0, working.length, ...fitRemoteMessages(working));
-        const { res } = await this.postChatTurn(working, turnSignal);
+        const { res, payload: body } = await this.postChatTurn(working, turnSignal);
         if (turnSignal.aborted) return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
           const retryHeader = res.headers.get('retry-after');
@@ -3344,7 +3454,7 @@ export class AskChatDrawer {
               : res.status === 429
                 ? 30
                 : 5;
-          const errJson = (await res.json().catch(() => null)) as { detail?: string } | null;
+          const errJson = body as { detail?: string } | null;
           return {
             kind: 'rate_limited',
             status: res.status,
@@ -3353,7 +3463,7 @@ export class AskChatDrawer {
           };
         }
         if (!res.ok) {
-          const errJson = (await res.json().catch(() => null)) as {
+          const errJson = body as {
             detail?: string;
             error?: string;
           } | null;
@@ -3380,7 +3490,7 @@ export class AskChatDrawer {
           };
         }
 
-        const payload = (await res.json().catch(() => null)) as {
+        const payload = body as {
           content?: Array<Record<string, unknown>>;
           stop_reason?: string | null;
           answer?: string;
