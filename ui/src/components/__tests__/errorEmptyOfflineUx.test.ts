@@ -226,7 +226,8 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       diagnostics: { num_gas_cells: 1000, elapsed_ms: 5 },
     };
     modal.reportSource = modal.activeSource;
-    modal.currentMapping = {};
+    // Load is only enabled when every required field (x, y, z, density, temperature) is mapped.
+    modal.currentMapping = { x: 'x', y: 'y', z: 'z', density: 'rho', temperature: 'u' };
     modal.currentUnits = { preset: 'swift' };
     modal.busy = false;
     modal.loadingSnapshot = false;

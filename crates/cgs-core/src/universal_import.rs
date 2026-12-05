@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -57,6 +57,8 @@ pub enum UniversalImportError {
     UnknownDemo(String),
     #[error("empty dataset: no gas particles or cells parsed")]
     EmptyDataset,
+    #[error("import cancelled: the client closed the request before the snapshot was installed")]
+    Cancelled,
 }
 
 /// Supported astrophysical simulation & catalog dataset formats.
@@ -860,6 +862,8 @@ pub struct ParsedRawDataset {
     pub num_star_particles: usize,
     pub stars: Option<StarParticles>,
     pub inferred_units: UnitConversionSpec,
+    /// Native snapshot readers already return physical units; unit overrides are ignored.
+    pub units_locked: bool,
     pub notes: Vec<String>,
 }
 
@@ -872,6 +876,9 @@ pub struct ImportInspectionReport {
     pub discovered_columns: Vec<DiscoveredColumn>,
     pub suggested_mapping: SchemaMapping,
     pub suggested_units: UnitConversionSpec,
+    /// True for native snapshots (`.hdf5`, `.h5`, `.npz`, `.cgs-snap`): units are fixed to identity.
+    #[serde(default)]
+    pub units_locked: bool,
     pub diagnostics: ImportDiagnostics,
     pub preview_rows: Vec<BTreeMap<String, f64>>,
     pub notes: Vec<String>,
@@ -1902,6 +1909,7 @@ pub fn parse_tipsy_binary(
         num_star_particles: nstar,
         stars,
         inferred_units: UnitConversionSpec::from_preset(UnitPreset::Tipsy),
+        units_locked: false,
         notes: vec![format!(
             "Auto-detected {bo} Tipsy binary (time = {:.4}, nsph = {nsph}, ndark = {ndark}, nstar = {nstar}).",
             hdr.time
@@ -2072,7 +2080,7 @@ pub fn parse_ramses_dataset(
         parse_raw_delimited_columns(table_part, None)?
     } else {
         return Err(UniversalImportError::InvalidFormat(
-            "RAMSES info header found without hydro cell table (append # HYDRO_TABLE or place hydro_*.csv/bin alongside info_XXXXX.txt)".into(),
+            "RAMSES info header found without hydro cell table (append # HYDRO_TABLE, or place hydro_cells.csv, hydro_cells.txt, hydro.csv or hydro.txt next to info_XXXXX.txt)".into(),
         ));
     };
 
@@ -2182,6 +2190,7 @@ pub fn parse_ramses_dataset(
         num_star_particles: 0,
         stars: None,
         inferred_units: units,
+        units_locked: false,
         notes: vec![format!(
             "Parsed RAMSES info header (box = {:.2} kpc, z = {:.3}, unit_v = {:.2} km/s).",
             box_kpc,
@@ -2364,6 +2373,7 @@ pub fn parse_enzo_dataset(
         num_star_particles: 0,
         stars: None,
         inferred_units: units,
+        units_locked: false,
         notes: vec![format!(
             "Flattened Enzo AMR hierarchy (box = {:.1} kpc, z = {:.3}).",
             box_kpc, redshift
@@ -2539,6 +2549,7 @@ pub fn parse_astropy_ecsv(
         num_star_particles: 0,
         stars: None,
         inferred_units: units,
+        units_locked: false,
         notes: vec![format!(
             "Parsed Astropy ECSV header (delimiter {:?}, z = {:.3}).",
             delimiter, redshift
@@ -2832,6 +2843,7 @@ pub fn parse_gadget_swift_json(
             .unwrap_or(0) as usize,
         stars: None,
         inferred_units: units,
+        units_locked: false,
         notes,
     })
 }
@@ -2872,6 +2884,7 @@ pub fn parse_delimited_table(
         num_star_particles: 0,
         stars: None,
         inferred_units: units,
+        units_locked: false,
         notes: vec![format!(
             "Parsed delimited table with delimiter {:?}.",
             delim
@@ -3402,11 +3415,16 @@ pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &S
 /// default column while `units_override.thermal_unit` still holds the stale default from
 /// `raw.inferred_units` (as happens when the importer modal remaps `Temperatures` ->
 /// `InternalEnergies` while sending its cached `units_override`).
+/// When `raw.units_locked` (native snapshot readers), the override is ignored: the columns are
+/// already physical, so any further conversion would apply the units a second time.
 pub fn resolve_units_for_mapping(
     raw: &ParsedRawDataset,
     mapping: &SchemaMapping,
     units_override: Option<&UnitConversionSpec>,
 ) -> UnitConversionSpec {
+    if raw.units_locked {
+        return raw.inferred_units.clone();
+    }
     match units_override {
         None => {
             let mut u = raw.inferred_units.clone();
@@ -3427,6 +3445,44 @@ pub fn resolve_units_for_mapping(
             u
         }
     }
+}
+
+/// Warning text when a units override was sent for a units-locked (native) source and differs
+/// from the identity spec, so the client knows its unit choices were not applied.
+pub fn ignored_units_override_warning(
+    raw: &ParsedRawDataset,
+    units_override: Option<&UnitConversionSpec>,
+) -> Option<String> {
+    (raw.units_locked && units_override.is_some_and(|ov| *ov != raw.inferred_units)).then(|| {
+        "Native snapshot is already in physical units; the unit settings were ignored.".to_string()
+    })
+}
+
+/// Loading needs real density and temperature (or internal energy) columns. The placeholder
+/// values `convert_to_gas_snapshot` uses for unmapped fields are for the preview only.
+pub fn check_required_mapping_for_load(
+    raw: &ParsedRawDataset,
+    mapping: &SchemaMapping,
+) -> Result<(), UniversalImportError> {
+    for (label, col) in [
+        ("density", &mapping.density),
+        ("temperature or internal energy", &mapping.temperature),
+    ] {
+        match col.as_deref() {
+            Some(name) if raw.columns.contains_key(name) => {}
+            Some(name) => {
+                return Err(UniversalImportError::MissingMapping(format!(
+                    "{label} column '{name}' is not in this dataset"
+                )))
+            }
+            None => {
+                return Err(UniversalImportError::MissingMapping(format!(
+                    "{label} (map a column before loading)"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
@@ -3779,10 +3835,16 @@ pub fn convert_to_gas_snapshot(
         warnings.push("Velocity columns not mapped; defaulting (vx, vy, vz) = 0 km/s.".into());
     }
     if col_dens.is_none() {
-        warnings.push("Density column not mapped; defaulting n_H = 1e-3 cm^-3.".into());
+        warnings.push(
+            "Density not mapped: preview uses a placeholder n_H = 1e-3 cm^-3. Map a column to load."
+                .into(),
+        );
     }
     if col_temp.is_none() {
-        warnings.push("Temperature / internal energy not mapped; defaulting T = 1e5 K.".into());
+        warnings.push(
+            "Temperature / internal energy not mapped: preview uses a placeholder T = 1e5 K. Map a column to load."
+                .into(),
+        );
     }
     if col_mass.is_none() {
         warnings.push("Mass column not mapped; estimating cell mass from density and smoothing length.".into());
@@ -3816,12 +3878,26 @@ pub fn convert_to_gas_snapshot(
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut sum_pos = [0.0_f64; 3];
-    let mut clamped_non_pos = 0usize;
+    let mut dropped_coords = 0usize;
+    let mut nh_invalid = 0usize;
+    let mut nh_clamped = 0usize;
+    let mut t_invalid = 0usize;
+    let mut t_clamped = 0usize;
+    let mut z_invalid = 0usize;
+    let mut z_clamped = 0usize;
+    let scaled_f32 = |v: f64| -> Option<f32> {
+        let f = (v * hoisted.length_scale) as f32;
+        f.is_finite().then_some(f)
+    };
 
     for i in 0..n {
-        let px_f32 = finite_f32_or(col_x[i] * hoisted.length_scale, 0.0);
-        let py_f32 = finite_f32_or(col_y[i] * hoisted.length_scale, 0.0);
-        let pz_f32 = finite_f32_or(col_z[i] * hoisted.length_scale, 0.0);
+        // Cells without a finite position (NaN, inf, or beyond f32 range) are dropped, not moved to 0.
+        let (Some(px_f32), Some(py_f32), Some(pz_f32)) =
+            (scaled_f32(col_x[i]), scaled_f32(col_y[i]), scaled_f32(col_z[i]))
+        else {
+            dropped_coords += 1;
+            continue;
+        };
         let px = px_f32 as f64;
         let py = py_f32 as f64;
         let pz = pz_f32 as f64;
@@ -3859,9 +3935,11 @@ pub fn convert_to_gas_snapshot(
             .map(|v| v * hoisted.density_scale)
             .unwrap_or(1.0e-3);
         let nh = if nh_raw.is_finite() && nh_raw > 0.0 {
-            nh_raw.clamp(1.0e-11, 1.0e6)
+            let c = nh_raw.clamp(1.0e-11, 1.0e6);
+            nh_clamped += usize::from(c != nh_raw);
+            c
         } else {
-            clamped_non_pos += 1;
+            nh_invalid += 1;
             1.0e-6
         };
         nh_cm3.push(nh as f32);
@@ -3872,9 +3950,11 @@ pub fn convert_to_gas_snapshot(
             .map(|v| hoisted.thermal_to_temp_k(v, xe_i))
             .unwrap_or(1.0e5);
         let t = if t_raw.is_finite() && t_raw > 0.0 {
-            t_raw.clamp(10.0, 1.0e9)
+            let c = t_raw.clamp(10.0, 1.0e9);
+            t_clamped += usize::from(c != t_raw);
+            c
         } else {
-            clamped_non_pos += 1;
+            t_invalid += 1;
             1.0e4
         };
         temp_k.push(t as f32);
@@ -3884,8 +3964,11 @@ pub fn convert_to_gas_snapshot(
             .map(|v| hoisted.metallicity_to_zsun(v))
             .unwrap_or(0.3);
         let z_sol = if z_raw.is_finite() && z_raw >= 0.0 {
-            z_raw.clamp(1.0e-5, 20.0)
+            let c = z_raw.clamp(1.0e-5, 20.0);
+            z_clamped += usize::from(c != z_raw);
+            c
         } else {
+            z_invalid += 1;
             0.3
         };
         metallicity_zsun.push(z_sol as f32);
@@ -3957,10 +4040,25 @@ pub fn convert_to_gas_snapshot(
         }
     }
 
-    if clamped_non_pos > 0 {
-        warnings.push(format!(
-            "Clamped {clamped_non_pos} non-positive or non-finite density/temperature entries."
-        ));
+    // Dropped gas cells and every n_H, T and Z clamp or replacement are reported. Not yet counted:
+    // non-finite velocities and B (set to 0), non-positive mass/hsml (estimated), star positions.
+    let n_total = n;
+    let n = x_kpc.len();
+    if n == 0 {
+        return Err(UniversalImportError::EmptyDataset);
+    }
+    for (count, what) in [
+        (dropped_coords, "cells with non-finite or out-of-range coordinates were dropped"),
+        (nh_invalid, "non-positive or non-finite n_H values were replaced by 1e-6 cm^-3"),
+        (nh_clamped, "n_H values were clamped to [1e-11, 1e6] cm^-3"),
+        (t_invalid, "non-positive or non-finite temperatures were replaced by 1e4 K"),
+        (t_clamped, "temperatures were clamped to [10, 1e9] K"),
+        (z_invalid, "negative or non-finite metallicities were replaced by 0.3 Z_sun"),
+        (z_clamped, "metallicities were clamped to [1e-5, 20] Z_sun"),
+    ] {
+        if count > 0 {
+            warnings.push(format!("{count} of {n_total} {what}."));
+        }
     }
 
     // Center coordinates around centroid if bounding box is strictly positive (e.g., [0, L] boxes)
@@ -4218,6 +4316,7 @@ pub fn parse_dataset_bytes(
                 num_star_particles: 0,
                 stars: None,
                 inferred_units,
+                units_locked: false,
                 notes,
             })
         }
@@ -4264,6 +4363,33 @@ pub fn parse_dataset_bytes(
 /// Parse a dataset from a local filesystem path (supports Tipsy, RAMSES `info_*.txt` + sibling hydro table,
 /// Enzo, ECSV, CSV/TSV/IPAC, structured Gadget/SWIFT JSON, and native `.cgs-snap` / `.npz` / `.hdf5`).
 pub fn parse_dataset_path(path: &Path) -> Result<ParsedRawDataset, UniversalImportError> {
+    parse_dataset_path_with_sibling_check(path, &default_sibling_check)
+}
+
+/// Size ceiling for a RAMSES sibling hydro table read by [`parse_dataset_path`].
+pub const MAX_SIBLING_TABLE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default check for sibling files: canonical path, regular file, at most
+/// [`MAX_SIBLING_TABLE_BYTES`]. Servers pass their own check that also confines it to data roots.
+fn default_sibling_check(p: &Path) -> Result<PathBuf, UniversalImportError> {
+    let canonical = fs::canonicalize(p)?;
+    let meta = fs::metadata(&canonical)?;
+    if !meta.is_file() || meta.len() > MAX_SIBLING_TABLE_BYTES {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "RAMSES hydro table '{}' must be a regular file of at most {MAX_SIBLING_TABLE_BYTES} bytes",
+            p.file_name().and_then(|s| s.to_str()).unwrap_or("?")
+        )));
+    }
+    Ok(canonical)
+}
+
+/// [`parse_dataset_path`] with a caller-supplied check for sibling files (the RAMSES
+/// `hydro_cells.csv` next to `info_XXXXX.txt`). The check returns the path to read; a sibling
+/// that exists but fails the check is an error, never silently skipped.
+pub fn parse_dataset_path_with_sibling_check(
+    path: &Path,
+    sibling_check: &dyn Fn(&Path) -> Result<PathBuf, UniversalImportError>,
+) -> Result<ParsedRawDataset, UniversalImportError> {
     if !path.exists() {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Path does not exist: {}",
@@ -4291,10 +4417,12 @@ pub fn parse_dataset_path(path: &Path) -> Result<ParsedRawDataset, UniversalImpo
         let det = detect_dataset_format(filename, &bytes);
         if det.format == DatasetFormat::RamsesAmr && !text.contains("# HYDRO_TABLE") {
             if let Some(parent) = path.parent() {
-                for cand in ["hydro_cells.csv", "hydro_cells.txt", "hydro.csv", "hydro.txt"] {
+                for cand in RAMSES_SIBLING_TABLES {
                     let p = parent.join(cand);
-                    if p.is_file() {
-                        let hydro_txt = fs::read_to_string(&p)?;
+                    // symlink_metadata: a symlinked sibling must reach the check, not be followed here.
+                    if p.symlink_metadata().is_ok() {
+                        let checked = sibling_check(&p)?;
+                        let hydro_txt = fs::read_to_string(&checked)?;
                         let combined = format!("{text}\n# HYDRO_TABLE\n{hydro_txt}");
                         return parse_ramses_dataset(&combined, filename.unwrap_or("RAMSES Snapshot"));
                     }
@@ -4305,6 +4433,9 @@ pub fn parse_dataset_path(path: &Path) -> Result<ParsedRawDataset, UniversalImpo
 
     parse_dataset_bytes(&bytes, filename)
 }
+
+/// Sibling hydro tables searched next to a RAMSES `info_XXXXX.txt`, in order.
+const RAMSES_SIBLING_TABLES: [&str; 4] = ["hydro_cells.csv", "hydro_cells.txt", "hydro.csv", "hydro.txt"];
 
 fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset {
     let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -4375,6 +4506,7 @@ fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset 
         num_star_particles: snap.stars.as_ref().map_or(0, StarParticles::len),
         stars: snap.stars,
         inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
+        units_locked: true,
         notes: vec!["Loaded via native pure-Rust snapshot reader.".into()],
     }
 }
@@ -4420,7 +4552,10 @@ pub fn inspect_parsed_dataset(
         preview_rows.push(row_map);
     }
 
-    let (_snap, diagnostics) = convert_to_gas_snapshot(raw, &mapping, &units, None)?;
+    let (_snap, mut diagnostics) = convert_to_gas_snapshot(raw, &mapping, &units, None)?;
+    diagnostics
+        .warnings
+        .extend(ignored_units_override_warning(raw, units_override));
 
     Ok(ImportInspectionReport {
         detection: raw.detection.clone(),
@@ -4429,6 +4564,7 @@ pub fn inspect_parsed_dataset(
         discovered_columns,
         suggested_mapping: mapping,
         suggested_units: units,
+        units_locked: raw.units_locked,
         diagnostics,
         preview_rows,
         notes: raw.notes.clone(),
@@ -5980,6 +6116,7 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             num_star_particles: 0,
             stars: None,
             inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
+            units_locked: false,
             notes: vec![],
         };
 
@@ -6147,5 +6284,134 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         let enzo_txt = build_enzo_filament_fixture_text(32, 2026);
         let parsed_enzo = parse_enzo_dataset(&enzo_txt, "w102b_enzo").expect("Enzo fixture must parse");
         assert_eq!(parsed_enzo.columns.values().next().unwrap().len(), 32);
+    }
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cgs-uimp-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_native_snapshot_units_are_locked_against_override() {
+        // Audit probe: demo-cgm written as .cgs-snap, then inspected with the Gadget-4 preset as
+        // units_override. The override used to convert the already-physical columns again.
+        let dir = unique_tmp_dir("native-lock");
+        let path = dir.join("demo.cgs-snap");
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(2048)).unwrap();
+        fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+        let raw = parse_dataset_path(&path).unwrap();
+        assert!(raw.units_locked);
+
+        let base = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert!(base.units_locked);
+        let gadget = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+        let over = inspect_parsed_dataset(&raw, None, Some(&gadget)).unwrap();
+        assert!(over.units_locked);
+        assert_eq!(over.suggested_units, raw.inferred_units);
+        let (b, o) = (&base.diagnostics, &over.diagnostics);
+        assert_eq!(b.log_nh_hist.p50, o.log_nh_hist.p50);
+        assert_eq!(b.log_temp_hist.p50, o.log_temp_hist.p50);
+        assert_eq!(b.total_gas_mass_msun, o.total_gas_mass_msun);
+        assert!(
+            o.warnings.iter().any(|w| w.contains("unit settings were ignored")),
+            "ignored override must be reported: {:?}",
+            o.warnings
+        );
+        // Sending the identity spec back (what the modal does on remap) is not a warning.
+        let same = inspect_parsed_dataset(&raw, None, Some(&raw.inferred_units)).unwrap();
+        assert!(!same.diagnostics.warnings.iter().any(|w| w.contains("ignored")));
+        // Text formats stay unlocked: overrides still apply.
+        let csv = parse_dataset_bytes(b"x,y,z,n_H,T_K\n1,2,3,0.01,1e4\n4,5,6,0.02,2e4\n", Some("c.csv")).unwrap();
+        assert!(!csv.units_locked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_requires_mapped_density_and_temperature() {
+        let raw = parse_dataset_bytes(b"x,y,z,n_H,T_K\n1,2,3,0.01,1e4\n4,5,6,0.02,2e4\n", Some("c.csv")).unwrap();
+        let cols: Vec<String> = raw.columns.keys().cloned().collect();
+        let good = suggest_schema_mapping(&cols);
+        check_required_mapping_for_load(&raw, &good).unwrap();
+
+        let no_dens = SchemaMapping { density: None, ..good.clone() };
+        let err = check_required_mapping_for_load(&raw, &no_dens).unwrap_err();
+        assert!(matches!(err, UniversalImportError::MissingMapping(ref m) if m.contains("density")));
+        let no_temp = SchemaMapping { temperature: None, ..good.clone() };
+        assert!(check_required_mapping_for_load(&raw, &no_temp).is_err());
+        // A stale column name must not fall through to the placeholder.
+        let stale = SchemaMapping { density: Some("rho_gone".into()), ..good.clone() };
+        let err = check_required_mapping_for_load(&raw, &stale).unwrap_err();
+        assert!(err.to_string().contains("rho_gone"));
+
+        // The preview still works without them, and says the values are placeholders.
+        let (_s, diag) = convert_to_gas_snapshot(&raw, &no_dens, &raw.inferred_units, None).unwrap();
+        assert!(diag.warnings.iter().any(|w| w.contains("placeholder n_H")));
+
+        // Every built-in demo maps both fields.
+        for demo in ["swift_eagle", "gadget4_arepo", "ramses_disk", "enzo_filament", "tipsy_changa", "astropy_ecsv"] {
+            let raw = load_demo_raw_dataset(demo).unwrap();
+            let cols: Vec<String> = raw.columns.keys().cloned().collect();
+            check_required_mapping_for_load(&raw, &suggest_schema_mapping(&cols))
+                .unwrap_or_else(|e| panic!("{demo}: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_convert_reports_every_clamp_and_drops_non_finite_coordinates() {
+        let csv = "x,y,z,n_H,T_K,metallicity\n\
+                   1,2,3,1e8,1e4,0.5\n\
+                   nan,2,3,0.01,1e4,0.5\n\
+                   4,inf,6,0.01,1e4,0.5\n\
+                   7,8,1e300,0.01,1e4,0.5\n\
+                   9,9,9,0.01,1e11,50\n\
+                   5,5,5,-1,0,-2\n";
+        let raw = parse_dataset_bytes(csv.as_bytes(), Some("clamp.csv")).unwrap();
+        let cols: Vec<String> = raw.columns.keys().cloned().collect();
+        let mapping = suggest_schema_mapping(&cols);
+        let (snap, diag) = convert_to_gas_snapshot(&raw, &mapping, &raw.inferred_units, None).unwrap();
+        assert_eq!(snap.len(), 3, "NaN, inf and f32-overflow coordinates are dropped");
+        assert_eq!(diag.num_gas_cells, 3);
+        assert!(snap.x_kpc.iter().all(|v| v.is_finite()));
+        let has = |needle: &str| diag.warnings.iter().any(|w| w.contains(needle));
+        assert!(has("3 of 6 cells with non-finite or out-of-range coordinates were dropped"), "{:?}", diag.warnings);
+        assert!(has("1 of 6 n_H values were clamped"));
+        assert!(has("1 of 6 non-positive or non-finite n_H values were replaced"));
+        assert!(has("1 of 6 temperatures were clamped"));
+        assert!(has("1 of 6 non-positive or non-finite temperatures were replaced"));
+        assert!(has("1 of 6 metallicities were clamped"));
+        assert!(has("1 of 6 negative or non-finite metallicities were replaced"));
+
+        let all_bad = parse_dataset_bytes(b"x,y,z,n_H,T_K\nnan,1,1,0.1,1e4\n", Some("bad.csv")).unwrap();
+        let cols: Vec<String> = all_bad.columns.keys().cloned().collect();
+        let err = convert_to_gas_snapshot(&all_bad, &suggest_schema_mapping(&cols), &all_bad.inferred_units, None)
+            .unwrap_err();
+        assert!(matches!(err, UniversalImportError::EmptyDataset));
+    }
+
+    #[test]
+    fn test_ramses_sibling_table_goes_through_the_check() {
+        let dir = unique_tmp_dir("ramses-sibling");
+        let ramses = build_ramses_disk_fixture_text(64, 7);
+        let (info, table) = ramses.split_once("# HYDRO_TABLE").unwrap();
+        let info_path = dir.join("info_00001.txt");
+        fs::write(&info_path, info).unwrap();
+        fs::write(dir.join("hydro_cells.csv"), table.trim_start()).unwrap();
+
+        // Default check: the plain sibling parses.
+        let raw = parse_dataset_path(&info_path).unwrap();
+        assert_eq!(raw.columns.values().next().unwrap().len(), 64);
+
+        // A rejecting check is an error, never a silent skip to the next candidate.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let err = parse_dataset_path_with_sibling_check(&info_path, &|p: &Path| {
+            seen.borrow_mut().push(p.file_name().unwrap().to_string_lossy().into_owned());
+            Err(UniversalImportError::InvalidFormat("outside roots".into()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("outside roots"));
+        assert_eq!(seen.borrow().as_slice(), ["hydro_cells.csv"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
