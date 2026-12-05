@@ -236,10 +236,10 @@ impl BagpipesRunRequest {
         ];
         checks
             .iter()
-            .find(|(_, v, (lo, hi))| !(v >= lo && v <= hi))
+            .find(|(_, v, (lo, hi))| !(lo..=hi).contains(&v))
             .map(|(name, v, (lo, hi))| format!("{name} must be in [{lo}, {hi}], got {v}"))
             .or_else(|| {
-                (!(self.age_gyr >= AGE_MIN_GYR))
+                (self.age_gyr.is_nan() || self.age_gyr < AGE_MIN_GYR)
                     .then(|| format!("age_gyr must be >= {AGE_MIN_GYR}, got {}", self.age_gyr))
             })
     }
@@ -1748,7 +1748,7 @@ fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
         for j in 0..=i {
             let s = a[i * n + j] - (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
             if i == j {
-                if !(s > 0.0) || !s.is_finite() {
+                if s <= 0.0 || !s.is_finite() {
                     return None;
                 }
                 l[i * n + i] = s.sqrt();
@@ -1923,7 +1923,7 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
                 x[i] = p.lo + (p.hi - p.lo) * rng.next_f64();
             }
         }
-        if params.iter().zip(&x).any(|(p, &xi)| !(xi >= p.lo && xi <= p.hi)) {
+        if params.iter().zip(&x).any(|(p, &xi)| !(p.lo..=p.hi).contains(&xi)) {
             continue;
         }
         let mut r = req.clone();
