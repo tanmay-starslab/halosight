@@ -458,11 +458,8 @@ pub fn write_image_fits_2d(
     } else {
         meta.object.trim()
     };
-    let bunit_str = if meta.bunit.trim().is_empty() {
-        "dimensionless"
-    } else {
-        meta.bunit.trim()
-    };
+    // An empty BUNIT is the FITS spelling of a dimensionless quantity.
+    let bunit_str = meta.bunit.trim();
     let ctype1_str = if meta.ctype1.trim().is_empty() {
         "OFFSET-X"
     } else {

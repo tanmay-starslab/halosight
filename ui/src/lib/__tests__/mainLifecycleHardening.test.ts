@@ -330,9 +330,14 @@ describe('main.ts security, shortcuts, deep-link, modal & lifecycle hardening', 
     assert.equal(layers.gas, false);
     assert.equal('stars' in layers, false);
     assert.equal('starMix' in layers, false);
-    assert.equal(layers.starMu0, 26);
+    assert.equal(layers.starMu0, 28);
     assert.equal('dustLaw' in layers, false);
     assert.equal(layers.dustOpacity, 0.75);
+    // the live ranges (Render Studio preset dust 1.75, mu0 slider down to 14) survive a session round trip
+    const live = sanitizeLayersImport({ dustOpacity: 1.75, starMu0: 15 });
+    assert.equal(live.dustOpacity, 1.75);
+    assert.equal(live.starMu0, 15);
+    assert.equal(sanitizeLayersImport({ dustOpacity: 9 }).dustOpacity, 2);
 
     const transfer = sanitizeTransferImport({
       preset: 'bogus',
