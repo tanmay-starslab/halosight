@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import unittest
 from pathlib import Path
@@ -328,6 +329,33 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
                     seen.add(pattern)
                     self.assertEqual(int(found), expected, f"{path.name}: '{pattern}' says {found}, code has {expected}")
         self.assertEqual(seen, set(claims), "a count pattern no longer appears in any doc; update this test")
+
+    def test_orders_of_magnitude_claims_match_ranges(self) -> None:
+        """'N orders of magnitude' must equal round(log10(Y/X)) for the 'from X ... to Y' range it states."""
+        unit_m = {"km": 1e3, "AU": 1.495978707e11, "pc": 3.0856775814913673e16, "Mpc": 3.0856775814913673e22}
+        words = {"ten": 10, "twelve": 12, "sixteen": 16, "eighteen": 18, "twenty-one": 21}
+        claim_re = re.compile(r"\b(\d+|" + "|".join(words) + r")[\s-]+orders?[\s-]+of[\s-]+magnitude", re.IGNORECASE)
+        lo_re = re.compile(r"\bfrom\W+(\d+(?:\.\d+)?)\W*(km|AU)\b")
+        hi_re = re.compile(r"(\d+(?:\.\d+)?)\W*Mpc\b")
+        # Ranges the docs use: 10 km (neutron stars) and 31 AU (smallest hosted object) to 303 Mpc.
+        allowed = {round(math.log10(303 * unit_m["Mpc"] / (10 * unit_m["km"]))), round(math.log10(303 * unit_m["Mpc"] / (31 * unit_m["AU"])))}
+        self.assertEqual(allowed, {21, 12})
+        docs = (PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH, ROOT / "DEMO.md", ROOT / "docs" / "GUIDE.md")
+        checked = 0
+        for path in docs:
+            text = path.read_text(encoding="utf-8")
+            for m in claim_re.finditer(text):
+                raw = m.group(1).lower()
+                n = int(raw) if raw.isdigit() else words[raw]
+                self.assertIn(n, allowed, f"{path.name}: '{m.group(0)}' matches no stated size range")
+                window = text[m.end() : m.end() + 700]
+                lo = lo_re.search(window)
+                hi = hi_re.search(window, lo.end()) if lo else None
+                if lo and hi:
+                    ratio = float(hi.group(1)) * unit_m["Mpc"] / (float(lo.group(1)) * unit_m[lo.group(2)])
+                    self.assertEqual(n, round(math.log10(ratio)), f"{path.name}: '{m.group(0)}' vs {lo.group(0)} ... {hi.group(0)}")
+                    checked += 1
+        self.assertGreaterEqual(checked, 4, "expected the paper, CFF, Zenodo, DEMO and GUIDE range claims")
 
     def test_readme_bibtex_title_matches_citation_cff(self) -> None:
         cff = _parse_cff_scalars(CITATION_PATH.read_text(encoding="utf-8"))
