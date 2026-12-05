@@ -2185,7 +2185,7 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
 /// H I line keeps its widened wing window. Lines convolved with the tabulated COS LSF ship their
 /// native kernel as an HST-format LSF file (VoigtFit applies such kernels per data pixel, with
 /// the same correlation orientation as the native fit). Flux and error are written to 1e-6.
-/// Upstream uses its own atomic data, so f-values can differ from the native table.
+/// Each line's rest wavelength, f and gamma are set to the native values after `add_line`.
 /// shortcut: if two line windows overlap in observed wavelength, VoigtFit models every
 /// registered line in the shared region while the native fit models only each window's own
 /// transition; the presets do not overlap, merge such chunks if custom line sets need it.
@@ -2225,15 +2225,17 @@ fn format_voigtfit_python_script(
     out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
     out.push_str("# Spectra fitted natively, one chunk per line:\n");
     out.push_str(
-        "# (tag, rest wavelength [A], velspan [km/s], velocity [km/s], flux, 1-sigma error)\n",
+        "# (tag, rest wavelength [A], f, gamma [1/s], velspan [km/s], velocity [km/s], flux, 1-sigma error)\n",
     );
     out.push_str("chunks = [\n");
     for l in lines {
         let velspan = l.vel_kms.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         out.push_str(&format!(
-            "    ('{}', {}, {:.1},\n     [{}],\n     [{}],\n     [{}]),\n",
+            "    ('{}', {}, {:e}, {:e}, {:.1},\n     [{}],\n     [{}],\n     [{}]),\n",
             l.spec.line_tag,
             l.spec.lambda_rest_a,
+            l.spec.f_osc,
+            l.spec.gamma_s,
             velspan.ceil(),
             join(&l.vel_kms, 4),
             join(&l.obs_flux, 6),
@@ -2253,7 +2255,7 @@ fn format_voigtfit_python_script(
         ));
     }
     out.push_str("}\n\n");
-    out.push_str("for tag, lam0, velspan, v, f, e in chunks:\n");
+    out.push_str("for tag, lam0, fosc, gam, velspan, v, f, e in chunks:\n");
     out.push_str("    wl = lam0 * (1.0 + z_sys) * (1.0 + np.asarray(v) / c_kms)\n");
     out.push_str("    res = res_kms\n");
     out.push_str("    if tag in kernels:\n");
@@ -2266,6 +2268,10 @@ fn format_voigtfit_python_script(
         "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)\n",
     );
     out.push_str("    dataset.add_line(tag, velspan=velspan)\n");
+    // VoigtFit's own line list differs (C IV 1548.187 vs 1548.2041 A moves components by 3 km/s,
+    // Zn II 2026 f = 0.63 vs 0.501), so the script runs on the native atomic data.
+    out.push_str("    line = dataset.lines[tag]\n");
+    out.push_str("    line.l0, line.f, line.gam = lam0, fosc, gam\n");
     out.push_str("\n# Add multi-component tied-kinematics structure:\n");
     // VoigtFit numbers components per ion (z0_FeII, z1_FeII, ...), in the order they are added.
     let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -3799,10 +3805,9 @@ mod tests {
         assert_eq!(voigtfit_probe_interpreters(None), ["python3", "python"]);
     }
 
-    /// Runs the exported script with upstream VoigtFit when an interpreter has it
-    /// (CGS_PYTHON first); CI has no VoigtFit, so the test returns early there.
-    #[test]
-    fn export_reproduces_dla_hi_column_in_upstream_voigtfit() {
+    /// Runs `res`'s exported script with upstream VoigtFit and returns its best-fit `logN*`
+    /// and `z*` values, or `None` when no interpreter (CGS_PYTHON first) has VoigtFit, as in CI.
+    fn run_export_upstream(res: &VoigtfitToolkitResult) -> Option<BTreeMap<String, f64>> {
         let has_voigtfit = |p: &String| {
             Command::new(p)
                 .args(["-c", "import VoigtFit"])
@@ -3815,15 +3820,18 @@ mod tests {
             .find(has_voigtfit)
         else {
             eprintln!("skipped: no interpreter with VoigtFit");
-            return;
+            return None;
         };
-        let res = run_voigtfit_toolkit(&preset_request("dla_z25")).unwrap();
         let script = res.run_voigtfit_py.replace(
             "dataset.plot_fit(filename='voigtfit_bestfit.pdf')\n",
             "import json\nprint('HSJSON ' + json.dumps({k: v.value for k, v in \
-             dataset.best_fit.items() if k.startswith('logN')}))\n",
+             dataset.best_fit.items() if k.startswith(('logN', 'z'))}))\n",
         );
-        let dir = std::env::temp_dir().join(format!("hs_voigtfit_export_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "hs_voigtfit_export_{}_{}",
+            res.preset_id,
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("run_voigtfit.py"), script).unwrap();
         let out = Command::new(py)
@@ -3844,18 +3852,67 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("HSJSON "))
             .expect("HSJSON line");
-        let pars: BTreeMap<String, f64> = serde_json::from_str(json).unwrap();
-        let hi_up = pars
-            .iter()
-            .filter(|(k, _)| k.ends_with("_HI"))
+        Some(serde_json::from_str(json).unwrap())
+    }
+
+    fn upstream_total_log_n(pars: &BTreeMap<String, f64>, ion: &str) -> f64 {
+        let suffix = format!("_{ion}");
+        pars.iter()
+            .filter(|(k, _)| k.starts_with("logN") && k.ends_with(&suffix))
             .map(|(_, v)| 10f64.powf(*v))
             .sum::<f64>()
-            .log10();
-        let hi_native = res.summary.total_log_n_by_ion["HI"];
-        eprintln!("H I logN upstream {hi_up:.4} native {hi_native:.4}");
-        assert!(
-            (hi_up - hi_native).abs() < 0.02,
-            "upstream {hi_up} vs native {hi_native}"
-        );
+            .log10()
+    }
+
+    #[test]
+    fn export_reproduces_dla_columns_in_upstream_voigtfit() {
+        let res = run_voigtfit_toolkit(&preset_request("dla_z25")).unwrap();
+        let Some(pars) = run_export_upstream(&res) else {
+            return;
+        };
+        // Covers the widened damped H I window and Zn II 2026, whose f in VoigtFit's own
+        // line list (0.63) differs from the native one (0.501). The script starts at the native
+        // optimum and upstream LM barely moves Zn II from there even with the wrong f (12.803 vs
+        // 12.814), so the tolerance has to be tight to catch an atomic-data mismatch.
+        for (ion, native) in &res.summary.total_log_n_by_ion {
+            let up = upstream_total_log_n(&pars, ion);
+            eprintln!("{ion} logN upstream {up:.4} native {native:.4}");
+            assert!(
+                (up - native).abs() < 0.005,
+                "{ion}: upstream {up} vs native {native}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_reproduces_cos_lsf_metal_velocities_in_upstream_voigtfit() {
+        // Metals only: the export does not tie H I b thermally, so saturated H I drifts (#1551).
+        let mut req = preset_request("cgm_civ_siiv");
+        req.line_tags.retain(|t| !t.starts_with("HI_"));
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        assert!(res.lines.iter().all(|l| l.used_cos_lsf));
+        let Some(pars) = run_export_upstream(&res) else {
+            return;
+        };
+        for c in &res.components {
+            let z = pars[&format!("z{}_CIV", c.index)];
+            let v_up = C_KMS * (z - req.z_sys) / (1.0 + req.z_sys);
+            eprintln!(
+                "component {} v upstream {v_up:.3} native {:.3}",
+                c.index, c.v_kms
+            );
+            assert!(
+                (v_up - c.v_kms).abs() < 0.5,
+                "upstream {v_up} vs native {}",
+                c.v_kms
+            );
+        }
+        for (ion, native) in &res.summary.total_log_n_by_ion {
+            let up = upstream_total_log_n(&pars, ion);
+            assert!(
+                (up - native).abs() < 0.02,
+                "{ion}: upstream {up} vs native {native}"
+            );
+        }
     }
 }
