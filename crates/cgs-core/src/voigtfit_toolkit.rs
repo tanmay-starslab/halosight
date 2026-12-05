@@ -535,7 +535,7 @@ pub fn preset_request(preset_id: &str) -> VoigtfitToolkitRequest {
             };
             VoigtfitToolkitRequest {
                 preset_id: "cgm_civ_siiv".to_string(),
-                z_sys: 0.2415,
+                z_sys: 0.13,
                 resolving_power: 18_000.0,
                 lsf_mode: VoigtfitLsfMode::CosG160mLp4,
                 snr: 25.0,
@@ -754,6 +754,13 @@ pub struct VoigtfitFitSummary {
     pub total_log_n_by_ion: BTreeMap<String, f64>,
     pub absorber_class: String,
     pub delta_v90_kms: f64,
+    /// Line `delta_v90_kms` was measured on (see [`select_delta_v90_line`]).
+    #[serde(default)]
+    pub delta_v90_line: String,
+    /// Whether that line meets Prochaska & Wolfe (1997) Sect. 2.2: a metal line with
+    /// 0.1 <= F_min <= 0.6.
+    #[serde(default)]
+    pub delta_v90_pw97: bool,
 }
 
 /// Dual-Engine bridge status for `GET /api/toolkits/voigtfit/status`.
@@ -1103,11 +1110,14 @@ fn build_lsf_kernel(
              (R = {resolving_power:.0}); widen the velocity window, raise R or use coarser pixels (got radius {radius})"
         )
     };
+    // Outside the chosen grating's table the line keeps the Gaussian c/R kernel and reports
+    // used_cos_lsf = false (shown per line in the UI), instead of borrowing the edge column.
     let cos = match lsf_mode {
-        VoigtfitLsfMode::CosG130mLp4 if CosLsf::covers(lambda_obs_a) => Some(CosLsf::CosG130mLp4),
-        VoigtfitLsfMode::CosG160mLp4 if CosLsf::covers(lambda_obs_a) => Some(CosLsf::CosG160mLp4),
-        _ => None,
-    };
+        VoigtfitLsfMode::CosG130mLp4 => Some(CosLsf::CosG130mLp4),
+        VoigtfitLsfMode::CosG160mLp4 => Some(CosLsf::CosG160mLp4),
+        VoigtfitLsfMode::Gaussian => None,
+    }
+    .filter(|g| g.table_covers(lambda_obs_a));
     if let Some(cos) = cos {
         // Ask for one pixel more than the cap: a kernel that reaches it was truncated.
         let k = cos.kernel(lambda_obs_a, dv, MAX_LSF_RADIUS_PIX + 1);
@@ -2004,8 +2014,37 @@ pub fn classify_hi_absorber(total_log_n_hi: Option<f64>) -> String {
     }
 }
 
+/// Pick the transition for `Delta v_90`, independent of `line_tags` order.
+///
+/// Prochaska & Wolfe (1997, ApJ 487, 73; Sect. 2.2) use one unblended low-ion transition whose
+/// strongest feature satisfies 0.1 <= I(v_pk)/I_c <= 0.6 (the 0.6 bound is tied to SNR ~ 30).
+/// Ranking: inside that window first, then low ions (neutral or singly ionised metals) before
+/// high ions, then metals before H I, then the smallest distance of F_min from the window, then
+/// the strongest line, then the tag. F_min is taken from the convolved model. Returns the index
+/// and whether the PW97 window and the metal requirement are met.
+fn select_delta_v90_line(lines: &[VoigtfitLineResult]) -> Option<(usize, bool)> {
+    let key = |l: &VoigtfitLineResult| {
+        let f_min = l.model_flux.iter().copied().fold(f64::INFINITY, f64::min);
+        let dist = (0.1 - f_min).max(0.0) + (f_min - 0.6).max(0.0);
+        let metal = l.ion != "HI";
+        // Ion stage = trailing roman numeral after the element symbol (FeII -> II, CIV -> IV).
+        let elem_len = match l.ion.chars().nth(1) {
+            Some(c) if c.is_ascii_lowercase() => 2,
+            _ => 1,
+        };
+        let low = metal && matches!(l.ion.get(elem_len..), Some("I" | "II"));
+        (dist > 0.0, !low, !metal, dist, f_min, l.line_tag.clone())
+    };
+    let (i, k) = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, key(l)))
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    Some((i, !k.0 && !k.2))
+}
+
 /// Compute velocity width `Delta v_90` containing 90% of integrated apparent optical depth
-/// (Prochaska & Wolfe 1997) for a transition.
+/// (Prochaska & Wolfe 1997, Eq. 11: 5% of tau_tot trimmed from each edge) for a transition.
 fn compute_delta_v90(vel_kms: &[f64], model_flux: &[f64]) -> f64 {
     if vel_kms.len() < 3 {
         return 0.0;
@@ -2139,11 +2178,25 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
 }
 
 /// Format canonical `jkrogager/VoigtFit` Python script for local full-covariance reproduction.
-pub fn format_voigtfit_python_script(
+///
+/// The script carries the spectra the native fit used (one `add_data` chunk per line, mapped to
+/// wavelength as `lambda_rest (1 + z_sys)(1 + v/c)`, the convention of VoigtFit's
+/// `add_component_velocity`) and registers each line with its actual half-window, so a damped
+/// H I line keeps its widened wing window. Lines convolved with the tabulated COS LSF ship their
+/// native kernel as an HST-format LSF file (VoigtFit applies such kernels per data pixel, with
+/// the same correlation orientation as the native fit). Flux and error are written to 1e-6.
+/// Upstream uses its own atomic data, so f-values can differ from the native table.
+fn format_voigtfit_python_script(
     req: &VoigtfitToolkitRequest,
-    line_specs: &[VoigtfitLineSpec],
+    lines: &[LineWorkData],
     components: &[VoigtfitComponentResult],
 ) -> String {
+    let join = |xs: &[f64], prec: usize| -> String {
+        xs.iter()
+            .map(|x| format!("{x:.prec$}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut out = String::new();
     out.push_str("#!/usr/bin/env python3\n");
     out.push_str(&format!(
@@ -2152,6 +2205,7 @@ pub fn format_voigtfit_python_script(
     ));
     out.push_str("import numpy as np\n");
     out.push_str("import VoigtFit\n\n");
+    out.push_str(&format!("c_kms = {C_KMS}\n"));
     out.push_str(&format!("z_sys = {:.6}\n", req.z_sys));
     out.push_str(&format!(
         "res_kms = {:.3}  # c / R for R = {:.0}\n",
@@ -2160,18 +2214,49 @@ pub fn format_voigtfit_python_script(
     ));
     out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
     out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
+    out.push_str("# Spectra fitted natively, one chunk per line:\n");
     out.push_str(
-        "# Load observed QSO spectrum (wavelength [A], normalized flux, 1-sigma error):\n",
+        "# (tag, rest wavelength [A], velspan [km/s], velocity [km/s], flux, 1-sigma error)\n",
     );
-    out.push_str("# wl, flux, err = np.loadtxt('qso_spectrum.dat', unpack=True)\n");
-    out.push_str("# dataset.add_data(wl, flux, res_kms, err=err, normalized=True)\n\n");
-    out.push_str("# Register absorption transitions:\n");
-    for line in line_specs {
+    out.push_str("chunks = [\n");
+    for l in lines {
+        let velspan = l.vel_kms.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         out.push_str(&format!(
-            "dataset.add_line('{}', velspan={:.1})\n",
-            line.line_tag, req.v_half_kms
+            "    ('{}', {}, {:.1},\n     [{}],\n     [{}],\n     [{}]),\n",
+            l.spec.line_tag,
+            l.spec.lambda_rest_a,
+            velspan.ceil(),
+            join(&l.vel_kms, 4),
+            join(&l.obs_flux, 6),
+            join(&l.err_flux, 6)
         ));
     }
+    out.push_str("]\n");
+    out.push_str(
+        "# Native COS LSF kernels on each chunk's pixel grid (HST table format for VoigtFit):\n",
+    );
+    out.push_str("kernels = {\n");
+    for l in lines.iter().filter(|l| l.used_cos_lsf) {
+        out.push_str(&format!(
+            "    '{}': [{}],\n",
+            l.spec.line_tag,
+            join(&l.kernel, 10)
+        ));
+    }
+    out.push_str("}\n\n");
+    out.push_str("for tag, lam0, velspan, v, f, e in chunks:\n");
+    out.push_str("    wl = lam0 * (1.0 + z_sys) * (1.0 + np.asarray(v) / c_kms)\n");
+    out.push_str("    res = res_kms\n");
+    out.push_str("    if tag in kernels:\n");
+    out.push_str("        k = np.asarray(kernels[tag])\n");
+    out.push_str("        res = 'lsf_%s.txt' % tag\n");
+    out.push_str(
+        "        np.savetxt(res, np.vstack([[wl.min() - 1.0, wl.max() + 1.0], np.column_stack([k, k])]))\n",
+    );
+    out.push_str(
+        "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)\n",
+    );
+    out.push_str("    dataset.add_line(tag, velspan=velspan)\n");
     out.push_str("\n# Add multi-component tied-kinematics structure:\n");
     // VoigtFit numbers components per ion (z0_FeII, z1_FeII, ...), in the order they are added.
     let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -2217,6 +2302,17 @@ pub fn voigtfit_bibtex() -> String {
     .to_string()
 }
 
+/// Interpreters the status probe tries, in order: the configured `CGS_PYTHON` (as the other
+/// toolkits honour it), then `python3` and `python` on PATH.
+fn voigtfit_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
+    cgs_python
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .into_iter()
+        .chain(["python3".to_string(), "python".to_string()])
+        .collect()
+}
+
 /// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package.
 /// Never leaks raw host filesystem paths.
 pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
@@ -2230,8 +2326,8 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
     }
 
     let mut python_version: Option<String> = None;
-    for py in ["python3", "python"] {
-        let mut cmd = Command::new(py);
+    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+        let mut cmd = Command::new(&py);
         cmd.args([
             "-c",
             "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
@@ -2364,7 +2460,8 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
                 let u1 = rng.next_f64().clamp(1.0e-12, 1.0 - 1.0e-12);
                 let u2 = rng.next_f64();
                 let z = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
-                let noisy = (f + sigma * z).clamp(-0.25, 1.5);
+                // Unclipped: clipping at low S/N would make err = 1/snr overstate the scatter.
+                let noisy = f + sigma * z;
                 obs_flux.push(noisy);
                 err_flux.push(sigma);
             }
@@ -2516,7 +2613,6 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
     let mut line_results = Vec::with_capacity(work_lines.len());
     let mut total_chi2 = 0.0_f64;
     let mut total_pixels = 0usize;
-    let mut metal_dv90: Option<f64> = None;
 
     for wl in &work_lines {
         let model_flux = evaluate_line_model(&wl.vel_model, &wl.spec, &fitted_comps, &wl.kernel);
@@ -2564,10 +2660,6 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         }
         let ew_rest_ma = ew_a * 1_000.0;
 
-        if wl.spec.ion != "HI" && metal_dv90.is_none() {
-            metal_dv90 = Some(compute_delta_v90(&wl.vel_kms, &model_flux));
-        }
-
         line_results.push(VoigtfitLineResult {
             line_tag: wl.spec.line_tag.clone(),
             ion: wl.spec.ion.clone(),
@@ -2590,12 +2682,18 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         });
     }
 
-    let delta_v90_kms = metal_dv90.unwrap_or_else(|| {
-        line_results
-            .first()
-            .map(|l| compute_delta_v90(&l.vel_kms, &l.model_flux))
-            .unwrap_or(0.0)
-    });
+    let dv90_pick = select_delta_v90_line(&line_results);
+    let (delta_v90_kms, delta_v90_line, delta_v90_pw97) = match dv90_pick {
+        Some((i, pw97)) => {
+            let l = &line_results[i];
+            (
+                compute_delta_v90(&l.vel_kms, &l.model_flux),
+                l.line_tag.clone(),
+                pw97,
+            )
+        }
+        None => (0.0, String::new(), false),
+    };
 
     let n_free_params = param_kinds.len();
     let dof = total_pixels.saturating_sub(n_free_params).max(1);
@@ -2620,11 +2718,13 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         total_log_n_by_ion,
         absorber_class,
         delta_v90_kms,
+        delta_v90_line,
+        delta_v90_pw97,
     };
 
     let latex_table = format_voigtfit_latex_table(req.z_sys, &comp_results, &summary);
     let csv_table = format_voigtfit_csv_table(&comp_results);
-    let run_voigtfit_py = format_voigtfit_python_script(req, &line_specs, &comp_results);
+    let run_voigtfit_py = format_voigtfit_python_script(req, &work_lines, &comp_results);
 
     Ok(VoigtfitToolkitResult {
         engine: "HaloSight Rust Faddeeva Voigt + LM Fitter".to_string(),
@@ -2689,11 +2789,46 @@ mod tests {
     }
 
     #[test]
-    fn cgm_preset_uses_tabulated_cos_lsf_for_fuv_lines() {
+    fn cgm_preset_uses_cos_lsf_only_inside_g160m_table() {
         let req = preset_request("cgm_civ_siiv");
         let res = run_voigtfit_toolkit(&req).expect("CGM preset must succeed");
-        assert!(res.lines.iter().all(|l| l.used_cos_lsf));
+        // z = 0.13: H I 1373.7 A is below G160M (1420-1782 A); C IV 1749/1752 and Si IV 1575 are in.
+        let flags: Vec<(&str, bool)> = res
+            .lines
+            .iter()
+            .map(|l| (l.line_tag.as_str(), l.used_cos_lsf))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("HI_1215", false),
+                ("CIV_1548", true),
+                ("CIV_1550", true),
+                ("SiIV_1393", true)
+            ]
+        );
         assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 < 2.5);
+    }
+
+    #[test]
+    fn cos_lsf_is_not_applied_outside_each_grating_table() {
+        // The old 900-2150 A gate let G160M claim C IV at 1922 A and H I at 1215.7 A.
+        for (lam, mode, want) in [
+            (1548.204 * 1.2415, VoigtfitLsfMode::CosG160mLp4, false),
+            (1215.6701, VoigtfitLsfMode::CosG160mLp4, false),
+            (1215.6701, VoigtfitLsfMode::CosG130mLp4, true),
+            (1550.0, VoigtfitLsfMode::CosG130mLp4, false),
+            (1100.0, VoigtfitLsfMode::CosG130mLp4, false),
+            (1700.0, VoigtfitLsfMode::CosG160mLp4, true),
+        ] {
+            let (k, used) = build_lsf_kernel(lam, 2.0, 18_000.0, mode).unwrap();
+            assert_eq!(used, want, "{mode:?} at {lam} A");
+            if !used {
+                let (g, _) =
+                    build_lsf_kernel(lam, 2.0, 18_000.0, VoigtfitLsfMode::Gaussian).unwrap();
+                assert_eq!(k, g, "fallback must be the Gaussian c/R kernel");
+            }
+        }
     }
 
     #[test]
@@ -2738,7 +2873,7 @@ mod tests {
         let req: VoigtfitToolkitRequest =
             serde_json::from_str(r#"{"preset_id":"cgm_civ_siiv","snr":50.0}"#).unwrap();
         assert_eq!(req.preset_id, "cgm_civ_siiv");
-        assert!((req.z_sys - 0.2415).abs() < 1e-9);
+        assert!((req.z_sys - 0.13).abs() < 1e-9);
         assert_eq!(req.lsf_mode, VoigtfitLsfMode::CosG160mLp4);
         assert!((req.snr - 50.0).abs() < 1e-9);
         assert!(req.line_tags.iter().any(|t| t == "CIV_1548"));
@@ -2827,9 +2962,10 @@ mod tests {
             build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG130mLp4).unwrap();
         assert!(used_z0, "HI 1215 at z=0 must use COS G130M LSF");
 
-        // At z = 0.3, lambda_obs = 1580.37 A -> covered by COS FUV G160M, narrower pix_kms than z=0
+        // z = 0.2 (1458.8 A) and z = 0.3 (1580.4 A) both sit in the G160M table; the kernel
+        // narrows in velocity as the pixel scale shrinks with (1 + z).
         let (k_z0_160, used_z0_160) =
-            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
+            build_lsf_kernel(hi_1215 * 1.2, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
         let (k_z03_160, used_z03_160) =
             build_lsf_kernel(hi_1215 * 1.3, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
         assert!(used_z0_160 && used_z03_160);
@@ -3487,5 +3623,221 @@ mod tests {
         assert!(s
             .workflow_note
             .starts_with("Fits run in the native Rust engine"));
+    }
+
+    fn no_fit(preset: &str) -> VoigtfitToolkitRequest {
+        let mut req = preset_request(preset);
+        req.run_lm_fit = false;
+        req
+    }
+
+    fn f_min(l: &VoigtfitLineResult) -> f64 {
+        l.model_flux.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn delta_v90_line_choice_is_order_invariant_and_follows_pw97() {
+        // run_lm_fit = false keeps the model at the input truth, so a different noise
+        // draw from the reordered RNG stream cannot move Delta v90.
+        for preset in ["mgii_outflow", "cgm_civ_siiv", "dla_z25"] {
+            let mut req = no_fit(preset);
+            let a = run_voigtfit_toolkit(&req).unwrap();
+            req.line_tags.reverse();
+            let b = run_voigtfit_toolkit(&req).unwrap();
+            assert_eq!(
+                a.summary.delta_v90_line, b.summary.delta_v90_line,
+                "{preset}"
+            );
+            assert!(
+                (a.summary.delta_v90_kms - b.summary.delta_v90_kms).abs() < 1e-9,
+                "{preset}: {} vs {}",
+                a.summary.delta_v90_kms,
+                b.summary.delta_v90_kms
+            );
+            let chosen = a
+                .lines
+                .iter()
+                .find(|l| l.line_tag == a.summary.delta_v90_line)
+                .unwrap();
+            assert_ne!(chosen.ion, "HI", "{preset}: metals are present");
+            let in_window = |l: &VoigtfitLineResult| (0.1..=0.6).contains(&f_min(l));
+            let any_ok = a.lines.iter().any(|l| l.ion != "HI" && in_window(l));
+            assert_eq!(a.summary.delta_v90_pw97, any_ok, "{preset}");
+            if any_ok {
+                assert!(
+                    in_window(chosen),
+                    "{preset}: {} F_min {}",
+                    chosen.line_tag,
+                    f_min(chosen)
+                );
+            }
+        }
+        // Mg II 2796 in mgii_outflow is saturated (F_min ~ 1e-3); it was picked only because it
+        // came first in line_tags.
+        let mg = run_voigtfit_toolkit(&no_fit("mgii_outflow")).unwrap();
+        assert_ne!(mg.summary.delta_v90_line, "MgII_2796");
+    }
+
+    #[test]
+    fn low_snr_mock_noise_is_not_clipped() {
+        let mut req = no_fit("mgii_outflow");
+        req.snr = 2.0;
+        let res = run_voigtfit_toolkit(&req).unwrap();
+        let pulls: Vec<f64> = res
+            .lines
+            .iter()
+            .flat_map(|l| {
+                l.obs_flux
+                    .iter()
+                    .zip(&l.model_flux)
+                    .zip(&l.err_flux)
+                    .map(|((o, m), e)| (o - m) / e)
+            })
+            .collect();
+        let n = pulls.len() as f64;
+        let mean = pulls.iter().sum::<f64>() / n;
+        let sd = (pulls.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        assert!(
+            mean.abs() < 0.1 && (sd - 1.0).abs() < 0.08,
+            "pull mean {mean}, sd {sd}, n {n}"
+        );
+        // The old [-0.25, 1.5] clamp removed about 15% of pixels at this S/N.
+        assert!(res
+            .lines
+            .iter()
+            .flat_map(|l| &l.obs_flux)
+            .any(|&f| !(-0.25..=1.5).contains(&f)));
+    }
+
+    #[test]
+    fn log_n_pulls_stay_calibrated_across_seeds() {
+        let mut pulls = Vec::new();
+        for seed in 0..16_u64 {
+            let mut req = preset_request("mgii_outflow");
+            req.seed = 9_000 + seed;
+            let res = run_voigtfit_toolkit(&req).unwrap();
+            for (c_in, c_out) in req.components.iter().zip(&res.components) {
+                for ion in &c_out.ions {
+                    let truth = c_in.log_n_by_ion[&ion.ion];
+                    if ion.log_n_err > 0.0 {
+                        pulls.push((ion.log_n - truth) / ion.log_n_err);
+                    }
+                }
+            }
+        }
+        let n = pulls.len() as f64;
+        let mean = pulls.iter().sum::<f64>() / n;
+        let sd = (pulls.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        assert!(
+            n >= 100.0 && mean.abs() < 0.35 && (0.7..1.35).contains(&sd),
+            "n {n} mean {mean} sd {sd}"
+        );
+    }
+
+    #[test]
+    fn export_carries_line_windows_data_and_cos_kernels() {
+        let dla = run_voigtfit_toolkit(&no_fit("dla_z25")).unwrap();
+        let py = &dla.run_voigtfit_py;
+        let hi = dla.lines.iter().find(|l| l.ion == "HI").unwrap();
+        let span = hi
+            .vel_kms
+            .iter()
+            .fold(0.0_f64, |m, v| m.max(v.abs()))
+            .ceil();
+        assert!(span >= 3_500.0, "damped H I window {span}");
+        assert!(
+            py.contains(&format!("('HI_1215', {}, {span:.1},", hi.lambda_rest_a)),
+            "{}",
+            &py[..2000]
+        );
+        assert!(py.contains(
+            "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)"
+        ));
+        assert!(py.contains("    dataset.add_line(tag, velspan=velspan)"));
+        assert!(
+            !py.contains("    'HI_1215': ["),
+            "Gaussian lines use res_kms, not a kernel file"
+        );
+
+        let cgm = run_voigtfit_toolkit(&no_fit("cgm_civ_siiv")).unwrap();
+        for l in &cgm.lines {
+            let has_kernel = cgm
+                .run_voigtfit_py
+                .contains(&format!("    '{}': [", l.line_tag));
+            assert_eq!(has_kernel, l.used_cos_lsf, "{}", l.line_tag);
+        }
+    }
+
+    #[test]
+    fn probe_tries_configured_python_first() {
+        assert_eq!(
+            voigtfit_probe_interpreters(Some(" /opt/env/bin/python ".into())),
+            ["/opt/env/bin/python", "python3", "python"]
+        );
+        assert_eq!(
+            voigtfit_probe_interpreters(Some(String::new())),
+            ["python3", "python"]
+        );
+        assert_eq!(voigtfit_probe_interpreters(None), ["python3", "python"]);
+    }
+
+    /// Runs the exported script with upstream VoigtFit when an interpreter has it
+    /// (CGS_PYTHON first); CI has no VoigtFit, so the test returns early there.
+    #[test]
+    fn export_reproduces_dla_hi_column_in_upstream_voigtfit() {
+        let has_voigtfit = |p: &String| {
+            Command::new(p)
+                .args(["-c", "import VoigtFit"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let Some(py) = voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok())
+            .into_iter()
+            .find(has_voigtfit)
+        else {
+            eprintln!("skipped: no interpreter with VoigtFit");
+            return;
+        };
+        let res = run_voigtfit_toolkit(&preset_request("dla_z25")).unwrap();
+        let script = res.run_voigtfit_py.replace(
+            "dataset.plot_fit(filename='voigtfit_bestfit.pdf')\n",
+            "import json\nprint('HSJSON ' + json.dumps({k: v.value for k, v in \
+             dataset.best_fit.items() if k.startswith('logN')}))\n",
+        );
+        let dir = std::env::temp_dir().join(format!("hs_voigtfit_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run_voigtfit.py"), script).unwrap();
+        let out = Command::new(&py)
+            .arg("run_voigtfit.py")
+            .current_dir(&dir)
+            .env("MPLBACKEND", "Agg")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("HSJSON "))
+            .expect("HSJSON line");
+        let pars: BTreeMap<String, f64> = serde_json::from_str(json).unwrap();
+        let hi_up = pars
+            .iter()
+            .filter(|(k, _)| k.ends_with("_HI"))
+            .map(|(_, v)| 10f64.powf(*v))
+            .sum::<f64>()
+            .log10();
+        let hi_native = res.summary.total_log_n_by_ion["HI"];
+        eprintln!("H I logN upstream {hi_up:.4} native {hi_native:.4}");
+        assert!(
+            (hi_up - hi_native).abs() < 0.02,
+            "upstream {hi_up} vs native {hi_native}"
+        );
     }
 }

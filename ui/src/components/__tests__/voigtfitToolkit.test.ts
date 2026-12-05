@@ -39,6 +39,17 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.equal(defaultVoigtfitRequest('mgii_outflow').fit_temperature, false);
   });
 
+  it('places the COS preset where C IV and Si IV fall in the G160M table, matching Rust', () => {
+    // G160M/1611 LP4 table: 1420-1782 A. At z = 0.2415 C IV sat at 1922 A, outside the grating.
+    const cgm = defaultVoigtfitRequest('cgm_civ_siiv');
+    assert.equal(cgm.z_sys, 0.13);
+    assert.equal(cgm.lsf_mode, 'cos_g160m_lp4');
+    for (const lam of [1548.204, 1550.781, 1393.76]) {
+      const obs = lam * (1 + cgm.z_sys);
+      assert.ok(obs >= 1420 && obs <= 1782, `${lam} A lands at ${obs.toFixed(1)} A`);
+    }
+  });
+
   it('shows bound and fixed values without error bars, exports CSV, and does not claim a Python run', () => {
     const modalSrc = src('components/VoigtfitToolkitModal.ts');
     assert.match(modalSrc, /c\.at_bound\?\.includes\(name\)/);
