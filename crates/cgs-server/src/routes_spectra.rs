@@ -2071,6 +2071,27 @@ pub(crate) async fn resolve_snapshot_or_default(
     .await
 }
 
+/// ROI payload plus where its cells came from. `resolve_snapshot_or_default` never fails (it
+/// synthesizes a snapshot for catalog ids and empty servers), so clients gate on `synthetic`.
+#[derive(Debug, Serialize)]
+pub(crate) struct WithSnapshotProvenance<T: Serialize> {
+    #[serde(flatten)]
+    pub inner: T,
+    pub snapshot_source: String,
+    pub synthetic: bool,
+}
+
+pub(crate) fn with_snapshot_provenance<T: Serialize>(
+    inner: T,
+    loaded: &LoadedSnapshot,
+) -> WithSnapshotProvenance<T> {
+    WithSnapshotProvenance {
+        inner,
+        snapshot_source: loaded.source.clone(),
+        synthetic: loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RoiHistogramApiRequest {
     #[serde(default)]
@@ -2118,8 +2139,10 @@ pub(crate) async fn roi_histogram_handler(
         })
         .normalized();
 
-    let res = tokio::task::spawn_blocking(move || -> RoiHistogramResult {
-        extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins)
+    let res = tokio::task::spawn_blocking(move || {
+        let hist: RoiHistogramResult =
+            extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins);
+        with_snapshot_provenance(hist, &loaded)
     })
     .await;
 
@@ -2205,8 +2228,8 @@ pub(crate) async fn ray_bundle_handler(
     cfg.num_pixels = cfg.num_pixels.min(MAX_NUM_PIXELS);
     let counters = state.counters.clone();
 
-    let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
-        let bundle = cast_ion_bundle_from_snapshot(
+    let res = tokio::task::spawn_blocking(move || {
+        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot(
             &loaded.snapshot,
             &loaded.index,
             &roi,
@@ -2216,7 +2239,7 @@ pub(crate) async fn ray_bundle_handler(
             &cfg,
         );
         counters.add_raycasts((grid_n * grid_n) as u64);
-        bundle
+        with_snapshot_provenance(bundle, &loaded)
     })
     .await;
 

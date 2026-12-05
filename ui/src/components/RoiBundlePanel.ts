@@ -1,9 +1,9 @@
 import '../styles/roi-bundle-panel.css';
 import { hashSeed } from '../utils/sharedHelpers';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { API_BASE, type HostedSightlineEntry } from '../api/client';
+import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
-import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
+import type { CosmicObject, EngineMode, IonTransition } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
@@ -53,7 +53,9 @@ export interface RoiHistogramResponse {
   p16: number;
   p84: number;
   sigma_clipped_mean: number;
-  source?: 'rust-server' | 'hosted-atlas' | 'synthetic';
+  /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
+  snapshot_source?: string;
+  synthetic?: boolean;
 }
 
 export interface RoiBundleSummary {
@@ -82,15 +84,15 @@ export interface RoiBundleResponse {
   ray_fluxes: number[][];
   ray_taus?: number[][];
   ray_log_ns: number[];
-  source?: 'rust-server' | 'hosted-atlas' | 'synthetic';
+  /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
+  snapshot_source?: string;
+  synthetic?: boolean;
 }
 
 export interface RoiBundlePanelOptions {
   apiBase?: string;
   getActiveObject?: () => CosmicObject | null;
   getEngineMode?: () => EngineMode;
-  getHostedSightlines?: () => HostedSightlineEntry[];
-  getActiveSpectra?: () => IonSpectrum[];
   onClose?: () => void;
   onVisibilityChange?: (visible: boolean) => void;
   onTabChange?: (tab: RoiTabId) => void;
@@ -679,232 +681,18 @@ function sanitizeFilenamePart(raw: string): string {
     .replace(/^_+|_+$/g, '') || 'halo';
 }
 
-function matchHostedEntriesInRoi(
-  entries: HostedSightlineEntry[],
-  roi: RoiBoxPayload,
-): HostedSightlineEntry[] {
-  if (!entries.length) return [];
-  const norm = normalizeRoi(roi);
-  const cx = 0.5 * (norm.x0_kpc + norm.x1_kpc);
-  const cy = 0.5 * (norm.y0_kpc + norm.y1_kpc);
-  const rCenter = Math.hypot(cx, cy);
-  const halfDiag = 0.5 * Math.hypot(norm.x1_kpc - norm.x0_kpc, norm.y1_kpc - norm.y0_kpc);
-  const rMin = Math.max(0, rCenter - halfDiag);
-  const rMax = Math.max(rMin + 10, rCenter + halfDiag);
+const HOSTED_NO_CELLS_NOTE = 'No simulation cells for this object. Open a local snapshot to cast rays.';
+const NO_SNAPSHOT_NOTE = 'No snapshot loaded on the server.';
+const SERVER_FAILED_NOTE = 'Server unavailable.';
 
-  const inFootprint = entries.filter((entry) => {
-    const b = Number(entry.b_kpc);
-    if (!Number.isFinite(b)) return false;
-    if (Array.isArray(entry.p0) && entry.p0.length >= 2) {
-      const px = entry.p0[0];
-      const py = entry.p0[1];
-      if (px >= norm.x0_kpc && px <= norm.x1_kpc && py >= norm.y0_kpc && py <= norm.y1_kpc) {
-        return true;
-      }
-    }
-    return b >= rMin && b <= rMax;
-  });
-
-  return inFootprint.length >= 3 ? inFootprint : entries;
+function roiRequestBox(r: RoiBoxPayload) {
+  const { x0_kpc, y0_kpc, x1_kpc, y1_kpc, depth_start_frac, depth_end_frac } = r;
+  return { x0_kpc, y0_kpc, x1_kpc, y1_kpc, depth_start_frac, depth_end_frac };
 }
 
-function deriveHosted3DHistogram(
-  roi: RoiBoxPayload,
-  entries: HostedSightlineEntry[],
-  object: CosmicObject | null,
-  nBins = 28,
-): RoiHistogramResponse {
-  const matched = matchHostedEntriesInRoi(entries, roi);
-  const isHosted = matched.length > 0;
-  const seed = hashSeed(
-    `${object?.id ?? 'cgm'}_${roi.x0_kpc.toFixed(1)}_${roi.y0_kpc.toFixed(1)}_${roi.x1_kpc.toFixed(1)}_${roi.depth_start_frac.toFixed(2)}`,
-  );
-  const rng = seededUnit(seed);
-  const gauss = () => {
-    const u1 = Math.max(1e-7, rng());
-    const u2 = rng();
-    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  };
-
-  const logNhVals: number[] = [];
-  const logTVals: number[] = [];
-  const logZVals: number[] = [];
-
-  if (isHosted) {
-    for (const entry of matched) {
-      const bNorm = Math.max(0.05, Math.min(1.5, entry.b_kpc / Math.max(40, (object?.boxSize ?? 320) * 0.5)));
-      const logNHI = entry.logN?.HI ?? entry.logN?.HI_1216 ?? entry.logN_aod?.HI ?? 15.2 - 1.4 * bNorm;
-      const logNOVI = entry.logN?.OVI ?? entry.logN?.OVI_1032 ?? entry.logN_aod?.OVI ?? 14.1 - 0.6 * bNorm;
-      const samplesPerRay = Math.max(6, Math.min(28, Math.round(420 / matched.length)));
-      for (let k = 0; k < samplesPerRay; k += 1) {
-        const warmBranch = rng() < 0.42;
-        const nh = (warmBranch ? -4.2 : -2.9) - 0.85 * bNorm + (logNHI - 15.0) * 0.16 + gauss() * 0.45;
-        const t = (warmBranch ? 5.65 : 4.35) + 0.35 * bNorm + (logNOVI - 14.0) * 0.14 + gauss() * 0.34;
-        const z = -0.65 - 0.55 * bNorm + (logNOVI - 14.0) * 0.22 + gauss() * 0.38;
-        logNhVals.push(Math.max(-6.8, Math.min(0.8, nh)));
-        logTVals.push(Math.max(3.6, Math.min(7.8, t)));
-        logZVals.push(Math.max(-3.2, Math.min(0.6, z)));
-      }
-    }
-  } else {
-    const cx = 0.5 * (roi.x0_kpc + roi.x1_kpc);
-    const cy = 0.5 * (roi.y0_kpc + roi.y1_kpc);
-    const rFrac = Math.min(1.2, Math.hypot(cx, cy) / Math.max(50, (object?.boxSize ?? 320) * 0.5));
-    const nSynth = 640;
-    for (let i = 0; i < nSynth; i += 1) {
-      const hot = rng() < 0.48;
-      logNhVals.push((hot ? -4.3 : -2.8) - 0.9 * rFrac + gauss() * 0.48);
-      logTVals.push((hot ? 5.8 : 4.25) + 0.3 * rFrac + gauss() * 0.38);
-      logZVals.push(-0.75 - 0.5 * rFrac + gauss() * 0.42);
-    }
-  }
-
-  const log_nh = computeClientHistogram('log_nh', 'log₁₀(cm⁻³)', logNhVals, nBins);
-  const log_t = computeClientHistogram('log_t', 'log10(K)', logTVals, nBins);
-  const log_z = computeClientHistogram('log_z', 'log10(Z/Zsun)', logZVals, nBins);
-
-  return {
-    sample_count: log_nh.sample_count,
-    n_bins: nBins,
-    log_nh,
-    log_t,
-    log_z,
-    median: log_nh.median,
-    p16: log_nh.p16,
-    p84: log_nh.p84,
-    sigma_clipped_mean: log_nh.sigma_clipped_mean,
-    source: isHosted ? 'hosted-atlas' : 'synthetic',
-  };
-}
-
-function buildFallbackBundle(
-  roi: RoiBoxPayload,
-  gridN: RoiGridSize,
-  ion: IonTransition,
-  logNThresh: number,
-  entries: HostedSightlineEntry[],
-  activeSpectra: IonSpectrum[],
-  object: CosmicObject | null,
-): RoiBundleResponse {
-  const nRays = gridN * gridN;
-  const nPix = 161;
-  const vMax = 400;
-  const v_kms = Array.from({ length: nPix }, (_, i) => -vMax + (2 * vMax * i) / (nPix - 1));
-
-  const matched = matchHostedEntriesInRoi(entries, roi);
-  const activeIonSpec = activeSpectra.find(
-    (s) =>
-      s.ionId.toLowerCase() === ion.id.toLowerCase() ||
-      s.label.toLowerCase() === ion.label.toLowerCase(),
-  );
-
-  const seed = hashSeed(
-    `${object?.id ?? 'cgm'}_${ion.id}_${gridN}_${roi.x0_kpc.toFixed(1)}_${roi.y1_kpc.toFixed(1)}`,
-  );
-  const rng = seededUnit(seed);
-  const gauss = () => {
-    const u1 = Math.max(1e-7, rng());
-    const u2 = rng();
-    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  };
-
-  const baseLogN =
-    activeIonSpec && Number.isFinite(activeIonSpec.logNTotal) && activeIonSpec.logNTotal > 10
-      ? activeIonSpec.logNTotal
-      : ion.ion === 'HI'
-        ? 15.1
-        : ion.band === 'X-ray'
-          ? 15.0
-          : 13.9;
-
-  const ray_fluxes: number[][] = [];
-  const ray_taus: number[][] = [];
-  const ray_log_ns: number[] = [];
-
-  for (let r = 0; r < nRays; r += 1) {
-    const hosted = matched.length > 0 ? matched[r % matched.length] : null;
-    const hostedLogN =
-      hosted?.logN?.[ion.ion] ??
-      hosted?.logN?.[ion.id] ??
-      hosted?.logN_aod?.[ion.ion] ??
-      hosted?.logN_aod?.[ion.id];
-
-    const logN =
-      typeof hostedLogN === 'number' && Number.isFinite(hostedLogN)
-        ? hostedLogN + gauss() * 0.14
-        : baseLogN + gauss() * 0.55;
-    ray_log_ns.push(logN);
-
-    const nComp = 1 + Math.floor(rng() * 3);
-    const tauArr = new Array<number>(nPix).fill(0);
-    const strengthScale = Math.pow(10, Math.max(-2.5, Math.min(2.2, logN - logNThresh))) * 0.55;
-
-    for (let c = 0; c < nComp; c += 1) {
-      // Slight bulk blueshift / redshift spatial gradient across the ROI
-      const row = Math.floor(r / gridN) / Math.max(1, gridN - 1) - 0.5;
-      const col = (r % gridN) / Math.max(1, gridN - 1) - 0.5;
-      const vCen = col * 95 + row * 45 + gauss() * 48;
-      const bWidth = 18 + rng() * 32;
-      const amp = (strengthScale / nComp) * (0.5 + rng() * 1.1);
-      for (let i = 0; i < nPix; i += 1) {
-        const dv = (v_kms[i] - vCen) / bWidth;
-        tauArr[i] += amp * Math.exp(-dv * dv);
-      }
-    }
-
-    const fluxArr = tauArr.map((t) => Math.exp(-Math.min(12, t)));
-    ray_taus.push(tauArr);
-    ray_fluxes.push(fluxArr);
-  }
-
-  const median_flux: number[] = [];
-  const p16_flux: number[] = [];
-  const p84_flux: number[] = [];
-  const median_tau: number[] = [];
-  const p16_tau: number[] = [];
-  const p84_tau: number[] = [];
-
-  for (let i = 0; i < nPix; i += 1) {
-    const fCol = ray_fluxes.map((rf) => rf[i]).sort((a, b) => a - b);
-    const tCol = ray_taus.map((rt) => rt[i]).sort((a, b) => a - b);
-    median_flux.push(sortedQuantile(fCol, 0.5));
-    p16_flux.push(sortedQuantile(fCol, 0.16));
-    p84_flux.push(sortedQuantile(fCol, 0.84));
-    median_tau.push(sortedQuantile(tCol, 0.5));
-    p16_tau.push(sortedQuantile(tCol, 0.16));
-    p84_tau.push(sortedQuantile(tCol, 0.84));
-  }
-
-  const sortedLogN = ray_log_ns.slice().sort((a, b) => a - b);
-  const covered = sortedLogN.filter((v) => v >= logNThresh).length;
-  const meanLogN = sortedLogN.reduce((a, b) => a + b, 0) / Math.max(1, sortedLogN.length);
-
-  return {
-    summary: {
-      ion_name: ion.ion,
-      ion_label: ion.label,
-      wavelength_a: ion.wavelengthA,
-      v_kms,
-      median_flux,
-      p16_flux,
-      p84_flux,
-      median_tau,
-      p16_tau,
-      p84_tau,
-      n_rays: nRays,
-      covering_fraction: covered / Math.max(1, nRays),
-      log_n_thresh: logNThresh,
-      median_log_n: sortedQuantile(sortedLogN, 0.5),
-      p16_log_n: sortedQuantile(sortedLogN, 0.16),
-      p84_log_n: sortedQuantile(sortedLogN, 0.84),
-      mean_log_n: meanLogN,
-    },
-    grid_n: gridN,
-    ray_fluxes,
-    ray_taus,
-    ray_log_ns,
-    source: matched.length > 0 ? 'hosted-atlas' : 'synthetic',
-  };
+/** Label for real server output; synthetic snapshots (demo presets) say so. */
+export function provenanceLabel(res: { synthetic?: boolean }): string {
+  return res.synthetic ? 'Synthetic demo snapshot' : 'Ray cast';
 }
 
 export class RoiBundlePanel {
@@ -926,7 +714,6 @@ export class RoiBundlePanel {
   private roiBox: RoiBoxPayload = { ...DEFAULT_ROI_BOX };
   private activeObject: CosmicObject | null = null;
   private engineMode: EngineMode = 'hf-cloud';
-  private hostedSightlines: HostedSightlineEntry[] = [];
 
   private hist2D: RoiHistogramDist;
   private hist3D: RoiHistogramResponse | null = null;
@@ -957,7 +744,6 @@ export class RoiBundlePanel {
     this.apiBase = options.apiBase ?? API_BASE;
     this.activeObject = options.getActiveObject?.() ?? null;
     this.engineMode = options.getEngineMode?.() ?? 'hf-cloud';
-    this.hostedSightlines = options.getHostedSightlines?.() ?? [];
 
     this.hist2D = this.deriveDefault2DHistogram(this.roiBox);
 
@@ -1248,12 +1034,6 @@ export class RoiBundlePanel {
     }
   }
 
-  setHostedSightlines(entries: HostedSightlineEntry[]): void {
-    this.hostedSightlines = Array.isArray(entries) ? entries : [];
-    if (this.visible && (this.activeTab === '3d-cells' || this.activeTab === 'bundle')) {
-      void this.refresh();
-    }
-  }
 
   setActiveObject(obj: CosmicObject | null, engineMode?: EngineMode): void {
     this.activeObject = obj;
@@ -1290,8 +1070,6 @@ export class RoiBundlePanel {
     if (obj) this.activeObject = obj;
     const mode = this.options.getEngineMode?.() ?? this.engineMode;
     this.engineMode = mode;
-    const hosted = this.options.getHostedSightlines?.() ?? this.hostedSightlines;
-    if (hosted.length > 0) this.hostedSightlines = hosted;
 
     if (this.activeTab === '2d-pixels') {
       this.loading = false;
@@ -1303,28 +1081,23 @@ export class RoiBundlePanel {
     const seq = ++this.requestSeq;
     this.abortController?.abort();
     this.abortController = new AbortController();
-    const { signal } = this.abortController;
 
     this.loading = true;
     this.statusNote =
       this.activeTab === '3d-cells'
         ? 'Sampling 3D ROI gas cells...'
-        : `Synthesizing ${this.gridSize}×${this.gridSize} ${this.selectedIon.label} bundle...`;
+        : `Casting ${this.gridSize}×${this.gridSize} ${this.selectedIon.label} bundle...`;
     this.updateSourceTag();
 
     if (this.activeTab === '3d-cells') {
-      const serverData = await this.tryFetchServerHistogram(signal);
+      const res = await this.fetchServer<RoiHistogramResponse>('/api/roi/histogram', { n_bins: 28 });
       if (seq !== this.requestSeq) return;
-      if (serverData) {
-        this.hist3D = serverData;
-        this.statusNote = `Rust 3D cells (${formatCount(serverData.sample_count)} cells)`;
+      if (typeof res === 'string' || !res.log_nh || !res.log_t || !res.log_z) {
+        this.hist3D = null;
+        this.statusNote = typeof res === 'string' ? res : SERVER_FAILED_NOTE;
       } else {
-        const derived = deriveHosted3DHistogram(this.roiBox, this.hostedSightlines, this.activeObject, 28);
-        this.hist3D = derived;
-        this.statusNote =
-          derived.source === 'hosted-atlas'
-            ? `Hosted Atlas footprint (${formatCount(derived.sample_count)} samples)`
-            : `Local preview (${formatCount(derived.sample_count)} samples)`;
+        this.hist3D = res;
+        this.statusNote = `${provenanceLabel(res)} ${formatCount(res.sample_count)} cells`;
       }
       this.loading = false;
       this.renderAll();
@@ -1332,27 +1105,24 @@ export class RoiBundlePanel {
     }
 
     // n×n Bundle (16 Ions)
-    const serverBundle = await this.tryFetchServerBundle(signal);
+    const res = await this.fetchServer<RoiBundleResponse>('/api/ray/bundle', {
+      grid_n: this.gridSize,
+      ion: this.selectedIon.ion,
+      log_n_thresh: this.logNThresh,
+    });
     if (seq !== this.requestSeq) return;
-    if (serverBundle) {
-      this.bundleData = serverBundle;
-      this.statusNote = `Rust SALSA ${serverBundle.grid_n}×${serverBundle.grid_n} ${serverBundle.summary.ion_label}`;
+    if (typeof res === 'string' || !res.summary || !Array.isArray(res.summary.v_kms) || !res.summary.v_kms.length) {
+      this.bundleData = null;
+      this.statusNote = typeof res === 'string' ? res : SERVER_FAILED_NOTE;
     } else {
-      const activeSpectra = this.options.getActiveSpectra?.() ?? [];
-      const fallback = buildFallbackBundle(
-        this.roiBox,
-        this.gridSize,
-        this.selectedIon,
-        this.logNThresh,
-        this.hostedSightlines,
-        activeSpectra,
-        this.activeObject,
-      );
-      this.bundleData = fallback;
-      this.statusNote =
-        fallback.source === 'hosted-atlas'
-          ? `Hosted Atlas ${this.gridSize}×${this.gridSize} ${this.selectedIon.label}`
-          : `Synthesized ${this.gridSize}×${this.gridSize} ${this.selectedIon.label}`;
+      this.bundleData = {
+        ...res,
+        grid_n: res.grid_n ?? this.gridSize,
+        ray_fluxes: Array.isArray(res.ray_fluxes) ? res.ray_fluxes : [],
+        ray_taus: Array.isArray(res.ray_taus) ? res.ray_taus : undefined,
+        ray_log_ns: Array.isArray(res.ray_log_ns) ? res.ray_log_ns : [],
+      };
+      this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label}`;
     }
     this.loading = false;
     this.renderAll();
@@ -1378,10 +1148,8 @@ export class RoiBundlePanel {
       csv = lines.join('\n');
     } else if (this.activeTab === '3d-cells') {
       filename = `halosight_roi_3d_cells_${this.activeCellField}_${objSlug}.csv`;
-      const h3 =
-        this.hist3D ??
-        deriveHosted3DHistogram(this.roiBox, this.hostedSightlines, this.activeObject, 28);
-      const d = h3[this.activeCellField];
+      if (!this.hist3D) return;
+      const d = this.hist3D[this.activeCellField];
       const lines = [
         `# field=${d.field},unit=${d.unit},samples=${d.sample_count},median=${d.median.toFixed(6)},p16=${d.p16.toFixed(6)},p84=${d.p84.toFixed(6)},sigma_clipped_mean=${d.sigma_clipped_mean.toFixed(6)}`,
         'bin_lo,bin_center,bin_hi,count',
@@ -1395,17 +1163,8 @@ export class RoiBundlePanel {
     } else {
       const ionSlug = sanitizeFilenamePart(this.selectedIon.ion);
       filename = `halosight_roi_bundle_${ionSlug}_${this.gridSize}x${this.gridSize}_${objSlug}.csv`;
-      const b =
-        this.bundleData ??
-        buildFallbackBundle(
-          this.roiBox,
-          this.gridSize,
-          this.selectedIon,
-          this.logNThresh,
-          this.hostedSightlines,
-          this.options.getActiveSpectra?.() ?? [],
-          this.activeObject,
-        );
+      const b = this.bundleData;
+      if (!b) return;
       const s = b.summary;
       const lines = [
         `# ion=${s.ion_name},label=${s.ion_label},n_rays=${s.n_rays},grid=${b.grid_n}x${b.grid_n},covering_fraction=${s.covering_fraction.toFixed(6)},log_n_thresh=${s.log_n_thresh.toFixed(3)},median_log_n=${s.median_log_n.toFixed(4)}`,
@@ -1440,89 +1199,32 @@ export class RoiBundlePanel {
 
   // ===== Network Helpers =====
 
-  private async tryFetchServerHistogram(signal: AbortSignal): Promise<RoiHistogramResponse | null> {
-    if (this.engineMode !== 'rust-local' && !this.apiBase) {
-      return null;
-    }
-    try {
-      const res = await fetch(`${this.apiBase}/api/roi/histogram`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal,
-        body: JSON.stringify({
-          roi: {
-            x0_kpc: this.roiBox.x0_kpc,
-            y0_kpc: this.roiBox.y0_kpc,
-            x1_kpc: this.roiBox.x1_kpc,
-            y1_kpc: this.roiBox.y1_kpc,
-            depth_start_frac: this.roiBox.depth_start_frac,
-            depth_end_frac: this.roiBox.depth_end_frac,
-          },
-          n_bins: 28,
-          object_id: this.activeObject?.id ?? null,
-          scale: this.activeObject?.scale ?? null,
-        }),
-      });
-      if (!res.ok) return null;
-      const json = (await res.json()) as Partial<RoiHistogramResponse>;
-      if (!json.log_nh || !json.log_t || !json.log_z) return null;
-      return {
-        sample_count: json.sample_count ?? json.log_nh.sample_count,
-        n_bins: json.n_bins ?? json.log_nh.counts.length,
-        log_nh: json.log_nh,
-        log_t: json.log_t,
-        log_z: json.log_z,
-        median: json.median ?? json.log_nh.median,
-        p16: json.p16 ?? json.log_nh.p16,
-        p84: json.p84 ?? json.log_nh.p84,
-        sigma_clipped_mean: json.sigma_clipped_mean ?? json.log_nh.sigma_clipped_mean,
-        source: 'rust-server',
-      };
-    } catch {
-      return null;
-    }
+  /** Local snapshots live in the server (`state.loaded`); hosted catalog objects have no cells there. */
+  private isLocalObject(): boolean {
+    const obj = this.activeObject;
+    return this.engineMode === 'rust-local' || Boolean(obj?.hdf5Path) || Boolean(obj?.id.startsWith('native-'));
   }
 
-  private async tryFetchServerBundle(signal: AbortSignal): Promise<RoiBundleResponse | null> {
-    if (this.engineMode !== 'rust-local' && !this.apiBase) {
-      return null;
-    }
+  /** POST an ROI request for the loaded snapshot; returns the payload or the reason it cannot be shown. */
+  private async fetchServer<T extends { snapshot_source?: string }>(
+    path: string,
+    extra: Record<string, unknown>,
+  ): Promise<T | string> {
+    if (!this.isLocalObject()) return HOSTED_NO_CELLS_NOTE;
     try {
-      const res = await fetch(`${this.apiBase}/api/ray/bundle`, {
+      const res = await fetch(`${this.apiBase}${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
-        signal,
-        body: JSON.stringify({
-          roi: {
-            x0_kpc: this.roiBox.x0_kpc,
-            y0_kpc: this.roiBox.y0_kpc,
-            x1_kpc: this.roiBox.x1_kpc,
-            y1_kpc: this.roiBox.y1_kpc,
-            depth_start_frac: this.roiBox.depth_start_frac,
-            depth_end_frac: this.roiBox.depth_end_frac,
-          },
-          grid_n: this.gridSize,
-          ion: this.selectedIon.ion,
-          log_n_thresh: this.logNThresh,
-          object_id: this.activeObject?.id ?? null,
-          scale: this.activeObject?.scale ?? null,
-        }),
+        signal: this.abortController?.signal,
+        // No object_id: the server would synthesize a stand-in snapshot for it.
+        body: JSON.stringify({ roi: roiRequestBox(this.roiBox), ...extra }),
       });
-      if (!res.ok) return null;
-      const json = await readPayload<Partial<RoiBundleResponse>>(res);
-      if (!json.summary || !Array.isArray(json.summary.v_kms) || json.summary.v_kms.length === 0) {
-        return null;
-      }
-      return {
-        summary: json.summary,
-        grid_n: json.grid_n ?? this.gridSize,
-        ray_fluxes: Array.isArray(json.ray_fluxes) ? json.ray_fluxes : [],
-        ray_taus: Array.isArray(json.ray_taus) ? json.ray_taus : undefined,
-        ray_log_ns: Array.isArray(json.ray_log_ns) ? json.ray_log_ns : [],
-        source: 'rust-server',
-      };
+      if (!res.ok) return SERVER_FAILED_NOTE;
+      const json = await readPayload<T>(res);
+      if (String(json.snapshot_source ?? '').startsWith('rust-object:')) return NO_SNAPSHOT_NOTE;
+      return json;
     } catch {
-      return null;
+      return SERVER_FAILED_NOTE;
     }
   }
 
@@ -1734,10 +1436,11 @@ export class RoiBundlePanel {
     }
 
     if (this.activeTab === '3d-cells') {
-      const h3 =
-        this.hist3D ??
-        deriveHosted3DHistogram(this.roiBox, this.hostedSightlines, this.activeObject, 28);
-      const d = h3[this.activeCellField];
+      if (!this.hist3D) {
+        this.statsGridEl.innerHTML = '';
+        return;
+      }
+      const d = this.hist3D[this.activeCellField];
       this.statsGridEl.innerHTML = this.buildStatCards([
         { label: 'Samples', value: formatCount(d.sample_count) },
         { label: 'Median', value: formatNum(d.median, 2), accent: true },
@@ -1747,17 +1450,11 @@ export class RoiBundlePanel {
       return;
     }
 
-    const bundle =
-      this.bundleData ??
-      buildFallbackBundle(
-        this.roiBox,
-        this.gridSize,
-        this.selectedIon,
-        this.logNThresh,
-        this.hostedSightlines,
-        this.options.getActiveSpectra?.() ?? [],
-        this.activeObject,
-      );
+    const bundle = this.bundleData;
+    if (!bundle) {
+      this.statsGridEl.innerHTML = '';
+      return;
+    }
     const s = bundle.summary;
     const fcPct = `${Math.round(s.covering_fraction * 100)}%`;
     const peakTau = s.median_tau.length > 0 ? Math.max(...s.median_tau) : 0;
@@ -1835,25 +1532,23 @@ export class RoiBundlePanel {
         palette,
       );
     } else if (this.activeTab === '3d-cells') {
-      const h3 =
-        this.hist3D ??
-        deriveHosted3DHistogram(this.roiBox, this.hostedSightlines, this.activeObject, 28);
+      const h3 = this.hist3D;
+      if (!h3) {
+        this.drawUnavailable(ctx, cssW, cssH, palette.muted);
+        ctx.restore();
+        return;
+      }
       const meta = CELL_FIELD_META[this.activeCellField];
       this.canvasEl.setAttribute('aria-label', `3D gas cell histogram for ${meta.axis}`);
       const barColor = light ? meta.accentLight : meta.accentDark;
       this.drawHistogramCanvas(ctx, cssW, cssH, h3[this.activeCellField], meta.axis, barColor, palette);
     } else {
-      const bundle =
-        this.bundleData ??
-        buildFallbackBundle(
-          this.roiBox,
-          this.gridSize,
-          this.selectedIon,
-          this.logNThresh,
-          this.hostedSightlines,
-          this.options.getActiveSpectra?.() ?? [],
-          this.activeObject,
-        );
+      const bundle = this.bundleData;
+      if (!bundle) {
+        this.drawUnavailable(ctx, cssW, cssH, palette.muted);
+        ctx.restore();
+        return;
+      }
       this.canvasEl.setAttribute(
         'aria-label',
         `${bundle.grid_n}x${bundle.grid_n} ${bundle.summary.ion_label} sightline bundle spectrum: ← Toward Observer (blueshift) to Away → (redshift)`,
@@ -1862,6 +1557,16 @@ export class RoiBundlePanel {
     }
 
     ctx.restore();
+  }
+
+  private drawUnavailable(ctx: CanvasRenderingContext2D, w: number, h: number, color: string): void {
+    const msg = this.loading ? '' : this.statusNote;
+    this.canvasEl.setAttribute('aria-label', msg || 'Loading');
+    ctx.fillStyle = color;
+    ctx.font = `12px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(msg, w * 0.5, h * 0.5, w - 24);
   }
 
   private drawHistogramCanvas(

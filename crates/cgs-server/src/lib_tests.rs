@@ -2498,6 +2498,55 @@ use std::io::Read;
         assert_eq!(bundle.summary.ion_name, "OVI");
         assert!(!bundle.summary.v_kms.is_empty());
         assert_eq!(bundle.ray_fluxes.len(), 4);
+        // A catalog object_id is served from a synthesized snapshot and must say so.
+        let bundle_json: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle_json["synthetic"], true);
+        assert_eq!(bundle_json["snapshot_source"], "rust-object:cgm-488530");
+        let hist_json: serde_json::Value = serde_json::from_slice(&bytes_h).unwrap();
+        assert_eq!(hist_json["synthetic"], true);
+    }
+
+    #[tokio::test]
+    async fn test_ray_bundle_reports_loaded_snapshot_provenance() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-provenance-{}",
+            std::process::id()
+        ));
+        let body = serde_json::json!({
+            "roi": { "x0_kpc": -30.0, "y0_kpc": -30.0, "x1_kpc": 30.0, "y1_kpc": 30.0,
+                     "depth_start_frac": 0.0, "depth_end_frac": 1.0 },
+            "grid_n": 2, "ion": "OVI"
+        });
+        // (format override, source label, expected synthetic)
+        let cases = [
+            (Some(cgs_core::SimFormat::NumpyNpz), "user-file.npz", false),
+            (None, "demo-cgm", true),
+        ];
+        for (format, source, expect_synth) in cases {
+            let state = AppState::new("ui/dist", &tmp_cache);
+            let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+            if let Some(f) = format {
+                snap.meta.format = f;
+            }
+            state.load_snapshot_blocking(snap, source.to_string());
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ray/bundle")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["snapshot_source"], source);
+            assert_eq!(json["synthetic"], expect_synth, "source {source}");
+            assert_eq!(json["grid_n"], 2);
+        }
     }
 
     #[tokio::test]
