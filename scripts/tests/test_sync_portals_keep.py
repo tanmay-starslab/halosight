@@ -15,7 +15,7 @@ SCRIPT = REPO / "scripts" / "sync_portals.sh"
 
 
 def keep_list():
-    body = re.search(r"HALOSIGHT_KEEP=\((.*?)\)", SCRIPT.read_text(), re.S).group(1)
+    body = re.search(r"HALOSIGHT_KEEP=\((.*?)^\)", SCRIPT.read_text(), re.S | re.M).group(1)
     return re.findall(r'"([^"]+)"', body)
 
 

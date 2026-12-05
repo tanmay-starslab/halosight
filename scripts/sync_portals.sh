@@ -24,6 +24,14 @@ HALOSIGHT_KEEP=(
   "shared/js/progressive_lod.js"
   "cgm/js/viewer3d.js"
   "cgm/js/vizload.js"
+  # LOD-window columns, strict shader patches and shader guards (#1567: the upstream portal repos do not have them yet)
+  "cgm/js/raymarch.js"
+  "icm/js/raymarch.js"
+  "icm/js/viewer3d.js"
+  "igm/js/raymarch.js"
+  "igm/js/viewer3d.js"
+  "ism/js/raymarch.js"
+  "ism/js/viewer3d.js"
   # born in HaloSight, no upstream copy: a re-sync deletes portals/cgm and portals/shared wholesale
   "cgm/js/renderStudioCompat.js"
   "cgm/js/webgpu_engine.js"

@@ -376,6 +376,23 @@ export function packMacro(gas, stars, M) {
   return out;
 }
 
+/* Levels bound to the three shader slots (uHalf.x > uHalf.y > uHalf.z, nested boxes) at sliding-window index winIdx
+   (0..2), prefix "L" (gas) or "S" (stars). Volume mode slides all three. A column (integral or emission mode) is a sum
+   along the whole ray, so slot 0 stays L0/S0 (with the r_mask sphere) and only the two inner slots slide: the column
+   of a pixel then does not change with zoom, and the finest levels still sharpen the view. */
+export function lodWindow(winIdx, column, prefix = "L") {
+  const all = [0, 1, 2, 3, 4].map(i => prefix + i);
+  return column && winIdx > 0 ? [all[0], ...all.slice(winIdx + 1, winIdx + 3)] : all.slice(winIdx, winIdx + 3);
+}
+
+/* Shader patch chain in which every target must exist: a replace that silently matches nothing would drop a
+   declaration and blank the 3D view. strictPatch(src).replace(a, b)...src */
+export function strictPatch(src) {
+  return {src, replace(a, b) {
+    if (!src.includes(a)) throw new Error(`raymarch.js patch target missing: ${String(a).slice(0, 80)}`);
+    return strictPatch(src.replace(a, b)); }};
+}
+
 /* opts: {n} (cube size, default 256). Every sampler starts bound to an empty 1³ texture; the viewer binds levels. */
 export function makeMaterial(T, opts = {}) {
   const e1 = new T.Data3DTexture(new Uint8Array(1), 1, 1, 1); e1.format = T.RedFormat; e1.needsUpdate = true;
@@ -414,7 +431,7 @@ export function makeMaterial(T, opts = {}) {
 }
 
 /* ---- Story variant (explainer v2, DESIGN_final §3.4, U_stage) ------------------------------------------------------------
-   The explorer's VERT/FRAG/makeMaterial above are untouched (their generated GLSL is byte-identical; tests/js/raymarch_parity.mjs).
+   The explorer's VERT/FRAG/makeMaterial above are untouched.
    FRAG_STORY reuses every helper of FRAG (decode, exact/fast sampling, level pick, LOD, TF lookup, shading, velocity) and
    replaces only main(), compiled with `#define STORY` (ShaderMaterial.defines). The story main is volume mode only: no stars,
    no integral or composite branches. What it adds:
