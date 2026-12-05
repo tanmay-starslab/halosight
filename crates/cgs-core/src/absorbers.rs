@@ -229,7 +229,14 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
     let &(a, b, n, _, _) = seg;
     // No finite v_los at all: report 0 rather than NaN (JSON has no NaN).
     let v = mean_v(seg).unwrap_or(0.0);
-    let var = col_mean(samples, col, (a, b), |s| s.v_los_kms, |x| (x - v) * (x - v), 0.0);
+    let var = col_mean(
+        samples,
+        col,
+        (a, b),
+        |s| s.v_los_kms,
+        |x| (x - v) * (x - v),
+        0.0,
+    );
     Absorber {
         ion: ion.spec().name.to_string(),
         sample_start: a,
@@ -239,9 +246,30 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
         log_n: n.log10(),
         v_los_kms: v,
         sigma_v_kms: var.max(0.0).sqrt(),
-        log_t: col_mean(samples, col, (a, b), |s| s.temp_k, |x| x.max(1.0).log10(), 0.0),
-        log_nh: col_mean(samples, col, (a, b), |s| s.nh_cm3, |x| x.max(1e-30).log10(), -30.0),
-        log_z: col_mean(samples, col, (a, b), |s| s.z_zsun, |x| x.max(1e-10).log10(), -10.0),
+        log_t: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.temp_k,
+            |x| x.max(1.0).log10(),
+            0.0,
+        ),
+        log_nh: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.nh_cm3,
+            |x| x.max(1e-30).log10(),
+            -30.0,
+        ),
+        log_z: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.z_zsun,
+            |x| x.max(1e-10).log10(),
+            -10.0,
+        ),
     }
 }
 
@@ -512,12 +540,19 @@ mod tests {
         // Audit trace: A (N=1e13, v=0), B (5e13, v=9), C (1e15, v=18), one cell each.
         // C is cut in pass 1, B joins C (|9-18| <= 10), A stays apart (|0-17.6| > 10).
         let per_cell = |nn: f64| nn / KPC_TO_CM;
-        let s = ray(&[(40, 41, per_cell(1e13), 0.0), (41, 42, per_cell(5e13), 9.0), (42, 43, per_cell(1e15), 18.0)]);
+        let s = ray(&[
+            (40, 41, per_cell(1e13), 0.0),
+            (41, 42, per_cell(5e13), 9.0),
+            (42, 43, per_cell(1e15), 18.0),
+        ]);
         let fwd = spice_extract(&s, IonId::HI, &SpiceConfig::default());
         assert_eq!(ranges(&fwd), vec![(40, 41), (41, 43)]);
         let rev = spice_extract(&reversed(&s), IonId::HI, &SpiceConfig::default());
         assert_eq!(ranges(&rev), vec![(57, 59), (59, 60)]);
-        assert!((fwd[0].log_n - rev[1].log_n).abs() < 1e-12 && (fwd[1].log_n - rev[0].log_n).abs() < 1e-12);
+        assert!(
+            (fwd[0].log_n - rev[1].log_n).abs() < 1e-12
+                && (fwd[1].log_n - rev[0].log_n).abs() < 1e-12
+        );
     }
 
     #[test]
@@ -525,7 +560,9 @@ mod tests {
         // Deterministic LCG: log-uniform densities over 4 dex, v in [-40, 40] km/s, ~20% empty cells.
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         let mut rnd = || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
         let mut s = ray(&[]);
@@ -536,14 +573,27 @@ mod tests {
             c.v_los_kms = -40.0 + 80.0 * rnd();
         }
         for frac in [0.8, 0.5, 0.1] {
-            let cfg = SpiceConfig { frac, ..Default::default() };
+            let cfg = SpiceConfig {
+                frac,
+                ..Default::default()
+            };
             let fwd = spice_extract(&s, IonId::HI, &cfg);
             let rev = spice_extract(&reversed(&s), IonId::HI, &cfg);
-            assert!(fwd.len() > 3, "frac {frac}: want a non-trivial catalog, got {}", fwd.len());
-            let mirrored: Vec<(usize, usize)> = rev.iter().rev().map(|a| (100 - a.sample_end, 100 - a.sample_start)).collect();
+            assert!(
+                fwd.len() > 3,
+                "frac {frac}: want a non-trivial catalog, got {}",
+                fwd.len()
+            );
+            let mirrored: Vec<(usize, usize)> = rev
+                .iter()
+                .rev()
+                .map(|a| (100 - a.sample_end, 100 - a.sample_start))
+                .collect();
             assert_eq!(ranges(&fwd), mirrored, "frac {frac}");
             for (f, r) in fwd.iter().zip(rev.iter().rev()) {
-                assert!((f.log_n - r.log_n).abs() < 1e-12 && (f.v_los_kms - r.v_los_kms).abs() < 1e-9);
+                assert!(
+                    (f.log_n - r.log_n).abs() < 1e-12 && (f.v_los_kms - r.v_los_kms).abs() < 1e-9
+                );
             }
         }
     }
@@ -553,8 +603,14 @@ mod tests {
         // SALSA splits only when |dv| > velocity_res.
         let at = |v: f64| ray(&[(40, 45, 1e-8, 0.0), (45, 46, 2e-9, v)]);
         let cfg = SpiceConfig::default();
-        assert_eq!(ranges(&spice_extract(&at(10.0), IonId::HI, &cfg)), vec![(40, 46)]);
-        assert_eq!(ranges(&spice_extract(&at(10.001), IonId::HI, &cfg)), vec![(40, 45), (45, 46)]);
+        assert_eq!(
+            ranges(&spice_extract(&at(10.0), IonId::HI, &cfg)),
+            vec![(40, 46)]
+        );
+        assert_eq!(
+            ranges(&spice_extract(&at(10.001), IonId::HI, &cfg)),
+            vec![(40, 45), (45, 46)]
+        );
     }
 
     #[test]
@@ -566,7 +622,11 @@ mod tests {
         s[41].z_zsun = f64::NAN;
         let a = &spice_extract(&s, IonId::HI, &SpiceConfig::default())[0];
         assert!((a.v_los_kms - 25.0).abs() < 1e-12 && a.sigma_v_kms < 1e-9);
-        assert!((a.log_t - 4.0).abs() < 1e-12 && (a.log_nh + 3.0).abs() < 1e-12 && (a.log_z + 1.0).abs() < 1e-12);
+        assert!(
+            (a.log_t - 4.0).abs() < 1e-12
+                && (a.log_nh + 3.0).abs() < 1e-12
+                && (a.log_z + 1.0).abs() < 1e-12
+        );
         // The column itself is unaffected.
         assert!((a.log_n - (1e-8 * 6.0 * KPC_TO_CM).log10()).abs() < 1e-12);
 
@@ -581,12 +641,19 @@ mod tests {
 
     #[test]
     fn config_accepts_salsa_names_and_rejects_unknown_keys() {
-        let cfg: SpiceConfig = serde_json::from_str(r#"{"velocity_res": 20, "absorber_min": 13.5}"#).unwrap();
-        assert_eq!((cfg.frac, cfg.velocity_res_kms, cfg.log_n_min), (0.8, 20.0, Some(13.5)));
+        let cfg: SpiceConfig =
+            serde_json::from_str(r#"{"velocity_res": 20, "absorber_min": 13.5}"#).unwrap();
+        assert_eq!(
+            (cfg.frac, cfg.velocity_res_kms, cfg.log_n_min),
+            (0.8, 20.0, Some(13.5))
+        );
         let cfg: SpiceConfig = serde_json::from_str(r#"{"velocity_res_kms": 5}"#).unwrap();
         assert_eq!(cfg.velocity_res_kms, 5.0);
         for bad in [r#"{"velocity_rez": 20}"#, r#"{"fraction": 0.5}"#] {
-            assert!(serde_json::from_str::<SpiceConfig>(bad).is_err(), "{bad} must be rejected");
+            assert!(
+                serde_json::from_str::<SpiceConfig>(bad).is_err(),
+                "{bad} must be rejected"
+            );
         }
         // Serialisation keeps the canonical names.
         let v = serde_json::to_value(SpiceConfig::default()).unwrap();
