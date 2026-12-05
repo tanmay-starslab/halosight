@@ -17,6 +17,8 @@ const SAT_FLUX = 0.05;
 const SAT_TAU0 = 5;
 const DAMPED_LOGN = 19;
 const LOOSE_DEX = 1;
+// Savage & Sembach (1991): N_a = 3.768e14 / (f lambda[A]) * integral tau_a dv [km/s], cm^-2.
+const AOD_CONST = 3.768e14;
 const CHI2NU_POOR = 2;
 const BOUND_TOL = 1e-3;
 // cgs-core voigt_fit LOG_N_MIN/MAX and B_KMS_MIN/MAX: the LM box limits.
@@ -33,6 +35,10 @@ export interface FitComponent {
   b: number;
   db: number | null;
   flags: number;
+  /** Lower limit (NOERR, or SAT without DAMPED), as the website's `isLowerLimit`. */
+  limit: boolean;
+  /** The column a limit reports: min(fitted log N, its AOD share), never a fitted value alone. */
+  logNLo: number | null;
 }
 
 export interface IonFit {
@@ -194,8 +200,11 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
       b: c.b_kms,
       db: satNoErr ? null : finiteOrNull(c.b_err_kms),
       flags,
+      limit: Boolean(flags & FIT_FLAGS.NOERR) || (Boolean(flags & FIT_FLAGS.SAT) && !(flags & FIT_FLAGS.DAMPED)),
+      logNLo: null as number | null,
     };
   });
+  annotateLimits(components, aodLogN(inp, vel, model, atom));
   return {
     ionId: spec.ionId,
     label: spec.label,
@@ -210,6 +219,53 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
     model,
     profiles,
   };
+}
+
+/**
+ * Apparent optical depth column of the noisy data over the pixels the model absorbs (model < 0.99), with
+ * F clipped below at its 1 sigma (Savage & Sembach 1991). For saturated or unresolved lines this underestimates
+ * the column, which is what a lower limit needs.
+ */
+export function aodLogN(
+  inp: FitInput,
+  vel: ArrayLike<number>,
+  model: ArrayLike<number>,
+  atom: { lam0_A: number; f: number },
+): number | null {
+  const { noisy } = inp.spec;
+  const sigma = fitSigma(inp);
+  let integral = 0;
+  for (let i = 1; i < vel.length && i < noisy.length; i++) {
+    if (!(model[i] < 0.99)) continue;
+    const f = Math.min(1, Math.max(noisy[i], sigma[i], 1e-3));
+    integral += -Math.log(f) * Math.abs(vel[i] - vel[i - 1]);
+  }
+  const n = (AOD_CONST / (atom.f * atom.lam0_A)) * integral;
+  return n > 0 ? Math.log10(n) : null;
+}
+
+/**
+ * Lower limits as the website (portals/cgm/js/state.js shareLimits, tngsight.search.annotate_limits): the AOD
+ * column minus the measured components is shared among the limits in proportion to their fitted N, and each
+ * limit reports min(fitted log N, its share), so the limits never add up to more than the AOD column.
+ */
+function annotateLimits(comps: FitComponent[], aod: number | null): void {
+  let measured = 0;
+  let limits = 0;
+  for (const c of comps) {
+    if (c.limit) limits += 10 ** c.logN;
+    else measured += 10 ** c.logN;
+  }
+  if (!(limits > 0)) return;
+  if (aod === null) {
+    for (const c of comps) if (c.limit) c.logNLo = null;
+    return;
+  }
+  const total = 10 ** aod;
+  const pool = total - measured > 0 ? total - measured : (total * limits) / (limits + measured);
+  for (const c of comps) {
+    if (c.limit) c.logNLo = Math.min(c.logN, Math.log10(pool) + c.logN - Math.log10(limits));
+  }
 }
 
 /** Cache key: the noisy flux and its errors carry the ray, R, S/N, window and seed. */
@@ -246,7 +302,12 @@ export function formatFitComponent(c: FitComponent): string {
   const q = fitQuality(c);
   const pm = (x: number | null, d: number): string => (x === null ? '' : ` ± ${x.toFixed(d)}`);
   const v = `v = ${c.v >= 0 ? '+' : ''}${c.v.toFixed(1)}${pm(c.dv, 1)}`;
-  const n = q === 'sat' ? `log N > ${c.logN.toFixed(2)} sat` : `log N = ${c.logN.toFixed(2)}${pm(c.dlogN, 2)}`;
+  const sat = c.flags & FIT_FLAGS.SAT ? ' sat' : '';
+  const n = c.limit
+    ? c.logNLo === null
+      ? `log N: lower limit${sat}`
+      : `log N > ${c.logNLo.toFixed(2)}${sat}`
+    : `log N = ${c.logN.toFixed(2)}${pm(c.dlogN, 2)}`;
   const tag = q === 'bound' ? ' [bound]' : q === 'unconstrained' ? ' [unconstrained]' : '';
   return `${v}, ${n}, b = ${c.b.toFixed(1)}${pm(c.db, 1)}${tag}`;
 }
@@ -258,7 +319,8 @@ export function fitsToCsv(fits: IonFit[], meta: string[]): string {
   const rows = [
     ...meta.map((m) => `# ${m.replace(/[\r\n]+/g, ' ')}`),
     '# fitter: cgs-core auto_deblend_voigt (LM + LSF, BIC k=0..6); flags: 1 SAT (log N lower limit), 2 BOUND, 8 POORFIT, 32 NOERR, 64 DAMPED, 256 CAP',
-    'ion,component,v_kms,v_err_kms,logN_cm2,logN_err_dex,b_kms,b_err_kms,quality,flags,n_comp,chi2_nu,n_pix,R,lsf',
+    '# logN_lower: lower limit for saturated or degenerate components (logN and errors left empty); AOD share as the website',
+    'ion,component,v_kms,v_err_kms,logN_cm2,logN_err_dex,logN_lower,b_kms,b_err_kms,quality,flags,n_comp,chi2_nu,n_pix,R,lsf',
   ];
   for (const f of fits) {
     f.components.forEach((c, i) => {
@@ -267,11 +329,12 @@ export function fitsToCsv(fits: IonFit[], meta: string[]): string {
           f.label.replace(/,/g, ' '),
           i + 1,
           csvCell(c.v, 2),
-          csvCell(c.dv, 2),
-          csvCell(c.logN, 3),
-          csvCell(c.dlogN, 3),
+          csvCell(c.limit ? null : c.dv, 2),
+          csvCell(c.limit ? null : c.logN, 3),
+          csvCell(c.limit ? null : c.dlogN, 3),
+          csvCell(c.limit ? c.logNLo : null, 3),
           csvCell(c.b, 2),
-          csvCell(c.db, 2),
+          csvCell(c.limit ? null : c.db, 2),
           fitQuality(c),
           c.flags,
           f.nComp,

@@ -1084,6 +1084,7 @@ export class SpectraPane {
   private fitShown = new Map<string, IonFit>();
   private fitPending = new Set<string>();
   private fitFailed = new Map<string, string>();
+  private fitQueue = new Map<string, FitInput>();
   private fitAbort: AbortController | null = null;
   private fitTimer = 0;
   /** Base noise seed the server used for the current spectra. */
@@ -5566,6 +5567,12 @@ export class SpectraPane {
     this.el.querySelector('[data-toggle="fit"]')?.addEventListener('click', () => {
       const next = !store.get().spectraControls.showFitComponents;
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      this.fitAbort?.abort();
+      this.fitAbort = null;
+      window.clearTimeout(this.fitTimer);
+      this.fitTimer = 0;
+      this.fitQueue.clear();
+      this.fitPending.clear();
       this.fitFailed.clear();
       store.updateSpectraControls({ showFitComponents: next });
       this.syncInspector();
@@ -6613,34 +6620,38 @@ export class SpectraPane {
     const bypass = settingsStore.get().lsfMode === 'none';
     // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
     const cos =
-      !bypass && this.lastSource === 'rust-local' && spec.band === 'UV' &&
+      !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
       (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? c.uvLsf ?? null : null;
     return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
   }
 
-  /** Match fits to the shown spectra; request the missing ones (debounced, one abortable batch). */
+  /** Match fits to the shown spectra; queue the missing ones and flush the whole queue after 200 ms. */
   private ensureFits(st: StudioState): void {
     this.fitShown.clear();
     if (!st.spectraControls.showFitComponents) return;
-    const missing: Array<[string, FitInput]> = [];
     for (const spec of this.getVisibleSpectra()) {
       if (spec.noisy.length !== spec.velocity.length || spec.velocity.length < 5) continue;
       const inp = this.fitInputFor(spec, st);
       const key = fitCacheKey(inp);
       const hit = this.fitCache.get(key);
       if (hit) this.fitShown.set(spec.ionId, hit);
-      else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) missing.push([key, inp]);
+      else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) {
+        this.fitPending.add(key);
+        this.fitQueue.set(key, inp);
+      }
     }
-    if (missing.length === 0) return;
-    for (const [key] of missing) this.fitPending.add(key);
-    window.clearTimeout(this.fitTimer);
-    this.fitTimer = window.setTimeout(() => void this.runFits(missing), 200);
+    if (this.fitQueue.size === 0 || this.fitTimer) return;
+    this.fitTimer = window.setTimeout(() => {
+      this.fitTimer = 0;
+      const batch = [...this.fitQueue];
+      this.fitQueue.clear();
+      void this.runFits(batch);
+    }, 200);
   }
 
   private async runFits(batch: Array<[string, FitInput]>): Promise<void> {
-    this.fitAbort?.abort();
-    const ctl = new AbortController();
-    this.fitAbort = ctl;
+    // One controller per switch-on: turning the switch off aborts every batch in flight.
+    const ctl = (this.fitAbort ??= new AbortController());
     const done = await Promise.allSettled(batch.map(([, inp]) => requestIonFit(inp, ctl.signal)));
     batch.forEach(([key], i) => {
       this.fitPending.delete(key);

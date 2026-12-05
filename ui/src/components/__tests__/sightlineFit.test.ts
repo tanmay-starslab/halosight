@@ -126,14 +126,31 @@ describe('sightline fit flags and readout', () => {
     assert.equal(formatFitComponent(fit.components[1]), 'v = +40.0 ± 1.2, log N = 13.60 ± 0.05, b = 15.0 ± 2.0');
   });
 
-  it('marks a saturated component as a lower limit without errors', () => {
-    const fit = parseFitResult(reply([[0, 0.5, 15.8, 0.6, 6, 1]], 0.99) as any, input());
+  it('reports a saturated component as a lower limit at or below the true column', () => {
+    // Truth: O VI log N = 15.0, b = 10 km/s, black core. The fit lands on the flat part of the curve of growth
+    // (log N 16.5, as the H I fit on the QA ray did), so the fitted value is not a limit; the AOD share is.
+    const truth = 15.0;
+    const tau0 = (1.4975e-15 * 10 ** truth * 0.1325 * 1031.9261) / 10;
+    const noisy = Float32Array.from({ length: 301 }, (_, i) => Math.exp(-tau0 * Math.exp(-(((-600 + 4 * i) / 10) ** 2))));
+    const fit = parseFitResult(reply([[0, 0.5, 16.5, 0.6, 6, 1]], 0.99) as any, input(spectrum({ noisy })));
     const c = fit.components[0];
     assert.ok(c.flags & FIT_FLAGS.SAT);
     assert.ok(c.flags & FIT_FLAGS.NOERR);
     assert.equal(c.dlogN, null);
     assert.equal(fitQuality(c), 'sat');
-    assert.ok(formatFitComponent(c).includes('log N > 15.80 sat'));
+    assert.ok(c.limit);
+    assert.ok(c.logNLo !== null && c.logNLo <= truth && c.logNLo > truth - 1.5, `limit ${c.logNLo}`);
+    assert.ok(formatFitComponent(c).includes(`log N > ${c.logNLo.toFixed(2)} sat`));
+  });
+
+  it('never reports a limit above the fitted column, and gives no number without data', () => {
+    const tau0 = 3;
+    const noisy = Float32Array.from({ length: 301 }, (_, i) => Math.exp(-tau0 * Math.exp(-(((-600 + 4 * i) / 30) ** 2))));
+    const c = parseFitResult(reply([[0, 0.5, 13.2, 0.6, 6, 1]], 0.99) as any, input(spectrum({ noisy }))).components[0];
+    assert.ok(c.limit && c.logNLo !== null && c.logNLo <= 13.2);
+    const flat = parseFitResult(reply([[0, 0.5, 15.8, 0.6, 6, 1]], 0.99) as any, input()).components[0];
+    assert.equal(flat.logNLo, null);
+    assert.ok(formatFitComponent(flat).includes('log N: lower limit sat'));
   });
 
   it('flags bound, unconstrained, poor and capped fits', () => {
@@ -158,11 +175,18 @@ describe('sightline fit flags and readout', () => {
 
   it('writes a CSV with provenance header, empty error cells for lower limits', () => {
     const ok = parseFitResult(reply([[10, 1, 13.6, 0.05, 15, 2]]) as any, input());
-    const sat = parseFitResult(reply([[0, 0.5, 15.8, 0.6, 6, 1]], 0.99) as any, input(spectrum({ ionId: 'CIV_1548', label: 'CIV 1548' })));
+    const satFlux = Float32Array.from({ length: 301 }, (_, i) => Math.exp(-40 * Math.exp(-(((-600 + 4 * i) / 8) ** 2))));
+    const sat = parseFitResult(
+      reply([[0, 0.5, 15.8, 0.6, 6, 1]], 0.99) as any,
+      input(spectrum({ ionId: 'CIV_1548', label: 'CIV 1548', noisy: satFlux })),
+    );
     const csv = fitsToCsv([ok, sat], ['object: test', 'ray: s1']).trim().split('\n');
     assert.equal(csv[0], '# object: test');
-    assert.match(csv[3], /^ion,component,v_kms/);
-    assert.equal(csv[4], 'OVI 1032,1,10.00,1.00,13.600,0.050,15.00,2.00,ok,0,1,1.020,301,18000,');
-    assert.deepEqual(csv[5].split(',').slice(0, 9), ['CIV 1548', '1', '0.00', '0.50', '15.800', '', '6.00', '', 'sat']);
+    assert.match(csv[4], /^ion,component,v_kms/);
+    assert.equal(csv[5], 'OVI 1032,1,10.00,1.00,13.600,0.050,,15.00,2.00,ok,0,1,1.020,301,18000,');
+    const row = csv[6].split(',');
+    // lower limit: no fitted log N, no errors, logN_lower filled and below the fitted 15.8
+    assert.deepEqual([row[0], row[3], row[4], row[5], row[9]], ['CIV 1548', '', '', '', 'sat']);
+    assert.ok(Number(row[6]) > 12 && Number(row[6]) < 15.8, row[6]);
   });
 });
