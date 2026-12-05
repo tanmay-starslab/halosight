@@ -1559,7 +1559,7 @@ fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64
     (sanitize_finite(r50), sanitize_finite(conc))
 }
 
-/// Execute the native Rust Dual-Engine `grizli` slitless grism solver.
+/// Run the synthetic slitless grism forward model (not upstream grizli).
 pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitResult, String> {
     let t0 = Instant::now();
     validate_request(req)?;

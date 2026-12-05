@@ -448,7 +448,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     id: 'grizli',
     actionKey: 'onOpenGrizliToolkit',
     title: 'grizli JWST & HST Slitless Grism Studio',
-    description: 'NIRISS GR150R/C, NIRCam WFSS, and HST WFC3 G102/G141 multi-PA 2D dispersed beams, contamination subtraction, joint p(z), and 2D emission-line maps.',
+    description: 'Synthetic forward model (not upstream grizli): NIRISS GR150R/C, NIRCam WFSS and HST WFC3 G102/G141 multi-PA 2D beams, contamination subtraction, template p(z) and measured line fluxes.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['grizli', 'jwst', 'hst', 'niriss', 'gr150r', 'gr150c', 'nircam', 'wfss', 'wfc3', 'g102', 'g141', 'grism', 'slitless', 'contamination', 'line map', 'brammer'],

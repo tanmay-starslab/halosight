@@ -56,6 +56,9 @@ describe('grizli Dual-Engine Toolkit UI & wiring', () => {
     });
     assert.ok(deck.includes('grizli'));
     assert.ok(deck.includes('MultiBeam'));
+    // grizli 1.14.3: fit_redshift takes templates= (no t0=) and returns (fit_data, fig).
+    assert.ok(deck.includes('fit, fig = mb.fit_redshift(') && deck.includes('templates=t0'));
+    assert.equal(deck.includes('t0=t0'), false);
   });
 
   it('provides 4 curated JWST/HST grism presets and valid CSV export', () => {
