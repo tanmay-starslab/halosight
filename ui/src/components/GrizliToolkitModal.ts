@@ -18,6 +18,23 @@ export type GrizliGrismId =
   | 'hst_wfc3_g102'
   | 'hst_wfc3_g141';
 
+/** Grism wavelength coverage in um (matches `GrismSpec` in crates/cgs-core/src/grizli_toolkit.rs). */
+export const GRIZLI_GRISM_RANGE_UM: Record<GrizliGrismId, [number, number]> = {
+  niriss_gr150r: [0.8, 2.22],
+  niriss_gr150c: [0.8, 2.22],
+  nircam_wfss_f356w: [3.135, 3.98],
+  nircam_wfss_f444w: [3.88, 4.98],
+  hst_wfc3_g102: [0.8, 1.15],
+  hst_wfc3_g141: [1.075, 1.7],
+};
+
+/** Redshift that puts H-alpha (vacuum 6564.697 A) at the grism's band centre, on the z slider grid. */
+export function grismCentreRedshift(grism: GrizliGrismId): number {
+  const [lo, hi] = GRIZLI_GRISM_RANGE_UM[grism];
+  const z = (0.5 * (lo + hi)) / 0.6564697 - 1;
+  return Math.min(7, Math.max(0.4, Number((Math.round(z / 0.02) * 0.02).toFixed(2))));
+}
+
 export type GrizliTabId = 'beams' | 'spec_pz' | 'line_maps' | 'code';
 
 export interface GrizliToolkitRequest {
@@ -89,8 +106,12 @@ export interface GrizliRedshiftSummary {
   chi2_continuum_only: number;
   delta_chi2: number;
   chi2_red: number;
+  /** Redshift minimising grizli's Tanaka et al. (2018) risk. */
   z_risk: number;
+  min_risk: number;
   n_lines_in_bandpass: number;
+  /** Lines with measured S/N >= 5 at z_MAP. */
+  n_lines_detected: number;
 }
 
 export interface GrizliLineMap2D {
@@ -739,14 +760,15 @@ export class GrizliToolkitModal {
 
   private mountIfNeeded(): void {
     if (!this.backdrop || typeof document === 'undefined') return;
-    if (this.backdrop.parentElement) return;
     const backdrop = this.backdrop;
+    // createLazyModal attaches `el` before open(), so render the shell on first open
+    // whether or not the backdrop is already in the document.
+    if (!backdrop.parentElement) document.body.appendChild(backdrop);
+    if (backdrop.querySelector('.hs-grizli-window')) return;
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) this.close();
     });
-
-    document.body.appendChild(backdrop);
     this.renderShell();
   }
 
@@ -817,11 +839,11 @@ export class GrizliToolkitModal {
             <div>${iconSvg}</div>
             <div>
               <h2 class="hs-grizli-title">grizli Slitless Grism Studio</h2>
-              <p class="hs-grizli-subtitle">JWST NIRISS, NIRCam WFSS, and HST WFC3 multi-PA 2D beams, p(z) fitting, and 2D emission-line maps</p>
+              <p class="hs-grizli-subtitle">Synthetic multi-PA grism beams, p(z) and measured line fluxes for JWST NIRISS, NIRCam WFSS and HST WFC3</p>
             </div>
           </div>
           <div class="hs-grizli-actions">
-            <span class="hs-grizli-badge" data-role="bridge-badge">Rust Native Engine</span>
+            <span class="hs-grizli-badge" data-role="bridge-badge" data-tooltip="In-app runs use a synthetic forward model, not upstream grizli. Export run_grizli.py to run grizli on real beams.">Synthetic forward model</span>
             ${
               this.onPopOut
                 ? '<button type="button" class="hs-grizli-btn" data-action="popout" data-tooltip="Open grizli in a detached studio window">Pop Out</button>'
@@ -972,6 +994,12 @@ export class GrizliToolkitModal {
     const grismSel = this.backdrop.querySelector<HTMLSelectElement>('[data-input="grism"]');
     grismSel?.addEventListener('change', () => {
       this.req.grism = grismSel.value as GrizliGrismId;
+      // Keep the target inside the new grism's line coverage.
+      const z = grismCentreRedshift(this.req.grism);
+      this.req.z_true = z;
+      this.req.z_min = Math.max(0.1, Number((z - 1.2).toFixed(2)));
+      this.req.z_max = Number((z + 1.2).toFixed(2));
+      this.syncControlsFromRequest();
       void this.runSolver();
     });
 
@@ -1000,7 +1028,7 @@ export class GrizliToolkitModal {
           (this.req as unknown as Record<string, number>)[key] = val;
           if (key === 'z_true') {
             this.req.z_min = Math.max(0.1, Number((val - 1.2).toFixed(2)));
-            this.req.z_max = Math.min(10.5, Number((val + 1.2).toFixed(2)));
+            this.req.z_max = Number((val + 1.2).toFixed(2));
           }
           this.syncOutputs();
         }
@@ -1074,7 +1102,7 @@ export class GrizliToolkitModal {
     if (this.bridgeStatus.python_bridge_available) {
       setDetectedOnlyBadge(badge, `grizli ${this.bridgeStatus.grizli_version ?? ''}`);
     } else {
-      badge.textContent = 'Rust Native Grism Engine';
+      badge.textContent = 'Synthetic forward model';
     }
   }
 
@@ -1102,10 +1130,14 @@ export class GrizliToolkitModal {
     }
 
     const zf = this.result.redshift_fit;
+    const zKpi =
+      zf.n_lines_detected > 0
+        ? `${zf.z_map.toFixed(4)} (+${zf.z_err_plus.toFixed(4)}/-${zf.z_err_minus.toFixed(4)})`
+        : 'No line detected';
     kpiRow.innerHTML = `
-      <div class="hs-grizli-kpi">
+      <div class="hs-grizli-kpi" data-tooltip="Needs one line at S/N 5 or more; below that the p(z) peak is noise">
         <div class="hs-grizli-kpi-label">Recovered z_MAP</div>
-        <div class="hs-grizli-kpi-val">${zf.z_map.toFixed(4)} (+${zf.z_err_plus.toFixed(3)}/-${zf.z_err_minus.toFixed(3)})</div>
+        <div class="hs-grizli-kpi-val" data-role="zmap-kpi">${zKpi}</div>
       </div>
       <div class="hs-grizli-kpi">
         <div class="hs-grizli-kpi-label">Line Significance</div>
@@ -1172,8 +1204,9 @@ export class GrizliToolkitModal {
           <tr>
             <td>${lm.label}</td>
             <td>${lm.in_bandpass ? lm.obs_wave_um.toFixed(3) + ' um' : 'Out of band'}</td>
-            <td>${lm.in_bandpass ? `${lm.flux_recovered_1e17.toFixed(2)} +/- ${lm.flux_err_1e17.toFixed(2)}` : '0.00'}</td>
-            <td>${lm.in_bandpass ? lm.snr.toFixed(1) : '0.0'}</td>
+            <td>${lm.in_bandpass ? `${lm.flux_recovered_1e17.toFixed(2)} +/- ${lm.flux_err_1e17.toFixed(2)}` : '--'}</td>
+            <td>${lm.flux_input_1e17.toFixed(2)}</td>
+            <td>${lm.in_bandpass ? lm.snr.toFixed(1) : '--'}</td>
             <td>${lm.in_bandpass ? `${lm.ew_rest_angstrom.toFixed(0)} A` : '--'}</td>
             <td>${lm.r_eff_line_arcsec.toFixed(3)}" / ${lm.r_eff_cont_arcsec.toFixed(3)}" (${lm.r_eff_ratio.toFixed(2)}x)</td>
           </tr>
@@ -1187,10 +1220,11 @@ export class GrizliToolkitModal {
             <tr>
               <th>Emission Line</th>
               <th>Observed Wave</th>
-              <th>Line Flux (1e-17 cgs)</th>
+              <th data-tooltip="Template fit on the continuum-weighted extraction; lines more extended than the continuum come out low">Measured Flux (1e-17 cgs)</th>
+              <th>Input</th>
               <th>S/N</th>
               <th>Rest EW</th>
-              <th>R_e(line) / R_e(cont)</th>
+              <th data-tooltip="From the input morphology">R_e(line) / R_e(cont)</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -1439,7 +1473,9 @@ export class GrizliToolkitModal {
     ctx.font = `600 11px ${UI_SANS}`;
     drawMathText(
       ctx,
-      `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(3)}`,
+      this.result.redshift_fit.n_lines_detected > 0
+        ? `Joint Multi-PA 2D Redshift Posterior p(z) | z_{MAP} = ${zMap.toFixed(4)} | z_{risk} = ${this.result.redshift_fit.z_risk.toFixed(4)}`
+        : 'Joint Multi-PA 2D Redshift Posterior p(z) | no line detected',
       padL,
       botY - 7,
     );
@@ -1475,7 +1511,7 @@ export class GrizliToolkitModal {
       ctx.fillStyle = textPrimary;
       ctx.font = `600 11px ${UI_SANS}`;
       ctx.fillText(
-        `${lm.label} ${lm.in_bandpass ? `(S/N ${lm.snr.toFixed(1)})` : '(Out of band)'}`,
+        `${lm.label} ${lm.in_bandpass ? 'input map' : '(Out of band)'}`,
         x0,
         y0 - 8,
       );

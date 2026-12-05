@@ -8984,7 +8984,8 @@ window.addEventListener("keydown", (e) => {
 
   if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-  const isQuestion = key === "?" || (e.shiftKey && code === "Slash");
+  // Match ? by the typed key: on QWERTZ Shift+Slash types "_".
+  const isQuestion = key === "?";
   const isShiftedGlobal =
     e.shiftKey &&
     (lower === "e" ||
@@ -9003,10 +9004,15 @@ window.addEventListener("keydown", (e) => {
       code === "Backslash" ||
       key === "[" ||
       key === "]" ||
+      // Camera presets by typed digit (numpad) or physical key, like the host (AZERTY types & é " à).
       key === "1" ||
       key === "2" ||
       key === "3" ||
       key === "0" ||
+      code === "Digit1" ||
+      code === "Digit2" ||
+      code === "Digit3" ||
+      code === "Digit0" ||
       lower === "a" ||
       lower === "t" ||
       lower === "e" ||

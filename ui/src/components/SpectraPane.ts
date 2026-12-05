@@ -168,6 +168,7 @@ import type {
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 import { dispatchSpectraCast } from './explorerHudModel';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 const C_KMS = 299792.458;
 
@@ -2962,7 +2963,7 @@ export class SpectraPane {
           <div class="sf-header">
             <div class="sf-title-group">
               <span class="sf-title">Smart Sightline Finder</span>
-              <kbd class="sf-kbd">⌘J</kbd>
+              <kbd class="sf-kbd">${formatShortcutLabel('Mod+J')}</kbd>
             </div>
             <div class="sf-header-actions">
               <button

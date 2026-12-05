@@ -1735,6 +1735,11 @@ pub struct CompoundRayCastApiResponse {
     pub periodic: bool,
     pub n_wraps: usize,
     pub hubble_flow: bool,
+    /// True when the ray stopped short of the request (lookback horizon or segment cap).
+    pub truncated: bool,
+    /// Notes on truncation, a refused periodic flag, or `z_start` differing from the snapshot redshift.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub segments: Vec<cgs_core::CompoundRaySegment>,
     pub num_cells_intersected: usize,
     pub total_nh_cm2: f64,
@@ -1822,19 +1827,33 @@ pub(crate) async fn compound_ray_cast_handler(
         return bad("Snapshot has invalid periodic box_size_kpc".to_string());
     }
     let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
-    let effective_length_kpc =
-        cgs_core::raycast::effective_compound_ray_length_kpc(
-            loaded.snapshot.meta.cosmology_or_planck18(),
-            z0,
-            req.total_length_kpc,
-        );
+    let cosmo = loaded.snapshot.meta.cosmology_or_planck18();
+    let z_snap = loaded.snapshot.meta.redshift;
+    let effective_length_kpc = cgs_core::raycast::effective_compound_ray_length_kpc(
+        cosmo,
+        z0,
+        z_snap,
+        req.total_length_kpc,
+    );
     let effective_wraps = effective_length_kpc / periodic_box_kpc;
-    let periodic = loaded.snapshot.meta.periodic;
+    let periodic =
+        cgs_core::raycast::verified_periodic_box(&loaded.snapshot, &loaded.index).is_some();
     if periodic && effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
         return bad(format!(
             "effective_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
             cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS
         ));
+    }
+    // Keep z(s) inside the same [0, 20] range the request accepts for z_start; beyond it the ray
+    // runs toward the horizon (z ~ 10^3), far outside every ionization table.
+    if periodic {
+        let z_end =
+            cgs_core::raycast::compound_ray_z_end(cosmo, z0, z_snap, effective_length_kpc);
+        if z_end.is_nan() || z_end > 20.0 {
+            return bad(format!(
+                "the ray would reach z = {z_end:.2}, past z = 20; shorten total_length_kpc or lower z_start"
+            ));
+        }
     }
 
     let counters = state.counters.clone();
@@ -1940,9 +1959,11 @@ pub(crate) async fn compound_ray_cast_handler(
             covered_length_kpc: compound.covered_length_kpc,
             box_size_kpc: compound.box_size_kpc,
             box_origin_kpc: compound.box_origin_kpc,
-            periodic,
+            periodic: compound.periodic,
             n_wraps: compound.n_wraps,
             hubble_flow: compound.hubble_flow,
+            truncated: compound.truncated,
+            warnings: compound.warnings,
             segments: compound.segments,
             num_cells_intersected,
             total_nh_cm2: compound.ray.total_nh_cm2,

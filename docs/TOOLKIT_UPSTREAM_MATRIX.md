@@ -76,7 +76,7 @@ Installed here but the workbench route did not execute it:
 - dsps (sed dsps): Detected installed dsps (0.4.8); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible dsps Python script.
 - galapy (sed galapy): Detected installed galapy (v0.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible galapy Python script.
 - galax (dynamics galax potential): galax native execution failed (object.__init__() takes exactly one argument (the instance to initialize)); using symplectic built-in preview
-- grizli (sed grizli): Detected installed grizli (1.14.3); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible grizli Python script.
+- grizli (sed grizli): grizli fits slitless grism beams, not photometry, so this run is HaloSight's built-in photometric SED preview with the emcee sampler. The exported grizli script is for real *.beams.fits files and was not executed. (Note text updated with the worker change; the row was observed with grizli 1.14.3 installed.)
 - halox (dynamics halox hmf): halox (2.1.1) does not expose a compatible HMF entrypoint in this build; using Planck18 analytical preview
 - pianistpy (spec pianist_ew): Executed Built-in Preview multi-window EW & 3-sigma upper-limit estimator; export the reproducible Python script to run pianistpy directly.
 - ppxf (sed ppxf): Detected installed ppxf (9.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible ppxf Python script.

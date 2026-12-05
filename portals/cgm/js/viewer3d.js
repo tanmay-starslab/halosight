@@ -45,8 +45,8 @@ import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUD
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
 import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
-import {LOD_STAGE_INSTANT_PRIOR, LOD_STAGE_PREVIEW_64, LOD_STAGE_FULL_256, LOD_STAGE_OFFLINE_FALLBACK,
-  generateInstantHaloPrior, formatLodStatusDescriptor} from "../../shared/js/progressive_lod.js";
+import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
+  createLodQueue} from "../../shared/js/progressive_lod.js";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {initTips} from "./tips.js";
@@ -274,10 +274,11 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-lod-hud[data-settled="true"]:hover{opacity:.95}
 .v3d-lod-dot{width:6px;height:6px;border-radius:50%;background:#d9a441;flex-shrink:0}
 .v3d-lod-hud[data-stage="full_256"] .v3d-lod-dot{background:#4ade80}
-.v3d-lod-hud[data-stage="offline_fallback"] .v3d-lod-dot{background:#94a3b8}
+.v3d-lod-hud[data-stage="partial"] .v3d-lod-dot{background:#94a3b8}
 .v3d-lod-bar{width:38px;height:3px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;flex-shrink:0}
 .v3d-lod-bar>i{display:block;height:100%;width:12%;background:#d9a441;border-radius:99px;transition:width 180ms ease}
 .v3d-lod-hud[data-settled="true"] .v3d-lod-bar{display:none}
+.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,min(560px,calc(100% - 360px)))}
 .v3d-thumb .v3d-lod-hud,.v3d.v3d-suppress-lod-hud .v3d-lod-hud{display:none!important}
 .v3d-tr{position:absolute;right:10px;top:10px;display:none;gap:6px;z-index:3}
 .v3d-tr button{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,0) 70%),var(--s-mat);color:var(--s-ink);border:1px solid var(--s-edge);border-radius:var(--r-s,10px);font-size:12.5px;padding:4px 10px;cursor:pointer;
@@ -478,10 +479,10 @@ body.v3d-noscroll{overflow:hidden}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
    stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
 .v3d{container-type:inline-size}
-@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}
+@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,calc(100% - 200px))}
   .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
 @container (max-width:479px){.v3d .v3d-leg{width:min(220px,calc(100% - 150px))}}   /* phones: the colour key stops 12 px short of the ID badge */
-@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d-leg{width:min(220px,62%)}
+@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,calc(100% - 200px))}.v3d-leg{width:min(220px,62%)}
   /* tune3: the scale bar moves to the top-left corner on narrow screens, so it never shares a row with the colour bar */
   .v3d-scale{left:12px;top:12px;bottom:auto;transform:none}
   /* fix-ui V9: in fullscreen with the settings panel open, the panel is opaque and the colour bar under it is hidden */
@@ -558,79 +559,12 @@ async function create(app, opts = {}) {
   catch (x) { return stub(`Could not load three.js ${cfg.three || ""} from cdn.jsdelivr.net (${x.message}). The Spectra tab and the numeric ray form still work.`, frame); }
   /* final: the manifest fetch has a timeout (vizload fetchText); a ?viz= override host that times out or refuses is reported
      as unreachable at once, instead of falling through to the committed manifest and then stalling on every cube */
-  let manifest = opts.manifest || null, manErr = null, hostDown = null, offlinePriorOnly = false;
+  let manifest = opts.manifest || null, manErr = null, hostDown = null;
   if (viz && !manifest) {
     for (const u of [viz.manifest_override, viz.manifest_url].filter(Boolean)) {
       try { manifest = await loadManifestV2(new URL(u, location.href).href, {fetchText, timeoutMs: opts.manifestTimeoutMs ?? 10000}); manErr = null; break; }
       catch (x) { manErr ||= x.message;
         if (u === viz.manifest_override && x.network) { try { hostDown = new URL(u, location.href).host; } catch { hostDown = "the data host"; } break; } } } }
-  if (!manifest) {
-    const h0 = Math.max(40, (frame.R200c || 246.35) * 1.6);
-    offlinePriorOnly = true;
-    manifest = {
-      version: 2,
-      offline_prior: true,
-      galaxy: {
-        sim: G.sim || "HaloSight Offline Preview",
-        subhalo_id: G.subhalo_id || "preview",
-        redshift: G.redshift ?? 0,
-        R200c_kpc: frame.R200c || 246.35,
-        grid_n: 32,
-        lod_levels: 1,
-        Lhat: frame.Lhat || [0, 0, 1],
-        xhat: frame.xhat || [1, 0, 0],
-        yhat: frame.yhat || [0, 1, 0],
-      },
-      levels: {
-        L0: {n: 32, half_kpc: h0, voxel_kpc: (2 * h0) / 32, r_mask_kpc: h0},
-        S0: {n: 32, half_kpc: h0 * 0.45, voxel_kpc: (2 * h0 * 0.45) / 32, r_mask_kpc: null},
-      },
-      gas: {
-        levels: ["L0"],
-        fields: {
-          nH: {
-            label: "Gas density",
-            units: "cm^-3",
-            kind: "density",
-            vmin: -6.5,
-            vmax: -0.5,
-            cmap: "tng_dusk",
-            proj: {kind: "column", vmin: 17.5, vmax: 21.5},
-            vol_window: [-5.5, -1.5],
-            cubes: {L0: {n: 32, vmin: -6.5, vmax: -0.5, raw_bytes: 32768}},
-          },
-          T: {
-            label: "Temperature",
-            units: "K",
-            kind: "mass_weighted",
-            vmin: 4.0,
-            vmax: 7.0,
-            cmap: "magma",
-            proj: {kind: "weighted_mean", vmin: 4.5, vmax: 6.5},
-            vol_window: [4.5, 6.5],
-            cubes: {L0: {n: 32, vmin: 4.0, vmax: 7.0, raw_bytes: 32768}},
-          },
-          Z: {
-            label: "Metallicity",
-            units: "Zsun",
-            kind: "mass_weighted",
-            vmin: -2.5,
-            vmax: 0.5,
-            cmap: "viridis",
-            proj: {kind: "weighted_mean", vmin: -2.0, vmax: 0.2},
-            vol_window: [-2.0, 0.2],
-            cubes: {L0: {n: 32, vmin: -2.5, vmax: 0.5, raw_bytes: 32768}},
-          },
-        },
-      },
-      stars: {
-        levels: ["S0"],
-        bands: ["i", "r", "g"],
-        display: {mu0: 25.0, Q: 8.0, stretch: 1.0},
-        cubes: {S0: {n: 32, vmin: -4.0, vmax: 4.0, raw_bytes: 131072}},
-      },
-    };
-  }
   if (manifest?.galaxy) { for (const k of ["Lhat", "xhat", "yhat"]) if (manifest.galaxy[k]) frame[k] = manifest.galaxy[k]; if (manifest.galaxy.R200c_kpc) frame.R200c = manifest.galaxy.R200c_kpc; }
   frame.Lhat ||= [0, 0, 1]; frame.xhat ||= [1, 0, 0]; frame.yhat ||= [0, 1, 0];
   const V3 = a => new T.Vector3(a[0], a[1], a[2]);
@@ -647,7 +581,7 @@ async function create(app, opts = {}) {
   const el = document.createElement("div"); el.className = "v3d" + (opts.suppressLodHud || cfg.suppressLodHud ? " v3d-suppress-lod-hud" : "");
   el.innerHTML = `<div class="v3d-stage"><canvas tabindex="0" role="img" aria-label="3D view"></canvas>
     <div class="v3d-ov v3d-msg"></div><div class="v3d-sr" id="v3-live" role="status" aria-live="polite"></div>
-    <div class="v3d-lod-hud" id="v3-lod-hud" role="status" aria-live="polite" data-stage="idle" data-settled="false" data-tooltip="Progressive 3D volume resolution status" hidden><span class="v3d-lod-dot" aria-hidden="true"></span><span class="v3d-lod-lbl">Preview</span><span class="v3d-lod-bar" aria-hidden="true"><i></i></span></div>
+    <div class="v3d-lod-hud" id="v3-lod-hud" data-stage="idle" data-settled="false" data-tooltip="Progressive 3D volume resolution status" hidden><span class="v3d-lod-dot" aria-hidden="true"></span><span class="v3d-lod-lbl">Loading</span><span class="v3d-lod-bar" aria-hidden="true"><i></i></span></div>
     <button type="button" class="v3d-orb" id="v3-orbit" aria-pressed="false" aria-label="Orbit" data-tip="Slowly turn the galaxy: tilt it if face-on, else spin it"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/></svg><span>orbit</span></button>
     <button type="button" class="v3d-fsb v3d-svb" id="v3-save-stage" data-testid="v3-save-stage" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" aria-label="Save 3D figure" data-tip="Save 3D figure or interactive snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg></button>
     <button type="button" class="v3d-fsb" id="v3-fs-stage" data-testid="v3-fs-stage" aria-pressed="false" aria-label="Fullscreen" data-tip="Fullscreen (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
@@ -1274,7 +1208,7 @@ void main() {
   const emisKey = (k = species) => { const e = tfOn(k) && tfs[k].emis; return e && WEIGHTS.includes(e) && tfs[k].gamma > 0 ? e : null; };
 
   /* ---- textures, LOD, GPU budget ---- */
-  const loader = manifest && !offlinePriorOnly && viz ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
+  const loader = manifest && viz ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
   const TEX = new Map(), PEND = new Map(), FADE = new Map(), PROG = new Map();   // PROG: key -> {got, total} bytes (tune2)   // key "gas|nH|L1" / "stars||S1" -> {tex, bytes, used, prior?}
   const suppressLodHud = Boolean(opts.suppressLodHud || cfg.suppressLodHud);
   let activeFieldAbort = null, lodHudState = null;
@@ -1282,6 +1216,8 @@ void main() {
   const hasRealTex = key => TEX.has(key) && !TEX.get(key).prior;
   function updateLodHud(stage, opts = {}) {
     const desc = formatLodStatusDescriptor(stage, opts);
+    /* the HUD is rewritten every 200 ms, so it is not a live region; a stage change is announced once through #v3-live */
+    if (desc.stage !== lodHudState?.stage && desc.stage !== LOD_STAGE_INSTANT_PRIOR) announce(desc.detail);
     lodHudState = {...desc, field: opts.field || species || wanted || "nH"};
     if (lodHudEl) {
       if (suppressLodHud) {
@@ -1296,6 +1232,13 @@ void main() {
         if (lodHudBar) lodHudBar.style.width = `${Math.max(8, Math.round(desc.progress * 100))}%`;
       }
     }
+    try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
+  }
+  /* no level to report (a failed first load): hide the HUD here and in the host, which also clears the embedded app's
+     "loading" state that hides the stage message */
+  function hideLodHud() {
+    if (lodHudEl) lodHudEl.hidden = true;
+    lodHudState = {stage: "idle", label: "", detail: "", tooltip: "", progress: 1, settled: true, field: species};
     try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
   }
   function seedInstantPrior(k, L) {
@@ -1350,6 +1293,9 @@ void main() {
       TEX.set(sKey, {tex: stex, bytes: rs.data.length, used: performance.now(), format: "prior", ms: prior.generatedMs, prior: true, n: prior.n});
     }
     return true;
+  }
+  function dropPriors() {
+    for (const [key, it] of TEX) if (it.prior) { try { it.tex.dispose(); } catch { /* ignore */ } TEX.delete(key); }
   }
   function hasPriorBound() {
     for (const sl of [...SLOT.gas, ...SLOT.w, ...SLOT.stars]) {
@@ -1474,7 +1420,7 @@ void main() {
   }
   function getTex(key, prio = 1, signal = activeFieldAbort?.signal || null) {
     if (hasRealTex(key)) { TEX.get(key).used = performance.now(); return Promise.resolve(TEX.get(key)); }
-    if (!loader) return Promise.reject(Object.assign(new Error("offline preview only"), {offline: true}));
+    if (!loader) return Promise.reject(Object.assign(new Error("no 3D data host is configured"), {offline: true}));
     if (!PEND.has(key)) { const pend = (async () => { const [kind, k, L] = key.split("|");
       if (kind === "vel") return velTex(key, L, prio, signal);
       if (kind === "cloudy") return cloudyTex(key, k, L, prio, signal);
@@ -1692,7 +1638,7 @@ void main() {
   /* vel3d: a velocity level is bound when both the packed cube and its weight are */
   const velSt = (st, L) => { const a = st("vel", "", L), b = st("gas", boundW, L); return a === "bound" && b === "bound" ? "bound" : a === "loading" || b === "loading" ? "loading" : "absent"; };
   function levels() {
-    const st = (kind, k, L) => { const key = keyOf(kind, k, L); return TEX.has(key) && isBound(key) ? "bound" : PEND.has(key) ? "loading" : "absent"; };
+    const st = (kind, k, L) => { const key = keyOf(kind, k, L); return hasRealTex(key) && isBound(key) ? "bound" : PEND.has(key) ? "loading" : "absent"; };
     return {gas: Object.fromEntries(GAS_L.map(L => [L, mode === "emission" ? st("cloudy", emisLine, L) : !species ? "absent" : isVel(species) ? velSt(st, L) : st("gas", species, L)])), stars: Object.fromEntries(STAR_L.map(S => [S, st("stars", "", S)]))};
   }
   /* tune2 download progress: the stage message while the first field level loads, the LOD line for the rest */
@@ -1710,30 +1656,22 @@ void main() {
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
     if ((species || mode === "emission") && (!wanted || wanted === species)) {
-      if (offlinePriorOnly) {
-        updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, fieldLabel: activeLabel, field: species});
-      } else {
-        const rest = plan.filter(x => !hasRealTex(x) && !failed.has(x));
-        const realCount = plan.filter(x => hasRealTex(x)).length;
-        if (rest.length) {
-          const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
-          const frac = tot2 > 0 ? Math.max(0, Math.min(0.98, got2 / tot2)) : (plan.length > 0 ? realCount / plan.length : 0.2);
-          const stage = realCount > 0 ? LOD_STAGE_PREVIEW_64 : LOD_STAGE_INSTANT_PRIOR;
-          const curRes = realCount > 0 ? (nCube < 128 ? nCube : 64) : 32;
-          updateLodHud(stage, {resolution: curRes, progress: frac, fieldLabel: activeLabel, field: species});
-          if (!msgEl.textContent || msgEl.dataset.prog) {
-            const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
-            say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true);
-          }
-        } else {
-          clearProg();
-          if (plan.length > 0 && realCount > 0) {
-            updateLodHud(LOD_STAGE_FULL_256, {resolution: nCube || 256, progress: 1, fieldLabel: activeLabel, field: species});
-          } else if (plan.length > 0 && failed.size > 0) {
-            updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, fieldLabel: activeLabel, field: species});
-          }
+      const plan = lodQ.plan, failed = lodQ.failed;
+      const own = mode === "emission" ? `cloudy|${emisLine}|` : isVel(species) ? "vel||" : `gas|${species}|`;
+      const rest = plan.filter(x => !hasRealTex(x) && !failed.has(x));
+      const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
+      const realCount = plan.filter(x => hasRealTex(x)).length;
+      const frac = tot2 > 0 ? Math.max(0, Math.min(0.98, got2 / tot2)) : (plan.length > 0 ? realCount / plan.length : 0.2);
+      const hud = lodProgressState(plan.map(x => { const L = x.split("|")[2];
+        return {level: L, n: manifest.levels?.[L]?.n ?? cubeOf(x)?.n ?? nCube, real: hasRealTex(x), failed: failed.has(x), own: x.startsWith(own)}; }), frac);
+      if (hud) updateLodHud(hud.stage, {...hud.opts, fieldLabel: activeLabel, field: species});
+      if (rest.length) {
+        /* while only the placeholder is up, progMsg reports the first level's download instead */
+        if (hud?.stage !== LOD_STAGE_INSTANT_PRIOR && (!msgEl.textContent || msgEl.dataset.prog)) {
+          const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
+          say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true);
         }
-      }
+      } else clearProg();
     }
   }
   const cubeOf = key => { const [kind, kk, L] = key.split("|"); return kind === "stars" ? manifest?.stars?.cubes?.[L] : manifest?.gas?.fields?.[kk]?.cubes?.[L]; };
@@ -1742,35 +1680,20 @@ void main() {
      and drawn, and keys a newer plan no longer names are not started. ensure() resolves when the wanted field's first level
      (L0, plus its nH weights for T / Z) is bound. */
   const LOAD_PAR = mobile || deviceMemory < 4 ? 1 : 3;
-  let plan = [], planFirst = new Set(), active = 0;
-  const failed = new Map(), waiters = new Map(), tries = new Map();
-  function settle(key, err) { const ws = waiters.get(key); if (!ws) return; waiters.delete(key); for (const [res, rej] of ws) err ? rej(err) : res(); }
-  function waitKey(key) { if (hasRealTex(key)) return Promise.resolve(); if (failed.has(key)) return Promise.reject(failed.get(key));
-    return new Promise((res, rej) => { if (!waiters.has(key)) waiters.set(key, []); waiters.get(key).push([res, rej]); }); }
-  function pump() {
-    if (disposed || offlinePriorOnly || !loader) return;
-    const sig = activeFieldAbort?.signal || null;
-    for (const key of plan) {
-      if (hasRealTex(key) || PEND.has(key) || failed.has(key)) continue;
-      const first = planFirst.has(key); if (!first && active >= LOAD_PAR) break;
-      active++;
-      getTex(key, first ? 0 : 1, sig).then(() => { (stats.boundAt ||= {})[key] ??= Math.round(performance.now()); settle(key, null); },
-        x => { if (x?.cancelled) { settle(key, x); return; }
-          if (x instanceof HostError) hostErr = x; failed.set(key, x); settle(key, x);
-          /* a background level that stalled or failed is retried twice (3 s, 6 s later) while the view still wants it */
-          const n = (tries.get(key) || 0) + 1; tries.set(key, n);
-          if (!first && n <= 2 && !disposed) setTimeout(() => { if (!disposed && failed.get(key) === x) { failed.delete(key); pump(); } }, 3000 * n); })
-        .finally(() => { active--; if (!disposed) { bindAll(); pump(); } });
-    }
-  }
+  const lodQ = createLodQueue({par: LOAD_PAR, isReady: hasRealTex, isPending: key => PEND.has(key),
+    isStopped: () => disposed || !loader,
+    fetch: (key, prio) => getTex(key, prio, activeFieldAbort?.signal || null),
+    onLoaded: key => { (stats.boundAt ||= {})[key] ??= Math.round(performance.now()); },
+    onFailed: (key, x) => { if (x instanceof HostError) hostErr = x; },
+    onSettled: () => bindAll()});
+  const waitKey = key => lodQ.wait(key);
   async function ensure() {
     if (!manifest) return false;
     const k = wanted || species, {keys} = needed(k);
     const first = keys.find(x => x.startsWith(mode === "emission" ? `cloudy|${emisLine}|` : isVel(k) ? "vel||" : `gas|${k}|`));
     const wk = mode === "emission" ? null : isVel(k) ? velW : (weighted(k) && mode === "integral") ? "nH" : emisKey(k);
     const firstKeys = first ? [first, ...(wk ? [keyOf("gas", wk, first.split("|")[2])] : [])].filter(x => keys.includes(x)) : [];
-    for (const [key, ws] of [...waiters]) if (!keys.includes(key)) { waiters.delete(key); for (const w of ws) w[1](Object.assign(new Error("superseded by a newer view"), {cancelled: true})); }
-    plan = keys; planFirst = new Set(firstKeys); failed.clear(); lodStatus(); pump();
+    lodQ.setPlan(keys, firstKeys); lodStatus();
     await Promise.all(firstKeys.map(waitKey));
     return true;
   }
@@ -1834,8 +1757,9 @@ void main() {
     /* final: the first frame waits for L0 alone (the coarse, whole-halo level); L1 and the rest follow (ensure / pump) */
     const cubes = fld(vel ? "vx" : k).cubes, L1st = cubes.L0 ? "L0" : "L1";
     const k1 = firstKey(L1st), tot1 = dlBytes(k1);
-    /* Wave 85A Frame 0 Instant Prior (<1 ms): immediately render an interactive coarse 3D halo prior
-       so the canvas is never blank while remote/HF volumes stream in the background. */
+    /* Wave 85A Frame 0: a procedural placeholder shape (a few ms, not simulation data) keeps the canvas from being blank
+       until the first real level is bound; it is dropped on success and unbound on failure (finishUpgrade) */
+    const prevSpecies = species;
     const seededPrior = !vel && mode !== "emission" && !hasRealTex(k1) && seedInstantPrior(k, L1st);
     if (seededPrior) {
       species = k;
@@ -1843,24 +1767,13 @@ void main() {
       syncTfInputs();
       applyTf();
       draw(true);
-      updateLodHud(offlinePriorOnly ? LOD_STAGE_OFFLINE_FALLBACK : LOD_STAGE_INSTANT_PRIOR, {
-        resolution: 32,
-        progress: offlinePriorOnly ? 1 : 0.1,
-        fieldLabel: lab(k),
-        field: k,
-      });
-    }
-    if (offlinePriorOnly) {
-      say(hostDown ? `Offline preview (${hostDown} unreachable). Interactive coarse volume active.` : "Offline preview active.", false, true);
-      announce(`${lab(k)} offline preview shown`);
-      thumbLabel(); spinKick();
-      return true;
+      updateLodHud(LOD_STAGE_INSTANT_PRIOR, {progress: 0.1, fieldLabel: lab(k), field: k});
     }
     say(`loading ${lab(k)} (${L1st}, ${mb(tot1)})${modeNote}…`, false, false, "", true); announce(`loading ${lab(k)}${modeNote}`);
     progMsg = () => { if (tok !== loadTok || (species === k && hasRealTex(k1))) { progMsg = null; return; } const p = PROG.get(k1);
       if (p) {
         const frac = p.total > 0 ? Math.min(0.95, p.got / p.total) : 0.25;
-        updateLodHud(LOD_STAGE_INSTANT_PRIOR, {resolution: 32, progress: frac, fieldLabel: lab(k), field: k});
+        if (seededPrior) updateLodHud(LOD_STAGE_INSTANT_PRIOR, {progress: frac, fieldLabel: lab(k), field: k});   // no placeholder: the HUD keeps the field still shown
         say(`loading ${lab(k)} (${L1st}), ${mb(p.got)} of ${mb(p.total)}…`, false, false, "", true);
       } else if (hasRealTex(k1) || PEND.has(k1)) say(`preparing ${lab(k)}…`, false, false, "", true); };
     const finishUpgrade = (async () => {
@@ -1870,6 +1783,7 @@ void main() {
            the plan): wait again for the current plan rather than report a false failure */
         for (;;) { try { await ensure(); break; } catch (x) { if (!(x?.cancelled && tok === loadTok)) throw x; } }
         if (tok !== loadTok) return false;
+        dropPriors();   // real data is in: no placeholder cube (stars or weights included) stays bound beside it
         species = k; if (vel) boundW = velW; bindAll(); if (!vel) freeVel(); syncTfInputs(); applyTf(); tfUrl();
         if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
         else { const fk = activeFieldKey(), sCur = fieldTf(species); rangeState.lastFieldKey = fk; rangeState.emaLo = sCur.lo; rangeState.emaHi = sCur.hi; }
@@ -1881,13 +1795,17 @@ void main() {
       } catch (x) {
         if (tok !== loadTok || x?.cancelled) return false;
         progMsg = null; viewer.loadError = {key: k, message: x.message};
-        if (seededPrior && TEX.has(k1)) {
-          updateLodHud(LOD_STAGE_OFFLINE_FALLBACK, {resolution: 32, progress: 1, fieldLabel: lab(k), field: k});
-          if (x instanceof HostError) hostMessage(x);
-          else say(`Showing coarse preview for ${lab(k)} (remote fetch failed: ${String(x.message).replace(/\.?$/, ".")})`, false, true);
-          return true;
-        }
+        /* the placeholder is never left on screen as if it were this field: unbind it, go back to the field shown before */
+        const fakeShown = !!species && GAS_L.some(L => TEX.get(keyOf("gas", species, L))?.prior);
+        dropPriors();
+        if (fakeShown) {
+          const realOf = sp => !!sp && GAS_L.some(L => hasRealTex(isVel(sp) ? keyOf("vel", "", L) : keyOf("gas", sp, L)));
+          species = realOf(prevSpecies) ? prevSpecies : null;
+          if (lodHudState?.stage === LOD_STAGE_INSTANT_PRIOR) hideLodHud();
+          bindAll(); syncTfInputs(); applyTf();   // range, colour map and legend follow the field shown again
+        } else bindAll();   // a dropped placeholder weight or star cube must not stay bound in its slot
         wanted = species; markSpecies(species || null);
+        if (species) ensure().catch(() => {});   // re-plan the field still shown, so the HUD and queue follow its levels, not the failed ones
         if (x instanceof HostError) hostMessage(x);
         else say(`Could not load ${lab(k)}: ${String(x.message).replace(/\.?$/, ".")}` + (species ? ` Still showing ${lab(species)}.` : ""), true);
         return false;
@@ -2216,7 +2134,7 @@ void main() {
       ensure().then(() => { if (tok !== loadTok || velW !== k) return;
           /* also wait for the new weight at every finer level the old one is drawn at (when the plan names it), so the
              switch keeps the view's levels; a level that fails or leaves the plan is not waited for */
-          const more = GAS_L.filter(L => isBound(keyOf("gas", boundW, L)) && plan.includes(keyOf("gas", k, L))).map(L => waitKey(keyOf("gas", k, L)).catch(() => {}));
+          const more = GAS_L.filter(L => isBound(keyOf("gas", boundW, L)) && lodQ.plan.includes(keyOf("gas", k, L))).map(L => waitKey(keyOf("gas", k, L)).catch(() => {}));
           return Promise.all(more).then(() => { if (tok !== loadTok || velW !== k) return;
             boundW = k; bindAll(true); clearProg(); applyTf(); announce(`weighted by ${wName(k)}`); }); })
         .catch(x => { if (x.cancelled || velW !== k) return;
@@ -3440,13 +3358,13 @@ void main() {
     };
     apply();
     if (manifest && (species || mode === "emission")) {
-      if (loader && !offlinePriorOnly) {
+      if (loader) {
         let to = 0;
         const timedOut = new Promise(res => { to = setTimeout(() => res(true), MOVIE_LOAD_MS); });
-        const loaded = (async () => { await ensure(); const keys = plan.slice(); await Promise.all(keys.map(k => waitKey(k).catch(() => {}))); return false; })();
+        const loaded = (async () => { await ensure(); const keys = lodQ.plan.slice(); await Promise.all(keys.map(k => waitKey(k).catch(() => {}))); return false; })();
         const late = await Promise.race([loaded, timedOut]).finally(() => clearTimeout(to));
         if (gen !== movieGen || disposed) throw new Error("cancelled");
-        const missing = [...new Set(plan.filter(k => !hasRealTex(k)).map(k => k.split("|")[2]))];
+        const missing = [...new Set(lodQ.plan.filter(k => !hasRealTex(k)).map(k => k.split("|")[2]))];
         if (missing.length) throw new Error(`${late ? "Timed out loading" : "Could not load"} ${missing.join(", ")} for this frame`);
         apply();   // a resize or drag may have run during the wait
       }

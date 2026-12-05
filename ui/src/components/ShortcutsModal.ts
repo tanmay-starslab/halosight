@@ -3,9 +3,11 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 import { escapeHtml } from '../utils/mathFormat';
 export interface ShortcutItem {
+  /** `Mod+` is Cmd on macOS and Ctrl elsewhere; render with `formatShortcutLabel`. */
   keys: readonly string[];
   description: string;
   /** Set when the key only works on some tabs (main.ts isCgmShortcutWorkspace). */
@@ -23,6 +25,9 @@ export interface ShortcutGroup {
 /** Keys after main.ts `if (!isCgmWorkspace) return;` only act on these tabs. */
 export const CGM_SHORTCUT_SCOPE = '3D View and Spectra only';
 
+/** portals/unified3d keyboard camera steps: only while the 3D iframe has focus (there ← → orbit instead of stepping sightlines). */
+export const IN_3D_VIEW_SCOPE = 'While the 3D view has focus';
+
 export function shortcutScope(group: ShortcutGroup, item: ShortcutItem): string {
   return item.scope ?? group.scope ?? '';
 }
@@ -36,15 +41,15 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'navigation',
     title: 'Navigation',
     items: [
-      { keys: ['⌘K', 'Ctrl+K'], description: 'Command Palette' },
+      { keys: ['Mod+K'], description: 'Command Palette' },
       { keys: ['Alt+Shift+1..4'], description: 'Switch Workspace (3D / 2D Maps / Spectra / Studio)' },
-      { keys: ['\\', '⌘B'], description: 'Toggle Object Sidebar' },
+      { keys: ['\\', 'Mod+B'], description: 'Toggle Object Sidebar' },
       { keys: ['Alt+1', 'Alt+2', 'Alt+3'], description: 'Split / 3D / Spectra Layout', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Alt+0'], description: 'Reset Split Ratio (42 / 58)', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Alt+B'], description: 'Toggle Status Bar' },
       { keys: ['[', ']', '←', '→'], description: 'Prev / Next Sightline', scope: CGM_SHORTCUT_SCOPE },
-      { keys: ['⌘J', 'Ctrl+J'], description: 'Smart Sightline Finder & Filter', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Mod+J'], description: 'Smart Sightline Finder & Filter', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)', scope: CGM_SHORTCUT_SCOPE },
     ],
@@ -62,6 +67,9 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['Shift+Click'], description: 'Aim 3D Sightline' },
       { keys: ['B', 'Alt+Drag'], description: '3D ROI Probe & n×n Bundle' },
       { keys: ['Drag', 'Scroll'], description: 'Orbit & Zoom' },
+      { keys: ['←', '→', '↑', '↓'], description: 'Orbit 3D Camera', scope: IN_3D_VIEW_SCOPE },
+      { keys: ['Shift+Arrows'], description: 'Pan 3D Camera', scope: IN_3D_VIEW_SCOPE },
+      { keys: ['+', '-'], description: 'Zoom 3D Camera', scope: IN_3D_VIEW_SCOPE },
     ],
   },
   {
@@ -84,17 +92,18 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Studio & Export',
     items: [
       { keys: ['Shift+E'], description: 'Toggle Explorer / Research Mode' },
-      { keys: ['⌘Z', '⌘⇧Z'], description: 'Undo / Redo', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Mod+Z'], description: 'Undo', scope: CGM_SHORTCUT_SCOPE },
+      { keys: ['Mod+Shift+Z', 'Mod+Y'], description: 'Redo', scope: CGM_SHORTCUT_SCOPE },
       { keys: ['A'], description: 'Ask HaloSight (Chat)' },
-      { keys: ['E', '⌘⇧E'], description: 'Export Figure (Publication Studio)' },
-      { keys: ['⌘S', 'Ctrl+S'], description: 'Export Session Bundle' },
-      { keys: ['⌘⇧L'], description: 'Open Labs Hub' },
-      { keys: ['⌘⇧J'], description: 'Toggle Python Notebook Console' },
+      { keys: ['E', 'Mod+Shift+E'], description: 'Export Figure (Publication Studio)' },
+      { keys: ['Mod+S'], description: 'Export Session Bundle' },
+      { keys: ['Mod+Shift+L'], description: 'Open Labs Hub' },
+      { keys: ['Mod+Shift+J'], description: 'Toggle Python Notebook Console' },
       { keys: ['Ctrl+`'], description: 'Toggle Terminal Drawer' },
       { keys: ['T'], description: 'Dark / Light Theme' },
       { keys: ['L'], description: 'Copy Shareable Link' },
-      { keys: ['⌘O'], description: 'Open Local HDF5 Snapshot' },
-      { keys: ['⌘,', 'Ctrl+,'], description: 'Open Studio Settings' },
+      { keys: ['Mod+O'], description: 'Open Local HDF5 Snapshot' },
+      { keys: ['Mod+,'], description: 'Open Studio Settings' },
       { keys: ['?'], description: 'Keyboard Shortcuts' },
       { keys: ['Esc'], description: 'Close Active Modal / Drawer' },
     ],
@@ -103,18 +112,9 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
 
 const STYLE_ELEMENT_ID = 'cgs-shortcuts-modal-styles';
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 function renderKeyCaps(keys: readonly string[]): string {
   return keys
-    .map((k) => `<kbd class="shortcuts-kbd">${escapeHtml(k)}</kbd>`)
+    .map((k) => `<kbd class="shortcuts-kbd">${escapeHtml(formatShortcutLabel(k))}</kbd>`)
     .join('<span class="shortcuts-key-sep" aria-hidden="true">/</span>');
 }
 
@@ -172,6 +172,10 @@ function ensureShortcutsModalStyles(): void {
       padding: 14px 16px 16px;
       overflow-y: auto;
       min-height: 0;
+    }
+    .shortcuts-body:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -2px;
     }
     .shortcuts-grid {
       display: grid;
@@ -370,7 +374,7 @@ export class ShortcutsModal {
           >${iconSvg('close', 14)}</button>
         </div>
 
-        <div class="shortcuts-body">
+        <div class="shortcuts-body" tabindex="0" aria-label="Shortcut list">
           <div class="shortcuts-grid" data-shortcuts-grid>
             ${groupsHtml}
           </div>
@@ -480,48 +484,6 @@ export class ShortcutsModal {
       this.close();
       return;
     }
-
-    if (e.key === 'Tab') {
-      const focusables = this.getFocusableElements();
-      if (focusables.length === 0) {
-        e.preventDefault();
-        this.cardEl.focus({ preventScroll: true });
-        return;
-      }
-
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-      if (!active || !this.cardEl.contains(active)) {
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (focusables.length === 1) {
-        e.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-  }
-
-  private getFocusableElements(): HTMLElement[] {
-    return Array.from(this.cardEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-      (el) => {
-        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
-      },
-    );
+    // Tab is trapped by ModalFocusTrap (activated in open()).
   }
 }

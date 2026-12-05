@@ -1,10 +1,10 @@
-//! Axum HTTP handlers for the Dual-Engine grizli JWST/HST Slitless Grism Studio:
-//! - `GET /api/toolkits/grizli/status`: Dual-Engine local bridge probe reporting native
-//!   Rust slitless grism engine readiness and optional local Python `grizli` / `astropy` / `eazy` availability.
-//! - `POST /api/toolkits/grizli/run`: Forward-models multi-PA 2D dispersed grism beams
-//!   (JWST NIRISS GR150R/C, NIRCam WFSS F356W/F444W, HST WFC3 G102/G141), performs
-//!   contamination subtraction, optimal 1D extraction, joint 2D redshift fitting `p(z)`,
-//!   and spatially resolved 2D emission-line maps (H-alpha, [OIII], [OII]) with `run_grizli.py` + BibTeX.
+//! Axum HTTP handlers for the grizli toolkit:
+//! - `GET /api/toolkits/grizli/status`: reports the synthetic Rust forward model and whether
+//!   Python `grizli` / `astropy` / `eazy` are installed (detection only; nothing is executed).
+//! - `POST /api/toolkits/grizli/run`: runs the synthetic Rust grism forward model (not upstream
+//!   grizli): multi-PA 2D beams (JWST NIRISS GR150R/C, NIRCam WFSS F356W/F444W, HST WFC3
+//!   G102/G141), contamination subtraction, optimal 1D extraction, template `p(z)` fit and line
+//!   fluxes from the fit, plus a `run_grizli.py` export for real beams and BibTeX.
 
 use axum::{
     http::StatusCode,
@@ -105,7 +105,8 @@ mod tests {
         assert_eq!(val["preset_id"], "niriss_glass_z185");
         assert_eq!(val["grism"], "niriss_gr150r");
         assert_eq!(val["beams"].as_array().unwrap().len(), 2);
-        assert_eq!(val["pz_grid"].as_array().unwrap().len(), 140);
+        // Coarse grid plus zoom passes around the chi2 minimum.
+        assert!(val["pz_grid"].as_array().unwrap().len() > 140);
         assert_eq!(val["line_maps"].as_array().unwrap().len(), 3);
         let z_map = val["redshift_fit"]["z_map"].as_f64().unwrap();
         assert!((z_map - 1.85).abs() < 0.05);
@@ -118,6 +119,7 @@ mod tests {
             serde_json::json!({ "z_min": 3.0, "z_max": 1.0 }),
             serde_json::json!({ "position_angles_deg": [] }),
             serde_json::json!({ "n_z_grid": 5 }),
+            serde_json::json!({ "z_true": 5.0, "z_min": 0.4, "z_max": 3.6 }),
             serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
         ] {
             let bad_req = Request::builder()

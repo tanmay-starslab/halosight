@@ -75,6 +75,7 @@ import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS, shortcutScope } from './ShortcutsModal';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
@@ -392,9 +393,9 @@ function renderShortcutTableRows(): string {
     const rows = group.items
       .map((item) => {
         const keysHtml = item.keys
-          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(k)}</kbd>`)
+          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(formatShortcutLabel(k))}</kbd>`)
           .join('<span class="settings-shortcut-or" aria-hidden="true">/</span>');
-        const keywords = `${group.title} ${item.description} ${item.keys.join(' ')}`.toLowerCase();
+        const keywords = `${group.title} ${item.description} ${item.keys.map((k) => formatShortcutLabel(k)).join(' ')}`.toLowerCase();
         return `
           <tr class="settings-shortcut-row" data-shortcut-item data-search-text="${escapeHtml(keywords)}">
             <td class="settings-shortcut-cat">${escapeHtml(group.title)}</td>
@@ -654,7 +655,7 @@ export class SettingsModal {
           <div class="settings-header-left">
             <span class="settings-header-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 22)}</span>
             <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
-            <kbd class="kbd settings-shortcut-badge">⌘,</kbd>
+            <kbd class="kbd settings-shortcut-badge">${formatShortcutLabel('Mod+,')}</kbd>
           </div>
           <div class="settings-header-actions">
             <button type="button" class="mini-pill-btn" data-action="export-settings" aria-label="Export settings JSON">Export JSON</button>
