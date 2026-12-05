@@ -64,7 +64,7 @@ Chromium:
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & c23.01 FG20 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
+Asserts (69 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & c23.01 FG20 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -8815,10 +8815,60 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_voronoi_superres_api_benchmark,
                     )
 
+                    # Camera-locked clipmap brick: the endpoint behind deep-zoom refinement.
+                    # Two zooms of the same focus must both fill and shrink the voxel 10x.
+                    def _step_local_viz_clipmap_api() -> dict[str, Any]:
+                        results: dict[str, Any] = {}
+                        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=30.0)
+                        try:
+                            for half_size in (100.0, 10.0):
+                                payload = json.dumps(
+                                    {"center_kpc": [0.0, 0.0, 0.0], "half_size_kpc": half_size, "dim": 32}
+                                ).encode("utf-8")
+                                conn.request(
+                                    "POST",
+                                    "/api/local-viz/clipmap",
+                                    body=payload,
+                                    headers={"Content-Type": "application/json"},
+                                )
+                                resp = conn.getresponse()
+                                body = resp.read()
+                                if resp.status != 200:
+                                    snippet = body[:240].decode("utf-8", errors="replace")
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/clipmap (half_size={half_size}) HTTP {resp.status}: {snippet}"
+                                    )
+                                data = json.loads(body.decode("utf-8"))
+                                expected_pc = 2.0 * half_size * 1000.0 / 32
+                                if abs(float(data.get("voxel_size_pc", -1.0)) - expected_pc) > 1e-6 * expected_pc:
+                                    raise AssertionError(
+                                        f"clipmap voxel_size_pc {data.get('voxel_size_pc')} != {expected_pc}"
+                                    )
+                                if int(data.get("non_empty_voxels", 0)) <= 0:
+                                    raise AssertionError(f"clipmap brick at half_size={half_size} is empty")
+                                vmin, vmax = float(data["min_val"]), float(data["max_val"])
+                                if not (math.isfinite(vmin) and math.isfinite(vmax) and vmin <= vmax):
+                                    raise AssertionError(f"clipmap range invalid: [{vmin}, {vmax}]")
+                                results[f"half_size_{half_size:g}"] = {
+                                    "voxel_size_pc": data["voxel_size_pc"],
+                                    "non_empty_voxels": data["non_empty_voxels"],
+                                    "cells_in_frustum": data.get("cells_in_frustum"),
+                                    "source": data.get("source"),
+                                    "elapsed_ms": data.get("elapsed_ms"),
+                                }
+                        finally:
+                            conn.close()
+                        return results
+
+                    record_step(
+                        "local_viz_clipmap_api",
+                        _step_local_viz_clipmap_api,
+                    )
+
                     # Step 60 (Wave 21B — Option A): Exact Voronoi Inspector Local-Only Guard
                     #          - Hosted galaxies MUST hide `#v3d-superres-card` (zero fake hosted demo)
                     #          - Real local raw-particle snapshots show `Exact Voronoi Inspector` with
-                    #            `60 FPS Clipmap | Exact Voronoi | Voronoi Slice` + Overlay Opacity slider
+                    #            `Nested LOD | Exact Voronoi | Voronoi Slice` + Overlay Opacity slider
                     def _restore_clipmap_render_mode() -> dict[str, Any]:
                         fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
