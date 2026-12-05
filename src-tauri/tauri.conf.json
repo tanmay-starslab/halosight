@@ -38,7 +38,8 @@
     "targets": "all",
     "resources": {
       "../portals": "portals",
-      "../docs-site": "docs-site"
+      "../docs-site": "docs-site",
+      "../toolkits": "toolkits"
     },
     "icon": [
       "icons/32x32.png",

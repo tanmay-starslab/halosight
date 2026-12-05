@@ -1,6 +1,6 @@
 # HaloSight — 68-Step Playwright QA & Regression Suite
 
-HaloSight ships a timeout-guarded, zero-leak **68-step** end-to-end Playwright visual regression, accessibility, and SSD cache benchmark harness in [`scripts/qa_visual_suite.py`](../scripts/qa_visual_suite.py).
+HaloSight ships a timeout-guarded, zero-leak **69-step** end-to-end Playwright visual regression, accessibility, and SSD cache benchmark harness in [`scripts/qa_visual_suite.py`](../scripts/qa_visual_suite.py).
 
 ---
 
@@ -52,6 +52,6 @@ Outputs:
 | **Export, Sessions, Telemetry &amp; History** | `export_session_modal` (`[data-open-export]`, `[data-export-preview]`, `[data-export-theme='light']`, `[data-session-save]`, `[data-session-load-input]`), `catalog_cache_stats` (`[data-cache-stats]`, `[data-cache-clear]`, `[data-export-catalog-csv]`), `perf_hud_toggle` (`[data-toggle-perf-hud]`, `#perf-hud`), `telemetry_latency_sub5ms` (`GET /api/telemetry` × 10 `< 5 ms`), `keyboard_shortcuts_overlay` (`[data-shortcuts-modal]`), `history_nav_restore` (`Alt+ArrowLeft`), `milestone_50_full_regression_audit` (6 core Rust APIs). |
 | **THOR Live Display Trilogy** | `thor_depth_ortho_autorange` (`[data-v3d-proj='ortho']`, `[data-v3d-depth-near]`, `[data-v3d-depth-far]`, `[data-v3d-fov]`, `[data-v3d-range-sigmaclip]`), `thor_roi_16ion_bundle` (`[data-v3d-roi-mode]`, `[data-roi-panel]`, `#roi-bundle-panel`, `POST /api/roi/histogram`, `POST /api/ray/bundle`), `live_rpc_ws_bridge` (`/ws/live` via `scripts/cgs_live_client.py` with `-32001 Superseded` test). |
 | **Generalized Open Simulation** | `open_simulation_inspect_real` (`POST /api/simulation/inspect` on multi-file FIRE-2 `snapdir_600`, shard-0 auto-stitch, TNG50-1 cutout, FITS 3D cube `< 500 ms`), `open_simulation_modal_fits_load` (`[data-sim-inspect-card]` + real FITS 3D cube load). |
-| **Native Voronoi Super-Res &amp; Clipmap** | `voronoi_superres_api_benchmark` (`POST /api/local-viz/superres`, `POST /api/local-viz/clipmap`, `33.5 ms` preview), `voronoi_superres_3d_overlay` (`60 FPS Clipmap | Native Voronoi | Voronoi Slice` switcher, `#v3d-voronoi-overlay`, `[data-v3d-superres-badge]`). |
+| **Native Voronoi Super-Res &amp; Clipmap** | `voronoi_superres_api_benchmark` (`POST /api/local-viz/superres`, `33.5 ms` preview), `local_viz_clipmap_api` (`POST /api/local-viz/clipmap` at two zooms: non-empty brick, voxel size scales with half-width), `voronoi_superres_3d_overlay` (`Nested LOD | Native Voronoi | Voronoi Slice` switcher, `#v3d-voronoi-overlay`, `[data-v3d-superres-badge]`). |
 | **Ask Chat &amp; 5-Case Explainer** | `ask_chat_drawer` (`#ask-chat-drawer`, `[data-action='toggle-ask']`, `[data-ask-input]`, `[data-ask-send]`), `spectrum_explainer_5cases` (`#spectrum-explainer-modal`, `[data-action='open-explainer']`, `[data-explainer-canvas]`, all 5 cases `ism`/`cgm`/`icm`/`igm`/`voronoi` in Dark &amp; Light themes). |
 | **Shell Modals** | `⌘K` Command Palette, `HelpModal` + Data Credits (BibTeX copy), and Update Checker modal. |

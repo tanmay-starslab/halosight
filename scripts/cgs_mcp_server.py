@@ -27,7 +27,6 @@ import copy
 import json
 import math
 import os
-import re
 import ssl
 import sys
 import time
@@ -45,7 +44,6 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
 
 try:
     from _cgs_http_common import (
-        _IDEMPOTENT_HTTP_METHODS,
         _TASK_ID_RE,
         _TOOLKIT_SLUG_RE,
         _TRANSIENT_HTTP_STATUSES,
@@ -61,7 +59,6 @@ try:
 except ImportError:
     try:
         from scripts._cgs_http_common import (
-            _IDEMPOTENT_HTTP_METHODS,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
             _TRANSIENT_HTTP_STATUSES,
@@ -79,7 +76,6 @@ except ImportError:
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
         from _cgs_http_common import (
-            _IDEMPOTENT_HTTP_METHODS,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
             _TRANSIENT_HTTP_STATUSES,
@@ -845,90 +841,6 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/toolkits/pianistpy/run.",
                 },
-            },
-        },
-    },
-    "halosight_voigtfit_run": {
-        "name": "halosight_voigtfit_run",
-        "description": (
-            "Run Dual-Engine VoigtFit (jkrogager/VoigtFit) multi-component QSO/CGM/DLA Voigt "
-            "profile synthesis and Levenberg-Marquardt fitting with thermal/turbulent tying and "
-            "HST/COS or Gaussian LSF convolution via POST /api/toolkits/voigtfit/run."
-        ),
-        "read_only": True,
-        "requires_confirmation": False,
-        "executable": True,
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'dla_z25', 'sub_dla_z18', 'cgm_civ_siiv', 'mgii_outflow')."},
-                "z_sys": {"type": "number", "description": "Systemic absorber redshift z_sys."},
-                "resolving_power": {"type": "number", "description": "Spectrograph resolving power R."},
-                "snr": {"type": "number", "description": "Continuum signal-to-noise ratio per pixel."},
-                "lsf_mode": {"type": "string", "enum": ["gaussian", "cos_g130m_lp4", "cos_g160m_lp4"], "description": "Instrumental LSF kernel mode."},
-                "run_lm_fit": {"type": "boolean", "description": "Run Levenberg-Marquardt nonlinear least-squares fit."},
-                "fit_temperature": {"type": "boolean", "description": "Solve jointly for thermal temperature T and turbulent b_turb."},
-                "line_tags": {"type": "array", "items": {"type": "string"}, "description": "Atomic transition tags to fit."},
-                "components": {"type": "array", "items": {"type": "object"}, "description": "Velocity component specifications."},
-                "observed_lines": {"type": "array", "items": {"type": "object"}, "description": "Optional observed velocity/flux/err line profiles."},
-                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/voigtfit/run."},
-            },
-        },
-    },
-    "halosight_msaexp_run": {
-        "name": "halosight_msaexp_run",
-        "description": (
-            "Run Dual-Engine msaexp JWST NIRSpec MSA 1D+2D spectroscopy synthesis, B-spline "
-            "continuum + emission-line redshift template fitting, and Balmer decrement E(B-V) "
-            "diagnostics via POST /api/toolkits/msaexp/run."
-        ),
-        "read_only": True,
-        "requires_confirmation": False,
-        "executable": True,
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'glass_z7_oiii', 'ceers_z2_balmer', 'jades_gs_z14')."},
-                "grating": {"type": "string", "enum": ["prism_clear", "g140m_f100lp", "g235m_f170lp", "g395m_f290lp"], "description": "JWST NIRSpec grating/filter."},
-                "true_redshift": {"type": "number", "description": "True redshift for synthetic NIRSpec MSA observation."},
-                "z_min": {"type": "number", "description": "Lower bound of redshift search grid."},
-                "z_max": {"type": "number", "description": "Upper bound of redshift search grid."},
-                "snr_continuum": {"type": "number", "description": "Continuum SNR per pixel."},
-                "continuum_ujy": {"type": "number", "description": "Continuum flux density in microJanskys."},
-                "line_strength": {"type": "number", "description": "Emission-line strength scale factor."},
-                "dust_ebv": {"type": "number", "description": "Nebular dust reddening E(B-V) in mag."},
-                "velocity_disp_kms": {"type": "number", "description": "Intrinsic emission-line velocity dispersion in km/s."},
-                "lsf_scale": {"type": "number", "description": "Compact-source MSA shutter LSF scale factor."},
-                "n_spline": {"type": "integer", "description": "Number of continuum B-spline basis functions."},
-                "seed": {"type": "integer", "description": "Deterministic PRNG seed."},
-                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/msaexp/run."},
-            },
-        },
-    },
-    "halosight_rbcodes_run": {
-        "name": "halosight_rbcodes_run",
-        "description": (
-            "Run Dual-Engine rbcodes CGM/IGM absorption spectroscopy: Legendre/polynomial continuum "
-            "fitting, rest-frame equivalent width W_r, AODM log N_a, and v_90 kinematics via "
-            "POST /api/toolkits/rbcodes/run."
-        ),
-        "read_only": True,
-        "requires_confirmation": False,
-        "executable": True,
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "preset_id": {"type": "string", "description": "Curated rbcodes preset ID."},
-                "z_abs": {"type": "number", "description": "Absorber systemic redshift z_abs."},
-                "rest_wavelength_a": {"type": "number", "description": "Rest-frame transition wavelength in Angstroms."},
-                "f_osc": {"type": "number", "description": "Transition oscillator strength f."},
-                "v_min_kms": {"type": "number", "description": "Lower velocity integration bound in km/s."},
-                "v_max_kms": {"type": "number", "description": "Upper velocity integration bound in km/s."},
-                "slice_half_width_kms": {"type": "number", "description": "Velocity slice half-width in km/s."},
-                "poly_order": {"type": "integer", "description": "Continuum polynomial order."},
-                "continuum_basis": {"type": "string", "enum": ["legendre", "polynomial"], "description": "Continuum fitting polynomial basis."},
-                "prefer_python_bridge": {"type": "boolean", "description": "Prefer local Python rbcodes bridge when available."},
-                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/rbcodes/run."},
             },
         },
     },

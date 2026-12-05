@@ -1369,7 +1369,7 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
     n_comp = max(1, min(_opt_int(payload, "n_components", 1), 3))
     fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
     ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
-    fname = _safe_filename(payload)
+    fname = _safe_filename(payload)  # noqa: F841  (unused here; left for review rather than deleted)
 
     _validate_physics_bounds(gamma_s_inv=gamma_s_inv)
     if rest_wave_a <= 0 or f_osc <= 0:

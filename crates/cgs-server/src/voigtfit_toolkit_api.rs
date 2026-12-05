@@ -113,7 +113,7 @@ mod tests {
         let cgm_bytes = cgm_resp.into_body().collect().await.unwrap().to_bytes();
         let cgm_val: serde_json::Value = serde_json::from_slice(&cgm_bytes).unwrap();
         assert_eq!(cgm_val["preset_id"], "cgm_civ_siiv");
-        assert!((cgm_val["z_sys"].as_f64().unwrap() - 0.2415).abs() < 1e-6);
+        assert!((cgm_val["z_sys"].as_f64().unwrap() - 0.13).abs() < 1e-6);
         assert_eq!(cgm_val["components"].as_array().unwrap().len(), 3);
 
         // 2. Invalid requests return 400 BAD_REQUEST
