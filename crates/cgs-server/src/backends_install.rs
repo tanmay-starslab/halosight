@@ -192,7 +192,15 @@ pub async fn backends_install_handler(
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {
         return json_error(StatusCode::CONFLICT, "Another install is running.");
     };
-    let cached = state.backends.probe_cache.lock().await.as_ref().map(|(_, s)| s.clone());
+    let envs_now = state.envs.installed_envs();
+    let cached = state
+        .backends
+        .probe_cache
+        .lock()
+        .await
+        .as_ref()
+        .filter(|(_, envs_then, _)| *envs_then == envs_now)
+        .map(|(_, _, s)| s.clone());
     let status = match cached {
         Some(s) => s,
         None => run_probe_uncached(&state.backends, &state.envs).await.0,

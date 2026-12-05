@@ -628,6 +628,11 @@ impl EnvsManager {
         }
     }
 
+    /// Every installed managed env (group, interpreter): a cache key for probes.
+    pub fn installed_envs(&self) -> Vec<(&'static str, String)> {
+        self.managed_groups(TOOLKIT_GROUPS.iter().map(|(k, _)| *k))
+    }
+
     /// Installed managed envs (group, interpreter) that any of `ids` runs in, once per group.
     pub fn managed_groups<'a>(
         &self,

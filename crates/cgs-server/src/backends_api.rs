@@ -267,7 +267,11 @@ pub struct BackendsState {
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
     persist_lock: Arc<Mutex<()>>,
-    pub(crate) probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
+    /// Last probe, with the managed envs installed at the time (`EnvsManager::installed_envs`),
+    /// so installing or removing an env is seen at once rather than after the TTL.
+    #[allow(clippy::type_complexity)]
+    pub(crate) probe_cache:
+        Arc<Mutex<Option<(Instant, Vec<(&'static str, String)>, BackendsStatusResponse)>>>,
     semaphore: Arc<Semaphore>,
     /// Held for the whole run of one `POST /api/backends/install` (one pip at a time).
     pub(crate) install_lock: Arc<Mutex<()>>,
@@ -858,10 +862,11 @@ pub async fn backends_status_handler(
     );
     let modes = state.backends.snapshot_modes();
 
+    let envs_now = state.envs.installed_envs();
     if !force_refresh {
         let guard = state.backends.probe_cache.lock().await;
-        if let Some((captured_at, cached)) = guard.as_ref() {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
+        if let Some((captured_at, envs_then, cached)) = guard.as_ref() {
+            if captured_at.elapsed() < PROBE_CACHE_TTL && *envs_then == envs_now {
                 let mut resp = cached.clone();
                 resp.probe_cached = true;
                 return Json(apply_modes_overlay(resp, &modes));
@@ -872,7 +877,7 @@ pub async fn backends_status_handler(
     let (fresh, cacheable) = run_probe_uncached(&state.backends, &state.envs).await;
     if cacheable {
         let mut guard = state.backends.probe_cache.lock().await;
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), envs_now, fresh.clone()));
     }
     let latest_modes = state.backends.snapshot_modes();
     Json(apply_modes_overlay(fresh, &latest_modes))
