@@ -68,16 +68,16 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
     assert.ok(spectraKeys.includes('Shift+B'), 'Spectra group must list Shift+B');
 
     const studioItems = byGroup.get('studio')?.items ?? [];
-    const figureExport = studioItems.find((i) => i.keys.includes('E') && i.keys.includes('⌘⇧E'));
-    const sessionExport = studioItems.find((i) => i.keys.includes('⌘S'));
-    assert.ok(figureExport, 'Studio group must align E / ⌘⇧E for Figure Export');
-    assert.ok(sessionExport, 'Studio group must include ⌘S for Session Export');
+    const figureExport = studioItems.find((i) => i.keys.includes('E') && i.keys.includes('Mod+Shift+E'));
+    const sessionExport = studioItems.find((i) => i.keys.includes('Mod+S'));
+    assert.ok(figureExport, 'Studio group must align E / Mod+Shift+E for Figure Export');
+    assert.ok(sessionExport, 'Studio group must include Mod+S for Session Export');
     assert.ok(
       !studioItems.some((i) => i.description === 'Export Studio & Session'),
       'Stale combined "Export Studio & Session" description should be split',
     );
 
-    for (const requiredKey of ['⌘Z', '⌘⇧Z', '⌘⇧L', '⌘⇧J', 'Ctrl+`']) {
+    for (const requiredKey of ['Mod+Z', 'Mod+Shift+Z', 'Mod+Shift+L', 'Mod+Shift+J', 'Ctrl+`']) {
       assert.ok(allKeys.includes(requiredKey), `SHORTCUT_GROUPS must include ${requiredKey}`);
     }
   });

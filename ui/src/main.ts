@@ -132,6 +132,7 @@ import type {
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
 import {
+  formatShortcutLabel,
   isMacPlatform,
   isTypedCharChord,
   primaryShortcutAction,
@@ -5451,7 +5452,7 @@ function bootstrap(): void {
       figBtn.dataset.cmd = 'export-figure';
       figBtn.innerHTML = `
         <span>Export Publication Figure…</span>
-        <span class="menu-kbd">⌘⇧E</span>
+        <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+E')}</span>
       `;
       figBtn.addEventListener('click', () => openExportStudio('figure'));
       insertIntoFileMenu(figBtn);
@@ -5465,7 +5466,7 @@ function bootstrap(): void {
       sessBtn.dataset.cmd = 'export-session';
       sessBtn.innerHTML = `
         <span>Save / Load Research Session…</span>
-        <span class="menu-kbd">⌘S</span>
+        <span class="menu-kbd">${formatShortcutLabel('Mod+S')}</span>
       `;
       sessBtn.addEventListener('click', () => openExportStudio('session'));
       insertIntoFileMenu(sessBtn);
@@ -6478,7 +6479,8 @@ function bootstrap(): void {
 
     const st = store.get();
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
-    const isQuestionKey = noCommandMods && (e.key === '?' || (e.shiftKey && e.code === 'Slash'));
+    // Typed key only: on QWERTZ Shift+Slash types '_'.
+    const isQuestionKey = noCommandMods && e.key === '?';
     if (isQuestionKey && !isInput) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
