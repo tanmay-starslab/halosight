@@ -4135,3 +4135,9 @@ input[type='range']::-webkit-slider-thumb:hover {
   font-weight: 500;
   color: var(--text-secondary);
 }
+
+/* Controls gated by a rule table (lib/controlGate.ts): visibly unavailable, reason in the tooltip. */
+[data-rule-off]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
