@@ -227,7 +227,7 @@ eval "$(./target/release/cgs completions bash)"
 | `cgs dsps` | Differentiable stellar population synthesis (DSPS / Diffstar) SFHs, SEDs, and JWST/HST photometry |
 | `cgs galapy` | GalaPy panchromatic UV-to-radio SED synthesis, two-component dust attenuation, PAH &amp; radio continuum |
 | `cgs galax` | Differentiable 3D galactic orbit integration (Leapfrog / Yoshida4) and Chen+25 tidal streams |
-| `cgs grizli` | JWST/HST slitless grism forward-modeling, joint 2D `p(z)` fitting, and contamination-cleaned line maps |
+| `cgs grizli` | Synthetic JWST/HST slitless grism forward model (not upstream grizli): `p(z)` template fit, line fluxes measured from the fit, and a `run_grizli.py` export |
 | `cgs halox` | Forward-mode differentiable halo mass function (HMF), linear bias, concentration-mass, and cosmological gradients |
 | `cgs linetools` | UV/optical atomic line lookup (Morton+03 / Cashman+17), velocity slicing, AODM, `W_r`, and `AbsSystem` synthesis |
 | `cgs msaexp` | JWST NIRSpec MSA prism/grating spectroscopy, emission-line fitting, and redshift estimation |

@@ -2,7 +2,7 @@ import '../styles/voigt-lab-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
-import { snrPerPixel } from '../lib/kinematics';
+import { ION_ATOMIC_TABLE, snrPerPixel } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { store } from '../state/store';
 import type { IonSpectrum, StudioState } from '../types';
@@ -39,17 +39,18 @@ export function resolveIonAtomicConstants(
     const ci = IONS_16.find((m) => m.id.toLowerCase() === lower);
     if (ci) return { fOsc: ci.fOsc, gamma: ci.gamma };
   }
-  if (Number.isFinite(wavelengthA) && wavelengthA > 0 && IONS_16.length > 0) {
-    let best = IONS_16[0];
-    let bestDist = Math.abs(best.wavelengthA - wavelengthA);
-    for (let i = 1; i < IONS_16.length; i += 1) {
-      const dist = Math.abs(IONS_16[i].wavelengthA - wavelengthA);
+  // Nearest line in the full atomic table, which also holds doublet partners such as Si IV 1403.
+  if (Number.isFinite(wavelengthA) && wavelengthA > 0) {
+    let best = ION_ATOMIC_TABLE[0];
+    let bestDist = Math.abs(best.lambda0A - wavelengthA);
+    for (let i = 1; i < ION_ATOMIC_TABLE.length; i += 1) {
+      const dist = Math.abs(ION_ATOMIC_TABLE[i].lambda0A - wavelengthA);
       if (dist < bestDist) {
-        best = IONS_16[i];
+        best = ION_ATOMIC_TABLE[i];
         bestDist = dist;
       }
     }
-    return { fOsc: best.fOsc, gamma: best.gamma };
+    return { fOsc: best.fOsc, gamma: best.gammaS };
   }
   return { fOsc: FALLBACK_OVI_ATOMIC.fOsc, gamma: FALLBACK_OVI_ATOMIC.gamma };
 }

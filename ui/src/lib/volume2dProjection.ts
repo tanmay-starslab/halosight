@@ -406,7 +406,7 @@ export function computeVolumeProjection2D(
 
 /**
  * Format an honest, human-readable provenance badge for volume-derived 2D maps
- * (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`, `Volume 256^3 Weighted`).
+ * (e.g. `Volume 256³ Projection`, `Volume 256³ Slice`, `Volume 256³ Weighted Projection`).
  */
 export function formatVolume2DProvenance(
   dim: number,
@@ -414,7 +414,7 @@ export function formatVolume2DProvenance(
   source: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud',
 ): string {
   const safeDim = Number.isInteger(dim) && dim > 0 ? dim : 64;
-  const prefix = source === 'synthetic' ? `Synthetic ${safeDim}^3` : `Volume ${safeDim}^3`;
+  const prefix = source === 'synthetic' ? `Synthetic ${safeDim}³` : `Volume ${safeDim}³`;
   if (mode === 'slice') return `${prefix} Slice`;
   if (mode === 'density_weighted') return `${prefix} Weighted Projection`;
   if (mode === 'max') return `${prefix} Max Projection`;

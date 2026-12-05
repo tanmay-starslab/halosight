@@ -1,0 +1,18 @@
+# Managed environment "jax": JAX-based galaxy and halo modelling.
+# Relock with `scripts/lock_envs.sh jax` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-jax"
+version = "0"
+description = "JAX-based galaxy and halo modelling"
+requires-python = "==3.12.*"
+dependencies = [
+    "jax",
+    "galax",
+    "halox",
+    "dsps",
+    "diffstar",
+    "pianistpy",
+]
+
+[tool.halosight]
+selftest-imports = ["jax", "galax", "halox", "dsps", "diffstar", "pianistpy"]

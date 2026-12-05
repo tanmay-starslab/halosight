@@ -8,6 +8,7 @@ import {
   formatMathHtml,
   measureMathText,
   parseMathRuns,
+  spaceIonLabel,
 } from '../mathFormat';
 
 test('XSS safety: escapes dangerous HTML in plain text and inline LaTeX', () => {
@@ -151,4 +152,29 @@ test('canvas toolkit labels typeset sub/superscripts with no literal _ or backsl
       assert.ok(scripted.some((t) => t.includes(s)), `"${s}" not typeset as a script in "${label}"`);
     }
   }
+});
+
+test('spaceIonLabel uses spectroscopic spelling and is idempotent', () => {
+  const cases: Array<[string, string]> = [
+    ['HI 1216', 'H I 1216'],
+    ['MgII 2796', 'Mg II 2796'],
+    ['NeVIII 770', 'Ne VIII 770'],
+    ['OVII 21.6', 'O VII 21.6'],
+    ['SiIV 1403', 'Si IV 1403'],
+    ['FeXVII 15.01', 'Fe XVII 15.01'],
+    ['NV', 'N V'],
+    ['Si IV 1403', 'Si IV 1403'],
+    ['Ion 3', 'Ion 3'],
+    ['Custom', 'Custom'],
+  ];
+  for (const [raw, want] of cases) {
+    assert.equal(spaceIonLabel(raw), want);
+    assert.equal(spaceIonLabel(spaceIonLabel(raw)), want);
+  }
+});
+
+test('sightline tag subscript b_{proj} typesets as a script run', () => {
+  const runs = parseMathRuns('Sightline b = 14.8 kpc (b_{proj} = 9.1 kpc)');
+  assert.ok(runs.some((r) => r.kind === 'sub' && r.text === 'proj'));
+  assert.ok(!runs.some((r) => r.text.includes('_')));
 });

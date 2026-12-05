@@ -544,6 +544,14 @@ function formatAstrophysicsEscaped(escaped: string): string {
   return out;
 }
 
+/**
+ * Spectroscopic ion spelling for display: "HI 1216" -> "H I 1216", "MgII 2796" -> "Mg II 2796".
+ * Idempotent; stored labels keep the compact form because other code parses them.
+ */
+export function spaceIonLabel(label: string): string {
+  return label.replace(/^([A-Z][a-z]?)([IVX]+)(?=[\s_]|$)/, '$1 $2');
+}
+
 function formatIonSpacing(raw: string): string {
   const s = raw.trim();
   const ION_MAP: Record<string, string> = {

@@ -125,7 +125,7 @@ function ensureLodHudStyles(): void {
 .cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
   background: #4ade80;
 }
-.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+.cgs-lod-hud[data-stage="partial"] .cgs-lod-hud-dot {
   background: #94a3b8;
 }
 .cgs-lod-hud-bar {
@@ -969,9 +969,20 @@ export class Viewport3D {
       }
 
       if (changed.has('uiMode')) {
-        this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        // Sent before ready too: it only flips the iframe's data-ui-mode, which hides the 3D rail under the Explorer picker.
+        this.postRaw({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
+        if (state.uiMode !== 'explorer') {
+          // Leaving explorer: the iframe shows the last explorer layer's quantity (vmag, Bmag, ...); show research's.
+          this.pendingExplorerLayer = null;
+          this.setSpecies(state.activeField);
+          // Explorer layers also force stars and dust on (STAR_MIX in unified3d); put research's choices back.
+          for (const k of ['stars', 'dust'] as const) {
+            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
+          }
+          this.setStarRender({ mix: state.layers.starMix, mu0: state.layers.starMu0, dustStrength: state.layers.dustOpacity });
+        }
       }
 
       if (
@@ -2540,12 +2551,16 @@ export class Viewport3D {
     settled: boolean;
   }): void {
     if (this.destroyed) return;
+    if (info.stage === 'idle') {
+      // the viewer has no level to report (a failed first load): no HUD
+      if (this.lodHudEl) this.lodHudEl.hidden = true;
+      return;
+    }
     ensureLodHudStyles();
     if (!this.lodHudEl) {
       const hud = document.createElement('div');
       hud.className = 'cgs-lod-hud';
-      hud.setAttribute('role', 'status');
-      hud.setAttribute('aria-live', 'polite');
+      // not a live region: it is rewritten several times a second; the iframe announces stage changes once
       hud.setAttribute('data-tooltip', info.tooltip);
 
       const dot = document.createElement('span');

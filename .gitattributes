@@ -1,3 +1,4 @@
 # Mark synced upstream web-portal assets as vendored so GitHub Linguist
 # accurately reports HaloSight's first-party Rust + TypeScript codebase.
 portals/** linguist-vendored
+toolkits/envs/** text eol=lf

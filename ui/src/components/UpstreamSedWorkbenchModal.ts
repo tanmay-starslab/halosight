@@ -124,14 +124,15 @@ export interface CornerMarginals {
   pairs_2d: CornerPair2D[];
 }
 
+/** Non-redshift fields are null when the engine does not fit them (upstream msaexp fits z only). */
 export interface BestFitSummary {
   z: number;
-  log_mstar: number;
-  av_mag: number;
-  log_age_gyr: number;
-  log_z_zsun: number;
-  sfr_msun_yr: number;
-  m_uv: number;
+  log_mstar: number | null;
+  av_mag: number | null;
+  log_age_gyr: number | null;
+  log_z_zsun: number | null;
+  sfr_msun_yr: number | null;
+  m_uv: number | null;
 }
 
 export interface UpstreamSedRunResponse {
@@ -148,7 +149,7 @@ export interface UpstreamSedRunResponse {
   reduced_chi2: number;
   dof: number;
   bic: number;
-  log_evidence: number;
+  log_evidence: number | null;
   best_fit: BestFitSummary;
   sed_curve: SedCurvePoint[];
   obs_residuals: ObsResidualPoint[];
@@ -337,7 +338,7 @@ export function serializeUpstreamSedLatex(res: UpstreamSedRunResponse): string {
     '\\startdata',
     ...rows,
     '\\enddata',
-    `\\tablecomments{Sampler: ${escapeLatexText(res.sampler_used)}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$; $\\ln Z = ${res.log_evidence.toFixed(2)}$.}`,
+    `\\tablecomments{Sampler: ${escapeLatexText(res.sampler_used)}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$${res.log_evidence === null ? '' : `; $\\ln Z = ${res.log_evidence.toFixed(2)}$`}.}`,
     '\\end{deluxetable}',
   ].join('\n');
 }
@@ -699,18 +700,18 @@ export class UpstreamSedWorkbenchModal {
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Best-Fit Redshift</div>
             <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">z = ${res.best_fit.z.toFixed(3)}</div>
           </div>
-          <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
+          ${res.best_fit.log_mstar === null ? '' : `          <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Stellar Mass</div>
-            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.log_mstar.toFixed(2)} dex</div>
+            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.log_mstar!.toFixed(2)} dex</div>
           </div>
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Dust Attenuation</div>
-            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.av_mag.toFixed(2)} mag</div>
+            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.av_mag!.toFixed(2)} mag</div>
           </div>
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">SFR / UV Mag</div>
-            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.sfr_msun_yr.toFixed(1)} | ${res.best_fit.m_uv.toFixed(1)}</div>
-          </div>
+            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.sfr_msun_yr!.toFixed(1)} | ${res.best_fit.m_uv!.toFixed(1)}</div>
+          </div>`}
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Fit Quality χ²/dof</div>
             <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.reduced_chi2.toFixed(2)} (${res.dof})</div>
@@ -814,7 +815,7 @@ export class UpstreamSedWorkbenchModal {
             <div style="background:var(--bg-elevated,#161d2b);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span style="font-size:12.5px;font-weight:600;">2D Posterior Corner Marginals</span>
-                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? `${res.n_samples} draws | ln Z = ${res.log_evidence.toFixed(1)}` : ''}</span>
+                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? (res.log_evidence === null ? 'χ² grid' : `${res.n_samples} draws | ln Z = ${res.log_evidence.toFixed(1)}`) : ''}</span>
               </div>
               <canvas id="used-corner-canvas" style="width:100%;height:310px;display:block;"></canvas>
             </div>
