@@ -110,20 +110,20 @@ def test_resync_refuses_to_drop_halosight_modified_files(tmp_path):
     root, src = make_repo(tmp_path)
     assert sync(root, src).returncode == 0
     # HaloSight-only module (no upstream copy) and a HaloSight patch to an upstream file
-    (root / "portals" / "shared" / "js" / "gaussianSplatRenderer.js").write_text("// halosight 3DGS\n")
+    (root / "portals" / "shared" / "js" / "halosight_only_module.js").write_text("// halosight 3DGS\n")
     (root / "portals" / "ism" / "js" / "app.js").write_text("// ism app + halosight raymarch fix\n")
     before = snapshot(root)
 
     run = sync(root, src)
     assert run.returncode != 0
-    assert "shared/js/gaussianSplatRenderer.js" in run.stderr and "ism/js/app.js" in run.stderr
+    assert "shared/js/halosight_only_module.js" in run.stderr and "ism/js/app.js" in run.stderr
     assert snapshot(root) == before
     assert not list((root / "portals").glob(".sync-stage.*"))
 
     run = sync(root, src, "--force")
     assert run.returncode == 0, run.stderr
-    assert "shared/js/gaussianSplatRenderer.js" in run.stderr
-    assert not (root / "portals" / "shared" / "js" / "gaussianSplatRenderer.js").exists()
+    assert "shared/js/halosight_only_module.js" in run.stderr
+    assert not (root / "portals" / "shared" / "js" / "halosight_only_module.js").exists()
     assert (root / "portals" / "ism" / "js" / "app.js").read_text() == "// ism app\n"
 
 
