@@ -612,7 +612,7 @@ impl EnvsManager {
         m
     }
 
-    /// Test hook: no `PATH` lookup, and fetch uv from `pin` (bundle dir first).
+    /// Test hook: no `CGS_UV` or `PATH` lookup, and fetch uv from `pin` (bundle dir first).
     pub fn with_uv_bootstrap_only(
         mut self,
         pin: Option<UvPin>,
@@ -678,10 +678,7 @@ impl EnvsManager {
         if let Some(p) = &self.uv_override {
             return Some(p.clone());
         }
-        if let Some(p) = std::env::var_os("CGS_UV")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
+        if let Some(p) = self.cgs_uv().map(PathBuf::from) {
             return p.is_file().then_some(p);
         }
         if let Some(tools) = self.root.as_ref().map(|r| r.join("tools").join("uv")) {
@@ -696,11 +693,15 @@ impl EnvsManager {
         self.uv_search_path.then(|| find_on_path("uv")).flatten()
     }
 
+    /// `CGS_UV`, unless the test hook turned host lookups off.
+    fn cgs_uv(&self) -> Option<OsString> {
+        std::env::var_os("CGS_UV").filter(|v| self.uv_search_path && !v.is_empty())
+    }
+
     /// The uv the next op would fetch: only when none is found, and never when `CGS_UV` is set
     /// (a wrong `CGS_UV` stays an error rather than silently triggering a download).
     fn bootstrap_pin(&self) -> Option<UvPin> {
-        let cgs_uv_set = std::env::var_os("CGS_UV").is_some_and(|v| !v.is_empty());
-        if cgs_uv_set || self.find_uv().is_some() {
+        if self.cgs_uv().is_some() || self.find_uv().is_some() {
             return None;
         }
         self.uv_pin.clone()
