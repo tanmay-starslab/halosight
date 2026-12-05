@@ -328,7 +328,9 @@ fn trim_decimal_zeros(s: &str) -> &str {
     }
 }
 
-/// TeX display value with 4 significant figures; `$m\times10^{e}$` outside [1e-3, 1e5).
+/// TeX display value: in [1e-3, 1e5) at least 4 significant figures and at least the 4 decimals
+/// the table used before (trailing zeros trimmed), so b, angles and velocities keep their digits;
+/// `$m\times10^{e}$` with 4 significant figures outside that range.
 /// Display only: the full-precision value stays in `tables/data.csv`.
 fn tex_number(f: f64) -> String {
     if f == 0.0 {
@@ -336,7 +338,7 @@ fn tex_number(f: f64) -> String {
     }
     let exp = f.abs().log10().floor() as i32;
     if (-3..5).contains(&exp) {
-        let prec = (3 - exp).max(0) as usize;
+        let prec = (3 - exp).max(4) as usize;
         trim_decimal_zeros(&format!("{f:.prec$}")).to_string()
     } else {
         let sci = format!("{f:.3e}");
@@ -1337,7 +1339,10 @@ mod tests {
             tex.contains("OVI & $3.2\\times10^{13}$ & $1.33\\times10^{-5}$ & $4.2\\times10^{-4}$ \\\\"),
             "{tex}"
         );
-        assert_eq!(super::tex_number(14.325), "14.32"); // 4 s.f.; the f64 nearest 14.325 lies just below it
+        assert_eq!(super::tex_number(14.325), "14.325");
+        assert_eq!(super::tex_number(123.456), "123.456"); // b_kpc as the UI sends it (3 dp)
+        assert_eq!(super::tex_number(-1234.56), "-1234.56"); // v_sys_kms (2 dp)
+        assert_eq!(super::tex_number(0.0042), "0.0042");
         assert_eq!(super::tex_number(-0.5), "-0.5");
         assert_eq!(super::tex_number(123456.0), "$1.235\\times10^{5}$");
     }
