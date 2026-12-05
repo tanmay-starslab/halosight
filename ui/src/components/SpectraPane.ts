@@ -138,7 +138,16 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
-import { copyTextWithFeedback } from '../lib/exportUtils';
+import { copyTextWithFeedback, downloadTextFile } from '../lib/exportUtils';
+import {
+  fitCacheKey,
+  fitQuality,
+  fitsToCsv,
+  formatFitComponent,
+  requestIonFit,
+  type FitInput,
+  type IonFit,
+} from './spectra/sightlineFit';
 import {
   computeAngularDiameterDistanceMpc,
   computeKpcPerArcsec,
@@ -1092,6 +1101,14 @@ export class SpectraPane {
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  /** "Fitted components": Rust fits by cache key, the fits matching the shown spectra, and request state. */
+  private fitCache = new Map<string, IonFit>();
+  private fitShown = new Map<string, IonFit>();
+  private fitPending = new Set<string>();
+  private fitFailed = new Map<string, string>();
+  private fitQueue = new Map<string, FitInput>();
+  private fitAbort: AbortController | null = null;
+  private fitTimer = 0;
   /** Base noise seed the server used for the current spectra. */
   private lastNoiseSeed = 42n;
   /** True when `lastAnomalies` came from `deriveClientAnomalies`, so re-convolution refreshes it. */
@@ -3226,6 +3243,10 @@ export class SpectraPane {
                       ${renderControlGlassIcon('spec-voigt', 18)}
                       <span>Voigt</span>
                     </button>
+                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-toggle="fit" data-testid="spectra-fit-toggle" data-tip-title="Fitted components" data-tip="Automatic Voigt fit of the noisy spectrum by the HaloSight engine: Levenberg–Marquardt with the instrument LSF, components added while the BIC improves. Ink: model; colour: components; ticks: centres (dashed = bound or unconstrained, arrow = saturated lower limit).">
+                      <span class="check-box" aria-hidden="true">✓</span>
+                      <span>Fitted components</span>
+                    </button>
                     <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" data-tip-title="Physical Intuition" data-tip="Toggle Physical Intuition explanation cards.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span>Show Explanations</span>
@@ -5126,6 +5147,34 @@ export class SpectraPane {
       `;
     }
 
+    let fitHtml = '';
+    if (st.spectraControls.showFitComponents) {
+      const fit = this.fitShown.get(spec.ionId);
+      // SALSA spectra are noiseless flux_lsf with no stated R or noise: nothing honest to fit against.
+      const failed = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null
+        ? 'SALSA spectra carry no noise or resolving power to fit against'
+        : this.fitFailed.get(fitCacheKey(this.fitInputFor(spec, st)));
+      const body = fit
+        ? fit.nComp === 0
+          ? '<span>no significant absorption (one component lowers the BIC by less than 6)</span>'
+          : fit.components
+              .map((c) => `<span class="spectra-fit-chip" style="padding:1px 6px;border-radius:4px;background:var(--bg-surface-2);border:1px solid var(--border-hairline);white-space:nowrap;">${escapeHtml(formatFitComponent(c))}</span>`)
+              .join('')
+        : failed
+          ? `<span style="color:var(--text-muted);">fit unavailable: ${escapeHtml(failed)}</span>`
+          : '<span style="color:var(--text-muted);">fitting…</span>';
+      const head = fit
+        ? `Fit: ${fit.nComp} ${fit.nComp === 1 ? 'comp' : 'comps'}, χ²<sub>ν</sub> ${fit.chi2nu.toFixed(2)}`
+        : 'Fit:';
+      fitHtml = `
+        <div class="mono" data-slot="fit-readout" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;font-size:9.5px;color:var(--text-secondary);padding-top:3px;border-top:1px solid var(--border-hairline);">
+          <span style="color:var(--text-primary);font-weight:600;">${head}</span>
+          ${body}
+          ${this.fitShown.size > 0 ? '<button type="button" class="icon-btn-flat" data-action="fit-csv" data-tip-title="Export fits" data-tip="CSV of every fitted component on this sightline (v, log N, b with 1σ errors and flags)." style="height:24px;padding:0 8px;font-size:10px;">CSV</button>' : ''}
+        </div>
+      `;
+    }
+
     this.inspectorEl.hidden = false;
     this.inspectorEl.innerHTML = `
       <div class="inspector-main">
@@ -5145,6 +5194,7 @@ export class SpectraPane {
           <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
         </span>
         ${compsHtml}
+        ${fitHtml}
       </div>
       <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
         <button
@@ -5174,6 +5224,11 @@ export class SpectraPane {
     this.inspectorEl.querySelector('[data-action="expand-ion"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.openIonZoom(spec);
+    });
+
+    this.inspectorEl.querySelector('[data-action="fit-csv"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.exportFitsCsv();
     });
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
@@ -5571,6 +5626,19 @@ export class SpectraPane {
       const next = !store.get().spectraControls.showVoigtFit;
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
       store.updateSpectraControls({ showVoigtFit: next });
+    });
+    this.el.querySelector('[data-toggle="fit"]')?.addEventListener('click', () => {
+      const next = !store.get().spectraControls.showFitComponents;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      this.fitAbort?.abort();
+      this.fitAbort = null;
+      window.clearTimeout(this.fitTimer);
+      this.fitTimer = 0;
+      this.fitQueue.clear();
+      this.fitPending.clear();
+      this.fitFailed.clear();
+      store.updateSpectraControls({ showFitComponents: next });
+      this.syncInspector();
     });
     this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
       uisfx.play('ray');
@@ -6723,6 +6791,135 @@ export class SpectraPane {
     syncToggle('intrinsic', c.showIntrinsic);
     syncToggle('noise', c.showNoise);
     syncToggle('voigt', c.showVoigtFit);
+    syncToggle('fit', Boolean(c.showFitComponents));
+  }
+
+  private fitInputFor(spec: IonSpectrum, st: StudioState): FitInput {
+    const c = st.spectraControls;
+    const bypass = settingsStore.get().lsfMode === 'none';
+    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
+    const cos =
+      !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
+      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? this.castUvLsf(st) ?? null : null;
+    return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
+  }
+
+  /** Match fits to the shown spectra; queue the missing ones and flush the whole queue after 200 ms. */
+  private ensureFits(st: StudioState): void {
+    this.fitShown.clear();
+    if (!st.spectraControls.showFitComponents) return;
+    if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null) return;
+    for (const spec of this.getVisibleSpectra()) {
+      if (spec.noisy.length !== spec.velocity.length || spec.velocity.length < 5) continue;
+      const inp = this.fitInputFor(spec, st);
+      const key = fitCacheKey(inp);
+      const hit = this.fitCache.get(key);
+      if (hit) this.fitShown.set(spec.ionId, hit);
+      else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) {
+        this.fitPending.add(key);
+        this.fitQueue.set(key, inp);
+      }
+    }
+    if (this.fitQueue.size === 0 || this.fitTimer) return;
+    this.fitTimer = window.setTimeout(() => {
+      this.fitTimer = 0;
+      const batch = [...this.fitQueue];
+      this.fitQueue.clear();
+      void this.runFits(batch);
+    }, 200);
+  }
+
+  private async runFits(batch: Array<[string, FitInput]>): Promise<void> {
+    // One controller per switch-on: turning the switch off aborts every batch in flight.
+    const ctl = (this.fitAbort ??= new AbortController());
+    const done = await Promise.allSettled(batch.map(([, inp]) => requestIonFit(inp, ctl.signal)));
+    batch.forEach(([key], i) => {
+      this.fitPending.delete(key);
+      const r = done[i];
+      if (r.status === 'fulfilled') this.fitCache.set(key, r.value);
+      else if (!ctl.signal.aborted) {
+        const msg = String((r.reason as Error)?.message ?? r.reason);
+        this.fitFailed.set(key, `${msg}. Fits run in the HaloSight engine (desktop app or local server).`);
+      }
+    });
+    if (this.fitCache.size > 256) this.fitCache = new Map([...this.fitCache].slice(-128));
+    if (ctl.signal.aborted) return;
+    this.draw();
+    this.syncInspector();
+  }
+
+  /** Model in ink, components in the band colours, centre ticks (dashed: bound/unconstrained; arrow: saturated). */
+  private drawFitOverlay(
+    ctx: CanvasRenderingContext2D,
+    spec: IonSpectrum,
+    fit: IonFit,
+    mapX: (v: number) => number,
+    mapY: (f: number) => number,
+    clip: [number, number, number, number],
+    pal: ThemePalette,
+    isSelected: boolean,
+  ): void {
+    const stroke = (flux: ArrayLike<number>): void => {
+      ctx.beginPath();
+      for (let i = 0; i < spec.velocity.length; i++) {
+        const px = mapX(spec.velocity[i]);
+        const py = mapY(flux[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(...clip);
+    ctx.clip();
+    const cols = pal.curvePalette[spec.band] ?? [pal.gold];
+    ctx.lineWidth = 1;
+    fit.profiles.forEach((p, i) => {
+      if (p.length !== spec.velocity.length) return;
+      ctx.strokeStyle = cols[i % cols.length];
+      stroke(p);
+    });
+    ctx.strokeStyle = pal.textPrimary;
+    ctx.lineWidth = isSelected ? 1.6 : 1.3;
+    stroke(fit.model);
+    const yTop = mapY(1.03);
+    const yBot = mapY(0.9);
+    fit.components.forEach((c, i) => {
+      const x = mapX(c.v);
+      const q = fitQuality(c);
+      ctx.strokeStyle = cols[i % cols.length];
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash(q === 'bound' || q === 'unconstrained' ? [2, 2] : []);
+      ctx.beginPath();
+      ctx.moveTo(x, yTop);
+      ctx.lineTo(x, yBot);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (q === 'sat') {
+        ctx.beginPath();
+        ctx.moveTo(x - 3, yBot - 3);
+        ctx.lineTo(x, yBot + 1);
+        ctx.lineTo(x + 3, yBot - 3);
+        ctx.stroke();
+      }
+    });
+    ctx.restore();
+  }
+
+  private exportFitsCsv(): void {
+    const fits = [...this.fitShown.values()];
+    if (fits.length === 0) return;
+    const st = store.get();
+    const c = st.spectraControls;
+    const meta = [
+      `object: ${st.activeObject.id}`,
+      `ray: ${this.activeHosted?.sid ?? (store.isCustomRayActive() ? 'custom ray' : 'local ray')}`,
+      `source: ${this.lastSource}`,
+      `S/N per resolution element: ${c.snr}`,
+      `velocity window: +-${c.velWindow} km/s`,
+    ];
+    downloadTextFile(fitsToCsv(fits, meta), `halosight_fits_${st.activeObject.id}.csv`, 'text/csv;charset=utf-8');
   }
 
   private scheduleCast(): void {
@@ -7391,6 +7588,7 @@ export class SpectraPane {
 
     const displayCtx = this.ctx;
     const st = store.get();
+    if (!hoverOnly) this.ensureFits(st);
     const pal = readThemePalette(st.theme === 'light');
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -7785,6 +7983,12 @@ export class SpectraPane {
           ctx.strokeStyle = pal.voigtStroke;
           ctx.lineWidth = isSelected ? 1.85 : 1.5;
           strokeSeries(spec.velocity, spec.voigtFit);
+        }
+
+        // 3b) Fitted components: automatic Rust fit of the noisy spectrum
+        const shownFit = c.showFitComponents ? this.fitShown.get(spec.ionId) : undefined;
+        if (shownFit && shownFit.model.length === spec.velocity.length) {
+          this.drawFitOverlay(ctx, spec, shownFit, mapX, mapY, [plotX, plotY, plotW, plotH], pal, isSelected);
         }
 
         // 4) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
