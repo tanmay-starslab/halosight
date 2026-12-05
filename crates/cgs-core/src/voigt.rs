@@ -474,7 +474,7 @@ impl SynthesisConfig {
         // R <= 10 already meant "no LSF" in the synthesis path; keep that.
         let sanitize_r = |opt: Option<f64>| {
             opt.filter(|r| r.is_finite() && *r > 10.0)
-                .map(|r| r.clamp(300.0, 150_000.0))
+                .map(|r| r.clamp(RESOLVING_POWER_RANGE.0, RESOLVING_POWER_RANGE.1))
         };
         let resolving_power = sanitize_r(self.resolving_power);
         let resolving_power_euv = sanitize_r(self.resolving_power_euv);
@@ -1113,7 +1113,7 @@ fn synthesize_ion_spectrum_impl(
         Some(snr) if snr > 0.0 => apply_photon_noise(
             &flux_lsf,
             snr_per_pixel(
-                snr.clamp(1.0, 1e4),
+                snr.clamp(SNR_RESEL_RANGE.0, SNR_RESEL_RANGE.1),
                 dv,
                 cfg.resel_resolving_power(spec.lambda_a),
             ),
@@ -1492,6 +1492,12 @@ impl LsfPlan {
         }
     }
 }
+
+/// S/N per resolution element honoured by the synthesis; requests outside are clamped.
+pub const SNR_RESEL_RANGE: (f64, f64) = (1.0, 1e4);
+/// Resolving powers honoured by the synthesis: `R <= 10` disables the LSF, other values are
+/// clamped to this range.
+pub const RESOLVING_POWER_RANGE: (f64, f64) = (300.0, 150_000.0);
 
 /// Per-pixel S/N for a pixel of width `dv_kms` given S/N per resolution element (FWHM = c/R).
 /// Noise adds in quadrature over the FWHM / dv pixels of one element, so

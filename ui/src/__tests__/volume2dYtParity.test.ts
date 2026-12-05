@@ -272,14 +272,14 @@ describe('Wave 92A: Volume-to-2D yt ProjectionPlot & SlicePlot Parity', () => {
   });
 
   it('formats honest provenance labels and physical units for volume-derived 2D maps', () => {
-    assert.equal(formatVolume2DProvenance(256, 'column', 'hf-cloud'), 'Volume 256^3 Projection');
-    assert.equal(formatVolume2DProvenance(256, 'slice', 'hf-cloud'), 'Volume 256^3 Slice');
+    assert.equal(formatVolume2DProvenance(256, 'column', 'hf-cloud'), 'Volume 256³ Projection');
+    assert.equal(formatVolume2DProvenance(256, 'slice', 'hf-cloud'), 'Volume 256³ Slice');
     assert.equal(
       formatVolume2DProvenance(256, 'density_weighted', 'hf-cloud'),
-      'Volume 256^3 Weighted Projection',
+      'Volume 256³ Weighted Projection',
     );
-    assert.equal(formatVolume2DProvenance(256, 'max', 'hf-cloud'), 'Volume 256^3 Max Projection');
-    assert.equal(formatVolume2DProvenance(64, 'column', 'synthetic'), 'Synthetic 64^3 Projection');
+    assert.equal(formatVolume2DProvenance(256, 'max', 'hf-cloud'), 'Volume 256³ Max Projection');
+    assert.equal(formatVolume2DProvenance(64, 'column', 'synthetic'), 'Synthetic 64³ Projection');
 
     assert.equal(map2DFieldToVolumeField('nH'), 'nH');
     assert.equal(map2DFieldToVolumeField('OVI'), 'OVI');

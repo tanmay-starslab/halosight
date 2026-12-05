@@ -73,7 +73,7 @@ import {
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, VolumeCube } from '../types';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
-import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
   renderControlGlassIcon,
@@ -2136,12 +2136,8 @@ export class FitsWorkspace {
     const desc = this.getDisplayMap();
     if (!desc) return;
     this.titleEl.textContent = desc.label;
-    const sourceBadge = this.getProvenanceBadgeText(desc);
-    const metaParts = [
-      sourceBadge,
-      `${desc.width} x ${desc.height}`,
-      desc.unit,
-    ];
+    // Provenance is drawn once, as the canvas badge; the header keeps size and unit.
+    const metaParts = [`${desc.width} × ${desc.height}`, desc.unit];
     if (desc.raDeg !== undefined && desc.decDeg !== undefined) {
       metaParts.push(`RA ${desc.raDeg.toFixed(2)} deg Dec ${desc.decDeg.toFixed(2)} deg`);
     }
@@ -2508,10 +2504,10 @@ export class FitsWorkspace {
     // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
     const tagName = rayLabels(store.get().activeObject.scale).mapTag;
-    const baseTag = foreshortened ? `${tagName} = ${bText} (b_proj = ${bProjText})` : `${tagName} = ${bText}`;
+    const baseTag = foreshortened ? `${tagName} = ${bText} (b_{proj} = ${bProjText})` : `${tagName} = ${bText}`;
     const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const textW = ctx.measureText(tag).width;
+    const textW = measureMathText(ctx, tag).width;
     const padX = 6;
     const boxW = textW + padX * 2;
     const boxH = 18;
@@ -2536,8 +2532,7 @@ export class FitsWorkspace {
 
     ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(tag, tx + padX, ty + boxH * 0.5);
+    drawMathText(ctx, tag, tx + padX, ty + boxH * 0.5, { align: 'left', baseline: 'middle' });
     ctx.restore();
   }
 

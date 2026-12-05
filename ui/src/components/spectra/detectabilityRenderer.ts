@@ -8,7 +8,7 @@ import {
 } from '../../lib/observatories';
 import { store } from '../../state/store';
 import type { IonSpectrum, SpectralBand, StudioState } from '../../types';
-import { drawMathText, escapeHtml } from '../../utils/mathFormat';
+import { drawMathText, escapeHtml, spaceIonLabel } from '../../utils/mathFormat';
 import { uisfx } from '../../utils/uisfx';
 import { UI_SANS } from '../../utils/typography';
 import type {
@@ -285,7 +285,7 @@ export function drawDetectabilityCanvas(
     ctx.globalAlpha = 1;
 
     curveLabels.push({
-      text: spec.label.split(' ')[0],
+      text: spaceIonLabel(spec.label).replace(/\s+\d+(?:\.\d+)?$/, ''),
       color,
       y: Math.max(plotY + 12, Math.min(plotY + plotH - 22, labelY)),
       bold: isFocused || inBand,
@@ -619,13 +619,13 @@ export function syncDetectabilityIonRailDom(host: DetectabilityRailHost): void {
           role="button"
           tabindex="0"
           aria-pressed="${isSel ? 'true' : 'false'}"
-          data-tip-title="${spec.label}"
+          data-tip-title="${escapeHtml(spaceIonLabel(spec.label))}"
           data-tip="λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
         >
           <div class="obs-ion-row-top">
             <span class="obs-ion-name-wrap">
               <span class="obs-ion-dot" style="background:${dotCol};"></span>
-              <span class="obs-ion-name">${spec.label}</span>
+              <span class="obs-ion-name">${escapeHtml(spaceIonLabel(spec.label))}</span>
             </span>
             <span class="mono obs-ion-sig" style="color:${sigCol};">${sigStr}</span>
           </div>
@@ -682,7 +682,7 @@ export function syncDetectabilityIonRailDom(host: DetectabilityRailHost): void {
       const obs = getObservatoryState();
       const lamObs = observedWavelengthA(spec.wavelengthA, obs.zObs);
       const inB = isInObservatoryBand(lamObs, obs.preset);
-      host.hoverReadout.textContent = `${spec.label}  λ_obs=${formatObservedWavelengthA(lamObs)} Å  [${inB ? 'IN BAND' : 'OUT OF BAND'}]  ${m.nSigma.toFixed(1)}σ  EW=${spec.ewMilliA.toFixed(1)} mÅ`;
+      host.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  λ_obs=${formatObservedWavelengthA(lamObs)} Å  [${inB ? 'IN BAND' : 'OUT OF BAND'}]  ${m.nSigma.toFixed(1)}σ  EW=${spec.ewMilliA.toFixed(1)} mÅ`;
       host.hoverReadout.classList.add('visible');
     });
     row.addEventListener('pointerleave', () => {

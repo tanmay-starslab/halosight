@@ -53,6 +53,21 @@ ENDPOINT_UPSTREAM = {
 _SPEC = {"z_abs": 0.0}
 _IC = None  # dynamics worker falls back to its default initial conditions
 _PHOT = {"data_kind": "photometry", "n_walkers": 10, "n_steps": 40, "seed": 42}
+
+
+def _nirspec_g235m_points(z: float = 2.55, n: int = 1200) -> list:
+    """Noise-free G235M-sampled spectrum: 1.1 uJy continuum plus H-beta, [OIII] and H-alpha at R = 1500."""
+    lines = ((0.486268, 3.0), (0.496030, 4.0), (0.500824, 12.0), (0.656461, 9.0))
+    pts = []
+    for i in range(n):
+        w = 1.66 + (3.17 - 1.66) * i / (n - 1)
+        f = 1.1 + sum(a * math.exp(-0.5 * ((w - c * (1 + z)) / (c * (1 + z) / (2.3548 * 1500.0))) ** 2) for c, a in lines)
+        pts.append({"label": f"p{i}", "wave_um": w, "flux_ujy": f, "err_ujy": 0.05})
+    return pts
+
+
+_NIRSPEC = {"engine": "msaexp", "data_kind": "spectrum_1d", "grating": "g235m", "priors": {"z": [2.3, 2.8]},
+            "points": _nirspec_g235m_points()}
 _RT = {"params": {"log_hden": 1.0, "log_u": -2.0, "log_z_solar": -0.3}, "prefer_upstream": True}
 ROUTES = {
     "linetools": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "line_id"}, "spec line_id")],
@@ -70,8 +85,10 @@ ROUTES = {
     ],
     "halox": [("upstream_dynamics_worker.py", ["run"], {"engine": "halox", "workflow": "hmf"}, "dynamics halox hmf")],
     "colossus": [("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf")],
+    # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.
+    "msaexp": [("upstream_sed_worker.py", ["--mode", "run"], _NIRSPEC, "sed msaexp")],
     **{e: [("upstream_sed_worker.py", ["--mode", "run"], {"engine": e, **_PHOT}, f"sed {e}")]
-       for e in ("msaexp", "grizli", "bagpipes", "prospector", "dsps", "galapy", "ppxf")},
+       for e in ("grizli", "bagpipes", "prospector", "dsps", "galapy", "ppxf")},
     "emcee-dynesty": [
         ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "emcee", **_PHOT}, "sed sampler emcee"),
         ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "dynesty", **_PHOT}, "sed sampler dynesty"),

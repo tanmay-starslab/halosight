@@ -205,6 +205,7 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert rc == 0, err
     data = json.loads(out)
     assert data["engine"] == engine
+    # Photometry never reaches upstream msaexp (it fits 1D spectra); see the msaexp tests below.
     assert data["engine_mode"] == "builtin_preview"
     assert len(data["sed_curve"]) == 140
     assert len(data["posterior_summary"]) == 5
@@ -317,3 +318,247 @@ def test_b5_phys_03_preserves_far_ir_submm_micron_wavelengths(tmp_path: Path) ->
     data = json.loads(out)
     waves = [p["wave_um"] for p in data["points"]]
     assert waves == pytest.approx([4.421, 250.0, 500.0, 1200.0], rel=1e-5)
+
+
+def _load_worker_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("upstream_sed_worker", WORKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _g235m_points(z: float = 2.55, n: int = 1200) -> list[dict]:
+    import numpy as np
+
+    w = np.linspace(1.66, 3.17, n)
+    f = np.full_like(w, 1.1)
+    for lam, amp in [(0.486268, 3.0), (0.496030, 4.0), (0.500824, 12.0), (0.656461, 9.0)]:
+        mu = lam * (1 + z)
+        sig = mu / (2.3548 * 1500.0)
+        f += amp * np.exp(-0.5 * ((w - mu) / sig) ** 2)
+    f += np.random.default_rng(1).normal(0.0, 0.05, w.size)
+    return [
+        {"label": f"p{i}", "wave_um": float(a), "flux_ujy": float(b), "err_ujy": 0.05}
+        for i, (a, b) in enumerate(zip(w, f))
+    ]
+
+
+def test_infer_nirspec_grating_from_sampling_and_coverage() -> None:
+    import numpy as np
+
+    mod = _load_worker_module()
+    assert mod.infer_nirspec_grating(np.linspace(0.6, 5.3, 435)) == "prism"
+    assert mod.infer_nirspec_grating(np.linspace(1.66, 3.17, 1200)) == "g235m"
+    assert mod.infer_nirspec_grating(np.linspace(2.70, 5.45, 1486)) == "g395m"
+    assert mod.infer_nirspec_grating(np.linspace(0.97, 1.89, 1200)) == "g140m"
+    assert mod._normalize_msaexp_grating("G395M/F290LP") == "g395m"
+    assert mod._normalize_msaexp_grating("prism_clear") == "prism"
+    assert mod._normalize_msaexp_grating("g999x") is None
+
+
+def test_write_msaexp_spec1d_round_trips_columns_and_headers(tmp_path: Path) -> None:
+    pytest.importorskip("astropy")
+    from astropy.io import fits
+
+    mod = _load_worker_module()
+    path = str(tmp_path / "x.spec.fits")
+    mod.write_msaexp_spec1d(path, [1.0, 2.0, 3.0], [0.5, 0.6, 0.7], [0.1, 0.1, 0.2], "G395M/F290LP")
+    with fits.open(path) as hdul:
+        hdr, tab = hdul["SPEC1D"].header, hdul["SPEC1D"].data
+        assert (hdr["GRATING"], hdr["FILTER"]) == ("G395M", "F290LP")
+        assert hdul["SPEC1D"].columns["wave"].unit == "um"
+        assert hdul["SPEC1D"].columns["flux"].unit == "uJy"
+        assert list(tab["err"]) == pytest.approx([0.1, 0.1, 0.2])
+    with pytest.raises(ValueError):
+        mod.write_msaexp_spec1d(path, [1.0], [1.0], [1.0], "nircam")
+
+
+def test_msaexp_spectrum_runs_upstream_fit_redshift_not_builtin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit r2: with msaexp importable the worker must call spectrum.fit_redshift on a
+    temporary SPEC1D file and report engine_mode=upstream, with no fabricated M*/age.
+
+    msaexp, astropy and PyYAML are faked so this runs in CI; the SPEC1D writer has its own
+    test above and the real package is exercised by test_msaexp_real_upstream_recovers_redshift.
+    """
+    import types
+
+    import numpy as np
+
+    calls: dict = {}
+
+    def fake_writer(path, wave_um, flux_ujy, err_ujy, grating):
+        with open(path, "w") as fp:
+            json.dump({"wave": list(wave_um), "flux": list(flux_ujy), "grating": grating}, fp)
+        return path
+
+    def fake_fit_redshift(file, z0=None, is_prism=False, **kwargs):
+        print("msaexp line table noise on stdout")
+        with open(file) as fp:
+            spec = json.load(fp)
+        wave, flux = np.asarray(spec["wave"]), np.asarray(spec["flux"])
+        calls.update(grating=spec["grating"], n=len(wave), z0=list(z0), is_prism=is_prism)
+        zg = np.linspace(2.54, 2.56, 41)
+        # JSON is valid YAML, so the real yaml.safe_load reads this too.
+        with open(file.split(".spec.fits")[0] + ".zfit.yaml", "w") as fp:
+            json.dump(
+                {
+                    "zg0": np.linspace(z0[0], z0[1], 30).tolist(),
+                    "chi0": (1000.0 + np.zeros(30)).tolist(),
+                    "zg1": zg.tolist(),
+                    "chi1": (500.0 + ((zg - 2.55) / 0.001) ** 2).tolist(),
+                },
+                fp,
+            )
+        data = {
+            "z": 2.55,
+            "wave": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": [0.05] * len(wave),
+            "escale": [1.0] * len(wave),
+            "model": flux.tolist(),
+            "mline": [0.0] * len(wave),
+            "dof": len(wave),
+            "fullchi2": 1234.5,
+            "coeffs": {"a": [1.0, 0.1], "b": [2.0, 0.2]},
+        }
+        return None, None, data
+
+    fake_yaml = types.ModuleType("yaml")
+    fake_yaml.safe_load = json.load
+    monkeypatch.setitem(sys.modules, "yaml", fake_yaml)
+    fake_pkg = types.ModuleType("msaexp")
+    fake_pkg.__version__ = "0.9.20-fake"
+    fake_spec = types.ModuleType("msaexp.spectrum")
+    fake_spec.fit_redshift = fake_fit_redshift
+    fake_pkg.spectrum = fake_spec
+    monkeypatch.setitem(sys.modules, "msaexp", fake_pkg)
+    monkeypatch.setitem(sys.modules, "msaexp.spectrum", fake_spec)
+
+    mod = _load_worker_module()
+    monkeypatch.setattr(mod, "write_msaexp_spec1d", fake_writer)
+    monkeypatch.setattr(mod, "_msaexp_pixels_per_resel", lambda path: 2.0)
+    pts = _g235m_points()
+    out = mod.handle_run(
+        {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "priors": {"z": [2.3, 2.8]}}
+    )
+    json.dumps(out, allow_nan=False)
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_version"] == "0.9.20-fake"
+    assert calls == {"grating": "g235m", "n": len(pts), "z0": [2.3, 2.8], "is_prism": False}
+    assert out["best_fit"]["z"] == pytest.approx(2.55)
+    for k in ("log_mstar", "av_mag", "log_age_gyr", "log_z_zsun", "sfr_msun_yr", "m_uv"):
+        assert out["best_fit"][k] is None
+    assert out["log_evidence"] is None
+    (q,) = out["posterior_summary"]
+    assert q["name"] == "z" and q["p16"] < q["p50"] < q["p84"]
+    # chi2 = 500 + ((z - 2.55) / 0.001)^2 is a Gaussian p(z) with sigma = 0.001.
+    assert 0.5 * (q["p84"] - q["p16"]) == pytest.approx(0.001, rel=0.05)
+    assert out["dof"] == len(pts) - 2
+    assert "fit_redshift" in out["reproducible_script"]
+    assert "fig, sp, data" in out["reproducible_script"]
+
+    # An explicit grating overrides inference, and PRISM sets is_prism.
+    mod.handle_run(
+        {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "grating": "prism", "priors": {"z": [2.3, 2.8]}}
+    )
+    assert calls["grating"] == "prism" and calls["is_prism"] is True
+
+    # Undersampled input (below one pixel per resolution element) must not report the
+    # upstream z: the worker falls back to the built-in preview and says why.
+    calls.clear()
+    monkeypatch.setattr(mod, "_msaexp_pixels_per_resel", lambda path: 0.3)
+    out = mod.handle_run(
+        {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "priors": {"z": [2.3, 2.8]}, "n_steps": 40, "n_walkers": 10}
+    )
+    assert calls == {}
+    assert out["engine_mode"] == "builtin_preview"
+    assert "fit_redshift not run" in out["provenance_note"]
+    assert "0.30 pixels per G235M/F170LP resolution element" in out["provenance_note"]
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("msaexp") is None,
+    reason="real msaexp not installed (pip install msaexp); upstream run takes ~30-100 s",
+)
+def test_msaexp_real_upstream_recovers_redshift() -> None:
+    payload = {"engine": "msaexp", "data_kind": "spectrum_1d", "points": _g235m_points(), "priors": {"z": [2.3, 2.8]}}
+    proc = subprocess.run(
+        [sys.executable, str(WORKER), "--mode", "run"],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout)
+    assert data["engine_mode"] == "upstream"
+    assert abs(data["best_fit"]["z"] - 2.55) < 0.005
+
+    # The built-in 80-channel PRISM benchmark (truth z = 7.28) undersamples the PRISM LSF;
+    # upstream msaexp returns z = 3.03 on it, so it must fall back with a note.
+    bench = {"engine": "msaexp", "data_kind": "spectrum_1d", "n_steps": 40, "n_walkers": 10}
+    proc = subprocess.run(
+        [sys.executable, str(WORKER), "--mode", "run"],
+        input=json.dumps(bench),
+        text=True,
+        capture_output=True,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout)
+    assert data["engine_mode"] == "builtin_preview"
+    assert "fit_redshift not run" in data["provenance_note"]
+
+
+def _grizli_calls(src: str) -> list:
+    """(dotted callee, kwarg names, n positional) for every call in an exported grizli script."""
+    import ast
+
+    calls = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            parts, f = [], node.func
+            while isinstance(f, ast.Attribute):
+                parts.append(f.attr)
+                f = f.value
+            if isinstance(f, ast.Name):
+                parts.append(f.id)
+            calls.append((".".join(reversed(parts)), [k.arg for k in node.keywords], len(node.args)))
+    return calls
+
+
+def test_grizli_export_targets_grizli_1_14_3_api_and_is_marked_export_only() -> None:
+    rc, out, err = _run_worker(
+        "run",
+        {"engine": "grizli", "sampler": "builtin_affine_mcmc", "n_walkers": 10, "n_steps": 40, "seed": 3},
+    )
+    assert rc == 0, err
+    data = json.loads(out)
+    script = data["reproducible_script"]
+    # fit_redshift returns (fit_data, fig) and stores the best redshift under 'zbest'.
+    assert "fit, fig = mb.fit_redshift(" in script
+    assert "fit['zbest']" in script and "fit['zmax']" not in script
+    assert "not executed" in data["provenance_note"] and "not photometry" in data["provenance_note"]
+
+    calls = {name: (kw, npos) for name, kw, npos in _grizli_calls(script)}
+    assert {"multifit.MultiBeam", "utils.load_templates", "mb.fit_redshift"} <= set(calls)
+
+    grizli = pytest.importorskip("grizli")
+    import inspect
+    from grizli import multifit, utils  # noqa: F401
+
+    targets = {
+        "multifit.MultiBeam": inspect.signature(multifit.MultiBeam.__init__),
+        "utils.load_templates": inspect.signature(utils.load_templates),
+        "mb.fit_redshift": inspect.signature(multifit.MultiBeam.fit_redshift),
+    }
+    for name, sig in targets.items():
+        kw, npos = calls[name]
+        args = [None] * (npos + (1 if "self" in sig.parameters else 0))
+        sig.bind(*args, **{k: None for k in kw})  # raises TypeError on a bad keyword
+    assert grizli.__version__

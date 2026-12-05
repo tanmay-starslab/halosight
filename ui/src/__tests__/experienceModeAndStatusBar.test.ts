@@ -1,7 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+import { PALETTE_ITEM_CONTEXT } from '../components/CommandPalette';
+import {
+  PHYSICAL_INTUITION_SURFACES,
+  SHOW_EXPLANATIONS_STORAGE_KEY,
+  readShowExplanationsOverride,
+  shouldDisplayPhysicalIntuition,
+  toggleShowExplanationsPreference,
+  writeShowExplanationsPreference,
+} from '../lib/scienceExplainer';
 
 import {
   EXPERIENCE_MODE_STORAGE_KEY,
@@ -96,6 +106,9 @@ function installFakeDomAndStorage() {
   return {
     storageMap,
     fakeEl,
+    fireStorage: (key: string, newValue: string | null) => {
+      for (const fn of listeners.get('storage') ?? []) fn({ key, newValue });
+    },
     restore: () => {
       if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
       else (globalThis as Record<string, unknown>).document = prevDoc;
@@ -260,14 +273,14 @@ describe('Wave 89A: Global Guided/Advanced Experience Mode', () => {
     assert.match(settingsModalSrc, /syncSeg\('experienceMode', settings\.experienceMode\)/);
 
     // CommandPalette -> Guided / Advanced actions
-    assert.match(paletteSrc, /'Switch to Guided \/ Beginner Mode'/);
-    assert.match(paletteSrc, /'Switch to Advanced Research Mode'/);
+    assert.match(paletteSrc, /'Switch to Guided Mode'/);
+    assert.match(paletteSrc, /'Switch to Advanced Mode'/);
     assert.match(paletteSrc, /settingsStore\.update\(\{ experienceMode: 'guided' \}\)/);
     assert.match(paletteSrc, /settingsStore\.update\(\{ experienceMode: 'advanced' \}\)/);
 
-    // CSS hides beginner callouts in advanced mode without hiding any workbench features
-    assert.ok(studioCss.includes("[data-experience-mode='advanced'] [data-beginner-callout]"));
-    assert.ok(studioCss.includes("[data-experience-mode='advanced'] .beginner-callout"));
+    // No CSS-only callout: the Physical Intuition strip is the single explanation surface.
+    assert.ok(!studioCss.includes('[data-beginner-callout]'));
+    assert.ok(!studioCss.includes('.beginner-callout'));
   });
 });
 
@@ -328,5 +341,136 @@ describe('Wave 89A: Dynamic Context-Aware StatusBar in Calm Graphite', () => {
       !/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(statusBarSrc),
       'StatusBar must contain zero emojis',
     );
+  });
+});
+
+describe('Experience mode map: one explanation surface, one rule', () => {
+  it('follows the 2x2 default table, and an explicit override wins in every cell', () => {
+    // Rows: experienceMode; columns: uiMode. Mirrors the table on PHYSICAL_INTUITION_SURFACES.
+    const table: Array<['guided' | 'advanced', 'research' | 'explorer', boolean]> = [
+      ['advanced', 'research', false],
+      ['advanced', 'explorer', true],
+      ['guided', 'research', true],
+      ['guided', 'explorer', true],
+    ];
+    for (const [exp, ui, shown] of table) {
+      assert.equal(shouldDisplayPhysicalIntuition(ui, null, exp), shown, `${exp} x ${ui}`);
+      assert.equal(shouldDisplayPhysicalIntuition(ui, true, exp), true, `${exp} x ${ui} forced on`);
+      assert.equal(shouldDisplayPhysicalIntuition(ui, false, exp), false, `${exp} x ${ui} forced off`);
+    }
+  });
+
+  it('renders the Physical Intuition strip only in the mapped surfaces, with the Guided lead inside the collapsible body', () => {
+    const componentsDir = resolve(process.cwd(), 'src/components');
+    const withStrip = readdirSync(componentsDir)
+      .filter((f) => f.endsWith('.ts'))
+      .filter((f) => readUi(`src/components/${f}`).includes('data-slot="physical-intuition-strip"'))
+      .sort();
+    assert.deepEqual(withStrip, PHYSICAL_INTUITION_SURFACES.map((s) => s.component).sort());
+
+    for (const { component } of PHYSICAL_INTUITION_SURFACES) {
+      const src = readUi(`src/components/${component}`);
+      assert.ok(!src.includes('data-beginner-callout'), `${component} must not keep a second, CSS-only callout`);
+      const body = src.slice(src.indexOf('data-slot="intuition-body"'));
+      const lead = body.indexOf('data-slot="intuition-lead"');
+      assert.ok(lead > 0 && lead < body.indexOf('data-slot="intuition-text"'), `${component} lead sits in the strip body`);
+    }
+  });
+
+  it('describes Guided by what it changes, without the beginner/research words of the Explorer axis', () => {
+    const palette = readUi('src/components/CommandPalette.ts');
+    const settings = readUi('src/components/SettingsModal.ts');
+    for (const src of [palette, settings]) {
+      assert.ok(!/across the workbench/i.test(src));
+      assert.ok(src.includes('Physical Intuition cards on by default in Spectra and the Labs Hub'));
+    }
+    assert.ok(!palette.includes('Guided / Beginner'));
+    assert.ok(!palette.includes('Advanced Research Mode'));
+    assert.ok(!settings.includes('>Guided / Beginner<'));
+    assert.ok(!settings.includes('>Advanced Research<'));
+    assert.ok(!palette.includes('explorer mode beginner'), 'Explorer must not answer to "beginner"');
+    assert.ok(!palette.includes('onSetExperienceMode'), 'unused palette option stays removed');
+  });
+
+  it('shows exactly one Guided/Advanced palette action and one Explorer/Research action per mode', () => {
+    const env = installFakeDomAndStorage();
+    try {
+      // Every context key must match a real pushItem title, or its rules silently never apply.
+      const palette = readUi('src/components/CommandPalette.ts');
+      for (const title of Object.keys(PALETTE_ITEM_CONTEXT)) {
+        const quoted = `'${title.replace(/'/g, "\\'")}'`;
+        assert.ok(palette.split(quoted).length - 1 >= 2, `context key without a palette item: ${title}`);
+      }
+      const visible = (title: string) => PALETTE_ITEM_CONTEXT[title].visible!();
+      const cases: Array<['guided' | 'advanced', 'explorer' | 'research']> = [
+        ['guided', 'research'],
+        ['guided', 'explorer'],
+        ['advanced', 'research'],
+        ['advanced', 'explorer'],
+      ];
+      for (const [exp, ui] of cases) {
+        settingsStore.update({ experienceMode: exp });
+        store.setUiMode(ui);
+        assert.equal(visible('Switch to Guided Mode'), exp === 'advanced', `${exp}/${ui}`);
+        assert.equal(visible('Switch to Advanced Mode'), exp === 'guided', `${exp}/${ui}`);
+        assert.equal(visible('Switch to Explorer Mode (3D Discovery)'), ui === 'research', `${exp}/${ui}`);
+        assert.equal(visible('Switch to Research Mode (Full Observatory)'), ui === 'explorer', `${exp}/${ui}`);
+      }
+    } finally {
+      store.setUiMode('research');
+      settingsStore.reset();
+      env.restore();
+    }
+  });
+
+  it('applies a cross-tab experienceMode StorageEvent, ignores invalid values and reaches the StudioStore', () => {
+    const env = installFakeDomAndStorage();
+    let fresh: SettingsStore | null = null;
+    try {
+      fresh = new SettingsStore();
+      assert.equal(fresh.get().experienceMode, 'advanced');
+
+      env.fireStorage(EXPERIENCE_MODE_STORAGE_KEY, 'guided');
+      assert.equal(fresh.get().experienceMode, 'guided');
+      assert.equal(fresh.get().showBeginnerExplanations, true);
+      // No write-back assertion here: this fake env also holds the singleton SettingsStore, which
+      // follows the shared StudioStore and persists, so it cannot isolate the skipPersist path.
+      assert.equal(store.get().experienceMode, 'guided', 'cross-tab change reaches the StudioStore');
+
+      env.fireStorage(EXPERIENCE_MODE_STORAGE_KEY, 'expert');
+      assert.equal(fresh.get().experienceMode, 'guided');
+      env.fireStorage(EXPERIENCE_MODE_STORAGE_KEY, null);
+      assert.equal(fresh.get().experienceMode, 'guided');
+
+      env.fireStorage(EXPERIENCE_MODE_STORAGE_KEY, 'advanced');
+      assert.equal(fresh.get().experienceMode, 'advanced');
+      assert.equal(fresh.get().showBeginnerExplanations, false);
+    } finally {
+      fresh?.dispose();
+      settingsStore.reset();
+      env.restore();
+    }
+  });
+
+  it('clears the Show/Hide Explanations override on a Guided/Advanced change and on Settings reset', () => {
+    const env = installFakeDomAndStorage();
+    try {
+      settingsStore.update({ experienceMode: 'guided' });
+      // Hide Explanations in Guided: the override hides the strip although Guided defaults to shown.
+      assert.equal(toggleShowExplanationsPreference('research', 'guided'), false);
+      assert.equal(env.storageMap.get(SHOW_EXPLANATIONS_STORAGE_KEY), '0');
+
+      settingsStore.update({ experienceMode: 'advanced' });
+      assert.equal(readShowExplanationsOverride(), null);
+      assert.equal(env.storageMap.has(SHOW_EXPLANATIONS_STORAGE_KEY), false);
+
+      writeShowExplanationsPreference(true);
+      settingsStore.reset();
+      assert.equal(readShowExplanationsOverride(), null);
+      assert.equal(env.storageMap.has(SHOW_EXPLANATIONS_STORAGE_KEY), false);
+    } finally {
+      settingsStore.reset();
+      env.restore();
+    }
   });
 });

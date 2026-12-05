@@ -607,3 +607,49 @@ async fn packfile_status_respects_semaphore_and_avoids_lru_thrash_over_cache_cap
     // Cache was not thrashed by the 35-file status scan; the single warmed entry remains.
     assert_eq!(cache.len(), 1);
 }
+
+/// Audit r1: the pack builder and DREAMS bundles write `volume.cgspack`; status and entry
+/// must serve it like a `.cgs-pack` file.
+#[tokio::test]
+async fn packfile_status_and_entry_accept_builder_cgspack_name() {
+    let tmp = TempDirGuard::new("cgspack-name");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    {
+        let mut writer = PackfileWriter::create(pack_dir.join("volume.cgspack")).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("dreams_cdm_sb5_box", "0892"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[7u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let app = router_with_pack_dir(tmp.path(), Some(pack_dir));
+
+    let (status, _, body) = get_bytes(&app, "/api/packfile/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let st: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st.file_count, 1);
+    assert_eq!(st.files[0].filename, "volume.cgspack");
+    assert!(st.files[0].valid);
+
+    let (status, _, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=volume.cgspack&sim=dreams_cdm_sb5_box&snap=0892&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![7u8; 8]);
+
+    let (status, _, _) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=volume.pack&sim=dreams_cdm_sb5_box&snap=0892&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

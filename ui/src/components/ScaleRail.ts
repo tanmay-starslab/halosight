@@ -45,6 +45,7 @@ import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
+import { replaceChildrenKeepingFocus } from '../lib/replaceChildrenKeepingFocus';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
@@ -900,6 +901,7 @@ export class ScaleRail {
   }
 
   private setCustomizeOpen(open: boolean): void {
+    const focusInside = !open && this.customizerEl.contains(document.activeElement);
     this.customizeOpen = open;
     if (open && !this.customizerCssLoaded) {
       this.customizerCssLoaded = true;
@@ -913,6 +915,8 @@ export class ScaleRail {
     if (open) {
       this.renderShortcutPicker();
       this.shortcutsSearchInput.focus();
+    } else if (focusInside) {
+      this.customizeBtn.focus();
     }
   }
 
@@ -1066,8 +1070,7 @@ export class ScaleRail {
       }
     }
 
-    this.shortcutsPickerListEl.innerHTML = '';
-    this.shortcutsPickerListEl.appendChild(frag);
+    replaceChildrenKeepingFocus(this.shortcutsPickerListEl, frag, 'data-pin-lab');
   }
 
   private renderActiveObjectCard(obj: CosmicObject): void {

@@ -24,8 +24,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-/// Required file extension for offline packfiles served from `CGS_PACK_DIR`.
+/// Primary file extension for offline packfiles served from `CGS_PACK_DIR`.
 pub const PACKFILE_EXTENSION: &str = ".cgs-pack";
+
+/// Accepted packfile extensions: the pack builder and DREAMS bundles write `volume.cgspack`.
+pub const PACKFILE_EXTENSIONS: [&str; 2] = [PACKFILE_EXTENSION, ".cgspack"];
 
 /// Maximum accepted filename byte length for the `pack` query parameter.
 const MAX_PACK_FILENAME_BYTES: usize = 255;
@@ -351,8 +354,11 @@ pub fn validate_pack_filename(filename: &str) -> Result<(), &'static str> {
     {
         return Err("pack filename must not contain path separators or traversal sequences");
     }
-    if !filename.ends_with(PACKFILE_EXTENSION) || filename.len() == PACKFILE_EXTENSION.len() {
-        return Err("pack filename must end with .cgs-pack");
+    if !PACKFILE_EXTENSIONS
+        .iter()
+        .any(|ext| filename.ends_with(ext) && filename.len() > ext.len())
+    {
+        return Err("pack filename must end with .cgs-pack or .cgspack");
     }
 
     let mut components = Path::new(filename).components();

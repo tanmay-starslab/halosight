@@ -1682,7 +1682,8 @@ pub fn compute_velocity_xcorr(
 pub struct EnsembleSightlineSample {
     /// Impact parameter $b$ [kpc].
     pub b_kpc: f64,
-    /// Total ion column density $\log_{10}(N / \mathrm{cm}^{-2})$.
+    /// Total ion column density $\log_{10}(N / \mathrm{cm}^{-2})$; `f64::NEG_INFINITY` for a
+    /// sightline with zero column (a non-detection). NaN or `+inf` samples are dropped.
     pub log_n: f64,
 }
 
@@ -1697,13 +1698,13 @@ pub struct RadialEnsembleBin {
     pub n_rays: usize,
     /// Sightlines with $\log_{10} N \ge \log_{10} N_{\mathrm{thresh}}$.
     pub n_detected: usize,
-    /// Median $\log_{10} N$ across sightlines in this bin (`None` if `n_rays == 0`).
+    /// Median $\log_{10} N$ across sightlines in this bin (`None` if `n_rays == 0` or it falls on a zero-column ray).
     pub median_log_n: Option<f64>,
-    /// 25th percentile $\log_{10} N$ (`None` if `n_rays == 0`).
+    /// 25th percentile $\log_{10} N$ (`None` if `n_rays == 0` or it falls on a zero-column ray).
     pub p25_log_n: Option<f64>,
-    /// 75th percentile $\log_{10} N$ (`None` if `n_rays == 0`).
+    /// 75th percentile $\log_{10} N$ (`None` if `n_rays == 0` or it falls on a zero-column ray).
     pub p75_log_n: Option<f64>,
-    /// Interquartile range `p75 - p25` [dex] (`None` if `n_rays == 0`).
+    /// Interquartile range `p75 - p25` [dex] (`None` if `n_rays == 0` or it falls on a zero-column ray).
     pub iqr_log_n: Option<f64>,
     /// Covering fraction $f_c = N_{\mathrm{det}} / N_{\mathrm{rays}}$ (`0.0` if `n_rays == 0`).
     pub covering_fraction: f64,
@@ -1726,11 +1727,11 @@ pub struct RadialEnsembleStats {
     pub total_rays: usize,
     /// Total detected sightlines across all radial bins.
     pub total_detected: usize,
-    /// Overall median $\log_{10} N$ across included sightlines (`None` if `total_rays == 0`).
+    /// Overall median $\log_{10} N$ across included sightlines (`None` if `total_rays == 0` or it falls on a zero-column ray).
     pub overall_median_log_n: Option<f64>,
-    /// Overall 25th percentile $\log_{10} N$ (`None` if `total_rays == 0`).
+    /// Overall 25th percentile $\log_{10} N$ (`None` if `total_rays == 0` or it falls on a zero-column ray).
     pub overall_p25_log_n: Option<f64>,
-    /// Overall 75th percentile $\log_{10} N$ (`None` if `total_rays == 0`).
+    /// Overall 75th percentile $\log_{10} N$ (`None` if `total_rays == 0` or it falls on a zero-column ray).
     pub overall_p75_log_n: Option<f64>,
     /// Overall ensemble covering fraction $f_c$.
     pub overall_covering_fraction: f64,
@@ -1788,6 +1789,20 @@ fn linear_sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
+/// Quantile of an ascending `sorted` sample whose zero-column sightlines are stored as
+/// `log N = -inf`. Those rays are exact values below every finite column, so they keep their
+/// place in the order statistics; a quantile that lands on (or interpolates from) one has no
+/// finite `log N` and is `None`.
+#[inline]
+fn censored_sorted_quantile(sorted: &[f64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = sorted[pos.floor() as usize];
+    lo.is_finite().then(|| linear_sorted_quantile(sorted, q))
+}
+
 /// Compute binned radial column-density statistics (median, IQR `[p25, p75]`, and
 /// covering fraction $f_c$ with 68% Wilson score confidence intervals) across a halo
 /// sightline ensemble.
@@ -1801,7 +1816,11 @@ pub fn compute_radial_ensemble_stats(
     let valid_samples: Vec<EnsembleSightlineSample> = samples
         .iter()
         .copied()
-        .filter(|s| s.b_kpc.is_finite() && s.b_kpc >= 0.0)
+        .filter(|s| {
+            s.b_kpc.is_finite()
+                && s.b_kpc >= 0.0
+                && (s.log_n.is_finite() || s.log_n == f64::NEG_INFINITY)
+        })
         .collect();
 
     // Canonicalize bin edges: finite, non-negative, strictly ascending.
@@ -1852,7 +1871,7 @@ pub fn compute_radial_ensemble_stats(
             if !in_bin {
                 continue;
             }
-            let ln = if s.log_n.is_finite() { s.log_n } else { 0.0 };
+            let ln = s.log_n;
             vals.push(ln);
             all_log_n.push(ln);
             if ln >= log_n_threshold {
@@ -1867,12 +1886,13 @@ pub fn compute_radial_ensemble_stats(
         let (median_log_n, p25_log_n, p75_log_n, iqr_log_n, covering_fraction, fc_ci68_lo, fc_ci68_hi) =
             if n_rays > 0 {
                 vals.sort_by(|a, b| a.total_cmp(b));
-                let p25 = linear_sorted_quantile(&vals, 0.25);
-                let med = linear_sorted_quantile(&vals, 0.50);
-                let p75 = linear_sorted_quantile(&vals, 0.75);
+                let p25 = censored_sorted_quantile(&vals, 0.25);
+                let med = censored_sorted_quantile(&vals, 0.50);
+                let p75 = censored_sorted_quantile(&vals, 0.75);
                 let fc = (n_det as f64) / (n_rays as f64);
                 let (lo, hi) = wilson_ci68(n_det, n_rays);
-                (Some(med), Some(p25), Some(p75), Some(p75 - p25), fc, lo, hi)
+                let iqr = p25.zip(p75).map(|(a, b)| b - a);
+                (med, p25, p75, iqr, fc, lo, hi)
             } else {
                 (None, None, None, None, 0.0, 0.0, 0.0)
             };
@@ -1901,12 +1921,12 @@ pub fn compute_radial_ensemble_stats(
         overall_fc_ci68_hi,
     ) = if total_rays > 0 {
         all_log_n.sort_by(|a, b| a.total_cmp(b));
-        let p25 = linear_sorted_quantile(&all_log_n, 0.25);
-        let med = linear_sorted_quantile(&all_log_n, 0.50);
-        let p75 = linear_sorted_quantile(&all_log_n, 0.75);
+        let p25 = censored_sorted_quantile(&all_log_n, 0.25);
+        let med = censored_sorted_quantile(&all_log_n, 0.50);
+        let p75 = censored_sorted_quantile(&all_log_n, 0.75);
         let fc = (total_detected as f64) / (total_rays as f64);
         let (lo, hi) = wilson_ci68(total_detected, total_rays);
-        (Some(med), Some(p25), Some(p75), fc, lo, hi)
+        (med, p25, p75, fc, lo, hi)
     } else {
         (None, None, None, 0.0, 0.0, 0.0)
     };
@@ -3723,6 +3743,60 @@ mod tests {
         assert!(csv_lines[0].starts_with("halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays"));
         assert!(csv_lines[1].starts_with("TNG50_sub488530,OVI,13.5000,0.000,50.000,3,3,14.3000"));
         assert!(csv_lines[2].starts_with("TNG50_sub488530,OVI,13.5000,50.000,100.000,0,0,,,,"));
+    }
+
+    #[test]
+    fn test_radial_ensemble_zero_column_rays_are_non_detections() {
+        let z = f64::NEG_INFINITY;
+        let s = |b_kpc: f64, log_n: f64| EnsembleSightlineSample { b_kpc, log_n };
+        let samples = vec![
+            // Bin 0-50: one empty ray among four filled ones.
+            s(10.0, z),
+            s(20.0, 13.0),
+            s(30.0, 14.0),
+            s(40.0, 15.0),
+            // Bin 50-100: mostly empty sightlines.
+            s(60.0, z),
+            s(70.0, z),
+            s(80.0, z),
+            s(90.0, 13.0),
+            s(95.0, 14.0),
+            // Bin 100-150: every ray empty.
+            s(110.0, z),
+            s(120.0, z),
+            // NaN is not a measurement and is dropped.
+            s(130.0, f64::NAN),
+        ];
+        let st = compute_radial_ensemble_stats("h", "OVI", &samples, &[0.0, 50.0, 100.0, 150.0], 13.5);
+
+        let b0 = &st.bins[0];
+        assert_eq!((b0.n_rays, b0.n_detected), (4, 2));
+        assert_eq!(b0.p25_log_n, None, "p25 interpolates from the empty ray");
+        assert!((b0.median_log_n.unwrap() - 13.5).abs() < 1e-12);
+        assert!((b0.p75_log_n.unwrap() - 14.25).abs() < 1e-12);
+        assert_eq!(b0.iqr_log_n, None);
+
+        let b1 = &st.bins[1];
+        assert_eq!((b1.n_rays, b1.n_detected), (5, 1));
+        assert!((b1.covering_fraction - 0.2).abs() < 1e-12);
+        assert_eq!(b1.median_log_n, None, "most rays have no column");
+        assert_eq!(b1.p25_log_n, None);
+        assert!((b1.p75_log_n.unwrap() - 13.0).abs() < 1e-12);
+
+        let b2 = &st.bins[2];
+        assert_eq!((b2.n_rays, b2.n_detected), (2, 0));
+        assert_eq!((b2.median_log_n, b2.p25_log_n, b2.p75_log_n), (None, None, None));
+        assert_eq!(b2.covering_fraction, 0.0);
+
+        // No placeholder zero may leak into any reported quantile.
+        assert_eq!(st.total_rays, 11);
+        assert_eq!(st.overall_median_log_n, None);
+        assert!(st.overall_p75_log_n.unwrap() >= 13.0);
+        let csv = format_radial_ensemble_csv(&st);
+        for line in csv.lines().skip(1) {
+            let quantiles: Vec<&str> = line.split(',').skip(7).take(4).collect();
+            assert!(!quantiles.contains(&"0.0000"), "zero placeholder in CSV: {line}");
+        }
     }
 
     #[test]

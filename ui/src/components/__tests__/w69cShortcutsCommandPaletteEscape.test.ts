@@ -211,12 +211,12 @@ describe('w69c: Keybinding documentation alignment, modal key guards & 3D iframe
   it('aligns HelpModal, CommandPalette, and ShortcutsModal with main.ts bindings', () => {
     const helpSrc = readRepoFile('ui/src/components/HelpModal.ts');
     assert.ok(!helpSrc.includes('<td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td>'));
-    assert.ok(helpSrc.includes('<kbd>\\\\</kbd> / <kbd>⌘B</kbd>'));
+    assert.ok(helpSrc.includes("<kbd>\\\\</kbd> / <kbd>${formatShortcutLabel('Mod+B')}</kbd>"));
     assert.ok(helpSrc.includes('<kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd>'));
 
     const paletteSrc = readRepoFile('ui/src/components/CommandPalette.ts');
     assert.ok(!paletteSrc.includes("'⇧⌘J / Ctrl+` — Interactive local Python REPL"));
-    assert.ok(paletteSrc.includes("'⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL"));
+    assert.ok(paletteSrc.includes("`${formatShortcutLabel('Mod+Shift+J')} — Interactive local Python REPL"));
 
     const navGroup = SHORTCUT_GROUPS.find((g) => g.id === 'navigation');
     const sightlineItem = navGroup?.items.find((i) => i.description === 'Prev / Next Sightline');

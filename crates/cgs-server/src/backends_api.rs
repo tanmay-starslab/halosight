@@ -42,6 +42,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "trident",
     "linetools",
     "rbcodes",
+    "msaexp",
     "cloudy",
     "pyneb",
     "agama",

@@ -17,7 +17,7 @@ import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/c
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { GITHUB_REPO_URL } from './TopHeader';
 
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, spaceIonLabel } from '../utils/mathFormat';
 import { noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
@@ -785,7 +785,7 @@ export class StatusBar {
         <span class="sb-sep" aria-hidden="true"></span>
         <span class="sb-readout" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
           ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
-          <span>${escapeHtml(this.spectraState.activeIon)}</span>
+          <span>${escapeHtml(spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' ')))}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>z = ${obj.redshift.toFixed(2)}</span>
         </span>
