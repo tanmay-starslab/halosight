@@ -1397,7 +1397,9 @@ pub fn project_snapshot_2d_fits_field(
                         let n_ion = if ion == IonId::HI {
                             nh * snapshot.neutral_fraction(i)
                         } else {
+                            // tracked element fractions as on the in-app map and ray (#1448)
                             ion_number_density(ion, nh, temp_k, z_met, safe_z)
+                                * snapshot.tracked_abundance_scale(i, ion, z_met)
                         };
                         (n_ion.max(0.0) * (vol_kpc3 * KPC_TO_CM), 0.0)
                     }
