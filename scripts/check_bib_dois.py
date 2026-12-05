@@ -22,6 +22,7 @@ import html
 import json
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -123,8 +124,17 @@ def fetch_record(doi: str, timeout: float = 30.0) -> dict:
         f"https://doi.org/{doi}",
         headers={"Accept": "application/vnd.citationstyles.csl+json", "User-Agent": "halosight-bibcheck/1.0"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.load(resp)
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.load(resp)
+            break
+        except urllib.error.HTTPError as exc:
+            # doi.org/Crossref rate-limit shared CI runner IPs (429); back off instead of failing the check.
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 5:
+                raise
+            retry_after = exc.headers.get("Retry-After", "")
+            time.sleep(min(float(retry_after), 60.0) if retry_after.isdigit() else 2.0 * 2**attempt)
     title = data.get("title") or ""
     if isinstance(title, list):
         title = title[0] if title else ""
