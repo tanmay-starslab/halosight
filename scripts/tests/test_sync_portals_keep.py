@@ -144,10 +144,13 @@ def test_manifest_records_provenance_and_lets_pristine_files_update(tmp_path):
         git(src / p, "init", "-q")
         git(src / p, "add", "-A")
         git(src / p, "commit", "-qm", "init")
+    git(src / "ism", "remote", "add", "origin", "https://user:ghp_secret@example.com/ism.git")
     run = sync(root, src)
     assert run.returncode == 0, run.stderr
     manifest = json.loads((root / "portals" / "SYNC_MANIFEST.json").read_text())
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=src / "ism", capture_output=True, text=True).stdout.strip()
+    assert manifest["sources"]["ism"]["repo"] == "https://example.com/ism.git"  # credentials never reach the manifest
+    assert manifest["sources"]["cgm"]["repo"] is None  # no origin remote
     assert manifest["sources"]["ism"]["commit"] == head and manifest["sources"]["ism"]["dirty"] is False
     files = {rel: f for rel, f in ((r, root / "portals" / r) for r in manifest["files"])}
     assert set(files) == set(snapshot(root)) - {"SYNC_MANIFEST.json"}
