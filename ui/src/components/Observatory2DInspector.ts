@@ -1,7 +1,7 @@
 import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
-import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
@@ -2815,22 +2815,6 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
-      // A loaded sky image keeps its own angular pixel scale instead of a kpc round trip.
-      const srcCdelt1 = map.wcs?.cdelt1 ?? map.wcs?.cd1_1;
-      const srcCdelt2 = map.wcs?.cdelt2 ?? map.wcs?.cd2_2;
-      const hasSrcScale =
-        Number.isFinite(srcCdelt1) && Number.isFinite(srcCdelt2) && !!srcCdelt1 && !!srcCdelt2;
-      const hasExtent = Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0;
-      const hasDistance =
-        (Number.isFinite(map.distanceMpc) && (map.distanceMpc ?? 0) > 0) ||
-        (Number.isFinite(map.redshift) && map.redshift > 1e-4);
-      // The server refuses a sky WCS without a stated scale; fall back to the kpc WCS then.
-      const exportCelestial =
-        !map.projectionAxis &&
-        Number.isFinite(map.raDeg) &&
-        Number.isFinite(map.decDeg) &&
-        (hasSrcScale || (hasExtent && hasDistance));
-      const cdeltDeg = exportCelestial && hasSrcScale ? [srcCdelt1, srcCdelt2] : undefined;
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2840,13 +2824,9 @@ export class Observatory2DInspector {
           object_label: map.label || `CGS-${this.opts.scopeId}`,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
-          ra_deg: exportCelestial ? map.raDeg : undefined,
-          dec_deg: exportCelestial ? map.decDeg : undefined,
-          // keep the source cube's sky parity (PPV cubes have RA growing along x)
-          ra_increases_with_x: exportCelestial && (map.wcs?.cdelt1 ?? -1) > 0,
+          ...directFitsSkyFields(map),
           nx: map.width,
           ny: map.height,
-          cdelt_deg: cdeltDeg,
           half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
           redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
           distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,

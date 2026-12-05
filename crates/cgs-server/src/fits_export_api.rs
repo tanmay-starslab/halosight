@@ -456,14 +456,12 @@ pub async fn export_fits_2d_handler(
                 let (kpc_per_arcsec, note) = match (req.distance_mpc, redshift) {
                     (Some(d), _) => (
                         cgs_core::regions::wcs_kpc_per_arcsec_or_distance(0.0, d),
-                        format!("Angular scale from the supplied distance D = {d} Mpc"),
+                        format!("Angular scale: D = {d} Mpc (supplied distance)"),
                     ),
                     // the helper uses the Planck18 angular-diameter distance above z = 1e-4
                     (None, Some(z)) if z > 1e-4 => (
                         cgs_core::regions::wcs_kpc_per_arcsec_or_distance(z, f64::NAN),
-                        format!(
-                            "Angular scale from the Planck18 angular-diameter distance at z = {z}"
-                        ),
+                        format!("Angular scale: z = {z} (Planck18 angular-diameter distance)"),
                     ),
                     _ => {
                         return bad("A celestial WCS from half_extent_kpc needs distance_mpc or redshift > 1e-4".to_string());
