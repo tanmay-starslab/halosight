@@ -164,7 +164,7 @@ mod tests {
         let virial = val["virial"]["virial_ratio_2t_over_w"].as_f64().unwrap();
         assert!(virial > 0.75 && virial < 1.30);
         assert!(val["run_pianistpy_py"].as_str().unwrap().contains("PIANISTpy"));
-        assert!(val["bibtex"].as_str().unwrap().contains("ChiangPIANISTpy"));
+        assert!(val["bibtex"].as_str().unwrap().contains("Chiang2026PIANISTpy"));
 
         // 1b. Preset-only JSON payload expands preset physics parameters (not defaults)
         let preset_only_req = Request::builder()
@@ -190,6 +190,9 @@ mod tests {
             serde_json::json!({ "beta_0": 0.99 }),
             serde_json::json!({ "n_particles": 5 }),
             serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
+            // Unphysical: Plummer core (gamma = 0) with Cuddeford beta_0 = 0.5, and f(Q) < 0 for tiny r_a.
+            serde_json::json!({ "preset_id": "cluster_plummer_tangential", "beta_0": 0.5 }),
+            serde_json::json!({ "preset_id": "dwarf_hernquist_iso", "anisotropy": "osipkov_merritt", "r_a_kpc": 1.0e-4 }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
@@ -216,7 +219,7 @@ mod tests {
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()
-            .contains("PIANISTpy"));
+            .starts_with("pip install pianistpy"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
