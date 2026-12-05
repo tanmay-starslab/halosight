@@ -27,6 +27,14 @@ export function firstExplorerField(layer, fields) {
   return spec.fields.find(k => have.has(k)) || null;
 }
 
+// Gas layer toggle: off parks the viewer's current gas mix, on puts it back (the drawer slider or an Explorer layer may
+// have set it), so the toggle never overwrites a chosen mix with a fixed value. Returns the mix to set and the new park.
+export function gasLayerMix(on, current, parked) {
+  const cur = Number(current);
+  if (!on) return {gasMix: 0, parked: cur > 0 ? cur : parked};
+  return {gasMix: cur > 0 ? cur : parked, parked};
+}
+
 // Only halo-centred objects (CGM galaxies, ICM clusters) have a host halo (R200c, disk normal) and a central black
 // hole. IGM boxes are cosmic web; ISM objects are sub-galactic patches whose catalogue "r200c" is half the box.
 const HALO_SCALES = ["CGM", "ICM"];
