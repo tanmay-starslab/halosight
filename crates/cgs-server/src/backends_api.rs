@@ -446,12 +446,7 @@ fn locate_probe_script(cache_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/cgs_backends_probe.py"),
-        PathBuf::from("../scripts/cgs_backends_probe.py"),
-        PathBuf::from("../../scripts/cgs_backends_probe.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_backends_probe.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("cgs_backends_probe.py");
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }

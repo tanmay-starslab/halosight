@@ -281,12 +281,7 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             return Ok(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_sed_worker.py"),
-        PathBuf::from("../scripts/upstream_sed_worker.py"),
-        PathBuf::from("../../scripts/upstream_sed_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_sed_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_sed_worker.py");
     for c in candidates {
         if c.is_file() {
             return Ok(std::fs::canonicalize(&c).unwrap_or(c));

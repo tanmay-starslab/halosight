@@ -1875,13 +1875,7 @@ fn locate_tng_spectra_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("scripts/tng_spectra_bridge.py"),
-        PathBuf::from("../scripts/tng_spectra_bridge.py"),
-        PathBuf::from("../../scripts/tng_spectra_bridge.py"),
-    ];
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../scripts/tng_spectra_bridge.py"));
+    let candidates = crate::api_helpers::script_candidates("tng_spectra_bridge.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 

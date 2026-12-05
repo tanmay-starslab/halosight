@@ -203,11 +203,7 @@ fn locate_hdf5_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("hdf5_mmap_bridge.py");
     candidates.into_iter().find(|c| c.exists())
 }
 

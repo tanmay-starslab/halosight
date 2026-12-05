@@ -134,13 +134,7 @@ fn locate_worker_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("scripts/upstream_spec_worker.py"),
-        PathBuf::from("../scripts/upstream_spec_worker.py"),
-        PathBuf::from("../../scripts/upstream_spec_worker.py"),
-    ];
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../scripts/upstream_spec_worker.py"));
+    let candidates = crate::api_helpers::script_candidates("upstream_spec_worker.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 

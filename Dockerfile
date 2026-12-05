@@ -54,7 +54,9 @@ COPY scripts/ /app/scripts/
 COPY docs-site/ /app/docs-site/
 COPY toolkits/ /app/toolkits/
 
-RUN mkdir -p /app/.cgs-cache \
+# Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
+RUN /app/scripts/fetch_uv.sh --install /usr/local/bin \
+    && mkdir -p /app/.cgs-cache \
     && chown -R halosight:halosight /app
 
 ENV CGS_BIND="0.0.0.0:8790" \

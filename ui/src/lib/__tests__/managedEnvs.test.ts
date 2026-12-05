@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   cancelEnvOp,
+  envsUvAvailable,
   fetchEnvs,
   followEnvOp,
   formatBytes,
@@ -22,6 +23,13 @@ const ndjson = (chunks: string[]) =>
   );
 
 describe('managed environments client', () => {
+  it('allows installs when uv is present or the pinned uv will be fetched', () => {
+    assert.equal(envsUvAvailable({ uv: '/usr/local/bin/uv', uv_bootstrap: null }), true);
+    assert.equal(envsUvAvailable({ uv: null, uv_bootstrap: '0.12.19' }), true);
+    assert.equal(envsUvAvailable({ uv: null, uv_bootstrap: null }), false);
+    assert.equal(envsUvAvailable({ uv: null }), false, 'older servers omit uv_bootstrap');
+  });
+
   it('sends only the group and action and reports server refusals', async () => {
     const calls: { url: string; method?: string; body?: unknown }[] = [];
     const ok = (async (url: string, init?: RequestInit) => {
