@@ -17,6 +17,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 import { WorkspaceBar } from './WorkspaceBar';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { pinDropdown, scrollSidewaysOnWheel, unpinDropdown } from '../lib/headerMenuPlacement';
 
 let menuDropdownCssReady = false;
 let menuDropdownCssPromise: Promise<boolean> | null = null;
@@ -337,6 +338,9 @@ export class TopHeader {
   private unsubSettings: (() => void) | null = null;
   private readonly onWindowClick = (): void => {
     if (this.openMenu || this.pendingMenu) this.setMenu(null);
+  };
+  private readonly repinOpenMenu = (): void => {
+    if (this.openMenu) this.applyMenuDom(this.openMenu);
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && !e.defaultPrevented && this.openMenu && !hasOpenModalOverlay()) {
@@ -880,6 +884,17 @@ export class TopHeader {
 
     window.addEventListener('click', this.onWindowClick);
     window.addEventListener('keydown', this.onWindowKeyDown);
+    // An open dropdown is pinned in viewport coordinates, so follow the header when it moves.
+    window.addEventListener('resize', this.repinOpenMenu);
+    this.el.addEventListener('scroll', this.repinOpenMenu, { passive: true });
+    this.el.addEventListener(
+      'wheel',
+      (e) => {
+        if ((e.target as Element | null)?.closest?.('[role="menu"], [role="listbox"], [role="dialog"]')) return;
+        scrollSidewaysOnWheel(this.el, e);
+      },
+      { passive: false },
+    );
   }
 
   private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
@@ -921,7 +936,11 @@ export class TopHeader {
       btn.setAttribute('aria-expanded', String(isOpen));
     });
     this.el.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((dd) => {
-      dd.classList.toggle('open', dd.dataset.dropdown === name);
+      const isOpen = dd.dataset.dropdown === name;
+      dd.classList.toggle('open', isOpen);
+      const trigger = this.el.querySelector<HTMLElement>(`[data-menu="${dd.dataset.dropdown}"]`);
+      if (isOpen && trigger) pinDropdown(dd, trigger, window.innerWidth);
+      else unpinDropdown(dd);
     });
   }
 
@@ -1548,6 +1567,7 @@ export class TopHeader {
     this.unsubSettings = null;
     window.removeEventListener('click', this.onWindowClick);
     window.removeEventListener('keydown', this.onWindowKeyDown);
+    window.removeEventListener('resize', this.repinOpenMenu);
     this.workspaceBar?.destroy();
     this.el.remove();
   }
