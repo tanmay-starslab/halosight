@@ -3770,7 +3770,10 @@ mod tests {
             .ceil();
         assert!(span >= 3_500.0, "damped H I window {span}");
         assert!(
-            py.contains(&format!("('HI_1215', {}, {span:.1},", hi.lambda_rest_a)),
+            py.contains(&format!(
+                "('HI_1215', {}, {:e}, {:e}, {span:.1},",
+                hi.lambda_rest_a, hi.f_osc, hi.gamma_s
+            )),
             "{}",
             &py[..2000]
         );
@@ -3778,6 +3781,7 @@ mod tests {
             "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)"
         ));
         assert!(py.contains("    dataset.add_line(tag, velspan=velspan)"));
+        assert!(py.contains("    line.l0, line.f, line.gam = lam0, fosc, gam"));
         assert!(
             !py.contains("    'HI_1215': ["),
             "Gaussian lines use res_kms, not a kernel file"
