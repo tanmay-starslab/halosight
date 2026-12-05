@@ -2307,6 +2307,8 @@ pub struct BenchmarkSpectrum {
     pub title: String,
     pub instrument: String,
     pub resolving_power: f64,
+    /// Continuum S/N per resolution element (FWHM = c / `resolving_power`); pixels narrower
+    /// than the FWHM get the per-pixel S/N from `voigt::snr_per_pixel`.
     pub snr: f64,
     pub true_redshift: f64,
     pub wave_a: Vec<f64>,
@@ -3123,7 +3125,9 @@ pub fn synthesize_active_sightline_spectrum(
         flux_norm = convolve_lsf(&flux_norm, dv, r);
     }
 
-    let (noisy_norm, err_norm) = apply_photon_noise(&flux_norm, snr, 5409);
+    // `snr` is per resolution element (FWHM = c/R), as in `SynthesisConfig::snr`.
+    let snr_pix = crate::voigt::snr_per_pixel(snr, C_KMS * d_ln, Some(r));
+    let (noisy_norm, err_norm) = apply_photon_noise(&flux_norm, snr_pix, 5409);
     let flux_raw: Vec<f64> = noisy_norm
         .iter()
         .zip(true_continuum.iter())
@@ -3848,5 +3852,32 @@ mod tests {
             top.z_abs
         );
         assert!(top.score.is_finite() && top.score > 50.0);
+    }
+
+    #[test]
+    fn active_sightline_snr_is_per_resolution_element() {
+        // R = 5000: FWHM 60 km/s is wider than the ~23.5 km/s log pixel, so the per-pixel
+        // S/N must be lower than the requested per-resel S/N by sqrt(dv / FWHM).
+        let snap = crate::snapshot::GasSnapshot::generate_synthetic_cgm(2048, 7);
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let (snr, r) = (20.0, 5000.0);
+        let b = synthesize_active_sightline_spectrum(&snap, &idx, 0.25, snr, r);
+        let dv = C_KMS * (b.wave_a[1] / b.wave_a[0]).ln();
+        let fwhm = C_KMS / r;
+        assert!(dv < fwhm);
+        let snr_pix = snr * (dv / fwhm).sqrt();
+        let rel_err: Vec<f64> = b.flux_err.iter().zip(&b.true_continuum).map(|(e, c)| e / c).collect();
+        // sigma(F) peaks on the continuum (F = 1), where it is exactly 1 / snr_pix.
+        let sigma_cont = rel_err.iter().copied().fold(0.0_f64, f64::max);
+        assert!((sigma_cont * snr_pix - 1.0).abs() < 1e-9, "sigma_cont {sigma_cont}");
+        // Realised scatter on continuum pixels gives the requested per-resel S/N.
+        let resid: Vec<f64> = (0..b.wave_a.len())
+            .filter(|&k| (rel_err[k] - sigma_cont).abs() < 1e-12 * sigma_cont)
+            .map(|k| b.flux_raw[k] / b.true_continuum[k] - 1.0)
+            .collect();
+        assert!(resid.len() > 1000, "only {} continuum pixels", resid.len());
+        let rms = (resid.iter().map(|x| x * x).sum::<f64>() / resid.len() as f64).sqrt();
+        let snr_resel = (fwhm / dv).sqrt() / rms;
+        assert!((snr_resel / snr - 1.0).abs() < 0.08, "realised S/N per resel {snr_resel}");
     }
 }
