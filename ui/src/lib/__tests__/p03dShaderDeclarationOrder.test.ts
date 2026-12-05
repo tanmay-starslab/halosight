@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as CGM_FRAG, applyEmissionMode } from '../../../../portals/cgm/js/raymarch.js';
+import { FRAG as CGM_FRAG, applyEmissionMode, strictPatch } from '../../../../portals/cgm/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
 import { FRAG as ICM_FRAG } from '../../../../portals/icm/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
@@ -121,8 +121,8 @@ function buildPatchedCgmFragmentShader(): string {
       constructor(public x = 0, public y = 0, public z = 0) {}
     },
   };
-  const runner = new Function('RM', 'U', 'T', 'applyEmissionMode', patchBlock);
-  runner(RM, U, T, applyEmissionMode);
+  const runner = new Function('RM', 'U', 'T', 'applyEmissionMode', 'strictPatch', patchBlock);
+  runner(RM, U, T, applyEmissionMode, strictPatch);
   return RM.material.fragmentShader;
 }
 
