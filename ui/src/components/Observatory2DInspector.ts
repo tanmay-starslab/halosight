@@ -1,7 +1,7 @@
 import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
-import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
@@ -2844,8 +2844,6 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
-      const exportCelestial =
-        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2855,19 +2853,23 @@ export class Observatory2DInspector {
           object_label: map.label || `CGS-${this.opts.scopeId}`,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
-          ra_deg: exportCelestial ? map.raDeg : undefined,
-          dec_deg: exportCelestial ? map.decDeg : undefined,
-          // keep the source cube's sky parity (PPV cubes have RA growing along x)
-          ra_increases_with_x: exportCelestial && (map.wcs?.cdelt1 ?? -1) > 0,
+          ...directFitsSkyFields(map),
           nx: map.width,
           ny: map.height,
-          half_extent_kpc: map.halfExtentKpc,
-          redshift: map.redshift,
+          half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
+          redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
+          distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
           values: payloadVals,
         }),
       });
       if (this.destroyed || exportCtrl.signal.aborted) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const detail = await res
+          .json()
+          .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error : ''))
+          .catch(() => '');
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
 
       const blob = await res.blob();
       if (this.destroyed || exportCtrl.signal.aborted) return;

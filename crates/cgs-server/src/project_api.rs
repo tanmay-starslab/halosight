@@ -380,6 +380,26 @@ mod tests {
         assert!(status.is_client_error(), "{status}");
     }
 
+    /// Malformed and oversized bodies are refused with a JSON error, never parsed as a project.
+    #[tokio::test]
+    async fn malformed_and_oversized_project_bodies_return_json_errors() {
+        let app = build_router(AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r1-project-limits"),
+        ));
+        for uri in ["/api/project/validate", "/api/project/export-citation"] {
+            let (status, json) = post_json(&app, uri, "{not json".to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
+            assert!(json["error"].is_string(), "{uri}: {json}");
+
+            // axum's default 2 MiB body limit applies to these routes
+            let big = format!(r#"{{"notes":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+            let (status, json) = post_json(&app, uri, big).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: {json}");
+            assert!(json["error"].is_string(), "{uri}: {json}");
+        }
+    }
+
     #[tokio::test]
     async fn export_citation_without_bundle_cites_software_only_and_rejects_invalid_bundles() {
         let app = build_router(AppState::new(
