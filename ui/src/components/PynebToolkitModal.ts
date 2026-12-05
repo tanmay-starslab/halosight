@@ -10,10 +10,11 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
-type PynebTabId = 'diagnostics' | 'abundances' | 'script';
+type PynebTabId = 'lab' | 'diagnostics' | 'abundances' | 'script';
 type PynebEngineMode = 'native_rust' | 'external_pyneb';
 
 export interface PynebExternalEngineStatus {
@@ -240,6 +241,30 @@ function injectPynebStyles(): void {
     @media (max-width: 860px) {
       .pyneb-layout { grid-template-columns: 1fr; }
     }
+    .pyneb-modal-dialog > .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px 0 16px;
+    }
+    .pyneb-modal-dialog > .modal-header .modal-close {
+      min-width: 28px;
+      min-height: 28px;
+      flex: none;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .pyneb-modal-dialog > .modal-header .modal-close:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.14)); }
+    .pyneb-tabbar { padding: 10px 16px 0; }
+    .pyneb-tabbar .pyneb-tabs { margin: 0; }
+    .pyneb-layout.pyneb-layout-lab { grid-template-columns: 1fr; }
+    .pyneb-layout.pyneb-layout-lab .pyneb-sidebar { display: none; }
     .pyneb-sidebar {
       display: flex;
       flex-direction: column;
@@ -496,7 +521,9 @@ export class PynebToolkitModal {
   readonly el: HTMLElement;
   private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
-  private activeTab: PynebTabId = 'diagnostics';
+  private activeTab: PynebTabId = 'lab';
+  /** Shared lab view running upstream PyNeb on the user's file; built once, kept across tab switches. */
+  private labView: LabView | null = null;
   private req: PynebRequest = { ...PYNEB_PRESETS.orion.req };
   private data: PynebResponse | null = null;
   private engineStatus: PynebExternalEngineStatus | null = null;
@@ -606,6 +633,8 @@ export class PynebToolkitModal {
     document.removeEventListener('keydown', this.handleKeyDown);
     this.unsubscribeTheme?.();
     this.unsubscribeTheme = undefined;
+    this.labView?.destroy();
+    this.labView = null;
     this.el.remove();
   }
 
@@ -621,6 +650,7 @@ export class PynebToolkitModal {
           </div>
           <button type="button" class="modal-close" data-pyneb-close aria-label="Close">&times;</button>
         </div>
+        <div class="pyneb-tabbar" data-pyneb-tabbar></div>
         <div class="pyneb-layout">
           <aside class="pyneb-sidebar" data-pyneb-sidebar></aside>
           <section class="pyneb-main" data-pyneb-main></section>
@@ -800,6 +830,10 @@ export class PynebToolkitModal {
   private renderMain(): void {
     const host = this.el.querySelector('[data-pyneb-main]');
     if (!host) return;
+    const lab = this.activeTab === 'lab';
+    this.el.querySelector('.pyneb-layout')?.classList.toggle('pyneb-layout-lab', lab);
+    const headBadge = this.el.querySelector<HTMLElement>('[data-pyneb-engine-badge]');
+    if (headBadge) headBadge.hidden = lab; // the lab view carries its own engine badge
 
     const d = this.data;
     const fellBack = this.syncEngineBadge();
@@ -919,7 +953,17 @@ export class PynebToolkitModal {
       `;
     }
 
-    host.innerHTML = `
+    const tabs = `
+      <div class="pyneb-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected="${lab ? 'true' : 'false'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
+      </div>`;
+
+    const tabbar = this.el.querySelector('[data-pyneb-tabbar]');
+    if (tabbar) tabbar.innerHTML = tabs; // one tab bar above both layouts, so tabs never move
+    host.innerHTML = lab ? '<div data-pyneb-lab-host></div>' : `
       <div class="pyneb-kpi-row">
         <div class="pyneb-kpi">
           <div class="pyneb-kpi-label">Primary T<sub>e</sub></div>
@@ -939,22 +983,30 @@ export class PynebToolkitModal {
         </div>
       </div>
 
-      <div class="pyneb-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
-      </div>
-
       ${engineNoteHtml}
       ${tabBody}
     `;
 
-    host.querySelectorAll('[data-pyneb-tab]').forEach((btn) => {
+    tabbar?.querySelectorAll('[data-pyneb-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.activeTab = btn.getAttribute('data-pyneb-tab') as PynebTabId;
         this.renderMain();
       });
     });
+
+    if (lab) {
+      if (!this.labView) {
+        this.labView = new LabView('pyneb', {
+          onNotify: this.onNotify,
+          onOpenBuiltin: () => {
+            this.activeTab = 'diagnostics';
+            this.renderMain();
+          },
+        });
+        void this.labView.load();
+      }
+      host.querySelector('[data-pyneb-lab-host]')?.replaceWith(this.labView.el);
+    }
 
     host.querySelector('[data-pyneb-dl-py]')?.addEventListener('click', () => {
       if (!this.data) return;

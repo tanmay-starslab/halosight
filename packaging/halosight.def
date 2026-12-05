@@ -79,6 +79,7 @@ Stage: final
     portals /opt/halosight/portals
     scripts /opt/halosight/scripts
     docs-site /opt/halosight/docs-site
+    toolkits /opt/halosight/toolkits
 
 %post
     apt-get update \
@@ -96,6 +97,7 @@ Stage: final
     export CGS_PORTALS_DIR="/opt/halosight/portals"
     export CGS_SCRIPTS_DIR="/opt/halosight/scripts"
     export CGS_DOCS_DIR="/opt/halosight/docs-site"
+    export CGS_TOOLKITS_DIR="/opt/halosight/toolkits"
     export CGS_HDF5_BRIDGE="/opt/halosight/scripts/hdf5_mmap_bridge.py"
     export CGS_CATALOG_BRIDGE="/opt/halosight/scripts/tng_catalog_bridge.py"
     export CGS_TNG_SPECTRA_BRIDGE="/opt/halosight/scripts/tng_spectra_bridge.py"
@@ -190,6 +192,7 @@ EOF
     export CGS_PORTALS_DIR="${CGS_PORTALS_DIR:-/opt/halosight/portals}"
     export CGS_SCRIPTS_DIR="${CGS_SCRIPTS_DIR:-/opt/halosight/scripts}"
     export CGS_DOCS_DIR="${CGS_DOCS_DIR:-/opt/halosight/docs-site}"
+    export CGS_TOOLKITS_DIR="${CGS_TOOLKITS_DIR:-/opt/halosight/toolkits}"
     export CGS_HDF5_BRIDGE="${CGS_HDF5_BRIDGE:-/opt/halosight/scripts/hdf5_mmap_bridge.py}"
     export CGS_CATALOG_BRIDGE="${CGS_CATALOG_BRIDGE:-/opt/halosight/scripts/tng_catalog_bridge.py}"
     export CGS_TNG_SPECTRA_BRIDGE="${CGS_TNG_SPECTRA_BRIDGE:-/opt/halosight/scripts/tng_spectra_bridge.py}"
