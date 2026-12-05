@@ -603,11 +603,8 @@ fn build_hdu_bytes(
     } else {
         meta.origin.trim()
     };
-    let bunit_str = if meta.bunit.trim().is_empty() {
-        "dimensionless"
-    } else {
-        meta.bunit.trim()
-    };
+    // An empty BUNIT is the FITS spelling of a dimensionless quantity.
+    let bunit_str = meta.bunit.trim();
 
     cards.push(card_string("OBJECT", object_str, "Target astrophysical object"));
     cards.push(card_string("ORIGIN", origin_str, "FITS file originator"));

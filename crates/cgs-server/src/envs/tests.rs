@@ -180,6 +180,283 @@ fn bundled_groups_are_complete_pinned_and_self_testable() {
 }
 
 #[test]
+fn every_self_test_import_maps_to_its_own_group() {
+    let groups = bundled_groups();
+    for g in &groups {
+        let line = g
+            .pyproject
+            .lines()
+            .find(|l| l.starts_with("selftest-imports"))
+            .unwrap();
+        for m in line.split('"').skip(1).step_by(2) {
+            assert_eq!(group_for_toolkit(m), Some(g.id.as_str()), "{m}");
+        }
+    }
+    for (k, grp) in TOOLKIT_GROUPS {
+        assert_eq!(k.to_ascii_lowercase(), *k);
+        assert!(
+            groups.iter().any(|g| g.id == *grp),
+            "{k}: unknown group {grp}"
+        );
+    }
+    assert_eq!(group_for_toolkit("linetools.lists.linelist"), Some("cgm"));
+    assert_eq!(group_for_toolkit(" VoigtFit "), Some("cgm"));
+    assert_eq!(group_for_toolkit("prospector"), Some("sed"));
+    for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
+        assert_eq!(group_for_toolkit(none), None, "{none}");
+    }
+}
+
+#[test]
+fn a_toolkit_runs_in_its_group_env_only_once_installed() {
+    if std::env::var_os("CGS_PYTHON").is_some() {
+        return; // the override wins for every group by design
+    }
+    let root = std::env::temp_dir().join(format!("envs-toolkit-py-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let m = EnvsManager::new(Some(root.clone()), Vec::new());
+    let py = |id: &str| m.managed_python_for_toolkit(id);
+    assert_eq!(py("linetools"), None, "not installed");
+    let name = format!("{}-{}", lock_hash("a"), lock_hash("b"));
+    let env = root.join("envs/cgm").join(&name);
+    std::fs::create_dir_all(venv_python(&env).parent().unwrap()).unwrap();
+    std::fs::write(root.join("envs/cgm/current"), &name).unwrap();
+    assert_eq!(py("linetools"), None, "no interpreter yet");
+    std::fs::write(venv_python(&env), "").unwrap();
+    assert_eq!(py("linetools.lists"), Some(("cgm", venv_python(&env))));
+    assert_eq!(py("galpy"), None, "other groups stay absent");
+    assert_eq!(py("agama"), None, "no group");
+    let fallback = || "fallback-python".to_string();
+    let managed = (
+        venv_python(&env).to_string_lossy().into_owned(),
+        Some("cgm"),
+    );
+    assert_eq!(m.toolkit_python("VoigtFit", fallback), managed);
+    assert_eq!(
+        m.toolkit_python("galpy", fallback),
+        ("fallback-python".into(), None)
+    );
+    assert_eq!(
+        m.toolkit_python("", fallback),
+        ("fallback-python".into(), None)
+    );
+    let groups = m.managed_groups(["trident", "agama", "linetools", "galpy"]);
+    assert_eq!(
+        groups,
+        vec![("cgm", managed.0.clone())],
+        "once per installed group"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn lab_manifests_name_the_group_their_package_maps_to() {
+    let dir = crate::labs_api::locate_toolkits_dir().expect("toolkits/");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("toolkit.toml")) else {
+            continue;
+        };
+        let field = |k: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(&format!("{k} ")))
+                .and_then(|l| l.split('"').nth(1))
+                .map(str::to_string)
+        };
+        let (env, import) = (field("env"), field("import").unwrap());
+        assert_eq!(
+            env.as_deref(),
+            group_for_toolkit(&import),
+            "{:?}",
+            entry.path()
+        );
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn status_overlay_takes_routed_rows_from_the_group_probe() {
+    let mut base = json!({
+        "packages": [
+            { "name": "VoigtFit", "installed": false, "version": null },
+            { "name": "agama", "installed": true, "version": "1.0" },
+            { "name": "trident", "installed": true, "version": "1.3" },
+        ],
+        "libraries": { "pyneb": { "name": "pyneb", "available": false } },
+    });
+    let probe = Ok(json!({
+        "packages": [
+            { "name": "VoigtFit", "installed": true, "version": "3.23.2" },
+            { "name": "agama", "installed": false, "version": null },
+        ],
+        "libraries": { "pyneb": { "name": "pyneb", "available": true, "version": "1.1.32" } },
+    }));
+    let keys = ("packages", "name", "installed");
+    overlay_status_rows(&mut base, &probe, "cgm", keys, group_for_toolkit);
+    let rows = &base["packages"];
+    assert_eq!(rows[0]["installed"], true);
+    assert_eq!(rows[0]["version"], "3.23.2");
+    assert_eq!(rows[0]["env_group"], "cgm");
+    assert_eq!(
+        rows[1]["installed"], true,
+        "agama has no group: default interpreter"
+    );
+    assert!(rows[1].get("env_group").is_none());
+    assert_eq!(rows[2]["installed"], false, "missing from the env probe");
+    let keys = ("libraries", "name", "available");
+    overlay_status_rows(&mut base, &probe, "cgm", keys, group_for_toolkit);
+    assert_eq!(base["libraries"]["pyneb"]["available"], true);
+    let failed = Err("crashed".to_string());
+    overlay_status_rows(
+        &mut base,
+        &failed,
+        "cgm",
+        ("packages", "name", "installed"),
+        |_| Some("cgm"),
+    );
+    assert!(base["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["installed"] == false));
+}
+
+#[test]
+fn a_managed_interpreter_does_not_inherit_the_parents_python_path() {
+    let envs = |group| {
+        let mut cmd = tokio::process::Command::new("python");
+        isolate_managed_python(&mut cmd, group);
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+            .collect::<Vec<_>>()
+    };
+    let managed = envs(Some("cgm"));
+    for var in ["PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"] {
+        assert!(managed.contains(&(var.to_string(), None)), "{var} removed");
+    }
+    assert!(managed.contains(&("PYTHONNOUSERSITE".to_string(), Some("1".into()))));
+    assert!(
+        envs(None).is_empty(),
+        "the default interpreter is left as before"
+    );
+}
+
+/// A managed env whose interpreter is a script: it answers the lab probe (`-I -c`) with a
+/// version, worker `status` with fixed rows and any other worker call with a marker.
+#[cfg(unix)]
+fn fake_installed_env(root: &Path, group: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let name = format!("{}-{}", lock_hash(group), lock_hash("fake"));
+    let env = root.join("envs").join(group).join(&name);
+    let py = venv_python(&env);
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(
+        &py,
+        r#"#!/bin/sh
+case "$1" in -I) echo 9.9.9; exit 0;; esac
+case "$2" in
+  status|--status) echo '{"python_version":"3.12.14","any_upstream_installed":true,"libraries":[{"name":"colossus","installed":true,"version":"9.9.9"}]}';;
+  *) cat >/dev/null; echo '{"engine_mode":"fake-managed-env"}';;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("envs").join(group).join("current"), &name).unwrap();
+    py
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn labs_and_workers_run_in_the_installed_group_env_and_report_it() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    if std::env::var_os("CGS_PYTHON").is_some() {
+        return; // the override wins for every group by design
+    }
+    let root = crate::test_temp::unique_test_dir("envs-wired-root");
+    fake_installed_env(&root, "cgm");
+    let app_dir = crate::test_temp::unique_test_dir("envs-wired-app");
+    let app = crate::build_router(
+        AppState::new(app_dir.join("ui-nonexistent"), app_dir.join("cache"))
+            .with_envs_manager(EnvsManager::new(Some(root.clone()), Vec::new())),
+    );
+    let call = |method: &str, uri: &str, body: Option<Value>| {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                body.map_or(String::new(), |b| b.to_string()),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let code = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                code,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // colossus is a cgm member (`auto` + HMF resolves to it): the run uses the managed env.
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-dynamics/run",
+        Some(json!({ "engine": "auto", "workflow": "hmf" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], "cgm");
+
+    let wave: Vec<f64> = (0..64).map(|i| 1260.0 + i as f64 * 0.05).collect();
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-spec/run-step",
+        Some(json!({ "step": "voigt_fit", "wave_a": wave, "flux": vec![1.0; 64] })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], "cgm");
+
+    // The lab probe reports the managed env, and the manifest's group.
+    let (code, v) = call("GET", "/api/labs/pyneb", None).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine"]["version"], "9.9.9");
+    assert_eq!(v["engine"]["env_group"], "cgm");
+    assert_eq!(v["engine"]["env"], "cgm");
+
+    // Status: the colossus row comes from the cgm env; rows of other engines do not.
+    let (code, v) = call("GET", "/api/upstream-dynamics/status?refresh=true", None).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let rows = v["libraries"].as_array().unwrap();
+    let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap().clone();
+    assert_eq!(row("colossus")["version"], "9.9.9");
+    assert_eq!(row("colossus")["env_group"], "cgm");
+    assert!(row("galpy").get("env_group").is_none());
+    assert_eq!(v["any_upstream_installed"], true);
+
+    // dyn is not installed: galpy keeps the default interpreter and says so.
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-dynamics/run",
+        Some(json!({ "engine": "galpy", "workflow": "orbit", "t_max_gyr": 0.2, "n_steps": 40 })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_ne!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], Value::Null);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn plan_is_frozen_managed_and_confined_to_the_env_dir() {
     let root = PathBuf::from("/managed/root");
     let m = EnvsManager::new(Some(root.clone()), vec![mini()]);
@@ -420,7 +697,10 @@ async fn install_runs_every_phase_then_activates_and_reports_ready() {
     let cur = m.current_dir("mini").unwrap();
     assert!(venv_python(&cur).is_file());
     if std::env::var_os("CGS_PYTHON").is_none() {
-        assert_eq!(m.python_for_group("mini").unwrap(), venv_python(&cur));
+        assert_eq!(
+            m.managed_python_for_group("mini").unwrap(),
+            venv_python(&cur)
+        );
     }
     #[cfg(unix)]
     {

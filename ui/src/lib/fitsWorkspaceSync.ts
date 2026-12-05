@@ -484,3 +484,49 @@ export class Live2DSyncController {
     if (mapped) this.field = mapped;
   }
 }
+
+/** Map fields that decide the sky WCS of a direct `POST /api/export/fits-2d`. */
+export interface DirectFitsSkyInput {
+  projectionAxis?: string;
+  raDeg?: number;
+  decDeg?: number;
+  halfExtentKpc?: number;
+  redshift?: number;
+  distanceMpc?: number;
+  wcs?: { cdelt1?: number; cdelt2?: number; cd1_1?: number; cd1_2?: number; cd2_1?: number; cd2_2?: number };
+}
+
+/**
+ * RA/Dec go out only with a stated angular scale (the server refuses a sky WCS without one):
+ * the loaded image's own CDELT (or CD diagonal), else an extent plus a distance or z > 1e-4.
+ * Otherwise nothing is sent and the export keeps the kpc WCS.
+ */
+export function directFitsSkyFields(map: DirectFitsSkyInput): {
+  ra_deg?: number;
+  dec_deg?: number;
+  cdelt_deg?: [number, number];
+  ra_increases_with_x: boolean;
+} {
+  const pos = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  // A rotated CD matrix has s*cos(theta) on its diagonal, not the pixel scale: use the extent route.
+  const diagCd = !map.wcs?.cd1_2 && !map.wcs?.cd2_1;
+  const c1 = map.wcs?.cdelt1 ?? (diagCd ? map.wcs?.cd1_1 : undefined);
+  const c2 = map.wcs?.cdelt2 ?? (diagCd ? map.wcs?.cd2_2 : undefined);
+  const srcScale =
+    typeof c1 === 'number' && typeof c2 === 'number' && Number.isFinite(c1) && Number.isFinite(c2) && c1 !== 0 && c2 !== 0
+      ? ([c1, c2] as [number, number])
+      : undefined;
+  const statedScale =
+    srcScale !== undefined ||
+    (pos(map.halfExtentKpc) && (pos(map.distanceMpc) || (pos(map.redshift) && map.redshift > 1e-4)));
+  const sky =
+    !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg) && statedScale;
+  if (!sky) return { ra_increases_with_x: false };
+  return {
+    ra_deg: map.raDeg,
+    dec_deg: map.decDeg,
+    cdelt_deg: srcScale,
+    // keep the source cube's sky parity (PPV cubes have RA growing along x)
+    ra_increases_with_x: (map.wcs?.cdelt1 ?? -1) > 0,
+  };
+}

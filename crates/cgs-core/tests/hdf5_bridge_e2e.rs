@@ -311,6 +311,12 @@ fn hdf5_bridge_snapshot_cache_parity() {
         assert_eq!(strip(&fresh.1), strip(&other.1), "{label}: stats differ");
     }
     assert!(fresh.0.meta.cosmology.is_some(), "cosmology must survive the cache");
+    // The fixture has no Velocities, so the bridge warns; the hit's stats (compared above) keep it.
+    assert!(
+        fresh.1.unit_warnings.iter().any(|w| w.contains("Velocities")),
+        "unit_warnings must reach StreamingLoadStats: {:?}",
+        fresh.1.unit_warnings
+    );
 
     let f = std::fs::File::options().write(true).open(&path).unwrap();
     f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))

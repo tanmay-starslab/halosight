@@ -49,7 +49,6 @@ UNIT_LENGTH_CM = 3.085678e21  # 1 kpc in cm
 UNIT_VEL_CMS = 1.0e5          # 1 km/s in cm/s
 MSUN_G = 1.98847e33
 YR_TO_S = 3.15576e7
-AREPO_B_TO_UG = 2.60          # Arepo/Gadget B code unit -> physical uG via (h / a^2) * 2.60
 
 # CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
 CGS1_VERSION = 4
@@ -182,6 +181,46 @@ def _attr_int_list(val: Any) -> list[int]:
         return [int(val)]
     except Exception:
         return []
+
+
+def _positive_unit(val: Any, name: str) -> float:
+    """A code-unit attribute that is present must be finite and > 0; anything else is a broken file."""
+    v = _attr_float(val, None)
+    if v is None or v <= 0.0:
+        raise ValueError(f"Snapshot unit attribute {name!r} must be a finite positive number, got {val!r}")
+    return v
+
+
+# SWIFT kernel_gamma = H/h for 3D runs, from SWIFT src/kernel_hydro.h (keyed by its kernel_name).
+# SWIFT writes SmoothingLengths as h ("FWHM of the kernel", SPHENIX hydro_io.h); the support radius
+# is H = kernel_gamma * h, written to /HydroScheme "Kernel gamma" (src/hydro_properties.c).
+SWIFT_KERNEL_GAMMA_3D = {
+    "Cubic spline (M4)": math.sqrt(10.0 / 3.0),
+    "Quartic spline (M5)": math.sqrt(375.0 / 92.0),
+    "Quintic spline (M6)": math.sqrt(135.0 / 28.0),
+    "Wendland C2": math.sqrt(15.0 / 4.0),
+    "Wendland C4": math.sqrt(39.0 / 8.0),
+    "Wendland C6": math.sqrt(6.0),
+}
+# SWIFT configure.ac: --with-kernel default is cubic-spline.
+SWIFT_DEFAULT_KERNEL = "Cubic spline (M4)"
+
+
+def _swift_kernel_gamma(f, warn) -> float:
+    """H/h for a SWIFT snapshot: /HydroScheme "Kernel gamma", else the "Kernel function" name, else
+    SWIFT's default cubic spline (with a warning)."""
+    hs = f["HydroScheme"].attrs if "HydroScheme" in f else {}
+    g = _attr_float(hs, "Kernel gamma", None)
+    if g is not None and g > 1.0:
+        return g
+    name = _attr_str(hs, "Kernel function", "")
+    if name in SWIFT_KERNEL_GAMMA_3D:
+        return SWIFT_KERNEL_GAMMA_3D[name]
+    warn(
+        "SWIFT HydroScheme Kernel gamma not found; SmoothingLengths scaled to support radius "
+        f"assuming SWIFT's default {SWIFT_DEFAULT_KERNEL} kernel"
+    )
+    return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
 
 
 def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
@@ -501,8 +540,9 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
 
 
 def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
-    """Honor EAGLE/SWIFT per-dataset `CGSConversionFactor`, `aexp-scale-exponent`,
-    and `h-scale-exponent` attributes when present on an HDF5 dataset."""
+    """Honor EAGLE per-dataset `CGSConversionFactor`, `aexp-scale-exponent` and `h-scale-exponent`
+    attributes. SWIFT writes different names ("Conversion factor to CGS (...)", "a-scale exponent"),
+    so this returns None for SWIFT and the SWIFT branch scales from the Units group instead."""
     if dset is None or not hasattr(dset, "attrs"):
         return None
     attrs = dset.attrs
@@ -575,13 +615,21 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         if v is None:
             gizmo_default.append(f"{keys[0]} not found, assuming {label}")
             return default
-        return _attr_float(v, default)
+        return _positive_unit(v, keys[0])
 
     if sim_code == "SWIFT" and "Units" in f:
         u_attrs = f["Units"].attrs
-        unit_len_cm = _attr_float(u_attrs.get("Unit length in cgs (U_L)", 3.085678e24), 3.085678e24)
-        unit_mass_g = _attr_float(u_attrs.get("Unit mass in cgs (U_M)", UNIT_MASS_G), UNIT_MASS_G)
-        unit_time_s = _attr_float(u_attrs.get("Unit time in cgs (U_t)", 0.0), 0.0)
+
+        def swift_unit(key, default, label):
+            if key not in u_attrs:
+                if default is not None:
+                    warnings.append(f"{key} not found, assuming {label}")
+                return default
+            return _positive_unit(u_attrs[key], key)
+
+        unit_len_cm = swift_unit("Unit length in cgs (U_L)", 3.085678e24, "Mpc")
+        unit_mass_g = swift_unit("Unit mass in cgs (U_M)", UNIT_MASS_G, "1e10 Msun")
+        unit_time_s = swift_unit("Unit time in cgs (U_t)", None, "") or 0.0
         if unit_time_s > 0.0:
             unit_vel_cms = unit_len_cm / unit_time_s
         else:
@@ -1295,6 +1343,8 @@ def _load_stars_multifile(
     chunk_rows: int = SLAB_ROWS,
     code_age: Optional[tuple[float, float]] = None,
     defer_hsml_path: Optional[str] = None,
+    warn=lambda _msg: None,
+    note=lambda _msg: None,
 ) -> Optional[dict]:
     """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards.
 
@@ -1414,6 +1464,8 @@ def _load_stars_multifile(
                 )
                 phot_sel = read_star_field(phot_key)
                 mass_raw = read_star_field(mass_key)
+                if mass_raw is None:
+                    warn("Star Masses not found; placeholder 8.5e4 Msun per star particle")
                 mass_sel = (
                     mass_raw * mass_scale_msun
                     if mass_raw is not None
@@ -1432,6 +1484,7 @@ def _load_stars_multifile(
                 elif sft_full is not None:
                     age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, omega_m or 0.3089, omega_lambda or 0.6911)
                 else:
+                    warn("Star formation times not found; placeholder age 5 Gyr for every star")
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
                 met_raw = read_star_field(met_key)
                 if met_raw is not None:
@@ -1439,6 +1492,7 @@ def _load_stars_multifile(
                         met_raw = met_raw[:, 0]
                     met_sel = np.clip(met_raw / Z_SOLAR, 1e-6, 1e2)
                 else:
+                    warn("Star Metallicity not found; placeholder Z = 1 Zsun for every star")
                     met_sel = np.full(ns, 1.0, dtype=np.float64)
 
                 hsml_sel = np.clip(hsml_sel, 0.02, 25.0)
@@ -1450,6 +1504,7 @@ def _load_stars_multifile(
                     lum_r = np.power(10.0, -0.4 * mr)
                     lum_i = np.power(10.0, -0.4 * mi)
                 else:
+                    note("No stellar photometry in the file; star g/r/i luminosities use fixed M/L ratios")
                     lum_g = mass_sel * (10.0 ** (-0.4 * 5.12))
                     lum_r = mass_sel * (10.0 ** (-0.4 * 4.65))
                     lum_i = mass_sel * (10.0 ** (-0.4 * 4.53))
@@ -1708,7 +1763,8 @@ def load_parttype0_multifile(
             star_code_age = (units_info["time"], unit_time_gyr)
         m_tab = header0.get("MassTable", [1e-5])
         m0_default = _attr_float(m_tab[0] if len(m_tab) > 0 else 1e-5, 1e-5)
-        if m0_default <= 0.0:
+        m0_from_table = m0_default > 0.0
+        if not m0_from_table:
             m0_default = 1e-5
 
         vel_unit_kms = unit_vel_cms / UNIT_VEL_CMS
@@ -1749,6 +1805,9 @@ def load_parttype0_multifile(
         if nt:
             nhw = _attr_int_list(header0.get("NumPart_Total_HighWord", []))
             hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
+        # SWIFT stores h; the deposit kernels take the support radius H = kernel_gamma * h.
+        hsml_to_support = _swift_kernel_gamma(f0, units_info["warnings"].append) if sim_code == "SWIFT" else 1.0
+        has_box_size = "BoxSize" in header0
 
     # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
     load_warnings = units_info["warnings"]
@@ -1765,7 +1824,9 @@ def load_parttype0_multifile(
             "the snapshot may be incomplete"
         )
 
-    periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
+    if not has_box_size:
+        _warn_once("Header BoxSize not found; periodic wrapping is off")
+    periodic_box = header_box_kpc if (has_box_size and header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
 
     # Determine active shard indices (respecting .cgs-idx shard/brick culling before touching bulk files)
     active_shard_indices: list[int] = []
@@ -2026,12 +2087,14 @@ def load_parttype0_multifile(
                 if v_sel is not None:
                     v_sel = v_sel * local_vel_scale
                 else:
+                    _warn_once("Gas Velocities not found; velocities set to 0 km/s")
                     v_sel = np.zeros((ns, 3), dtype=np.float64)
 
                 rho_raw = read_field(rho_key)
                 if rho_raw is not None:
                     rho_cgs = rho_raw * local_rho_to_cgs
                 else:
+                    _warn_once("Gas Density not found; placeholder rho = 1e-27 g/cm^3 for every cell")
                     rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
                 xh_sel = None
                 gfm_metals_sel = None
@@ -2060,6 +2123,8 @@ def load_parttype0_multifile(
                 if m_raw is not None:
                     m_sel = m_raw * local_mass_scale_msun
                 else:
+                    if not m0_from_table:
+                        _warn_once("Gas Masses not found and MassTable[0] is 0; placeholder mass = 1e-5 code units")
                     m_sel = np.full(ns, m0_default * local_mass_scale_msun, dtype=np.float64)
 
                 xe_raw = read_field(xe_key)
@@ -2079,6 +2144,7 @@ def load_parttype0_multifile(
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
                     else:
+                        _warn_once("Gas Temperature and InternalEnergy not found; placeholder T = 1e5 K for every cell")
                         t_sel = np.full(ns, 1e5, dtype=np.float64)
                 t_sel = np.clip(t_sel, 10.0, 1e10)
 
@@ -2090,12 +2156,13 @@ def load_parttype0_multifile(
                         z_raw = z_raw[:, 0]
                     z_sel = z_raw / Z_SOLAR
                 else:
+                    _warn_once("Gas Metallicity not found; placeholder Z = 0.3 Zsun for every cell")
                     z_sel = np.full(ns, 0.3, dtype=np.float64)
                 z_sel = np.clip(z_sel, 1e-6, 1e2)
 
                 h_raw = read_field(hsml_key)
                 if h_raw is not None:
-                    h_sel = np.maximum(h_raw * local_coord_scale, 1e-3)
+                    h_sel = np.maximum(h_raw * local_coord_scale * hsml_to_support, 1e-3)
                 else:
                     vol_cm3 = (m_sel * MSUN_G) / np.maximum(rho_cgs, 1e-40)
                     r_cm = (3.0 * vol_cm3 / (4.0 * np.pi)) ** (1.0 / 3.0)
@@ -2280,6 +2347,9 @@ def load_parttype0_multifile(
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
+    if not has_box_size:
+        # No header box: size from the loaded cells, not the 1000-code-unit fallback.
+        header_box_kpc = max(2.0 * float(np.max(r_all)), 1.0) if n > 0 else 1.0
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
@@ -2368,6 +2438,8 @@ def load_parttype0_multifile(
         chunk_rows=chunk_rows,
         code_age=star_code_age,
         defer_hsml_path=defer_star_hsml_path,
+        warn=_warn_once,
+        note=lambda m: units_info["notes"].append(m) if m not in units_info["notes"] else None,
     )
 
     black_holes = _load_black_holes_multifile(

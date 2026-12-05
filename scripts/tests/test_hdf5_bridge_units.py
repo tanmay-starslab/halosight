@@ -441,6 +441,132 @@ def test_fire2_mhd_bfield_gauss_to_ug_and_elements():
         np.testing.assert_allclose(arrays["elem_h_frac"], 1.0 - 0.0127 - 0.25, rtol=1e-6)
 
 
+def _swift_file(path, hydro_scheme=None):
+    _write(
+        path,
+        {"BoxSize": 1.0, "Redshift": 0.0, "Time": 1.0},
+        units={"Unit length in cgs (U_L)": KPC_CM, "Unit mass in cgs (U_M)": 1.989e43,
+               "Unit time in cgs (U_t)": KPC_CM / 1e5},
+        cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 0.0},
+        pt0={**{k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas().items()},
+             "SmoothingLengths": np.full(4, 1.0)},
+    )
+    if hydro_scheme is not None:
+        with h5py.File(path, "a") as f:
+            g = f.create_group("HydroScheme")
+            for k, v in hydro_scheme.items():
+                g.attrs[k] = v
+
+
+def test_swift_kernel_gamma_table_matches_swift_source():
+    # SWIFT src/kernel_hydro.h, HYDRO_DIMENSION_3D kernel_gamma literals.
+    expected = {
+        "Cubic spline (M4)": 1.8257418583505538,
+        "Quartic spline (M5)": 2.0189321327181204,
+        "Quintic spline (M6)": 2.1957751641342,
+        "Wendland C2": 1.9364916731037085,
+        "Wendland C4": 2.207940216581962,
+        "Wendland C6": 2.449489742783178,
+    }
+    assert br.SWIFT_KERNEL_GAMMA_3D.keys() == expected.keys()
+    for name, g in expected.items():
+        np.testing.assert_allclose(br.SWIFT_KERNEL_GAMMA_3D[name], g, rtol=1e-13)
+
+
+def test_swift_smoothing_length_is_scaled_to_support_radius():
+    # SWIFT h = 1 kpc; the deposit kernels take H = kernel_gamma * h (sph_deposit.rs: q = r / H).
+    with tempfile.TemporaryDirectory() as d:
+        cases = [
+            ({"Kernel gamma": np.float32(1.9364916731037085), "Kernel function": "Wendland C2"},
+             1.9364916731037085, False),
+            ({"Kernel function": "Quartic spline (M5)"}, 2.0189321327181204, False),
+            (None, 1.8257418583505538, True),
+        ]
+        for i, (hs, gamma, warned) in enumerate(cases):
+            p = os.path.join(d, f"swift{i}.hdf5")
+            _swift_file(p, hs)
+            _, arr, stats = _load(p)
+            np.testing.assert_allclose(arr["hsml_kpc"], gamma, rtol=1e-6)
+            assert any("Kernel gamma" in w for w in stats["unit_warnings"]) is warned
+
+
+def test_gadget_smoothing_length_is_not_rescaled():
+    # GADGET/EAGLE SmoothingLength already is the support radius H.
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}
+        _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0={**_gas(), "SmoothingLength": np.full(4, 1.0)})
+        _, arr, _ = _load(p)
+        np.testing.assert_allclose(arr["hsml_kpc"], 1.0, rtol=1e-6)
+
+
+def test_missing_gas_fields_are_reported_as_warnings():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "bare.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0, "MassTable": [0.0] * 6}
+        pt0 = {"Coordinates": np.random.default_rng(1).random((4, 3)), "SmoothingLength": np.full(4, 1.0)}
+        _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0)
+        _, _arr, stats = _load(p)
+        joined = "\n".join(stats["unit_warnings"])
+        for field in ("Velocities", "Density", "Temperature and InternalEnergy", "Metallicity", "Masses"):
+            assert f"Gas {field} not found" in joined, field
+
+
+def test_missing_star_fields_are_reported_as_warnings():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "stars.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}
+        _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0=_gas(u=1.0))
+        with h5py.File(p, "a") as f:
+            f.create_group("PartType4").create_dataset("Coordinates", data=np.full((3, 3), 0.1))
+        _, _arr, stats = _load(p)
+        joined = "\n".join(stats["unit_warnings"])
+        for field in ("Masses", "formation times", "Metallicity"):
+            assert f"Star {field} not found" in joined, field
+        assert any("M/L" in n for n in stats["unit_notes"])
+
+
+def test_malformed_unit_attributes_raise_named_value_error():
+    with tempfile.TemporaryDirectory() as d:
+        hdr = {"BoxSize": 1.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.7}
+        for bad in (0.0, float("nan"), -KPC_CM, float("inf")):
+            p = os.path.join(d, "bad.hdf5")
+            _write(p, hdr, params={"UnitLength_in_cm": bad, "ComovingIntegrationOn": 1}, pt0=_gas())
+            try:
+                _load(p)
+            except ValueError as exc:
+                assert "UnitLength_in_cm" in str(exc)
+            else:
+                raise AssertionError(f"UnitLength_in_cm={bad} was accepted")
+        p = os.path.join(d, "swift_bad.hdf5")
+        _write(p, hdr, units={"Unit length in cgs (U_L)": 0.0, "Unit time in cgs (U_t)": 1.0},
+               cosmo={"Cosmological run": 1, "h": 0.7}, pt0=_gas())
+        with h5py.File(p) as f:
+            try:
+                br._resolve_units_and_cosmology(f, "SWIFT")
+            except ValueError as exc:
+                assert "U_L" in str(exc)
+            else:
+                raise AssertionError("SWIFT U_L = 0 was accepted")
+
+
+def test_swift_unit_fallbacks_and_missing_box_size_warn():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "swift_nounits.hdf5")
+        _write(p, {"Redshift": 0.0, "Time": 1.0}, units={"Unit time in cgs (U_t)": MPC_CM / 1e5},
+               cosmo={"Cosmological run": 1, "h": 0.7}, pt0=_gas())
+        with h5py.File(p) as f:
+            w = "\n".join(br._resolve_units_and_cosmology(f, "SWIFT")["warnings"])
+        assert "U_L" in w and "U_M" in w
+        p = os.path.join(d, "nobox.hdf5")
+        _write(p, {"Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}, params={"ComovingIntegrationOn": 0},
+               pt0=_gas())
+        meta, _arr, stats = _load(p)
+        assert any("BoxSize not found" in w for w in stats["unit_warnings"])
+        # Box comes from the loaded cells (< 1 kpc here, floored to 1).
+        assert meta["box_size_kpc"] <= 1.0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
