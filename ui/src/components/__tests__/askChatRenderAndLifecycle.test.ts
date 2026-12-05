@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it, mock } from 'node:test';
+import { describe, it } from 'node:test';
 import { FakeElement, installFakeDom } from './paletteFakeDom';
 import { AskChatDrawer, appendMarkdownParagraph } from '../AskChatDrawer';
 import { formatInlineLatexHtml } from '../../utils/mathFormat';
@@ -114,7 +114,10 @@ function bareDrawer(): Record<string, unknown> & { logEl: FakeElement; el: FakeE
   return d as Record<string, unknown> & { logEl: FakeElement; el: FakeElement; inputEl: FakeElement };
 }
 
-const flush = () => new Promise<void>((r) => setImmediate(r));
+/** Drains pending promise callbacks without relying on timers (some tests mock setTimeout). */
+const flush = async () => {
+  for (let k = 0; k < 20; k++) await Promise.resolve();
+};
 
 describe('Ask chat Copy button', () => {
   const clickCopy = async (nav: unknown) => {
@@ -164,9 +167,9 @@ describe('Ask chat Escape during IME composition', () => {
 });
 
 describe('Ask chat request timeout covers the response body', () => {
-  it('ends the turn with a timeout when the body stalls after the headers', async () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
+  it('ends the turn with a timeout when the body stalls after the headers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    {
       const stalled = {
         ok: true,
         status: 200,
@@ -191,12 +194,92 @@ describe('Ask chat request timeout covers the response body', () => {
         new AbortController().signal,
       );
       await flush();
-      mock.timers.tick(28_000);
+      t.mock.timers.tick(28_000);
       const out = (await pending) as { kind: string; reason?: string };
       assert.equal(out.kind, 'error');
       assert.match(String(out.reason), /timed out/);
-    } finally {
-      mock.timers.reset();
     }
+  });
+});
+
+/** A drawer that can run askQuestion end to end against a fake server. */
+function turnDrawer(fetchImpl: typeof fetch, onToolCall: (n: string) => Promise<Record<string, unknown>>) {
+  const d = bareDrawer();
+  const restores: number[] = [];
+  let changed = true;
+  Object.assign(d, {
+    opened: true,
+    busy: false,
+    apiBase: '',
+    remoteAvailable: true,
+    fetchImpl,
+    onToolCall,
+    snapshotState: () => ({ changed: () => changed, restore: () => restores.push(1) }),
+    refreshContextBanner: () => ({
+      scale: 'CGM', galaxyName: 'g', suite: 'TNG50', redshift: 0, bKpc: 50, activeTab: 'spectra', topIons: [],
+    }),
+    probeRemoteEndpoint: async () => true,
+    setBusy: (b: boolean) => void (d.busy = b),
+    appendUserMessage: () => {},
+    setLoadingPhase: () => {},
+    applyQuotaPayload: () => {},
+    syncModeIndicator: () => {},
+  });
+  const ask = (q: string) => (d.askQuestion as (q: string) => Promise<void>).call(d, q);
+  return { d, ask, restores, setChanged: (v: boolean) => void (changed = v) };
+}
+
+const reply = (body: unknown) =>
+  new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+const toolUse = reply.bind(null, {
+  stop_reason: 'tool_use',
+  content: [{ type: 'tool_use', id: 't1', name: 'set_instrument', input: { snr: 40 } }],
+});
+const text = (t: string) => reply({ stop_reason: 'end_turn', content: [{ type: 'text', text: t }] });
+
+describe('Ask chat records and undoes assistant actions', () => {
+  it('a turn stopped after a tool ran leaves a notice with Undo', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => (++calls === 1 ? toolUse() : text('never'))) as unknown as typeof fetch;
+    const ref: { d?: Record<string, unknown> } = {};
+    const { d, ask, restores } = turnDrawer(fetchImpl, async () => {
+      (ref.d!.activeTurnController as AbortController).abort(); // the user closes the drawer mid-turn
+      return { ok: true };
+    });
+    ref.d = d;
+    await ask('raise the S/N');
+    const notices = byAttr(d.logEl, 'data-ask-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /^Stopped\. Already applied: Updated spectrograph\.$/);
+    const undo = byAttr(d.logEl, 'data-ask-undo');
+    assert.equal(undo.length, 1);
+    undo[0].dispatch('click');
+    assert.equal(restores.length, 1);
+    undo[0].dispatch('click');
+    assert.equal(restores.length, 1, 'Undo is single use');
+    assert.equal((undo[0] as unknown as { disabled: boolean }).disabled, true);
+  });
+
+  it('a completed turn offers Undo only while it is the latest, and only if something changed', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => (++calls % 2 === 1 ? toolUse() : text('Done.'))) as unknown as typeof fetch;
+    const { d, ask, restores, setChanged } = turnDrawer(fetchImpl, async () => ({ ok: true }));
+    await ask('first');
+    assert.equal(byAttr(d.logEl, 'data-ask-undo').length, 1);
+    setChanged(false);
+    await ask('second');
+    assert.equal(byAttr(d.logEl, 'data-ask-undo').length, 0, 'older Undo removed; nothing changed this turn');
+    assert.equal(restores.length, 0);
+  });
+
+  it('tools that ran before an error are still listed', async () => {
+    let calls = 0;
+    const fetchImpl = (async () =>
+      ++calls === 1 ? toolUse() : new Response('{"detail":"boom"}', { status: 500 })) as unknown as typeof fetch;
+    const { d, ask } = turnDrawer(fetchImpl, async () => ({ ok: true }));
+    await ask('q');
+    const pills = findAll(d.logEl, (el) => el.classList.contains('ask-tool-pill')).map((p) => p.textContent);
+    assert.deepEqual(pills, ['Updated spectrograph']);
+    assert.equal(byAttr(d.logEl, 'data-ask-undo').length, 1);
   });
 });

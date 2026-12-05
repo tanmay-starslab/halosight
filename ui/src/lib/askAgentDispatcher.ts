@@ -8,7 +8,7 @@ import type {
   SpectraViewMode,
   TransferPresetId,
 } from '../types';
-import type { AskNavigateAction, AskStudioContext } from '../components/AskChatDrawer';
+import type { AskNavigateAction, AskStudioContext, AskUndoSnapshot } from '../components/AskChatDrawer';
 import type { VoInteropTabId } from '../components/VoInteropModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { CameraPreset, Viewport3D } from '../components/Viewport3D';
@@ -119,6 +119,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
   getAskContext: () => AskStudioContext;
   handleAskNavigate: (action: AskNavigateAction) => void;
   handleAskToolCall: (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  snapshotAskState: () => AskUndoSnapshot;
 } {
   const getAskContext = (): AskStudioContext => {
     const st = store.get();
@@ -774,5 +775,54 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     };
   };
 
-  return { getAskContext, handleAskNavigate, handleAskToolCall };
+  /**
+   * Captures every store slice the tools above write, for the chat's one-step Undo.
+   * Camera presets and opened labs or panels are not captured and stay as they are.
+   */
+  const snapshotAskState = (): AskUndoSnapshot => {
+    const capture = () => {
+      const st = store.get();
+      return {
+        objectId: st.activeObject.id,
+        sid: store.getSelectedSightlineId(),
+        custom: store.isCustomRayActive(),
+        matchNearest: store.shouldMatchNearestSightline(),
+        ray: { ...st.ray },
+        spectraControls: { ...st.spectraControls },
+        transfer: { ...st.transfer },
+        layoutMode: st.layoutMode,
+        renderMode: st.renderMode,
+        activeField: st.activeField,
+        activeEmissionLine: st.activeEmissionLine,
+      };
+    };
+    const prev = capture();
+    const prevObject = store.get().activeObject;
+    const key = JSON.stringify(prev);
+    return {
+      changed: () => JSON.stringify(capture()) !== key,
+      restore: () => {
+        // Object first: selectObject resets the sightline flags and clamps the ray and velocity window.
+        if (store.get().activeObject.id !== prev.objectId) store.selectObject(prevObject);
+        if (prev.custom) {
+          store.updateRay({ ...prev.ray, custom: true });
+        } else {
+          if (prev.sid && prev.sid !== store.getSelectedSightlineId()) {
+            host.spectra.selectHostedSightline({ sid: prev.sid }, { dispatchEvent: true });
+          }
+          store.selectSightline(prev.sid, prev.ray, { matchNearest: prev.matchNearest });
+        }
+        store.updateSpectraControls(prev.spectraControls);
+        store.patch({
+          transfer: prev.transfer,
+          layoutMode: prev.layoutMode,
+          renderMode: prev.renderMode,
+          activeField: prev.activeField,
+          activeEmissionLine: prev.activeEmissionLine,
+        });
+      },
+    };
+  };
+
+  return { getAskContext, handleAskNavigate, handleAskToolCall, snapshotAskState };
 }

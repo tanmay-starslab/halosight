@@ -3731,6 +3731,7 @@ function bootstrap(): void {
         getContext: handlers.getAskContext,
         onNavigate: handlers.handleAskNavigate,
         onToolCall: handlers.handleAskToolCall,
+        snapshotState: handlers.snapshotAskState,
         onOpenWorkspace: () => {
           void agentDashboardModal.open();
         },

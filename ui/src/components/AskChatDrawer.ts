@@ -58,10 +58,24 @@ export interface AskChatDrawerOptions {
   getContext: () => AskStudioContext;
   onNavigate?: (action: AskNavigateAction) => void;
   onToolCall?: AskToolHandler;
+  /** Taken before the first tool call of a turn so the reply can offer a one-step Undo. */
+  snapshotState?: () => AskUndoSnapshot;
   onOpenWorkspace?: () => void;
   onClose?: () => void;
   apiBase?: string;
   fetchImpl?: typeof fetch;
+}
+
+export interface AskUndoSnapshot {
+  /** True when the app state differs from the snapshot. */
+  changed(): boolean;
+  restore(): void;
+}
+
+/** Per-turn record of tools that ran, kept even when the turn ends in an abort or an error. */
+interface AskTurnRecord {
+  tools: string[];
+  snapshot: AskUndoSnapshot | null;
 }
 
 interface AskReplyAction {
@@ -79,6 +93,7 @@ interface AskReplyBlock {
   citations?: string[];
   actions?: AskReplyAction[];
   note?: string;
+  undo?: AskUndoSnapshot;
 }
 
 interface ChatQuotaInfo {
@@ -440,6 +455,7 @@ const SVG_ICONS = {
   send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
   copy: '<rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.5"/><path d="M3.2 10.6V3.9a1.4 1.4 0 0 1 1.4-1.4h5.6"/>',
   reask: '<path d="M3.2 8a4.8 4.8 0 1 0 1.45-3.45"/><path d="M3.2 2.8v2.8H6"/>',
+  undo: '<path d="M5.6 3.6 2.6 6.6l3 3"/><path d="M2.6 6.6h6.9a3.4 3.4 0 0 1 0 6.8H7"/>',
   external: '<path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4"/><path d="M7.5 8.5 13.5 2.5"/>',
 } as const;
 
@@ -2543,6 +2559,9 @@ export class AskChatDrawer {
   private readonly getContext: () => AskStudioContext;
   private readonly onNavigate?: (action: AskNavigateAction) => void;
   private readonly onToolCall?: AskToolHandler;
+  private readonly snapshotState?: () => AskUndoSnapshot;
+  /** Only the latest turn's Undo stays live; older ones are removed. */
+  private undoBtnEl: HTMLButtonElement | null = null;
   private readonly onOpenWorkspace?: () => void;
   private readonly onClose?: () => void;
   private readonly fetchImpl: typeof fetch;
@@ -2597,6 +2616,7 @@ export class AskChatDrawer {
       this.getContext = optionsOrGetContext.getContext;
       this.onNavigate = optionsOrGetContext.onNavigate;
       this.onToolCall = optionsOrGetContext.onToolCall;
+      this.snapshotState = optionsOrGetContext.snapshotState;
       this.onOpenWorkspace = optionsOrGetContext.onOpenWorkspace;
       this.onClose = optionsOrGetContext.onClose;
       this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
@@ -3293,6 +3313,30 @@ export class AskChatDrawer {
       tools.appendChild(reaskBtn);
     }
 
+    const undo = reply.undo;
+    if (undo) {
+      this.undoBtnEl?.remove();
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'ask-meta-btn';
+      undoBtn.setAttribute('data-ask-undo', '');
+      undoBtn.setAttribute('aria-label', 'Undo assistant changes');
+      undoBtn.dataset.tooltip = 'Restore the object, sightline, instrument and view from before this answer';
+      const undoLabel = document.createElement('span');
+      undoLabel.textContent = 'Undo';
+      undoBtn.append(createSvgIcon('undo', 12), undoLabel);
+      undoBtn.addEventListener('click', () => {
+        if (this.undoBtnEl !== undoBtn) return;
+        undo.restore();
+        uisfx.play('click');
+        undoBtn.disabled = true;
+        undoLabel.textContent = 'Undone';
+        this.undoBtnEl = null;
+      });
+      tools.appendChild(undoBtn);
+      this.undoBtnEl = undoBtn;
+    }
+
     metaRow.append(draftTag, tools);
     bubble.appendChild(metaRow);
 
@@ -3303,6 +3347,7 @@ export class AskChatDrawer {
   private clearConversation(): void {
     this.history = [];
     this.remoteHistory = [];
+    this.undoBtnEl = null;
     this.logEl.replaceChildren(this.emptyEl);
     this.refreshContextBanner();
     this.inputEl.focus();
@@ -3423,6 +3468,7 @@ export class AskChatDrawer {
     question: string,
     ctx: AskStudioContext,
     turnSignal: AbortSignal,
+    turn: AskTurnRecord = { tools: [], snapshot: null },
   ): Promise<RemoteQueryOutcome> {
     if (turnSignal.aborted) {
       return { kind: 'aborted' };
@@ -3436,7 +3482,7 @@ export class AskChatDrawer {
       ...trimRemoteHistory(this.remoteHistory, 12),
       { role: 'user', content: `${prefix}\n${question}` },
     ];
-    const executedTools: string[] = [];
+    const executedTools = turn.tools;
     let droppedHistory = false;
 
     try {
@@ -3557,6 +3603,7 @@ export class AskChatDrawer {
           const toolResults: RemoteContentBlock[] = [];
           for (const tu of toolUseBlocks) {
             if (turnSignal.aborted) return { kind: 'aborted' };
+            turn.snapshot ??= this.snapshotState?.() ?? null;
             executedTools.push(describeToolAction(tu.name, tu.input));
             let resultObj: Record<string, unknown>;
             let isError = false;
@@ -3740,6 +3787,9 @@ export class AskChatDrawer {
     }
 
     this.appendUserMessage(clean);
+    this.undoBtnEl?.remove();
+    this.undoBtnEl = null;
+    const turn: AskTurnRecord = { tools: [], snapshot: null };
     const turnController = new AbortController();
     this.activeTurnController = turnController;
     this.setBusy(true);
@@ -3752,7 +3802,7 @@ export class AskChatDrawer {
         if (turnController.signal.aborted) {
           aborted = true;
         } else if (this.remoteAvailable) {
-          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal);
+          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal, turn);
           if (outcome.kind === 'aborted' || turnController.signal.aborted) {
             aborted = true;
           } else if (outcome.kind === 'ok') {
@@ -3801,8 +3851,17 @@ export class AskChatDrawer {
       }
     }
 
+    const undo = turn.snapshot?.changed() ? turn.snapshot : undefined;
     if (aborted || turnController.signal.aborted || !reply) {
+      // Tools may already have changed the app before the stop; say so instead of leaving no trace.
+      if (turn.tools.length > 0) {
+        this.appendBotMessage({ notice: `Stopped. Already applied: ${turn.tools.join(', ')}.`, paragraphs: [], undo });
+      }
       return;
+    }
+    if (turn.tools.length > 0) {
+      reply.toolBadges ??= turn.tools;
+      reply.undo = undo;
     }
 
     this.history.push(
