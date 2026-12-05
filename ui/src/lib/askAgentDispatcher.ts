@@ -638,7 +638,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     if (name === 'select_sightline') {
       const sid = typeof input.id === 'string' ? input.id.trim() : '';
       if (!sid) return { ok: false, error: 'Missing sightline id' };
-      if (!host.spectra.getActiveAnalysisCatalogEntries().some((e) => e.id === sid)) {
+      if (!host.spectra.hasHostedSightline(sid)) {
         return { ok: false, error: `Sightline '${sid}' is not in the open object's sightline catalog` };
       }
       host.spectra.selectHostedSightline({ sid }, { dispatchEvent: true });
@@ -657,7 +657,9 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const take = (v: unknown, path: string): number | undefined => {
         if (Array.isArray(v) && v.length > 1) ignored.push(`${path}[1]`);
         const first: unknown = Array.isArray(v) ? v[0] : v;
-        return typeof first === 'number' && Number.isFinite(first) ? first : undefined;
+        if (typeof first === 'number' && Number.isFinite(first)) return first;
+        if (v !== undefined) ignored.push(path);
+        return undefined;
       };
       const setBounded = (field: BoundedField, v: number | undefined): void => {
         if (v === undefined) return;

@@ -32,6 +32,7 @@ function makeHost(entries: HostedSightlineEntry[] = ENTRIES) {
     spectra: {
       el: {},
       getActiveAnalysisCatalogEntries: () => entries,
+      hasHostedSightline: (sid: string) => entries.some((e) => e.id === sid),
       selectHostedSightline: ({ sid }: { sid?: string }) => {
         calls.selectHosted.push(sid ?? '');
         if (sid && entries.some((e) => e.id === sid)) store.selectSightline(sid);
@@ -134,6 +135,7 @@ describe('set_instrument', () => {
     const res = await handleAskToolCall('set_instrument', { snr: [Infinity], fit: true });
     assert.equal(res.ok, true);
     assert.equal(store.get().spectraControls.snr, 20);
+    assert.deepEqual(res.ignored, ['snr']);
   });
 
   it('reports layout, ions, vc and second cases as not applied', async () => {
