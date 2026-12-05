@@ -69,13 +69,18 @@ export interface MsaexpTrace2D {
   wave_um: number[];
   image_snr: number[];
   extraction_profile: number[];
+  /** True when the image is an illustration built from a 1D input spectrum, not 2D data. */
+  synthetic_from_1d?: boolean;
 }
 
 export interface MsaexpBalmerSummary {
   available: boolean;
   ha_hb_ratio: number | null;
+  ha_hb_ratio_err?: number | null;
   ebv_mag: number | null;
+  ebv_err_mag?: number | null;
   av_mag: number | null;
+  av_err_mag?: number | null;
   note: string;
 }
 
@@ -111,6 +116,47 @@ export interface MsaexpToolkitResponse {
   trace_2d: MsaexpTrace2D;
   run_msaexp_py: string;
   bibtex: string;
+  z_quality?: MsaexpZQuality;
+  z_quality_note?: string;
+  z_alt?: number | null;
+  dchi2_alt?: number | null;
+  z_grid_points?: number;
+  warnings?: string[];
+}
+
+export type MsaexpZQuality = 'ok' | 'ambiguous' | 'single_line' | 'no_detection';
+
+/** One-line fit summary; never reports a converged redshift for a no-detection or degenerate fit. */
+export function msaexpStatusMessage(res: MsaexpToolkitResponse): string {
+  const z = `z = ${res.z_spec.toFixed(4)} ± ${res.z_err.toFixed(4)}`;
+  let head: string;
+  switch (res.z_quality) {
+    case 'no_detection':
+      head = `No emission line detected (${res.grating_label}): redshift not constrained`;
+      break;
+    case 'single_line':
+      head = `Single line (${res.grating_label}): ${z} depends on the line identification`;
+      break;
+    case 'ambiguous':
+      head =
+        `Ambiguous (${res.grating_label}): ${z}` +
+        (res.z_alt != null && res.dchi2_alt != null
+          ? `, second solution z = ${res.z_alt.toFixed(4)} at Δχ² = ${res.dchi2_alt.toFixed(1)}`
+          : '');
+      break;
+    default:
+      head = `${res.grating_label}: ${z}`;
+  }
+  const warnings = res.warnings ?? [];
+  return warnings.length ? `${head}. ${warnings.join(' ')}` : head;
+}
+
+/** E(B-V) KPI text with its propagated 1-sigma error when available. */
+export function msaexpEbvText(b: MsaexpBalmerSummary): string {
+  if (!b.available || b.ebv_mag === null) return 'N/A';
+  return b.ebv_err_mag != null
+    ? `${b.ebv_mag.toFixed(2)} ± ${b.ebv_err_mag.toFixed(2)} mag`
+    : `${b.ebv_mag.toFixed(3)} mag`;
 }
 
 export interface MsaexpPresetSpec {
@@ -997,9 +1043,7 @@ export class MsaexpToolkitModal {
       if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
       this.lastResult = data;
       this.renderResults(data);
-      this.setStatusMessage(
-        `Converged: ${data.grating_label}, z_spec = ${data.z_spec.toFixed(4)} +/- ${data.z_err.toFixed(4)}`,
-      );
+      this.setStatusMessage(msaexpStatusMessage(data));
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
       this.setStatusMessage(`Network error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1016,15 +1060,13 @@ export class MsaexpToolkitModal {
       const node = this.el?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
       if (node) node.textContent = val;
     };
-    setKpi('z_spec', `${res.z_spec.toFixed(4)} +/- ${res.z_err.toFixed(4)}`);
+    setKpi(
+      'z_spec',
+      res.z_quality === 'no_detection' ? 'none' : `${res.z_spec.toFixed(4)} ± ${res.z_err.toFixed(4)}`,
+    );
     setKpi('chi2', `${res.reduced_chi2.toFixed(2)} (${res.dof})`);
     setKpi('lines', String(res.n_lines_detected));
-    setKpi(
-      'ebv',
-      res.balmer.available && res.balmer.ebv_mag !== null
-        ? `${res.balmer.ebv_mag.toFixed(3)} mag`
-        : 'N/A',
-    );
+    setKpi('ebv', msaexpEbvText(res.balmer));
     setKpi('lsf_r', `R = ${Math.round(res.median_lsf_r)}`);
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="lines-tbody"]');
@@ -1091,7 +1133,10 @@ export class MsaexpToolkitModal {
     const xOf = (wave: number) => padL + ((wave - wMin) / Math.max(1e-6, wMax - wMin)) * plotW;
 
     // 1. 2D Rectified MSA Trace Strip
-    const { n_spatial, n_wave, image_snr } = res.trace_2d;
+    // A 2D image fabricated from 1D input is not drawn.
+    const { n_spatial, n_wave, image_snr } = res.trace_2d.synthetic_from_1d
+      ? { n_spatial: 0, n_wave: 0, image_snr: [] as number[] }
+      : res.trace_2d;
     if (n_spatial > 0 && n_wave > 0 && image_snr.length === n_spatial * n_wave) {
       const cellW = plotW / n_wave;
       const cellH = traceH / n_spatial;
