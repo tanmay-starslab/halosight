@@ -432,7 +432,6 @@ def _load_delimited_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
     if len(lines) < 2:
         raise ValueError("Table must contain a header row and at least one data row")
 
-    sample = "\n".join(lines[:5])
     delimiter = "\t" if "\t" in lines[0] else ("," if "," in lines[0] else None)
     if delimiter is None:
         # Whitespace-delimited table
@@ -1256,8 +1255,6 @@ def run_msaexp_upstream(
     wave = np.asarray(data["wave"], dtype=float)
     model = np.asarray(data["model"], dtype=float)
     mline = np.asarray(data["mline"], dtype=float)
-    flux = np.asarray(data["flux"], dtype=float)
-    err = np.asarray(data["err"], dtype=float) * np.asarray(data.get("escale", np.ones_like(wave)), dtype=float)
     ok = np.isfinite(wave) & np.isfinite(model)
     sed_curve = [
         {

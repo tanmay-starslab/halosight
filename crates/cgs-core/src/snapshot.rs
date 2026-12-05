@@ -120,11 +120,15 @@ impl SimFormat {
     /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) evolve dense gas directly on a
     /// mesh without the SPH/AREPO sub-grid eEOS, so clamping dense cells would falsely
     /// cool physically hot, feedback-heated gas.
+    ///
+    /// GIZMO/FIRE-2 has no effective equation of state either: gas cools explicitly to ~10 K and
+    /// stars form only in self-gravitating, self-shielding gas above n_H = 1000 cm^-3
+    /// (Hopkins et al. 2018, MNRAS 480, 800), so its cell temperatures are kept as is.
+    /// SIMBA stays on the list pending the owner decision in #1485.
     pub const fn uses_eeos(self) -> bool {
         match self {
             Self::ArepoTng
             | Self::Gadget4
-            | Self::GizmoFire
             | Self::Simba
             | Self::Eagle
             | Self::CgsBinary
@@ -132,6 +136,7 @@ impl SimFormat {
             | Self::Synthetic => true,
             // yt-read data carries no SFR, and the code may not use an eEOS: never clamp.
             Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric => false,
+            Self::GizmoFire => false,
         }
     }
 
@@ -2636,7 +2641,6 @@ mod tests {
         for fmt in [
             SimFormat::ArepoTng,
             SimFormat::Gadget4,
-            SimFormat::GizmoFire,
             SimFormat::Simba,
             SimFormat::Eagle,
             SimFormat::CgsBinary,
@@ -2645,7 +2649,13 @@ mod tests {
         ] {
             assert!(fmt.uses_eeos(), "{fmt:?} should allow eEOS");
         }
-        for fmt in [SimFormat::Ramses, SimFormat::Enzo, SimFormat::AthenaPP, SimFormat::YtGeneric] {
+        for fmt in [
+            SimFormat::Ramses,
+            SimFormat::Enzo,
+            SimFormat::AthenaPP,
+            SimFormat::YtGeneric,
+            SimFormat::GizmoFire,
+        ] {
             assert!(!fmt.uses_eeos(), "{fmt:?} must skip eEOS");
         }
 
@@ -2662,7 +2672,7 @@ mod tests {
             (SimFormat::Enzo, false),
             (SimFormat::AthenaPP, false),
             (SimFormat::ArepoTng, true),
-            (SimFormat::GizmoFire, true),
+            (SimFormat::GizmoFire, false),
             (SimFormat::Eagle, true),
         ] {
             let mut snap = GasSnapshot::generate_synthetic_cgm(4, 17);

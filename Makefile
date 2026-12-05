@@ -20,7 +20,7 @@ help:
 	@echo "  make dev      Build UI if needed and start cgs-server on http://127.0.0.1:$(PORT)"
 	@echo "  make check    CI parity: workspace + src-tauri clippy/test, ui build+test, invariants, pytest, 3DGS gate"
 	@echo "  make test     Run Rust workspace tests and clippy lints"
-	@echo "  make qa       Run 68-step Playwright visual regression, a11y & SSD cache suite"
+	@echo "  make qa       Run 69-step Playwright visual regression, a11y & SSD cache suite"
 	@echo "  make bench    Run release-mode cgs-cli physics & voxelization benchmarks"
 	@echo "  make desktop  Build native Tauri 2.0 desktop installer bundle"
 	@echo "  make icons    Regenerate native OS app icons (PNG, ICO, ICNS) from HaloSight artwork"
