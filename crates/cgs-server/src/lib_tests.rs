@@ -4741,6 +4741,13 @@ use std::io::Read;
         let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
         assert!(absorbers.iter().all(|a| a["log_n"].as_f64().unwrap() >= 13.5));
 
+        let resp = app.clone().oneshot(post(serde_json::json!({ "include_absorbers": true }))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let default_absorbers = json(resp.into_body().collect().await.unwrap().to_bytes())["absorbers"]
+            .as_array()
+            .expect("absorbers array when requested")
+            .clone();
+
         // Per-ion map: O VI gets its own limit, every other ion keeps its default.
         let resp = app
             .clone()
@@ -4756,6 +4763,16 @@ use std::io::Read;
             let min = if ion == cgs_core::IonId::OVI { 14.0 } else { cgs_core::default_log_n_min(ion) };
             assert!(a["log_n"].as_f64().unwrap() >= min, "{ion:?} below its limit");
         }
+        // The map must act: O VI absorbers between 12.8 and 14 go, every other ion is unchanged.
+        let is_ovi = |a: &&serde_json::Value| a["ion"].as_str().and_then(cgs_core::IonId::from_name) == Some(cgs_core::IonId::OVI);
+        let weak_ovi = default_absorbers.iter().filter(is_ovi).filter(|a| a["log_n"].as_f64().unwrap() < 14.0).count();
+        assert!(weak_ovi > 0, "fixture needs an O VI absorber below 14 for this check");
+        assert_eq!(
+            absorbers.iter().filter(is_ovi).count() + weak_ovi,
+            default_absorbers.iter().filter(is_ovi).count()
+        );
+        let others = |v: &[serde_json::Value]| v.iter().filter(|a| !is_ovi(a)).cloned().collect::<Vec<_>>();
+        assert_eq!(others(absorbers), others(&default_absorbers));
 
         // An unknown ion name in the map is a 400, not a silently unused entry.
         let resp = app
