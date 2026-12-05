@@ -6493,6 +6493,47 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_bagpipes_run_seeds_from_preset_and_rejects_out_of_range() {
+        let post = |body: serde_json::Value| {
+            let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes-preset"));
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/toolkits/bagpipes/run")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            }
+        };
+
+        // preset_id alone runs that preset, not quiescent_z1 defaults.
+        let (status, json) = post(serde_json::json!({ "preset_id": "jwst_highz_z6" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["request"]["redshift"].as_f64(), Some(6.2));
+        assert_eq!(json["request"]["log10_mass_formed"].as_f64(), Some(9.25));
+        assert_eq!(json["request"]["sfh_kind"], "delayed_tau");
+        assert_eq!(json["engine_used"], "builtin_rust");
+
+        // Supplied keys override the preset.
+        let (_, json) = post(serde_json::json!({ "preset_id": "jwst_highz_z6", "av_mag": 0.5 })).await;
+        assert_eq!(json["request"]["av_mag"].as_f64(), Some(0.5));
+        assert_eq!(json["request"]["redshift"].as_f64(), Some(6.2));
+
+        // Out-of-range values are rejected with the allowed range instead of silently clamped.
+        let (status, json) = post(serde_json::json!({ "redshift": 15.0 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "redshift must be in [0.01, 12], got 15");
+    }
+
+    #[tokio::test]
     async fn test_bagpipes_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes");
         let app = build_router(state);

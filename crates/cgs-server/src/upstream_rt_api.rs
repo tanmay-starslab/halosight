@@ -415,12 +415,7 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_rt_worker.py"),
-        PathBuf::from("../scripts/upstream_rt_worker.py"),
-        PathBuf::from("../../scripts/upstream_rt_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_rt_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_rt_worker.py");
     for c in candidates {
         if c.is_file() {
             return Ok(c);

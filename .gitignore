@@ -30,3 +30,7 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# Pinned uv archive fetched by scripts/fetch_uv.sh for desktop releases
+toolkits/envs/uv-*.tar.gz
+toolkits/envs/uv-*.zip

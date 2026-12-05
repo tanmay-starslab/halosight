@@ -546,6 +546,136 @@ fn ids_and_paths_from_requests_are_validated() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pinned uv bootstrap
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn uv_pins_cover_every_desktop_target_with_a_sha256() {
+    let assets = [
+        "uv-x86_64-unknown-linux-musl.tar.gz",
+        "uv-aarch64-unknown-linux-musl.tar.gz",
+        "uv-x86_64-apple-darwin.tar.gz",
+        "uv-aarch64-apple-darwin.tar.gz",
+        "uv-x86_64-pc-windows-msvc.zip",
+        "uv-aarch64-pc-windows-msvc.zip",
+    ];
+    for a in assets {
+        let pin = uv_pin_for(UV_PINS, a).unwrap_or_else(|| panic!("{a} is not pinned"));
+        assert_eq!(pin.sha256.len(), 64);
+        assert!(
+            pin.version.split('.').all(|n| n.parse::<u32>().is_ok()),
+            "{pin:?}"
+        );
+        assert_eq!(
+            pin.url,
+            format!(
+                "https://github.com/astral-sh/uv/releases/download/{}/{a}",
+                pin.version
+            )
+        );
+    }
+    if let Some(a) = host_uv_asset() {
+        assert!(assets.contains(&a));
+        assert_eq!(
+            EnvsManager::new(None, vec![]).uv_pin,
+            uv_pin_for(UV_PINS, a)
+        );
+    }
+    assert_eq!(uv_pin_for(UV_PINS, "uv-sparc.tar.gz"), None);
+    assert_eq!(uv_pin_for("1.0\nnot-hex  uv-x.zip\n", "uv-x.zip"), None);
+}
+
+fn test_pin(bytes: &[u8], asset: &str, url: String) -> UvPin {
+    UvPin {
+        version: "9.9.9".into(),
+        asset: asset.into(),
+        sha256: cgs_core::derived_cache::sha256_hex(bytes),
+        url,
+    }
+}
+
+#[test]
+fn uv_zip_member_is_found_by_file_name_only() {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = zip::write::SimpleFileOptions::default();
+    w.start_file("uvx.exe", opt).unwrap();
+    w.write_all(b"not me").unwrap();
+    w.start_file("uv.exe", opt).unwrap();
+    w.write_all(b"MZ fake uv").unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    assert_eq!(
+        archive_member(&zip, "uv-x.zip", "uv.exe").unwrap(),
+        b"MZ fake uv"
+    );
+    assert!(archive_member(&zip, "uv-x.zip", "uvw.exe").is_err());
+}
+
+/// `uv-test/uv` (the script given) plus a decoy `uvx`, packed by the system tar.
+#[cfg(unix)]
+fn fake_uv_tarball(dir: &Path, script: &[u8]) -> Vec<u8> {
+    let src = dir.join("pack").join("uv-test");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("uv"), script).unwrap();
+    std::fs::write(src.join("uvx"), b"decoy").unwrap();
+    let out = dir.join("uv-test.tar.gz");
+    let st = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&out)
+        .arg("-C")
+        .arg(dir.join("pack"))
+        .arg("uv-test")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::read(out).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_archive_is_sha256_checked_before_anything_is_unpacked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_temp::unique_test_dir("envs-uv-archive");
+    let tgz = fake_uv_tarball(&dir, b"#!/bin/sh\necho uv 9.9.9\n");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let pin = test_pin(&tgz, "uv-test.tar.gz", String::new());
+
+    let mut bad = tgz.clone();
+    let n = bad.len() - 1;
+    bad[n] ^= 1;
+    let err = install_uv_archive(&bad, &pin, &tools, "op1").unwrap_err();
+    assert!(err.contains("sha256"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(&tools).unwrap().count(),
+        0,
+        "a mismatch leaves nothing"
+    );
+
+    let exe = install_uv_archive(&tgz, &pin, &tools, "op1").unwrap();
+    assert_eq!(exe, tools.join("9.9.9").join("uv"));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho uv 9.9.9\n");
+    assert_eq!(
+        std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let names: Vec<_> = std::fs::read_dir(&tools)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["9.9.9"], "no staging dir left behind");
+    assert_eq!(
+        std::fs::read_dir(tools.join("9.9.9")).unwrap().count(),
+        1,
+        "only uv"
+    );
+    // A second op (or a racing one) keeps the installed copy.
+    assert_eq!(install_uv_archive(&tgz, &pin, &tools, "op2").unwrap(), exe);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Manager behaviour with a fake uv (unix shell scripts)
 // ---------------------------------------------------------------------------------------------
 
@@ -1011,6 +1141,114 @@ async fn routes_are_gated_and_events_replay_the_op_log() {
     assert_eq!(body, body2);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_uv_is_fetched_from_the_bundle_or_the_release_then_installs() {
+    let (dir, fake) = fake_uv::setup("envs-uv-bootstrap");
+    let tgz = fake_uv_tarball(&dir, &std::fs::read(&fake).unwrap());
+
+    // 1. The archive shipped with the app (toolkits/envs) is used without any download.
+    let bundle = dir.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("uv-test.tar.gz"), &tgz).unwrap();
+    let pin = test_pin(
+        &tgz,
+        "uv-test.tar.gz",
+        "http://127.0.0.1:9/unreachable".into(),
+    );
+    let m = Arc::new(
+        EnvsManager::new(Some(dir.join("root")), vec![mini()])
+            .with_uv_bootstrap_only(Some(pin.clone()), Some(bundle))
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    assert_eq!(m.find_uv(), None);
+    assert_eq!(
+        m.status(false)["uv_bootstrap"],
+        "9.9.9",
+        "the UI enables Install"
+    );
+    let op = m.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m, &op).await;
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(m.status(false)["uv_bootstrap"].is_null());
+    assert!(
+        log.contains(r#"{"of":5,"phase":"uv","step":1,"t":"phase"}"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"{"of":5,"phase":"selftest","step":5,"t":"phase"}"#),
+        "{log}"
+    );
+    assert!(log.contains("Using the bundled uv 9.9.9"), "{log}");
+    let managed = dir
+        .join("root")
+        .join("tools")
+        .join("uv")
+        .join("9.9.9")
+        .join("uv");
+    assert_eq!(m.find_uv(), Some(managed.clone()));
+    assert_eq!(fake_uv::state(&m), "ready");
+
+    // 2. No bundle: downloaded from the pinned URL; a wrong hash installs nothing.
+    let served = tgz.clone();
+    let app = axum::Router::new().route(
+        "/uv-test.tar.gz",
+        axum::routing::get(move || {
+            let b = served.clone();
+            async move { b }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}/uv-test.tar.gz");
+    let mut wrong = test_pin(&tgz, "uv-test.tar.gz", url.clone());
+    wrong.sha256 = "0".repeat(64);
+    let m2 = Arc::new(
+        EnvsManager::new(Some(dir.join("root2")), vec![mini()])
+            .with_uv_bootstrap_only(Some(wrong), None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    let op = m2.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m2, &op).await;
+    assert!(done["error"].as_str().unwrap().contains("sha256"), "{done}");
+    assert_eq!(m2.find_uv(), None);
+    assert_eq!(
+        std::fs::read_dir(dir.join("root2").join("tools").join("uv"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fake_uv::state(&m2), "absent");
+
+    let m3 = Arc::new(
+        EnvsManager::new(Some(dir.join("root2")), vec![mini()])
+            .with_uv_bootstrap_only(Some(test_pin(&tgz, "uv-test.tar.gz", url)), None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    let op = m3.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m3, &op).await;
+    let log = std::fs::read_to_string(m3.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(log.contains("downloading uv 9.9.9"), "{log}");
+    assert_eq!(fake_uv::state(&m3), "ready");
+
+    // 3. No pin for this host and no uv: refused up front, as before.
+    let m4 = Arc::new(
+        EnvsManager::new(Some(dir.join("root3")), vec![mini()])
+            .with_uv_bootstrap_only(None, None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    assert!(m4.status(false)["uv_bootstrap"].is_null());
+    assert_eq!(
+        m4.start("mini", "install").await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Real uv + PyPI (opt-in: CGS_ENVS_NETWORK_TEST=1; skipped without uv)
 // ---------------------------------------------------------------------------------------------
@@ -1127,4 +1365,90 @@ async fn fake_uv_free_wait(m: &EnvsManager, op: &str) -> Value {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("op {op} never finished");
+}
+
+/// Every pinned archive downloads, matches its sha256 and unpacks; then a fresh root with no uv
+/// anywhere bootstraps the host's pinned uv inside an install and builds a real env with it.
+#[tokio::test]
+async fn real_pinned_uv_archives_verify_and_bootstrap_an_install() {
+    if std::env::var("CGS_ENVS_NETWORK_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set CGS_ENVS_NETWORK_TEST=1 to run the real uv bootstrap test");
+        return;
+    }
+    let dir = crate::test_temp::unique_test_dir("envs-real-pins");
+    let assets: Vec<&str> = UV_PINS
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once("  ").map(|(_, a)| a.trim()))
+        .collect();
+    assert_eq!(assets.len(), 6);
+    for a in &assets {
+        let pin = uv_pin_for(UV_PINS, a).unwrap();
+        let bytes = download_capped(&pin.url).await.unwrap();
+        let name = if a.ends_with(".zip") { "uv.exe" } else { "uv" };
+        let exe = archive_member(&bytes, a, name).unwrap();
+        assert!(exe.len() > 1 << 20, "{a}: {} bytes", exe.len());
+        assert_eq!(
+            cgs_core::derived_cache::sha256_hex(&bytes),
+            pin.sha256,
+            "{a}"
+        );
+    }
+
+    let Some(host) = host_uv_asset() else { return };
+    let pin = uv_pin_for(UV_PINS, host).unwrap();
+    let pyproject = "[project]\nname = \"halosight-env-tiny\"\nversion = \"0\"\ndescription = \"Bootstrap test group\"\nrequires-python = \"==3.12.*\"\ndependencies = [\n    \"colossus==1.4.0\",\n]\n\n[tool.halosight]\nselftest-imports = [\"colossus\"]\n";
+    // Lock with a separately fetched copy, so the manager's root starts with no uv at all.
+    let lockgen = dir.join("lockgen");
+    std::fs::create_dir_all(&lockgen).unwrap();
+    let bytes = download_capped(&pin.url).await.unwrap();
+    let uv = install_uv_archive(&bytes, &pin, &lockgen, "lock").unwrap();
+    std::fs::write(lockgen.join("pyproject.toml"), pyproject).unwrap();
+    let out = std::process::Command::new(&uv)
+        .args(["lock", "--python", "3.12", "--no-progress"])
+        .current_dir(&lockgen)
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_CACHE_DIR", dir.join("lockcache"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = std::fs::read_to_string(lockgen.join("uv.lock")).unwrap();
+
+    let m = Arc::new(
+        EnvsManager::new(
+            Some(dir.join("root")),
+            vec![GroupSpec::new("tiny", pyproject, &lock)],
+        )
+        .with_uv_bootstrap_only(Some(pin.clone()), None),
+    );
+    assert_eq!(m.find_uv(), None);
+    let op = m
+        .start("tiny", "install")
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let done = fake_uv_free_wait(&m, &op).await;
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(log.contains("sha256 ok"), "{log}");
+    let managed = m.find_uv().unwrap();
+    assert!(managed.starts_with(
+        m.root()
+            .unwrap()
+            .join("tools")
+            .join("uv")
+            .join(&pin.version)
+    ));
+    let ver = std::process::Command::new(&managed)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ver.stdout).contains(&pin.version));
+    let g = m.status(false)["groups"][0].clone();
+    assert_eq!(g["state"], "ready");
+    assert_eq!(g["selftest"]["imports"]["colossus"], "ok");
+    let _ = std::fs::remove_dir_all(&dir);
 }
