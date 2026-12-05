@@ -77,6 +77,7 @@ SLAB_ROWS = 524_288
 SIMBA_GAS_FIELDS = frozenset({"GrackleHI", "Dust_Masses", "NWindLaunches", "FractionH2", "DelayTime"})
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
 ENZO_GRID_RE = re.compile(r"^Grid\d+$")
+FIRE_NAME_RE = re.compile(r"\bfire\b")
 
 
 def _open_h5(path: str):
@@ -290,13 +291,16 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     readme = _attr_str(header.get("ReadMe", "")).lower()
     run_label = _attr_str(header.get("RunLabel", "")).lower()
     base_lower = os.path.basename(path).lower()
+    # Slimmed cutouts rename every code's fields to the TNG schema (GFM_*), so the run name they
+    # keep in CutoutInfo.Selection["source"] is the only record of the code that made them.
+    source = _cutout_source(f)
 
     # SIMBA / MUFASA: two or more of the SIMBA-specific gas fields (same rule as Rust
     # SimCodeKind::detect_from_hdf5_schema, pinned by scripts/tests/simba_detection_cases.json),
     # or the run name in the header. AGS-Softening alone is generic GIZMO, not SIMBA.
     if (
         len(SIMBA_GAS_FIELDS & pt0_keys) >= 2
-        or any(tok in sim_name or tok in readme for tok in ("simba", "mufasa"))
+        or any(tok in sim_name or tok in readme or tok in source for tok in ("simba", "mufasa"))
     ):
         return "SIMBA", 3
 
@@ -320,6 +324,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     if (
         "feedback in realistic environments" in readme
         or "fire" in readme
+        or FIRE_NAME_RE.search(sim_name)
+        or FIRE_NAME_RE.search(source)
         or "Compactify_Version" in h_keys
         or ("SmoothingLength" in pt0_keys and "Metallicity" in pt0_keys and "GFM_Metallicity" not in pt0_keys)
     ):
@@ -350,6 +356,15 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         return "Gadget-4", 1
 
     return "Generic", 1
+
+
+def _cutout_source(f) -> str:
+    """Lower-case CutoutInfo.Selection["source"] ("fire-2 m12i_res7100 snapshot 600"), or ""."""
+    try:
+        sel = json.loads(_attr_str(f["CutoutInfo"].attrs["Selection"]))
+        return str(sel.get("source", "")).lower() if isinstance(sel, dict) else ""
+    except Exception:
+        return ""
 
 
 ATHENA_ROOT_ATTRS = frozenset({"RootGridX1", "RootGridSize", "MeshBlockSize", "DatasetNames", "VariableNames"})
@@ -1040,6 +1055,36 @@ def _bbox_mask(coords, bbox, periodic_box: float):
     return np.all(np.abs(d) <= 0.5 * (hi - lo), axis=1)
 
 
+def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
+    """Shrinking-sphere centre (Power et al. 2003, MNRAS 338, 14, Sec. 2.3): weighted mean of the
+    points inside a sphere that shrinks by 2.5% per step, until fewer than min(1000, 1% of the
+    input) points remain (at least 8). Distances are minimum-image around `start`, so a
+    clump that straddles a periodic edge is not split, and the result is wrapped into the box."""
+    import numpy as np
+
+    start = np.asarray(start, dtype=np.float64)
+    d = _periodic_diff(np.asarray(coords, dtype=np.float64), start, periodic_box)
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+    n = d.shape[0]
+    if n == 0 or not np.any(w > 0.0):
+        return start
+    stop_n = max(8, min(1000, n // 100))
+    c = np.zeros(3, dtype=np.float64)
+    r = float(np.sqrt(np.max(np.sum(d * d, axis=1)))) * 1.0001
+    r_min = 1e-9 * max(r, 1e-30)
+    while r > r_min:
+        inside = np.sum((d - c) ** 2, axis=1) <= r * r
+        wi = w[inside]
+        if wi.size < stop_n or not np.any(wi > 0.0):
+            break
+        c = np.sum(d[inside] * wi[:, None], axis=0) / float(np.sum(wi))
+        r *= 0.975
+    out = start + c
+    if periodic_box > 0.0:
+        out = np.remainder(out, periodic_box)
+    return out
+
+
 def _estimate_dense_center(
     shards: list[str],
     active_shard_indices: list[int],
@@ -1048,81 +1093,58 @@ def _estimate_dense_center(
     mass_scale_msun: float,
     rho_to_cgs: float,
     m0_default: float,
+    periodic_box: float = 0.0,
 ):
-    """Fast bounded-RAM scout pass (< 50 ms typical) to locate the densest halo center."""
+    """Halo centre for a radius crop with no centre given: stream every active cell in bounded
+    chunks, keep the densest 0.5% (at most 1,000,000), then run a periodic shrinking sphere on them,
+    mass-weighted, from the global density peak. Reads Density for every cell, and Coordinates and
+    Masses only for chunks that hold a candidate."""
     import numpy as np
 
     total_active = sum(shard_counts[i] for i in active_shard_indices)
-    sample_coords = []
-    sample_weights = []
-
-    if total_active <= 524_288:
-        # Small cutout: exact dense center from all active cells in one pass
-        for idx in active_shard_indices:
-            n_sh = shard_counts[idx]
-            if n_sh <= 0:
-                continue
-            with _open_h5(shards[idx]) as sf:
-                pt0 = sf["PartType0"]
-                c = np.asarray(pt0["Coordinates"][:], dtype=np.float64) * coord_scale
-                rho_key = _first_present(pt0, ("Density", "Densities"))
-                mass_key = _first_present(pt0, ("Masses", "Mass"))
-                rho = (
-                    np.asarray(pt0[rho_key][:], dtype=np.float64) * rho_to_cgs
-                    if rho_key is not None
-                    else np.ones(c.shape[0], dtype=np.float64)
-                )
-                mass = (
-                    np.asarray(pt0[mass_key][:], dtype=np.float64) * mass_scale_msun
-                    if mass_key is not None
-                    else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
-                )
-                sample_coords.append(c)
-                sample_weights.append(np.maximum(mass * rho, 0.0))
-    else:
-        # Large multi-million snapshot: sample compact contiguous mini-blocks (gzip-chunk-friendly)
-        pick_shards = active_shard_indices[: min(4, len(active_shard_indices))]
-        block_len = 8_192
-        n_blocks = 4
-        for idx in pick_shards:
-            n_sh = shard_counts[idx]
-            if n_sh <= 0:
-                continue
-            with _open_h5(shards[idx]) as sf:
-                pt0 = sf["PartType0"]
-                rho_key = _first_present(pt0, ("Density", "Densities"))
-                mass_key = _first_present(pt0, ("Masses", "Mass"))
-                max_start = max(0, n_sh - block_len)
-                for bi in range(n_blocks):
-                    s0 = int(round(bi * max_start / max(1, n_blocks - 1)))
-                    s1 = min(n_sh, s0 + block_len)
-                    c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64) * coord_scale
-                    rho = (
-                        np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
-                        if rho_key is not None
-                        else np.ones(c.shape[0], dtype=np.float64)
-                    )
-                    mass = (
-                        np.asarray(pt0[mass_key][s0:s1], dtype=np.float64) * mass_scale_msun
-                        if mass_key is not None
-                        else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
-                    )
-                    sample_coords.append(c)
-                    sample_weights.append(np.maximum(mass * rho, 0.0))
-
-    if not sample_coords:
+    if total_active <= 0:
         return np.zeros(3, dtype=np.float64)
-    all_c = np.concatenate(sample_coords, axis=0)
-    all_w = np.concatenate(sample_weights, axis=0)
-    n = all_c.shape[0]
-    if n >= 32:
-        k_top = max(16, int(0.005 * n))
-        top_idx = np.argpartition(all_w, -k_top)[-k_top:]
-        w_top = all_w[top_idx]
-        w_sum = float(np.sum(w_top))
-        if w_sum > 0.0:
-            return np.sum(all_c[top_idx] * w_top[:, None], axis=0) / w_sum
-    return np.median(all_c, axis=0)
+    k_top = int(min(1_000_000, max(16, int(0.005 * total_active))))
+    chunk_rows = 1 << 21
+    cand_rho = np.empty(0, dtype=np.float64)
+    cand_c = np.empty((0, 3), dtype=np.float64)
+    cand_m = np.empty(0, dtype=np.float64)
+    thresh = -np.inf
+    for idx in active_shard_indices:
+        n_sh = shard_counts[idx]
+        if n_sh <= 0:
+            continue
+        with _open_h5(shards[idx]) as sf:
+            pt0 = sf["PartType0"]
+            rho_key = _first_present(pt0, ("Density", "Densities"))
+            mass_key = _first_present(pt0, ("Masses", "Mass"))
+            for s0 in range(0, n_sh, chunk_rows):
+                s1 = min(n_sh, s0 + chunk_rows)
+                rho = (
+                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
+                    if rho_key is not None
+                    else np.ones(s1 - s0, dtype=np.float64)
+                )
+                keep = np.isfinite(rho) & (rho >= thresh)
+                if not np.any(keep):
+                    continue
+                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * coord_scale
+                m = (
+                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * mass_scale_msun
+                    if mass_key is not None
+                    else np.full(int(np.count_nonzero(keep)), m0_default * mass_scale_msun)
+                )
+                cand_rho = np.concatenate([cand_rho, rho[keep]])
+                cand_c = np.concatenate([cand_c, c])
+                cand_m = np.concatenate([cand_m, m])
+                if cand_rho.size > k_top:
+                    top = np.argpartition(cand_rho, -k_top)[-k_top:]
+                    cand_rho, cand_c, cand_m = cand_rho[top], cand_c[top], cand_m[top]
+                    thresh = float(np.min(cand_rho))
+    if cand_rho.size == 0:
+        return np.zeros(3, dtype=np.float64)
+    peak = cand_c[int(np.argmax(cand_rho))]
+    return _shrinking_sphere_center(cand_c, cand_m, peak, periodic_box)
 
 
 def _plan_shard_slices(
@@ -1807,6 +1829,7 @@ def load_parttype0_multifile(
                 mass_scale_msun,
                 rho_to_cgs,
                 m0_default,
+                periodic_box,
             )
 
     has_spatial_filter = bbox is not None or radius_sq is not None
@@ -2242,14 +2265,11 @@ def load_parttype0_multifile(
     elif cutout_center is not None:
         center = cutout_center
     elif n >= 100:
+        # Same rule as the radius-crop centre: shrinking sphere on the densest 0.5%, from the peak.
         k_top = max(16, int(0.005 * n))
         top_idx = np.argpartition(nh_cm3, -k_top)[-k_top:]
-        w_top = masses_msun[top_idx] * nh_cm3[top_idx]
-        w_sum = float(np.sum(w_top))
-        if w_sum > 0.0:
-            center = np.sum(coords[top_idx] * w_top[:, None], axis=0) / w_sum
-        else:
-            center = np.median(coords, axis=0)
+        peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
+        center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
     else:
         center = np.median(coords, axis=0)
 

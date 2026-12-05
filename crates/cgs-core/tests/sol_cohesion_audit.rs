@@ -24,21 +24,15 @@ use cgs_core::{
     synthesize_suite_snapshot, AodRequest, AodTransitionInput, CompareScaleMode, CompareView,
     GasSnapshot, IonId, MultiSimCompareRequest, NebularSedRequest, RadialProfileRequest, RaySpec,
     SimTargetSpec, SpatialIndex, SubvolumeFilter, SynthesisConfig, TransitionSpectrumInput,
-    VoigtComponentGuess, VoigtLmRequest,
+    VoigtComponentGuess, VoigtLmRequest, VoigtLmResult,
 };
-use std::path::PathBuf;
+use cgs_core::snapshot::SimFormat;
 use std::time::Instant;
 
-fn sol_data_path(env_key: &str, rel_subpath: &str) -> PathBuf {
-    if let Ok(explicit) = std::env::var(env_key) {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    let base = std::env::var("CGS_SOL_DATA_DIR")
-        .unwrap_or_else(|_| "/data/simulations".to_string());
-    PathBuf::from(base).join(rel_subpath)
-}
+#[path = "common/sol.rs"]
+#[allow(dead_code)]
+mod sol;
+use sol::sol_data_path;
 
 fn assert_radial_profiles_sane(snap: &GasSnapshot, label: &str) {
     let req = RadialProfileRequest {
@@ -164,6 +158,7 @@ fn assert_nebular_sed_energy_balance(snap: &GasSnapshot, label: &str) {
     );
 }
 
+#[allow(clippy::too_many_arguments)] // test helper: one spectrum, its fit setup and its known truth
 fn assert_voigt_and_aod_cohesion(
     line_id: &str,
     vel_kms: &[f64],
@@ -171,8 +166,10 @@ fn assert_voigt_and_aod_cohesion(
     flux_err: &[f64],
     initial_guesses: Vec<VoigtComponentGuess>,
     resolving_power: Option<f64>,
+    truth_log_n: f64,
+    lm_tol_dex: f64,
     label: &str,
-) {
+) -> VoigtLmResult {
     let lm_req = VoigtLmRequest {
         transitions: vec![TransitionSpectrumInput {
             line_id: Some(line_id.to_string()),
@@ -233,14 +230,33 @@ fn assert_voigt_and_aod_cohesion(
         "[{label}] invalid AOD log10_n_a={}",
         aod.strong.log10_n_a
     );
-    // For unsaturated lines, LM total column density and AOD must agree closely;
-    // for saturated lines, AOD is a lower bound (log10_n_a <= log10_n_total + 0.5).
-    assert!(
-        aod.strong.log10_n_a <= fit.log10_n_total + 0.5,
-        "[{label}] AOD ({:.2}) exceeded LM Voigt ({:.2}) by > 0.5 dex",
-        aod.strong.log10_n_a,
-        fit.log10_n_total
+    // Both estimators are checked against the known input column. Unsaturated (min flux > 0.1):
+    // LM within `lm_tol_dex` and AOD within 0.1 dex of the truth. Saturated: the AOD column is a
+    // lower bound (Savage & Sembach 1991), so it may not exceed the truth by more than 0.05 dex.
+    let min_flux = flux.iter().copied().fold(f64::INFINITY, f64::min);
+    if min_flux > 0.1 {
+        assert!(
+            (fit.log10_n_total - truth_log_n).abs() < lm_tol_dex,
+            "[{label}] LM log N {:.3} vs truth {truth_log_n:.3} (tol {lm_tol_dex} dex)",
+            fit.log10_n_total
+        );
+        assert!(
+            (aod.strong.log10_n_a - truth_log_n).abs() < 0.1,
+            "[{label}] AOD log N {:.3} vs truth {truth_log_n:.3} (unsaturated, tol 0.1 dex)",
+            aod.strong.log10_n_a
+        );
+    } else {
+        assert!(
+            aod.strong.log10_n_a <= truth_log_n + 0.05,
+            "[{label}] saturated AOD log N {:.3} above truth {truth_log_n:.3} + 0.05",
+            aod.strong.log10_n_a
+        );
+    }
+    eprintln!(
+        "[{label}] truth {truth_log_n:.3}, LM {:.3}, AOD {:.3}, min flux {min_flux:.3}",
+        fit.log10_n_total, aod.strong.log10_n_a
     );
+    fit
 }
 
 // ============================================================================
@@ -287,15 +303,33 @@ fn ci_cohesion_voigt_lm_and_aod_doublet_convergence() {
         },
     ];
 
-    assert_voigt_and_aod_cohesion(
+    // Known input: log N_tot = log10(10^14.15 + 10^13.85) = 14.326.
+    let truth = (10f64.powf(14.15) + 10f64.powf(13.85)).log10();
+    let fit = assert_voigt_and_aod_cohesion(
         "OVI_1032",
         &vel,
         &flux,
         &ferr,
         guesses,
         Some(20_000.0),
+        truth,
+        0.05,
         "ci_ovi_2comp",
     );
+    let mut comps = fit.components.clone();
+    comps.sort_by(|a, b| a.v_center_kms.total_cmp(&b.v_center_kms));
+    assert_eq!(comps.len(), true_comps.len());
+    for (c, &(v, log_n, b)) in comps.iter().zip(true_comps.iter()) {
+        assert!(
+            (c.v_center_kms - v).abs() < 3.0
+                && (c.b_kms - b).abs() < 3.0
+                && (c.log10_n_cm2 - log_n).abs() < 0.05,
+            "component (v={:.2}, logN={:.3}, b={:.2}) vs truth ({v}, {log_n}, {b})",
+            c.v_center_kms,
+            c.log10_n_cm2,
+            c.b_kms
+        );
+    }
 }
 
 #[test]
@@ -377,14 +411,17 @@ fn ci_cohesion_radial_profiles_nebular_sed_and_multisim_invariants() {
 
 // ============================================================================
 // 2. Guarded Real ASU Sol Multi-Sim End-to-End Scientific Stress Audit
-//    (Skips gracefully when $CGS_SOL_DATA_DIR is absent, e.g. on GitHub CI)
+//    (Skip when CGS_SOL_DATA_DIR is unset, e.g. on GitHub CI; with it set every dataset
+//    is required, see tests/common/sol.rs)
 // ============================================================================
 
 #[test]
 #[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
-    let path = sol_data_path("HALOSIGHT_SOL_TNG50_590218", "FIRE_FINESST/cutout_590218.hdf5");
-    assert!(path.exists(), "needs local simulation data: {}", path.display());
+    let Some(path) = sol_data_path("HALOSIGHT_TEST_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5")
+    else {
+        return;
+    };
 
     let t0 = Instant::now();
     // Bounded 150 kpc crop keeps the end-to-end audit fast while loading >250k real gas cells + stars
@@ -506,6 +543,8 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
             tie_b_to: None,
         }],
         Some(20_000.0),
+        target_spec.log10_n_cm2,
+        0.2,
         "sol_tng50_590218_ray",
     );
 
@@ -529,22 +568,22 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
 #[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
     let p_tng = sol_data_path(
-        "HALOSIGHT_SOL_TNG50_488530",
+        "HALOSIGHT_TEST_TNG50_SLIM_488530",
         "cgm_work/data/cutout_slim_R400_sub488530.hdf5",
     );
     let p_fire = sol_data_path(
-        "HALOSIGHT_SOL_FIRE2_M12I",
+        "HALOSIGHT_TEST_FIRE2_SLIM_M12I",
         "cgm_work/data/fire2_server_gal/m12i/cutout_slim_R400.hdf5",
     );
     let p_simba = sol_data_path(
-        "HALOSIGHT_SOL_SIMBA_G825",
+        "HALOSIGHT_TEST_SIMBA_SLIM_G825",
         "cgm_work/data/simba_gal/simba100_g825/cutout_slim_R400.hdf5",
     );
 
-    assert!(
-        p_tng.exists() || p_fire.exists() || p_simba.exists(),
-        "needs local simulation data (set CGS_SOL_DATA_DIR)"
-    );
+    // With CGS_SOL_DATA_DIR set all three are required (sol_data_path panics on a missing one).
+    if p_tng.is_none() && p_fire.is_none() && p_simba.is_none() {
+        return;
+    }
 
     let t0 = Instant::now();
     // Bounded-RAM 60k-cell subvolume loads keep multi-code real-HDF5 audit fast (~2-5 s total)
@@ -556,9 +595,12 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
 
     let mut loaded: Vec<(&'static str, GasSnapshot, SimTargetSpec)> = Vec::new();
 
-    if p_tng.exists() {
-        let (s, st) = load_hdf5_subvolume(&p_tng, &budget).expect("load real TNG50-1 sub488530");
+    // The three slim cutouts share the TNG field schema (GFM_*); the code is read from
+    // CutoutInfo.Selection["source"], so each must still load as its own code.
+    if let Some(p_tng) = &p_tng {
+        let (s, st) = load_hdf5_subvolume(p_tng, &budget).expect("load real TNG50-1 sub488530");
         assert!(s.len() > 10_000 && s.len() <= 60_000);
+        assert_eq!(s.meta.format, SimFormat::ArepoTng, "TNG50-1 slim cutout format");
         assert_radial_profiles_sane(&s, "sol_tng50_488530");
         eprintln!(
             "[sol_multisim] TNG50-1 488530: loaded {}/{} cells in {:.1} ms",
@@ -567,9 +609,12 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
         loaded.push(("TNG50-1", s, SimTargetSpec::preset_tng50_488530()));
     }
 
-    if p_fire.exists() {
-        let (s, st) = load_hdf5_subvolume(&p_fire, &budget).expect("load real FIRE-2 m12i cutout");
+    if let Some(p_fire) = &p_fire {
+        let (s, st) = load_hdf5_subvolume(p_fire, &budget).expect("load real FIRE-2 m12i cutout");
         assert!(s.len() > 10_000 && s.len() <= 60_000);
+        assert_eq!(s.meta.format, SimFormat::GizmoFire, "FIRE-2 m12i slim cutout format");
+        // FIRE-2 has no effective equation of state (Hopkins et al. 2018, MNRAS 480, 800).
+        assert_eq!(s.meta.eeos_reconstructed_cells, 0, "FIRE-2 gas must not get the SH03 clamp");
         assert_radial_profiles_sane(&s, "sol_fire2_m12i");
         if let Some(stars) = s.stars.as_ref() {
             assert_eq!(stars.hsml_kpc.len(), stars.len());
@@ -591,9 +636,10 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
         loaded.push(("FIRE-2", s, SimTargetSpec::preset_fire2_m12i()));
     }
 
-    if p_simba.exists() {
-        let (s, st) = load_hdf5_subvolume(&p_simba, &budget).expect("load real SIMBA-100 g825");
+    if let Some(p_simba) = &p_simba {
+        let (s, st) = load_hdf5_subvolume(p_simba, &budget).expect("load real SIMBA-100 g825");
         assert!(s.len() > 1_000 && s.len() <= 60_000);
+        assert_eq!(s.meta.format, SimFormat::Simba, "SIMBA-100 g825 slim cutout format");
         assert_radial_profiles_sane(&s, "sol_simba100_g825");
         eprintln!(
             "[sol_multisim] SIMBA-100 g825: loaded {}/{} cells (stars={}) in {:.1} ms",
@@ -604,6 +650,12 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
         );
         loaded.push(("SIMBA-100", s, SimTargetSpec::preset_simba100_mw()));
     }
+
+    assert!(
+        loaded.len() >= 2,
+        "cross-code audit needs at least two suites, got {}",
+        loaded.len()
+    );
 
     // Verify self-symmetry invariant on the first real simulation
     let (name0, snap0, spec0) = &loaded[0];
@@ -647,9 +699,18 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
                 && cmp.scorecard.ks_stat_field.is_finite(),
             "[{name0} vs {name_b}] non-finite multi-sim comparison metrics"
         );
+        // Regression band, not a literature value: face-on n_H map RMSE measured on these cutouts
+        // on 2026-12-04 (48^2 grid, 200 kpc, 60k-cell budget), +-0.15 dex.
+        let expected_rmse = match (*name0, *name_b) {
+            ("TNG50-1", "FIRE-2") => 1.319,
+            ("TNG50-1", "SIMBA-100") => 1.292,
+            pair => panic!("no recorded RMSE band for {pair:?}"),
+        };
         assert!(
-            cmp.scorecard.rmse_dex > 0.0 && cmp.scorecard.emd_phase_w1 >= 0.0,
-            "[{name0} vs {name_b}] expected positive physical divergence across simulation suites"
+            (cmp.scorecard.rmse_dex - expected_rmse).abs() < 0.15
+                && cmp.scorecard.emd_phase_w1 > 0.0,
+            "[{name0} vs {name_b}] n_H map RMSE {:.3} dex, recorded {expected_rmse} +- 0.15",
+            cmp.scorecard.rmse_dex
         );
         assert!(!cmp.radial_profiles.is_empty());
         eprintln!(
