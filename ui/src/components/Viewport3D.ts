@@ -5,6 +5,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -761,6 +762,7 @@ export class Viewport3D {
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private customRayListeners = new Set<(ray: CustomRayRequest) => void>();
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
@@ -2404,6 +2406,23 @@ export class Viewport3D {
       if (lost.changed) {
         this.post({ type: 'cgs:set-adaptive-quality', ...lost.directive });
       }
+    } else if (msg.type === 'cgs:custom-ray-hello') {
+      this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject) });
+    } else if (msg.type === 'cgs:custom-ray') {
+      const v = validateCustomRay(msg);
+      if (!v.ok) {
+        this.postCustomRayResult(typeof msg.id === 'string' ? msg.id : '', false, v.error);
+      } else if (this.customRayListeners.size === 0) {
+        this.postCustomRayResult(v.ray.id, false, 'custom rays are not available in this view');
+      } else {
+        for (const cb of this.customRayListeners) {
+          try {
+            cb(v.ray);
+          } catch {
+            // isolate custom-ray listeners
+          }
+        }
+      }
     } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
       const nx = Number(msg.nx);
       const ny = Number(msg.ny);
@@ -2723,6 +2742,19 @@ export class Viewport3D {
     return () => {
       this.rayPickListeners.delete(cb);
     };
+  }
+
+  /** Two-point rays submitted from the 3D picker card (already validated). */
+  onCustomRay(cb: (ray: CustomRayRequest) => void): () => void {
+    this.customRayListeners.add(cb);
+    return () => {
+      this.customRayListeners.delete(cb);
+    };
+  }
+
+  /** Tell the 3D picker card how its ray went (it shows the message and stops waiting). */
+  postCustomRayResult(id: string, ok: boolean, message: string): void {
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message });
   }
 
   onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {
