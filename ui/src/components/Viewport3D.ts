@@ -1606,6 +1606,7 @@ export class Viewport3D {
     });
     this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
     this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+    takeLayerResync(); // every layer key was just sent: a resync requested while unmounted must not fire on a later toggle
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
