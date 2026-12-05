@@ -757,7 +757,7 @@ pub struct VoigtfitFitSummary {
     /// Line `delta_v90_kms` was measured on (see [`select_delta_v90_line`]).
     #[serde(default)]
     pub delta_v90_line: String,
-    /// Whether that line meets Prochaska & Wolfe (1997) Sect. 2.2: a metal line with
+    /// Whether that line meets Prochaska & Wolfe (1997) Sect. 2.2: a low-ion line with
     /// 0.1 <= F_min <= 0.6.
     #[serde(default)]
     pub delta_v90_pw97: bool,
@@ -2021,7 +2021,7 @@ pub fn classify_hi_absorber(total_log_n_hi: Option<f64>) -> String {
 /// Ranking: inside that window first, then low ions (neutral or singly ionised metals) before
 /// high ions, then metals before H I, then the smallest distance of F_min from the window, then
 /// the strongest line, then the tag. F_min is taken from the convolved model. Returns the index
-/// and whether the PW97 window and the metal requirement are met.
+/// and whether the PW97 rule is met (a low-ion line inside the window).
 fn select_delta_v90_line(lines: &[VoigtfitLineResult]) -> Option<(usize, bool)> {
     let key = |l: &VoigtfitLineResult| {
         let f_min = l.model_flux.iter().copied().fold(f64::INFINITY, f64::min);
@@ -2040,7 +2040,7 @@ fn select_delta_v90_line(lines: &[VoigtfitLineResult]) -> Option<(usize, bool)> 
         .enumerate()
         .map(|(i, l)| (i, key(l)))
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
-    Some((i, !k.0 && !k.2))
+    Some((i, !k.0 && !k.1))
 }
 
 /// Compute velocity width `Delta v_90` containing 90% of integrated apparent optical depth
@@ -2186,16 +2186,25 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
 /// native kernel as an HST-format LSF file (VoigtFit applies such kernels per data pixel, with
 /// the same correlation orientation as the native fit). Flux and error are written to 1e-6.
 /// Upstream uses its own atomic data, so f-values can differ from the native table.
+/// shortcut: if two line windows overlap in observed wavelength, VoigtFit models every
+/// registered line in the shared region while the native fit models only each window's own
+/// transition; the presets do not overlap, merge such chunks if custom line sets need it.
 fn format_voigtfit_python_script(
     req: &VoigtfitToolkitRequest,
     lines: &[LineWorkData],
     components: &[VoigtfitComponentResult],
 ) -> String {
+    // Eight values per row keeps the export readable in the modal and in an editor.
     let join = |xs: &[f64], prec: usize| -> String {
-        xs.iter()
-            .map(|x| format!("{x:.prec$}"))
+        xs.chunks(8)
+            .map(|row| {
+                row.iter()
+                    .map(|x| format!("{x:.prec$}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(",\n      ")
     };
     let mut out = String::new();
     out.push_str("#!/usr/bin/env python3\n");
@@ -2327,7 +2336,7 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
 
     let mut python_version: Option<String> = None;
     for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
-        let mut cmd = Command::new(&py);
+        let mut cmd = Command::new(py);
         cmd.args([
             "-c",
             "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
@@ -3661,9 +3670,18 @@ mod tests {
                 .unwrap();
             assert_ne!(chosen.ion, "HI", "{preset}: metals are present");
             let in_window = |l: &VoigtfitLineResult| (0.1..=0.6).contains(&f_min(l));
-            let any_ok = a.lines.iter().any(|l| l.ion != "HI" && in_window(l));
-            assert_eq!(a.summary.delta_v90_pw97, any_ok, "{preset}");
-            if any_ok {
+            // Low ions in these presets are the singly ionised metals (Fe II, Mg II, Si II, Zn II).
+            let low = |l: &VoigtfitLineResult| l.ion.ends_with("II") && !l.ion.ends_with("III");
+            let any_low_ok = a.lines.iter().any(|l| low(l) && in_window(l));
+            assert_eq!(a.summary.delta_v90_pw97, any_low_ok, "{preset}");
+            if any_low_ok {
+                assert!(
+                    low(chosen),
+                    "{preset}: {} is not a low ion",
+                    chosen.line_tag
+                );
+            }
+            if a.lines.iter().any(|l| l.ion != "HI" && in_window(l)) {
                 assert!(
                     in_window(chosen),
                     "{preset}: {} F_min {}",
@@ -3808,7 +3826,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hs_voigtfit_export_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("run_voigtfit.py"), script).unwrap();
-        let out = Command::new(&py)
+        let out = Command::new(py)
             .arg("run_voigtfit.py")
             .current_dir(&dir)
             .env("MPLBACKEND", "Agg")

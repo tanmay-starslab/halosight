@@ -1308,7 +1308,7 @@ export class VoigtfitToolkitModal {
     const dv90El = this.q<HTMLElement>('#vf-kpi-dv90');
     if (dv90El) {
       const tag = res.summary.delta_v90_line ?? '';
-      const note = res.summary.delta_v90_pw97 ? '' : ' (no metal line has 0.1 \u2264 F_min \u2264 0.6)';
+      const note = res.summary.delta_v90_pw97 ? '' : ' (no low-ion line has 0.1 \u2264 F_min \u2264 0.6)';
       if (tag) dv90El.setAttribute('data-tooltip', `Measured on ${tag.replace('_', ' ')}${note}`);
       else dv90El.removeAttribute('data-tooltip');
     }
