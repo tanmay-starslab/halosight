@@ -1340,6 +1340,7 @@ fn unbind_and_measure_halo(
     let mut found_vir = false;
     let mut found_200 = false;
     let mut found_500 = false;
+    let mut vir_count = rad_sorted.len();
 
     let inv_rho_crit = 1.0 / rho_crit.max(1e-12);
     let four_thirds_pi = (4.0 / 3.0) * std::f64::consts::PI;
@@ -1352,6 +1353,7 @@ fn unbind_and_measure_halo(
             m_vir = m_enc;
             r_vir = r;
             found_vir = true;
+            vir_count = i + 1;
         }
         if overdensity >= 200.0 {
             m_200c = m_enc;
@@ -1378,6 +1380,7 @@ fn unbind_and_measure_halo(
     if !found_vir || m_vir < 0.35 * m_tot {
         m_vir = m_tot;
         r_vir = radius_from_overdensity(m_vir, delta_vir, rho_crit);
+        vir_count = rad_sorted.len();
     }
     if !found_200 || m_200c > m_vir {
         m_200c = (m_vir * 0.84).min(m_vir);
@@ -1396,22 +1399,24 @@ fn unbind_and_measure_halo(
     // NFW concentration estimate from R_max = 2.1626 * R_s => c_vir = 2.1626 * R_vir / R_max
     let c_vir = (2.1626 * r_vir / r_max.max(0.03 * r_vir)).clamp(2.0, 30.0);
 
-    // Angular momentum J, kinetic energy T, potential energy U, and velocity dispersion sigma_v
+    // Integrate angular momentum J, kinetic energy T, potential energy U, and sigma_v
+    // consistently over the exact virial aperture (vir_particles summing to m_vir).
+    let vir_particles = &rad_sorted[..vir_count.min(rad_sorted.len()).max(1)];
     let mut j_vec = [0.0; 3];
     let mut total_t = 0.0;
     let mut total_u = 0.0;
     let mut v2_sum = 0.0;
-    let k_len = rad_sorted.len();
+    let k_len = vir_particles.len();
     ext_pot.resize(k_len, 0.0);
     let mut acc_ext = 0.0;
     for i in (0..k_len).rev() {
         ext_pot[i] = acc_ext;
-        acc_ext += particles[rad_sorted[i].0].mass / rad_sorted[i].1;
+        acc_ext += particles[vir_particles[i].0].mass / vir_particles[i].1;
     }
 
     let neg_half_g = -0.5 * G_ASTRO;
     let mut m_cum = 0.0;
-    for (i, &(idx, r)) in rad_sorted.iter().enumerate() {
+    for (i, &(idx, r)) in vir_particles.iter().enumerate() {
         let p = &particles[idx];
         let rx = p.pos[0] - cx[0];
         let ry = p.pos[1] - cx[1];
@@ -1505,12 +1510,29 @@ fn compute_shmf(host_mass: f64, halos: &[RockstarHalo]) -> (Vec<ShmfBin>, f64) {
         });
     }
 
-    // Fit log10 N(> mu) = a - alpha * log10(mu) over bins with cumulative_count >= 1
-    let pts: Vec<(f64, f64)> = bins
+    // Fit log10 N(> mu) = a - alpha * log10(mu) over resolved bins above the minimum
+    // detected subhalo mass ratio, excluding the flat sub-resolution plateau.
+    let min_resolved_log_mu = sub_log_mus
         .iter()
-        .filter(|b| b.cumulative_count >= 1)
-        .map(|b| (b.log_mu, (b.cumulative_count as f64).log10()))
-        .collect();
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let pts: Vec<(f64, f64)> = if min_resolved_log_mu.is_finite() {
+        let above: Vec<(f64, f64)> = bins
+            .iter()
+            .filter(|b| b.cumulative_count >= 1 && b.log_mu >= min_resolved_log_mu)
+            .map(|b| (b.log_mu, (b.cumulative_count as f64).log10()))
+            .collect();
+        if above.len() >= 2 {
+            above
+        } else {
+            bins.iter()
+                .filter(|b| b.cumulative_count >= 1 && b.log_mu >= min_resolved_log_mu - dlog)
+                .map(|b| (b.log_mu, (b.cumulative_count as f64).log10()))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
     let alpha = if pts.len() >= 2 {
         let n = pts.len() as f64;
         let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
@@ -1705,9 +1727,12 @@ fn build_consistent_trees_mah(
 /// Generate a canonical `rockstar.cfg` parameter file matching the exact GUI parameters.
 pub fn generate_rockstar_cfg(req: &RockstarToolkitRequest, host: &RockstarHalo) -> String {
     let title = sanitize_single_line(&req.title, "HaloSight_ROCKSTAR_Run", 96);
-    let box_mpc_h = ((host.r_vir_kpc * 8.0 / 1000.0) * req.h0).clamp(5.0, 1000.0);
+    // ROCKSTAR BOX_SIZE and FORCE_RES are in comoving Mpc/h; host.r_vir_kpc is physical kpc.
+    let comoving_scale = 1.0 + req.redshift.max(0.0);
+    let r_vir_comoving_mpc_h = (host.r_vir_kpc * comoving_scale / 1000.0) * req.h0;
+    let box_mpc_h = (r_vir_comoving_mpc_h * 8.0).clamp(5.0, 1000.0);
     let m_part_msun_h = (host.m_vir_msun / host.n_particles.max(1) as f64) * req.h0;
-    let force_res_mpc_h = (host.r_vir_kpc * 0.004 / 1000.0 * req.h0).clamp(0.0002, 0.05);
+    let force_res_mpc_h = (r_vir_comoving_mpc_h * 0.004).clamp(0.0002, 0.05);
 
     format!(
         r#"# ==============================================================================
@@ -1849,13 +1874,27 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 /// Cached read-only binary detector for local `rockstar` and `consistent-trees` installations.
 /// Zero shell interpolation — inspects `ROCKSTAR_EXE`, `CONSISTENT_TREES_DIR`, and `PATH` only.
 pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
-    static CACHE: OnceLock<std::sync::Mutex<Option<(Instant, RockstarBinaryStatus)>>> =
+    detect_local_rockstar_binary_with_refresh(false)
+}
+
+/// Read-only binary detector for `rockstar` and `consistent-trees`, keyed on env vars and
+/// supporting explicit cache bypass via `force_refresh`.
+pub fn detect_local_rockstar_binary_with_refresh(force_refresh: bool) -> RockstarBinaryStatus {
+    static CACHE: OnceLock<std::sync::Mutex<Option<(Instant, String, RockstarBinaryStatus)>>> =
         OnceLock::new();
+    let env_key = format!(
+        "{}|{}|{}",
+        std::env::var("ROCKSTAR_EXE").unwrap_or_default(),
+        std::env::var("CONSISTENT_TREES_DIR").unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return cached.clone();
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, ref cached_key, ref cached)) = *guard {
+                if cached_key == &env_key && ts.elapsed() < Duration::from_secs(60) {
+                    return cached.clone();
+                }
             }
         }
     }
@@ -1901,11 +1940,11 @@ pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
         rockstar_available,
         consistent_trees_available,
         engine_mode,
-        install_hint: "git clone https://bitbucket.org/gfcstanford/rockstar && make; pip install ytree".to_string(),
+        install_hint: "pip install ytree; mamba install -c conda-forge rockstar".to_string(),
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((Instant::now(), env_key, status.clone()));
     }
     status
 }
@@ -2630,6 +2669,136 @@ mod tests {
         assert_eq!(r1.mah_track.len(), 20);
         for (a, b) in r1.mah_track.iter().zip(r2.mah_track.iter()) {
             assert!((a.accretion_rate_msun_yr - b.accretion_rate_msun_yr).abs() <= 1e-12 * a.accretion_rate_msun_yr.abs().max(1.0));
+        }
+    }
+
+    #[test]
+    fn generate_rockstar_cfg_applies_comoving_one_plus_z_scaling() {
+        let host = RockstarHalo {
+            id: 0,
+            parent_id: None,
+            is_subhalo: false,
+            n_particles: 1600,
+            bound_fraction: 1.0,
+            position_kpc: [0.0; 3],
+            velocity_kms: [0.0; 3],
+            m_vir_msun: 5e14,
+            log_m_vir: 14.7,
+            r_vir_kpc: 1200.0,
+            m_200c_msun: 4.2e14,
+            r_200c_kpc: 1000.0,
+            m_500c_msun: 2.8e14,
+            r_500c_kpc: 680.0,
+            v_max_kms: 1100.0,
+            r_max_kpc: 260.0,
+            c_vir: 5.0,
+            v_rms_kms: 950.0,
+            spin_bullock: 0.036,
+            spin_peebles: 0.035,
+            virial_ratio: 1.0,
+            dist_from_host_kpc: 0.0,
+            vel_offset_kms: 0.0,
+        };
+        let req_z0 = RockstarToolkitRequest {
+            redshift: 0.0,
+            ..RockstarToolkitRequest::default()
+        };
+        let req_z25 = RockstarToolkitRequest {
+            redshift: 2.5,
+            ..RockstarToolkitRequest::default()
+        };
+
+        let parse_key = |cfg: &str, key: &str| -> f64 {
+            cfg.lines()
+                .find_map(|ln| ln.trim().strip_prefix(key)?.trim().strip_prefix('=')?.trim().parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("Missing key {key} in cfg"))
+        };
+
+        let cfg0 = generate_rockstar_cfg(&req_z0, &host);
+        let cfg25 = generate_rockstar_cfg(&req_z25, &host);
+        let box0 = parse_key(&cfg0, "BOX_SIZE");
+        let box25 = parse_key(&cfg25, "BOX_SIZE");
+        let fres0 = parse_key(&cfg0, "FORCE_RES");
+        let fres25 = parse_key(&cfg25, "FORCE_RES");
+
+        assert!(
+            ((box25 / box0) - 3.5).abs() < 0.02,
+            "BOX_SIZE must scale by (1+z)=3.5 at z=2.5 (got box0={box0}, box25={box25})"
+        );
+        assert!(
+            ((fres25 / fres0) - 3.5).abs() < 0.02,
+            "FORCE_RES must scale by (1+z)=3.5 at z=2.5 (got fres0={fres0}, fres25={fres25})"
+        );
+    }
+
+    #[test]
+    fn compute_shmf_excludes_subresolution_plateau_from_slope_fit() {
+        let host_mass = 1.0e12;
+        // Synthesize resolved subhalos only above log10(mu) = -1.6 following N(>mu) ~ mu^-0.90
+        // (so bins -2.7..-1.7 form a flat plateau with identical cumulative_count).
+        let mut halos = Vec::new();
+        for (i, log_mu) in [-1.55, -1.42, -1.30, -1.18, -1.05, -0.92, -0.78, -0.62]
+            .into_iter()
+            .enumerate()
+        {
+            halos.push(RockstarHalo {
+                id: i + 1,
+                parent_id: Some(0),
+                is_subhalo: true,
+                n_particles: 30,
+                bound_fraction: 0.9,
+                position_kpc: [10.0, 0.0, 0.0],
+                velocity_kms: [0.0, 50.0, 0.0],
+                m_vir_msun: host_mass * 10f64.powf(log_mu),
+                log_m_vir: 12.0 + log_mu,
+                r_vir_kpc: 15.0,
+                m_200c_msun: host_mass * 10f64.powf(log_mu) * 0.85,
+                r_200c_kpc: 12.0,
+                m_500c_msun: host_mass * 10f64.powf(log_mu) * 0.60,
+                r_500c_kpc: 8.0,
+                v_max_kms: 45.0,
+                r_max_kpc: 3.0,
+                c_vir: 12.0,
+                v_rms_kms: 35.0,
+                spin_bullock: 0.035,
+                spin_peebles: 0.034,
+                virial_ratio: 1.0,
+                dist_from_host_kpc: 10.0,
+                vel_offset_kms: 50.0,
+            });
+        }
+        let (_bins, alpha) = compute_shmf(host_mass, &halos);
+        assert!(
+            alpha > 0.75 && alpha < 1.25,
+            "SHMF slope fit must exclude flat sub-resolution plateau (got alpha={alpha})"
+        );
+    }
+
+    #[test]
+    fn analysis_python_passes_ast_parse_for_all_presets() {
+        use std::io::Write;
+        for preset in rockstar_presets() {
+            let res = run_rockstar_toolkit(&preset.params);
+            let mut child = std::process::Command::new("python3")
+                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn python3 ast.parse");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(res.analysis_python.as_bytes())
+                .expect("write python source");
+            let out = child.wait_with_output().expect("wait python3");
+            assert!(
+                out.status.success(),
+                "analysis_python failed ast.parse for preset {}: {}",
+                preset.id,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 }

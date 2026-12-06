@@ -1332,7 +1332,9 @@ fn tool_allowlist_parent_key(tool: &str) -> Option<&'static str> {
     match tool.trim().to_ascii_lowercase().as_str() {
         "tng_spectra_catalog" => Some("tng_spectra"),
         "survey_catalog" | "obs_crossmatch" => Some("survey"),
-        "export_citations" | "save_artifact" => Some("export"),
+        "export_citations" | "save_artifact" | "spectrum_export" | "export_fits_2d"
+        | "export_fits_cube" => Some("export"),
+        "maps_render" | "maps_fits" => Some("field_map"),
         "list_artifacts" => Some("raycast"),
         _ => None,
     }
@@ -1389,6 +1391,8 @@ pub struct RunAutomationRequest {
     pub allowed_tools: Option<ToolAllowlistInput>,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default = "default_true")]
     pub register_artifact: bool,
     #[serde(default)]
@@ -1401,6 +1405,7 @@ impl Default for RunAutomationRequest {
             tool_policy: ToolExecutionPolicy::AutoReadonly,
             allowed_tools: None,
             confirmed: false,
+            task_id: None,
             register_artifact: true,
             artifact_name: None,
         }
@@ -5781,33 +5786,100 @@ pub async fn automations_run_handler(
         }
     }
 
-    // Create tracked task for this automation run.
+    // Create tracked task for this automation run or attach to pre-registered task_id.
     let ts_start = now_ms();
     let started = Instant::now();
     let run_id = state.ai_workspace.alloc_id("run");
-    let task_id = state.ai_workspace.alloc_id("task");
     let total_steps = resolved_steps.len();
 
-    let initial_task = AiTask {
-        id: task_id.clone(),
-        title: format!("Automation: {}", automation.name),
-        status: AiTaskStatus::Running,
-        progress: 10,
-        skill_id: None,
-        automation_id: Some(automation.id.clone()),
-        summary: format!(
+    let (task_id, cancel_flag): (String, Arc<AtomicBool>) = if let Some(existing_id) = req
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing_flag = state
+            .ai_workspace
+            .inner
+            .cancel_flags
+            .read()
+            .ok()
+            .and_then(|flags| flags.get(existing_id).cloned());
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        let Some(task) = guard.iter_mut().find(|t| t.id == existing_id) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Unknown task_id: {existing_id}"),
+            );
+        };
+        let already_cancelled = existing_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+            || task.status == AiTaskStatus::Cancelled;
+        if already_cancelled {
+            task.status = AiTaskStatus::Cancelled;
+            task.updated_at_ms = ts_start;
+            let cancelled_task = task.clone();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "automation_id": automation.id,
+                    "cancelled": true,
+                    "task": cancelled_task,
+                    "error": format!("Task '{existing_id}' has been cancelled"),
+                })),
+            )
+                .into_response();
+        }
+        task.status = AiTaskStatus::Running;
+        task.progress = 10;
+        task.automation_id = Some(automation.id.clone());
+        task.summary = format!(
             "Running {} step(s) for automation '{}'",
             total_steps, automation.name
-        ),
-        tool_trace: Vec::new(),
-        created_at_ms: ts_start,
-        updated_at_ms: ts_start,
+        );
+        task.updated_at_ms = ts_start;
+        let flag = existing_flag.unwrap_or_else(|| {
+            let f = Arc::new(AtomicBool::new(false));
+            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                flags.insert(existing_id.to_string(), f.clone());
+            }
+            f
+        });
+        (existing_id.to_string(), flag)
+    } else {
+        let new_id = state.ai_workspace.alloc_id("task");
+        let initial_task = AiTask {
+            id: new_id.clone(),
+            title: format!("Automation: {}", automation.name),
+            status: AiTaskStatus::Running,
+            progress: 10,
+            skill_id: None,
+            automation_id: Some(automation.id.clone()),
+            summary: format!(
+                "Running {} step(s) for automation '{}'",
+                total_steps, automation.name
+            ),
+            tool_trace: Vec::new(),
+            created_at_ms: ts_start,
+            updated_at_ms: ts_start,
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        state
+            .ai_workspace
+            .inner
+            .insert_task(initial_task, flag.clone());
+        (new_id, flag)
     };
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    state
-        .ai_workspace
-        .inner
-        .insert_task(initial_task, cancel_flag.clone());
+
+    let _disconnect_guard = AgentTaskDisconnectGuard {
+        state: state.clone(),
+        task_id: task_id.clone(),
+        cancel_flag: cancel_flag.clone(),
+    };
 
     let is_cancelled = || -> bool {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -6236,6 +6308,10 @@ pub struct AgentPlanAndRunRequest {
     pub max_steps: Option<usize>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
     #[serde(default = "default_true")]
     pub register_artifact: bool,
     #[serde(default)]
@@ -6272,6 +6348,8 @@ impl fmt::Debug for AgentPlanAndRunRequest {
             .field("confirmed_tool", &self.confirmed_tool)
             .field("max_steps", &self.max_steps)
             .field("task_id", &self.task_id)
+            .field("task_title", &self.task_title)
+            .field("skill_id", &self.skill_id)
             .field("register_artifact", &self.register_artifact)
             .field("artifact_name", &self.artifact_name)
             .field("provider", &self.provider)
@@ -7644,12 +7722,25 @@ pub async fn agent_plan_and_run_handler(
     } else {
         let new_id = state.ai_workspace.alloc_id("task");
         let short_goal: String = goal.chars().take(72).collect();
+        let resolved_title = req
+            .task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Agent: {short_goal}"));
+        let resolved_skill_id = req
+            .skill_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let initial_task = AiTask {
             id: new_id.clone(),
-            title: format!("Agent: {short_goal}"),
+            title: resolved_title,
             status: AiTaskStatus::Running,
             progress: 10,
-            skill_id: None,
+            skill_id: resolved_skill_id,
             automation_id: None,
             summary: format!("Planning autonomous science workflow ({max_steps} max steps)"),
             tool_trace: Vec::new(),
@@ -11612,6 +11703,151 @@ mod tests {
         let history = auto["run_history"].as_array().unwrap();
         assert_eq!(history.len(), MAX_AUTOMATION_RUN_HISTORY);
         assert_eq!(history.last().unwrap()["run_id"], last_run_id);
+    }
+
+    #[tokio::test]
+    async fn automations_run_supports_pre_registered_task_id_and_cancellation() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-task-cancel")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-cancel-probe",
+                            "name": "Cancel Probe",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        // 1. Pre-registered task_id that gets cancelled aborts automation before step execution.
+        let t1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Automation: Cancel Probe" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t1_res.status(), StatusCode::CREATED);
+        let t1_id = read_json(t1_res).await["task"]["id"].as_str().unwrap().to_string();
+
+        let cancel_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ai/tasks/{t1_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::OK);
+
+        let run_cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-cancel-probe/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool_policy": "auto_readonly", "task_id": t1_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_cancelled.status(), StatusCode::CONFLICT);
+        let run_cancelled_body = read_json(run_cancelled).await;
+        assert_eq!(run_cancelled_body["cancelled"], true);
+
+        // 2. Active pre-registered task_id runs and completes to 100%.
+        let t2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Automation: Cancel Probe" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let t2_id = read_json(t2_res).await["task"]["id"].as_str().unwrap().to_string();
+
+        let run_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-cancel-probe/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool_policy": "auto_readonly", "task_id": t2_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_ok.status(), StatusCode::OK);
+        let run_ok_body = read_json(run_ok).await;
+        assert_eq!(run_ok_body["task"]["id"], t2_id);
+        assert_eq!(run_ok_body["task"]["status"], "completed");
+        assert_eq!(run_ok_body["task"]["progress"], 100);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_records_custom_task_title_and_skill_id() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-skill-meta")));
+        load_demo_snapshot(&app).await;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Query IllustrisTNG SALSA spectra catalog and export citations",
+                            "tool_policy": "auto_readonly",
+                            "max_steps": 2,
+                            "task_title": "Skill: TNG SALSA Compare",
+                            "skill_id": "tng-salsa-compare"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["task"]["title"], "Skill: TNG SALSA Compare");
+        assert_eq!(body["task"]["skill_id"], "tng-salsa-compare");
+        assert_eq!(body["task"]["status"], "completed");
+        assert_eq!(body["task"]["progress"], 100);
     }
 
     #[tokio::test]
