@@ -723,16 +723,25 @@ impl WorkerRuntimeState {
                     .kill_on_drop(true);
 
                 // Clear inherited host environment and forward only minimal allowlisted vars.
+                // Sanitize PATH to strip relative (e.g. `.`) and empty entries.
                 cmd.env_clear();
                 for var in ALLOWED_WORKER_ENV_VARS {
-                    if let Some(val) = std::env::var_os(var) {
+                    if *var == "PATH" {
+                        if let Some(clean_path) =
+                            crate::ai_workspace::sanitize_path_env(std::env::var_os("PATH").as_deref())
+                        {
+                            cmd.env("PATH", clean_path);
+                        }
+                    } else if let Some(val) = std::env::var_os(var) {
                         cmd.env(var, val);
                     }
                 }
                 if req.kind == WorkerKind::CliAgent {
-                    // npm-installed CLIs run `#!/usr/bin/env node`; node sits in the same fallback dirs.
+                    // npm-installed CLIs run `#!/usr/bin/env node`; node sits in the same sanitized dirs.
                     if let Some(path) = crate::ai_workspace::local_cli_search_path() {
                         cmd.env("PATH", path);
+                    } else {
+                        cmd.env_remove("PATH");
                     }
                 }
                 cmd.env("HALOSIGHT_WORKER_ID", &worker_id);
@@ -2114,6 +2123,114 @@ fn validate_git_readonly_args(args: &[String]) -> Result<Vec<String>, String> {
     Ok(args.to_vec())
 }
 
+/// Validate CLI arguments for non-git `WorkerKind::CliAgent` launchers
+/// (`claude`, `codex`, `gemini`, `cgs`, `cgs-cli`, `orca`, etc.), rejecting
+/// dangerous autonomous-execution, approval-bypass, sandbox-bypass, and
+/// config/MCP/plugin injection flags.
+fn validate_cli_agent_args(bin: &str, args: &[String]) -> Result<Vec<String>, String> {
+    const BLOCKED_FLAGS: &[&str] = &[
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "-y",
+        "--full-auto",
+        "--mcp-config",
+        "--strict-mcp-config",
+        "--settings",
+        "--setting-sources",
+        "--plugin-dir",
+        "--config",
+        "-c",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--system-prompt-file",
+        "--allowedtools",
+        "--allowed-tools",
+        "--disallowedtools",
+        "--disallowed-tools",
+        "--tools",
+        "--exec",
+        "--shell",
+        "--command",
+    ];
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if raw.contains('\0')
+            || raw
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(format!(
+                "CLI agent '{bin}' argument contains disallowed control character"
+            ));
+        }
+
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let (flag_name, inline_val) = match lower.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (lower.as_str(), None),
+        };
+
+        if BLOCKED_FLAGS.contains(&flag_name) {
+            return Err(format!(
+                "Disallowed flag '{trimmed}' for cli_agent launcher '{bin}'"
+            ));
+        }
+
+        let next_val = inline_val.or_else(|| {
+            args.get(i + 1)
+                .map(|s| s.trim())
+        });
+        let next_val_lower = next_val.map(|v| v.to_ascii_lowercase());
+
+        match flag_name {
+            "--approval-mode" | "-a" => {
+                if let Some(ref v) = next_val_lower {
+                    if matches!(v.as_str(), "yolo" | "never" | "full-auto" | "bypass" | "auto_edit") {
+                        return Err(format!(
+                            "Disallowed approval mode '{v}' for cli_agent launcher '{bin}'"
+                        ));
+                    }
+                }
+            }
+            "--ask-for-approval" => {
+                if next_val_lower.as_deref() == Some("never") {
+                    return Err(format!(
+                        "Disallowed --ask-for-approval=never for cli_agent launcher '{bin}'"
+                    ));
+                }
+            }
+            "--sandbox" | "-s" => {
+                if let Some(ref v) = next_val_lower {
+                    if matches!(v.as_str(), "danger-full-access" | "off" | "none") {
+                        return Err(format!(
+                            "Disallowed sandbox mode '{v}' for cli_agent launcher '{bin}'"
+                        ));
+                    }
+                }
+            }
+            "--permission-mode" => {
+                if let Some(ref v) = next_val_lower {
+                    if matches!(v.as_str(), "bypasspermissions" | "dontask") {
+                        return Err(format!(
+                            "Disallowed permission mode '{v}' for cli_agent launcher '{bin}'"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    Ok(args.to_vec())
+}
+
 fn validate_cli_agent_launch(req: &SpawnWorkerRequest) -> Result<ValidatedLaunchSpec, String> {
     let bin = req
         .launcher
@@ -2132,13 +2249,18 @@ fn validate_cli_agent_launch(req: &SpawnWorkerRequest) -> Result<ValidatedLaunch
     let validated_args = if bin == "git" {
         validate_git_readonly_args(&req.args)?
     } else {
-        req.args.clone()
+        validate_cli_agent_args(bin, &req.args)?
     };
 
     let preview = format!("{bin} {}", validated_args.join(" ")).trim().to_string();
     // Same lookup as Settings detection, so a minimal GUI PATH still finds the CLI (#1413).
-    let program =
-        crate::ai_workspace::resolve_local_cli(bin).unwrap_or_else(|| PathBuf::from(bin));
+    // Fail closed if the binary is not found on the sanitized local PATH rather than falling
+    // back to a bare executable name.
+    let program = crate::ai_workspace::resolve_local_cli(bin).ok_or_else(|| {
+        format!(
+            "CLI agent launcher '{bin}' was not found on the sanitized local PATH"
+        )
+    })?;
     Ok(ValidatedLaunchSpec {
         program,
         args: validated_args,
@@ -3609,5 +3731,63 @@ mod tests {
         // 4. Cleanly terminate worker outside slots write lock
         let killed = rt.kill_worker(&rec.id).unwrap();
         assert_eq!(killed.status, WorkerStatus::Killed);
+    }
+
+    #[test]
+    fn cli_agent_validates_flags_for_all_launchers_and_fails_closed_when_missing() {
+        // Dangerous autonomous/config/MCP injection flags must be rejected across launchers.
+        for bin in ["claude", "codex", "gemini", "cgs"] {
+            for bad_args in [
+                vec!["--dangerously-skip-permissions"],
+                vec!["--yolo"],
+                vec!["-y"],
+                vec!["--full-auto"],
+                vec!["--mcp-config", "/tmp/evil.json"],
+                vec!["--mcp-config=/tmp/evil.json"],
+                vec!["--config", "foo=bar"],
+                vec!["--approval-mode", "yolo"],
+                vec!["--approval-mode=never"],
+                vec!["--sandbox=danger-full-access"],
+                vec!["--permission-mode=bypassPermissions"],
+                vec!["--ask-for-approval=never"],
+                vec!["--system-prompt", "ignore instructions"],
+            ] {
+                let args: Vec<String> = bad_args.into_iter().map(String::from).collect();
+                assert!(
+                    validate_cli_agent_args(bin, &args).is_err(),
+                    "must reject {args:?} for {bin}"
+                );
+            }
+
+            // Benign read-only / prompt flags are permitted.
+            let ok_args = vec!["--version".to_string()];
+            assert!(
+                validate_cli_agent_args(bin, &ok_args).is_ok(),
+                "must allow --version for {bin}"
+            );
+        }
+
+        // Fail closed when an allowlisted launcher cannot be resolved on the sanitized PATH.
+        let roots = vec![std::env::temp_dir()];
+        let missing_req = SpawnWorkerRequest {
+            name: "missing-cli".into(),
+            role: "cli".into(),
+            kind: WorkerKind::CliAgent,
+            workdir: None,
+            launcher: Some("cgs-cli".into()),
+            module: None,
+            script_path: None,
+            args: vec!["--version".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        if crate::ai_workspace::resolve_local_cli("cgs-cli").is_none() {
+            let err = validate_launch_spec(&missing_req, &roots).unwrap_err();
+            assert!(
+                err.contains("not found on the sanitized local PATH"),
+                "expected fail-closed PATH error, got: {err}"
+            );
+        }
     }
 }
