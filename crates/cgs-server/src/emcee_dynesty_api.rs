@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// `GET /api/toolkits/emcee-dynesty/status`
@@ -493,18 +493,16 @@ async fn run_mcmc_sim_worker(
         }
     }
     envs::isolate_managed_python(&mut cmd, group);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn upstream worker: {e}"))?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(stdin_payload)
-            .map_err(|e| format!("Failed to serialize worker payload: {e}"))?;
-        let _ = stdin.write_all(&bytes).await;
-        let _ = stdin.shutdown().await;
-    }
-
+    let stdin_bytes = serde_json::to_vec(stdin_payload)
+        .map_err(|e| format!("Failed to serialize worker payload: {e}"))?;
+    let stdin_pipe = child.stdin.take();
     let stdout = child
         .stdout
         .take()
@@ -514,25 +512,41 @@ async fn run_mcmc_sim_worker(
         .take()
         .ok_or_else(|| "Worker stderr unavailable.".to_string())?;
 
-    let read_future = async move {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let out_res = stdout
-            .take((MAX_WORKER_STDOUT_BYTES + 1) as u64)
-            .read_to_end(&mut out_buf)
-            .await;
-        let _ = stderr.take(16 * 1024).read_to_end(&mut err_buf).await;
-        let status = child.wait().await;
-        (out_res, out_buf, err_buf, status)
+    let read_future = async {
+        let write_fut = async {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&stdin_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, out_res, err_res, status) = tokio::join!(
+            write_fut,
+            crate::upstream_runner::read_bounded_and_drain(stdout, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr, 16 * 1024),
+            child.wait()
+        );
+        let err_buf = err_res.map(|(b, _)| b).unwrap_or_default();
+        (out_res, err_buf, status)
     };
 
-    let (out_res, out_buf, _err_buf, status) =
-        tokio::time::timeout(Duration::from_secs(timeout_secs), read_future)
-            .await
-            .map_err(|_| format!("Upstream worker timed out after {timeout_secs}s."))?;
+    let (out_res, _err_buf, status) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), read_future).await {
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
+                return Err(format!("Upstream worker timed out after {timeout_secs}s."));
+            }
+        };
 
-    out_res.map_err(|e| format!("Failed reading worker stdout: {e}"))?;
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    let (out_buf, out_truncated) =
+        out_res.map_err(|e| format!("Failed reading worker stdout: {e}"))?;
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return Err("Upstream worker output exceeded 4 MiB safety limit.".to_string());
     }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);

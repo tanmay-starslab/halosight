@@ -351,7 +351,9 @@ pub mod cosmo_igm_upstream {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
         crate::envs::isolate_managed_python(&mut cmd, managed_group);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -368,44 +370,85 @@ pub mod cosmo_igm_upstream {
                     .into_response();
             }
         };
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            let _ = stdin.write_all(&bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdin_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
 
-        let output = match tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "ok": false,
-                        "toolkit": toolkit_id,
-                        "engine_mode": "analytical_preview",
-                        "error": format!("Upstream worker I/O error: {e}")
-                    })),
-                )
-                    .into_response();
-            }
-            Err(_) => {
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    Json(json!({
-                        "ok": false,
-                        "toolkit": toolkit_id,
-                        "engine_mode": "analytical_preview",
-                        "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
-                    })),
-                )
-                    .into_response();
-            }
+        let io_fut = async {
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(&stdin_bytes).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
+            let read_out = async {
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
+                }
+            };
+            let read_err = async {
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         };
 
-        if output.stdout.len() > MAX_WORKER_STDOUT_BYTES {
+        let (status, out_buf, out_truncated, err_buf) =
+            match tokio::time::timeout(WORKER_TIMEOUT, io_fut).await {
+                Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                    pg_guard.disarm();
+                    (status, out_buf, out_truncated, err_buf)
+                }
+                Ok((Err(e), _, _, _)) => {
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream worker I/O error: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    pg_guard.kill_now();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "ok": false,
                     "toolkit": toolkit_id,
@@ -416,6 +459,11 @@ pub mod cosmo_igm_upstream {
                 .into_response();
         }
 
+        let output = std::process::Output {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        };
         let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
         if output.status.success() {
             if let Some(mut val) = parsed {

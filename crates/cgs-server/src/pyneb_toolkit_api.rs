@@ -180,14 +180,12 @@ fn subprocess_semaphore() -> &'static Semaphore {
     SUBPROCESS_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_SUBPROCESSES))
 }
 
-fn resolve_python_bin() -> String {
-    if let Ok(py) = std::env::var("CGS_PYTHON") {
-        let trimmed = py.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+fn resolve_python_bin(envs: Option<&crate::envs::EnvsManager>) -> (String, Option<&'static str>) {
+    if let Some(mgr) = envs {
+        mgr.toolkit_python("pyneb", crate::resolve_python_executable)
+    } else {
+        (crate::resolve_python_executable(), None)
     }
-    "python3".to_string()
 }
 
 /// Strip directory components so no raw host filesystem path is leaked in API responses.
@@ -209,8 +207,8 @@ fn sanitize_executable_label(raw: &str) -> String {
 }
 
 /// Execute a single bounded local probe of whether `pyneb` is importable.
-async fn probe_local_pyneb_uncached() -> ProbeOutcome {
-    let py_bin = resolve_python_bin();
+async fn probe_local_pyneb_uncached(envs: Option<&crate::envs::EnvsManager>) -> ProbeOutcome {
+    let (py_bin, group) = resolve_python_bin(envs);
     let py_label = sanitize_executable_label(&py_bin);
 
     let _permit = match tokio::time::timeout(SEMAPHORE_WAIT, subprocess_semaphore().acquire()).await
@@ -235,10 +233,18 @@ async fn probe_local_pyneb_uncached() -> ProbeOutcome {
         }
     };
 
-    let args = [
-        "-c",
-        "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-    ];
+    let args: Vec<&str> = if group.is_some() {
+        vec![
+            "-I",
+            "-c",
+            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
+        ]
+    } else {
+        vec![
+            "-c",
+            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
+        ]
+    };
     match run_bounded_command(
         &py_bin,
         &args,
@@ -342,15 +348,15 @@ where
 /// Cached (`OnceLock` + TTL), bounded-timeout local Python `pyneb` probe.
 /// Transient failures (worker-pool contention or probe timeout) are not cached so they
 /// cannot poison `PROBE_CACHE` for 60 seconds.
-async fn probe_local_pyneb_cached() -> CachedProbe {
+async fn probe_local_pyneb_cached(envs: Option<&crate::envs::EnvsManager>) -> CachedProbe {
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
-    resolve_probe_with_cache(cache, PROBE_CACHE_TTL, probe_local_pyneb_uncached).await
+    resolve_probe_with_cache(cache, PROBE_CACHE_TTL, || probe_local_pyneb_uncached(envs)).await
 }
 
 /// Probe whether `pyneb` is importable in the local Python environment (cached with TTL).
 /// Strictly local subprocess with fixed code and short timeout (zero network/SSRF).
 pub async fn probe_local_pyneb() -> PynebExternalEngineStatus {
-    probe_local_pyneb_cached().await.status
+    probe_local_pyneb_cached(None).await.status
 }
 
 /// Clamp temperature and density diagnostic ratios identically to the native Rust solver
@@ -450,8 +456,10 @@ async fn run_local_pyneb_cross_tem_den(
 }
 
 /// Handler for `GET /api/toolkits/pyneb/status`.
-pub async fn pyneb_toolkit_status_handler() -> Json<PynebExternalEngineStatus> {
-    Json(probe_local_pyneb().await)
+pub async fn pyneb_toolkit_status_handler(
+    State(state): State<AppState>,
+) -> Json<PynebExternalEngineStatus> {
+    Json(probe_local_pyneb_cached(Some(&state.envs)).await.status)
 }
 
 fn validate_pyneb_request(req: &PynebToolkitRequest) -> Result<(), String> {
@@ -529,7 +537,7 @@ pub async fn pyneb_toolkit_run_handler(
     }
 
     if use_external {
-        let probe = probe_local_pyneb_cached().await;
+        let probe = probe_local_pyneb_cached(Some(&state.envs)).await;
         if probe.status.available {
             if let Some(py_bin) = probe.internal_bin.as_deref() {
                 match run_local_pyneb_cross_tem_den(py_bin, &req).await {

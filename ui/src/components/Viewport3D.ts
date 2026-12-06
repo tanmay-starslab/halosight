@@ -774,6 +774,8 @@ export class Viewport3D {
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
+  private paneVisible = true;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
@@ -806,7 +808,8 @@ export class Viewport3D {
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
-  constructor() {
+  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void }) {
+    this.onNotify = opts?.onNotify;
     const initialSettings = settingsStore.get();
     this.fpsGovernor = new AdaptiveFpsGovernor(
       probeBrowserDeviceCapabilities({
@@ -1845,6 +1848,9 @@ export class Viewport3D {
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
+    if (!this.paneVisible) {
+      this.post({ type: 'cgs:set-render-paused', paused: true });
+    }
     if (this.pendingCaptures.size > 0) {
       for (const reqId of this.pendingCaptures.keys()) {
         this.postRaw({ type: 'cgs:capture-frame', requestId: reqId });
@@ -2016,7 +2022,13 @@ export class Viewport3D {
         }
         return panel;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load RenderStudioPanel:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load 3D Render Studio', msg);
+        return null;
+      })
       .finally(() => {
         this.renderStudioLoading = null;
       });
@@ -2312,14 +2324,17 @@ export class Viewport3D {
     this.post(payload);
   }
 
-  private handleMessage(ev: MessageEvent): void {
-    if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
+  private isTrustedIframeMessage(
+    ev: MessageEvent,
+    expectedWin: Window | null | undefined = this.iframe?.contentWindow,
+  ): boolean {
+    if (!expectedWin || ev.source !== expectedWin) return false;
     const expectedOrigin = this.resolveIframeTargetOrigin();
     if (typeof ev.origin === 'string' && ev.origin.length > 0) {
       if (expectedOrigin && expectedOrigin !== 'null') {
-        if (ev.origin !== expectedOrigin) return;
+        if (ev.origin !== expectedOrigin) return false;
       } else if (ev.origin !== 'null') {
-        return;
+        return false;
       }
     } else if (
       typeof window !== 'undefined' &&
@@ -2328,8 +2343,13 @@ export class Viewport3D {
       expectedOrigin &&
       expectedOrigin !== 'null'
     ) {
-      return;
+      return false;
     }
+    return true;
+  }
+
+  private handleMessage(ev: MessageEvent): void {
+    if (!this.iframe || !this.isTrustedIframeMessage(ev, this.iframe.contentWindow)) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
 
@@ -3035,7 +3055,7 @@ export class Viewport3D {
       };
       const onMsg = (ev: MessageEvent) => {
         const d = ev.data as { type?: string; requestId?: string; cube?: unknown } | null;
-        if (ev.source !== win || d?.type !== 'cgs:export-cube-result' || d.requestId !== requestId) return;
+        if (ev.source !== win || d?.type !== 'cgs:export-cube-result' || d.requestId !== requestId || !this.isTrustedIframeMessage(ev, win)) return;
         done(d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null);
       };
       const timer = window.setTimeout(() => done(null), timeoutMs);
@@ -3057,13 +3077,24 @@ export class Viewport3D {
       };
       const onMsg = (ev: MessageEvent) => {
         const d = ev.data as Record<string, unknown> | null;
-        if (ev.source !== win || d?.type !== `${type}-result` || d.requestId !== requestId) return;
+        if (!this.isTrustedIframeMessage(ev, win) || d?.type !== `${type}-result` || d.requestId !== requestId) return;
         done(d);
       };
       const timer = window.setTimeout(() => done(null), timeoutMs);
       window.addEventListener('message', onMsg);
       this.postRaw({ ...payload, type, requestId });
     });
+  }
+
+  setPaneVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.paneVisible === next) return;
+    this.paneVisible = next;
+    this.postRaw({ type: 'cgs:set-render-paused', paused: !next });
+  }
+
+  isPaneVisible(): boolean {
+    return this.paneVisible;
   }
 
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
@@ -3109,7 +3140,13 @@ export class Viewport3D {
         this.handsFreeBridge = bridge;
         return bridge;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load HandsFreeBridge:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load hands-free camera controls', msg);
+        return null;
+      })
       .finally(() => {
         this.handsFreeBridgeLoading = null;
       });

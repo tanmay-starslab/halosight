@@ -96,7 +96,6 @@ export type ActivityRailSection =
   | 'explore'
   | 'render3d'
   | 'layers'
-  | 'labs'
   | 'favorites'
   | 'shortcuts';
 
@@ -874,11 +873,9 @@ export class ScaleRail {
   private syncActivityHighlight(ws: WorkspaceId, state: StudioState): void {
     if (isFavoritesFilter(state.suiteFilter)) {
       this.activeActivity = 'favorites';
-    } else if (ws === 'studio') {
-      this.activeActivity = 'labs';
     } else if (ws === 'cgm' && state.railCollapsed) {
       this.activeActivity = 'render3d';
-    } else if (this.activeActivity === 'labs' || this.activeActivity === 'favorites') {
+    } else if (this.activeActivity === 'favorites' || this.activeActivity === 'render3d') {
       this.activeActivity = 'explore';
     }
     this.updateActivityButtons();
