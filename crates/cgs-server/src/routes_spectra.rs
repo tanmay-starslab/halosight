@@ -1676,8 +1676,8 @@ pub(crate) async fn ray_cast_handler(
         }
         let t_voigt = std::time::Instant::now();
         let mut synthesis = req.synthesis.clone();
-        if !(synthesis.z_obs.is_finite() && synthesis.z_obs > 0.0) && z_red.is_finite() && z_red > 0.0 {
-            synthesis.z_obs = z_red;
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
         }
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
         let spectra = attach_kinematics(raw_spectra, &synthesis);
@@ -2725,8 +2725,8 @@ async fn execute_spectrum_request(
         }
         let t_voigt = std::time::Instant::now();
         let mut synthesis = synthesis;
-        if !(synthesis.z_obs.is_finite() && synthesis.z_obs > 0.0) && z_red.is_finite() && z_red > 0.0 {
-            synthesis.z_obs = z_red;
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
         }
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
@@ -2864,7 +2864,7 @@ pub(crate) async fn spectrum_get_handler(
     }
     synth.lsf = q.lsf;
     if let Some(z) = q.z_obs.filter(|v| v.is_finite() && *v >= 0.0) {
-        synth.z_obs = z;
+        synth.redshift = z;
     }
     if let Some(snr) = q.snr {
         synth.snr = Some(snr);

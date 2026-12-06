@@ -1,18 +1,199 @@
 //! Axum HTTP handlers for the RADEX / DESPOTIC Non-LTE Molecular Line RT Studio.
 //!
 //! Routes:
-//! - `POST /api/toolkits/radex/run`
-//! - `GET  /api/toolkits/radex/status`
+//! - `POST /api/toolkits/radex/run`    — runs real upstream `pythonradex` in the managed
+//!   `radex` uv env (or `CGS_PYTHON`) when `engine_mode` is `"upstream"` or `"auto"`, with
+//!   explicit `"analytical_preview"` built-in Rust fallback when unavailable or `"preview"`.
+//! - `GET  /api/toolkits/radex/status` — probes local `radex` binary and managed `radex`
+//!   uv env (`pythonradex` / `despotic` / `spectralradex`) without leaking host paths.
+//! - `POST /api/toolkits/radex/upload` — parses uploaded LAMDA `.dat` molecular datafiles
+//!   or observed SLED tables (`.csv`, `.tsv`, `.txt`, `.json`, `.fits`, `.fit`, `.hdf5`, `.h5`).
 
+use crate::{resolve_python_executable, AppState};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+const UPSTREAM_RADEX_TIMEOUT_SECS: u64 = 60;
+const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLOAD_BASE64_BYTES: usize = 16 * 1024 * 1024;
+const ALLOWED_UPLOAD_EXTENSIONS: &[&str] = &[
+    "dat", "csv", "tsv", "txt", "json", "fits", "fit", "hdf5", "h5",
+];
+const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+];
+
+#[derive(Debug, Deserialize)]
+struct UpstreamRadexWorkerOutput {
+    engine_mode: String,
+    engine_used: String,
+    engine_label: String,
+    upstream_version: Option<String>,
+    collision_rate_model: String,
+    provenance_note: String,
+    summary: cgs_core::RadexSummaryMetrics,
+    transitions: Vec<cgs_core::RadexTransitionResult>,
+    #[serde(default)]
+    observed_comparison: Option<cgs_core::ObservedSledComparison>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RadexUploadRequest {
+    pub filename: String,
+    pub content_base64: String,
+}
+
+fn resolve_radex_worker_script() -> Result<PathBuf, String> {
+    if let Ok(env_path) = std::env::var("CGS_UPSTREAM_RADEX_WORKER") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Ok(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    for c in crate::api_helpers::script_candidates("upstream_radex_worker.py") {
+        if c.is_file() {
+            return Ok(std::fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    Err(
+        "Could not locate scripts/upstream_radex_worker.py; set CGS_UPSTREAM_RADEX_WORKER"
+            .to_string(),
+    )
+}
+
+async fn invoke_radex_worker(
+    state: &AppState,
+    mode: &str,
+    stdin_json: &str,
+) -> Result<(Vec<u8>, Option<String>), (StatusCode, String)> {
+    let worker_script =
+        resolve_radex_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let (python_exe, env_group) = state
+        .envs
+        .toolkit_python("radex", resolve_python_executable);
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.env_clear();
+    for key in ALLOWED_WORKER_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    crate::envs::isolate_managed_python(&mut cmd, env_group);
+    cmd.env("PYTHONUNBUFFERED", "1")
+        .env("NUMBA_CACHE_DIR", std::env::temp_dir().join("halosight_numba_cache"))
+        .arg(&worker_script)
+        .arg("--mode")
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to spawn upstream RADEX worker: {e}"),
+        )
+    })?;
+
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(stdin_json.as_bytes()).await;
+        let _ = stdin_pipe.shutdown().await;
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let wait_res = tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_RADEX_TIMEOUT_SECS),
+        async {
+            let mut out_buf = Vec::new();
+            let mut err_buf = Vec::new();
+            let read_out = async {
+                if let Some(ref mut s) = stdout_pipe {
+                    let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
+                    let _ = limited.read_to_end(&mut out_buf).await;
+                }
+            };
+            let read_err = async {
+                if let Some(ref mut s) = stderr_pipe {
+                    let mut limited = s.take(64 * 1024);
+                    let _ = limited.read_to_end(&mut err_buf).await;
+                }
+            };
+            tokio::join!(read_out, read_err);
+            let status = child.wait().await;
+            (status, out_buf, err_buf)
+        },
+    )
+    .await;
+
+    let (status, out_buf, err_buf) = match wait_res {
+        Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
+        Ok((Err(e), _, _)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Upstream RADEX worker wait failed: {e}"),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "Upstream RADEX worker timed out".to_string(),
+            ));
+        }
+    };
+
+    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "Upstream RADEX worker output exceeded 8 MiB".to_string(),
+        ));
+    }
+
+    if !status.success() {
+        let stderr_tail = String::from_utf8_lossy(&err_buf);
+        let snippet: String = stderr_tail.trim().chars().take(400).collect();
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            if snippet.is_empty() {
+                "Upstream RADEX worker exited with an error".to_string()
+            } else {
+                snippet
+            },
+        ));
+    }
+
+    Ok((out_buf, env_group.map(ToOwned::to_owned)))
+}
 
 /// Run the RADEX / DESPOTIC Non-LTE Molecular Line RT Studio.
 ///
 /// If `preset` is supplied in the JSON payload, preset defaults are seeded first and
 /// any explicitly supplied non-null fields override them.
 pub async fn radex_run_handler(
+    State(state): State<AppState>,
     Json(raw_payload): Json<Value>,
 ) -> Result<Json<cgs_core::RadexRunResponse>, (StatusCode, Json<Value>)> {
     let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
@@ -53,7 +234,96 @@ pub async fn radex_run_handler(
         )
     })?;
 
-    let resp = tokio::task::spawn_blocking(move || cgs_core::run_radex_studio(&req))
+    let sanitized_req = req.sanitized();
+    let mode_str = sanitized_req
+        .engine_mode
+        .as_deref()
+        .unwrap_or("auto");
+    if !matches!(mode_str, "auto" | "upstream" | "preview") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Invalid engine_mode '{mode_str}'. Expected 'auto', 'upstream', or 'preview'."
+                )
+            })),
+        ));
+    }
+
+    if mode_str != "preview" {
+        let stdin_json = serde_json::to_string(&sanitized_req).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to serialize RADEX request: {e}") })),
+            )
+        })?;
+
+        match invoke_radex_worker(&state, "run", &stdin_json).await {
+            Ok((out_buf, env_group)) => {
+                match serde_json::from_slice::<UpstreamRadexWorkerOutput>(&out_buf) {
+                    Ok(parsed) => {
+                        let radex_inp = cgs_core::generate_radex_inp(&sanitized_req);
+                        let run_despotic_py = cgs_core::generate_run_despotic_py(&sanitized_req);
+                        let resp = cgs_core::RadexRunResponse {
+                            toolkit_id: "radex".to_string(),
+                            engine_mode: parsed.engine_mode,
+                            engine_used: parsed.engine_used,
+                            engine_label: parsed.engine_label,
+                            upstream_version: parsed.upstream_version,
+                            env_group,
+                            fallback_reason: None,
+                            collision_rate_model: parsed.collision_rate_model,
+                            provenance_note: parsed.provenance_note,
+                            config: sanitized_req,
+                            summary: parsed.summary,
+                            transitions: parsed.transitions,
+                            observed_comparison: parsed.observed_comparison,
+                            radex_inp,
+                            run_despotic_py,
+                            bibtex: cgs_core::RADEX_DESPOTIC_BIBTEX.to_string(),
+                        };
+                        return Ok(Json(resp));
+                    }
+                    Err(e) => {
+                        if mode_str == "upstream" {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({
+                                    "error": format!("Invalid JSON from upstream RADEX worker: {e}")
+                                })),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err((status, msg)) => {
+                if mode_str == "upstream" {
+                    return Err((
+                        status,
+                        Json(json!({
+                            "error": msg,
+                            "install_hint": "Install the managed radex uv env (POST /api/envs/radex/install) for upstream pythonradex."
+                        })),
+                    ));
+                }
+                let req_clone = sanitized_req.clone();
+                let mut resp = tokio::task::spawn_blocking(move || cgs_core::run_radex_studio(&req_clone))
+                    .await
+                    .map_err(|err| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": format!("RADEX solver task failed: {err}") })),
+                        )
+                    })?;
+                resp.fallback_reason = Some(format!(
+                    "Upstream pythonradex unavailable ({msg}); ran Analytical Preview (Built-in Rust)."
+                ));
+                return Ok(Json(resp));
+            }
+        }
+    }
+
+    let resp = tokio::task::spawn_blocking(move || cgs_core::run_radex_studio(&sanitized_req))
         .await
         .map_err(|err| {
             (
@@ -65,18 +335,82 @@ pub async fn radex_run_handler(
     Ok(Json(resp))
 }
 
-/// Detect whether local external `radex`, `despotic`, or `spectralradex` tools are installed.
+/// Detect whether local external `radex`, `pythonradex`, `despotic`, or `spectralradex` tools are installed.
 pub async fn radex_status_handler(
+    State(state): State<AppState>,
 ) -> Result<Json<cgs_core::RadexBridgeStatus>, (StatusCode, Json<Value>)> {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_radex_bridge)
-        .await
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("RADEX status probe failed: {err}") })),
-            )
-        })?;
+    let (python_exe, env_group) = state
+        .envs
+        .toolkit_python("radex", resolve_python_executable);
+    let env_group_owned = env_group.map(ToOwned::to_owned);
+    let status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_radex_bridge_with_python(
+            Some(&python_exe),
+            env_group_owned.as_deref(),
+            None,
+        )
+    })
+    .await
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("RADEX status probe failed: {err}") })),
+        )
+    })?;
     Ok(Json(status))
+}
+
+/// Upload a LAMDA `.dat` molecular datafile or observed SLED table (`.csv`, `.tsv`, `.json`, `.fits`, `.hdf5`).
+pub async fn radex_upload_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<RadexUploadRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if payload.content_base64.len() > MAX_UPLOAD_BASE64_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "Uploaded file exceeds 16 MiB limit." })),
+        ));
+    }
+    let ext = PathBuf::from(&payload.filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_UPLOAD_EXTENSIONS.contains(&ext.as_str()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Unsupported file extension '.{ext}'. Allowed: {}",
+                    ALLOWED_UPLOAD_EXTENSIONS.join(", ")
+                )
+            })),
+        ));
+    }
+
+    let stdin_json = serde_json::to_string(&json!({
+        "filename": payload.filename,
+        "content_base64": payload.content_base64,
+    }))
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to serialize upload: {e}") })),
+        )
+    })?;
+
+    let (out_buf, _env_group) = invoke_radex_worker(&state, "parse-upload", &stdin_json)
+        .await
+        .map_err(|(status, msg)| (status, Json(json!({ "error": msg }))))?;
+
+    let parsed: Value = serde_json::from_slice(&out_buf).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("Invalid JSON from RADEX upload parser: {e}") })),
+        )
+    })?;
+
+    Ok(Json(parsed))
 }
 
 #[cfg(test)]
@@ -90,9 +424,14 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let ui_dir = crate::test_temp::unique_test_dir("cgs_radex_ui");
+        let cache_dir = crate::test_temp::unique_test_dir("cgs_radex_cache");
+        let state = AppState::new(ui_dir, cache_dir);
         Router::new()
             .route("/api/toolkits/radex/run", post(radex_run_handler))
             .route("/api/toolkits/radex/status", get(radex_status_handler))
+            .route("/api/toolkits/radex/upload", post(radex_upload_handler))
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -101,7 +440,8 @@ mod tests {
         let body = serde_json::json!({
             "preset": "starburst_ulirg",
             "t_kin_k": 95.0,
-            "geometry": "uniform_sphere"
+            "geometry": "uniform_sphere",
+            "engine_mode": "preview"
         });
         let req = Request::builder()
             .method("POST")
@@ -122,6 +462,8 @@ mod tests {
             serde_json::from_slice(&bytes).expect("parse RadexRunResponse");
 
         assert_eq!(parsed.toolkit_id, "radex");
+        assert_eq!(parsed.engine_mode, "analytical_preview");
+        assert_eq!(parsed.engine_used, "builtin_rust");
         assert_eq!(parsed.transitions.len(), 12);
         assert!((parsed.config.t_kin_k - 95.0).abs() < 1e-6);
         assert_eq!(parsed.config.geometry, cgs_core::RadexGeometry::UniformSphere);
@@ -131,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_radex_run_endpoint_rejects_invalid_molecule() {
+    async fn test_radex_run_endpoint_rejects_invalid_molecule_and_engine_mode() {
         let app = test_router();
         let body = serde_json::json!({
             "molecule": "invalid_species_xyz"
@@ -143,8 +485,20 @@ mod tests {
             .body(Body::from(body.to_string()))
             .expect("build request");
 
-        let resp = app.oneshot(req).await.expect("dispatch request");
+        let resp = app.clone().oneshot(req).await.expect("dispatch request");
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_engine = serde_json::json!({
+            "engine_mode": "nonexistent_engine"
+        });
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/radex/run")
+            .header("content-type", "application/json")
+            .body(Body::from(bad_engine.to_string()))
+            .expect("build request");
+        let resp2 = app.oneshot(req2).await.expect("dispatch request");
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -182,7 +536,8 @@ mod tests {
         let body = serde_json::json!({
             "preset": null,
             "t_kin_k": 42.0,
-            "log_n_h2": 3.5
+            "log_n_h2": 3.5,
+            "engine_mode": "preview"
         });
         let req = Request::builder()
             .method("POST")
@@ -213,10 +568,10 @@ mod tests {
             "analytic_lamda_calibrated_approximation"
         );
 
-        // Also verify omitted preset with custom parameter override clears preset provenance
         let app2 = test_router();
         let body2 = serde_json::json!({
-            "t_kin_k": 55.0
+            "t_kin_k": 55.0,
+            "engine_mode": "preview"
         });
         let req2 = Request::builder()
             .method("POST")
@@ -239,5 +594,46 @@ mod tests {
             "Custom overrides without preset must clear default preset provenance"
         );
         assert!((parsed2.config.t_kin_k - 55.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_radex_upload_endpoint_parses_csv_and_rejects_bad_extension() {
+        let app = test_router();
+        // Base64 of "j_upper,flux_cgs,uncertainty\n1,1.2e-7,1.0e-8\n2,8.5e-7,5.0e-8\n"
+        let b64 =
+            "al91cHBlcixmbHV4X2Nncyx1bmNlcnRhaW50eQoxLDEuMmUtNywxLjBlLTgKMiw4LjVlLTcsNS4wZS04Cg==";
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/radex/upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "filename": "observed_co.csv",
+                    "content_base64": b64
+                })
+                .to_string(),
+            ))
+            .expect("build request");
+        let resp = app.clone().oneshot(req).await.expect("dispatch request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["kind"], "observed_sled");
+        assert_eq!(parsed["row_count"], 2);
+
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/radex/upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "filename": "malware.exe",
+                    "content_base64": b64
+                })
+                .to_string(),
+            ))
+            .expect("build request");
+        let bad_resp = app.oneshot(bad_req).await.expect("dispatch request");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

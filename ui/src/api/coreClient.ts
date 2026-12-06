@@ -2831,7 +2831,7 @@ export async function castSightlineRay(params: {
           ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
             ? { lsf: controls.uvLsf }
             : {}),
-          z_obs:
+          redshift:
             typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
               ? zObs
               : Number.isFinite(object.redshift) && object.redshift > 0

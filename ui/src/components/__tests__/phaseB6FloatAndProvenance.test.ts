@@ -291,6 +291,12 @@ class MiniNode {
   }
 }
 
+class MiniTextNode extends MiniNode {
+  constructor(public textContent: string) {
+    super();
+  }
+}
+
 class MiniElement extends MiniNode {
   readonly tagName: string;
   id = '';
@@ -322,11 +328,26 @@ class MiniElement extends MiniNode {
     }
   }
   get innerHTML(): string {
-    return this._innerHTML;
+    if (this._innerHTML) return this._innerHTML;
+    return this.childNodes
+      .map((child) => {
+        if (child instanceof MiniTextNode) return child.textContent;
+        if (child instanceof MiniElement) return child.serializeOuter();
+        return '';
+      })
+      .join('');
   }
   set innerHTML(val: string) {
     this._innerHTML = val;
     this.childNodes.length = 0;
+  }
+  serializeOuter(): string {
+    const attrsStr = Array.from(this.attrs.entries())
+      .map(([k, v]) => ` ${k}="${v}"`)
+      .join('');
+    const tag = this.tagName.toLowerCase();
+    const content = this.innerHTML || this.textContent;
+    return `<${tag}${attrsStr}>${content}</${tag}>`;
   }
   appendChild<T extends MiniNode>(child: T): T {
     if (child.parentNode) child.remove();
@@ -359,17 +380,42 @@ class MiniElement extends MiniNode {
   focus(): void {
     fakeActiveElement = this;
   }
-  closest(selector: string): MiniElement | null {
-    if (selector === '[data-action="open-backend-settings"]' && this.attrs.get('data-action') === 'open-backend-settings') {
-      return this;
+  private matchesSelector(selector: string): boolean {
+    if (selector === '[data-action="open-backend-settings"]') {
+      return this.attrs.get('data-action') === 'open-backend-settings' || this.dataset.action === 'open-backend-settings';
     }
+    if (selector.startsWith('.')) {
+      return this.classList.contains(selector.slice(1));
+    }
+    const attrMatch = selector.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+    if (attrMatch) {
+      return this.attrs.get(attrMatch[1]) === attrMatch[2];
+    }
+    return this.tagName === selector.toUpperCase();
+  }
+  closest(selector: string): MiniElement | null {
+    if (this.matchesSelector(selector)) return this;
     return this.parentNode ? this.parentNode.closest(selector) : null;
   }
-  querySelector(): MiniElement | null {
+  querySelector(selector: string): MiniElement | null {
+    for (const child of this.childNodes) {
+      if (child instanceof MiniElement) {
+        if (child.matchesSelector(selector)) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+    }
     return null;
   }
-  querySelectorAll(): MiniElement[] {
-    return [];
+  querySelectorAll(selector: string): MiniElement[] {
+    const out: MiniElement[] = [];
+    for (const child of this.childNodes) {
+      if (child instanceof MiniElement) {
+        if (child.matchesSelector(selector)) out.push(child);
+        out.push(...child.querySelectorAll(selector));
+      }
+    }
+    return out;
   }
 }
 
@@ -390,6 +436,7 @@ function installMiniDom(): () => void {
       return fakeActiveElement;
     },
     createElement: (tag: string) => new MiniElement(tag),
+    createTextNode: (text: string) => new MiniTextNode(text),
     createComment: () => new MiniNode(),
     addEventListener: () => {},
     removeEventListener: () => {},
@@ -478,6 +525,18 @@ describe('Phase B6: Multi-Toolkit Floating Windows & Live Provenance Pill', () =
       stopPropagation: () => {},
     });
     assert.deepEqual(openedSettingsFor, ['cloudy']);
+
+    // Provenance button node identity and focus are preserved across store & backend updates
+    const provBtn = cloudyCard.querySelector('[data-action="open-backend-settings"]');
+    assert.ok(provBtn, 'provenance button should exist in floating toolkit card');
+    provBtn.focus();
+    assert.equal(fakeActiveElement, provBtn);
+    settingsStore.setBackendMode('cloudy', 'auto');
+    setCachedBackendsStatus(makeMockPayload());
+    const provBtnAfter = cloudyCard.querySelector('[data-action="open-backend-settings"]');
+    assert.equal(provBtnAfter, provBtn, 'in-place update must preserve provenance button DOM node');
+    assert.equal(fakeActiveElement, provBtn, 'in-place update must preserve keyboard focus on provenance button');
+    assert.equal(provBtn.getAttribute('data-provenance'), 'native');
   });
 
   it('resolves multi-package toolkits per package before aggregating and publishes cache resets cleanly', () => {

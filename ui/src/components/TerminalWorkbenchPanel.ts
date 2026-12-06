@@ -692,6 +692,8 @@ export interface TerminalWorkbenchPanelOptions {
   floatingWindowManager?: FloatingWindowManager;
   mode?: 'embedded' | 'drawer';
   onNotify?: (title: string, subtitle?: string) => void;
+  onBeforeFloat?: () => void;
+  onFloatChange?: (floated: boolean) => void;
   onToggleFloatingDrawer?: () => void;
   onCloseDrawer?: () => void;
   /** Opens the PTY shell view; injectable for tests. */
@@ -734,6 +736,8 @@ export class TerminalWorkbenchPanel {
   private readonly windowManager: FloatingWindowManager;
   private readonly mode: 'embedded' | 'drawer';
   private readonly onNotify?: (title: string, subtitle?: string) => void;
+  private readonly onBeforeFloat?: () => void;
+  private readonly onFloatChange?: (floated: boolean) => void;
   private readonly onToggleFloatingDrawer?: () => void;
   private readonly onCloseDrawer?: () => void;
 
@@ -790,6 +794,8 @@ export class TerminalWorkbenchPanel {
     this.windowManager = opts.floatingWindowManager ?? defaultFloatingWindowManager;
     this.mode = opts.mode ?? 'embedded';
     this.onNotify = opts.onNotify;
+    this.onBeforeFloat = opts.onBeforeFloat;
+    this.onFloatChange = opts.onFloatChange;
     this.onToggleFloatingDrawer = opts.onToggleFloatingDrawer;
     this.onCloseDrawer = opts.onCloseDrawer;
     this.ptyOpener = opts.ptyOpener ?? openPtyTerminal;
@@ -1105,14 +1111,23 @@ export class TerminalWorkbenchPanel {
     return id !== null && this.streamConnected.has(id);
   }
 
+  focusFloatingWindow(): boolean {
+    if (!this.floatingHandle) return false;
+    this.onBeforeFloat?.();
+    this.floatingHandle.restore();
+    return this.floatingHandle.focus();
+  }
+
   toggleFloatWindow(): boolean {
     if (this.destroyed) return false;
     if (this.floatingHandle) {
       const id = this.floatingHandle.id;
       this.windowManager.dockWindow(id);
       this.syncFloatButtonState(false);
+      this.onFloatChange?.(false);
       return false;
     }
+    this.onBeforeFloat?.();
     const handle = this.windowManager.floatElement(this.el, {
       id: 'terminal-workbench',
       title: 'Science Terminal Workbench',
@@ -1126,14 +1141,17 @@ export class TerminalWorkbenchPanel {
       onDock: () => {
         this.floatingHandle = null;
         this.syncFloatButtonState(false);
+        this.onFloatChange?.(false);
       },
       onClose: () => {
         this.floatingHandle = null;
         this.syncFloatButtonState(false);
+        this.onFloatChange?.(false);
       },
     });
     this.floatingHandle = handle;
     this.syncFloatButtonState(true);
+    this.onFloatChange?.(true);
     this.focusInput();
     return true;
   }

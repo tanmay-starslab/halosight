@@ -154,6 +154,7 @@ fn fit(
             flux_err,
             resolving_power: None,
             lsf: None,
+            redshift: None,
         }],
         lsf,
         null_test: true,

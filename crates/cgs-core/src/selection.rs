@@ -1187,7 +1187,7 @@ pub fn synthesize_subset_ion_profiles(
         resolving_power_euv: None,
         resolving_power_xray: None,
         lsf: None,
-        z_obs: 0.0,
+        redshift: 0.0,
         snr: None,
         b_turb_kms: 10.0,
         noise_seed: 0,
