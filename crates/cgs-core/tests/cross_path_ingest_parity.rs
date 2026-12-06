@@ -451,6 +451,14 @@ with h5py.File(eagle_path, "w") as f:
     .expect("convert EAGLE");
 
     assert_eq!(rust_eagle.len(), py_eagle.len());
+    assert!(
+        py_eagle.meta.cosmology.is_some(),
+        "Python write_cgs1 must preserve CGS1_FLAG_COSMOLOGY into Rust GasSnapshot::read_cgs1"
+    );
+    assert_eq!(
+        py_eagle.meta.cosmology, rust_eagle.meta.cosmology,
+        "Python CGS1 cosmology trailer must match Rust universal_import cosmology"
+    );
     for i in 0..py_eagle.len() {
         let rel_m = ((rust_eagle.mass_msun[i] - py_eagle.mass_msun[i]) / py_eagle.mass_msun[i]).abs();
         assert!(rel_m < 1e-5, "EAGLE mass mismatch at {i}: rust={} py={}", rust_eagle.mass_msun[i], py_eagle.mass_msun[i]);

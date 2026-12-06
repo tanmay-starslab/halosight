@@ -456,27 +456,6 @@ pub struct Cgs1HeaderSummary {
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
 }
 
-fn validate_cgs1_cosmology(
-    h0: f64,
-    om: f64,
-    ol: f64,
-) -> Option<crate::cosmology::FlatLcdmCosmology> {
-    let valid = h0.is_finite()
-        && h0 > 0.0
-        && h0 < 200.0
-        && om.is_finite()
-        && om > 0.0
-        && om <= 1.0
-        && ol.is_finite()
-        && ol >= 0.0
-        && (om + ol - 1.0).abs() <= 1.0e-3;
-    valid.then_some(crate::cosmology::FlatLcdmCosmology {
-        h0_kms_mpc: h0,
-        omega_m: om,
-        omega_l: ol,
-    })
-}
-
 /// Optional SoA per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]` (CGS1 v4).
 #[derive(Debug, Clone, Default)]
 pub struct ElementAbundances {
@@ -1795,7 +1774,7 @@ impl GasSnapshot {
             let h0 = r.read_f64::<LittleEndian>()?;
             let om = r.read_f64::<LittleEndian>()?;
             let ol = r.read_f64::<LittleEndian>()?;
-            validate_cgs1_cosmology(h0, om, ol)
+            crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol)
         } else {
             None
         };
@@ -2099,7 +2078,7 @@ impl GasSnapshot {
                     let h0 = r.read_f64::<LittleEndian>()?;
                     let om = r.read_f64::<LittleEndian>()?;
                     let ol = r.read_f64::<LittleEndian>()?;
-                    cosmology = validate_cgs1_cosmology(h0, om, ol);
+                    cosmology = crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol);
                 }
             }
         }
@@ -4861,6 +4840,38 @@ mod tests {
             direct.meta.sanitized_counts.get("element_abundances.h_frac"),
             Some(&3)
         );
+    }
+
+    #[test]
+    fn r23_read_cgs1_rejects_malformed_cosmology_trailers() {
+        let base = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+
+        // Valid flat cosmology round-trips intact.
+        let mut valid = base.clone();
+        valid.meta.cosmology = crate::cosmology::FlatLcdmCosmology::from_header(0.702, 0.272, 0.728);
+        let mut buf = Vec::new();
+        valid.write_cgs1(&mut buf).unwrap();
+        let decoded = GasSnapshot::read_cgs1(buf.as_slice(), "valid".into()).unwrap();
+        assert_eq!(decoded.meta.cosmology, valid.meta.cosmology);
+
+        // Malformed trailers (zeroed, negative, non-flat, out-of-range H0) must decode to None.
+        let bad_cases = [
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 0.0 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.3, omega_l: 1.3 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.3, omega_l: 0.5 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 250.0, omega_m: 0.3, omega_l: 0.7 },
+        ];
+        for bad in bad_cases {
+            let mut s = base.clone();
+            s.meta.cosmology = Some(bad);
+            let mut bytes = Vec::new();
+            s.write_cgs1(&mut bytes).unwrap();
+            let rt = GasSnapshot::read_cgs1(bytes.as_slice(), "bad".into()).unwrap();
+            assert_eq!(
+                rt.meta.cosmology, None,
+                "malformed CGS1 cosmology trailer {bad:?} must be rejected to None"
+            );
+        }
     }
 
     #[test]
