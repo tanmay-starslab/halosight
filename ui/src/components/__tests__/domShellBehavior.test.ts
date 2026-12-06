@@ -5,12 +5,18 @@ import { TopHeader, type TopHeaderActions } from '../TopHeader';
 import { ScaleRail } from '../ScaleRail';
 import { ensureFullCatalogLoaded } from '../../data/catalog';
 import { installUnifiedTooltip, unifiedTooltip } from '../../lib/unifiedTooltip';
-import { bindRovingTablist } from '../../lib/rovingTablist';
+import {
+  bindRovingTablist,
+  installDelegatedRovingTablist,
+  syncRovingTablistState,
+} from '../../lib/rovingTablist';
 import { SAVED_SUITE_FILTER } from '../../lib/objectFilter';
+import { SPLIT_RATIO_STORAGE_KEY, SplitPane } from '../SplitPane';
+import { PopoutToolbar, WorkspaceBar } from '../WorkspaceBar';
 import { settingsStore } from '../../state/settings';
 import { shortcutsStore } from '../../state/shortcutsStore';
 import { store } from '../../state/store';
-import { workspaceRouter, type WorkspaceId } from '../../state/workspaceRouter';
+import { WORKSPACES, workspaceRouter, type WorkspaceId } from '../../state/workspaceRouter';
 
 function makeHeaderActions(overrides: Partial<TopHeaderActions> = {}): TopHeaderActions {
   return {
@@ -523,6 +529,236 @@ describe('Shell DOM behavior (happy-dom)', () => {
           sortBy: prevState.sortBy,
         });
         workspaceRouter.setActive(prevWs, { updateUrl: false });
+      }
+    });
+  });
+
+  it('R17: rovingTablist ignores hidden, CSS-hidden, aria-hidden, disabled, and aria-disabled tabs and never leaves tabindex="0" on tabs[0] when unavailable', async () => {
+    await withDom(({ window, document }) => {
+      const tablist = document.createElement('div');
+      tablist.setAttribute('role', 'tablist');
+      tablist.innerHTML = `
+        <button type="button" role="tab" id="t0" hidden>HiddenAttr</button>
+        <button type="button" role="tab" id="t1" style="display: none">CssHidden</button>
+        <button type="button" role="tab" id="t2" aria-hidden="true">AriaHidden</button>
+        <button type="button" role="tab" id="t3" aria-disabled="true">AriaDisabled</button>
+        <button type="button" role="tab" id="t4">VisibleOne</button>
+        <button type="button" role="tab" id="t5" class="hidden">ClassHidden</button>
+        <button type="button" role="tab" id="t6">VisibleTwo</button>
+      `;
+      document.body.appendChild(tablist);
+      const t0 = document.getElementById('t0') as HTMLButtonElement;
+      const t1 = document.getElementById('t1') as HTMLButtonElement;
+      const t2 = document.getElementById('t2') as HTMLButtonElement;
+      const t3 = document.getElementById('t3') as HTMLButtonElement;
+      const t4 = document.getElementById('t4') as HTMLButtonElement;
+      const t5 = document.getElementById('t5') as HTMLButtonElement;
+      const t6 = document.getElementById('t6') as HTMLButtonElement;
+      const allTabs = [t0, t1, t2, t3, t4, t5, t6];
+
+      // Even if isSelected returns true for hidden tabs[0], tabindex="0" must land on first available visible tab t4
+      syncRovingTablistState(allTabs, (tab) => tab === t0);
+      assert.equal(t0.tabIndex, -1);
+      assert.equal(t0.getAttribute('tabindex'), '-1');
+      assert.equal(t0.getAttribute('aria-selected'), 'false');
+      assert.equal(t4.tabIndex, 0);
+      assert.equal(t4.getAttribute('tabindex'), '0');
+
+      // Delegated roving tablist skips all hidden/disabled tabs and fixes stale tabindex="0" on hidden tabs on focusin
+      t0.tabIndex = 0;
+      t0.setAttribute('tabindex', '0');
+      t4.tabIndex = -1;
+      t4.setAttribute('tabindex', '-1');
+      t6.setAttribute('aria-selected', 'true');
+
+      const cleanupDelegated = installDelegatedRovingTablist(document);
+      try {
+        t4.focus();
+        t4.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }) as unknown as Event);
+        assert.equal(t0.getAttribute('tabindex'), '-1', 'Hidden tabs[0] must lose stale tabindex="0"');
+        assert.equal(t6.getAttribute('tabindex'), '0', 'Selected visible tab t6 must receive tabindex="0"');
+
+        // ArrowRight from t4 skips t5 (.hidden) and lands on t6
+        t4.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, t6);
+        assert.equal(t6.getAttribute('aria-selected'), 'true');
+
+        // Home lands on t4 (first available), skipping t0..t3
+        t6.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, t4);
+
+        // End lands on t6 (last available)
+        t4.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, t6);
+      } finally {
+        cleanupDelegated();
+      }
+    });
+  });
+
+  it('R17: WorkspaceBar and PopoutToolbar mount in happy-dom and synchronize tabs, keyboard nav, peers, and return action', async () => {
+    await withDom(({ window, document }) => {
+      const prevWs = workspaceRouter.getActive();
+      const selected: WorkspaceId[] = [];
+      const popped: WorkspaceId[] = [];
+      let returned = 0;
+
+      const bar = new WorkspaceBar({
+        onSelectWorkspace: (ws) => {
+          selected.push(ws);
+          workspaceRouter.setActive(ws, { updateUrl: false });
+        },
+        onPopOutWorkspace: (ws) => popped.push(ws),
+      });
+      const popout = new PopoutToolbar({
+        onReturnToMain: () => {
+          returned += 1;
+        },
+      });
+      document.body.append(bar.el, popout.el);
+
+      try {
+        const tabs = Array.from(bar.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        assert.equal(tabs.length, WORKSPACES.length);
+        for (const ws of WORKSPACES) {
+          const btn = bar.el.querySelector<HTMLButtonElement>(`#cgs-ws-tab-${ws.id}`);
+          assert.ok(btn, `Expected tab #cgs-ws-tab-${ws.id}`);
+          assert.equal(btn.getAttribute('aria-controls'), `cgs-ws-panel-${ws.id}`);
+        }
+
+        const fitsBtn = bar.el.querySelector<HTMLButtonElement>('#cgs-ws-tab-fits')!;
+        fitsBtn.click();
+        assert.deepEqual(selected, ['fits']);
+        assert.equal(fitsBtn.getAttribute('aria-selected'), 'true');
+        assert.equal(fitsBtn.tabIndex, 0);
+        assert.equal(popout.el.querySelector('[data-slot="popout-ws-label"]')?.textContent, '2D Maps');
+
+        // Keyboard ArrowRight from fits -> spectra
+        fitsBtn.focus();
+        fitsBtn.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        const spectraBtn = bar.el.querySelector<HTMLButtonElement>('#cgs-ws-tab-spectra')!;
+        assert.equal(document.activeElement, spectraBtn);
+        assert.deepEqual(selected, ['fits', 'spectra']);
+        assert.equal(popout.el.querySelector('[data-slot="popout-ws-label"]')?.textContent, 'Spectra');
+
+        // Popout button and return button
+        bar.el.querySelector<HTMLButtonElement>('[data-action="popout-workspace"]')?.click();
+        assert.deepEqual(popped, ['spectra']);
+
+        popout.el.querySelector<HTMLButtonElement>('[data-action="return-main-window"]')?.click();
+        assert.equal(returned, 1);
+
+        // Theme toggle on PopoutToolbar
+        const prevTheme = store.get().theme;
+        popout.el.querySelector<HTMLButtonElement>('[data-action="popout-toggle-theme"]')?.click();
+        assert.notEqual(store.get().theme, prevTheme);
+        store.patch({ theme: prevTheme });
+      } finally {
+        bar.destroy();
+        popout.destroy();
+        workspaceRouter.setActive(prevWs, { updateUrl: false });
+      }
+    });
+  });
+
+  it('R17: SplitPane supports keyboard resize (horizontal & vertical), StorageEvent cross-tab sync, and ARIA tabpanel transitions', async () => {
+    await withDom(({ window, document }) => {
+      const prevLayout = store.get().layoutMode;
+      const prevSwap = store.get().swapPanes;
+      const prevWs = workspaceRouter.getActive();
+      const prevStoredRatio = window.localStorage.getItem(SPLIT_RATIO_STORAGE_KEY);
+
+      workspaceRouter.setActive('cgm', { updateUrl: false });
+      store.patch({ layoutMode: 'split', swapPanes: false });
+
+      const left = document.createElement('div');
+      const right = document.createElement('div');
+      let resizeCount = 0;
+      const split = new SplitPane(left, right, () => {
+        resizeCount += 1;
+      });
+      document.body.appendChild(split.el);
+
+      try {
+        split.setRatio(0.42, true);
+        const divider = split.el.querySelector<HTMLElement>('.split-divider')!;
+        const leftPane = split.el.querySelector<HTMLElement>('#cgs-ws-panel-cgm')!;
+        const rightPane = split.el.querySelector<HTMLElement>('#cgs-ws-panel-spectra')!;
+
+        assert.equal(divider.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(divider.getAttribute('aria-valuenow'), '42');
+        assert.equal(rightPane.getAttribute('role'), 'region');
+
+        // Horizontal keyboard resize
+        divider.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(Math.round(split.getRatio() * 100), 44);
+        assert.equal(divider.getAttribute('aria-valuenow'), '44');
+
+        // Home resets to default 42%
+        divider.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(Math.round(split.getRatio() * 100), 42);
+
+        // Vertical stack mode (<= 820px) switches orientation & ArrowDown/ArrowUp keys
+        const origGetComputedStyle = window.getComputedStyle;
+        window.getComputedStyle = ((el: Parameters<typeof window.getComputedStyle>[0]) => {
+          if (el === (split.el as unknown)) {
+            return { flexDirection: 'column' } as ReturnType<typeof window.getComputedStyle>;
+          }
+          return origGetComputedStyle.call(window, el);
+        }) as typeof window.getComputedStyle;
+        try {
+          window.dispatchEvent(new window.Event('resize'));
+          assert.equal(divider.getAttribute('aria-orientation'), 'horizontal');
+          divider.dispatchEvent(
+            new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+          );
+          assert.equal(Math.round(split.getRatio() * 100), 44);
+        } finally {
+          window.getComputedStyle = origGetComputedStyle;
+        }
+
+        // StorageEvent cross-tab sync
+        window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, '0.6000');
+        window.dispatchEvent(
+          new window.StorageEvent('storage', {
+            key: SPLIT_RATIO_STORAGE_KEY,
+            newValue: '0.6000',
+          }),
+        );
+        assert.equal(Math.round(split.getRatio() * 100), 60);
+        assert.equal(divider.getAttribute('aria-valuenow'), '60');
+
+        // Layout transitions update ARIA tabpanel visibility cleanly
+        store.patch({ layoutMode: '3d' });
+        assert.equal(rightPane.getAttribute('aria-hidden'), 'true');
+        assert.equal(leftPane.getAttribute('aria-hidden'), null);
+
+        workspaceRouter.setActive('spectra', { updateUrl: false });
+        assert.equal(leftPane.getAttribute('aria-hidden'), 'true');
+        assert.equal(rightPane.getAttribute('role'), 'tabpanel');
+        assert.equal(rightPane.getAttribute('aria-hidden'), null);
+        assert.ok(resizeCount > 0);
+      } finally {
+        split.destroy();
+        if (prevStoredRatio === null) {
+          window.localStorage.removeItem(SPLIT_RATIO_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, prevStoredRatio);
+        }
+        workspaceRouter.setActive(prevWs, { updateUrl: false });
+        store.patch({ layoutMode: prevLayout, swapPanes: prevSwap });
       }
     });
   });
