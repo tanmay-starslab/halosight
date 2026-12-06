@@ -1017,9 +1017,15 @@ def _generate_reproducible_script(
         )
     elif engine == "ppxf":
         body = (
-            "from ppxf.ppxf import ppxf\n\n"
+            "import numpy as np\n"
+            "from ppxf.ppxf import ppxf\n"
+            "from ppxf import ppxf_util\n\n"
             f"# Full-spectrum penalized pixel fitting initialized near z={z0:.4f}\n"
-            "print('pPXF kinematics & stellar population fit template ready')\n"
+            "def run_ppxf_example(wave_a, flux, flux_err, templates, velscale=65.0):\n"
+            "    galaxy, ln_lam, velscale = ppxf_util.log_rebin(wave_a, flux, velscale=velscale)\n"
+            "    scale = np.median(galaxy[galaxy > 0])\n"
+            "    pp = ppxf(templates, galaxy / scale, flux_err / scale, velscale, start=[0.0, 150.0], degree=2, mdegree=2)\n"
+            "    return pp\n"
         )
     else:  # lenstronomy
         body = (
@@ -1044,7 +1050,30 @@ def _generate_bibtex(engine: str, sampler: str) -> str:
         "dsps": "@article{Hearin2023DSPS,\n  author  = {{Hearin}, Andrew P. and {Chaves-Montero}, Jon{\\'a}s and {Alarcon}, Alex and {Becker}, Matthew R. and {Benson}, Andrew},\n  title   = \"{Differentiable stellar population synthesis with DSPS}\",\n  journal = {\\mnras},\n  year    = 2023,\n  volume  = {521},\n  number  = {2},\n  pages   = {1741-1756},\n  doi     = {10.1093/mnras/stad456}\n}",
         "prospector": "@article{Johnson2021prospector,\n  author = {Johnson, Benjamin D. and Leja, Joel and Conroy, Charlie and Speagle, Joshua S.},\n  title = {Stellar Population Inference with Prospector},\n  journal = {ApJS},\n  volume = {254},\n  pages = {22},\n  year = {2021}\n}",
         "bagpipes": "@article{Carnall2018bagpipes,\n  author = {Carnall, A. C. and McLure, R. J. and Dunlop, J. S. and Dav{\\'e}, R.},\n  title = {Inferring the star formation histories of massive quiescent galaxies with BAGPIPES},\n  journal = {MNRAS},\n  volume = {480},\n  pages = {4379},\n  year = {2018}\n}",
-        "ppxf": "@article{Cappellari2023ppxf,\n  author = {Cappellari, Michele},\n  title = {Full spectrum fitting with photometry in pPXF},\n  journal = {MNRAS},\n  volume = {526},\n  pages = {3273},\n  year = {2023}\n}",
+        "ppxf": (
+            "@ARTICLE{Cappellari2023MNRAS.526.3273C,\n"
+            "  author = {{Cappellari}, Michele},\n"
+            "  title = \"{Full spectrum fitting with photometry in PPXF: stellar population versus dynamical masses, non-parametric star formation history and metallicity for 3200 LEGA-C galaxies at redshift z = 0.8}\",\n"
+            "  journal = {\\mnras},\n"
+            "  year = 2023,\n"
+            "  volume = {526},\n"
+            "  number = {3},\n"
+            "  pages = {3273-3300},\n"
+            "  doi = {10.1093/mnras/stad2597},\n"
+            "  adsurl = {https://ui.adsabs.harvard.edu/abs/2023MNRAS.526.3273C}\n"
+            "}\n\n"
+            "@ARTICLE{Cappellari2017MNRAS.466..798C,\n"
+            "  author = {{Cappellari}, Michele},\n"
+            "  title = \"{Improving the full spectrum fitting method: accurate convolution with Gauss-Hermite functions}\",\n"
+            "  journal = {\\mnras},\n"
+            "  year = 2017,\n"
+            "  volume = {466},\n"
+            "  number = {1},\n"
+            "  pages = {798-811},\n"
+            "  doi = {10.1093/mnras/stw3020},\n"
+            "  adsurl = {https://ui.adsabs.harvard.edu/abs/2017MNRAS.466..798C}\n"
+            "}"
+        ),
         "lenstronomy": "@article{Birrer2021lenstronomy,\n  author = {Birrer, Simon and others},\n  title = {lenstronomy II: A gravitational lensing software ecosystem},\n  journal = {JOSS},\n  volume = {6},\n  pages = {3283},\n  year = {2021}\n}",
         "emcee": "@article{ForemanMackey2013emcee,\n  author = {Foreman-Mackey, Daniel and Hogg, David W. and Lang, Dustin and Goodman, Jonathan},\n  title = {emcee: The MCMC Hammer},\n  journal = {PASP},\n  volume = {125},\n  pages = {306},\n  year = {2013}\n}",
         "dynesty": "@article{Speagle2020dynesty,\n  author = {Speagle, Joshua S.},\n  title = {dynesty: a dynamic nested sampling package for estimating Bayesian posteriors and evidences},\n  journal = {MNRAS},\n  volume = {493},\n  pages = {3132},\n  year = {2020}\n}",

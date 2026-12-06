@@ -9,6 +9,7 @@ Each directory is one environment group that HaloSight installs with one button
 | `sed` | Stellar population synthesis, SED fitting and photometry |
 | `dyn` | Galactic dynamics, cosmology and halo models |
 | `jax` | JAX-based galaxy and halo modelling |
+| `ppxf` | pPXF full-spectrum stellar kinematics and gas fitting (isolated, opt-in non-commercial licence) |
 
 - `pyproject.toml` lists the members; `[tool.halosight] selftest-imports` is what the
   self-test imports after an install. `uv.lock` pins every package with sha256 hashes
