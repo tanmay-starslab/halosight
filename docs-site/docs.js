@@ -77,12 +77,45 @@
   const sidebar = document.getElementById('docs-sidebar');
   const backdrop = document.getElementById('sidebar-backdrop');
   const menuBtn = document.getElementById('menu-toggle');
+  const mobileSidebarMq = window.matchMedia ? window.matchMedia('(max-width: 900px)') : null;
+
+  function isMobileSidebarViewport() {
+    return mobileSidebarMq ? mobileSidebarMq.matches : window.innerWidth <= 900;
+  }
+
+  function syncSidebarAccessibility() {
+    if (!sidebar) return;
+    if (isMobileSidebarViewport()) {
+      const isOpen = sidebar.classList.contains('is-open');
+      sidebar.inert = !isOpen;
+      if (isOpen) {
+        sidebar.removeAttribute('aria-hidden');
+      } else {
+        sidebar.setAttribute('aria-hidden', 'true');
+      }
+      if (menuBtn) menuBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    } else {
+      sidebar.classList.remove('is-open');
+      if (backdrop) backdrop.classList.remove('is-open');
+      sidebar.inert = false;
+      sidebar.removeAttribute('aria-hidden');
+      if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
 
   function setSidebarOpen(open) {
     if (!sidebar || !backdrop) return;
-    sidebar.classList.toggle('is-open', open);
-    backdrop.classList.toggle('is-open', open);
-    if (menuBtn) menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const nextOpen = Boolean(open) && isMobileSidebarViewport();
+    sidebar.classList.toggle('is-open', nextOpen);
+    backdrop.classList.toggle('is-open', nextOpen);
+    syncSidebarAccessibility();
+  }
+
+  syncSidebarAccessibility();
+  if (mobileSidebarMq && mobileSidebarMq.addEventListener) {
+    mobileSidebarMq.addEventListener('change', syncSidebarAccessibility);
+  } else {
+    window.addEventListener('resize', syncSidebarAccessibility);
   }
 
   if (menuBtn) {
@@ -95,6 +128,13 @@
   if (backdrop) {
     backdrop.addEventListener('click', () => setSidebarOpen(false));
   }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sidebar && sidebar.classList.contains('is-open')) {
+      setSidebarOpen(false);
+      if (menuBtn) menuBtn.focus();
+    }
+  });
 
   document.querySelectorAll('a[href^="#"]').forEach((link) => {
     link.addEventListener('click', (e) => {

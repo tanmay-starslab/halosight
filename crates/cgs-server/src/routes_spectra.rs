@@ -2189,8 +2189,21 @@ pub(crate) async fn roi_histogram_handler(
         Err(resp) => return *resp,
     };
 
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let n_bins = req.n_bins.clamp(4, 128);
-    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let center = loaded.snapshot.effective_center_kpc();
+    let half_default = (loaded.snapshot.effective_half_span_kpc(center) * 0.5).max(1.0);
     let roi = req
         .roi
         .unwrap_or(RoiBox {
@@ -2270,13 +2283,26 @@ pub(crate) async fn ray_bundle_handler(
         Err(resp) => return *resp,
     };
 
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let grid_n = req.grid_n.clamp(1, 12);
     let log_n_thresh = if req.log_n_thresh.is_finite() {
         req.log_n_thresh
     } else {
         default_bundle_log_n_thresh()
     };
-    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let center = loaded.snapshot.effective_center_kpc();
+    let half_default = (loaded.snapshot.effective_half_span_kpc(center) * 0.5).max(1.0);
     let roi = req
         .roi
         .unwrap_or(RoiBox {

@@ -621,7 +621,7 @@ function ensureFitsWorkspaceStyles(): void {
       .cgs-fits-select,
       .cgs-fits-btn,
       .cgs-fits-sync-pill {
-        height: 23px;
+        height: 24px;
         padding: 0 6px;
         font-size: 10.5px;
       }

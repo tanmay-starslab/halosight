@@ -242,6 +242,16 @@ pub async fn pty_ws_handler(
         .on_upgrade(move |socket| run_pty_socket(socket, shell, reader, slot))
 }
 
+/// Maximum queued stdin frames buffered between the WebSocket and PTY writer thread.
+pub const PTY_INPUT_QUEUE_CAP: usize = 64;
+
+fn enqueue_pty_input(
+    tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    bytes: Vec<u8>,
+) -> Result<(), std::sync::mpsc::TrySendError<Vec<u8>>> {
+    tx.try_send(bytes)
+}
+
 async fn run_pty_socket(mut socket: WebSocket, shell: PtyShell, mut reader: Box<dyn Read + Send>, _slot: PtySlot) {
     let writer = match shell.master.take_writer() {
         Ok(w) => w,
@@ -261,8 +271,9 @@ async fn run_pty_socket(mut socket: WebSocket, shell: PtyShell, mut reader: Box<
             }
         }
     });
-    // PTY writes can block while the shell is not reading; keep them off the async runtime.
-    let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // PTY writes can block while the shell is not reading; keep them off the async runtime
+    // with a bounded queue so a stalled PTY child cannot cause unbounded memory growth.
+    let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAP);
     let writer = Arc::new(std::sync::Mutex::new(writer));
     std::thread::spawn(move || {
         while let Ok(bytes) = in_rx.recv() {
@@ -289,14 +300,16 @@ async fn run_pty_socket(mut socket: WebSocket, shell: PtyShell, mut reader: Box<
             },
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Binary(bytes))) => {
-                    if in_tx.send(bytes.to_vec()).is_err() {
-                        break;
+                    match enqueue_pty_input(&in_tx, bytes.to_vec()) {
+                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                     }
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
                     Ok(ClientFrame::Input { d }) => {
-                        if in_tx.send(d.into_bytes()).is_err() {
-                            break;
+                        match enqueue_pty_input(&in_tx, d.into_bytes()) {
+                            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
                     Ok(ClientFrame::Resize { c, r }) => {
@@ -508,5 +521,21 @@ mod tests {
         .await;
         assert!(closed.is_ok(), "socket did not close after exit");
         server.abort();
+    }
+
+    #[test]
+    fn pty_input_queue_enforces_backpressure_at_cap() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAP);
+        for i in 0..PTY_INPUT_QUEUE_CAP {
+            assert!(
+                enqueue_pty_input(&tx, vec![i as u8]).is_ok(),
+                "enqueue {i} below cap should succeed"
+            );
+        }
+        let overflow = enqueue_pty_input(&tx, vec![0xff]);
+        assert!(
+            matches!(overflow, Err(std::sync::mpsc::TrySendError::Full(_))),
+            "enqueue beyond PTY_INPUT_QUEUE_CAP must fail with TrySendError::Full, got {overflow:?}"
+        );
     }
 }
