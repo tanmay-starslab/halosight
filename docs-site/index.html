@@ -689,7 +689,7 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             <code>bridge.bridge_mode</code> where applicable). Each run also returns a reproducible upstream script;
             <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>, <code>ppxf</code>, <code>radex</code>,
             <code>phoebe</code>, <code>colossus</code>, <code>pyigm</code>, <code>rebound</code>, <code>grizli</code>,
-            <code>powderday</code>, and <code>camb-class</code> (plus <code>rascas</code> when an external
+            <code>powderday</code>, <code>camb-class</code>, and <code>rockstar</code> (plus <code>rascas</code> when an external
             <code>RASCAS</code>/<code>COLT</code> binary is configured) can hand runs directly to the upstream package on
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>. Install optional upstream packages with one click in
             <strong>Settings &rarr; Scientific Backends</strong> or via <code>cgs envs install &lt;group&gt;</code>
@@ -1024,7 +1024,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
         </section>
 
         <!-- SECTION 7: REPRODUCIBLE SCIENCE & GOLDEN BENCHMARKS -->
-        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks 24 toolkit benchmarks cloudy trident voigtfit astropy colossus gala">
+        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks 25 toolkit benchmarks cloudy trident voigtfit astropy colossus gala">
           <h2>7. Reproducible Science &amp; Validation Benchmarks</h2>
 
           <h3 id="paper-packages">Export Paper Package (<code>.zip</code>) &amp; Shareable <code>.halosight.json</code></h3>
@@ -1043,8 +1043,8 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           <p>
             HaloSight's numerical accuracy is continuously verified in CI by <strong>32 Golden Science Validation Benchmarks</strong>
             in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (29 core astrophysics benchmarks held to
-            <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/CGS1 regression suites),
-            alongside 24 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+            <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
+            alongside 25 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -1101,7 +1101,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
           <div class="code-block" data-lang="bash">
-            <pre><code># Run all 32 Golden Science and 24 Toolkit Golden Validation Benchmarks locally
+            <pre><code># Run all 32 Golden Science and 25 Toolkit Golden Validation Benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           </div>
@@ -1110,8 +1110,8 @@ cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           <p>
             <code>crates/cgs-core/tests/thor_salsa_validation.rs</code> checks Voronoi column densities, Voigt optical depths
             and the curve of growth against closed-form solutions of the equations used by SALSA
-            (Nelson et al. 2025, <a href="https://arxiv.org/abs/2510.19904">arXiv:2510.19904</a>) and THOR
-            (Byrohl &amp; Nelson 2025, <a href="https://arxiv.org/abs/2507.11603">arXiv:2507.11603</a>).
+            (Nelson et al. 2025, <a href="https://arxiv.org/abs/2510.19904" target="_blank" rel="noopener noreferrer">arXiv:2510.19904</a>) and THOR
+            (Byrohl &amp; Nelson 2025, <a href="https://arxiv.org/abs/2507.11603" target="_blank" rel="noopener noreferrer">arXiv:2507.11603</a>).
             It does not run either code or compare with SALSA's published spectra yet.
           </p>
           <ul>
