@@ -37,7 +37,7 @@ UI_TOOLKIT_REGISTRY_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts"
 UI_TOOLKIT_IDS_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitIds.ts"
 
 CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".dat", ".csv", ".txt"}
-VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:\.dev\d+)?$")
 
 
 def _parse_ui_toolkit_specs() -> dict[str, dict[str, object]]:
@@ -303,7 +303,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("pyneb", "rbcodes", "ppxf", "lenstronomy", "radex"), f"{tid}: only pyneb, rbcodes, ppxf, lenstronomy, and radex endpoints can run upstream"
+            assert tid in ("pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm"), f"{tid}: only pyneb, rbcodes, ppxf, lenstronomy, radex, and pyigm endpoints can run upstream"
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
@@ -357,3 +357,22 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         assert backend_to_tid.get(bid, bid) in allowed_tids, f"{bid} is labelled upstream without an observed run or live worker"
     for tid in upstream_tids | live_worker_tids:
         assert tid in set(backend_to_tid.get(b, b) for b in exec_ids), f"{tid} runs upstream but is not in UPSTREAM_EXEC_BACKENDS"
+
+
+def test_cgm_uv_lock_pyigm_version_matches_backend_catalog_min_version() -> None:
+    """toolkits/envs/cgm/uv.lock pinned pyigm version must match BACKEND_CATALOG min_version."""
+    lock_text = (REPO_ROOT / "toolkits/envs/cgm/uv.lock").read_text(encoding="utf-8")
+    m = re.search(r'name\s*=\s*"pyigm"\s*\nversion\s*=\s*"([^"]+)"', lock_text)
+    assert m is not None, "pyigm package entry missing from toolkits/envs/cgm/uv.lock"
+    locked_ver = m.group(1)
+
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == "pyigm")
+    assert spec.min_version == locked_ver, (
+        f"cgs_backends_probe pyigm min_version ({spec.min_version}) mismatches "
+        f"toolkits/envs/cgm/uv.lock ({locked_ver})"
+    )
+    reg_text = (REPO_ROOT / "ui/src/lib/toolkitRegistry.ts").read_text(encoding="utf-8")
+    pyigm_block = reg_text.split("id: 'pyigm'", 1)[1].split("id: 'pianistpy'", 1)[0]
+    assert f"minUpstreamVersion: '{locked_ver}'" in pyigm_block, (
+        f"toolkitRegistry.ts pyigm minUpstreamVersion must match uv.lock ({locked_ver})"
+    )

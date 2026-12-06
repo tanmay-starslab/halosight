@@ -337,7 +337,8 @@ pub struct UnitConversionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
     /// Multiplicative factor converting raw smoothing length `h` to compact-support radius `H = kernel_gamma * h`.
-    /// Defaults to `1.0` (Gadget/AREPO/CGS); set to `HydroScheme/Kernel gamma` (default `sqrt(10/3) ≈ 1.825742`) for SWIFT.
+    /// Defaults to `1.0` (Gadget/AREPO/CGS); set to `HydroScheme/Kernel gamma` (default `sqrt(10/3) ≈ 1.825742`) for SWIFT,
+    /// and `(6/pi)^(1/3) ≈ 1.240701` for Enzo AMR cell widths `dx` so `(pi/6)*hsml^3 == dx^3`.
     #[serde(default = "default_hsml_kernel_gamma")]
     pub hsml_kernel_gamma: f64,
 }
@@ -521,7 +522,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
-                hsml_kernel_gamma: 1.0,
+                hsml_kernel_gamma: (6.0 / std::f64::consts::PI).cbrt(),
             },
             UnitPreset::Tipsy => Self {
                 preset,
@@ -570,7 +571,7 @@ impl UnitConversionSpec {
     }
 
     #[inline]
-    fn effective_unit_length_cm(&self) -> f64 {
+    fn safe_unit_length_cm(&self) -> f64 {
         if self.unit_length_cm.is_finite() && self.unit_length_cm > 0.0 {
             self.unit_length_cm
         } else {
@@ -579,7 +580,7 @@ impl UnitConversionSpec {
     }
 
     #[inline]
-    fn effective_unit_mass_g(&self) -> f64 {
+    fn safe_unit_mass_g(&self) -> f64 {
         if self.unit_mass_g.is_finite() && self.unit_mass_g > 0.0 {
             self.unit_mass_g
         } else {
@@ -592,7 +593,7 @@ impl UnitConversionSpec {
         if self.unit_velocity_cms.is_finite() && self.unit_velocity_cms > 0.0 {
             self.unit_velocity_cms
         } else if let Some(ut) = self.unit_time_s.filter(|t| t.is_finite() && *t > 0.0) {
-            self.effective_unit_length_cm() / ut
+            self.safe_unit_length_cm() / ut
         } else {
             1.0e5
         }
@@ -603,8 +604,8 @@ impl UnitConversionSpec {
         if let Some(ud) = self.unit_density_cgs.filter(|d| d.is_finite() && *d > 0.0) {
             ud
         } else {
-            let l = self.effective_unit_length_cm();
-            let m = self.effective_unit_mass_g();
+            let l = self.safe_unit_length_cm();
+            let m = self.safe_unit_mass_g();
             m / (l * l * l)
         }
     }
@@ -617,7 +618,7 @@ impl UnitConversionSpec {
             LengthUnit::Mpc => val * 1.0e3,
             LengthUnit::Pc => val * 1.0e-3,
             LengthUnit::Cm => val / KPC_CM,
-            LengthUnit::CodeUnit => val * (self.effective_unit_length_cm() / KPC_CM),
+            LengthUnit::CodeUnit => val * (self.safe_unit_length_cm() / KPC_CM),
         };
         let a_fac = if self.comoving_a_scaling {
             self.safe_a()
@@ -655,7 +656,7 @@ impl UnitConversionSpec {
             MassUnit::Msun => val,
             MassUnit::Msun1e10 => val * 1.0e10,
             MassUnit::Gram => val / MSUN_G,
-            MassUnit::CodeUnit => val * (self.effective_unit_mass_g() / MSUN_G),
+            MassUnit::CodeUnit => val * (self.safe_unit_mass_g() / MSUN_G),
         };
         let h_fac = if self.little_h_scaling {
             1.0 / self.safe_h()
@@ -1227,8 +1228,8 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
                 delimiter: None,
             };
         }
-        if contains_enzo_grid_token(&ascii) || fname_lower.contains("enzo") {
-            evidence.push("Enzo AMR Grid<N> group or filename match".into());
+        if contains_enzo_grid_token(&ascii) {
+            evidence.push("Enzo AMR Grid<N> group match".into());
             return FormatDetectionResult {
                 format: DatasetFormat::EnzoAmr,
                 format_id: DatasetFormat::EnzoAmr.id().into(),
@@ -1371,7 +1372,9 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
 
         // 3d. Enzo parameter + AMR grid file
         let has_enzo_keys = trimmed.contains("CosmologyCurrentRedshift")
+            || trimmed.contains("ComovingCoordinates")
             || (trimmed.contains("LengthUnits") && trimmed.contains("DensityUnits"))
+            || (trimmed.contains("LengthUnit") && trimmed.contains("DensityUnit"))
             || trimmed.contains("TopGridDimensions")
             || trimmed.contains("# ENZO_GRIDS");
         if has_enzo_keys || fname_lower.ends_with(".enzo") {
@@ -2254,62 +2257,117 @@ pub fn parse_enzo_dataset(
         (text, "")
     };
 
+    let parse_pos_finite = |key: &str, raw_val: &str| -> Result<f64, UniversalImportError> {
+        let x = raw_val.parse::<f64>().map_err(|_| {
+            UniversalImportError::InvalidFormat(format!("Invalid Enzo {key} value: '{raw_val}'"))
+        })?;
+        if !x.is_finite() || x <= 0.0 {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Enzo parameter {key} must be finite and > 0 (got {raw_val})"
+            )));
+        }
+        Ok(x)
+    };
+
     let mut redshift = 0.0_f64;
     let mut hubble = 0.6774_f64;
+    let mut header_h: Option<f64> = None;
+    let mut header_omega_m: Option<f64> = None;
+    let mut header_omega_l: Option<f64> = None;
+    let mut comoving_coords: Option<bool> = None;
+    let mut saw_cosmo_param = false;
     let mut length_units = 1.0 * MPC_CM;
     let mut density_units = 1.0e-27_f64;
     let mut time_units = 1.0e15_f64;
     let mut velocity_units: Option<f64> = None;
-    let mut box_span = 1.0_f64;
+    let mut domain_left: Option<Vec<f64>> = None;
+    let mut domain_right: Option<Vec<f64>> = None;
 
     for line in param_part.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
-            let val = v.trim();
+            let val = v
+                .split('#')
+                .next()
+                .unwrap_or(v)
+                .split("//")
+                .next()
+                .unwrap_or(v)
+                .trim();
             match key {
+                "ComovingCoordinates" => {
+                    if let Ok(x) = val.parse::<f64>() {
+                        if x.is_finite() {
+                            comoving_coords = Some(x != 0.0);
+                        }
+                    }
+                }
                 "CosmologyCurrentRedshift" => {
                     if let Ok(x) = val.parse::<f64>() {
-                        redshift = x;
+                        if x.is_finite() {
+                            redshift = x;
+                            saw_cosmo_param = true;
+                        }
                     }
                 }
                 "CosmologyHubbleConstantNow" => {
+                    let x = parse_pos_finite(key, val)?;
+                    hubble = x;
+                    header_h = Some(x);
+                    saw_cosmo_param = true;
+                }
+                "CosmologyOmegaMatterNow" => {
                     if let Ok(x) = val.parse::<f64>() {
-                        hubble = x;
+                        if x.is_finite() && x > 0.0 {
+                            header_omega_m = Some(x);
+                            saw_cosmo_param = true;
+                        }
                     }
                 }
-                "LengthUnits" => {
+                "CosmologyOmegaLambdaNow" => {
                     if let Ok(x) = val.parse::<f64>() {
-                        length_units = x;
+                        if x.is_finite() && x >= 0.0 {
+                            header_omega_l = Some(x);
+                            saw_cosmo_param = true;
+                        }
                     }
                 }
-                "DensityUnits" => {
-                    if let Ok(x) = val.parse::<f64>() {
-                        density_units = x;
-                    }
+                "CosmologyComovingBoxSize" => {
+                    let _ = parse_pos_finite(key, val)?;
+                    saw_cosmo_param = true;
                 }
-                "TimeUnits" => {
-                    if let Ok(x) = val.parse::<f64>() {
-                        time_units = x;
-                    }
+                "LengthUnits" | "LengthUnit" => {
+                    length_units = parse_pos_finite(key, val)?;
                 }
-                "VelocityUnits" => {
-                    if let Ok(x) = val.parse::<f64>() {
-                        velocity_units = Some(x);
+                "DensityUnits" | "DensityUnit" => {
+                    density_units = parse_pos_finite(key, val)?;
+                }
+                "TimeUnits" | "TimeUnit" => {
+                    time_units = parse_pos_finite(key, val)?;
+                }
+                "VelocityUnits" | "VelocityUnit" => {
+                    velocity_units = Some(parse_pos_finite(key, val)?);
+                }
+                "DomainLeftEdge" => {
+                    let parts: Vec<f64> = val
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite()))
+                        .collect();
+                    if !parts.is_empty() {
+                        domain_left = Some(parts);
                     }
                 }
                 "DomainRightEdge" => {
                     let parts: Vec<f64> = val
                         .split_whitespace()
-                        .filter_map(|t| t.parse::<f64>().ok())
+                        .filter_map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite()))
                         .collect();
-                    if let Some(&first) = parts.first() {
-                        if first > 0.0 {
-                            box_span = first;
-                        }
+                    if !parts.is_empty() {
+                        domain_right = Some(parts);
                     }
                 }
                 _ => {}
@@ -2317,14 +2375,32 @@ pub fn parse_enzo_dataset(
         }
     }
 
-    let eff_vel_cms = velocity_units.unwrap_or_else(|| {
-        if time_units > 0.0 {
-            length_units / time_units
+    let box_span = if let Some(right) = domain_right.as_ref() {
+        let max_span = right
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| {
+                let l = domain_left.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0.0);
+                let s = r - l;
+                (s.is_finite() && s > 0.0).then_some(s)
+            })
+            .fold(0.0_f64, f64::max);
+        if max_span > 0.0 {
+            max_span
         } else {
-            1.0e5
+            1.0
         }
-    });
+    } else {
+        1.0
+    };
+
+    let eff_vel_cms = velocity_units.unwrap_or_else(|| length_units / time_units);
     let mass_units = density_units * length_units.powi(3);
+
+    let is_cosmological = comoving_coords.unwrap_or(saw_cosmo_param);
+    if comoving_coords == Some(false) {
+        redshift = 0.0;
+    }
 
     let mut units = UnitConversionSpec::from_preset(UnitPreset::Enzo);
     units.unit_length_cm = length_units;
@@ -2332,10 +2408,22 @@ pub fn parse_enzo_dataset(
     units.unit_time_s = Some(time_units);
     units.unit_velocity_cms = eff_vel_cms;
     units.unit_mass_g = mass_units;
-    units.scale_factor_a = 1.0 / (1.0 + redshift.max(0.0));
+    units.scale_factor_a = if is_cosmological {
+        1.0 / (1.0 + redshift.max(0.0))
+    } else {
+        1.0
+    };
     units.hubble_h = hubble;
     units.comoving_a_scaling = false; // Enzo LengthUnits/DensityUnits are physical CGS at current z
     units.little_h_scaling = false;
+    units.cosmology = if is_cosmological {
+        match (header_h, header_omega_m, header_omega_l) {
+            (Some(h), Some(om), Some(ol)) => crate::cosmology::FlatLcdmCosmology::from_header(h, om, ol),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let (mut columns, mut column_units, column_dtypes) = if !grid_part.trim().is_empty() {
         parse_raw_delimited_columns(grid_part, None)?
@@ -2360,6 +2448,31 @@ pub fn parse_enzo_dataset(
         }
     }
 
+    // Derive mass-fraction Metallicity = Metal_Density / Density when Metallicity is absent
+    if !columns.contains_key("Metallicity") && !columns.contains_key("metallicity") {
+        if let (Some(metal_col), Some(rho_col)) = (
+            columns
+                .get("Metal_Density")
+                .or_else(|| columns.get("metal_density")),
+            columns.get("Density").or_else(|| columns.get("density")),
+        ) {
+            let n = metal_col.len().min(rho_col.len());
+            let z_frac: Vec<f64> = (0..n)
+                .map(|i| {
+                    let r = rho_col[i];
+                    let m = metal_col[i];
+                    if r.is_finite() && r > 0.0 && m.is_finite() && m >= 0.0 {
+                        m / r
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+            columns.insert("Metallicity".into(), z_frac);
+            column_units.insert("Metallicity".into(), "mass_fraction".into());
+        }
+    }
+
     for k in ["x", "y", "z", "dx"] {
         if columns.contains_key(k) {
             column_units
@@ -2381,10 +2494,32 @@ pub fn parse_enzo_dataset(
                 .or_insert_with(|| "code_density".into());
         }
     }
+    for k in ["Metallicity", "metallicity"] {
+        if columns.contains_key(k) {
+            column_units
+                .entry(k.into())
+                .or_insert_with(|| "mass_fraction".into());
+        }
+    }
     for k in ["Temperature", "temperature"] {
         if columns.contains_key(k) {
             column_units.entry(k.into()).or_insert_with(|| "K".into());
         }
+    }
+    for k in ["InternalEnergy", "InternalEnergies", "internal_energy", "GasEnergy"] {
+        if columns.contains_key(k) {
+            column_units
+                .entry(k.into())
+                .or_insert_with(|| "code_specific_energy".into());
+        }
+    }
+    if !columns.contains_key("Temperature")
+        && !columns.contains_key("temperature")
+        && ["InternalEnergy", "InternalEnergies", "internal_energy", "GasEnergy"]
+            .iter()
+            .any(|k| columns.contains_key(*k))
+    {
+        units.thermal_unit = ThermalUnit::CodeUnit;
     }
 
     let box_kpc = (box_span * length_units) / KPC_CM;
@@ -4276,11 +4411,14 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
     }
 }
 
-/// Pick the thermal unit of a GADGET-4 / SWIFT import from the column actually mapped to
-/// temperature: a `Temperature(s)` dataset is Kelvin, an `InternalEnergy` dataset is code-unit u.
+/// Pick the thermal unit of a GADGET-4 / SWIFT / Enzo import from the column actually mapped to
+/// temperature: a `Temperature(s)` dataset is Kelvin, an `InternalEnergy` / `GasEnergy` dataset is code-unit u.
 /// Files that carry both used to be converted as u even when `Temperatures` was mapped (T ~47x high).
 pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &SchemaMapping) {
-    if !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift) {
+    if !matches!(
+        units.preset,
+        UnitPreset::Gadget4 | UnitPreset::Swift | UnitPreset::Enzo
+    ) {
         return;
     }
     let Some(col) = mapping.temperature.as_deref() else {
@@ -4289,7 +4427,7 @@ pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &S
     let leaf = col.rsplit('/').next().unwrap_or(col).to_ascii_lowercase();
     if leaf.contains("temperature") {
         units.thermal_unit = ThermalUnit::Kelvin;
-    } else if leaf.contains("internalenerg") {
+    } else if leaf.contains("internalenerg") || leaf == "gasenergy" || leaf == "gas_energy" {
         units.thermal_unit = ThermalUnit::CodeUnit;
     }
 }
@@ -4443,7 +4581,7 @@ impl HoistedUnitFactors {
             LengthUnit::Mpc => 1.0e3,
             LengthUnit::Pc => 1.0e-3,
             LengthUnit::Cm => 1.0 / KPC_CM,
-            LengthUnit::CodeUnit => u.effective_unit_length_cm() / KPC_CM,
+            LengthUnit::CodeUnit => u.safe_unit_length_cm() / KPC_CM,
         };
         let len_a = if u.comoving_a_scaling { a } else { 1.0 };
         let len_h = if u.little_h_scaling { 1.0 / h } else { 1.0 };
@@ -4471,7 +4609,7 @@ impl HoistedUnitFactors {
             MassUnit::Msun => 1.0,
             MassUnit::Msun1e10 => 1.0e10,
             MassUnit::Gram => 1.0 / MSUN_G,
-            MassUnit::CodeUnit => u.effective_unit_mass_g() / MSUN_G,
+            MassUnit::CodeUnit => u.safe_unit_mass_g() / MSUN_G,
         };
         let mass_h = if u.little_h_scaling { 1.0 / h } else { 1.0 };
         let mass_scale = mass_base * mass_h;
@@ -5126,7 +5264,10 @@ pub fn convert_to_gas_snapshot(
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
-            cosmology: units.cosmology.filter(|_| units.comoving_a_scaling),
+            cosmology: units.cosmology.filter(|_| {
+                units.comoving_a_scaling
+                    || !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift)
+            }),
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
@@ -5264,6 +5405,11 @@ pub fn parse_dataset_bytes(
             parse_ramses_dataset(text, label)
         }
         DatasetFormat::EnzoAmr => {
+            if bytes.starts_with(HDF5_MAGIC) {
+                return Err(UniversalImportError::InvalidFormat(
+                    "Binary HDF5 files must be inspected via local file path (or provide exported JSON/ECSV schema payload)".into(),
+                ));
+            }
             let text = std::str::from_utf8(bytes).map_err(|_| {
                 UniversalImportError::InvalidFormat("Enzo text payload is not valid UTF-8".into())
             })?;
@@ -5342,7 +5488,8 @@ pub fn is_numeric_shard_extension(ext: &str) -> bool {
 
 /// Returns `true` when `path` refers to a native snapshot format handled by the streaming
 /// multi-file/native loader (`.cgs-snap`, `.npz`, `.hdf5`, `.h5`, `.athdf`, CGS1 `.bin`,
-/// multi-file Gadget binary shard `snapshot_000.0`, or a multi-file `snapdir_*` / `AmrYt` directory).
+/// multi-file Gadget binary shard `snapshot_000.0`, native Enzo parameter / `.hierarchy` outputs,
+/// or a multi-file `snapdir_*` / `AmrYt` directory).
 pub fn is_native_snapshot_path(path: &Path) -> bool {
     if path.is_dir() {
         return crate::io::resolve_snapshot_shards(path).is_ok();
@@ -5356,7 +5503,7 @@ pub fn is_native_snapshot_path(path: &Path) -> bool {
         "cgs-snap" | "npz" | "hdf5" | "h5" | "athdf" => true,
         "bin" => is_cgs1_bin_file(path),
         _ if is_numeric_shard_extension(&ext) => is_gadget2_binary_file(path),
-        _ => false,
+        _ => crate::io::detect_enzo_param_file(path).is_some(),
     }
 }
 
@@ -8447,5 +8594,273 @@ label,x,y,z,n_H,T_K
         let hoisted = HoistedUnitFactors::from_spec(&bad_spec);
         assert!(hoisted.length_scale.is_finite() && hoisted.length_scale > 0.0);
         assert!(hoisted.mass_scale.is_finite() && hoisted.mass_scale > 0.0);
+    }
+
+    #[test]
+    fn test_is_native_snapshot_path_distinguishes_enzo_amr_from_inline_text_and_ramses() {
+        let dir = unique_tmp_dir("native-enzo-path");
+
+        // 1. Native Enzo directory: DD0046 + DD0046.hierarchy
+        let dd_dir = dir.join("DD0046");
+        fs::create_dir_all(&dd_dir).unwrap();
+        let dd_param = dd_dir.join("DD0046");
+        let dd_hier = dd_dir.join("DD0046.hierarchy");
+        fs::write(&dd_param, "InitialTime = 1.0\n").unwrap();
+        fs::write(&dd_hier, "Grid = 1\n").unwrap();
+
+        assert!(is_native_snapshot_path(&dd_dir));
+        assert!(is_native_snapshot_path(&dd_param));
+        assert!(is_native_snapshot_path(&dd_hier));
+
+        // 2. Standalone # ENZO_GRIDS file (with .enzo or extensionless DDxxxx without .hierarchy)
+        let inline_enzo = dir.join("RD0036_filament.enzo");
+        fs::write(
+            &inline_enzo,
+            build_enzo_filament_fixture_text(8, 1234),
+        )
+        .unwrap();
+        assert!(!is_native_snapshot_path(&inline_enzo));
+
+        let standalone_dd = dir.join("DD0099");
+        fs::write(&standalone_dd, build_enzo_filament_fixture_text(8, 5678)).unwrap();
+        assert!(!is_native_snapshot_path(&standalone_dd));
+
+        // 3. RAMSES info_XXXXX.txt + sibling hydro_cells.csv must remain on text path
+        let ram_dir = dir.join("ramses_text");
+        fs::create_dir_all(&ram_dir).unwrap();
+        let ramses_txt = build_ramses_disk_fixture_text(8, 42);
+        let (info_txt, table_txt) = ramses_txt.split_once("# HYDRO_TABLE").unwrap();
+        let info_path = ram_dir.join("info_00042.txt");
+        fs::write(&info_path, info_txt).unwrap();
+        fs::write(ram_dir.join("hydro_cells.csv"), table_txt.trim_start()).unwrap();
+        assert!(!is_native_snapshot_path(&info_path));
+        let parsed_ram = parse_dataset_path(&info_path).unwrap();
+        assert_eq!(parsed_ram.detection.format, DatasetFormat::RamsesAmr);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_enzo_volume_deposition_conserves_mass_without_pi_over_6_shrink() {
+        // 4x4x4 uniform cells of dx = 4 kpc covering [-8, 8]^3 kpc
+        let box_kpc = 16.0_f64;
+        let dx_kpc = 4.0_f64;
+        let length_units = box_kpc * KPC_CM;
+        let density_units = 1.0e-26_f64;
+        let velocity_units = 1.0e5_f64;
+        let time_units = length_units / velocity_units;
+        let target_nh = 1.0e-3_f64;
+        let rho_code = (target_nh * M_PROTON_G / DEFAULT_XH) / density_units;
+
+        let mut payload = format!(
+            "ComovingCoordinates = 0\n\
+             LengthUnits = {length_units:.12e}\n\
+             DensityUnits = {density_units:.12e}\n\
+             TimeUnits = {time_units:.12e}\n\
+             VelocityUnits = {velocity_units:.12e}\n\
+             DomainLeftEdge = -0.5 -0.5 -0.5\n\
+             DomainRightEdge = 0.5 0.5 0.5\n\
+             # ENZO_GRIDS\n\
+             level,x,y,z,dx,Density,Temperature\n"
+        );
+        let dx_code = dx_kpc / box_kpc; // 0.25
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    let cx = -0.375 + 0.25 * ix as f64;
+                    let cy = -0.375 + 0.25 * iy as f64;
+                    let cz = -0.375 + 0.25 * iz as f64;
+                    payload.push_str(&format!(
+                        "0,{cx:.6},{cy:.6},{cz:.6},{dx_code:.6},{rho_code:.12e},1.0e5\n"
+                    ));
+                }
+            }
+        }
+
+        let raw = parse_enzo_dataset(&payload, "uniform_enzo.enzo").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+
+        let expected_hsml = (6.0 / std::f64::consts::PI).cbrt() * dx_kpc;
+        assert_rel_close(snap.hsml_kpc[0] as f64, expected_hsml, 1e-5, "enzo volume-eq hsml");
+        assert_eq!(snap.meta.format, SimFormat::Enzo);
+
+        // Deposit inside [-6, 6]^3 with N = 20 (non-aligned 0.6 kpc voxels): must recover target_nh everywhere
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let grid = crate::volume::voxelize_cube_raw(
+            &snap,
+            &idx,
+            &crate::volume::VolumeRequest {
+                center_kpc: [0.0; 3],
+                half_width_kpc: 6.0,
+                resolution: 20,
+                field: crate::volume::VolumeField::NH,
+                redshift: Some(0.0),
+                model: Default::default(),
+            },
+        );
+        let target_log = target_nh.log10() as f32;
+        let max_err = grid
+            .data
+            .iter()
+            .map(|&v| (v - target_log).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1.0e-4,
+            "Enzo volume deposition must not shrink cell volumes by pi/6: max_err={max_err} dex"
+        );
+    }
+
+    #[test]
+    fn test_enzo_non_cosmological_domains_cosmology_fields_and_invalid_headers() {
+        // 1. Non-cosmological run with symmetric [-0.5, 0.5] domain, inline comments,
+        //    Metal_Density (no Metallicity column), and InternalEnergy (no Temperature column).
+        let length_units = 100.0 * KPC_CM;
+        let density_units = 2.0e-26;
+        let velocity_units = 1.0e7; // 100 km/s
+        let time_units = length_units / velocity_units;
+        let target_nh = 0.02_f64;
+        let rho_code = (target_nh * M_PROTON_G / DEFAULT_XH) / density_units;
+        let target_zsun = 0.45_f64;
+        let metal_dens_code = rho_code * (target_zsun * DEFAULT_SOLAR_Z);
+        let target_t = 8.5e4_f64;
+        let u_cgs = target_t * K_BOLTZMANN_CGS
+            / ((DEFAULT_GAMMA - 1.0) * DEFAULT_MU_IONIZED * M_PROTON_G);
+        let u_code = u_cgs / (velocity_units * velocity_units);
+
+        let non_cosmo = format!(
+            "// Enzo parameter header\n\
+             ComovingCoordinates = 0 # isolated run\n\
+             LengthUnits = {length_units:.12e} # 100 kpc\n\
+             DensityUnits = {density_units:.12e} // cgs\n\
+             TimeUnits = {time_units:.12e}\n\
+             VelocityUnits = {velocity_units:.12e}\n\
+             DomainLeftEdge = -0.5 -0.5 -0.5 # centered\n\
+             DomainRightEdge = 0.5 0.5 0.5\n\
+             # ENZO_GRIDS\n\
+             level,x,y,z,dx,Density,InternalEnergy,Metal_Density\n\
+             0,-0.25,0.1,0.05,0.1,{rho_code:.12e},{u_code:.12e},{metal_dens_code:.12e}\n"
+        );
+        let det = detect_dataset_format(Some("DD0005"), non_cosmo.as_bytes());
+        assert_eq!(det.format, DatasetFormat::EnzoAmr);
+
+        let raw = parse_dataset_bytes(non_cosmo.as_bytes(), Some("DD0005")).unwrap();
+        assert_rel_close(raw.box_size_kpc_hint.unwrap(), 100.0, 1e-6, "centered domain box");
+        assert_eq!(raw.inferred_units.cosmology, None);
+        assert_eq!(raw.inferred_units.thermal_unit, ThermalUnit::CodeUnit);
+
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert_rel_close(snap.x_kpc[0] as f64, -25.0, 1e-5, "x_kpc");
+        assert_rel_close(snap.nh_cm3[0] as f64, target_nh, 1e-5, "nh_cm3");
+        assert_rel_close(snap.temp_k[0] as f64, target_t, 1e-5, "temp_k from InternalEnergy");
+        assert_rel_close(
+            snap.metallicity_zsun[0] as f64,
+            target_zsun,
+            1e-5,
+            "Z_sun from Metal_Density/Density",
+        );
+        assert_eq!(snap.meta.redshift, 0.0);
+        assert_eq!(snap.meta.cosmology, None);
+        assert_rel_close(snap.meta.box_size_kpc, 100.0, 1e-5, "meta box_size_kpc");
+
+        // 2. Cosmological run preserves OmegaMatterNow / OmegaLambdaNow / HubbleConstantNow
+        //    on snap.meta.cosmology despite comoving_a_scaling == false.
+        let cosmo_payload = format!(
+            "ComovingCoordinates = 1\n\
+             CosmologyCurrentRedshift = 1.5\n\
+             CosmologyHubbleConstantNow = 0.6774\n\
+             CosmologyOmegaMatterNow = 0.3089\n\
+             CosmologyOmegaLambdaNow = 0.6911\n\
+             LengthUnits = {length_units:.12e}\n\
+             DensityUnits = {density_units:.12e}\n\
+             TimeUnits = {time_units:.12e}\n\
+             DomainLeftEdge = 0.0 0.0 0.0\n\
+             DomainRightEdge = 1.0 1.0 1.0\n\
+             # ENZO_GRIDS\n\
+             level,x,y,z,dx,Density,Temperature,InternalEnergy\n\
+             0,0.5,0.5,0.5,0.1,{rho_code:.12e},50000.0,{u_code:.12e}\n"
+        );
+        let raw_c = parse_enzo_dataset(&cosmo_payload, "RD0010.enzo").unwrap();
+        let rep_c = inspect_parsed_dataset(&raw_c, None, None).unwrap();
+        let (snap_c, _) =
+            convert_to_gas_snapshot(&raw_c, &rep_c.suggested_mapping, &rep_c.suggested_units, None)
+                .unwrap();
+        let cosmo = snap_c
+            .meta
+            .cosmology
+            .expect("cosmological Enzo snapshot must retain cosmology");
+        assert_rel_close(cosmo.h0_kms_mpc, 67.74, 1e-6, "enzo h0");
+        assert_rel_close(cosmo.omega_m, 0.3089, 1e-6, "enzo omega_m");
+        assert_rel_close(cosmo.omega_l, 0.6911, 1e-6, "enzo omega_l");
+
+        // Remapping temperature from Temperature -> InternalEnergy must align thermal_unit to CodeUnit
+        let mut remap = rep_c.suggested_mapping.clone();
+        remap.temperature = Some("InternalEnergy".into());
+        let aligned_u = resolve_units_for_mapping(&raw_c, &remap, None);
+        assert_eq!(aligned_u.thermal_unit, ThermalUnit::CodeUnit);
+        let (snap_remap, _) = convert_to_gas_snapshot(&raw_c, &remap, &aligned_u, None).unwrap();
+        assert_rel_close(snap_remap.temp_k[0] as f64, target_t, 1e-5, "remapped InternalEnergy");
+
+        // 3. Reject non-positive / non-finite unit headers
+        for bad_line in [
+            "LengthUnits = 0.0",
+            "LengthUnits = -1.0e21",
+            "DensityUnits = 0.0",
+            "TimeUnits = -5.0",
+            "VelocityUnits = NaN",
+            "CosmologyHubbleConstantNow = 0.0",
+        ] {
+            let bad = format!(
+                "{bad_line}\n# ENZO_GRIDS\nlevel,x,y,z,dx,Density,Temperature\n0,0.1,0.2,0.3,0.1,1.0,1e4\n"
+            );
+            assert!(
+                parse_enzo_dataset(&bad, "bad.enzo").is_err(),
+                "expected error for `{bad_line}`"
+            );
+        }
+
+        // 4. HoistedUnitFactors guards unit_length_cm <= 0 and unit_mass_g <= 0
+        let mut guard_units = UnitConversionSpec::from_preset(UnitPreset::Enzo);
+        guard_units.unit_length_cm = -10.0;
+        guard_units.unit_mass_g = 0.0;
+        guard_units.length_unit = LengthUnit::CodeUnit;
+        guard_units.mass_unit = MassUnit::CodeUnit;
+        let hoisted = HoistedUnitFactors::from_spec(&guard_units);
+        assert!(hoisted.length_scale > 0.0 && hoisted.length_scale.is_finite());
+        assert!(hoisted.mass_scale > 0.0 && hoisted.mass_scale.is_finite());
+    }
+
+    #[test]
+    fn test_hdf5_payload_with_enzo_filename_or_grid_token_not_routed_to_utf8_text() {
+        // 1. HDF5 bytes carrying Grid00000001 token -> detected as EnzoAmr, but parse_dataset_bytes
+        //    must return the binary-HDF5 local-path diagnostic instead of UTF-8 error.
+        let mut enzo_h5_bytes = HDF5_MAGIC.to_vec();
+        enzo_h5_bytes.extend_from_slice(b"\x00\x00Grid00000001\x00\xff\xfe");
+        let det = detect_dataset_format(Some("dump.h5"), &enzo_h5_bytes);
+        assert_eq!(det.format, DatasetFormat::EnzoAmr);
+        let err = parse_dataset_bytes(&enzo_h5_bytes, Some("dump.h5")).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Binary HDF5 files must be inspected via local file path"),
+            "unexpected error for Enzo HDF5 bytes: {msg}"
+        );
+        assert!(!msg.contains("not valid UTF-8"), "{msg}");
+
+        // 2. Unrelated HDF5 bytes whose filename contains "enzo" (e.g. lorenzo_snap.hdf5) must not
+        //    misclassify as EnzoAmr or fail with UTF-8 Enzo error.
+        let mut gadget_h5_bytes = HDF5_MAGIC.to_vec();
+        gadget_h5_bytes.extend_from_slice(b"\x00\x00PartType0\x00\xff\xfe");
+        let det_lorenzo = detect_dataset_format(Some("lorenzo_snap.hdf5"), &gadget_h5_bytes);
+        assert_eq!(det_lorenzo.format, DatasetFormat::Gadget4Arepo);
+        let err_lorenzo =
+            parse_dataset_bytes(&gadget_h5_bytes, Some("lorenzo_snap.hdf5")).unwrap_err();
+        assert!(err_lorenzo
+            .to_string()
+            .contains("Binary HDF5 files must be inspected via local file path"));
     }
 }

@@ -266,5 +266,52 @@ class AmrCellsFromYtTest(unittest.TestCase):
         )
 
 
+@unittest.skipIf(yt is None, "yt not installed")
+class EnzoYtLoadE2ETest(unittest.TestCase):
+    def test_real_enzo_dd_directory_loads_via_yt_and_inspects_grid_hdf5(self):
+        import h5py
+        import yt_formats_fixture as fx
+
+        with tempfile.TemporaryDirectory() as root:
+            param = fx.write_enzo_amr(root, box_kpc=80.0, n=8)
+            dd_dir = os.path.dirname(param)
+            cpu_file = param + ".cpu0000"
+
+            # 1. yt.load path through load_amr_via_yt (for DDxxxx dir, param file, and .hierarchy)
+            for target in (dd_dir, param, param + ".hierarchy"):
+                resolved = bridge._find_amr_output(target)
+                self.assertEqual(resolved, param)
+                meta, arrays, stars, stats = bridge.load_amr_via_yt(resolved)
+                self.assertIsNone(stars)
+                self.assertEqual(meta["code_type"], 10)
+                self.assertEqual(meta["num_cells"], 512)
+                self.assertAlmostEqual(meta["box_size_kpc"], 80.0, places=4)
+                self.assertTrue(stats["reader"].startswith("yt "), stats["reader"])
+                self.assertIn("(enzo_packed_3d)", stats["reader"])
+                expected_nh = np.linspace(0.6e-26, 1.8e-26, 8) * bridge.XH_DEFAULT / bridge.PROTON_MASS_G
+                self.assertAlmostEqual(float(arrays["nh_cm3"].min()), float(expected_nh[0]), places=5)
+                self.assertAlmostEqual(float(arrays["nh_cm3"].max()), float(expected_nh[-1]), places=5)
+                kpc_cm = 3.0856775814913673e21
+                msun_g = 1.988409870698051e33
+                total_mass_msun = float(np.sum(arrays["mass_msun"], dtype=np.float64))
+                expected_mass = float(np.mean(np.linspace(0.6e-26, 1.8e-26, 8))) * (80.0 * kpc_cm) ** 3 / msun_g
+                self.assertAlmostEqual(total_mass_msun / expected_mass, 1.0, places=4)
+
+            # 2. Standalone Enzo Grid HDF5 inspection must report Enzo fields/cells without Gadget defaults
+            standalone_h5 = os.path.join(root, "enzo_grid.hdf5")
+            with h5py.File(cpu_file, "r") as src, h5py.File(standalone_h5, "w") as dst:
+                src.copy("Grid00000001", dst)
+            info = bridge.inspect_path(standalone_h5)
+            self.assertEqual(info["sim_code"], "Enzo")
+            self.assertEqual(info["code_type_id"], 10)
+            self.assertEqual(info["gas_count"], 512)
+            self.assertIsNone(info["box_size_kpc"])
+            self.assertIsNone(info["redshift"])
+            self.assertIsNone(info["hubble"])
+            self.assertIn("Density", info["gas_fields"])
+            self.assertIn("Temperature", info["gas_fields"])
+            self.assertEqual(info["part_counts"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

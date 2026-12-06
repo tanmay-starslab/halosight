@@ -3309,10 +3309,16 @@ pub struct LineEmissivityEvaluation {
     pub uvb_model: String,
 }
 
-/// Analytical proxy partitioning the non-OI / non-high-ion oxygen reservoir into `f(O II)` and
-/// `f(O III)` from the 16-ion CLOUDY table's `O I, C II, C III, C IV, O VI, O VII, O VIII`
-/// fractions and Gaussian CIE temperature envelopes (O II and O III are not directly tabulated in
-/// the 16-ion LUT).
+/// Analytical proxy estimating `f(O II)` and `f(O III)` from the 16-ion CLOUDY table's
+/// `O I, C II, C III, C IV, O VI, O VII, O VIII` fractions without any artificial temperature floor.
+///
+/// Physics:
+/// - `O II` (IP 13.62–35.12 eV) is charge-exchange locked to `H II` (`1 - f(O I)`) and tracks
+///   `C II` (IP 11.26–24.38 eV), vanishing cleanly in hot ICM where `f(C II) -> 0`.
+/// - `O III` (IP 35.12–54.94 eV) sits midway between `C III` (24.38–47.89 eV) and `C IV`
+///   (47.89–64.49 eV), so it scales with the geometric mean `sqrt(f(C III) * f(C IV))` with
+///   exponential suppression above `log10(T) = 5.4` where `O III` drops faster than `C IV`,
+///   and vanishes cleanly in neutral ISM where `f(C IV) -> 0`.
 #[allow(clippy::too_many_arguments)]
 fn estimate_oii_oiii_fractions(
     f_oi: f64,
@@ -3324,28 +3330,37 @@ fn estimate_oii_oiii_fractions(
     f_oviii: f64,
     temp_k: f64,
 ) -> (f64, f64) {
-    let f_rem = (1.0 - f_oi - f_ovi - f_ovii - f_oviii).clamp(0.0, 1.0);
-    if f_rem <= 1e-12 {
-        return (0.0, 0.0);
-    }
+    let f_oi = f_oi.clamp(0.0, 1.0);
+    let f_cii = f_cii.clamp(0.0, 1.0);
+    let f_ciii = f_ciii.clamp(0.0, 1.0);
+    let f_civ = f_civ.clamp(0.0, 1.0);
     let log_t = temp_k.max(10.0).log10();
-    // Thermal CIE envelope weights: O II peaks near log T ~ 4.45, O III near log T ~ 4.85,
-    // higher intermediate stages (O IV / O V) dominate for log T > 5.15.
-    let w_oii_t = (-0.5 * ((log_t - 4.40) / 0.35).powi(2)).exp();
-    let w_oiii_t = (-0.5 * ((log_t - 4.85) / 0.32).powi(2)).exp();
-    let w_high_t = 1.0 / (1.0 + (-(log_t - 5.18) / 0.14).exp());
 
-    // Couple to exact CLOUDY C II / C III / C IV PIE+CIE fractions (similar ionization potentials:
-    // O II: 13.6-35.1 eV vs C II: 11.3-24.4 eV; O III: 35.1-54.9 eV vs C III: 24.4-47.9 eV).
-    let w_oii = (f_cii + 0.35 * f_ciii + 0.08 * w_oii_t) * (1.0 - 0.85 * w_high_t);
-    let w_oiii = (0.65 * f_ciii + f_civ + 0.08 * w_oiii_t) * (1.0 - 0.65 * w_high_t);
-    let w_other = 0.02 + 1.5 * w_high_t;
-    let w_sum = w_oii + w_oiii + w_other;
-    if w_sum <= 0.0 {
-        return (0.0, 0.0);
+    // O II requires both ionized oxygen (1 - f_OI) and non-zero C II; no artificial floor.
+    let mut f_oii = (f_cii * (1.0 - f_oi)).clamp(0.0, 1.0);
+
+    // O III requires both C III and C IV to be populated (IP 35.1 eV sits between 24.4 and 47.9 eV)
+    // and falls off steeply above log T = 5.4 in hot plasma.
+    let high_t_damp = if log_t > 5.4 {
+        (-7.0 * (log_t - 5.4)).exp()
+    } else {
+        1.0
+    };
+    let mut f_oiii = (0.45 * (f_ciii * f_civ).sqrt() * high_t_damp).clamp(0.0, 1.0);
+
+    // Enforce oxygen conservation when intermediate stages carry significant fraction,
+    // while avoiding u8 LUT quantization over-summation (> 1.0) collapsing trace populations.
+    let f_known = (f_oi + f_ovi.clamp(0.0, 1.0) + f_ovii.clamp(0.0, 1.0) + f_oviii.clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+    let sum_mid = f_oii + f_oiii;
+    if sum_mid > 0.05 && f_known < 0.98 {
+        let cap = (1.0 - f_known).max(0.0);
+        if sum_mid > cap {
+            let scale = cap / sum_mid;
+            f_oii *= scale;
+            f_oiii *= scale;
+        }
     }
-    let f_oii = (f_rem * (w_oii / w_sum)).clamp(0.0, 1.0);
-    let f_oiii = (f_rem * (w_oiii / w_sum)).clamp(0.0, 1.0);
     (f_oii, f_oiii)
 }
 
@@ -3462,17 +3477,30 @@ where
             let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio * quench;
             (f_ion, n_ion, 0.0, coll)
         }
+        AtomicEmissionLine::Ovii21_6 => {
+            let f_ion = eval_ion_frac(IonId::OVII).clamp(0.0, 1.0);
+            let o_abund = IonId::OVII.spec().solar_abundance;
+            let n_ion = n_h_cm3 * o_abund * z_pos * f_ion;
+            let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio;
+            // Radiative recombination cascade O VIII -> O VII 21.6 A (1s2p ^1P1 w singlet;
+            // Porquet & Dubau 2000; Bautista & Kallman 2000). Dominates over collisional
+            // excitation in photoionized / warm-hot plasma (T ~ 2e5 - 5e5 K).
+            let f_oviii = eval_ion_frac(IonId::OVIII).clamp(0.0, 1.0);
+            let n_oviii = n_h_cm3 * o_abund * z_pos * f_oviii;
+            let t6 = (temp_k / 1.0e6).clamp(1.0e-3, 1.0e3);
+            let alpha_eff_ovii_w = 1.3e-14 * t6.powf(-0.70);
+            let rec = n_e_cm3 * n_oviii * alpha_eff_ovii_w * h_nu_erg;
+            (f_ion, n_ion, rec, coll)
+        }
         AtomicEmissionLine::Ovi1032_1038
         | AtomicEmissionLine::Civ1548_1551
         | AtomicEmissionLine::Mgii2796_2803
-        | AtomicEmissionLine::Ovii21_6
         | AtomicEmissionLine::Oviii18_97
         | AtomicEmissionLine::FeXvii15_01 => {
             let ion_id = match line {
                 AtomicEmissionLine::Ovi1032_1038 => IonId::OVI,
                 AtomicEmissionLine::Civ1548_1551 => IonId::CIV,
                 AtomicEmissionLine::Mgii2796_2803 => IonId::MgII,
-                AtomicEmissionLine::Ovii21_6 => IonId::OVII,
                 AtomicEmissionLine::Oviii18_97 => IonId::OVIII,
                 AtomicEmissionLine::FeXvii15_01 => IonId::FeXVII,
                 _ => unreachable!(),
@@ -4366,6 +4394,195 @@ mod tests {
         assert!(ALL_IONS.iter().enumerate().all(|(k, i)| i.index() == k));
         assert_eq!(meta["provenance"]["cloudy_version"], "c23.01");
         assert!(meta["provenance"]["cloudy_trim"].as_str().unwrap().contains("trim"));
+    }
+
+    #[test]
+    fn test_cloudy17_fg11_meta_json_matches_decoder_constants_and_sha256() {
+        let meta: serde_json::Value =
+            serde_json::from_str(include_str!("../data/cloudy_ions_meta.json")).unwrap();
+        let f = |k: &str| meta[k].as_f64().unwrap_or_else(|| panic!("meta {k}"));
+        let n = |k: &str| meta[k].as_u64().unwrap_or_else(|| panic!("meta {k}")) as usize;
+        let shape: Vec<usize> = meta["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(shape, [NUM_IONS, Z_RED_LEN, NH_LEN, Z_LEN, T_LEN]);
+        assert_eq!(shape.iter().product::<usize>(), CLOUDY_ION_LUT.len());
+        let zs: Vec<f64> = meta["redshifts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(zs, REDSHIFT_GRID);
+        assert_eq!((f("nH_min"), f("nH_max"), n("nH_len")), (NH_MIN, NH_MAX, NH_LEN));
+        assert_eq!((f("Z_min"), f("Z_max"), n("Z_len")), (Z_MIN, Z_MAX, Z_LEN));
+        assert_eq!((f("T_min"), f("T_max"), n("T_len")), (T_MIN, T_MAX, T_LEN));
+        assert_eq!((f("logf_min"), f("logf_max")), (LOGF_MIN, LOGF_MAX));
+        let ions: Vec<&str> = meta["ions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let rust: Vec<String> = ALL_IONS.iter().map(|i| format!("{i:?}")).collect();
+        assert_eq!(ions, rust);
+        assert!(ALL_IONS.iter().enumerate().all(|(k, i)| i.index() == k));
+        assert!(meta["encoding"].as_str().unwrap().contains("u8"));
+        assert_eq!(meta["provenance"]["cloudy_version"], "c17.03");
+        assert!(meta["provenance"]["uvb_file"].as_str().unwrap().contains("fg_uvb_dec11"));
+        assert!(!meta["provenance"]["deck_reference"].as_str().unwrap().is_empty());
+        assert!(meta["provenance"]["cloudy_trim"].as_str().unwrap().contains("trim"));
+        let expected_sha = meta["raw_sha256"].as_str().unwrap();
+        let actual_sha = crate::derived_cache::sha256_hex(CLOUDY_ION_LUT);
+        assert_eq!(
+            actual_sha, expected_sha,
+            "cloudy_ions_16.bin sha256 mismatch against cloudy_ions_meta.json"
+        );
+    }
+
+    #[test]
+    fn test_cloudy17_fg11_shipped_table_keeps_cloudy_default_trim_floor() {
+        // The shipped c17.03 table was built with CLOUDY default trimhi=1e-6, so upper ion stages
+        // below ~1e-6 drop abruptly to q=0 (LOGF_MIN = -12.0). Pin two representative cliff cells
+        // so regeneration with `set trim -20` is immediately surfaced.
+        let ovi_lo = log10_ion_fraction_with_model(
+            IonId::OVI,
+            -3.0,
+            0.2,
+            4.4,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let ovi_hi = log10_ion_fraction_with_model(
+            IonId::OVI,
+            -3.0,
+            0.2,
+            4.5,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        assert!(
+            ovi_lo <= LOGF_MIN + 1e-9,
+            "expected O VI trim floor at log T=4.4, got {ovi_lo}"
+        );
+        assert!((ovi_hi - (-6.0235)).abs() < 0.01, "O VI at log T=4.5 shifted: {ovi_hi}");
+
+        let oviii_lo = log10_ion_fraction_with_model(
+            IonId::OVIII,
+            -4.0,
+            -0.6,
+            5.1,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let oviii_hi = log10_ion_fraction_with_model(
+            IonId::OVIII,
+            -4.0,
+            -0.6,
+            5.2,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        assert!(
+            oviii_lo <= LOGF_MIN + 1e-9,
+            "expected O VIII trim floor at log T=5.1, got {oviii_lo}"
+        );
+        assert!((oviii_hi - (-5.4588)).abs() < 0.01, "O VIII at log T=5.2 shifted: {oviii_hi}");
+    }
+
+    #[test]
+    fn test_cloudy17_fg11_multi_redshift_metallicity_and_thin_gas_hi_pins() {
+        // 1. Exact grid-node pins across z = 0, 0.5, 1, 2, 3 and Z != Z_sun (-1.4, -0.6, +0.2)
+        //    to <= half a uint8 step (0.0236 dex).
+        const NODE_CASES: &[(IonId, f64, f64, f64, f64, f64)] = &[
+            (IonId::HI, -5.0, -0.6, 4.0, 0.0, -3.8588),
+            (IonId::HI, -5.0, -0.6, 4.0, 0.5, -4.4235),
+            (IonId::HI, -5.0, -0.6, 4.0, 1.0, -4.8000),
+            (IonId::HI, -5.0, -0.6, 4.0, 2.0, -5.0824),
+            (IonId::HI, -5.0, -0.6, 4.0, 3.0, -5.0353),
+            (IonId::CIV, -4.0, -1.4, 4.3, 0.0, -1.0353),
+            (IonId::CIV, -4.0, -1.4, 4.3, 1.0, -0.6118),
+            (IonId::CIV, -3.0, 0.2, 4.5, 2.0, -0.7529),
+            (IonId::OVI, -4.0, -0.6, 5.4, 0.5, -0.8000),
+            (IonId::OVI, -4.0, -1.4, 5.5, 2.0, -0.8941),
+            (IonId::MgII, -2.0, 0.2, 4.0, 1.0, -0.5647),
+            (IonId::SiIV, -3.0, -0.6, 4.3, 3.0, -0.6118),
+        ];
+        for &(ion, lnh, lz, lt, z, exp) in NODE_CASES {
+            let got = log10_ion_fraction_with_model(
+                ion,
+                lnh,
+                lz,
+                lt,
+                z,
+                IonizationModel::Cloudy17Fg11,
+            );
+            assert!(
+                (got - exp).abs() <= 0.0236,
+                "c17-fg11 {ion:?} at (nH={lnh}, Z={lz}, T={lt}, z={z}): got={got:.4}, exp={exp:.4}"
+            );
+        }
+
+        // 2. Analytic thin-gas H I photoionization equilibrium check against FG11 TREECOOL Gamma_HI:
+        //    f_HI ~= alpha_A(10^4 K) * n_e / Gamma_HI(z), with alpha_A = 4.18e-13 cm^3 s^-1,
+        //    n_e = 1.16 * 10^-5 cm^-3 (log10(alpha_A * n_e) = -17.314).
+        const FG11_GAMMA_HI: &[(f64, f64)] = &[
+            (0.0, 3.8e-14),
+            (0.5, 1.4e-13),
+            (1.0, 3.4e-13),
+            (2.0, 6.6e-13),
+            (3.0, 6.0e-13),
+        ];
+        let alpha_a_ne = 4.18e-13_f64 * 1.16e-5_f64;
+        for &(z, gamma_hi) in FG11_GAMMA_HI {
+            let analytic = (alpha_a_ne / gamma_hi).log10();
+            let got = log10_ion_fraction_with_model(
+                IonId::HI,
+                -5.0,
+                -0.6,
+                4.0,
+                z,
+                IonizationModel::Cloudy17Fg11,
+            );
+            assert!(
+                (got - analytic).abs() < 0.10,
+                "thin-gas H I vs FG11 Gamma_HI at z={z}: lut={got:.3}, analytic={analytic:.3}"
+            );
+        }
+
+        // 3. Off-node 4D interpolation between z=0.5 and z=1.0 lies strictly between endpoints.
+        let hi_z05 = log10_ion_fraction_with_model(
+            IonId::HI,
+            -4.7,
+            -0.9,
+            4.15,
+            0.5,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let hi_z075 = log10_ion_fraction_with_model(
+            IonId::HI,
+            -4.7,
+            -0.9,
+            4.15,
+            0.75,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let hi_z10 = log10_ion_fraction_with_model(
+            IonId::HI,
+            -4.7,
+            -0.9,
+            4.15,
+            1.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let expected_mid = 0.5 * (hi_z05 + hi_z10);
+        assert!(
+            (hi_z075 - expected_mid).abs() < 1e-12,
+            "off-node z=0.75 interpolation must be linear midpoint: got={hi_z075:.6}, exp={expected_mid:.6}"
+        );
     }
 
     #[test]

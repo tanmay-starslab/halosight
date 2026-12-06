@@ -948,6 +948,61 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     with _open_h5(primary) as f:
         if det_shard == primary:
             sim_code, code_type_id = detect_sim_code(f, primary)
+        if sim_code == "Enzo" and "PartType0" not in f:
+            top_groups = sorted(str(k) for k in f.keys())
+            grid_groups = [k for k in top_groups if ENZO_GRID_RE.match(k)]
+            grid_fields: set[str] = set()
+            gas_count = 0
+            for gname in grid_groups:
+                grp = f[gname]
+                if not hasattr(grp, "keys"):
+                    continue
+                cell_shape = None
+                for ds_name in grp.keys():
+                    obj = grp[ds_name]
+                    shape = getattr(obj, "shape", None)
+                    if shape is not None and len(shape) == 3:
+                        grid_fields.add(str(ds_name))
+                        if cell_shape is None:
+                            cell_shape = shape
+                if cell_shape is not None:
+                    gas_count += int(math.prod(cell_shape))
+            h5_inspect_ms = (time.perf_counter() - t_h5) * 1000.0
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "path": path,
+                "resolved_path": primary,
+                "format": "hdf5",
+                "sim_code": "Enzo",
+                "code_type_id": 10,
+                "cutout_source": "",
+                "simulation_name": "",
+                "shard_count": len(shards),
+                "num_files_header": len(shards),
+                "shards": shards,
+                "total_bytes": int(total_bytes),
+                "redshift": None,
+                "box_size_kpc": None,
+                "hubble": None,
+                "omega_m": None,
+                "omega_lambda": None,
+                "is_cutout": False,
+                "top_groups": top_groups,
+                "header_attrs": [],
+                "part_types_present": [],
+                "part_counts": {},
+                "gas_count": gas_count,
+                "dm_count": 0,
+                "stars_count": 0,
+                "bh_count": 0,
+                "total_particles": 0,
+                "gas_fields": sorted(grid_fields),
+                "star_fields": [],
+                "dm_fields": [],
+                "bh_fields": [],
+                "inspect_ms": round(h5_inspect_ms, 3),
+                "total_wall_ms": round(total_ms, 3),
+            }
         header = f["Header"].attrs if "Header" in f else {}
         z, _a, h, box_size_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f, sim_code)
 
@@ -3041,10 +3096,12 @@ def _amr_code_type_from_yt_dataset(ds) -> int:
 
     6=RAMSES, 10=Enzo, 5=Athena++, 11=any other code read through yt.
     """
-    dtype = str(getattr(ds, "dataset_type", "")).lower()
+    dtype = str(getattr(ds, "dataset_type", "") or "").lower()
     if dtype.startswith("ramses"):
         return 6
     if dtype.startswith("enzo") and not dtype.startswith("enzo_e"):  # Enzo-E is a separate code
+        return 10
+    if not dtype and "enzo" in getattr(ds, "fluid_types", ()):
         return 10
     if dtype.startswith("athena_pp"):
         return 5
@@ -3252,7 +3309,8 @@ def load_amr_via_yt(
         raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
     except YTAmbiguousDataType as exc:
         raise ValueError(f"yt {yt.__version__} matches {path} to more than one format: {exc}") from exc
-    dtype = str(getattr(ds, "dataset_type", "unknown"))
+    _ = ds.index  # instantiate index first so EnzoDataset populates dataset_type
+    dtype = str(getattr(ds, "dataset_type", "unknown") or "unknown")
     reader = f"yt {yt.__version__} ({dtype})"
     if int(getattr(ds, "dimensionality", 3)) != 3:
         raise ValueError(f"{reader} opened {path} as {ds.dimensionality}D data; the 3D view, maps and spectra need 3D")
