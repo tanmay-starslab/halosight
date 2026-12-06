@@ -1642,8 +1642,8 @@ export class CommandPalette {
       items,
       'Actions',
       'VPFIT Multi-Component Voigt Profile Toolkit',
-      'Dual-Engine Toolkit — High-precision Voigt line fitting (log N, b, z), AOD & vpfit_fort.26 export',
-      'vpfit toolkit dual engine voigt profile absorption aod column density doppler quasar',
+      'Dual-Engine Toolkit — Multi-component tied Voigt forward evaluation (log N, b, z), vpfit.f26 & run_voigtfit.py export',
+      'vpfit voigtfit toolkit dual engine voigt profile absorption column density doppler quasar',
       32,
       () => this.extraActions.onOpenVpfitToolkit?.(),
     );
