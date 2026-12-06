@@ -79,7 +79,7 @@ const SAMPLE_RESPONSE: UpstreamSedRunResponse = {
 };
 
 describe('Phase B5 UpstreamSedWorkbenchModal', () => {
-  it('exposes all 8 upstream JWST/SED/cosmology engines and 4 sampler modes', () => {
+  it('exposes all 7 upstream JWST/SED engines (excluding strong-lensing lenstronomy) and 5 sampler modes', () => {
     const engineIds = UPSTREAM_SED_ENGINES.map((e) => e.id);
     assert.deepEqual(engineIds, [
       'msaexp',
@@ -89,8 +89,8 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
       'prospector',
       'bagpipes',
       'ppxf',
-      'lenstronomy',
     ]);
+    assert.ok(!(engineIds as string[]).includes('lenstronomy'));
     assert.equal(UPSTREAM_SED_SAMPLERS.length, 5);
     assert.ok(UPSTREAM_SED_SAMPLERS.some((s) => s.id === 'nautilus'));
   });

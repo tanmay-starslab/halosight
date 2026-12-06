@@ -6,8 +6,10 @@
 //!   preserves explicit `preset: null`, executes the native Rust Goodman-Weare MCMC +
 //!   Dynamic Nested Sampling engine on `spawn_blocking`, and returns `500` on JoinError.
 
-use crate::api_helpers::{bad_request, internal_error};
+use crate::api_helpers::{bad_request, internal_error, script_candidates};
+use crate::{envs, resolve_python_executable, AppState};
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -15,7 +17,13 @@ use axum::{
 use cgs_core::emcee_dynesty_toolkit::{
     probe_emcee_dynesty_bridge, run_emcee_dynesty_toolkit, EmceeDynestyPreset, EmceeDynestyRequest,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 
 /// `GET /api/toolkits/emcee-dynesty/status`
 pub async fn emcee_dynesty_status_handler() -> Response {
@@ -159,6 +167,508 @@ pub async fn emcee_dynesty_run_handler(Json(payload): Json<Value>) -> Response {
     }
 }
 
+/// Allowed Wave 3c toolkits for bounded upload inspection and managed-env upstream execution.
+const ALLOWED_MCMC_SIM_TOOLKITS: &[&str] = &[
+    "emcee-dynesty",
+    "galfit",
+    "eazy-sextractor",
+    "swift",
+    "enzo-grackle",
+];
+
+/// Strict upload file extension allowlist.
+const ALLOWED_UPLOAD_EXTENSIONS: &[&str] = &[
+    "csv", "tsv", "txt", "dat", "ecsv", "fits", "fit", "hdf5", "h5", "cat", "param", "json",
+];
+
+/// Maximum decoded upload size (12 MiB).
+const MAX_UPLOAD_DECODED_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum worker stdout bytes (4 MiB).
+const MAX_WORKER_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Minimal allowlisted host environment variables forwarded to the worker.
+const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+];
+
+static TEMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempUploadGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn validate_mcmc_sim_toolkit(raw: &str) -> Result<&'static str, String> {
+    let key = raw.trim().to_ascii_lowercase();
+    ALLOWED_MCMC_SIM_TOOLKITS
+        .iter()
+        .copied()
+        .find(|t| *t == key)
+        .ok_or_else(|| {
+            format!(
+                "Unsupported toolkit '{}'. Valid toolkits: {}.",
+                raw.trim(),
+                ALLOWED_MCMC_SIM_TOOLKITS.join(", ")
+            )
+        })
+}
+
+fn toolkit_env_lookup_key(toolkit: &str) -> &str {
+    match toolkit {
+        "emcee-dynesty" => "emcee-dynesty",
+        "galfit" => "statmorph",
+        "eazy-sextractor" => "eazy-sextractor",
+        "swift" => "swiftsimio",
+        "enzo-grackle" => "yt",
+        other => other,
+    }
+}
+
+fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
+    let base = Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base.len() > 180 {
+        return Err("Uploaded filename must be 1..=180 characters.".to_string());
+    }
+    if base.contains("..") || base.contains('/') || base.contains('\\') || base.contains('\0') {
+        return Err("Uploaded filename contains invalid path characters.".to_string());
+    }
+    let ext = Path::new(base)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_UPLOAD_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Unsupported file extension '.{ext}'. Allowed: {}.",
+            ALLOWED_UPLOAD_EXTENSIONS.join(", ")
+        ));
+    }
+    let safe: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(safe)
+}
+
+fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("Invalid base64 payload length.".to_string());
+    }
+    let estimated = (cleaned.len() / 4) * 3;
+    if estimated > max_bytes + 3 {
+        return Err(format!(
+            "Uploaded file exceeds the {} MiB limit.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut out = Vec::with_capacity(estimated.min(max_bytes));
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Invalid base64 character.".to_string()),
+        }
+    };
+    for chunk in cleaned.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("Invalid base64 padding.".to_string());
+        }
+        if out.len() > max_bytes {
+            return Err(format!(
+                "Uploaded file exceeds the {} MiB limit.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn stage_temp_upload(filename: &str, bytes: &[u8]) -> Result<(TempUploadGuard, PathBuf), String> {
+    let seq = TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "halosight-mcmc-sim-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to allocate upload staging directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let file_path = dir.join(filename);
+    std::fs::write(&file_path, bytes)
+        .map_err(|e| format!("Failed to stage uploaded file: {e}"))?;
+    Ok((TempUploadGuard { dir }, file_path))
+}
+
+fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "fits" | "fit") {
+        let mut cards = serde_json::Map::new();
+        let slice = &bytes[..bytes.len().min(28_800)];
+        for card in slice.as_chunks::<80>().0 {
+            let s = String::from_utf8_lossy(card);
+            if s.starts_with("END     ") {
+                break;
+            }
+            if let Some((k, rest)) = s.split_once('=') {
+                let key = k.trim();
+                if matches!(
+                    key,
+                    "SIMPLE" | "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2" | "NAXIS3" | "OBJECT" | "FILTER"
+                ) {
+                    let v = rest.split('/').next().unwrap_or("").trim().trim_matches('\'').trim();
+                    cards.insert(key.to_string(), Value::String(v.to_string()));
+                }
+            }
+        }
+        return json!({
+            "format": "fits",
+            "filename": filename,
+            "byte_size": bytes.len(),
+            "hdu_names": ["PRIMARY"],
+            "header_cards": cards,
+            "columns": [],
+            "row_count": 0,
+            "preview_rows": [],
+            "warnings": ["Inspected primary FITS header cards in Rust fallback."],
+        });
+    }
+    if matches!(ext.as_str(), "hdf5" | "h5") {
+        let valid = bytes.len() >= 8 && &bytes[..8] == b"\x89HDF\r\n\x1a\n";
+        return json!({
+            "format": "hdf5",
+            "filename": filename,
+            "byte_size": bytes.len(),
+            "hdf5_groups": [],
+            "header_cards": { "hdf5_signature": if valid { "valid" } else { "unrecognized" } },
+            "columns": [],
+            "row_count": 0,
+            "preview_rows": [],
+            "warnings": [if valid {
+                "Verified HDF5 superblock signature in Rust fallback."
+            } else {
+                "File does not begin with a standard HDF5 signature."
+            }],
+        });
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return json!({
+            "format": "csv",
+            "filename": filename,
+            "byte_size": bytes.len(),
+            "columns": [],
+            "row_count": 0,
+            "preview_rows": [],
+            "warnings": ["File contains no data rows."],
+        });
+    }
+    let delim = if lines[0].contains('\t') {
+        '\t'
+    } else if lines[0].contains(',') {
+        ','
+    } else {
+        ' '
+    };
+    let split_row = |line: &str| -> Vec<String> {
+        if delim == ' ' {
+            line.split_whitespace().map(str::to_string).collect()
+        } else {
+            line.split(delim).map(|c| c.trim().to_string()).collect()
+        }
+    };
+    let first = split_row(lines[0]);
+    let has_header = first.iter().any(|c| c.parse::<f64>().is_err());
+    let (columns, start_idx) = if has_header {
+        (first, 1usize)
+    } else {
+        ((0..first.len()).map(|i| format!("col_{i}")).collect(), 0usize)
+    };
+    let data_lines = &lines[start_idx..];
+    let mut preview = Vec::new();
+    for line in data_lines.iter().take(max_rows) {
+        let cells = split_row(line);
+        let mut obj = serde_json::Map::new();
+        for (i, col) in columns.iter().enumerate() {
+            obj.insert(col.clone(), Value::String(cells.get(i).cloned().unwrap_or_default()));
+        }
+        preview.push(Value::Object(obj));
+    }
+    json!({
+        "format": if delim == '\t' { "tsv" } else if delim == ',' { "csv" } else { "ascii" },
+        "filename": filename,
+        "byte_size": bytes.len(),
+        "columns": columns,
+        "row_count": data_lines.len(),
+        "preview_rows": preview,
+        "warnings": [],
+    })
+}
+
+async fn run_mcmc_sim_worker(
+    state: &AppState,
+    toolkit: &str,
+    mode: &str,
+    stdin_payload: &Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let script = script_candidates("upstream_mcmc_sim_worker.py")
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Could not locate scripts/upstream_mcmc_sim_worker.py.".to_string())?;
+    let env_key = toolkit_env_lookup_key(toolkit);
+    let (python, group) = state
+        .envs
+        .toolkit_python(env_key, resolve_python_executable);
+
+    let mut cmd = Command::new(&python);
+    cmd.arg(&script)
+        .arg("--mode")
+        .arg(mode)
+        .arg("--toolkit")
+        .arg(toolkit)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for var in ALLOWED_WORKER_ENV_VARS {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+    envs::isolate_managed_python(&mut cmd, group);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn upstream worker: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = serde_json::to_vec(stdin_payload)
+            .map_err(|e| format!("Failed to serialize worker payload: {e}"))?;
+        let _ = stdin.write_all(&bytes).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Worker stdout unavailable.".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Worker stderr unavailable.".to_string())?;
+
+    let read_future = async move {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let out_res = stdout
+            .take((MAX_WORKER_STDOUT_BYTES + 1) as u64)
+            .read_to_end(&mut out_buf)
+            .await;
+        let _ = stderr.take(16 * 1024).read_to_end(&mut err_buf).await;
+        let status = child.wait().await;
+        (out_res, out_buf, err_buf, status)
+    };
+
+    let (out_res, out_buf, _err_buf, status) =
+        tokio::time::timeout(Duration::from_secs(timeout_secs), read_future)
+            .await
+            .map_err(|_| format!("Upstream worker timed out after {timeout_secs}s."))?;
+
+    out_res.map_err(|e| format!("Failed reading worker stdout: {e}"))?;
+    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err("Upstream worker output exceeded 4 MiB safety limit.".to_string());
+    }
+    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+    if !exit_ok {
+        return Err("Upstream worker exited with non-zero status.".to_string());
+    }
+    serde_json::from_slice(&out_buf).map_err(|e| format!("Invalid worker JSON output: {e}"))
+}
+
+/// `POST /api/mcmc-sim/inspect-upload`
+pub async fn mcmc_sim_inspect_upload_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let Some(obj) = payload.as_object() else {
+        return bad_request("Request body must be a JSON object.");
+    };
+    let toolkit_raw = obj
+        .get("toolkit")
+        .and_then(Value::as_str)
+        .unwrap_or("emcee-dynesty");
+    let toolkit = match validate_mcmc_sim_toolkit(toolkit_raw) {
+        Ok(t) => t,
+        Err(msg) => return bad_request(msg),
+    };
+    let filename_raw = match obj.get("filename").and_then(Value::as_str) {
+        Some(f) => f,
+        None => return bad_request("Field 'filename' is required."),
+    };
+    let filename = match sanitize_upload_filename(filename_raw) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
+    };
+    let content_b64 = match obj.get("content_base64").and_then(Value::as_str) {
+        Some(b) => b,
+        None => return bad_request("Field 'content_base64' is required."),
+    };
+    let bytes = match decode_base64_bounded(content_b64, MAX_UPLOAD_DECODED_BYTES) {
+        Ok(b) => b,
+        Err(msg) => return bad_request(msg),
+    };
+    let max_rows = obj
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 32))
+        .unwrap_or(8);
+
+    let staged = match stage_temp_upload(&filename, &bytes) {
+        Ok(s) => s,
+        Err(msg) => return internal_error(msg),
+    };
+    let (_guard, path) = staged;
+    let stdin_payload = json!({
+        "file_path": path.to_string_lossy(),
+        "filename": filename,
+        "max_rows": max_rows,
+    });
+
+    match run_mcmc_sim_worker(&state, toolkit, "inspect", &stdin_payload, 20).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(_) => {
+            let fallback = rust_fallback_inspect(&filename, &bytes, max_rows);
+            (StatusCode::OK, Json(fallback)).into_response()
+        }
+    }
+}
+
+/// `POST /api/mcmc-sim/upstream-run`
+pub async fn mcmc_sim_upstream_run_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let Some(obj) = payload.as_object() else {
+        return bad_request("Request body must be a JSON object.");
+    };
+    let toolkit_raw = match obj.get("toolkit").and_then(Value::as_str) {
+        Some(t) => t,
+        None => return bad_request("Field 'toolkit' is required."),
+    };
+    let toolkit = match validate_mcmc_sim_toolkit(toolkit_raw) {
+        Ok(t) => t,
+        Err(msg) => return bad_request(msg),
+    };
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+
+    let mut _guard: Option<TempUploadGuard> = None;
+    let mut staged_path: Option<String> = None;
+    let mut clean_filename: Option<String> = None;
+
+    if let (Some(fname_raw), Some(b64)) = (
+        obj.get("filename").and_then(Value::as_str),
+        obj.get("content_base64").and_then(Value::as_str),
+    ) {
+        let fname = match sanitize_upload_filename(fname_raw) {
+            Ok(f) => f,
+            Err(msg) => return bad_request(msg),
+        };
+        let bytes = match decode_base64_bounded(b64, MAX_UPLOAD_DECODED_BYTES) {
+            Ok(b) => b,
+            Err(msg) => return bad_request(msg),
+        };
+        let (guard, path) = match stage_temp_upload(&fname, &bytes) {
+            Ok(s) => s,
+            Err(msg) => return internal_error(msg),
+        };
+        staged_path = Some(path.to_string_lossy().into_owned());
+        clean_filename = Some(fname);
+        _guard = Some(guard);
+    }
+
+    let stdin_payload = json!({
+        "file_path": staged_path,
+        "filename": clean_filename,
+        "params": params,
+    });
+
+    match run_mcmc_sim_worker(&state, toolkit, "run", &stdin_payload, 120).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(msg) => (
+            StatusCode::OK,
+            Json(json!({
+                "engine_mode": "analytical_preview",
+                "upstream_available": false,
+                "env_group": envs::group_for_toolkit(toolkit_env_lookup_key(toolkit)),
+                "packages": [],
+                "warnings": [msg],
+                "result": null,
+            })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +768,106 @@ mod tests {
             .unwrap();
         let resp2 = app.oneshot(non_object).await.unwrap();
         assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn upload_filename_and_base64_validation_rejects_unsafe_inputs() {
+        assert_eq!(sanitize_upload_filename("data.csv").unwrap(), "data.csv");
+        assert_eq!(sanitize_upload_filename("snap_0077.hdf5").unwrap(), "snap_0077.hdf5");
+        assert_eq!(sanitize_upload_filename("galaxy.fits").unwrap(), "galaxy.fits");
+        assert!(sanitize_upload_filename("evil.exe").is_err());
+        assert!(sanitize_upload_filename("..").is_err());
+        assert!(sanitize_upload_filename("").is_err());
+
+        // "x,y\n1,2\n" in base64 is "eCx5CjEsMgo="
+        let decoded = decode_base64_bounded("eCx5CjEsMgo=", 1024).unwrap();
+        assert_eq!(decoded, b"x,y\n1,2\n");
+        assert!(decode_base64_bounded("not!valid", 1024).is_err());
+        assert!(decode_base64_bounded("eCx5CjEsMgo=", 4).is_err());
+    }
+
+    #[test]
+    fn rust_fallback_inspect_parses_csv_fits_and_hdf5() {
+        let csv_info = rust_fallback_inspect("obs.csv", b"x,y,yerr\n1.0,2.5,0.1\n2.0,4.5,0.2\n", 5);
+        assert_eq!(csv_info["format"], "csv");
+        assert_eq!(csv_info["row_count"], 2);
+        assert_eq!(csv_info["columns"], json!(["x", "y", "yerr"]));
+
+        let mut fits_hdr = Vec::new();
+        fits_hdr.extend_from_slice(format!("{:<80}", "SIMPLE  =                    T / standard FITS").as_bytes());
+        fits_hdr.extend_from_slice(format!("{:<80}", "NAXIS1  =                   64 / width").as_bytes());
+        fits_hdr.extend_from_slice(format!("{:<80}", "NAXIS2  =                   64 / height").as_bytes());
+        fits_hdr.extend_from_slice(format!("{:<80}", "END").as_bytes());
+        let fits_info = rust_fallback_inspect("cutout.fits", &fits_hdr, 5);
+        assert_eq!(fits_info["format"], "fits");
+        assert_eq!(fits_info["header_cards"]["NAXIS1"], "64");
+
+        let h5_info = rust_fallback_inspect("snap.hdf5", b"\x89HDF\r\n\x1a\n0000", 5);
+        assert_eq!(h5_info["format"], "hdf5");
+        assert_eq!(h5_info["header_cards"]["hdf5_signature"], "valid");
+    }
+
+    #[tokio::test]
+    async fn mcmc_sim_inspect_upload_and_upstream_run_endpoints_validate_inputs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-mcmc-sim-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // 1. Valid CSV inspect
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "emcee-dynesty",
+                    "filename": "rv.csv",
+                    "content_base64": "eCx5LHllcnIKMS4wLDIuNSwwLjEKMi4wLDQuNSwwLjIK"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["format"], "csv");
+        assert_eq!(val["row_count"], 2);
+
+        // 2. Reject unknown toolkit
+        let bad_tk = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "toolkit": "not-real" }).to_string()))
+            .unwrap();
+        let resp_bad = app.clone().oneshot(bad_tk).await.unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Reject disallowed extension
+        let bad_ext = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "swift",
+                    "filename": "payload.sh",
+                    "content_base64": "IyEvYmluL3NoCg=="
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_ext = app.oneshot(bad_ext).await.unwrap();
+        assert_eq!(resp_ext.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
