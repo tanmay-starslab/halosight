@@ -1,13 +1,13 @@
 /**
- * HaloSight Glossy Prismatic-Glass Icon System — Pack I3 (ALL 30 Dual-Engine Toolkits).
+ * HaloSight Glossy Prismatic-Glass Icon System — Pack I3 (ALL 47 Dual-Engine Toolkits).
  *
- * Every one of HaloSight's 30 registered Dual-Engine Toolkits receives a bespoke,
+ * Every one of HaloSight's 47 registered Dual-Engine Toolkits receives a bespoke,
  * storytelling glossy liquid-glass SVG emblem crafted to match HaloSight's master
  * prismatic halo aesthetic:
  *  - Sculpted 48x48 liquid-glass squircle chassis with multi-stop cosmic gradients
  *  - Crisp top specular glass rim and curved dome highlight (luminous in Dark & Light themes)
  *  - Intricate astrophysical foreground art depicting the physics of each code
- *  - Strictly globally unique SVG <defs> IDs prefixed `hstk-<slug>-...` so all 30
+ *  - Strictly globally unique SVG <defs> IDs prefixed `hstk-<slug>-...` so all 47
  *    icons render simultaneously with zero gradient or clip-path collisions.
  */
 

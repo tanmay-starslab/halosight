@@ -4139,9 +4139,24 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_token_query_param(raw_query: Option<&str>) -> Option<String> {
+    let q = raw_query?;
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("token=") && *part != "token")
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
 /// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
 /// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` bundled
 /// read-only assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// Opening `GET /?token=<token>` validates the token, sets an `HttpOnly` `cgs_token` cookie,
+/// and redirects (`303 See Other`) to `/` without the secret in the URL.
 /// Unmatched `/api/*`, `/ws*`, and `/live*` paths are intercepted here before any static SPA fallback.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -4155,17 +4170,6 @@ async fn auth_token_middleware(
     // inside `portals_asset_handler` when `CGS_AUTH_TOKEN` is set). All `/api*`, `/ws*`, and
     // `/live*` paths — matched or unmatched — are strictly authenticated here.
     let req_path = req.uri().path().to_string();
-    if !is_protected_api_or_ws_path(&req_path) {
-        return next.run(req).await;
-    }
-    let query_allowed = allows_query_token_auth(&req_path, req.headers());
-    let query = if query_allowed {
-        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
-            .ok()
-            .and_then(|q| q.0.token)
-    } else {
-        None
-    };
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -4177,6 +4181,94 @@ async fn auth_token_middleware(
         &state.trusted_proxies,
     );
     let auth_enabled = state.is_auth_enabled();
+
+    if req.method() == axum::http::Method::GET
+        && req_path == "/"
+        && auth_enabled
+        && req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|p| p == "token" || p.starts_with("token=")))
+    {
+        let presented = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token);
+        let qtok = presented
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected = state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches = matches!(
+            (qtok, expected),
+            (Some(tok), Some(exp)) if live_rpc::constant_time_eq(tok.as_bytes(), exp.as_bytes())
+        );
+        if !matches {
+            let mut resp = (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: invalid authentication token"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        let Some(cookie_val) =
+            build_cgs_token_cookie(qtok.unwrap_or_default(), req_is_https, false, None)
+        else {
+            let mut resp = (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "CGS_AUTH_TOKEN contains characters invalid in HTTP cookies; use /auth/embed or Authorization: Bearer"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        };
+        let next_loc = match strip_token_query_param(req.uri().query()) {
+            Some(q) => format!("/?{q}"),
+            None => "/".to_string(),
+        };
+        let location_val =
+            HeaderValue::from_str(&next_loc).unwrap_or_else(|_| HeaderValue::from_static("/"));
+        let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::LOCATION, location_val);
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp.headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie_val);
+        return resp;
+    }
+
+    if !is_protected_api_or_ws_path(&req_path) {
+        return next.run(req).await;
+    }
+    let query_allowed = allows_query_token_auth(&req_path, req.headers());
+    let query = if query_allowed {
+        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token)
+    } else {
+        None
+    };
     let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
     let embed_authed =
         !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());
@@ -4975,10 +5067,21 @@ async fn bagpipes_run_handler(
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Bagpipes request: expected a JSON object"
+            })),
+        ));
+    };
+    let preset_id = override_map
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("quiescent_z1");
     let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
         .unwrap_or_else(|_| serde_json::json!({}));
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -5009,16 +5112,24 @@ async fn bagpipes_run_handler(
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
-async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
-    let mut status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
-        .await
-        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
-            active_engine: "native_rust".to_string(),
-            external_available: false,
-            external_version: None,
-            python_executable: None,
-            note: "Native Rust engine active.".to_string(),
-        });
+async fn bagpipes_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("bagpipes")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_local_bagpipes_engine_with_python(managed_py.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+        active_engine: "native_rust".to_string(),
+        external_available: false,
+        external_version: None,
+        python_executable: None,
+        note: "Native Rust engine active.".to_string(),
+    });
     status.python_executable = None;
     axum::Json(status)
 }
@@ -5033,7 +5144,15 @@ async fn prospector_run_handler(
     axum::Json<cgs_core::ProspectorRunResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Prospector request: expected a JSON object"
+            })),
+        ));
+    };
+    let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
         serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
             .unwrap_or_else(|_| serde_json::json!({}))
     } else {
@@ -5041,7 +5160,7 @@ async fn prospector_run_handler(
             .unwrap_or_else(|_| serde_json::json!({}))
     };
 
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -5075,18 +5194,26 @@ async fn prospector_run_handler(
 }
 
 /// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
-async fn prospector_bridge_handler() -> Result<
+async fn prospector_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<
     axum::Json<cgs_core::ProspectorBridgeStatus>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
-        .await
-        .map_err(|err| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
-            )
-        })?;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("prospector")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_prospector_bridge_with_python(managed_py.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+        )
+    })?;
     Ok(axum::Json(status))
 }
 
@@ -5202,7 +5329,7 @@ const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+    tokio::sync::Mutex<Option<(String, std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
 > = std::sync::OnceLock::new();
 
 async fn vpfit_toolkit_run_handler(
@@ -5276,9 +5403,10 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+fn detect_vpfit_bridge_status(preferred_python: Option<&str>) -> cgs_core::VpfitBridgeStatus {
     let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
-    let vf_bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+    let vf_bridge =
+        cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge_with_python(preferred_python);
     let voigtfit_available = vf_bridge.python_voigtfit_available;
     let voigtfit_cmd = if voigtfit_available {
         Some(
@@ -5323,7 +5451,14 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+async fn vpfit_toolkit_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = cgs_core::python_env_cache_key(managed_py.as_deref());
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
     let mut headers = axum::http::HeaderMap::new();
@@ -5331,21 +5466,21 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60"),
     );
-    if let Some((cached_at, ref status)) = *guard {
-        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
             return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()));
         }
     }
     let status = match tokio::time::timeout(
         VPFIT_BRIDGE_PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+        tokio::task::spawn_blocking(move || detect_vpfit_bridge_status(managed_py.as_deref())),
     )
     .await
     {
         Ok(Ok(detected)) => detected,
         _ => fallback_vpfit_bridge_status(),
     };
-    *guard = Some((std::time::Instant::now(), status.clone()));
+    *guard = Some((cache_key, std::time::Instant::now(), status.clone()));
     (axum::http::StatusCode::OK, headers, axum::Json(status))
 }
 

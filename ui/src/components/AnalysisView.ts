@@ -240,6 +240,8 @@ function ensureAnalysisStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: stretch;
+      min-width: 0;
+      max-width: 100%;
       gap: 4px;
       padding: 4px 10px;
       font-family: ${UI_SANS};
@@ -271,6 +273,8 @@ function ensureAnalysisStyles(): void {
       flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
+      min-width: 24px;
+      min-height: 24px;
       height: 24px;
       padding: 0 6.5px;
       font-size: 11.5px;
@@ -301,6 +305,8 @@ function ensureAnalysisStyles(): void {
       flex-shrink: 0;
     }
     .analysis-root .analysis-chip {
+      min-width: 24px;
+      min-height: 24px;
       height: 24px;
       padding: 0 7px;
       font-size: 11.5px;
@@ -374,6 +380,8 @@ function ensureAnalysisStyles(): void {
         height: 30px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
+        min-width: 24px;
+        min-height: 24px;
         height: 24px;
         padding: 0 3.5px;
         font-size: 9.5px;
@@ -469,7 +477,14 @@ function ensureAnalysisStyles(): void {
       }
     }
     @container (max-width: 440px) {
+      .analysis-root .analysis-toolbar-row,
+      .analysis-root .analysis-toolbar-row.is-secondary,
+      .analysis-root .analysis-toolbar-group {
+        flex-wrap: wrap;
+      }
       .analysis-root .analysis-toolbar .segmented-btn {
+        min-width: 24px;
+        min-height: 24px;
         padding: 0 2px;
         font-size: 8.5px;
         letter-spacing: -0.03em;

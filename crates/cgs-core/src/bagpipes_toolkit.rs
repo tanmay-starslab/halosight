@@ -420,17 +420,43 @@ pub struct BagpipesEngineStatus {
 }
 
 /// Probe the local environment for an optional Python `bagpipes` installation without executing
-/// untrusted code or network requests. The result is cached for the process lifetime via
-/// `OnceLock` and each subprocess probe is bounded to 2.5 s with explicit kill/reap on timeout.
-pub fn detect_local_bagpipes_engine() -> BagpipesEngineStatus {
-    use std::sync::OnceLock;
-    static ENGINE_STATUS_CACHE: OnceLock<BagpipesEngineStatus> = OnceLock::new();
-    ENGINE_STATUS_CACHE
-        .get_or_init(probe_local_bagpipes_engine)
-        .clone()
+/// untrusted code or network requests. Uses a 60 s TTL cache keyed by `(preferred_python,
+/// CGS_PYTHON, CGS_PYTHON_ENV, VIRTUAL_ENV, CONDA_PREFIX, PATH)` and bounds each subprocess probe
+/// to 2.5 s with explicit kill/reap on timeout.
+pub fn detect_local_bagpipes_engine_with_python(
+    preferred_python: Option<&str>,
+) -> BagpipesEngineStatus {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+    type CacheEntry = (String, Instant, BagpipesEngineStatus);
+    static ENGINE_STATUS_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+
+    let cache_key = crate::subprocess_probe::python_env_cache_key(preferred_python);
+    let cache = ENGINE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_key, ts, ref status)) = *guard {
+            if *cached_key == cache_key && ts.elapsed() < PROBE_CACHE_TTL {
+                return status.clone();
+            }
+        }
+    }
+
+    let status = probe_local_bagpipes_engine(preferred_python);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((cache_key, Instant::now(), status.clone()));
+    }
+    status
 }
 
-fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
+/// Probe the local environment for an optional Python `bagpipes` installation using the
+/// configured Python environment (`CGS_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `PATH`).
+pub fn detect_local_bagpipes_engine() -> BagpipesEngineStatus {
+    detect_local_bagpipes_engine_with_python(None)
+}
+
+fn probe_local_bagpipes_engine(preferred_python: Option<&str>) -> BagpipesEngineStatus {
     use std::process::Command;
     use std::time::Duration;
 
@@ -445,9 +471,10 @@ fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
         "        print('installed')\n"
     );
 
-    for exe in ["python3", "python"] {
-        let mut cmd = Command::new(exe);
-        cmd.args(["-I", "-c", PROBE_CODE]);
+    for (exe, isolate) in crate::subprocess_probe::resolve_python_candidates(preferred_python) {
+        let mut cmd = Command::new(&exe);
+        crate::subprocess_probe::apply_isolated_python_env(&mut cmd, isolate);
+        cmd.args(["-c", PROBE_CODE]);
         let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
             &mut cmd,
             PROBE_TIMEOUT,
@@ -458,29 +485,30 @@ fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
         };
 
         if output.status.success() {
+            let exe_label = crate::subprocess_probe::sanitized_exe_label(&exe);
             let raw_stdout = String::from_utf8_lossy(&output.stdout);
             let ver: String = raw_stdout
                 .trim()
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-                    .take(32)
-                    .collect();
-                if !ver.is_empty() {
-                    return BagpipesEngineStatus {
-                        active_engine: "native_rust".to_string(),
-                        external_available: true,
-                        external_version: Some(ver.clone()),
-                        python_executable: Some(exe.to_string()),
-                        note: format!(
-                            "Native Rust engine active; local bagpipes {ver} detected via {exe} for full nested-sampling runs."
-                        ),
-                    };
-                }
+                .take(32)
+                .collect();
+            if !ver.is_empty() {
+                return BagpipesEngineStatus {
+                    active_engine: "native_rust".to_string(),
+                    external_available: true,
+                    external_version: Some(ver.clone()),
+                    python_executable: Some(exe_label.clone()),
+                    note: format!(
+                        "Native Rust engine active; local bagpipes {ver} detected via {exe_label} for full nested-sampling runs."
+                    ),
+                };
+            }
             return BagpipesEngineStatus {
                 active_engine: "native_rust".to_string(),
                 external_available: false,
                 external_version: None,
-                python_executable: Some(exe.to_string()),
+                python_executable: Some(exe_label),
                 note: "Native Rust engine active; install bagpipes in Python to run exported run_bagpipes.py scripts locally.".to_string(),
             };
         }

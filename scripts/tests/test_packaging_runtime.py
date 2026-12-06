@@ -513,7 +513,7 @@ def test_release_assets_manifest_verification(tmp_path):
 def _runscript(args, env=None, tmp_path=None):
     body = _section("runscript").replace(
         "exec /usr/local/bin/cgs-server",
-        'echo "BIND=$CGS_BIND"; echo "TOKEN=${CGS_AUTH_TOKEN:-}"; echo "DOCS=$CGS_DOCS_DIR"; echo "PY=$CGS_PYTHON"',
+        'echo "BIND=$CGS_BIND"; echo "TOKEN=${CGS_AUTH_TOKEN:-}"; echo "CORS_LOCAL=${CGS_CORS_ALLOW_LOCALHOST:-}"; echo "DOCS=$CGS_DOCS_DIR"; echo "PY=$CGS_PYTHON"',
     )
     assert "BIND=" in body
     e = {"PATH": os.environ["PATH"], "USER": "u", "TMPDIR": str(tmp_path)}
@@ -571,9 +571,11 @@ def test_runscript_generates_token_off_loopback_to_0600_file(tmp_path):
     assert url_file.is_file()
     assert (url_file.stat().st_mode & 0o777) == 0o600
     assert url_file.read_text(encoding="utf-8").strip() == f"http://127.0.0.1:18805/?token={token}"
+    assert "CORS_LOCAL=1\n" in res.stdout
 
-    kept = _runscript(["--bind", "0.0.0.0"], {"CGS_AUTH_TOKEN": "mine"}, tmp_path)
+    kept = _runscript(["--bind", "0.0.0.0"], {"CGS_AUTH_TOKEN": "mine", "CGS_CORS_ALLOW_LOCALHOST": "0"}, tmp_path)
     assert "TOKEN=mine\n" in kept.stdout and "token=" not in kept.stderr
+    assert "CORS_LOCAL=0\n" in kept.stdout
 
 
 def test_def_label_matches_workspace_version_and_tests_runtime():
@@ -647,7 +649,7 @@ def test_launcher_auto_port_and_0600_url_file(tmp_path):
         "    tmp = port_file.with_suffix('.tmp')\n"
         "    tmp.write_text(f'{port}\\n')\n"
         "    tmp.replace(port_file)\n"
-        "pathlib.Path(os.environ['STUB_OUT']).write_text(f\"{port}\\n{os.environ['CGS_AUTH_TOKEN']}\\n\")\n",
+        "pathlib.Path(os.environ['STUB_OUT']).write_text(f\"{port}\\n{os.environ['CGS_AUTH_TOKEN']}\\n{os.environ.get('CGS_CORS_ALLOW_LOCALHOST', '')}\\n\")\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
@@ -680,8 +682,9 @@ def test_launcher_auto_port_and_0600_url_file(tmp_path):
         timeout=15,
     )
     assert res.returncode == 0, res.stderr
-    bound_port, tok = stub_state.read_text(encoding="utf-8").splitlines()
+    bound_port, tok, cors_local = stub_state.read_text(encoding="utf-8").splitlines()
     assert len(tok) == 48
+    assert cors_local == "1"
     assert f"ssh -N -L {bound_port}:c042:{bound_port} -- u@login" in res.stdout
     assert tok not in res.stdout and tok not in res.stderr
     assert "?token=" not in res.stdout and "?token=" not in res.stderr
