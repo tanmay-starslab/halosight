@@ -250,7 +250,8 @@ pub struct StreamedBrickPayload {
     pub beer_lambert_step_scale: f64,
     pub min_val: f32,
     pub max_val: f32,
-    pub non_empty_voxels: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_empty_voxels: Option<usize>,
     pub vram_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantized_u8: Option<Vec<u8>>,
@@ -262,6 +263,8 @@ pub struct SvoBricksResponse {
     pub source_label: String,
     pub field: String,
     pub refinement_mode: String,
+    pub domain_center_kpc: [f64; 3],
+    pub domain_half_size_kpc: f64,
     pub total_non_empty_bricks: usize,
     pub frustum_visible_bricks: usize,
     pub frustum_culled_bricks: usize,
@@ -284,32 +287,48 @@ async fn resolve_svo_snapshot(
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
-) -> Arc<crate::LoadedSnapshot> {
+) -> (Arc<crate::LoadedSnapshot>, String) {
     if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
-        state
+        let scale_clean = scale.map(str::trim).unwrap_or("");
+        let suite_clean = suite.map(str::trim).unwrap_or("");
+        let box_key = box_size_kpc
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .unwrap_or(0.0);
+        let snap_key = format!("obj:{oid}|{scale_clean}|{suite_clean}|{box_key:.6}");
+        let loaded = state
             .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
-            .await
+            .await;
+        (loaded, snap_key)
     } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
-        existing
+        let snap_key = format!(
+            "loaded:{}|v{}|{}|{:016x}|n{}",
+            existing.source,
+            existing.version,
+            existing.snapshot.meta.name,
+            existing.snapshot.meta.box_size_kpc.to_bits(),
+            existing.snapshot.len()
+        );
+        (existing, snap_key)
     } else {
-        state
+        let snap_key = format!("obj:native-tng50-472|CGM|TNG50-1|{:.6}", 320.0);
+        let loaded = state
             .get_or_build_object_snapshot_async(
                 "native-tng50-472",
                 Some("CGM"),
                 Some("TNG50-1"),
                 Some(320.0),
             )
-            .await
+            .await;
+        (loaded, snap_key)
     }
 }
 
 fn make_svo_cache_key(
-    source: &str,
-    snap_ver: u64,
+    snap_key: &str,
     cfg: &AdaptiveSvoConfig,
 ) -> String {
     format!(
-        "{source}|v{snap_ver}|{}|{}|d{}|b{}|g{:.3}|a{:.3}",
+        "{snap_key}|{}|{}|d{}|b{}|g{:.3}|a{:.3}",
         cfg.field.canonical_name(),
         cfg.refinement_mode.as_str(),
         cfg.max_depth.clamp(1, 6),
@@ -322,12 +341,10 @@ fn make_svo_cache_key(
 async fn get_or_build_svo(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
+    snap_key: &str,
     cfg: AdaptiveSvoConfig,
 ) -> Result<(Arc<AdaptiveSvo>, bool), String> {
-    let snap_ver = state
-        .snapshot_version
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let key = make_svo_cache_key(&loaded.source, snap_ver, &cfg);
+    let key = make_svo_cache_key(snap_key, &cfg);
 
     enum SvoInflightSlot {
         Leader(SvoInflightGuard),
@@ -439,7 +456,7 @@ pub async fn svo_manifest_handler(
         ..Default::default()
     };
 
-    let loaded = resolve_svo_snapshot(
+    let (loaded, snap_key) = resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
@@ -448,22 +465,23 @@ pub async fn svo_manifest_handler(
     )
     .await;
 
-    let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg.clone()).await {
-        Ok(pair) => pair,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": msg })),
-            )
-                .into_response();
-        }
-    };
+    let (svo, cache_hit) =
+        match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg.clone()).await {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
 
     // Optionally build/fetch the Origin-Pinned baseline on the same snapshot for direct comparison
     let origin_svo = if req.compare_origin_pinned {
         let mut base_cfg = cfg.clone();
         base_cfg.refinement_mode = RefinementMode::OriginPinned;
-        get_or_build_svo(&state, Arc::clone(&loaded), base_cfg)
+        get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, base_cfg)
             .await
             .ok()
             .map(|(s, _)| s)
@@ -623,7 +641,7 @@ pub async fn svo_bricks_handler(
         ..Default::default()
     };
 
-    let loaded = resolve_svo_snapshot(
+    let (loaded, snap_key) = resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
@@ -632,7 +650,7 @@ pub async fn svo_bricks_handler(
     )
     .await;
 
-    let (svo, _) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg).await {
+    let (svo, _) = match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg).await {
         Ok(pair) => pair,
         Err(msg) => {
             return (
@@ -654,7 +672,6 @@ pub async fn svo_bricks_handler(
             svo_worker.plan_streaming_bricks(&camera, sightline, vram_budget_mb, sightline_boost);
         let logical_dim = svo_worker.config.normalized_brick_size();
         let padded_dim = svo_worker.config.padded_brick_size();
-        let total_padded = padded_dim * padded_dim * padded_dim;
         let mut bricks: Vec<StreamedBrickPayload> =
             Vec::with_capacity(plan.selected.len().min(max_ret));
 
@@ -676,7 +693,7 @@ pub async fn svo_bricks_handler(
                         beer_lambert_step_scale: entry.beer_lambert_step_scale,
                         min_val: packed.min_val,
                         max_val: packed.max_val,
-                        non_empty_voxels: packed.non_empty_voxels,
+                        non_empty_voxels: Some(packed.non_empty_voxels),
                         vram_bytes: packed.vram_bytes,
                         quantized_u8: Some(packed.quantized_u8),
                     });
@@ -697,7 +714,7 @@ pub async fn svo_bricks_handler(
                     beer_lambert_step_scale: entry.beer_lambert_step_scale,
                     min_val: node.min_val,
                     max_val: node.max_val,
-                    non_empty_voxels: if node.empty { 0 } else { total_padded },
+                    non_empty_voxels: if node.empty { Some(0) } else { None },
                     vram_bytes: entry.vram_bytes,
                     quantized_u8: None,
                 });
@@ -722,6 +739,8 @@ pub async fn svo_bricks_handler(
         source_label: loaded.snapshot.meta.name.clone(),
         field: field.canonical_name(),
         refinement_mode: svo.config.refinement_mode.as_str().to_string(),
+        domain_center_kpc: svo.domain_center_kpc,
+        domain_half_size_kpc: svo.domain_half_size_kpc,
         total_non_empty_bricks: plan.total_non_empty_nodes,
         frustum_visible_bricks: plan.frustum_visible_nodes,
         frustum_culled_bricks: plan.frustum_culled_nodes,
@@ -798,7 +817,7 @@ pub async fn svo_benchmark_handler(
             .into_response();
     }
 
-    let loaded = resolve_svo_snapshot(
+    let (loaded, _snap_key) = resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
@@ -1007,7 +1026,7 @@ pub async fn svo_zoom_plan_handler(
         ..Default::default()
     };
 
-    let loaded = resolve_svo_snapshot(
+    let (loaded, snap_key) = resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
@@ -1016,7 +1035,7 @@ pub async fn svo_zoom_plan_handler(
     )
     .await;
 
-    let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg).await {
+    let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg).await {
         Ok(pair) => pair,
         Err(msg) => return internal_error(msg),
     };
@@ -1578,6 +1597,190 @@ mod tests {
                 for i in 0..3 {
                     assert!((crop.center_kpc[i] - (target[i] + offset[i])).abs() < 1e-9);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn svo_cache_key_distinguishes_object_box_size_and_scale() {
+        let app = build_router(test_state());
+
+        // 1. First manifest for native-tng50-472 at 320 kpc (CGM) -> cache miss
+        let req1 = Request::builder()
+            .method("POST")
+            .uri("/api/volume/svo-manifest")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "object_id": "native-tng50-472",
+                    "scale": "CGM",
+                    "suite": "TNG50-1",
+                    "box_size_kpc": 320.0,
+                    "field": "nH",
+                    "max_depth": 3,
+                    "brick_size": 8,
+                    "slice_res": 32,
+                    "compare_origin_pinned": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp1 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let m1: SvoManifestResponse = serde_json::from_slice(
+            &resp1.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(!m1.cache_hit);
+
+        // 2. Same object_id with larger box_size_kpc = 4000.0 and scale = "IGM" -> MUST NOT collide
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/volume/svo-manifest")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "object_id": "native-tng50-472",
+                    "scale": "IGM",
+                    "suite": "TNG50-1",
+                    "box_size_kpc": 4000.0,
+                    "field": "nH",
+                    "max_depth": 3,
+                    "brick_size": 8,
+                    "slice_res": 32,
+                    "compare_origin_pinned": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let m2: SvoManifestResponse = serde_json::from_slice(
+            &resp2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            !m2.cache_hit,
+            "different box_size_kpc/scale must not hit cached SVO for smaller box"
+        );
+        assert!(
+            m2.domain_half_size_kpc > m1.domain_half_size_kpc * 2.0,
+            "expected larger domain_half_size_kpc ({} vs {})",
+            m2.domain_half_size_kpc,
+            m1.domain_half_size_kpc
+        );
+
+        // 3. Zoom plan on the 4000 kpc object hits cache and reflects the 4000 kpc domain
+        let (st_z, val_z) = post_zoom_plan(
+            app.clone(),
+            json!({
+                "object_id": "native-tng50-472",
+                "scale": "IGM",
+                "suite": "TNG50-1",
+                "box_size_kpc": 4000.0,
+                "field": "nH",
+                "max_depth": 3,
+                "brick_size": 8,
+                "steps": 3
+            }),
+        )
+        .await;
+        assert_eq!(st_z, StatusCode::OK, "{val_z}");
+        let zp: SvoZoomPlanResponse = serde_json::from_value(val_z).unwrap();
+        assert!(zp.cache_hit);
+        assert!((zp.domain_half_size_kpc - m2.domain_half_size_kpc).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn svo_bricks_reports_domain_and_omits_non_empty_voxels_when_unpacked() {
+        let app = build_router(test_state());
+
+        // include_voxels_u8: false -> non_empty_voxels omitted for non-empty bricks (not inflated to padded_dim^3)
+        let req_meta = Request::builder()
+            .method("POST")
+            .uri("/api/volume/svo-bricks")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "object_id": "native-tng50-472",
+                    "field": "nH",
+                    "max_depth": 3,
+                    "brick_size": 8,
+                    "max_bricks_returned": 8,
+                    "include_voxels_u8": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_meta = app.clone().oneshot(req_meta).await.unwrap();
+        assert_eq!(resp_meta.status(), StatusCode::OK);
+        let b_meta: SvoBricksResponse = serde_json::from_slice(
+            &resp_meta.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(b_meta.domain_half_size_kpc > 0.0);
+        assert!(b_meta.domain_center_kpc.iter().all(|v| v.is_finite()));
+        assert!(!b_meta.bricks.is_empty());
+        for b in &b_meta.bricks {
+            assert!(b.quantized_u8.is_none());
+            assert!(
+                b.non_empty_voxels.is_none(),
+                "unpacked brick should not report inflated padded_dim^3 as non_empty_voxels"
+            );
+        }
+
+        // include_voxels_u8: true -> exact non_empty_voxels populated
+        let req_vox = Request::builder()
+            .method("POST")
+            .uri("/api/volume/svo-bricks")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "object_id": "native-tng50-472",
+                    "field": "nH",
+                    "max_depth": 3,
+                    "brick_size": 8,
+                    "max_bricks_returned": 4,
+                    "include_voxels_u8": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_vox = app.oneshot(req_vox).await.unwrap();
+        assert_eq!(resp_vox.status(), StatusCode::OK);
+        let b_vox: SvoBricksResponse = serde_json::from_slice(
+            &resp_vox.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(!b_vox.bricks.is_empty());
+        for b in &b_vox.bricks {
+            assert!(b.quantized_u8.is_some());
+            assert!(b.non_empty_voxels.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn svo_endpoints_reject_unknown_and_stars_fields_with_400() {
+        let app = build_router(test_state());
+
+        for uri in [
+            "/api/volume/svo-manifest",
+            "/api/volume/svo-bricks",
+            "/api/svo/benchmark",
+        ] {
+            for bad_field in ["not_a_real_field", "StarsGri"] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "field": bad_field }).to_string()))
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 for {uri} with field={bad_field}"
+                );
             }
         }
     }

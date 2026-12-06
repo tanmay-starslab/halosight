@@ -4060,6 +4060,134 @@ use std::io::Read;
             assert_eq!(parsed.manifest.sim_code, want, "flavor {flavor}");
         }
 
+        // EnzoGrid /api/simulation/inspect: cosmological, non-cosmological, and standalone Grid HDF5
+        let enzo_cosmo_dir = tmp_dir.join("DD0046");
+        std::fs::create_dir_all(&enzo_cosmo_dir).unwrap();
+        std::fs::write(
+            enzo_cosmo_dir.join("DD0046"),
+            "ComovingCoordinates = 1\n\
+             CosmologyCurrentRedshift = 1.0 # z=1\n\
+             CosmologyHubbleConstantNow = 0.7 // little h\n\
+             CosmologyComovingBoxSize = 14.0\n\
+             TopGridDimensions = 64 64 64 # root grid\n\
+             InitialTime = 5.5\n\
+             InitialCycleNumber = 42\n",
+        )
+        .unwrap();
+        std::fs::write(enzo_cosmo_dir.join("DD0046.hierarchy"), "Grid = 1\n").unwrap();
+        let req_cosmo = serde_json::json!({ "path": enzo_cosmo_dir.to_string_lossy() });
+        let resp_cosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_cosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cosmo.status(), StatusCode::OK);
+        let parsed_cosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_cosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_cosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_cosmo.manifest.redshift, Some(1.0));
+        assert_eq!(parsed_cosmo.hubble, Some(0.7));
+        assert_eq!(parsed_cosmo.root_grid_size, Some([64, 64, 64]));
+        assert_eq!(parsed_cosmo.cycle, Some(42));
+        let bx_cosmo = parsed_cosmo.manifest.box_size_kpc.expect("cosmological enzo box_size_kpc");
+        assert!((bx_cosmo - 10_000.0).abs() < 1e-6, "got {bx_cosmo}");
+        assert!(parsed_cosmo.warnings.is_empty(), "{:?}", parsed_cosmo.warnings);
+
+        let enzo_noncosmo_dir = tmp_dir.join("DD0002");
+        std::fs::create_dir_all(&enzo_noncosmo_dir).unwrap();
+        let len_cm = 80.0 * cgs_core::universal_import::KPC_CM;
+        std::fs::write(
+            enzo_noncosmo_dir.join("DD0002"),
+            format!(
+                "ComovingCoordinates = 0 # isolated box\n\
+                 CosmologyComovingBoxSize = 999.0 # stale value must be ignored\n\
+                 LengthUnits = {len_cm:.12e} // 80 kpc\n\
+                 DomainLeftEdge = -0.5 -0.5 -0.5\n\
+                 DomainRightEdge = 0.5 0.5 0.5\n\
+                 TopGridDimensions = 16 16 16\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(enzo_noncosmo_dir.join("DD0002.hierarchy"), "Grid = 1\n").unwrap();
+        let req_noncosmo = serde_json::json!({ "path": enzo_noncosmo_dir.to_string_lossy() });
+        let resp_noncosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_noncosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_noncosmo.status(), StatusCode::OK);
+        let parsed_noncosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_noncosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_noncosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_noncosmo.manifest.redshift, None);
+        assert_eq!(parsed_noncosmo.hubble, None);
+        let bx_nc = parsed_noncosmo
+            .manifest
+            .box_size_kpc
+            .expect("non-cosmological enzo box_size_kpc from LengthUnits");
+        assert!((bx_nc - 80.0).abs() < 1e-6, "got {bx_nc}");
+        assert!(parsed_noncosmo.warnings.is_empty(), "{:?}", parsed_noncosmo.warnings);
+
+        let enzo_grid_h5 = tmp_dir.join("enzo_grid_only.hdf5");
+        let enzo_h5_script = r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "w") as f:
+    g = f.create_group("Grid00000001")
+    g.create_dataset("Density", data=np.ones((8, 8, 8), dtype="<f8"))
+    g.create_dataset("Temperature", data=np.full((8, 8, 8), 1e5, dtype="<f8"))
+"#;
+        let st_eh5 = std::process::Command::new(&python)
+            .args(["-c", enzo_h5_script, enzo_grid_h5.to_str().unwrap()])
+            .status()
+            .expect("create standalone Enzo grid hdf5");
+        assert!(st_eh5.success());
+        let req_eh5 = serde_json::json!({ "path": enzo_grid_h5.to_string_lossy() });
+        let resp_eh5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_eh5.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_eh5.status(), StatusCode::OK);
+        let parsed_eh5: SimulationInspectResponse = serde_json::from_slice(
+            &resp_eh5.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_eh5.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_eh5.manifest.part_types.gas, 512);
+        assert_eq!(parsed_eh5.manifest.box_size_kpc, None);
+        assert_eq!(parsed_eh5.manifest.redshift, None);
+        assert_eq!(parsed_eh5.hubble, None);
+        assert!(
+            parsed_eh5.warnings.is_empty(),
+            "standalone Enzo Grid HDF5 must not emit Gadget/PartType0 warnings: {:?}",
+            parsed_eh5.warnings
+        );
+
         // Slimmed cutouts use TNG GFM_* field names; inspect must detect FIRE-2/SIMBA from
         // CutoutInfo.Selection["source"] and Header SimulationName, without matching "campfire".
         let slim_script = r#"
@@ -4828,7 +4956,7 @@ with h5py.File(path, "w") as f:
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(data.model, "c23-fg20");
         assert!(data.provenance.contains("c23.01"));
-        assert_eq!(data.lines.len(), 10);
+        assert_eq!(data.lines.len(), 12);
 
         let bad_resp = app
             .oneshot(
@@ -5229,6 +5357,83 @@ with h5py.File(path, "w") as f:
             "SB_Ha_6563 u8 cube must span 1..=255 (max_u8={max_u8}, distinct={})",
             distinct.len()
         );
+    }
+
+    #[tokio::test]
+    async fn test_r19_volume_sb_headers_and_emissivities_overflow() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-r19-emission",
+        ));
+
+        // 1. POST /api/volume/voxelize for SB_Ha_6563 at z=0.5 with model=c23-fg20
+        //    must report c17-fg11 honestly, include x-cgs-eps-ref=-25, and emit x-cgs-uvb-warning.
+        let req_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "field": "SB_Ha_6563",
+            "resolution": 16,
+            "redshift": 0.5,
+            "model": "c23-fg20",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-ionization-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("c17-fg11")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-eps-ref")
+                .and_then(|v| v.to_str().ok()),
+            Some("-25")
+        );
+        let warn = resp
+            .headers()
+            .get("x-cgs-uvb-warning")
+            .and_then(|v| v.to_str().ok())
+            .expect("binary SbLine volume response must include x-cgs-uvb-warning header");
+        assert!(warn.contains("c23-fg20") && warn.contains("FG11"), "warn={warn}");
+
+        // 2. GET /api/cloudy/emissivities with huge finite path_kpc=1e290 and model=c23-fg20
+        //    must return 12 canonical lines with finite log_sb (never JSON null).
+        let resp_em = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2&log_t=5&log_z=-0.5&path_kpc=1e290&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_em.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp_em.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let lines = json["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 12);
+        assert!(lines.iter().any(|l| l["id"] == "OVI_1032"));
+        for l in lines {
+            assert!(
+                l["log_sb"].as_f64().is_some_and(|v| v.is_finite()),
+                "log_sb must be finite JSON number for {:?}",
+                l["id"]
+            );
+        }
     }
 
     #[tokio::test]
@@ -5937,6 +6142,7 @@ with h5py.File(path, "w") as f:
 
         // Also verify /api/ray/cast accepts ?model=c23
         let resp_alias = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -5954,6 +6160,91 @@ with h5py.File(path, "w") as f:
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
         assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(
+            json_alias["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+
+        // Verify /api/ray/cast?model=c23-fg20 at z=4.0 emits c23.01 in LutBoundaryClamped summary
+        let mut clamped_ray = ray_payload.clone();
+        clamped_ray["ray"]["redshift"] = serde_json::json!(4.0);
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clamped_ray.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let json_clamped: serde_json::Value = serde_json::from_slice(
+            &resp_clamped.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_clamped["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_summary = json_clamped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly at z=4.0");
+        assert!(
+            lut_summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {lut_summary}"
+        );
+        assert!(
+            !lut_summary.contains("c17.03"),
+            "c23-fg20 LutBoundaryClamped summary must not cite c17.03: {lut_summary}"
+        );
+
+        // Verify /api/raycast/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
+        let compound_payload = serde_json::json!({
+            "origin_kpc": ray_payload["ray"]["origin_kpc"],
+            "direction": ray_payload["ray"]["direction"],
+            "total_length_kpc": 200.0,
+            "z_start": 3.5,
+            "include_spectra": false,
+            "include_samples": false,
+        });
+        let resp_comp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_comp.status(), StatusCode::OK);
+        let json_comp: serde_json::Value = serde_json::from_slice(
+            &resp_comp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_comp["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = json_comp["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly for compound ray at z=3.5..3.6");
+        assert!(
+            comp_lut.contains("c23.01"),
+            "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
+        );
     }
 
     #[tokio::test]
@@ -8702,9 +8993,101 @@ with h5py.File(path, "w") as f:
         assert_eq!(status_json["native_available"], true);
         assert_eq!(status_json["external_engine"], "pcigale");
         assert_eq!(status_json["mode"], "dual_engine");
+        assert_eq!(status_json["env_group"], "cigale");
         assert!(status_json["external_available"].is_boolean());
         if let Some(bin) = status_json["external_binary"].as_str() {
             assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_models_validation_and_upstream() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale-ext");
+        let app = build_router(state);
+
+        // 1. Draine & Li (2014) + Fritz (2006) AGN produces finite positive M_dust and canonical ini
+        let payload = serde_json::json!({
+            "preset": "type2_obscured_agn",
+            "dust_model": "draine_li2014",
+            "agn_model": "fritz2006",
+            "av_mag": 2.1,
+            "frac_agn": 0.45,
+            "viewing_angle_deg": 75.0,
+            "num_points": 180
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let m_dust = json["summary"]["m_dust_msun"]
+            .as_f64()
+            .expect("dl2014 must report finite m_dust_msun");
+        assert!(m_dust > 0.0 && m_dust.is_finite());
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dl2014]]"));
+        assert!(ini.contains("[[fritz2006]]"));
+        assert!(json["summary"]["energy_balance_rel_err"].as_f64().unwrap() < 1e-3);
+
+        // 2. Reject invalid preset and invalid agn_model with 400 Bad Request
+        for bad_body in [
+            serde_json::json!({ "preset": "nonexistent_galaxy" }),
+            serde_json::json!({ "agn_model": "unknown_torus" }),
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cigale/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "payload={bad_body}");
+        }
+
+        // 3. POST /api/toolkits/cigale/upstream with a JSON object payload returns honest structured JSON
+        let up_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pcigale_ini": ini,
+                            "redshift": 0.80,
+                            "uploaded_rows": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        assert_eq!(up_json["toolkit"], "cigale");
+        let mode = up_json["engine_mode"].as_str().unwrap_or("");
+        assert!(
+            matches!(mode, "upstream" | "analytical_preview"),
+            "unexpected engine_mode: {up_json}"
+        );
+        if up_json["ok"] == false {
+            assert_eq!(mode, "analytical_preview");
         }
     }
 
