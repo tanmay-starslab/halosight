@@ -232,8 +232,8 @@ impl InstrumentLsf {
                 instrument: self,
                 label: "HST/COS G130M (FUV)".to_string(),
                 trident_preset: Some("COS-G130M".to_string()),
-                lambda_min_angstrom: 1135.0,
-                lambda_max_angstrom: 1460.0,
+                lambda_min_angstrom: 1150.0,
+                lambda_max_angstrom: 1450.0,
                 dlambda_angstrom: 0.00997,
                 resolving_power: 18_000.0,
                 lsf_fwhm_kms: 16.7,
@@ -499,6 +499,10 @@ impl Default for TridentYtRequest {
 #[derive(Debug, Clone, Copy)]
 struct IonLineData {
     ion: &'static str,
+    element: &'static str,
+    ion_state: &'static str,
+    yt_field: &'static str,
+    in_trident_default_lines: bool,
     trident_line: &'static str,
     rest_wave_a: f64,
     f_osc: f64,
@@ -513,11 +517,15 @@ struct IonLineData {
 const ION_CATALOG: &[IonLineData] = &[
     IonLineData {
         ion: "H I",
+        element: "H",
+        ion_state: "I",
+        yt_field: "H_p0_number_density",
+        in_trident_default_lines: true,
         trident_line: "H I 1216",
         rest_wave_a: 1215.6701,
         f_osc: 0.4164,
         gamma_s_inv: 6.265e8,
-        atomic_mass_amu: 1.008,
+        atomic_mass_amu: 1.00794,
         log_t_peak: 4.15,
         sigma_log_t: 0.45,
         solar_abund_dex: 0.0,
@@ -525,6 +533,10 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "Mg II",
+        element: "Mg",
+        ion_state: "II",
+        yt_field: "Mg_p1_number_density",
+        in_trident_default_lines: false,
         trident_line: "Mg II 2796",
         rest_wave_a: 2796.3543,
         f_osc: 0.6155,
@@ -537,11 +549,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "Si II",
+        element: "Si",
+        ion_state: "II",
+        yt_field: "Si_p1_number_density",
+        in_trident_default_lines: true,
         trident_line: "Si II 1260",
         rest_wave_a: 1260.4221,
         f_osc: 1.180,
-        gamma_s_inv: 2.570e9,
-        atomic_mass_amu: 28.085,
+        gamma_s_inv: 2.95e9,
+        atomic_mass_amu: 28.0855,
         log_t_peak: 4.20,
         sigma_log_t: 0.32,
         solar_abund_dex: -4.49,
@@ -549,11 +565,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "Si III",
+        element: "Si",
+        ion_state: "III",
+        yt_field: "Si_p2_number_density",
+        in_trident_default_lines: true,
         trident_line: "Si III 1206",
         rest_wave_a: 1206.500,
         f_osc: 1.630,
-        gamma_s_inv: 2.550e9,
-        atomic_mass_amu: 28.085,
+        gamma_s_inv: 2.48e9,
+        atomic_mass_amu: 28.0855,
         log_t_peak: 4.55,
         sigma_log_t: 0.32,
         solar_abund_dex: -4.49,
@@ -561,11 +581,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "C IV",
+        element: "C",
+        ion_state: "IV",
+        yt_field: "C_p3_number_density",
+        in_trident_default_lines: true,
         trident_line: "C IV 1548",
         rest_wave_a: 1548.204,
         f_osc: 0.1899,
         gamma_s_inv: 2.643e8,
-        atomic_mass_amu: 12.011,
+        atomic_mass_amu: 12.0107,
         log_t_peak: 5.05,
         sigma_log_t: 0.32,
         solar_abund_dex: -3.57,
@@ -573,11 +597,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "O VI",
+        element: "O",
+        ion_state: "VI",
+        yt_field: "O_p5_number_density",
+        in_trident_default_lines: true,
         trident_line: "O VI 1032",
         rest_wave_a: 1031.9261,
         f_osc: 0.1325,
         gamma_s_inv: 4.149e8,
-        atomic_mass_amu: 15.999,
+        atomic_mass_amu: 15.9994,
         log_t_peak: 5.48,
         sigma_log_t: 0.28,
         solar_abund_dex: -3.31,
@@ -585,11 +613,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "Ne VIII",
+        element: "Ne",
+        ion_state: "VIII",
+        yt_field: "Ne_p7_number_density",
+        in_trident_default_lines: true,
         trident_line: "Ne VIII 770",
         rest_wave_a: 770.409,
         f_osc: 0.1030,
         gamma_s_inv: 5.790e8,
-        atomic_mass_amu: 20.180,
+        atomic_mass_amu: 20.1797,
         log_t_peak: 5.82,
         sigma_log_t: 0.28,
         solar_abund_dex: -4.07,
@@ -597,11 +629,15 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "O VII",
+        element: "O",
+        ion_state: "VII",
+        yt_field: "O_p6_number_density",
+        in_trident_default_lines: false,
         trident_line: "O VII 21.6",
         rest_wave_a: 21.6019,
         f_osc: 0.696,
         gamma_s_inv: 3.310e12,
-        atomic_mass_amu: 15.999,
+        atomic_mass_amu: 15.9994,
         log_t_peak: 6.15,
         sigma_log_t: 0.38,
         solar_abund_dex: -3.31,
@@ -609,13 +645,17 @@ const ION_CATALOG: &[IonLineData] = &[
     },
     IonLineData {
         ion: "O VIII",
+        element: "O",
+        ion_state: "VIII",
+        yt_field: "O_p7_number_density",
+        in_trident_default_lines: false,
         trident_line: "O VIII 18.97",
         // f-weighted blended Lya1/Lya2 doublet centroid (18.9671 f=0.2775 + 18.9725 f=0.1387 -> 18.9689 A),
         // matching `ionization::ION_SPECS`, `voigt_fit`, and UI tables.
         rest_wave_a: 18.9689,
         f_osc: 0.416,
         gamma_s_inv: 2.570e12,
-        atomic_mass_amu: 15.999,
+        atomic_mass_amu: 15.9994,
         log_t_peak: 6.42,
         sigma_log_t: 0.35,
         solar_abund_dex: -3.31,
@@ -623,17 +663,21 @@ const ION_CATALOG: &[IonLineData] = &[
     },
 ];
 
-fn lookup_ion(name: &str) -> IonLineData {
+fn find_ion(name: &str) -> Option<IonLineData> {
     let norm = name.trim().to_ascii_lowercase().replace('_', " ");
+    let norm_compact = norm.replace(' ', "");
     for item in ION_CATALOG {
         if item.ion.to_ascii_lowercase() == norm
-            || item.ion.to_ascii_lowercase().replace(' ', "") == norm.replace(' ', "")
+            || item.ion.to_ascii_lowercase().replace(' ', "") == norm_compact
         {
-            return *item;
+            return Some(*item);
         }
     }
-    // Fallback to O VI if an unrecognized ion string is supplied.
-    ION_CATALOG[5]
+    None
+}
+
+fn lookup_ion(name: &str) -> IonLineData {
+    find_ion(name).expect("ion must be validated via validate_request before lookup")
 }
 
 /// One spatial cell along the synthetic light ray.
@@ -829,6 +873,18 @@ pub fn validate_request(req: &TridentYtRequest) -> Result<(), String> {
     if req.ions.len() > 24 {
         return Err("ions list must contain at most 24 entries".into());
     }
+    for ion in &req.ions {
+        if find_ion(ion).is_none() {
+            let supported = ION_CATALOG
+                .iter()
+                .map(|i| i.ion)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Unsupported ion '{ion}'. Supported ions: {supported}"
+            ));
+        }
+    }
     if req.plot.field.trim().is_empty()
         || req.plot.field.len() > 64
         || !req
@@ -946,11 +1002,45 @@ pub fn generate_yt_trident_script(req: &TridentYtRequest) -> String {
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let lines_py = ions
+    let resolved_ions: Vec<IonLineData> = ions
         .iter()
-        .map(|s| format!("\"{}\"", lookup_ion(s).trident_line))
+        .filter_map(|s| find_ion(s))
+        .collect();
+    let lines_py = resolved_ions
+        .iter()
+        .map(|entry| format!("\"{}\"", entry.trident_line))
         .collect::<Vec<_>>()
         .join(", ");
+    let extra_ion_fields_py = resolved_ions
+        .iter()
+        .map(|entry| format!("(\"gas\", \"{}\")", entry.yt_field))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let custom_line_stmts: Vec<String> = resolved_ions
+        .iter()
+        .filter(|entry| !entry.in_trident_default_lines)
+        .map(|entry| {
+            format!(
+                "ldb.add_line(\"{}\", \"{}\", {:.4}, {:.4e}, {:.4}, field=\"{}\", identifier=\"{}\")",
+                entry.element,
+                entry.ion_state,
+                entry.rest_wave_a,
+                entry.gamma_s_inv,
+                entry.f_osc,
+                entry.yt_field,
+                entry.trident_line
+            )
+        })
+        .collect();
+    let has_custom_lines = !custom_line_stmts.is_empty();
+    let line_db_block = if has_custom_lines {
+        format!(
+            "ldb = trident.LineDatabase(\"lines.txt\")\n{}",
+            custom_line_stmts.join("\n")
+        )
+    } else {
+        "ldb = trident.LineDatabase(\"lines.txt\")".to_string()
+    };
     let plot_field = sanitize_py_string(&req.plot.field);
     let plot_axis = sanitize_py_string(&req.plot.axis);
     let colormap = sanitize_py_string(&req.plot.colormap);
@@ -961,21 +1051,27 @@ pub fn generate_yt_trident_script(req: &TridentYtRequest) -> String {
 
     let (sg_init, lsf_apply_stmt) = match &inst.trident_preset {
         Some(preset) => (
-            format!("sg = trident.SpectrumGenerator(\"{preset}\")"),
+            format!("sg = trident.SpectrumGenerator(\"{preset}\", line_database=ldb)"),
             "sg.apply_lsf()".to_string(),
         ),
         None => {
+            const FWHM_TO_SIGMA: f64 = 2.354820045;
             let lambda_mid = 0.5 * (inst.lambda_min_angstrom + inst.lambda_max_angstrom);
             let dlambda_fwhm = lambda_mid * (inst.lsf_fwhm_kms / 299_792.458);
-            let width_bins = (dlambda_fwhm / inst.dlambda_angstrom).round().max(1.0) as usize;
+            let dlambda_sigma = dlambda_fwhm / FWHM_TO_SIGMA;
+            let sigma_bins = (dlambda_sigma / inst.dlambda_angstrom).round().max(1.0) as usize;
             (
                 format!(
-                    "sg = trident.SpectrumGenerator(\n    lambda_min={:.2},\n    lambda_max={:.2},\n    dlambda={:.5},\n)",
+                    "sg = trident.SpectrumGenerator(\n    lambda_min={:.2},\n    lambda_max={:.2},\n    dlambda={:.5},\n    line_database=ldb,\n)",
                     inst.lambda_min_angstrom, inst.lambda_max_angstrom, inst.dlambda_angstrom
                 ),
                 format!(
-                    "# Custom instrument LSF: Gaussian kernel width in spectral bins (FWHM={:.1} km/s at {:.1} A, dlambda={:.5} A)\nsg.apply_lsf(function=\"gaussian\", width={})",
-                    inst.lsf_fwhm_kms, lambda_mid, inst.dlambda_angstrom, width_bins
+                    "# Custom instrument LSF: Gaussian sigma in spectral bins (FWHM={:.1} km/s -> sigma={:.2} km/s at {:.1} A, dlambda={:.5} A)\nsg.apply_lsf(function=\"gaussian\", width={})",
+                    inst.lsf_fwhm_kms,
+                    inst.lsf_fwhm_kms / FWHM_TO_SIGMA,
+                    lambda_mid,
+                    inst.dlambda_angstrom,
+                    sigma_bins
                 ),
             )
         }
@@ -1018,22 +1114,24 @@ import trident
 SNAPSHOT_PATH = "{snap_path}"
 ds = yt.load(SNAPSHOT_PATH)
 
-# 2. Register Trident ionization fields for requested CGM/IGM ions
+# 2. Register Trident ionization fields and line database for requested CGM/IGM ions
 IONS = [{ions_py}]
 LINES = [{lines_py}]
+{line_db_block}
 trident.add_ion_fields(ds, ions=IONS, ftype="gas")
 
-# 3. Cast a simple light ray through the halo in code coordinates
-RAY_START = np.array([{s0:.5}, {s1:.5}, {s2:.5}])
-RAY_END = np.array([{e0:.5}, {e1:.5}, {e2:.5}])
+# 3. Cast a simple light ray through the halo scaled to simulation domain coordinates
+RAY_START_FRAC = np.array([{s0:.5}, {s1:.5}, {s2:.5}])
+RAY_END_FRAC = np.array([{e0:.5}, {e1:.5}, {e2:.5}])
+RAY_START = ds.domain_left_edge + RAY_START_FRAC * ds.domain_width
+RAY_END = ds.domain_left_edge + RAY_END_FRAC * ds.domain_width
 
 ray = trident.make_simple_ray(
     ds,
     start_position=RAY_START,
     end_position=RAY_END,
     data_filename="trident_ray.h5",
-    lines=IONS,
-    fields=[("gas", "density"), ("gas", "temperature"), ("gas", "metallicity")],
+    fields=[("gas", "density"), ("gas", "temperature"), ("gas", "metallicity"), {extra_ion_fields_py}],
     ftype="gas",
 )
 
@@ -1073,6 +1171,8 @@ print("Saved trident_ray.h5, trident_spectrum.h5, and yt diagnostic plots.")
         snap_path = snap_path,
         ions_py = ions_py,
         lines_py = lines_py,
+        extra_ion_fields_py = extra_ion_fields_py,
+        line_db_block = line_db_block,
         s0 = req.ray_start[0],
         s1 = req.ray_start[1],
         s2 = req.ray_start[2],
@@ -1183,12 +1283,13 @@ for idx, (b_kpc, phi) in enumerate(zip(impact_params, angles)):
     for ion in IONS:
         extractor = {extractor_cls}(
             ds,
-            ray_file,
             ion_name=ion,
             absorber_min=MIN_LOG_N,
         )
-        df_ion = extractor.get_current_absorbers()
-        if df_ion is not None and len(df_ion) > 0:
+        extractor.load_ray(ray_file)
+        tbl = extractor.get_current_absorbers()
+        if tbl is not None and len(tbl) > 0:
+            df_ion = tbl.to_pandas() if hasattr(tbl, "to_pandas") else pd.DataFrame(tbl)
             df_ion["ray_index"] = idx
             df_ion["impact_param_kpc"] = b_kpc
             df_ion["ion"] = ion
@@ -2313,12 +2414,19 @@ mod tests {
     fn ion_catalog_matches_canonical_ionization_specs() {
         use crate::ionization::IonId;
         let checks = [
+            ("H I", IonId::HI),
+            ("Mg II", IonId::MgII),
             ("Si II", IonId::SiII),
             ("Si III", IonId::SiIII),
+            ("C IV", IonId::CIV),
+            ("O VI", IonId::OVI),
+            ("Ne VIII", IonId::NeVIII),
+            ("O VII", IonId::OVII),
             ("O VIII", IonId::OVIII),
         ];
+        assert_eq!(checks.len(), ION_CATALOG.len());
         for (name, ion_id) in checks {
-            let entry = lookup_ion(name);
+            let entry = find_ion(name).expect("supported ion must be found");
             let spec = ion_id.spec();
             assert!(
                 (entry.rest_wave_a - spec.lambda_a).abs() < 1e-4,
@@ -2332,7 +2440,105 @@ mod tests {
                 entry.f_osc,
                 spec.f_osc
             );
+            assert!(
+                ((entry.gamma_s_inv - spec.gamma_s) / spec.gamma_s).abs() < 1e-3,
+                "{name}: trident gamma_s_inv={} != ionization::ION_SPECS {}",
+                entry.gamma_s_inv,
+                spec.gamma_s
+            );
+            assert!(
+                (entry.atomic_mass_amu - spec.mass_amu).abs() < 1e-3,
+                "{name}: trident atomic_mass_amu={} != ionization::ION_SPECS {}",
+                entry.atomic_mass_amu,
+                spec.mass_amu
+            );
         }
+    }
+
+    #[test]
+    fn cos_g130m_bandpass_lsf_sigma_ray_scaling_and_validation() {
+        // 1. COS-G130M spans 1150-1450 A (matching trident 1.4.2): z=0.2 H I (1458.80 A) is out of band
+        let cos_spec = InstrumentLsf::CosG130M.spec();
+        assert_eq!(cos_spec.lambda_min_angstrom, 1150.0);
+        assert_eq!(cos_spec.lambda_max_angstrom, 1450.0);
+
+        let res_z02 = run_trident_yt_toolkit(&TridentYtRequest::default()).expect("default z=0.2");
+        let hi_z02 = res_z02.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+        assert!(
+            !hi_z02.in_instrument_band,
+            "H I 1216 at z=0.2 (1458.8 A) must be outside COS-G130M 1150-1450 A"
+        );
+
+        let res_z01 = run_trident_yt_toolkit(&TridentYtRequest {
+            redshift: 0.1,
+            ..TridentYtRequest::default()
+        })
+        .expect("z=0.1");
+        let hi_z01 = res_z01.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+        assert!(
+            hi_z01.in_instrument_band,
+            "H I 1216 at z=0.1 (1337.2 A) must be inside COS-G130M 1150-1450 A"
+        );
+
+        // 2. Generated run_yt_trident.py scales ray coordinates via ds.domain_left_edge + ... * ds.domain_width
+        assert!(res_z02
+            .run_yt_trident_py
+            .contains("RAY_START = ds.domain_left_edge + RAY_START_FRAC * ds.domain_width"));
+        assert!(res_z02
+            .run_yt_trident_py
+            .contains("RAY_END = ds.domain_left_edge + RAY_END_FRAC * ds.domain_width"));
+        // Custom LineDatabase registers Mg II 2796 missing from default lines.txt
+        assert!(res_z02.run_yt_trident_py.contains("ldb.add_line(\"Mg\", \"II\", 2796.3543"));
+
+        // 3. Gaussian LSF width is sigma (FWHM / 2.35482), not FWHM
+        let hires_py = generate_yt_trident_script(&TridentYtRequest {
+            instrument: InstrumentLsf::Hires,
+            ..TridentYtRequest::default()
+        });
+        // HIRES: lambda_mid = 4950 A, FWHM = 6.7 km/s -> dlambda_fwhm = 0.1106 A, sigma = 0.0470 A / 0.025 = 2 bins (vs 4 bins FWHM)
+        assert!(
+            hires_py.contains("sg.apply_lsf(function=\"gaussian\", width=2)"),
+            "HIRES Gaussian LSF width must be sigma=2 bins, got:\n{hires_py}"
+        );
+
+        // 4. SALSA script uses astro-salsa load_ray + Astropy Table to_pandas()
+        assert!(res_z02.run_salsa_catalog_py.contains("extractor.load_ray(ray_file)"));
+        assert!(res_z02.run_salsa_catalog_py.contains("to_pandas()"));
+
+        // 5. Unknown ions are rejected (no silent O VI fallback) and upper bounds are enforced
+        let bad_ion = TridentYtRequest {
+            ions: vec!["N V".to_string()],
+            ..TridentYtRequest::default()
+        };
+        assert!(validate_request(&bad_ion).is_err());
+        assert!(validate_request(&TridentYtRequest {
+            impact_param_kpc: 2501.0,
+            ..TridentYtRequest::default()
+        })
+        .is_err());
+        assert!(validate_request(&TridentYtRequest {
+            r200_kpc: 3001.0,
+            ..TridentYtRequest::default()
+        })
+        .is_err());
+        assert!(validate_request(&TridentYtRequest {
+            log_m200_msun: 15.6,
+            ..TridentYtRequest::default()
+        })
+        .is_err());
+        assert!(validate_request(&TridentYtRequest {
+            redshift: 10.5,
+            ..TridentYtRequest::default()
+        })
+        .is_err());
+        assert!(validate_request(&TridentYtRequest {
+            snr: 501.0,
+            ..TridentYtRequest::default()
+        })
+        .is_err());
+        let mut bad_axis = TridentYtRequest::default();
+        bad_axis.plot.axis = "w".to_string();
+        assert!(validate_request(&bad_axis).is_err());
     }
 
     #[test]
