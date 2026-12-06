@@ -18,13 +18,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 import upstream_rt_worker as worker  # noqa: E402
 
 
-def test_probe_status_returns_all_six_engines_and_dependencies() -> None:
+def test_probe_status_returns_all_seven_engines_and_dependencies() -> None:
     st = worker.probe_status()
     assert st["python_available"] is True
     assert st["worker_script_ready"] is True
     ids = [e["id"] for e in st["engines"]]
-    assert ids == ["cloudy", "pyneb", "rascas", "powderday", "thor", "smart"]
-    for dep in ("astropy", "scipy", "numpy"):
+    assert ids == ["cloudy", "pyneb", "radmc3d", "rascas", "powderday", "thor", "smart"]
+    for dep in ("astropy", "scipy", "numpy", "pyCloudy", "radmc3dPy"):
         assert dep in st["dependencies"]
         assert "available" in st["dependencies"][dep]
     # Ensure no raw host path separators leak in executable field
@@ -39,6 +39,7 @@ def test_probe_status_returns_all_six_engines_and_dependencies() -> None:
     [
         ("cloudy", "cloudy.in", "hden -2.500 log"),
         ("pyneb", "run_pyneb.py", "import pyneb as pn"),
+        ("radmc3d", "radmc3d.inp", "scattering_mode_max = 1"),
         ("rascas", "params_RASCAS.cfg", "[PhotonsFromStars]"),
         ("powderday", "parameters_model.py", "dust_grid_type = 'dtm'"),
         ("thor", "thor_config.toml", "[radiative_transfer]"),
@@ -63,7 +64,7 @@ def test_generate_deck_all_six_engines(
     assert resp["filename"] == expected_file
     assert expected_snippet in resp["deck_text"]
     assert resp["reproducible_script"].strip()
-    assert "@article{" in resp["bibtex"]
+    assert "@article{" in resp["bibtex"] or "@misc{" in resp["bibtex"]
 
 
 @pytest.mark.parametrize(
@@ -131,7 +132,7 @@ def test_cli_status_and_generate_deck_roundtrip() -> None:
         timeout=10,
     )
     data1 = json.loads(p1.stdout)
-    assert len(data1["engines"]) == 6
+    assert len(data1["engines"]) == 7
 
     p2 = subprocess.run(
         [sys.executable, str(script), "generate-deck"],
@@ -211,8 +212,139 @@ def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monke
     assert modes == {
         "cloudy": "upstream",
         "pyneb": "upstream",
+        "radmc3d": "upstream",
         "rascas": "builtin_preview",
         "powderday": "builtin_preview",
         "thor": "builtin_preview",
         "smart": "builtin_preview",
     }
+
+
+def test_upload_input_parses_observed_lines_and_spectrum_out_and_rejects_nul() -> None:
+    res_lines = worker.handle_upload_input(
+        {
+            "file_name": "nebula_lines.csv",
+            "content": "line_id,wavelength_aa,flux\nOIII_4363,4363.21,0.08\nOIII_5007,5006.84,5.2\nSII_6716,6716.44,0.45\nSII_6731,6730.82,0.42\n",
+        }
+    )
+    assert res_lines["detected_kind"] == "observed_lines"
+    assert res_lines["count"] == 4
+
+    res_spec = worker.handle_upload_input(
+        {
+            "file_name": "spectrum.out",
+            "content": "1\n3\n\n0.5 1.0e-12\n1.0 2.5e-12\n10.0 5.0e-12\n",
+        }
+    )
+    assert res_spec["detected_kind"] == "spectrum_out"
+    assert res_spec["observed_spectrum_text"] is not None
+
+    with pytest.raises(ValueError, match="NUL"):
+        worker.handle_upload_input({"file_name": "bad.in", "content": "hden -2\x00\n"})
+
+
+def test_radmc3dpy_reads_user_spectrum_out_and_pyneb_solves_observed_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    # 1. Mock radmc3dPy.analyze.readSpectrum on user spectrum.out
+    fake_r3d = types.ModuleType("radmc3dPy")
+    fake_analyze = types.ModuleType("radmc3dPy.analyze")
+    called = {"radmc": False, "pyneb_diag": False}
+
+    def fake_read_spectrum(fname: str):
+        called["radmc"] = True
+        assert Path(fname).is_file()
+        return [[0.5, 1.0e-12], [2.0, 4.0e-12], [20.0, 2.0e-12]]
+
+    fake_analyze.readSpectrum = fake_read_spectrum  # type: ignore[attr-defined]
+    fake_r3d.analyze = fake_analyze  # type: ignore[attr-defined]
+    fake_r3d.__version__ = "0.30.2"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "radmc3dPy", fake_r3d)
+    monkeypatch.setattr(worker, "_pkg_version", lambda name, *a, **k: (True, "0.30.2") if name == "radmc3dPy" else (False, None))
+
+    res_r3d = worker.run_pipeline(
+        {
+            "engine": "radmc3d",
+            "prefer_upstream": True,
+            "observed_spectrum_text": "1\n3\n0.5 1e-12\n2.0 4e-12\n20.0 2e-12\n",
+            "params": {"engine": "radmc3d"},
+        }
+    )
+    assert called["radmc"] is True
+    assert res_r3d["engine_mode"] == "upstream"
+    assert "radmc3dPy 0.30.2" in res_r3d["engine_label"]
+    assert any(s["step"] == "emergent_spectrum" and s["engine_mode"] == "upstream" for s in res_r3d["engine_steps"])
+
+    # 2. Mock PyNeb with Diagnostics.getCrossTemDen on user observed lines
+    fake_pn = types.ModuleType("pyneb")
+    fake_pn.__version__ = "1.1.32"  # type: ignore[attr-defined]
+
+    class FakeAtom:
+        def __init__(self, _el, _stage):
+            pass
+
+        def getEmissivity(self, te, ne, **_kw):
+            return 1e-24 * (te / 1e4)
+
+    class FakeDiag:
+        def getCrossTemDen(self, _d1, _d2, _r1, _r2):
+            called["pyneb_diag"] = True
+            return 13450.0, 420.0
+
+    fake_pn.Atom = FakeAtom  # type: ignore[attr-defined]
+    fake_pn.RecAtom = FakeAtom  # type: ignore[attr-defined]
+    fake_pn.Diagnostics = FakeDiag  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pn)
+
+    res_pn = worker.run_pipeline(
+        {
+            "engine": "pyneb",
+            "prefer_upstream": True,
+            "observed_lines": [
+                {"line_id": "OIII_4363", "wavelength_aa": 4363.21, "flux": 0.08},
+                {"line_id": "OIII_5007", "wavelength_aa": 5006.84, "flux": 5.2},
+                {"line_id": "SII_6716", "wavelength_aa": 6716.44, "flux": 0.45},
+                {"line_id": "SII_6731", "wavelength_aa": 6730.82, "flux": 0.42},
+            ],
+            "params": {"engine": "pyneb"},
+        }
+    )
+    assert called["pyneb_diag"] is True
+    assert res_pn["engine_mode"] == "upstream"
+    assert res_pn["diagnostics"]["from_observed_lines"] is True
+    assert res_pn["diagnostics"]["solved_te_k"] == pytest.approx(13450.0)
+    assert res_pn["diagnostics"]["solved_ne_cm3"] == pytest.approx(420.0)
+
+
+def test_parse_cloudy_outputs_uses_pycloudy_when_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    fake_pc = types.ModuleType("pyCloudy")
+    fake_pc.__version__ = "0.9.15"  # type: ignore[attr-defined]
+
+    class FakeCloudyModel:
+        def __init__(self, _prefix, read_emis=True, read_cont=True):
+            self.te = [11000.0, 10500.0]
+            self.ne = [0.02, 0.018]
+            self.cool = [1e-22, 9e-23]
+            self.heat = [1e-22, 9.2e-23]
+
+        def get_ionic(self, elem, stage_idx):
+            return [0.25, 0.30] if elem == "H" else [0.15, 0.20]
+
+        def get_cont_x(self, unit="mu"):
+            return [0.2, 1.0, 10.0]
+
+        def get_cont_y(self, cont="total", unit="nuFnu"):
+            return [1.0, 2.0, 0.5]
+
+    fake_pc.CloudyModel = FakeCloudyModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyCloudy", fake_pc)
+
+    parsed = worker._parse_cloudy_outputs(tmp_path, "model")
+    assert parsed["parser"] == "pyCloudy"
+    assert parsed["pycloudy_version"] == "0.9.15"
+    assert parsed["t_eq"] == pytest.approx(10750.0)
+    assert len(parsed["cooling_curve"]) == 2
+    assert len(parsed["ionization_fractions"]) == 4
+    assert len(parsed["emergent_spectrum"]) == 3

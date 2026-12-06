@@ -5,6 +5,7 @@ import {
   DEFAULT_MAP_STATE,
   buildMapFields,
   buildMapRequest,
+  depositionApplies,
   ionSourceTag,
   lutOffset,
   mapErrorText,
@@ -88,5 +89,18 @@ describe('map request builder', () => {
     // Extreme finite bounds where hi - lo overflows to Infinity
     assert.equal(lutOffset(1e308, -1e308, 1e308), 0);
     assert.equal(Number.isFinite(lutOffset(1e308, -1e308, 1e308)), true);
+  });
+
+  it('omits deposition for fast default and forwards exact deposition when selected', () => {
+    const fastBody = buildMapRequest(DEFAULT_MAP_STATE, fields);
+    assert.equal('deposition' in fastBody, false);
+    assert.equal(depositionApplies(fastBody), true);
+
+    const exactBody = buildMapRequest({ ...DEFAULT_MAP_STATE, deposition: 'exact_cubic' }, fields);
+    assert.equal(exactBody.deposition, 'exact_cubic');
+    assert.equal(depositionApplies(exactBody), true);
+
+    const maxBody = buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'maxip' }, fields);
+    assert.equal(depositionApplies(maxBody), false);
   });
 });

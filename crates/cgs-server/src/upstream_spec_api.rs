@@ -2,14 +2,16 @@
 //!
 //! Endpoints:
 //! - `GET  /api/upstream-spec/status`        — Probes real installed versions of `trident`,
-//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, and `astropy`.
+//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `specutils`, `salsa` (`astro-salsa`), and `astropy`.
 //! - `POST /api/upstream-spec/load-spectrum` — Path-confined loader for real local FITS
-//!   (`x1d`/`spec1d`/1D WCS/table), HDF5, or ASCII/CSV/TSV spectra returning
-//!   `{wave_a, flux, err, continuum, snr_median, metadata}`.
+//!   (`x1d`/`spec1d`/1D WCS/table), ECSV, HDF5, or ASCII/CSV/TSV spectra using real
+//!   `specutils.Spectrum.read` in the managed `cgm` env when available, returning
+//!   `{wave_a, flux, err, continuum, snr_median, metadata, engine_mode, ...}`.
 //! - `POST /api/upstream-spec/run-step`      — Executes step-by-step spectroscopy operations
-//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `ew_limit`) using
-//!   the real installed upstream Python package when available, with explicit
-//!   `engine_mode: "upstream" | "builtin_preview"` provenance and reproducible Python script.
+//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `salsa_absorbers`,
+//!   `ew_limit`) using the real installed upstream Python package in the managed `cgm` env
+//!   when available, with honest `engine_mode: "upstream" | "builtin_preview"` provenance,
+//!   export/hand-off payloads, and reproducible Python scripts.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -42,8 +44,11 @@ const ALLOWED_STEPS: &[&str] = &[
     "aodm",
     "voigt_fit",
     "trident_ray",
+    "salsa_absorbers",
     "ew_limit",
 ];
+
+const ALLOWED_LINELISTS: &[&str] = &["ISM", "HI", "Strong", "EUV", "Galaxy"];
 
 #[derive(Debug, Deserialize, Default)]
 pub struct StatusQuery {
@@ -63,7 +68,9 @@ pub struct LoadSpectrumRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RunStepRequest {
     pub step: String,
+    #[serde(default)]
     pub wave_a: Vec<f64>,
+    #[serde(default)]
     pub flux: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<Vec<f64>>,
@@ -73,6 +80,16 @@ pub struct RunStepRequest {
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ionization_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_start: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_end: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdu: Option<serde_json::Value>,
     // Continuum fit params
@@ -86,7 +103,9 @@ pub struct RunStepRequest {
     pub n_iter: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
-    // Line ID / AODM / Voigt / Trident / EW-limit params
+    // Line ID / AODM / Voigt / Trident / SALSA / EW-limit params
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linelist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_abs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +132,16 @@ pub struct RunStepRequest {
     pub log_n: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlambda_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_res_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorber_min_log_n: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salsa_frac: Option<f64>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub allowed_roots: Option<Vec<String>>,
 }
@@ -156,7 +185,43 @@ fn is_allowed_spectrum_extension(path: &Path) -> bool {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .as_deref(),
-        Some("fits" | "fit" | "fts" | "csv" | "tsv" | "txt" | "dat" | "asc" | "ascii" | "h5" | "hdf5")
+        Some(
+            "fits"
+                | "fit"
+                | "fts"
+                | "ecsv"
+                | "csv"
+                | "tsv"
+                | "txt"
+                | "dat"
+                | "asc"
+                | "ascii"
+                | "h5"
+                | "hdf5"
+        )
+    )
+}
+
+fn is_allowed_snapshot_or_ray_extension(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.starts_with("info_") && lower_name.ends_with(".txt") {
+        return true;
+    }
+    if path.extension().is_none()
+        && (lower_name.starts_with("dd") || lower_name.starts_with("rd"))
+    {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("h5" | "hdf5" | "fits" | "fit" | "txt" | "dat" | "par" | "out" | "bin" | "enzo" | "tipsy")
     )
 }
 
@@ -167,7 +232,7 @@ const STEP_TOOLKITS: &[(&str, &str)] = &[
     ("aodm", "rbcodes"),
     ("voigt_fit", "VoigtFit"),
     ("trident_ray", "trident"),
-    ("pianist_ew", "pianistpy"),
+    ("salsa_absorbers", "salsa"),
 ];
 
 /// Upstream packages the status rows describe (the worker's `UPSTREAM_PACKAGES`).
@@ -177,7 +242,8 @@ const STATUS_TOOLKITS: &[&str] = &[
     "VoigtFit",
     "rbcodes",
     "pyigm",
-    "pianistpy",
+    "specutils",
+    "salsa",
 ];
 
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
@@ -346,32 +412,91 @@ fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
             ALLOWED_STEPS.join(", ")
         ));
     }
-    if req.wave_a.len() < 4 {
-        return Err("`wave_a` must contain at least 4 pixels".to_string());
-    }
-    if req.wave_a.len() > MAX_SPECTRUM_PIXELS {
-        return Err(format!(
-            "`wave_a` exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
-        ));
-    }
-    if req.wave_a.len() != req.flux.len() {
-        return Err("`wave_a` and `flux` must have identical lengths".to_string());
-    }
-    if let Some(ref err) = req.err {
-        if err.len() != req.wave_a.len() {
-            return Err("`err` must match `wave_a` length".to_string());
+    let has_sim_input = req
+        .snapshot_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .ray_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let allow_empty_spectrum =
+        has_sim_input && matches!(step.as_str(), "trident_ray" | "salsa_absorbers");
+
+    if !(allow_empty_spectrum && req.wave_a.is_empty() && req.flux.is_empty()) {
+        if req.wave_a.len() < 4 {
+            return Err("`wave_a` must contain at least 4 pixels".to_string());
+        }
+        if req.wave_a.len() > MAX_SPECTRUM_PIXELS {
+            return Err(format!(
+                "`wave_a` exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
+            ));
+        }
+        if req.wave_a.len() != req.flux.len() {
+            return Err("`wave_a` and `flux` must have identical lengths".to_string());
+        }
+        if let Some(ref err) = req.err {
+            if err.len() != req.wave_a.len() {
+                return Err("`err` must match `wave_a` length".to_string());
+            }
+        }
+        if let Some(ref cont) = req.continuum {
+            if cont.len() != req.wave_a.len() {
+                return Err("`continuum` must match `wave_a` length".to_string());
+            }
+        }
+        if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err("`wave_a` values must be finite and positive".to_string());
+        }
+        if !req.flux.iter().all(|v| v.is_finite()) {
+            return Err("`flux` values must be finite".to_string());
         }
     }
-    if let Some(ref cont) = req.continuum {
-        if cont.len() != req.wave_a.len() {
-            return Err("`continuum` must match `wave_a` length".to_string());
+    if let Some(ref ll) = req.linelist {
+        let trimmed = ll.trim();
+        if !trimmed.is_empty() && !ALLOWED_LINELISTS.contains(&trimmed) {
+            return Err(format!(
+                "Unsupported `linelist` '{}'. Expected one of: {}",
+                trimmed,
+                ALLOWED_LINELISTS.join(", ")
+            ));
         }
     }
-    if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
-        return Err("`wave_a` values must be finite and positive".to_string());
+    for (name, coords) in [("ray_start", &req.ray_start), ("ray_end", &req.ray_end)] {
+        if let Some(ref c) = coords {
+            if c.len() != 3 || !c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+                return Err(format!(
+                    "`{name}` must contain 3 finite fractional coordinates in [0.0, 1.0]"
+                ));
+            }
+        }
     }
-    if !req.flux.iter().all(|v| v.is_finite()) {
-        return Err("`flux` values must be finite".to_string());
+    if let Some(dl) = req.dlambda_a {
+        if !dl.is_finite() || dl <= 0.0 || dl > 5.0 {
+            return Err("`dlambda_a` must be finite and within (0.0, 5.0]".to_string());
+        }
+    }
+    if let Some(snr) = req.snr {
+        if !snr.is_finite() || snr <= 0.0 || snr > 1e5 {
+            return Err("`snr` must be finite and within (0.0, 1e5]".to_string());
+        }
+    }
+    if let Some(vres) = req.velocity_res_kms {
+        if !vres.is_finite() || !(0.5..=500.0).contains(&vres) {
+            return Err("`velocity_res_kms` must be finite and within [0.5, 500.0]".to_string());
+        }
+    }
+    if let Some(amin) = req.absorber_min_log_n {
+        if !amin.is_finite() || !(8.0..=22.0).contains(&amin) {
+            return Err("`absorber_min_log_n` must be finite and within [8.0, 22.0]".to_string());
+        }
+    }
+    if let Some(frac) = req.salsa_frac {
+        if !frac.is_finite() || !(0.1..=0.99).contains(&frac) {
+            return Err("`salsa_frac` must be finite and within [0.1, 0.99]".to_string());
+        }
     }
     if let Some(order) = req.poly_order {
         if order > 9 {
@@ -581,16 +706,17 @@ pub async fn upstream_spec_load_spectrum_handler(
         }
     };
 
-    // Reading a file needs no toolkit: the default interpreter, as before.
-    let default_python = crate::resolve_python_executable();
-    match invoke_worker(
-        (&default_python, None),
-        "--load-spectrum",
-        Some(payload_bytes),
-    )
-    .await
-    {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    // Route through the managed cgm env when installed so real specutils.Spectrum.read runs.
+    let (python, group) = state
+        .envs
+        .toolkit_python("specutils", crate::resolve_python_executable);
+    match invoke_worker((&python, group), "--load-spectrum", Some(payload_bytes)).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -617,47 +743,108 @@ pub async fn upstream_spec_run_step_handler(
             .into_response();
     }
 
-    if let Some(raw_source) = req
+    let raw_source = req
         .source_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(str::to_string);
+    let raw_snapshot = req
+        .snapshot_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_ray = req
+        .ray_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_ion_table = req
+        .ionization_table
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if raw_source.is_some()
+        || raw_snapshot.is_some()
+        || raw_ray.is_some()
+        || raw_ion_table.is_some()
     {
         let cache_root = state.cache.root().to_path_buf();
-        match tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<String>), String> {
+        let confine_one =
+            |raw: Option<String>,
+             roots: &[PathBuf],
+             is_spectrum: bool,
+             label_kind: &str|
+             -> Result<Option<String>, String> {
+                let Some(raw_p) = raw else {
+                    return Ok(None);
+                };
+                let canon = crate::security::validate_confined_local_path(&raw_p, roots, true)?;
+                let ext_ok = if is_spectrum {
+                    is_allowed_spectrum_extension(&canon)
+                } else {
+                    is_allowed_snapshot_or_ray_extension(&canon)
+                };
+                if !ext_ok {
+                    let label = crate::security::sanitized_path_label(&canon);
+                    return Err(format!(
+                        "Unsupported {label_kind} file extension for '{label}'"
+                    ));
+                }
+                let meta = std::fs::metadata(&canon).map_err(|_| {
+                    let label = crate::security::sanitized_path_label(&canon);
+                    format!("{label_kind} file '{label}' is not accessible")
+                })?;
+                if !meta.is_file() {
+                    return Err(format!("{label_kind} path must point to a regular file"));
+                }
+                if is_spectrum && meta.len() > MAX_SPECTRUM_FILE_BYTES {
+                    return Err(format!(
+                        "Spectrum file exceeds maximum size of {} MiB",
+                        MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                Ok(Some(canon.to_string_lossy().into_owned()))
+            };
+
+        struct ConfinedStepPaths {
+            source: Option<String>,
+            snapshot: Option<String>,
+            ray: Option<String>,
+            ion_table: Option<String>,
+            roots: Vec<String>,
+        }
+
+        match tokio::task::spawn_blocking(move || -> Result<ConfinedStepPaths, String> {
             let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
-            let canon = crate::security::validate_confined_local_path(&raw_source, &roots, true)?;
-            if !is_allowed_spectrum_extension(&canon) {
-                let label = crate::security::sanitized_path_label(&canon);
-                return Err(format!(
-                    "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
-                ));
-            }
-            let meta = std::fs::metadata(&canon).map_err(|_| {
-                let label = crate::security::sanitized_path_label(&canon);
-                format!("Spectrum file '{label}' is not accessible")
-            })?;
-            if !meta.is_file() {
-                return Err("Spectrum path must point to a regular file".to_string());
-            }
-            if meta.len() > MAX_SPECTRUM_FILE_BYTES {
-                return Err(format!(
-                    "Spectrum file exceeds maximum size of {} MiB",
-                    MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
-                ));
-            }
+            let source = confine_one(raw_source, &roots, true, "Spectrum")?;
+            let snapshot = confine_one(raw_snapshot, &roots, false, "Snapshot")?;
+            let ray = confine_one(raw_ray, &roots, false, "LightRay")?;
+            let ion_table = confine_one(raw_ion_table, &roots, false, "Ionization table")?;
             let root_strs = roots
                 .iter()
                 .map(|r| r.to_string_lossy().into_owned())
                 .collect();
-            Ok((canon, root_strs))
+            Ok(ConfinedStepPaths {
+                source,
+                snapshot,
+                ray,
+                ion_table,
+                roots: root_strs,
+            })
         })
         .await
         {
-            Ok(Ok((canon, root_strs))) => {
-                req.source_path = Some(canon.to_string_lossy().into_owned());
-                req.allowed_roots = Some(root_strs);
+            Ok(Ok(paths)) => {
+                req.source_path = paths.source;
+                req.snapshot_path = paths.snapshot;
+                req.ray_path = paths.ray;
+                req.ionization_table = paths.ion_table;
+                req.allowed_roots = Some(paths.roots);
             }
             Ok(Err(msg)) => {
                 return (
@@ -676,6 +863,9 @@ pub async fn upstream_spec_run_step_handler(
         }
     } else {
         req.source_path = None;
+        req.snapshot_path = None;
+        req.ray_path = None;
+        req.ionization_table = None;
     }
 
     let payload_bytes = match serde_json::to_vec(&req) {
@@ -751,7 +941,7 @@ mod tests {
     async fn api_upstream_spec_status_load_and_pipeline_steps() {
         let (app, tmp) = make_test_app();
 
-        // 1. GET /api/upstream-spec/status probes all 6 packages
+        // 1. GET /api/upstream-spec/status probes all 8 packages
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/upstream-spec/status")
@@ -767,6 +957,8 @@ mod tests {
             "VoigtFit",
             "rbcodes",
             "pyigm",
+            "specutils",
+            "salsa",
             "astropy",
         ] {
             assert!(
@@ -774,7 +966,7 @@ mod tests {
                 "Missing package probe entry for {pkg}"
             );
         }
-        assert_eq!(status_val["total_packages_count"], 6);
+        assert_eq!(status_val["total_packages_count"], 8);
 
         // 2. POST /api/upstream-spec/load-spectrum with real CSV file inside allowed roots
         let csv_path = write_sample_csv(&tmp);
@@ -833,13 +1025,14 @@ mod tests {
         let bad_ext_resp = app.clone().oneshot(bad_ext_req).await.unwrap();
         assert_eq!(bad_ext_resp.status(), StatusCode::BAD_REQUEST);
 
-        // 4. POST /api/upstream-spec/run-step across all 6 pipeline steps
+        // 4. POST /api/upstream-spec/run-step across all 7 pipeline steps
         for step in [
             "continuum_fit",
             "line_id",
             "aodm",
             "voigt_fit",
             "trident_ray",
+            "salsa_absorbers",
             "ew_limit",
         ] {
             let step_body = serde_json::json!({
@@ -916,6 +1109,16 @@ mod tests {
                 "rest_wave_a": 1031.9261,
                 "f_osc": 0.13254
             }),
+            serde_json::json!({
+                "step": "trident_ray",
+                "snapshot_path": "/etc/passwd",
+                "ion_name": "H I"
+            }),
+            serde_json::json!({
+                "step": "salsa_absorbers",
+                "ray_path": "../outside.h5",
+                "ion_name": "H I"
+            }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
@@ -940,12 +1143,18 @@ mod tests {
             continuum: None,
             filename: None,
             source_path: None,
+            snapshot_path: None,
+            ray_path: None,
+            ionization_table: None,
+            ray_start: None,
+            ray_end: None,
             hdu: None,
             poly_order: None,
             sigma_low: None,
             sigma_high: None,
             n_iter: None,
             basis: None,
+            linelist: None,
             z_abs: Some(0.1),
             snr_threshold: None,
             velocity_tol_kms: None,
@@ -959,6 +1168,11 @@ mod tests {
             fwhm_kms: Some(17.0),
             log_n: Some(14.3),
             b_kms: Some(25.0),
+            dlambda_a: None,
+            snr: None,
+            velocity_res_kms: None,
+            absorber_min_log_n: None,
+            salsa_frac: None,
             allowed_roots: None,
         };
         assert!(super::validate_run_step_request(&base).is_ok());

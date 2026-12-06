@@ -1,12 +1,14 @@
 # SPH kernel deposition: fast and exact
 
-Gas cells are spread over 2D map pixels (`/api/maps/render`, `/api/maps/fits`) and 3D cube voxels
-(`/api/volume`, `/api/volume/voxelize`) with a smoothing kernel. Pick the method with
-`"deposition"` in the request body (or `?deposition=` on `GET /api/volume`):
+Gas cells are spread over 2D map pixels (`/api/maps/render`, `/api/maps/fits`, `/api/maps/panel-grid`,
+`/api/projections/map`, `/api/projections/fits`) and 3D cube voxels (`/api/volume`, `/api/volume/voxelize`)
+with a smoothing kernel. Pick the method with `"deposition"` in the request body (or `?deposition=` on
+`GET /api/volume`), via `cgs_client` (`deposition=...`), MCP tool schemas, or the kernel-deposition selector
+in the 2D Maps toolbar:
 
 | value | method |
 |---|---|
-| `fast` (default) | kernel sampled at pixel or voxel centres, with a minimum support of about one pixel (1.35 pixels on maps, 2 voxels on cubes), renormalised so each cell's weights sum to 1 |
+| `fast` (default) | projected 3D M4 kernel (maps) or 3D M4 kernel (cubes) sampled at pixel or voxel centres, with a minimum support of about one pixel (1.35 pixels on maps, 2 voxels on cubes), renormalised so each cell's weights sum to 1 |
 | `exact_cubic` | cubic spline M4 kernel integrated over each pixel or voxel |
 | `exact_wendland` | Wendland C2 kernel integrated over each pixel or voxel |
 
@@ -35,9 +37,14 @@ Code: `crates/cgs-core/src/sph_deposit.rs`.
   stencil size: a cell far smaller than a pixel falls into the one or few pixels it overlaps.
 - A cell that straddles the edge deposits only its in-frame fraction, with an error from quadrature
   (measured below 1e-5 for maps and 1e-4 for cubes, in the tests).
-- Support radius: maps use `H = 2 hsml`, as the fast map path does. Cubes use the fast cube path's
-  `h` (`max(2 r_cell, hsml)`, with `r_cell = (3V/4pi)^(1/3)`). The two paths have used these two
-  different conventions since before this change. This change keeps them as they were.
+- Support radius: maps, cubes, and projections share a single reconciled convention:
+  `H = max(2 r_cell, hsml)` (`cell_volume_and_h_kpc`, with `r_cell = (3V/4pi)^(1/3)`), matching
+  GADGET/GIZMO/FIRE-2 `SmoothingLength` (where `H = 32^(1/3) r_cell = 3.175 r_cell` is the full
+  compact support radius `W(r >= H) = 0`). The line-of-sight integral of an exact 3D cube matches
+  the exact 2D column map pixel-for-pixel.
+- FITS provenance: `/api/maps/fits` and `/api/projections/fits` write a `DEPOSIT` header card
+  (`'exact_cubic'` or `'exact_wendland'`) only when exact deposition is used, keeping `fast` FITS
+  output byte-identical.
 - Weighted and slice maps use the same fractions for numerator and weight. Max/min intensity maps
   depend only on kernel support and are unchanged.
 
@@ -81,41 +88,61 @@ reports three things:
 
 | H / pixel | centre_sum | centre_err | fast_err |
 |---|---|---|---|
-| 0.1 | 0 | -100% | -31% |
-| 0.25 | 0 | -100% | -31% |
-| 0.5 | 0.264 | -71% | -25% |
-| 1 | 0.990 | +43% | +5.9% |
-| 2 | 1.00005 | +20% | +15% |
-| 5 | 0.999999 | +3.6% | -1.4% |
-| 20 | 1.000000 | +0.23% | -4.6% |
+| 0.1 | 0 | -100% | -29% |
+| 0.25 | 0 | -100% | -29% |
+| 0.5 | 0.264 | -71% | -23% |
+| 1 | 0.990 | +43% | +9.2% |
+| 2 | 1.00005 | +20% | +20% |
+| 5 | 0.999999 | +3.6% | +3.6% |
+| 20 | 1.000000 | +0.23% | +0.23% |
 
 Reading the table:
 
 - **Mass.** Pixel-centre sampling loses cells smaller than a pixel: no pixel centre falls inside
   their support. The `fast` path avoids this by enlarging the support to 1.35 pixels and
   renormalising. That conserves mass but spreads it over neighbouring pixels.
-- **Large kernels.** Pixel-centre sampling converges to the exact result as `H/pixel` grows.
-- **Fast path shape bias.** The `fast` map path stays low at the centre even for large kernels
-  (4.6% at `H/pixel` = 20, tending to `1 - 20/21` = 4.8%). It uses the 2D cubic-spline profile,
-  not the line-of-sight projection of the 3D kernel. Its central value is `40/(7 pi H^2)`, against
-  `6/(pi H^2)` for the projected kernel.
-  - Totals are conserved, but the radial column profile of each well-resolved cell is slightly
-    too flat-topped.
-  - Use `exact_cubic` or `exact_wendland` when per-pixel columns matter, for example covering
-    fractions or CDDFs near a threshold.
+- **Large kernels.** Both pixel-centre sampling and the `fast` path converge to the exact result as
+  `H/pixel` grows. The `fast` map path uses a 512-bin lookup table of the closed-form projected 3D
+  M4 kernel (`projected_cubic_spline_weight`), eliminating the `1 - 20/21 = 4.8%` central bias of
+  the unprojected 2D M4 profile (`fast_err = +0.23%` at `H/pixel = 20`, matching pixel-centre
+  sampling).
+- **Sub-pixel cells.** Use `exact_cubic` or `exact_wendland` when sub-pixel structures or sharp
+  column thresholds (e.g. ISM clumps, covering fractions, or CDDFs) matter.
 
 Reproduce: `cargo test -p cgs-core --lib splash_style_comparison -- --nocapture`.
 
-## Cost
+## FIRE-2 `m11i` fast vs exact difference map
 
-`exact` is opt-in and the default stays `fast`. It costs far more:
+![FIRE-2 m11i fast vs exact difference map](images/fire2_fast_vs_exact.png)
 
-- On the 24,000-cell synthetic CGM snapshot (median `hsml` 5.7 kpc, unoptimised test build on a
-  shared node), a 128-pixel column map took 27 s (`exact_cubic`) and 10 s (`exact_wendland`) against
-  0.12 s for `fast`. `exact_cubic` cubes of 64^3 and 128^3 over 600 kpc took 53 s and 90 s against
-  0.08 s and 0.14 s. Release builds are faster, but the ratio is what matters here.
-- Work per cell grows with the number of pixels (or voxels) inside its support, `(2H/pixel)^2`
-  (or `(2H/voxel)^3`), with no cap. Zoomed-in maps and cubes of large cells are the slowest case.
+Rendered on a real FIRE-2 `m11i_res7100` (`z = 0`) cutout (`446,595` gas cells within `R = 150 kpc`,
+face-on `128 x 128` `nH` column map, pixel scale `2.34 kpc`):
+
+- Total hydrogen atoms conserved across all four paths to `< 0.005%`:
+  `3.11230e66` (2D `fast`), `3.11227e66` (2D `exact_cubic`), `3.11231e66` (2D `exact_wendland`),
+  and `3.11215e66` (3D `exact_cubic` `64^3`).
+- Across the CGM (`N_H >= 10^18 cm^-2`, `9,685` pixels), `fast - exact_cubic` has median `0.0000 dex`,
+  median absolute difference `0.0005 dex` (`0.1%`), and 95th percentile `0.0027 dex` (`0.6%`).
+- In the compact ISM core (`N_H >= 10^20 cm^-2`, `32` pixels where `H < pixel_scale`), `fast`'s
+  `1.35`-pixel floor smooths sub-pixel clumps by up to `0.106 dex` (median `|Delta| = 0.017 dex`).
+
+## Cost and work budget
+
+`exact` is opt-in and the default stays `fast`. Release-build (`--release`) timings on the
+446,595-cell FIRE-2 `m11i_res7100` cutout (`half_extent = 150 kpc`):
+
+| target | evals | `fast` | `exact_cubic` | `exact_wendland` |
+|---|---:|---:|---:|---:|
+| 2D `128 x 128` map | 12.4M | 0.041 s | 11.6 s | 4.51 s |
+| 2D `256 x 256` map | 42.4M | 0.062 s | rejected (budget) | rejected (budget) |
+| 3D `64^3` cube | 17.2M | 0.108 s | 95.6 s | 72.6 s |
+| 3D `128^3` cube | 94.5M | 0.114 s | rejected (budget) | rejected (budget) |
+
+Work per cell grows as `(2H/pixel)^2` or `(2H/voxel)^3`. To prevent zoomed-in or high-resolution
+requests from running for minutes, exact endpoints enforce a pre-flight evaluation budget
+(`DEFAULT_EXACT_2D_EVAL_BUDGET = 40_000_000` pixel-cell evaluations, `DEFAULT_EXACT_3D_EVAL_BUDGET = 6_000_000`
+voxel-cell evaluations, checked in `< 5 ms`) and return HTTP `400 Bad Request` with an actionable
+message when exceeded.
 
 ## References
 

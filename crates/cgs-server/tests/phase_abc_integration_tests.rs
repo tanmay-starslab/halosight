@@ -160,13 +160,15 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
         StatusCode::OK,
         "/api/upstream-spec/status failed: {spec}"
     );
-    assert_eq!(spec["total_packages_count"], 6);
+    assert_eq!(spec["total_packages_count"], 8);
     for pkg in [
         "trident",
         "linetools",
         "VoigtFit",
         "rbcodes",
         "pyigm",
+        "specutils",
+        "salsa",
         "astropy",
     ] {
         assert!(
@@ -181,8 +183,16 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
     let rt_engines = rt["engines"]
         .as_array()
         .expect("expected engines array in /api/upstream-rt/status");
-    assert_eq!(rt_engines.len(), 6);
-    for engine_id in ["cloudy", "pyneb", "rascas", "powderday", "thor", "smart"] {
+    assert_eq!(rt_engines.len(), 7);
+    for engine_id in [
+        "cloudy",
+        "pyneb",
+        "radmc3d",
+        "rascas",
+        "powderday",
+        "thor",
+        "smart",
+    ] {
         assert!(
             rt_engines.iter().any(|e| e["id"] == engine_id),
             "missing engine '{engine_id}' in /api/upstream-rt/status"
@@ -200,7 +210,8 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
         .as_array()
         .expect("expected libraries array in /api/upstream-dynamics/status");
     for expected in [
-        "agama", "galax", "gala", "galpy", "halox", "colossus", "jax", "astropy",
+        "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "jax",
+        "astropy",
     ] {
         assert!(
             dyn_libs.iter().any(|l| l["name"] == expected),
