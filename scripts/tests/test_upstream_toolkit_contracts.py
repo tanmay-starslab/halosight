@@ -315,8 +315,9 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 "colossus",
                 "grizli",
                 "rebound",
+                "rockstar",
             ), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, phoebe, colossus, grizli, and rebound endpoints can run upstream"
+                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, phoebe, colossus, grizli, rebound, and rockstar endpoints can run upstream"
             )
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
@@ -352,9 +353,11 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "eazy-sextractor",
         "swift",
         "enzo-grackle",
+        "rockstar",
     }
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
     assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()
+    assert (REPO_ROOT / "scripts/upstream_rockstar_worker.py").is_file()
     cosmo_src = (REPO_ROOT / "scripts/upstream_cosmo_igm_worker.py").read_text(encoding="utf-8")
     for tid in ("colossus", "halotools", "pyigm", "camb-class", "cigale"):
         assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"

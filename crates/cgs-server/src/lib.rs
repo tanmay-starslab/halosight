@@ -2176,6 +2176,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/rockstar/status",
             get(rockstar_toolkit_api::rockstar_toolkit_status_handler),
         )
+        .route(
+            "/api/toolkits/rockstar/upstream",
+            post(rockstar_toolkit_api::rockstar_toolkit_upstream_handler),
+        )
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(

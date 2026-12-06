@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `rebound`, and `rockstar` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -60,7 +60,7 @@ installed and are not verified.
 | rascas | not installed | native Rust | rt rascas | builtin_preview |
 | rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |
 | rebound | rebound 5.2.3 | native Rust or upstream (`execution_mode="upstream"` in auto/upstream mode) | none | - |
-| rockstar | not installed | native Rust | none | - |
+| rockstar | not installed | native Rust or upstream (`engine_used="upstream"` via `prefer_upstream=true` or `/upstream`) | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
 | swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
@@ -95,3 +95,4 @@ Endpoint upstream conditions:
 - radex: `engine_used="upstream_pythonradex"` / `engine_mode="upstream"` via `POST /api/toolkits/radex/run` when `pythonradex` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/radex_toolkit_api.rs`)
 - rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
 - rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
+- rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)

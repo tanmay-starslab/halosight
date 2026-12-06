@@ -56,6 +56,7 @@ ENDPOINT_UPSTREAM = {
                "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
     "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
+    "rockstar": "engine_used=\"upstream\" via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_rockstar_worker.py)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).
@@ -183,6 +184,7 @@ def _endpoints(server: str) -> dict:
             "z_abs": 0.0, "rest_wavelength_a": 1548.204, "f_osc": 0.1908, "prefer_python_bridge": True,
         },
         "rebound": {"engine_mode": "auto"},
+        "rockstar": {"prefer_upstream": True},
     }
     out = {}
     for tid, body in bodies.items():
@@ -272,7 +274,7 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound`",
+        "  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `rebound`, and `rockstar`",
         "  can hand the computation to the upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
