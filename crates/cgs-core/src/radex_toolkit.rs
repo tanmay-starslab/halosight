@@ -671,8 +671,7 @@ pub fn compute_radiation_temperature_k(
     tau: f64,
     pop_u: f64,
     pop_l: f64,
-    g_u: f64,
-    g_l: f64,
+    g_ratio: f64,
     j_bg: f64,
 ) -> f64 {
     let tau_clamped = tau.clamp(-50.0, 50.0);
@@ -680,7 +679,7 @@ pub fn compute_radiation_temperature_k(
     if pop_u <= 0.0 || !pop_u.is_finite() {
         return -j_bg * one_minus_e;
     }
-    let ratio = (pop_l * g_u) / (pop_u * g_l);
+    let ratio = (pop_l * g_ratio) / pop_u;
     let delta = ratio - 1.0;
     if !delta.is_finite() {
         return -j_bg * one_minus_e;
@@ -1118,8 +1117,7 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
             tau,
             pop_u,
             pop_l,
-            weights[u],
-            weights[l],
+            g_ratios[idx],
             j_bg,
         );
         let w_k_kms = w_prefactor * t_r_k;
@@ -1912,10 +1910,24 @@ mod tests {
         let tau_pos = tau_coeff * pop_u * eps;
         let tau_neg = tau_coeff * pop_u * (-eps);
 
-        let tr_pos =
-            compute_radiation_temperature_k(t_nu, tau_coeff, tau_pos, pop_u, pop_l_pos, g_u, g_l, j_bg);
-        let tr_neg =
-            compute_radiation_temperature_k(t_nu, tau_coeff, tau_neg, pop_u, pop_l_neg, g_u, g_l, j_bg);
+        let tr_pos = compute_radiation_temperature_k(
+            t_nu,
+            tau_coeff,
+            tau_pos,
+            pop_u,
+            pop_l_pos,
+            g_u / g_l,
+            j_bg,
+        );
+        let tr_neg = compute_radiation_temperature_k(
+            t_nu,
+            tau_coeff,
+            tau_neg,
+            pop_u,
+            pop_l_neg,
+            g_u / g_l,
+            j_bg,
+        );
         let exact_limit = t_nu * tau_coeff * pop_u;
 
         assert!(
@@ -1936,7 +1948,13 @@ mod tests {
         let pop_l_inv = pop_u * (g_l / g_u) * ratio_inv;
         let tau_inv = tau_coeff * pop_u * (ratio_inv - 1.0);
         let tr_inv = compute_radiation_temperature_k(
-            t_nu, tau_coeff, tau_inv, pop_u, pop_l_inv, g_u, g_l, j_bg,
+            t_nu,
+            tau_coeff,
+            tau_inv,
+            pop_u,
+            pop_l_inv,
+            g_u / g_l,
+            j_bg,
         );
         let expected_j_ex = t_nu / (ratio_inv - 1.0);
         let expected_tr = (expected_j_ex - j_bg) * (-(-tau_inv).exp_m1());
