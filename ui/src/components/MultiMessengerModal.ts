@@ -51,7 +51,7 @@ interface ProjectedMapPayload {
   max: number;
   p5: number;
   p99: number;
-  values: number[];
+  values: ArrayLike<number>;
 }
 
 interface ProjectionMapResponse {

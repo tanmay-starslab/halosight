@@ -2,13 +2,64 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
 import os
 import re
 import ssl
+import struct
+import sys
 import urllib.parse
 from typing import Any, Mapping, Optional
+
+BINARY_MIME = "application/x-cgs-bin"
+BINARY_ACCEPT = f"{BINARY_MIME}, application/json;q=0.9"
+_BINARY_MAGIC = b"CGSBIN01"
+_BINARY_DTYPES = {"f32": ("f", 4), "f64": ("d", 8)}
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def decode_binary_payload(raw: bytes) -> Any:
+    """Decode a CGSBIN01 response body into plain JSON-compatible Python objects."""
+    if len(raw) < 12 or raw[:8] != _BINARY_MAGIC:
+        raise ValueError("not a CGSBIN01 payload")
+    (head_len,) = struct.unpack_from("<I", raw, 8)
+    start = 12 + head_len
+    if start > len(raw):
+        raise ValueError("CGSBIN01 header overruns the payload")
+    head = json.loads(raw[12:start].decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+
+    def block(ref: Any) -> list[float | None] | None:
+        if not (isinstance(ref, list) and len(ref) == 3 and ref[0] in _BINARY_DTYPES):
+            return None
+        _, off, n = ref
+        if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (off, n)):
+            return None
+        code, width = _BINARY_DTYPES[ref[0]]
+        lo = start + off
+        if lo + n * width > len(raw):
+            raise ValueError("CGSBIN01 block overruns the payload")
+        vals = array.array(code, raw[lo : lo + n * width])
+        if sys.byteorder != "little":
+            vals.byteswap()
+        return [None if v != v else v for v in vals]
+
+    def walk(v: Any) -> Any:
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            if len(v) == 1 and "$cgsbin" in v:
+                arr = block(v["$cgsbin"])
+                if arr is not None:
+                    return arr
+            return {k: walk(x) for k, x in v.items()}
+        return v
+
+    return walk(head)
 
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")

@@ -1728,12 +1728,22 @@ class CgsClient:
     def maps_panel_grid(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        binary: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
+        """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`).
+
+        ``binary=True`` fetches panel pixel arrays as lossless raw floats (`application/x-cgs-bin`).
+        """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
-        return self._request_json("POST", "/api/maps/panel-grid", body)
+        return self._request_json(
+            "POST",
+            "/api/maps/panel-grid",
+            body,
+            **({"binary": True} if binary else {}),
+        )
 
     def toolkit_status(self, toolkit_id: str) -> dict[str, Any]:
         """Query dual-engine toolkit availability and status."""

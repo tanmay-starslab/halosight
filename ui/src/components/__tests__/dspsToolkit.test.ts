@@ -60,6 +60,30 @@ describe('Dual-Engine DSPS / Diffstar Toolkit (UI, Icon, Registry, DeepLinks, CS
     assert.ok(src.includes('[data-theme="light"]'), 'Expected Light theme WCAG AA rules');
   });
 
+  it('uses copyTextToClipboard with failure reporting, toggles aria-selected on tabs, and exposes lg_eps_ms/n_time/n_wave', () => {
+    const src = readSrc('components/DspsToolkitModal.ts');
+    assert.ok(src.includes('copyTextToClipboard'), 'Expected copyTextToClipboard helper');
+    assert.equal(
+      src.includes('navigator.clipboard?.writeText'),
+      false,
+      'Must not call navigator.clipboard?.writeText directly',
+    );
+    assert.ok(
+      src.includes('Clipboard unavailable: unable to copy DSPS/Diffstar BibTeX.'),
+      'Expected explicit error status on clipboard failure',
+    );
+    assert.ok(src.includes('role="tab" aria-selected="true"'), 'Expected initial aria-selected="true" on active tab');
+    assert.ok(src.includes('role="tab" aria-selected="false"'), 'Expected initial aria-selected="false" on inactive tabs');
+    assert.ok(
+      src.includes("b.setAttribute('aria-selected', isSelected ? 'true' : 'false')"),
+      'Expected aria-selected toggle on tab click',
+    );
+    assert.ok(src.includes('data-param="lg_eps_ms"'), 'Expected lg_eps_ms control');
+    assert.ok(src.includes('data-param="n_time"'), 'Expected n_time control');
+    assert.ok(src.includes('data-param="n_wave"'), 'Expected n_wave control');
+    assert.ok(src.includes('Native Rust Preview'), 'Expected honest Native Rust Preview badge label');
+  });
+
   it('exports valid CSV rows with SED fluxes and analytic parameter gradients', () => {
     const sample: DspsToolkitResult = {
       ...DSPS_DEFAULT_REQUEST,
