@@ -99,7 +99,9 @@ TARGET_SIZE_JS = """(opts) => {
 
 
 def find_axe_js(explicit: Optional[Path] = None) -> Path:
+    env_path = Path(os.environ["AXE_JS_PATH"]) if os.environ.get("AXE_JS_PATH") else None
     candidates = [explicit] if explicit else [
+        env_path,
         DEFAULT_AXE_JS,
         ROOT / "axe.min.js",
         ROOT / "ui" / "axe.min.js",

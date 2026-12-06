@@ -173,13 +173,11 @@ jobs:
           print("OK: docs-site/{index.html,styles.css,docs.js} exist and have zero external CDN/asset references")
           PY
 
-      - name: Upload built UI bundle & axe-core for browser smoke
+      - name: Upload built UI bundle for browser smoke
         uses: actions/upload-artifact@v7
         with:
           name: ui-e2e-bundle
-          path: |
-            ui/dist
-            ui/node_modules/axe-core/axe.min.js
+          path: ui/dist
           retention-days: 1
 
   ui-e2e:
@@ -191,20 +189,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Download built UI bundle & axe-core
+      - name: Download built UI bundle
         uses: actions/download-artifact@v7
         with:
           name: ui-e2e-bundle
-          path: ui
+          path: ui/dist
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Build cgs-server (debug)
-        run: cargo build --bin cgs-server
+        run: cargo build --locked --bin cgs-server
+
+      - name: Setup Node.js for axe-core
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -213,10 +218,12 @@ jobs:
           cache: pip
           cache-dependency-path: .github/workflows/ci.yml
 
-      - name: Install Playwright & headless Chromium
+      - name: Install Playwright, NumPy, headless Chromium & axe-core
         run: |
-          python -m pip install playwright pytest
+          python -m pip install numpy playwright pytest
           python -m playwright install --with-deps chromium-headless-shell
+          npm --prefix "${RUNNER_TEMP}/axe" install --no-save axe-core@4.10.2
+          echo "AXE_JS_PATH=${RUNNER_TEMP}/axe/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
 
       - name: Run Playwright script unit tests
         run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py

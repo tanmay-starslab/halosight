@@ -78,7 +78,7 @@ async function main() {
         platform: 'node',
         target: 'node20',
         sourcemap: 'inline',
-        external: ['node:*', 'happy-dom', 'axe-core'],
+        external: ['node:*', 'happy-dom'],
         plugins: [emptyCssPlugin],
         logLevel: 'warning',
       });
