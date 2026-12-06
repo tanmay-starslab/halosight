@@ -2282,7 +2282,14 @@ vec3 starAt(vec3 p, int l) {`)
     const cx = ev.clientX - r.left, cy = ev.clientY - r.top;
     if (!zoomedHalo) {
       const hHit = haloOverlay.nearestHalo(cx, cy, ev.pointerType === "touch" ? 22 : 16);
-      if (hHit) { sfx("select"); haloOverlay.selectHalo(hHit); return; }
+      if (hHit) {
+        sfx("select");
+        haloOverlay.selectHalo(hHit);
+        if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("cgs:igm-halo-select", { detail: { halo: hHit } }));
+        }
+        return;
+      }
     }
     const id = nearestLine(cx, cy, ev.pointerType === "touch" ? 14 : 8);
     if (id) app.select(id, {source: "3d"}); });

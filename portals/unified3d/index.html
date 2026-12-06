@@ -5789,8 +5789,8 @@ function rebuildSvoWireframe3D() {
     return;
   }
 
-  const stageHalf = Number(viewer.halfExtent) || Number(app.halfKpc) || 200;
-  const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || stageHalf);
+  // Scene units are physical kpc (viewer3d.js); SVO bricks and hotspots are already in physical kpc
+  // in the loaded (disk) frame, so draw at 1:1 scale without stageHalf / domHalf distortion (#1446).
   const domCenter =
     Array.isArray(adaptiveLodState.domainCenterKpc) && adaptiveLodState.domainCenterKpc.length === 3
       ? adaptiveLodState.domainCenterKpc
@@ -5798,7 +5798,6 @@ function rebuildSvoWireframe3D() {
   const dcx = Number(domCenter[0]) || 0;
   const dcy = Number(domCenter[1]) || 0;
   const dcz = Number(domCenter[2]) || 0;
-  const scaleK = stageHalf / domHalf;
   const depthHex = [0x64748b, 0x22d3ee, 0x38bdf8, 0xfbbf24, 0xf43f5e, 0xc084fc];
   const byDepth = new Map();
 
@@ -5810,10 +5809,10 @@ function rebuildSvoWireframe3D() {
       arr = [];
       byDepth.set(d, arr);
     }
-    const cx = (Number(b.center_kpc[0]) - dcx) * scaleK;
-    const cy = (Number(b.center_kpc[1]) - dcy) * scaleK;
-    const cz = (Number(b.center_kpc[2]) - dcz) * scaleK;
-    const h = Math.max(0.5, Number(b.half_size_kpc) * scaleK);
+    const cx = Number(b.center_kpc[0]) - dcx;
+    const cy = Number(b.center_kpc[1]) - dcy;
+    const cz = Number(b.center_kpc[2]) - dcz;
+    const h = Math.max(1e-3, Number(b.half_size_kpc));
     const x0 = cx - h, x1 = cx + h;
     const y0 = cy - h, y1 = cy + h;
     const z0 = cz - h, z1 = cz + h;
@@ -5844,7 +5843,7 @@ function rebuildSvoWireframe3D() {
 
   const fh = adaptiveLodState.focusHotspot;
   if (fh && Array.isArray(fh.center_kpc) && fh.center_kpc.length === 3) {
-    const hs = Math.max(1.5, Number(fh.half_size_kpc) * scaleK * 2.15);
+    const hs = Math.max(1e-2, Number(fh.half_size_kpc) * 2.15);
     const fGeo = new T.EdgesGeometry(new T.BoxGeometry(hs, hs, hs));
     const fMat = new T.LineBasicMaterial({
       color: 0xffffff,
@@ -5855,9 +5854,9 @@ function rebuildSvoWireframe3D() {
     });
     const fBox = new T.LineSegments(fGeo, fMat);
     fBox.position.set(
-      (Number(fh.center_kpc[0]) - dcx) * scaleK,
-      (Number(fh.center_kpc[1]) - dcy) * scaleK,
-      (Number(fh.center_kpc[2]) - dcz) * scaleK,
+      Number(fh.center_kpc[0]) - dcx,
+      Number(fh.center_kpc[1]) - dcy,
+      Number(fh.center_kpc[2]) - dcz,
     );
     fBox.renderOrder = 8;
     fBox.frustumCulled = false;
@@ -5895,9 +5894,11 @@ function applyAdaptiveLod3D(msg) {
   return undefined;
 }
 
-// Wave 88C: IGM-to-galaxy zoom over POST /api/volume/svo-zoom-plan. Local (server-backed) stage only: the
-// planner reads the server's loaded snapshot, which is what /api/local-viz draws here; hosted cubes are a
-// different dataset, so the planner never drives them.
+// Wave 88C / #1446: IGM-to-galaxy zoom ladder.
+// - Local (server-backed) stage: queries POST /api/volume/svo-zoom-plan and streams sparse
+//   multi-file subvolumes shard-by-shard via POST /api/simulation/open when `step.crop_request` is present.
+// - Hosted IGM cosmic-web stage: when a target (e.g. a clicked halo marker) is supplied, runs a
+//   client-side geometric zoom ladder (`buildHostedZoomPlan`) without querying an unrelated server snapshot.
 let svoZoomSeq = 0;
 let svoZoomAbort = null;
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
@@ -5907,29 +5908,53 @@ async function runSvoZoom3D(msg) {
   svoZoomAbort?.abort();
   const abort = (svoZoomAbort = new AbortController());
   const status = (state, extra = {}) => postToParent({ type: "cgs:svo-zoom-status", state, ...extra });
-  if (!isLocalViz) return status("skipped", { reason: "hosted cubes are not the server snapshot" });
   const v = viewer;
   if (!v?.camera || !v?.controls) return status("skipped", { reason: "3D view not ready" });
   const isCurrent = () => !cancelled && seq === svoZoomSeq && viewer === v;
-  const target = Array.isArray(msg?.targetKpc) ? msg.targetKpc : null;
-  let plan;
-  try {
-    const resp = await fetch("/api/volume/svo-zoom-plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(svoZoom.buildSvoZoomPlanRequest({ lod: adaptiveLodState, params: qs, targetKpc: target })),
-      signal: abort.signal,
+  const target = Array.isArray(msg?.targetKpc) && msg.targetKpc.length === 3 && msg.targetKpc.every(Number.isFinite)
+    ? msg.targetKpc.map(Number)
+    : null;
+  const stageHalf = Number(v.halfExtent) || Number(app.halfKpc) || 200;
+
+  let plan = null;
+  if (!isLocalViz) {
+    if (!target) {
+      return status("skipped", { reason: "hosted cubes require an explicit halo or target position" });
+    }
+    plan = svoZoom.buildHostedZoomPlan({
+      domainHalfSizeKpc: stageHalf,
+      targetKpc: target,
+      targetRadiusKpc: msg?.targetRadiusKpc,
+      steps: msg?.steps,
     });
-    plan = resp.ok ? await resp.json() : null;
-  } catch {
-    plan = null;
+  } else {
+    try {
+      const resp = await fetch("/api/volume/svo-zoom-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(svoZoom.buildSvoZoomPlanRequest({ lod: adaptiveLodState, params: qs, targetKpc: target })),
+        signal: abort.signal,
+      });
+      plan = resp.ok ? await resp.json() : null;
+    } catch {
+      plan = null;
+    }
   }
   if (!isCurrent()) return;
   const problem = svoZoom.zoomPlanProblem(plan);
   if (problem) return status("skipped", { reason: problem });
 
-  const stageHalf = Number(v.halfExtent) || Number(app.halfKpc) || 200;
-  const tgt = svoZoom.loadedToScene(plan.target_kpc, v.frame);
+  const domCenter = Array.isArray(plan.domain_center_kpc) && plan.domain_center_kpc.length === 3
+    ? plan.domain_center_kpc.map((c) => Number(c) || 0)
+    : [0, 0, 0];
+  const tgtLocal = [
+    plan.target_kpc[0] - domCenter[0],
+    plan.target_kpc[1] - domCenter[1],
+    plan.target_kpc[2] - domCenter[2],
+  ];
+  const tgt = isLocalViz ? svoZoom.loadedToScene(tgtLocal, v.frame) : tgtLocal;
+  let lastCropKey = null;
+
   const result = await svoZoom.runSvoZoomLadder({
     plan,
     isCurrent,
@@ -5938,53 +5963,92 @@ async function runSvoZoom3D(msg) {
       const dir = cam.position.clone().sub(ctl.target);
       if (dir.lengthSq() < 1e-12) dir.set(0, 0, 1);
       dir.normalize();
-      ctl.target.set(tgt[0], tgt[1], tgt[2]);
-      if (cam.isOrthographicCamera) {
-        const halfH = Math.abs((cam.top - cam.bottom) * 0.5) || 100;
-        const nextZoom = Math.max(1e-3, halfH / step.zoom_scale_kpc);
-        if (Number.isFinite(ctl.maxZoom) && nextZoom > ctl.maxZoom) ctl.maxZoom = nextZoom * 1.25;
-        if (Number.isFinite(ctl.minZoom) && nextZoom < ctl.minZoom) ctl.minZoom = Math.max(1e-4, nextZoom * 0.8);
-        cam.zoom = nextZoom;
-        cam.updateProjectionMatrix();
-      } else {
-        const d = svoZoom.cameraDistanceForScale(step.zoom_scale_kpc, cam.fov);
-        if (Number.isFinite(d) && d > 0) {
-          if (Number.isFinite(ctl.minDistance) && d < ctl.minDistance) {
-            ctl.minDistance = Math.max(1e-4, d * 0.8);
+      const camRes = svoZoom.applyZoomStepCamera({
+        cam,
+        ctl,
+        tgt,
+        dir,
+        zoomScaleKpc: step.zoom_scale_kpc,
+        domainHalfSizeKpc: Number(plan.domain_half_size_kpc) || stageHalf,
+        syncNearPlane: syncPerspectiveNearPlane,
+      });
+
+      let cropStreamed = false;
+      if (isLocalViz && step.crop_request) {
+        const cropPayload = svoZoom.buildCropOpenPayload(step.crop_request);
+        const cropKey = svoZoom.cropRequestKey(step.crop_request);
+        if (cropPayload && cropKey && cropKey !== lastCropKey) {
+          lastCropKey = cropKey;
+          try {
+            const openResp = await fetch("/api/simulation/open", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(cropPayload),
+              signal: abort.signal,
+            });
+            if (!isCurrent()) return;
+            cropStreamed = openResp.ok;
+          } catch {
+            cropStreamed = false;
           }
-          if (Number.isFinite(ctl.maxDistance) && d > ctl.maxDistance) {
-            ctl.maxDistance = d * 1.25;
-          }
-          cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
-          syncPerspectiveNearPlane(cam, ctl.target);
         }
       }
-      ctl.update?.();
-      const bricks = svoZoom.stepToLodBricks(step);
-      // Keep the previous rung's bricks when a rung selects none, so the overlay never empties mid-zoom.
-      // Each rung waits for its WebGPU brick upload, so rungs never supersede each other unseen.
-      const upload = applyAdaptiveLod3D({
-        ...adaptiveLodState,
-        domainCenterKpc: Array.isArray(plan.domain_center_kpc) ? plan.domain_center_kpc : adaptiveLodState.domainCenterKpc,
-        domainHalfSizeKpc: Number(plan.domain_half_size_kpc) || stageHalf,
-        bricks: bricks.length ? bricks : adaptiveLodState.bricks,
-        focusHotspot: svoZoom.stepFocus(plan, step, i),
-      });
-      try {
-        await upload;
-      } catch {
-        // brick streaming falls back to the dense path on its own
+
+      if (!plan.hosted) {
+        const bricks = svoZoom.stepToLodBricks(step);
+        // Keep the previous rung's bricks when a rung selects none, so the overlay never empties mid-zoom.
+        // Each rung waits for its WebGPU brick upload, so rungs never supersede each other unseen.
+        const upload = applyAdaptiveLod3D({
+          ...adaptiveLodState,
+          domainCenterKpc: domCenter,
+          domainHalfSizeKpc: Number(plan.domain_half_size_kpc) || stageHalf,
+          bricks: bricks.length ? bricks : adaptiveLodState.bricks,
+          focusHotspot: svoZoom.stepFocus(plan, step, i),
+        });
+        try {
+          await upload;
+        } catch {
+          // brick streaming falls back to the dense path on its own
+        }
       }
+      if (!isCurrent()) return;
       v.render?.();
-      status("step", { step: i + 1, total: plan.steps.length, zoomScaleKpc: step.zoom_scale_kpc, sampleTooSparse: Boolean(step.sample_too_sparse) });
+      status("step", {
+        step: i + 1,
+        total: plan.steps.length,
+        zoomScaleKpc: camRes.achievedZoomScaleKpc,
+        requestedZoomScaleKpc: step.zoom_scale_kpc,
+        clamped: camRes.clamped,
+        sampleTooSparse: Boolean(step.sample_too_sparse),
+        shards: svoZoom.formatShardSummary(step),
+        cropStreamed,
+        hosted: Boolean(plan.hosted),
+      });
       await nextFrame();
     },
   });
   if (!result.aborted) {
-    status("done", { total: plan.steps.length, targetSource: plan.target_source });
+    if (plan.hosted && msg?.enterHalo && msg?.haloId && typeof v.zoomHalo === "function") {
+      try {
+        await v.zoomHalo(msg.haloId);
+      } catch {
+        // leave camera centered on the halo marker
+      }
+    }
+    status("done", { total: plan.steps.length, targetSource: plan.target_source, hosted: Boolean(plan.hosted) });
     emitCameraPoseChanged(v);
   }
 }
+
+window.addEventListener("cgs:igm-halo-select", (ev) => {
+  const halo = ev?.detail?.halo;
+  if (!halo || !Array.isArray(halo.pos_kpc) || halo.pos_kpc.length !== 3) return;
+  void runSvoZoom3D({
+    targetKpc: halo.pos_kpc,
+    targetRadiusKpc: halo.R200c_kpc,
+    haloId: halo.id,
+  });
+});
 
 const adaptiveQualityState = {
   deviceTier: "webgl2-desktop",
@@ -10245,7 +10309,10 @@ var webgpuUsable = false;
 
   const getWebGpuCameraState = () => {
     const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
-    return extractWebGpuCameraState(viewer, domHalf, webgpuCamScratch);
+    return extractWebGpuCameraState(viewer, domHalf, webgpuCamScratch, {
+      frame: isLocalViz ? viewer?.frame : null,
+      domainCenterKpc: adaptiveLodState.domainCenterKpc,
+    });
   };
 
   const drawHistogram = (bins) => {
@@ -10380,9 +10447,11 @@ var webgpuUsable = false;
           const data = await resp.json();
           if (Number.isFinite(Number(data?.domain_half_size_kpc)) && Number(data.domain_half_size_kpc) > 0) {
             domHalf = Number(data.domain_half_size_kpc);
+            adaptiveLodState.domainHalfSizeKpc = domHalf;
           }
           if (Array.isArray(data?.domain_center_kpc) && data.domain_center_kpc.length === 3) {
             domCenter = data.domain_center_kpc.map((c) => Number(c) || 0);
+            adaptiveLodState.domainCenterKpc = domCenter;
           }
           if (Array.isArray(data?.bricks)) {
             payloadBricks = data.bricks.filter((b) => b && b.quantized_u8 && b.quantized_u8.length > 0);
@@ -10586,12 +10655,6 @@ const VIEW3D_RULE_TARGETS = {
   webgpu: ['[data-v3d-gpu-mode="webgpu"]', "#pill-gpu-toggle"],
 };
 
-// True unless the frame basis is absent or the identity (xhat, yhat, Lhat = box x, y, z).
-function diskFrameRotated(F) {
-  if (!F?.xhat || !F?.yhat || !F?.Lhat) return false;
-  return ![F.xhat, F.yhat, F.Lhat].every((a, i) => a.every((c, j) => Math.abs(c / (Math.hypot(...a) || 1) - (i === j ? 1 : 0)) < 1e-6));
-}
-
 function view3dFacts() {
   const el = (sel) => document.querySelector(sel);
   const pressed = (sel) => el(sel)?.getAttribute("aria-pressed") === "true";
@@ -10663,8 +10726,6 @@ function view3dFacts() {
     backdrop: studioBackdrop,
     webgpuSupported: webgpuUsable,
     webgpuBricks: Boolean(adaptiveLodState.wireframeEnabled) || (adaptiveLodState.bricks?.length || 0) > 0,
-    // Bricks sit in the loaded (disk) frame like the cube (rebuildSvoWireframe3D); the WGSL camera does not rotate into it yet (#1446)
-    webgpuFrameRotated: diskFrameRotated(isLocalViz ? viewer?.frame : null),
     fields,
     legend: activeLegend,
     explorerLegends,
