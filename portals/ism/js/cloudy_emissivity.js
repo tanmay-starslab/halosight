@@ -6,6 +6,7 @@
 export const DEFAULT_EMISSION_LINE = "Ha_6563";
 
 export const EPS_REF = -25.0;
+export const EPS_NEGLIGIBLE = -60.0;
 export const LOG10_4PI_ARCSEC2_PER_SR = 11.7280614585;
 export const CM_PER_PC = 3.08567758e18;
 export const CM_PER_KPC = 3.08567758e21;
@@ -60,24 +61,84 @@ export function trilinearLogEps(raw, meta, lineIndex, lognH, logZ, logT) {
   const nNH = meta.nH_len, nZ = meta.Z_len, nT = meta.T_len;
   const stride = nNH * nZ * nT;
   const base = lineIndex * stride;
+  const dec = (q) => (q === 0 ? EPS_NEGLIGIBLE : meta.eps_min + (q / 255.0) * (meta.eps_max - meta.eps_min));
   const clamp = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
-  const fnH = clamp((lognH - meta.nH_min) / (meta.nH_max - meta.nH_min), 0, 1) * (nNH - 1);
-  const fZ = clamp((logZ - meta.Z_min) / (meta.Z_max - meta.Z_min), 0, 1) * (nZ - 1);
-  const fT = clamp((logT - meta.T_min) / (meta.T_max - meta.T_min), 0, 1) * (nT - 1);
 
-  const i0 = Math.min(nNH - 1, Math.floor(fnH)), i1 = Math.min(nNH - 1, i0 + 1), wnH = fnH - i0;
-  const j0 = Math.min(nZ - 1, Math.floor(fZ)), j1 = Math.min(nZ - 1, j0 + 1), wZ = fZ - j0;
-  const k0 = Math.min(nT - 1, Math.floor(fT)), k1 = Math.min(nT - 1, k0 + 1), wT = fT - k0;
+  const safeNH = Number.isFinite(lognH) ? lognH : meta.nH_min;
+  const safeZ = Number.isFinite(logZ) ? logZ : meta.Z_min;
+  const safeT = Number.isFinite(logT) ? logT : meta.T_min;
+  const nhEdge = clamp(safeNH, meta.nH_min, meta.nH_max);
+  const zEdge = clamp(safeZ, meta.Z_min, meta.Z_max);
+  const tEdge = clamp(safeT, meta.T_min, meta.T_max);
 
-  const at = (i, j, k) => raw[base + (i * nZ + j) * nT + k] / 255;
-  const c00 = at(i0, j0, k0) * (1 - wT) + at(i0, j0, k1) * wT;
-  const c01 = at(i0, j1, k0) * (1 - wT) + at(i0, j1, k1) * wT;
-  const c10 = at(i1, j0, k0) * (1 - wT) + at(i1, j0, k1) * wT;
-  const c11 = at(i1, j1, k0) * (1 - wT) + at(i1, j1, k1) * wT;
-  const c0 = c00 * (1 - wZ) + c01 * wZ;
-  const c1 = c10 * (1 - wZ) + c11 * wZ;
-  const q = c0 * (1 - wnH) + c1 * wnH;
-  return meta.eps_min + q * (meta.eps_max - meta.eps_min);
+  const fnH = ((nhEdge - meta.nH_min) / (meta.nH_max - meta.nH_min)) * (nNH - 1);
+  const fZ = ((zEdge - meta.Z_min) / (meta.Z_max - meta.Z_min)) * (nZ - 1);
+  const fT = ((tEdge - meta.T_min) / (meta.T_max - meta.T_min)) * (nT - 1);
+
+  const i0 = Math.min(nNH - 2, Math.floor(fnH)), wnH = clamp(fnH - i0, 0, 1);
+  const j0 = Math.min(nZ - 2, Math.floor(fZ)), wZ = clamp(fZ - j0, 0, 1);
+  const k0 = Math.min(nT - 2, Math.floor(fT)), wT = clamp(fT - k0, 0, 1);
+
+  const evalCell = (ii, wn) => {
+    const q000 = raw[base + (ii * nZ + j0) * nT + k0];
+    const q001 = raw[base + (ii * nZ + j0) * nT + k0 + 1];
+    const q010 = raw[base + (ii * nZ + j0 + 1) * nT + k0];
+    const q011 = raw[base + (ii * nZ + j0 + 1) * nT + k0 + 1];
+    const q100 = raw[base + ((ii + 1) * nZ + j0) * nT + k0];
+    const q101 = raw[base + ((ii + 1) * nZ + j0) * nT + k0 + 1];
+    const q110 = raw[base + ((ii + 1) * nZ + j0 + 1) * nT + k0];
+    const q111 = raw[base + ((ii + 1) * nZ + j0 + 1) * nT + k0 + 1];
+    const c000 = dec(q000), c001 = dec(q001), c010 = dec(q010), c011 = dec(q011);
+    const c100 = dec(q100), c101 = dec(q101), c110 = dec(q110), c111 = dec(q111);
+    const c00 = c000 * (1 - wT) + c001 * wT;
+    const c01 = c010 * (1 - wT) + c011 * wT;
+    const c10 = c100 * (1 - wT) + c101 * wT;
+    const c11 = c110 * (1 - wT) + c111 * wT;
+    const c0 = c00 * (1 - wZ) + c01 * wZ;
+    const c1 = c10 * (1 - wZ) + c11 * wZ;
+    const val = c0 * (1 - wn) + c1 * wn;
+    let dyNum = 0, dyW = 0;
+    const pairs = [
+      [q000, q010, c000, c010, (1 - wn) * (1 - wT)],
+      [q001, q011, c001, c011, (1 - wn) * wT],
+      [q100, q110, c100, c110, wn * (1 - wT)],
+      [q101, q111, c101, c111, wn * wT],
+    ];
+    for (let p = 0; p < 4; p++) {
+      const [qLo, qHi, cLo, cHi, w] = pairs[p];
+      if (qLo !== 0 && qHi !== 0) {
+        const ew = w > 1e-6 ? w : 1e-6;
+        dyNum += (cHi - cLo) * ew;
+        dyW += ew;
+      }
+    }
+    return [val, dyW > 0 ? dyNum / dyW : null];
+  };
+
+  let [logEps, dyValid] = evalCell(i0, wnH);
+  if (logEps <= EPS_NEGLIGIBLE + 0.5) return EPS_NEGLIGIBLE;
+  const dNH = safeNH - nhEdge;
+  if (dNH !== 0) {
+    const nhIn = clamp(nhEdge - Math.sign(dNH), meta.nH_min, meta.nH_max);
+    const fIn = ((nhIn - meta.nH_min) / (meta.nH_max - meta.nH_min)) * (nNH - 1);
+    const iIn = Math.min(nNH - 2, Math.floor(fIn)), wnIn = clamp(fIn - iIn, 0, 1);
+    const [inner] = evalCell(iIn, wnIn);
+    if (inner > EPS_NEGLIGIBLE + 0.5) {
+      const slope = (logEps - inner) / (nhEdge - nhIn);
+      const clamped = dNH < 0 ? clamp(slope, 0, 2) : clamp(slope, -4, 2);
+      logEps += clamped * dNH;
+    }
+  }
+  const dZ = safeZ - zEdge;
+  if (dZ !== 0) {
+    if (dyValid !== null) {
+      const slope = dyValid * ((nZ - 1) / (meta.Z_max - meta.Z_min));
+      logEps += clamp(slope, 0, 1) * dZ;
+    } else if (dZ < 0 && lineIndex >= 2) {
+      logEps += dZ;
+    }
+  }
+  return Math.max(EPS_NEGLIGIBLE, logEps);
 }
 
 /**
