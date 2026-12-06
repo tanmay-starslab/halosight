@@ -2,8 +2,7 @@
  * Wave 60B: Stellar Evolution, Gaia DR3 CMD & Asteroseismology (Issue #257)
  * ============================================================================ */
 .stevo-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .stevo-card {

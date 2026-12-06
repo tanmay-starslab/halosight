@@ -4,8 +4,7 @@
    ========================================================================== */
 
 .agn-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .agn-card {

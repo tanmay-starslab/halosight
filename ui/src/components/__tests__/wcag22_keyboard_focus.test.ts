@@ -255,10 +255,12 @@ describe('WCAG 2.2 SC 2.5.7 non-drag 3D keyboard camera controls', () => {
 
 describe('WCAG 2.2 SC 2.5.8 target size and global prefers-reduced-motion (Issue #424)', () => {
   it('enforces >= 24px target height and >= 11px font-size in Spectra compact toolbar rules', () => {
-    const css = uiSrc('styles/studio.css');
-    assert.ok(!/\.spectra-context-left\s+\.sightline-scrubber\s+button\s*\{[^}]*height:\s*16px/s.test(css));
-    assert.ok(!/\.spectra-context-right\s+\.segmented-btn[\s\S]{0,120}height:\s*17px/.test(css));
-    assert.ok(!/\.spectra-context-right\s+\.toggle-chip\s*\{[^}]*font-size:\s*9px/s.test(css));
+    const css = uiSrc('styles/studio.css') + '\n' + uiSrc('styles/spectra-observatory.css');
+    assert.ok(!/\.sightline-scrubber\s+button\s*\{[^}]*height:\s*16px/s.test(css));
+    assert.ok(!/\.spectra-row-context\s+\.segmented-btn[\s\S]{0,120}height:\s*17px/.test(css));
+    assert.ok(!/\.spectra-toolbar\s+\.toggle-chip\s*\{[^}]*font-size:\s*9px/s.test(css));
+    assert.ok(/\.sightline-scrubber\s+button\s*\{[^}]*min-height:\s*24px/s.test(css));
+    assert.ok(/\.spectra-row-context\s+\.segmented-btn\s*\{[^}]*min-height:\s*24px/s.test(css));
     assert.ok(!/\.uimp-req-tag\s*\{[^}]*font-size:\s*9px/s.test(css));
 
     const spectraSrc = uiSrc('components/SpectraPane.ts');

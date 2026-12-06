@@ -2,8 +2,7 @@
 
 /* ===== Wave 25B: Catalog Scaling Explorer Modal ===== */
 .scaling-explorer-backdrop {
-  align-items: center;
-  padding: 18px;
+  z-index: var(--z-modal);
 }
 
 .scaling-explorer-card {

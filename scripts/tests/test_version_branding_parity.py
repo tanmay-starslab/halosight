@@ -49,6 +49,16 @@ def test_cross_package_versions_match_workspace_cargo_toml() -> None:
     m_live = re.search(r'(?m)^SDK_VERSION\s*=\s*"([^"]+)"', live_py)
     assert m_live and m_live.group(1) == expected
 
+    docs_html = _read("docs-site/index.html")
+    assert f'<span class="brand-badge">v{expected}</span>' in docs_html
+    assert f"HaloSight v{expected} |" in docs_html
+
+    guide_md = _read("docs/GUIDE.md")
+    assert f"# HaloSight — User Guide (v{expected})" in guide_md
+
+    readme_md = _read("README.md")
+    assert f"version      = {{{expected}}}," in readme_md
+
 
 def test_canonical_metadata_uses_halosight_branding_and_repo_url() -> None:
     for rel in ("Cargo.toml", "CITATION.cff", "src-tauri/Cargo.toml"):

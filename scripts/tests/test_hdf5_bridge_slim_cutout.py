@@ -123,3 +123,32 @@ def test_shrinking_sphere_handles_degenerate_input(br) -> None:
     pts = np.zeros((50, 3)) + 5.0
     np.testing.assert_allclose(br._shrinking_sphere_center(pts, np.ones(50), pts[0], 10.0), [5.0, 5.0, 5.0])
     np.testing.assert_allclose(br._shrinking_sphere_center(pts, np.zeros(50), [1.0, 2.0, 3.0], 0.0), [1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize(
+    ("header_extra", "with_cutout_info_group"),
+    [
+        ({"CutoutID": 12345}, False),
+        ({"CutoutType": "sphere"}, False),
+        (None, True),
+    ],
+)
+def test_cutout_completeness_warnings_suppressed_by_header_or_group(
+    br, tmp_path: Path, header_extra, with_cutout_info_group: bool
+) -> None:
+    """Cutouts flagged by CutoutID, CutoutType, or CutoutInfo (without Selection/filename) suppress incomplete warnings."""
+    path = tmp_path / "subhalo_12345.hdf5"
+    extra = {
+        "NumFilesPerSnapshot": 8,
+        "NumPart_Total": np.array([10000, 0, 0, 0, 0, 0], dtype=np.int64),
+        **(header_extra or {}),
+    }
+    _write(path, np.zeros((10, 3)), 100.0, source=None, header_extra=extra)
+    if with_cutout_info_group:
+        with h5py.File(path, "a") as f:
+            f.create_group("CutoutInfo")
+    manifest = br.inspect_path(str(path))
+    assert manifest["is_cutout"] is True
+    _meta, _arrays, _stars, stats = br.load_parttype0_multifile(str(path))
+    joined = "\n".join(stats["unit_warnings"])
+    assert "incomplete" not in joined, f"unexpected completeness warning: {joined}"
