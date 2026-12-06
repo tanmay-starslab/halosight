@@ -361,10 +361,17 @@ export function createAstroSplatStageController(options = {}) {
       c.style.pointerEvents = "none";
       if (!active) {
         c.style.background = "";
+        c.style.mixBlendMode = "";
       } else if (engineMode === "astro-3dgs" && splatCount > 0) {
         c.style.background = "var(--stage-bg, #070a10)";
+        c.style.mixBlendMode = "";
       } else {
         c.style.background = "transparent";
+        // Hybrid optically-thin mode composites additively over the WebGL2 volume without occluding it
+        c.style.mixBlendMode =
+          engineMode === "hybrid-volume-3dgs" && radiativeTransfer === "optically-thin"
+            ? "screen"
+            : "";
       }
     }
     if (c.dataset) {
@@ -493,6 +500,9 @@ export function createAstroSplatStageController(options = {}) {
         ? { r: 0.02, g: 0.03, b: 0.05, a: 1.0 }
         : { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 
+    const hybridAdditive =
+      engineMode === "hybrid-volume-3dgs" && radiativeTransfer === "optically-thin";
+
     const result = backend.render({
       viewMatrix: frame.viewMatrix,
       projMatrix: frame.projMatrix,
@@ -500,6 +510,7 @@ export function createAstroSplatStageController(options = {}) {
       focal: frame.focal,
       mode: radiativeTransfer,
       clearValue,
+      hybridAdditive,
     });
     renderCount += 1;
 
@@ -702,7 +713,11 @@ export function createAstroSplatStageController(options = {}) {
           fallbackReason = reason;
           backendKind = "webgl2";
           applyCanvasPresentation();
+          syncCanvasDimensions();
           emitState();
+          if (splatCount > 0) {
+            scheduleRender();
+          }
         },
       });
 

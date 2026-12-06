@@ -50,7 +50,7 @@ installed and are not verified.
 | phoebe | phoebe 2.5.4 | native Rust | none | - |
 | pianistpy | pianistpy 1.0.2 | native Rust | none | - |
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
-| ppxf | ppxf 9.6.2 | native Rust | sed ppxf | builtin_preview |
+| ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
 | pyigm | not installed | native Rust | none | - |
 | pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |

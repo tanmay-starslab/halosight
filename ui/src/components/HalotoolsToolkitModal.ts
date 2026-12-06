@@ -10,6 +10,16 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type HaloModelFamilyId = 'tinker10' | 'sheth_tormen';
 
 export type HodSurveyPresetId =
@@ -111,7 +121,18 @@ export interface HalotoolsEngineStatus {
   halomod_available: boolean;
   halomod_version: string | null;
   external_bridge_ready: boolean;
+  env_group?: string | null;
+  engine_mode?: string;
   install_command: string;
+}
+
+interface HalotoolsUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  summary?: Record<string, number>;
+  error?: string;
 }
 
 export interface HalotoolsToolkitModalOptions {
@@ -564,6 +585,10 @@ export class HalotoolsToolkitModal {
   private req: HalotoolsRequestPayload = defaultHalotoolsRequest('sdss_mr21');
   private result: HalotoolsResultPayload | null = null;
   private engineStatus: HalotoolsEngineStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: HalotoolsUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private errorMessage: string | null = null;
 
   private runAbort: AbortController | null = null;
@@ -692,9 +717,13 @@ export class HalotoolsToolkitModal {
           <div class="ht-title-group">
             <h2 class="ht-title" id="ht-modal-title">halotools / halomod HOD Studio</h2>
             <span class="ht-subtitle">Zheng+07 5-Parameter HOD, 1h+2h P<sub>gg</sub>(k), and w<sub>p</sub>(r<sub>p</sub>)</span>
-            <span class="ht-badge" id="ht-engine-badge" aria-live="polite">Checking local bridge...</span>
+            <span class="ht-badge" id="ht-engine-badge" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="ht-btn" id="ht-install-env-btn" style="display:none;">Install Managed Env (dyn)</button>
+            <button type="button" class="ht-btn" id="ht-run-upstream-btn" style="display:none;">Run Upstream</button>
           </div>
           <div class="ht-header-actions">
+            <button type="button" class="ht-btn" id="ht-export-csv-btn">Export CSV</button>
+            <button type="button" class="ht-btn" id="ht-export-json-btn">Export JSON</button>
             <button type="button" class="ht-btn" id="ht-popout-btn" aria-label="Pop out halotools studio in new window">Pop Out</button>
             <button type="button" class="ht-btn primary" id="ht-run-btn">Run Model</button>
             <button type="button" class="ht-btn" id="ht-close-btn" aria-label="Close halotools studio">Close</button>
@@ -793,6 +822,18 @@ export class HalotoolsToolkitModal {
                   <span class="ht-val" id="ht-sat-conc-val">1.00</span>
                 </div>
                 <input class="ht-range" id="ht-sat-conc" type="range" min="0.30" max="2.50" step="0.05" value="1.00" />
+              </div>
+            </div>
+
+            <div>
+              <h3 class="ht-section-title">User Halo / Clustering Data</h3>
+              <div class="ht-field">
+                <input id="ht-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="ht-btn" id="ht-upload-btn" style="flex:1;">Upload CSV / FITS / JSON</button>
+                  <button type="button" class="ht-btn" id="ht-upload-clear" style="display:none;">Clear</button>
+                </div>
+                <span class="ht-label" id="ht-upload-status">No user dataset loaded</span>
               </div>
             </div>
           </aside>
@@ -904,6 +945,36 @@ export class HalotoolsToolkitModal {
     q('#ht-run-btn')?.addEventListener('click', () => {
       uisfx.play('click');
       void this.runModel();
+    });
+
+    q('#ht-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    q('#ht-run-upstream-btn')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+
+    q('#ht-export-csv-btn')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+
+    q('#ht-export-json-btn')?.addEventListener('click', () => {
+      this.exportJson();
+    });
+
+    const uploadInput = q<HTMLInputElement>('#ht-upload-input');
+    q('#ht-upload-btn')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    q('#ht-upload-clear')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
     });
 
     q<HTMLSelectElement>('#ht-preset-select')?.addEventListener('change', (ev) => {
@@ -1063,26 +1134,152 @@ export class HalotoolsToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const pkgLabel = this.engineStatus?.halomod_available
+      ? 'halomod'
+      : this.engineStatus?.halotools_available
+        ? 'halotools'
+        : 'halotools/halomod';
+    const ver =
+      this.upstreamResult?.version ??
+      this.engineStatus?.halomod_version ??
+      this.engineStatus?.halotools_version ??
+      null;
+    return formatEngineProvenance({
+      toolkitName: 'halotools',
+      packageLabel: pkgLabel,
+      envGroup: this.engineStatus?.env_group ?? 'dyn',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.engineStatus?.external_bridge_ready),
+      upstreamVersion: ver,
+    });
+  }
+
   private renderEngineBadge(): void {
     const badge = this.el?.querySelector<HTMLElement>('#ht-engine-badge');
+    const installBtn = this.el?.querySelector<HTMLButtonElement>('#ht-install-env-btn');
+    const upstreamBtn = this.el?.querySelector<HTMLButtonElement>('#ht-run-upstream-btn');
     if (!badge) return;
-    if (!this.engineStatus) {
-      badge.textContent = 'Native Rust Engine Active';
-      badge.classList.add('ready');
-      return;
+    const prov = this.currentProvenance();
+    badge.textContent = prov.badgeText;
+    badge.dataset.tooltip = prov.tooltip;
+    badge.classList.toggle('ready', prov.isUpstream || prov.upstreamInstalled);
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
     }
-    const parts: string[] = ['Native Rust'];
-    if (this.engineStatus.halotools_available) {
-      parts.push(`halotools ${this.engineStatus.halotools_version ?? ''} detected`.replace(/\s+/g, ' '));
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
     }
-    if (this.engineStatus.halomod_available) {
-      parts.push(`halomod ${this.engineStatus.halomod_version ?? ''} detected`.replace(/\s+/g, ' '));
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.updateStatusLine(`Loaded ${ds.summary}`);
+      this.opts.onNotify?.('Loaded user data', ds.summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const st = this.el?.querySelector<HTMLElement>('#ht-upload-status');
+      if (st) st.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
     }
-    if (!this.engineStatus.external_bridge_ready) {
-      parts.push('Python Bridge Optional');
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el?.querySelector<HTMLElement>('#ht-upload-status');
+    const clr = this.el?.querySelector<HTMLButtonElement>('#ht-upload-clear');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el?.querySelector<HTMLButtonElement>('#ht-install-env-btn');
+    if (btn) btn.disabled = true;
+    const envGroup = this.engineStatus?.env_group ?? 'dyn';
+    const res = await triggerToolkitEnvInstall({
+      envGroup,
+      onProgress: (txt) => this.updateStatusLine(`Installing ${envGroup}: ${txt}`),
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed env installed', `halotools/halomod ready in '${envGroup}'`);
+      await this.fetchEngineStatus();
+    } else {
+      this.updateStatusLine(`Install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderEngineBadge();
     }
-    badge.textContent = parts.join(' | ');
-    badge.classList.toggle('ready', this.engineStatus.native_available);
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    this.updateStatusLine('Running upstream halotools/halomod...');
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/halotools/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...this.req,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+      });
+      const data = (await resp.json()) as HalotoolsUpstreamResult;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        this.updateStatusLine(`Upstream ${data.package ?? 'halotools'} v${data.version ?? ''} completed`);
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderEngineBadge();
+        this.updateStatusLine(`Upstream unavailable: ${data.error ?? 'Analytical Preview active'}`);
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      this.updateStatusLine(`Upstream error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.result) return;
+    exportToolkitCsv(
+      'halotools_clustering.csv',
+      ['rp_mpc_h', 'wp_1h', 'wp_2h', 'wp_tot', 'xi_tot'],
+      this.result.projected_corr.map((p) => [p.rp_mpc_h, p.wp_1h, p.wp_2h, p.wp_tot, p.xi_tot]),
+    );
+    this.opts.onNotify?.('Exported halotools CSV', `${this.result.projected_corr.length} r_p bins`);
+  }
+
+  private exportJson(): void {
+    if (!this.result) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `halotools_${this.req.preset ?? 'custom'}.json`,
+      {
+        toolkit: 'halotools',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: this.engineStatus?.env_group ?? 'dyn',
+        upstream_version:
+          this.upstreamResult?.version ??
+          this.engineStatus?.halomod_version ??
+          this.engineStatus?.halotools_version ??
+          null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported halotools JSON', prov.badgeText);
   }
 
   private async runModel(): Promise<void> {
@@ -1108,6 +1305,8 @@ export class HalotoolsToolkitModal {
       if (gen !== this.runRequestGen || !this.isOpenFlag) return;
 
       this.result = payload;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.renderResults();
       this.updateStatusLine(
         `Evaluated z=${fmtNum(this.req.redshift, 2)} (${payload.power_spectrum.length} k-bins, ${payload.projected_corr.length} r_p-bins)`,

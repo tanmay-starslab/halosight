@@ -1108,6 +1108,7 @@ export class AnalysisView {
     this.syncMapPanel();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
+    this.ensureMapFcLoaded();
     this.draw();
     return true;
   }
@@ -2327,6 +2328,7 @@ export class AnalysisView {
       this.syncMapPanel();
       this.ensureCloudyLocusLoaded();
       this.ensureCloudyRatioLoaded();
+      this.ensureMapFcLoaded();
       this.draw();
       this.callbacks.onCloudyModelChange?.(nextModel);
     });
@@ -2625,7 +2627,7 @@ export class AnalysisView {
 
   private currentMapFcKey(): string {
     const objId = this.lastUpdate?.state.activeObject.id ?? '';
-    return `${objId}|${this.selectedIon}|${this.fcThreshold.toFixed(1)}`;
+    return `${objId}|${this.selectedIon}|${this.selectedCloudyModel}|${this.fcThreshold.toFixed(1)}`;
   }
 
   /** Debounced fetch of pixel f_c(R) from the server's full-precision ion column map. */
@@ -2647,7 +2649,12 @@ export class AnalysisView {
       this.mapFcAbort?.abort();
       const ctrl = new AbortController();
       this.mapFcAbort = ctrl;
-      fetchColumnStats({ ion: this.selectedIon, thresholds: [this.fcThreshold], signal: ctrl.signal })
+      fetchColumnStats({
+        ion: this.selectedIon,
+        thresholds: [this.fcThreshold],
+        model: this.selectedCloudyModel,
+        signal: ctrl.signal,
+      })
         .then((res) => {
           if (this.destroyed || ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
           // Only the loaded snapshot belongs on this object's plot, never a demo halo.
