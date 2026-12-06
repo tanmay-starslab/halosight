@@ -1640,17 +1640,27 @@ impl SubvolumeChunkAccumulator {
         meta.num_cells = cells_loaded;
         if let Some(r2) = self.radius_sq_kpc {
             let r = r2.sqrt();
-            meta.box_size_kpc = (2.0 * r).max(1.0);
+            meta.crop_radius_kpc = Some(r.max(0.5));
+            // Preserve the parent simulation box size when known; only fall back to 2r if unset.
+            if !meta.box_size_kpc.is_finite() || meta.box_size_kpc <= 0.0 {
+                meta.box_size_kpc = (2.0 * r).max(1.0);
+            }
             meta.rvir_kpc = r.max(1.0);
             // A spherical crop is not a periodic domain; never tile it.
             meta.periodic = false;
+            meta.periodic_origin_kpc = None;
         } else if self.bbox_kpc.is_some() {
             let max_span = self.bbox_span_kpc[0]
                 .max(self.bbox_span_kpc[1])
                 .max(self.bbox_span_kpc[2]);
-            meta.box_size_kpc = max_span.max(1.0);
-            meta.rvir_kpc = (0.35 * meta.box_size_kpc).max(1.0);
+            let eff_extent = max_span.max(1.0);
+            meta.crop_radius_kpc = Some(0.5 * eff_extent);
+            if !meta.box_size_kpc.is_finite() || meta.box_size_kpc <= 0.0 {
+                meta.box_size_kpc = eff_extent;
+            }
+            meta.rvir_kpc = (0.35 * eff_extent).max(1.0);
             meta.periodic = false;
+            meta.periodic_origin_kpc = None;
             meta.center_kpc = self.bbox_center_kpc;
         }
         if self.center_kpc != [0.0, 0.0, 0.0] {
@@ -2053,11 +2063,17 @@ fn empty_snapshot_for_skipped_subvolume(
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: clean.radius_kpc.filter(|r| r.is_finite() && *r > 0.0),
             name,
             format,
             num_cells: 0,
             redshift: 0.0,
-            box_size_kpc: (2.0 * radius).max(1.0),
+            box_size_kpc: if clean.radius_kpc.is_some() {
+                0.0
+            } else {
+                (2.0 * radius).max(1.0)
+            },
             center_kpc: clean.center_kpc.unwrap_or([0.0, 0.0, 0.0]),
             rvir_kpc: radius.max(1.0),
             eeos_reconstructed_cells: 0,
@@ -3819,6 +3835,8 @@ mod tests {
 
         let meta = SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "nan-crop-test".into(),
             format: SimFormat::Synthetic,
             num_cells: 0,
@@ -4431,5 +4449,32 @@ mod tests {
             .position(|a| a == "--bbox")
             .expect("--bbox flag must be emitted");
         assert_eq!(args[bbox_pos + 1], "1,2,3,10,20,30");
+    }
+
+    #[test]
+    fn test_spherical_crop_records_crop_radius_without_overwriting_parent_box_size() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 1000.0;
+        snap.meta.periodic_origin_kpc = Some([0.0, 0.0, 0.0]);
+        let filter = SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(80.0),
+            max_cells: None,
+        };
+        let (cropped, stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(stats.cropped_by_radius);
+        assert!(!cropped.meta.periodic, "spherical crop must clear periodic");
+        assert!(cropped.meta.periodic_origin_kpc.is_none());
+        assert_eq!(cropped.meta.crop_radius_kpc, Some(80.0));
+        assert!(
+            (cropped.meta.box_size_kpc - 1000.0).abs() < 1e-9,
+            "parent simulation box_size_kpc must be preserved, got {}",
+            cropped.meta.box_size_kpc
+        );
+        assert!(
+            (cropped.meta.view_extent_kpc() - 160.0).abs() < 1e-9,
+            "view_extent_kpc must reflect 2 * crop_radius_kpc"
+        );
     }
 }

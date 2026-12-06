@@ -2069,6 +2069,8 @@ mod tests {
         let make_snap = |with_explicit_dust: bool| GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test_dust_screen".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,

@@ -455,7 +455,7 @@ pub fn estimate_exact_projection_evals(snapshot: &GasSnapshot, cfg: &ProjectionC
         cfg.half_extent_kpc
     } else {
         (snapshot.meta.rvir_kpc * 1.15)
-            .max(snapshot.meta.box_size_kpc * 0.5)
+            .max(snapshot.meta.view_extent_kpc() * 0.5)
             .max(1.0)
     };
     let inv_pix_kpc = size as f64 / (2.0 * half_ext);
@@ -525,7 +525,7 @@ pub fn project_multi_messenger_maps_with(
     let half_ext = if cfg.half_extent_kpc.is_finite() && cfg.half_extent_kpc > 0.0 {
         cfg.half_extent_kpc
     } else {
-        (snapshot.meta.rvir_kpc * 1.15).max(snapshot.meta.box_size_kpc * 0.5).max(1.0)
+        (snapshot.meta.rvir_kpc * 1.15).max(snapshot.meta.view_extent_kpc() * 0.5).max(1.0)
     };
     let pix_kpc = (2.0 * half_ext) / (size as f64);
     let pix_area_kpc2 = pix_kpc * pix_kpc;
@@ -1172,6 +1172,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "uniform-slab-test".to_string(),
                 format: SimFormat::NumpyNpz,
                 num_cells: n,

@@ -459,7 +459,7 @@ fn build_votable_for_request(
 
 /// Full-box VO export sightline along +x at impact `b_kpc`, in redshift space.
 fn vo_full_box_ray(loaded: &LoadedSnapshot, b_kpc: f64, redshift: f64) -> RaySpec {
-    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+    let half_box = (loaded.snapshot.meta.view_extent_kpc() * 0.5).max(10.0);
     RaySpec {
         origin_kpc: [-half_box, b_kpc.min(half_box * 0.9), 0.0],
         direction: [1.0, 0.0, 0.0],

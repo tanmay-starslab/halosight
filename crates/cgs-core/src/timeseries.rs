@@ -1082,6 +1082,8 @@ fn build_cgm_outflow_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
     let snap = GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: format!("Evolving CGM Outflow (Snap {snap_num}, z={redshift:.2})"),
             format: SimFormat::Synthetic,
             num_cells: total,
@@ -1369,6 +1371,8 @@ fn build_cluster_merger_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
     let snap = GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: format!("Cluster Merger Shock (Snap {snap_num}, z={redshift:.2})"),
             format: SimFormat::Synthetic,
             num_cells: total,

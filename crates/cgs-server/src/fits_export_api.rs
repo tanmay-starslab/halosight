@@ -779,7 +779,7 @@ pub async fn export_fits_2d_handler(
         let snap = &loaded.snapshot;
         let half_extent_kpc = half_req
             .filter(|h| h.is_finite() && *h > 0.0)
-            .unwrap_or_else(|| (snap.meta.box_size_kpc * 0.5).max(snap.meta.rvir_kpc).max(1.0));
+            .unwrap_or_else(|| (snap.meta.view_extent_kpc() * 0.5).max(snap.meta.rvir_kpc).max(1.0));
         let center = center_req.unwrap_or_else(|| snap.effective_center_kpc());
         let redshift = redshift_req
             .filter(|z| z.is_finite())
@@ -955,7 +955,7 @@ pub async fn export_fits_cube_handler(
         let snap = &loaded.snapshot;
         let half_width_kpc = half_req
             .filter(|h| h.is_finite() && *h > 0.0)
-            .unwrap_or_else(|| (snap.meta.box_size_kpc * 0.5).max(1e-3));
+            .unwrap_or_else(|| (snap.meta.view_extent_kpc() * 0.5).max(1e-3));
         let center = center_req.unwrap_or_else(|| snap.effective_center_kpc());
         let redshift = redshift_req
             .filter(|z| z.is_finite())

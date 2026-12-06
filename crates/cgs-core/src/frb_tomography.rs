@@ -1411,7 +1411,7 @@ pub fn raytrace_snapshot_halo_profile(
 ) -> HaloProfileCurve {
     let r200 = snapshot.meta.rvir_kpc.max(20.0);
     let center = snapshot.effective_center_kpc();
-    let half_len = (3.2 * r200).min(0.49 * snapshot.meta.box_size_kpc.max(6.4 * r200));
+    let half_len = (3.2 * r200).min(0.49 * snapshot.meta.view_extent_kpc().max(6.4 * r200));
     let chord_len = 2.0 * half_len;
     let n_az = n_azimuth.clamp(4, 32);
     let n_steps = 160usize;
@@ -1646,6 +1646,8 @@ pub fn synthesize_demo_frb_cgm_snapshot(m200c_msun: f64, n_cells: usize) -> GasS
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: format!("Synthetic TNG-like CGM (log M200c = {:.2})", m200c_msun.log10()),
             format: SimFormat::Synthetic,
             num_cells: n_cells,
@@ -2623,6 +2625,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "UnitTestSphere".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

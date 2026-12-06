@@ -2028,7 +2028,8 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
 }
 
 /// The periodic cube `(origin, L)` when the snapshot is a genuine full periodic box: `meta.periodic`
-/// set, a recorded `box_size_kpc`, and the data inside `[0, L]^3` (padded by 5% for cell support).
+/// set, a recorded `box_size_kpc`, and the data inside `[origin, origin + L]^3` (padded by 5% for
+/// cell support), where `origin` is `meta.periodic_origin_kpc.unwrap_or([0.0; 3])`.
 /// Returns `None` when the period or origin would have to be inferred, so such snapshots are never
 /// tiled with a guessed box (#1460).
 pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Option<([f64; 3], f64)> {
@@ -2036,10 +2037,15 @@ pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Op
     if !snapshot.meta.periodic || !l_box.is_finite() || l_box <= 0.0 {
         return None;
     }
+    let origin = match snapshot.meta.periodic_origin_kpc {
+        Some(o) if o.iter().all(|v| v.is_finite()) => o,
+        Some(_) => return None,
+        None => [0.0; 3],
+    };
     let tol = 0.05 * l_box;
     (0..3)
-        .all(|a| index.seed_min[a] >= -tol && index.seed_max[a] <= l_box + tol)
-        .then_some(([0.0; 3], l_box))
+        .all(|a| index.seed_min[a] >= origin[a] - tol && index.seed_max[a] <= origin[a] + l_box + tol)
+        .then_some((origin, l_box))
 }
 
 /// Maximum effective periodic wrap ratio (`total_length_kpc / box_size_kpc`) allowed for API requests.
@@ -2684,6 +2690,8 @@ mod tests {
             meta: SnapshotMeta {
                 // Full cubic lattice on [0, side)^3 is a genuine periodic box; a filtered one is not.
                 periodic: n == m * m * m,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "lattice".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2911,6 +2919,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "analytic-voronoi-cloud".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3095,6 +3105,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "long-600-cell-los".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3207,6 +3219,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "five-slab-voronoi".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3333,6 +3347,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "hubble-line".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3465,6 +3481,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "uniform-mm-slab".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -3931,6 +3949,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test_voronoi_gt16_refinement".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -4077,6 +4097,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test_voronoi_32_narrow_near_origin".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n_cells,
@@ -4683,7 +4705,9 @@ mod tests {
             max_cells: None,
         });
         assert!(!crop.meta.periodic);
-        assert!((crop.meta.box_size_kpc - 2.0 * radius).abs() < 1e-9);
+        assert_eq!(crop.meta.crop_radius_kpc, Some(radius));
+        assert!((crop.meta.view_extent_kpc() - 2.0 * radius).abs() < 1e-9);
+        assert!((crop.meta.box_size_kpc - full.meta.box_size_kpc).abs() < 1e-9);
         assert!(!crop.is_empty() && crop.len() < full.len());
         let index = SpatialIndex::build(&crop);
         let c = index.support_center;
@@ -4906,7 +4930,8 @@ mod tests {
         assert!(res.covered_length_kpc < 100.0 + 1e-9);
         assert!(res.warnings.iter().any(|w| w.contains("not wrapped")));
 
-        // Flagged periodic with the data centred on the origin (not in [0, L)^3): also refused.
+        // Flagged periodic with the data centred on the origin (not in [0, L)^3) and no recorded
+        // periodic_origin_kpc: refused.
         let mut centred = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
         for v in centred.x_kpc.iter_mut().chain(centred.y_kpc.iter_mut()).chain(centred.z_kpc.iter_mut()) {
             *v -= 50.0;
@@ -4915,6 +4940,28 @@ mod tests {
         assert!(verified_periodic_box(&centred, &index).is_none());
         let res = cast_compound_periodic_ray(&centred, &index, [-40.0, 0.0, 0.0], [1.0, 0.0, 0.0], 350.0, 0.0, false);
         assert!(!res.periodic && res.n_wraps == 1);
+
+        // Recording the exact origin [-L/2, -L/2, -L/2] enables exact wrapping on [-L/2, L/2)^3 (#1460).
+        centred.meta.periodic_origin_kpc = Some([-50.0, -50.0, -50.0]);
+        assert_eq!(
+            verified_periodic_box(&centred, &index),
+            Some(([-50.0, -50.0, -50.0], 100.0))
+        );
+        let dir = {
+            let d = [0.6_f64, 0.5, -0.62];
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            [d[0] / n, d[1] / n, d[2] / n]
+        };
+        let wrapped = cast_compound_periodic_ray(&centred, &index, [-40.0, 10.0, -20.0], dir, 350.0, 0.0, false);
+        assert!(wrapped.periodic && wrapped.n_wraps >= 4);
+        assert!((wrapped.covered_length_kpc - 350.0).abs() < 1e-6);
+        let expected_nh = 1.0e-3 * 350.0 * crate::universal_import::KPC_CM;
+        assert!(
+            ((wrapped.ray.total_nh_cm2 - expected_nh) / expected_nh).abs() < 1e-5,
+            "centred periodic N_H={} vs expected {}",
+            wrapped.ray.total_nh_cm2,
+            expected_nh
+        );
     }
 
     #[test]
@@ -5089,6 +5136,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "custom-voronoi".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

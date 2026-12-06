@@ -460,7 +460,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         Err(resp) => return *resp,
     };
 
-    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let box_size_kpc = loaded.snapshot.meta.view_extent_kpc();
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
@@ -883,7 +883,7 @@ pub(crate) async fn volume_compare_handler(
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or_else(|| (loaded_a.snapshot.meta.box_size_kpc * 0.5).max(1e-3));
+        .unwrap_or_else(|| (loaded_a.snapshot.meta.view_extent_kpc() * 0.5).max(1e-3));
     let center_kpc = req.center_kpc;
     let redshift = req.redshift;
     let include_quantized = req.include_quantized;
@@ -1181,7 +1181,7 @@ async fn execute_multilevel_volume_request(
         loaded
     };
 
-    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let box_size_kpc = loaded.snapshot.meta.view_extent_kpc();
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
@@ -2302,6 +2302,8 @@ mod tests {
         let snapshot = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "sparse-void-test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,

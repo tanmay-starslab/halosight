@@ -180,7 +180,7 @@ fn resolve_half_extent(snapshot: &GasSnapshot, req_half: Option<f64>) -> f64 {
             return h;
         }
     }
-    (snapshot.meta.rvir_kpc * 1.1).max(snapshot.meta.box_size_kpc * 0.45).max(1.0)
+    (snapshot.meta.rvir_kpc * 1.1).max(snapshot.meta.view_extent_kpc() * 0.45).max(1.0)
 }
 
 #[derive(Debug, Deserialize)]

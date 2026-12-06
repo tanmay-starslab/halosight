@@ -1177,6 +1177,8 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
     let snap = GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: "v4_elem".into(),
             format: SimFormat::ArepoTng,
             num_cells: 2,

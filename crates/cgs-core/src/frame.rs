@@ -441,11 +441,11 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
     };
     let min_radius = if let Some(req_r) = explicit_radius {
         MIN_RADIUS_KPC.min(0.25 * req_r)
-    } else if snap.meta.box_size_kpc.is_finite()
-        && snap.meta.box_size_kpc > 0.0
-        && snap.meta.box_size_kpc < 4.0
+    } else if snap.meta.view_extent_kpc().is_finite()
+        && snap.meta.view_extent_kpc() > 0.0
+        && snap.meta.view_extent_kpc() < 4.0
     {
-        (0.05 * snap.meta.box_size_kpc).max(1.0e-3)
+        (0.05 * snap.meta.view_extent_kpc()).max(1.0e-3)
     } else {
         MIN_RADIUS_KPC
     };
@@ -479,8 +479,8 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
         let lo = KIN_RADIUS_KPC.min(hi);
         r.clamp(lo, hi)
     } else {
-        let box_cap = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-            0.5 * snap.meta.box_size_kpc
+        let box_cap = if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+            0.5 * snap.meta.view_extent_kpc()
         } else {
             KIN_MAX_RADIUS_KPC
         };
@@ -557,6 +557,7 @@ impl GasSnapshot {
     pub fn apply_frame(&mut self, f: &GalaxyFrame) {
         let period = self.periodic_box_kpc();
         self.meta.periodic = false;
+        self.meta.periodic_origin_kpc = None;
         self.meta.center_kpc = [0.0; 3];
         self.meta.vsys_kms = Some([0.0; 3]);
         self.meta.xhat = f.xhat;

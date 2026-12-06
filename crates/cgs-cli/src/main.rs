@@ -3756,7 +3756,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 )));
             }
             let snap = load_snap(&snapshot, demo_cells)?;
-            let default_max = (0.5 * snap.meta.box_size_kpc).clamp(50.0, 250.0);
+            let default_max = (0.5 * snap.meta.view_extent_kpc()).clamp(50.0, 250.0);
             let edges = parse_radial_bins(&bins, default_max).map_err(CliError::Usage)?;
             let stats = run_radial_stats_on_snapshot(
                 &snap,

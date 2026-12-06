@@ -1222,8 +1222,8 @@ fn deposit_snapshot_for_dust(
     // Determine effective half-extent around snapshot center (focused on dense ISM/CGM core)
     let mut half_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
         (snap.meta.rvir_kpc * 0.35).max(0.05)
-    } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-        (snap.meta.box_size_kpc * 0.35).max(0.05)
+    } else if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+        (snap.meta.view_extent_kpc() * 0.35).max(0.05)
     } else {
         5.0
     };

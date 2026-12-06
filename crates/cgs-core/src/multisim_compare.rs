@@ -1266,6 +1266,8 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     let snap = GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: name.clone(),
             format: phys.format,
             num_cells: x_kpc.len(),
@@ -1333,7 +1335,7 @@ pub fn meta_from_loaded_snapshot(snap: &GasSnapshot, source_label: &str, spec: &
             if snap.meta.rvir_kpc > 0.1 {
                 snap.meta.rvir_kpc
             } else {
-                (snap.meta.box_size_kpc * 0.4).max(50.0)
+                (snap.meta.view_extent_kpc() * 0.4).max(50.0)
             }
         });
     let z = snap.meta.redshift.max(0.0);

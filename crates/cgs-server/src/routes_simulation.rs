@@ -1167,6 +1167,8 @@ fn fits_cube_to_gas_snapshot(
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: display_name,
             format: SimFormat::FitsCube,
             num_cells,

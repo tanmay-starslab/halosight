@@ -1413,7 +1413,7 @@ pub fn run_lya_snapshot_mcrt(
     };
     let n_photons = req.n_photons.clamp(500, 25_000);
 
-    let r_max = (snapshot.meta.rvir_kpc.max(snapshot.meta.box_size_kpc * 0.45)).clamp(15.0, 120.0);
+    let r_max = (snapshot.meta.rvir_kpc.max(snapshot.meta.view_extent_kpc() * 0.45)).clamp(15.0, 120.0);
     let r_max_sq = r_max * r_max;
     let dr = r_max / (n_shells as f64);
     let inv_dr = 1.0 / dr;
@@ -2025,6 +2025,8 @@ mod tests {
     fn make_test_snapshot_meta(name: &str, rvir_kpc: f64, num_cells: usize) -> crate::snapshot::SnapshotMeta {
         crate::snapshot::SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: name.into(),
             format: crate::snapshot::SimFormat::ArepoTng,
             num_cells,

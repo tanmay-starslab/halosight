@@ -2430,6 +2430,8 @@ mod tests {
             GasSnapshot {
                 meta: SnapshotMeta {
                     periodic: false,
+                    periodic_origin_kpc: None,
+                    crop_radius_kpc: None,
                     name: "lensing-shift-test".to_string(),
                     format: SimFormat::Synthetic,
                     num_cells: n_gas,

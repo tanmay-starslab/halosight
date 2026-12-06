@@ -476,13 +476,13 @@ pub fn default_ks_reference_lines() -> Vec<KsReferenceLine> {
 /// and the face-on Resolved Kennicutt-Schmidt relation on a [`GasSnapshot`].
 pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result {
     let t0 = Instant::now();
-    let is_ism_box = snap.meta.box_size_kpc <= 5.0;
+    let is_ism_box = snap.meta.view_extent_kpc() <= 5.0;
     let max_radius_kpc = req
         .max_radius_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| {
             if is_ism_box {
-                0.5 * snap.meta.box_size_kpc.max(0.4)
+                0.5 * snap.meta.view_extent_kpc().max(0.4)
             } else {
                 30.0
             }

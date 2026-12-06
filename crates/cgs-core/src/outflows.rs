@@ -3451,6 +3451,8 @@ pub fn build_demo_outflow_snapshot(preset: OutflowDemoPreset, num_cells: usize) 
     GasSnapshot {
         meta: SnapshotMeta {
             periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: name.to_string(),
             format: SimFormat::Synthetic,
             num_cells: n,
@@ -3562,6 +3564,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Analytical Uniform Spherical Wind".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,
@@ -3882,6 +3886,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "Analytical Uniform Foreground Slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: total,

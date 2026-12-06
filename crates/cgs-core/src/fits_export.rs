@@ -2519,6 +2519,8 @@ mod tests {
                 redshift: 0.2,
                 box_size_kpc: spec.box_size_kpc,
                 periodic: spec.periodic,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 center_kpc: [0.0; 3],
                 rvir_kpc: 100.0,
                 eeos_reconstructed_cells: 0,

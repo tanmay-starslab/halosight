@@ -3363,8 +3363,8 @@ fn compute_domain_bounds(snapshot: &GasSnapshot) -> ([f64; 3], f64) {
         }
     }
 
-    let meta_half = if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
-        0.5 * snapshot.meta.box_size_kpc
+    let meta_half = if snapshot.meta.view_extent_kpc().is_finite() && snapshot.meta.view_extent_kpc() > 0.0 {
+        0.5 * snapshot.meta.view_extent_kpc()
     } else if snapshot.meta.rvir_kpc.is_finite() && snapshot.meta.rvir_kpc > 0.0 {
         snapshot.meta.rvir_kpc * 1.25
     } else {
@@ -3582,6 +3582,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test-off-center-cgm-cloud".into(),
                 format: SimFormat::Synthetic,
                 num_cells,
@@ -3820,6 +3822,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test-empty-skip".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -4383,6 +4387,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test-wave88c-igm-multiscale".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -4525,6 +4531,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "test-wave88c-offcenter-filament".into(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -4785,6 +4793,8 @@ mod tests {
         let snap = GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "lagrangian-bias-test".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells,

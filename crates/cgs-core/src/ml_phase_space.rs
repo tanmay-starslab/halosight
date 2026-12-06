@@ -355,7 +355,7 @@ pub fn extract_samples_from_snapshot(
     indices.dedup();
 
     let [cx, cy, cz] = snap.effective_center_kpc();
-    let rvir = snap.meta.rvir_kpc.max(snap.meta.box_size_kpc * 0.25).max(1.0);
+    let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
     let lhat = {
         let l = snap.meta.lhat;
         let mag = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();

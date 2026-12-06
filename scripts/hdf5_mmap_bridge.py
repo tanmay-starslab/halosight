@@ -70,6 +70,8 @@ CGS1_FLAG_PERIODIC = 1 << 8
 CGS1_FLAG_COSMOLOGY = 1 << 9
 CGS1_FLAG_VSYS = 1 << 10
 CGS1_FLAG_FILE_BASIS = 1 << 11
+CGS1_FLAG_PERIODIC_ORIGIN = 1 << 12
+CGS1_FLAG_CROP_RADIUS = 1 << 13
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -3878,14 +3880,18 @@ def load_parttype0_multifile(
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
     full_box = False
+    crop_radius_kpc: Optional[float] = None
     if radius_kpc is not None and radius_kpc > 0.0:
-        box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
-        rvir_kpc = max(min(r_p90, float(radius_kpc) * 0.85), 1.0)
+        crop_radius_kpc = float(radius_kpc)
+        box_size_kpc = header_box_kpc if has_box_size else max(2.0 * crop_radius_kpc, 1.0)
+        rvir_kpc = max(min(r_p90, crop_radius_kpc * 0.85), 1.0)
     elif bbox is not None:
         if bbox_span is None:
             _, _, bbox_span = _bbox_center_and_extent(bbox, periodic_box)
-        box_size_kpc = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]), 1.0)
-        rvir_kpc = min(r_p90, box_size_kpc * 0.35)
+        eff_extent = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]), 1.0)
+        crop_radius_kpc = 0.5 * eff_extent
+        box_size_kpc = header_box_kpc if has_box_size else eff_extent
+        rvir_kpc = min(r_p90, eff_extent * 0.35)
     elif cutout_half_kpc is not None and cutout_half_kpc > 0.0:
         box_size_kpc = 2.0 * cutout_half_kpc
         rvir_kpc = min(r_p90, cutout_half_kpc * 0.62)
@@ -3958,7 +3964,8 @@ def load_parttype0_multifile(
         )
 
     # Subtract systemic velocity using inner galaxy gas
-    r_inner = min(30.0, 0.15 * box_size_kpc * 0.5)
+    view_extent_kpc = max(2.0 * crop_radius_kpc, 1.0) if crop_radius_kpc is not None else box_size_kpc
+    r_inner = min(30.0, 0.15 * view_extent_kpc * 0.5)
     inner_mask = r_all < r_inner
     if int(np.count_nonzero(inner_mask)) >= 32:
         w_in = masses_msun[inner_mask]
@@ -4051,6 +4058,7 @@ def load_parttype0_multifile(
         "num_cells": n,
         "redshift": z,
         "box_size_kpc": box_size_kpc,
+        "crop_radius_kpc": crop_radius_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
         "rvir_kpc": max(rvir_kpc, 1.0),
         "code_type": code_type,
@@ -4611,6 +4619,8 @@ def amr_cells_from_yt(
     # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
     # halo guess; add a density-peak pass if users crop AMR runs without a center.
     # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
+    crop_radius_kpc: Optional[float] = None
+    domain_max_kpc = float(np.max(domain_kpc))
     if has_radius:
         region = ds.sphere(
             ds.arr(center, "kpc").to("code_length"),
@@ -4618,13 +4628,16 @@ def amr_cells_from_yt(
         )
         if box_region is not None:
             region = ds.intersection([region, box_region])
-        box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
+        crop_radius_kpc = float(radius_kpc)
+        box_size_kpc = domain_max_kpc if domain_max_kpc > 0.0 else max(2.0 * crop_radius_kpc, 1.0)
     elif box_region is not None:
         region = box_region
-        box_size_kpc = max(float(np.max(bbox_span)), 1.0)
+        eff_extent = max(float(np.max(bbox_span)), 1.0)
+        crop_radius_kpc = 0.5 * eff_extent
+        box_size_kpc = domain_max_kpc if domain_max_kpc > 0.0 else eff_extent
     else:
         region = ds.all_data()
-        box_size_kpc = float(np.max(domain_kpc))
+        box_size_kpc = domain_max_kpc
 
     # Bounded RAM: count cells from the index, then read each io chunk once and keep only every
     # step-th cell. yt drops a chunk's field data (and derived-field inputs) when the chunk ends.
@@ -4762,15 +4775,28 @@ def amr_cells_from_yt(
     if bfield:
         for ax in "xyz":
             arrays[f"b{ax}_ug"] = f4(cols[f"magnetic_field_{ax}"])
+    is_cubic_domain = bool(
+        domain_kpc.size == 3
+        and box_size_kpc > 0.0
+        and np.allclose(domain_kpc, box_size_kpc, rtol=1e-3, atol=0.0)
+    )
     is_periodic_full_box = bool(np.all(per)) and not has_radius and bbox is None
+    periodic_origin_kpc = (
+        (-0.5 * box_size_kpc, -0.5 * box_size_kpc, -0.5 * box_size_kpc)
+        if (is_periodic_full_box and is_cubic_domain)
+        else None
+    )
+    view_extent_kpc = max(2.0 * crop_radius_kpc, 1.0) if crop_radius_kpc is not None else box_size_kpc
     meta = {
         "num_cells": n,
         "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
         "box_size_kpc": box_size_kpc,
+        "crop_radius_kpc": crop_radius_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
-        "rvir_kpc": max(min(r_p90, 0.5 * box_size_kpc), 1.0),
+        "rvir_kpc": max(min(r_p90, 0.5 * view_extent_kpc), 1.0),
         "code_type": code_type,
         "periodic": is_periodic_full_box,
+        "periodic_origin_kpc": periodic_origin_kpc,
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
         "lhat": (0.0, 0.0, 1.0),
@@ -4880,6 +4906,16 @@ def write_cgs1(
         flags |= CGS1_FLAG_VSYS
     if meta.get("file_to_local_basis") is not None:
         flags |= CGS1_FLAG_FILE_BASIS
+    periodic_origin = meta.get("periodic_origin_kpc")
+    if (
+        periodic_origin is not None
+        and len(periodic_origin) == 3
+        and all(math.isfinite(float(v)) for v in periodic_origin)
+    ):
+        flags |= CGS1_FLAG_PERIODIC_ORIGIN
+    crop_radius = meta.get("crop_radius_kpc")
+    if crop_radius is not None and math.isfinite(float(crop_radius)) and float(crop_radius) > 0.0:
+        flags |= CGS1_FLAG_CROP_RADIUS
 
     num_cells = int(meta["num_cells"])
 
@@ -4986,6 +5022,11 @@ def write_cgs1(
                 float(fb[2][0]), float(fb[2][1]), float(fb[2][2]),
             )
         )
+    if flags & CGS1_FLAG_PERIODIC_ORIGIN:
+        po = meta["periodic_origin_kpc"]
+        stream.write(struct.pack("<3d", float(po[0]), float(po[1]), float(po[2])))
+    if flags & CGS1_FLAG_CROP_RADIUS:
+        stream.write(struct.pack("<d", float(meta["crop_radius_kpc"])))
 
 
 def _describe_error(exc: Exception, target: str) -> str:

@@ -458,3 +458,53 @@ def test_discover_hdf5_shards_rejects_gaps_duplicates_and_matches_rust_rules(tmp
     shards_file, _ = br.discover_hdf5_shards(str(s0))
     assert shards_dir == [str(s0), str(s1)]
     assert shards_file == [str(s0), str(s1)]
+
+
+def test_spherical_crop_keeps_crop_radius_separate_and_cgs1_writes_origin_and_crop(tmp_path: Path):
+    import io
+    import struct
+
+    h5py = pytest.importorskip("h5py")
+    bridge = _load_bridge()
+
+    path = tmp_path / "cropped_box.hdf5"
+    rng = np.random.default_rng(7)
+    n = 64
+    coords = rng.uniform(450.0, 550.0, size=(n, 3)).astype(np.float32)
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = 1000.0
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 1.0
+        hdr.attrs["Omega0"] = 0.3
+        hdr.attrs["OmegaLambda"] = 0.7
+        hdr.attrs["UnitLength_in_cm"] = 3.085677581491367e21
+        hdr.attrs["UnitMass_in_g"] = 1.0e10 * bridge.MSUN_G
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=coords)
+        pt0.create_dataset("Velocities", data=np.zeros((n, 3), dtype=np.float32))
+        pt0.create_dataset("Density", data=np.full(n, 1e-6, dtype=np.float32))
+        pt0.create_dataset("InternalEnergy", data=np.full(n, 200.0, dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(n, 1e-5, dtype=np.float32))
+
+    meta, arrays, stars, _stats = bridge.load_parttype0_multifile(
+        str(path), center_kpc=(500.0, 500.0, 500.0), radius_kpc=60.0
+    )
+    assert not meta.get("periodic")
+    assert meta["crop_radius_kpc"] == pytest.approx(60.0)
+    assert meta["box_size_kpc"] == pytest.approx(1000.0)
+
+    buf = io.BytesIO()
+    meta_with_origin = dict(meta)
+    meta_with_origin["periodic_origin_kpc"] = (-500.0, -500.0, -500.0)
+    bridge.write_cgs1(buf, meta_with_origin, arrays, stars)
+    raw = buf.getvalue()
+    flags = struct.unpack_from("<I", raw, 4 + 4 + 8 + 6 * 8 + 4)[0]
+    assert flags & bridge.CGS1_FLAG_CROP_RADIUS
+    assert flags & bridge.CGS1_FLAG_PERIODIC_ORIGIN
+    # Last 32 bytes are 3*f64 periodic_origin_kpc + 1*f64 crop_radius_kpc
+    ox, oy, oz, cr = struct.unpack("<4d", raw[-32:])
+    assert (ox, oy, oz) == pytest.approx((-500.0, -500.0, -500.0))
+    assert cr == pytest.approx(60.0)

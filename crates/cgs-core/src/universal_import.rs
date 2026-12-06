@@ -5438,32 +5438,85 @@ pub fn convert_to_gas_snapshot(
         }
     }
 
-    // Center coordinates around centroid if bounding box is strictly positive (e.g., [0, L] boxes)
+    // Center coordinates around box center (exact L/2 for genuine periodic [0, L)^3 boxes)
+    // or unweighted centroid for non-periodic strictly-positive cutouts.
     let span = [
         (bmax[0] - bmin[0]).max(1e-3),
         (bmax[1] - bmin[1]).max(1e-3),
         (bmax[2] - bmin[2]).max(1e-3),
     ];
     let max_span = span[0].max(span[1]).max(span[2]);
-    let box_size_kpc = raw
+    let inferred_len_scale = raw.inferred_units.length_to_kpc(1.0);
+    let hint_scale = if !raw.units_locked
+        && inferred_len_scale.is_finite()
+        && inferred_len_scale > 0.0
+        && hoisted.length_scale.is_finite()
+        && hoisted.length_scale > 0.0
+    {
+        hoisted.length_scale / inferred_len_scale
+    } else {
+        1.0
+    };
+    let explicit_box_size_kpc = raw
         .box_size_kpc_hint
-        .filter(|b| b.is_finite() && *b > 0.0)
-        .unwrap_or_else(|| (max_span * 1.05).max(1.0));
+        .map(|b| b * hint_scale)
+        .filter(|b| b.is_finite() && *b > 0.0);
+    let box_size_kpc = explicit_box_size_kpc.unwrap_or_else(|| (max_span * 1.05).max(1.0));
     let rvir_kpc = raw
         .rvir_kpc_hint
+        .map(|r| r * hint_scale)
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(box_size_kpc * 0.40);
 
-    let periodic_box = raw.periodic_hint && box_size_kpc.is_finite() && box_size_kpc > 0.0;
+    let native_ref = raw.native_snapshot.as_ref();
+    let is_identity_axis = |v: [f64; 3], target: [f64; 3]| -> bool {
+        (v[0] - target[0]).abs() < 1e-6
+            && (v[1] - target[1]).abs() < 1e-6
+            && (v[2] - target[2]).abs() < 1e-6
+    };
+    let is_unrotated = native_ref.is_none_or(|nat| {
+        nat.meta.file_to_local_basis.is_none()
+            && is_identity_axis(nat.meta.xhat, [1.0, 0.0, 0.0])
+            && is_identity_axis(nat.meta.yhat, [0.0, 1.0, 0.0])
+            && is_identity_axis(nat.meta.lhat, [0.0, 0.0, 1.0])
+    });
+
+    // Only mark `periodic = true` for a genuinely full, uncropped, unrotated periodic box
+    // whose particles fill `[0, L)^3` or `[-L/2, L/2)^3` along all three axes (#1460).
+    let (periodic_box, periodic_origin_kpc, periodic_canonical_zero_origin) =
+        if let Some(l_box) = explicit_box_size_kpc.filter(|_| raw.periodic_hint && is_unrotated) {
+            let tol = 0.05 * l_box;
+            let fills_all_axes = (0..3).all(|a| span[a] >= 0.5 * l_box);
+            let in_zero_origin = (0..3).all(|a| bmin[a] >= -tol && bmax[a] <= l_box + tol);
+            let in_centered_origin =
+                (0..3).all(|a| bmin[a] >= -0.5 * l_box - tol && bmax[a] <= 0.5 * l_box + tol);
+            if fills_all_axes && in_zero_origin {
+                (true, Some([-0.5 * l_box; 3]), true)
+            } else if fills_all_axes && in_centered_origin {
+                (true, Some([-0.5 * l_box; 3]), false)
+            } else {
+                (false, None, false)
+            }
+        } else {
+            (false, None, false)
+        };
+
+    let wrap_for_recenter = periodic_box || (raw.periodic_hint && explicit_box_size_kpc.is_some());
     let wrap_periodic = |delta: f64| -> f64 {
-        if periodic_box {
-            delta - box_size_kpc * (delta / box_size_kpc).round()
+        if wrap_for_recenter {
+            let half = 0.5 * box_size_kpc;
+            (delta + half).rem_euclid(box_size_kpc) - half
         } else {
             delta
         }
     };
 
-    let center_shift = if bmin[0] >= 0.0
+    let center_shift = if periodic_box && periodic_canonical_zero_origin {
+        // Exact L/2 shift maps [0, L)^3 onto [-L/2, L/2)^3 with zero centroid offset.
+        [0.5 * box_size_kpc; 3]
+    } else if periodic_box {
+        [0.0, 0.0, 0.0]
+    } else if bmin[0] >= 0.0
         && bmin[1] >= 0.0
         && bmin[2] >= 0.0
         && bmax[0].max(bmax[1]).max(bmax[2]) > max_span * 0.6
@@ -5581,7 +5634,6 @@ pub fn convert_to_gas_snapshot(
         sp
     });
 
-    let native_ref = raw.native_snapshot.as_ref();
     if col_xe.is_none() {
         if let Some(native) = native_ref {
             if native.ne_cm3.len() == native.len() {
@@ -5643,6 +5695,8 @@ pub fn convert_to_gas_snapshot(
     let snapshot = GasSnapshot {
         meta: SnapshotMeta {
             periodic: periodic_box,
+            periodic_origin_kpc,
+            crop_radius_kpc: native_ref.and_then(|nat| nat.meta.crop_radius_kpc),
             name: dataset_name.clone(),
             format: native_ref.map_or_else(|| raw.detection.format.sim_format(), |nat| nat.meta.format),
             num_cells: n,
@@ -8667,7 +8721,9 @@ x,y,z,n_H,T_K,Z
                 convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
                     .unwrap();
             assert_eq!(snap.len(), 2);
-            assert!(snap.meta.periodic);
+            // 2 particles spanning a tiny fraction of BoxSize are not a full periodic box (#1460).
+            assert!(!snap.meta.periodic);
+            assert!(snap.meta.periodic_origin_kpc.is_none());
             assert!(snap.meta.cosmology.is_some());
             assert_eq!(snap.ne_cm3.len(), 2);
             assert_eq!(snap.sfr_msun_yr.len(), 2);
@@ -8721,7 +8777,10 @@ x,y,z,n_H,T_K,Z
             ..Default::default()
         };
         let (snap, _) = convert_to_gas_snapshot(&raw, &mapping, &raw.inferred_units, None).unwrap();
-        assert!(snap.meta.periodic, "periodic box must preserve meta.periodic");
+        // A 1x6x6 kpc clump inside a 100 kpc box is not a full periodic box, so meta.periodic
+        // must stay false while minimum-image recentering still centers Y/Z around 0 (#1460).
+        assert!(!snap.meta.periodic, "sparse clump must not claim full periodic box");
+        assert!(snap.meta.periodic_origin_kpc.is_none());
         // Centroid-centered even though X is tiny ([1, 2])
         assert!(
             snap.y_kpc.iter().all(|&y| y.abs() < 10.0),
@@ -9757,7 +9816,9 @@ x,y,z,Density,Temperature,dx
                 .unwrap();
         assert_eq!(snap.meta.format, SimFormat::Swift);
         assert_eq!(diag.format_id, "swift_hdf5");
-        assert!(snap.meta.periodic);
+        // 2 particles spanning 0.1 Mpc in a 25 Mpc box are not a full periodic box (#1460).
+        assert!(!snap.meta.periodic);
+        assert!(snap.meta.periodic_origin_kpc.is_none());
         assert_rel_close(snap.meta.box_size_kpc, 12_500.0, 1e-6, "SWIFT periodic box_size_kpc");
         // U_M = 1e10 Msun, U_t = 1 Gyr => 1 code unit = 10 Msun/yr; negative -> 0.0
         assert_rel_close(snap.sfr_msun_yr[0] as f64, 10.0, 1e-5, "SWIFT SFR U_M/U_t");
@@ -10177,5 +10238,167 @@ x,y,z,rho,P,dx
         assert!(err_lorenzo
             .to_string()
             .contains("Binary HDF5 files must be inspected via local file path"));
+    }
+
+    #[test]
+    fn test_universal_import_full_periodic_box_oblique_multi_wrap_nh_conservation() {
+        // Uniform 4^3 periodic box in comoving Gadget/Arepo ckpc/h at z = 1.0 (a = 0.5, h = 0.7):
+        // BoxSize = 280 ckpc/h => proper L = 280 * 0.5 / 0.7 = 200.0 kpc.
+        let n_side = 4usize;
+        let box_ckpc_h = 280.0_f64;
+        let a = 0.5_f64;
+        let h = 0.7_f64;
+        let expected_box_kpc = box_ckpc_h * a / h; // 200.0 proper kpc
+        let step = box_ckpc_h / n_side as f64;
+        let n_cells = n_side * n_side * n_side;
+
+        let mut coords = Vec::with_capacity(n_cells);
+        for ix in 0..n_side {
+            for iy in 0..n_side {
+                for iz in 0..n_side {
+                    // Add a slight non-uniform offset inside the cell while still filling [0, L)^3
+                    // so the unweighted centroid differs from L/2 if someone shifted by centroid.
+                    let jitter = if ix == 0 && iy == 0 && iz == 0 { 0.15 * step } else { 0.0 };
+                    coords.push(vec![
+                        (ix as f64 + 0.5) * step + jitter,
+                        (iy as f64 + 0.5) * step,
+                        (iz as f64 + 0.5) * step,
+                    ]);
+                }
+            }
+        }
+        // Choose code density so physical n_H is uniform ~ 1e-3 cm^-3 across every cell.
+        let target_nh = 1.0e-3_f64;
+        let units_ref = UnitConversionSpec {
+            comoving_a_scaling: true,
+            scale_factor_a: a,
+            hubble_h: h,
+            ..UnitConversionSpec::from_preset(UnitPreset::Gadget4)
+        };
+        let rho_code = target_nh / units_ref.density_to_nh_cm3(1.0);
+
+        let payload = serde_json::json!({
+            "name": "uniform_periodic_gadget",
+            "Header": {
+                "BoxSize": box_ckpc_h,
+                "Redshift": 1.0,
+                "Time": a,
+                "HubbleParam": h,
+                "Omega0": 0.3089,
+                "OmegaLambda": 0.6911,
+                "ComovingIntegrationOn": 1
+            },
+            "PartType0": {
+                "Coordinates": coords,
+                "Velocities": vec![vec![0.0, 0.0, 0.0]; n_cells],
+                "Density": vec![rho_code; n_cells],
+                "Temperature": vec![1.0e5; n_cells],
+                "SmoothingLength": vec![step * 0.75; n_cells]
+            }
+        })
+        .to_string();
+
+        let raw = parse_gadget_swift_json(&payload, "uniform_periodic.json").unwrap();
+        assert!(raw.periodic_hint);
+        assert_rel_close(raw.box_size_kpc_hint.unwrap(), expected_box_kpc, 1e-9, "proper box hint");
+
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+
+        assert!(snap.meta.periodic, "full periodic box must set meta.periodic = true");
+        assert_rel_close(snap.meta.box_size_kpc, expected_box_kpc, 1e-6, "proper box_size_kpc");
+        let origin = snap
+            .meta
+            .periodic_origin_kpc
+            .expect("centered full periodic box must record exact periodic_origin_kpc");
+        for &o in &origin {
+            assert_rel_close(o, -0.5 * expected_box_kpc, 1e-6, "periodic origin");
+        }
+
+        let index = crate::raycast::SpatialIndex::build(&snap);
+        let verified = crate::raycast::verified_periodic_box(&snap, &index);
+        assert!(verified.is_some(), "full periodic box must pass verified_periodic_box");
+
+        // Oblique multi-wrap compound ray: 750 kpc across a 200 kpc proper box (> 3 wraps).
+        let dir = {
+            let d = [0.61_f64, -0.47, 0.64];
+            let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            [d[0] / norm, d[1] / norm, d[2] / norm]
+        };
+        let total_len_kpc = 750.0_f64;
+        let res = crate::raycast::cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [-95.0, 80.0, 10.0],
+            dir,
+            total_len_kpc,
+            1.0,
+            false,
+        );
+        assert!(res.periodic, "compound ray must wrap across verified periodic box");
+        assert!(res.n_wraps >= 4, "expected >= 4 wrap segments, got {}", res.n_wraps);
+        assert_rel_close(res.covered_length_kpc, total_len_kpc, 1e-6, "covered length");
+
+        let expected_nh_col = (snap.nh_cm3[0] as f64) * total_len_kpc * KPC_CM;
+        assert_rel_close(
+            res.ray.total_nh_cm2,
+            expected_nh_col,
+            1e-5,
+            "oblique multi-wrap N_H = n_H * L_total",
+        );
+
+        // Negative test 1: a cutout occupying only [0, 0.15*BoxSize]^3 must NOT set periodic = true.
+        let cutout_coords: Vec<Vec<f64>> = coords
+            .iter()
+            .map(|c| c.iter().map(|v| v * 0.15).collect())
+            .collect();
+        let cutout_payload = serde_json::json!({
+            "name": "cutout_gadget",
+            "Header": {
+                "BoxSize": box_ckpc_h,
+                "Redshift": 1.0,
+                "Time": a,
+                "HubbleParam": h,
+                "Omega0": 0.3089,
+                "OmegaLambda": 0.6911,
+                "ComovingIntegrationOn": 1
+            },
+            "PartType0": {
+                "Coordinates": cutout_coords,
+                "Velocities": vec![vec![0.0, 0.0, 0.0]; n_cells],
+                "Density": vec![rho_code; n_cells],
+                "Temperature": vec![1.0e5; n_cells],
+                "SmoothingLength": vec![step * 0.1; n_cells]
+            }
+        })
+        .to_string();
+        let raw_cut = parse_gadget_swift_json(&cutout_payload, "cutout.json").unwrap();
+        let rep_cut = inspect_parsed_dataset(&raw_cut, None, None).unwrap();
+        let (snap_cut, _) = convert_to_gas_snapshot(
+            &raw_cut,
+            &rep_cut.suggested_mapping,
+            &rep_cut.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert!(!snap_cut.meta.periodic, "cutout must not set meta.periodic");
+        assert!(snap_cut.meta.periodic_origin_kpc.is_none());
+        let idx_cut = crate::raycast::SpatialIndex::build(&snap_cut);
+        assert!(crate::raycast::verified_periodic_box(&snap_cut, &idx_cut).is_none());
+
+        // Negative test 2: overriding hubble_h rescales box_size_kpc consistently with positions.
+        let mut custom_units = rep.suggested_units.clone();
+        custom_units.hubble_h = 1.0; // scale by 0.7x -> L = 140 kpc
+        let (snap_h1, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &custom_units, None).unwrap();
+        assert!(snap_h1.meta.periodic);
+        assert_rel_close(snap_h1.meta.box_size_kpc, 140.0, 1e-6, "rescaled box_size_kpc");
+        let idx_h1 = crate::raycast::SpatialIndex::build(&snap_h1);
+        assert_eq!(
+            crate::raycast::verified_periodic_box(&snap_h1, &idx_h1),
+            Some(([-70.0, -70.0, -70.0], 140.0))
+        );
     }
 }

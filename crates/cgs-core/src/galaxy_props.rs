@@ -735,8 +735,8 @@ pub fn compute_galaxy_kinematics(
     } else {
         200.0
     };
-    let safe_box = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-        snap.meta.box_size_kpc
+    let safe_box = if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+        snap.meta.view_extent_kpc()
     } else {
         2.0 * safe_rvir
     };
@@ -1539,6 +1539,8 @@ mod tests {
         GasSnapshot {
             meta: SnapshotMeta {
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "synthetic-test".into(),
                 format: SimFormat::Synthetic,
                 num_cells: 0,

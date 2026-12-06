@@ -1081,8 +1081,8 @@ fn plan_survey_rays(
 
     let r_scale = if snapshot.meta.rvir_kpc.is_finite() && snapshot.meta.rvir_kpc > 0.0 {
         snapshot.meta.rvir_kpc
-    } else if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
-        0.5 * snapshot.meta.box_size_kpc
+    } else if snapshot.meta.view_extent_kpc().is_finite() && snapshot.meta.view_extent_kpc() > 0.0 {
+        0.5 * snapshot.meta.view_extent_kpc()
     } else {
         r_extent.max(10.0)
     };
@@ -1115,8 +1115,8 @@ fn plan_survey_rays(
     // Span the full halo depth along the edge-on line of sight `yhat` without wasting steps
     // far outside the loaded cell extent. For verified periodic boxes, cap at one box length
     // (`half_len <= 0.5 * L_box`) so sightlines wrap seamlessly without double-counting the halo.
-    let box_half = if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
-        0.5 * snapshot.meta.box_size_kpc
+    let box_half = if snapshot.meta.view_extent_kpc().is_finite() && snapshot.meta.view_extent_kpc() > 0.0 {
+        0.5 * snapshot.meta.view_extent_kpc()
     } else {
         r_extent
     };
@@ -2850,6 +2850,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 cosmology: None,
                 vsys_kms: None,
                 file_to_local_basis: None,
@@ -3007,6 +3009,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 periodic: true,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 cosmology: None,
                 vsys_kms: None,
                 file_to_local_basis: None,
