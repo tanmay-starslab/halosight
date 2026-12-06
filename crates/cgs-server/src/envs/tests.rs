@@ -211,6 +211,8 @@ fn every_self_test_import_maps_to_its_own_group() {
     assert_eq!(group_for_toolkit("pcigale"), Some("cigale"));
     assert_eq!(group_for_toolkit("galfit"), Some("sed"));
     assert_eq!(group_for_toolkit("statmorph"), Some("sed"));
+    assert_eq!(group_for_toolkit("swift"), Some("cgm"));
+    assert_eq!(group_for_toolkit("swiftsimio"), Some("cgm"));
     for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
         assert_eq!(group_for_toolkit(none), None, "{none}");
     }
@@ -241,6 +243,8 @@ fn a_toolkit_runs_in_its_group_env_only_once_installed() {
         Some("cgm"),
     );
     assert_eq!(m.toolkit_python("VoigtFit", fallback), managed);
+    assert_eq!(m.toolkit_python("swift", fallback), managed);
+    assert_eq!(m.toolkit_python("swiftsimio", fallback), managed);
     assert_eq!(
         m.toolkit_python("galpy", fallback),
         ("fallback-python".into(), None)
