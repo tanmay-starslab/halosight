@@ -1724,6 +1724,7 @@ function ensureRenderStudioStyles(): void {
 /** Studio controls for each view3d_rules key (portals/shared/js/view3d_rules.js). */
 export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
   fov: ['[data-rs-control="cam-fov"]'],
+  colorblindSafe: ['[data-rs-cmap]'],
   starDependents: [
     '[data-rs-control="stars-size"]',
     '[data-rs-control="stars-crisp"]',
