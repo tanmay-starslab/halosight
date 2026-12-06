@@ -1523,7 +1523,7 @@ export class EmceeDynestyToolkitModal {
     const plotData =
       upstreamData && upstreamData.length > 0
         ? upstreamData
-        : this.uploadedPoints.length >= 2
+        : Array.isArray(this.uploadedPoints) && this.uploadedPoints.length >= 2
           ? this.uploadedPoints
           : resp.data;
     const plotPred = upstreamPred && upstreamPred.length > 0 ? upstreamPred : resp.predictive;
