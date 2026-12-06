@@ -179,6 +179,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("eazy-sextractor", "sed"),
     ("photutils", "sed"),
     ("statmorph", "sed"),
+    ("galfit", "sed"),
     ("sep", "sed"),
     ("galpy", "dyn"),
     ("gala", "dyn"),

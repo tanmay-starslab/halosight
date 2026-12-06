@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only pyneb and rbcodes can hand the computation to the upstream package.
+  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -37,7 +37,7 @@ installed and are not verified.
 | enzo-grackle | not installed | native Rust | none | - |
 | galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
 | galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
-| galfit | not installed | native Rust | none | - |
+| galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |

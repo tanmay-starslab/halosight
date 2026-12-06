@@ -86,7 +86,7 @@ describe('UI minute-bug audit regressions', () => {
     );
 
     const square24 = [
-      '.rail-suite-scroll-btn',
+      '.rail-fav-btn',
       '.tng-filter-chip-rm',
       '.se-ref-clear',
       '.settings-search-clear',

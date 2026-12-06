@@ -1,7 +1,6 @@
 /* ===== Wave 51B: XRISM Resolve Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab ===== */
 .xrism-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .xrism-card {

@@ -1,21 +1,14 @@
 /* Lazy-loaded Project Bundle Modal styles (extracted from ProjectBundleModal.ts) */
 
 .pb-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: var(--z-modal, 200);
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
+}
+.modal-backdrop.pb-backdrop {
   background: rgba(6, 8, 14, 0.72);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
-.pb-backdrop.open {
-  display: flex;
-}
-[data-theme='light'] .pb-backdrop {
+[data-theme='light'] .modal-backdrop.pb-backdrop {
   background: var(--modal-scrim);
 }
 .pb-card {
