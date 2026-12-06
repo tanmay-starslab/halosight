@@ -46,7 +46,9 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
+    "cloudy",
     "cloudy",
     "pyneb",
     "radex",
@@ -640,7 +642,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 category: "Astrophysics".to_string(),
                 kind: if matches!(
                     *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "thor"
+                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas" | "thor"
                 ) {
                     "binary".to_string()
                 } else {
@@ -662,23 +664,29 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: if *id == "thor" {
-                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
-                        .to_string()
-                } else {
-                    format!("pip install {pip_package}")
+                install_cmd: match *id {
+                    "thor" => {
+                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                            .to_string()
+                    }
+                    "rascas" => "No pip package: build RASCAS from source".to_string(),
+                    _ => format!("pip install {pip_package}"),
                 },
-                upgrade_cmd: if *id == "thor" {
-                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
-                        .to_string()
-                } else {
-                    format!("pip install --upgrade {pip_package}")
+                upgrade_cmd: match *id {
+                    "thor" => {
+                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                            .to_string()
+                    }
+                    "rascas" => "No pip package: build RASCAS from source".to_string(),
+                    _ => format!("pip install --upgrade {pip_package}"),
                 },
-                mamba_cmd: if *id == "thor" {
-                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
-                        .to_string()
-                } else {
-                    format!("mamba install -c conda-forge {pip_package}")
+                mamba_cmd: match *id {
+                    "thor" => {
+                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                            .to_string()
+                    }
+                    "rascas" => "No pip package: build RASCAS from source".to_string(),
+                    _ => format!("mamba install -c conda-forge {pip_package}"),
                 },
                 env_group: None,
             }
