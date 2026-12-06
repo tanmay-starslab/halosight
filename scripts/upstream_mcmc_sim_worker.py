@@ -94,7 +94,9 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
     if toolkit == "emcee-dynesty":
         avail = any(p["installed"] and p["name"] in ("emcee", "dynesty") for p in pkgs)
     elif toolkit == "galfit":
-        avail = any(p["installed"] and p["name"] in ("statmorph", "photutils", "galfit") for p in pkgs)
+        has_statmorph = any(p["installed"] and p["name"] == "statmorph" for p in pkgs)
+        has_astropy = any(p["installed"] and p["name"] == "astropy" for p in pkgs)
+        avail = has_statmorph and has_astropy
     elif toolkit == "eazy-sextractor":
         avail = any(p["installed"] and p["name"] in ("eazy", "sep") for p in pkgs)
     elif toolkit == "swift":
@@ -858,6 +860,170 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
     }
 
 
+def _load_2d_ascii_grid(path: Path) -> Any | None:
+    """Attempt to parse a rectangular 2D numeric grid from CSV/TSV/TXT/DAT/ECSV."""
+    import numpy as np  # type: ignore
+
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return None
+
+    def _parse_row(line: str) -> list[float] | None:
+        if "\t" in line:
+            parts = [p.strip() for p in line.split("\t") if p.strip()]
+        elif "," in line:
+            parts = [p.strip() for p in line.split(",") if p.strip()]
+        else:
+            parts = line.split()
+        if len(parts) < 8:
+            return None
+        vals: list[float] = []
+        for p in parts:
+            v = _safe_float(p)
+            if v is None:
+                return None
+            vals.append(v)
+        return vals
+
+    start_idx = 0
+    first_row = _parse_row(lines[0])
+    if first_row is None and len(lines) > 1:
+        # Allow a single non-numeric header row
+        start_idx = 1
+        first_row = _parse_row(lines[1])
+    if first_row is None:
+        return None
+    width = len(first_row)
+    rows = [first_row]
+    for ln in lines[start_idx + 1 :]:
+        r = _parse_row(ln)
+        if r is None or len(r) != width:
+            return None
+        rows.append(r)
+        if len(rows) * width > MAX_FITS_PIXELS:
+            return None
+    if len(rows) < 8:
+        return None
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _synthesize_galfit_preset_image(params: dict[str, Any]) -> tuple[Any, str]:
+    """Synthesize a 64x64 2D cutout matching the requested GALFIT preset for upstream statmorph."""
+    import numpy as np  # type: ignore
+
+    preset = str(params.get("preset") or "exp_disk_n1").strip() or "exp_disk_n1"
+    include_exp_disk = bool(params.get("include_exp_disk", preset == "bulge_disk_spiral"))
+    psf_fwhm_px = _safe_float(params.get("psf_fwhm_px"))
+    if psf_fwhm_px is None:
+        psf_fwhm_px = 2.2
+    psf_fwhm_px = max(0.0, min(10.0, psf_fwhm_px))
+    snr_val = _safe_float(params.get("snr"))
+    snr = 80.0 if snr_val is None else max(0.0, min(500.0, snr_val))
+
+    # Preset parameters aligned with crates/cgs-core/src/galfit_toolkit.rs
+    presets_cfg: dict[str, tuple[float, float, float, float, float]] = {
+        # (n, r_e, q, pa_deg, peak_amp)
+        "exp_disk_n1": (1.0, 8.5, 0.72, 32.0, 120.0),
+        "devaucouleurs_n4": (4.0, 6.5, 0.82, -18.0, 220.0),
+        "bulge_disk_spiral": (3.2, 4.2, 0.85, 25.0, 180.0),
+        "compact_red_nugget": (3.8, 2.8, 0.78, 12.0, 260.0),
+        "merger_asymmetric": (1.6, 6.2, 0.65, -40.0, 140.0),
+    }
+    n_idx, r_e, q, pa_deg, amp = presets_cfg.get(preset, presets_cfg["exp_disk_n1"])
+
+    ny, nx = 64, 64
+    yy, xx = np.mgrid[0:ny, 0:nx].astype(np.float64)
+    cx, cy = (nx - 1) * 0.5, (ny - 1) * 0.5
+    pa_rad = math.radians(pa_deg)
+    sin_p, cos_p = math.sin(pa_rad), math.cos(pa_rad)
+    dx = xx - cx
+    dy = yy - cy
+    x_rot = dx * sin_p + dy * cos_p
+    y_rot = -dx * cos_p + dy * sin_p
+    r_ell = np.sqrt(x_rot**2 + (y_rot / max(q, 0.1)) ** 2)
+    bn = max(0.1, 2.0 * n_idx - 1.0 / 3.0 + 4.0 / (405.0 * n_idx))
+    img = amp * np.exp(-bn * (np.power(np.maximum(r_ell, 0.25) / r_e, 1.0 / n_idx) - 1.0))
+
+    if include_exp_disk:
+        r_s = 10.5
+        r_d = np.sqrt(x_rot**2 + (y_rot / 0.58) ** 2)
+        img = img + (amp * 0.45) * np.exp(-r_d / r_s)
+
+    if preset == "merger_asymmetric":
+        dx2 = xx - (cx + 9.5)
+        dy2 = yy - (cy - 7.0)
+        r2 = np.sqrt(dx2**2 + dy2**2)
+        img = img + (amp * 0.72) * np.exp(-r2 / 4.2)
+
+    if psf_fwhm_px > 0.0:
+        try:
+            from astropy.convolution import Gaussian2DKernel, convolve  # type: ignore
+
+            sigma_psf = psf_fwhm_px / 2.354820045
+            kernel = Gaussian2DKernel(x_stddev=sigma_psf)
+            img = convolve(img, kernel, boundary="extend")
+        except Exception:
+            pass
+
+    if snr > 0.0:
+        peak = float(np.max(img))
+        noise_sigma = max(1e-6, peak / snr)
+        rng = np.random.default_rng(42)
+        img = img + rng.normal(0.0, noise_sigma, size=img.shape)
+
+    return np.asarray(img, dtype=np.float64), preset
+
+
+def _build_connected_segmap(img_sub: Any, sigma: float) -> Any:
+    """Build a connected-component segmentation map selecting only the brightest central galaxy."""
+    import numpy as np  # type: ignore
+
+    ny, nx = img_sub.shape
+    threshold = 1.5 * sigma
+    labels = None
+
+    try:
+        from photutils.segmentation import detect_sources  # type: ignore
+
+        seg = detect_sources(img_sub, threshold=threshold, npixels=5)
+        if seg is not None and seg.nlabels > 0:
+            labels = np.asarray(seg.data, dtype=np.int32)
+    except Exception:
+        labels = None
+
+    if labels is None:
+        try:
+            from scipy import ndimage  # type: ignore
+
+            labeled, nfeat = ndimage.label(img_sub > threshold)
+            if nfeat > 0:
+                labels = np.asarray(labeled, dtype=np.int32)
+        except Exception:
+            labels = None
+
+    if labels is not None:
+        unique_labels = [int(lbl) for lbl in np.unique(labels) if int(lbl) > 0]
+        if unique_labels:
+            # Prefer label containing the image center if non-zero, otherwise brightest integrated flux
+            center_lbl = int(labels[ny // 2, nx // 2])
+            if center_lbl > 0 and int(np.sum(labels == center_lbl)) >= 9:
+                best_lbl = center_lbl
+            else:
+                best_lbl = max(
+                    unique_labels,
+                    key=lambda lbl: float(np.sum(np.maximum(img_sub[labels == lbl], 0.0))),
+                )
+            segmap = (labels == best_lbl).astype(np.int32)
+            if int(np.sum(segmap)) >= 9:
+                return segmap
+
+    # Fallback: central circular aperture mask
+    yy, xx = np.ogrid[:ny, :nx]
+    r2 = (yy - ny / 2.0) ** 2 + (xx - nx / 2.0) ** 2
+    return (r2 <= max(9.0, (min(ny, nx) * 0.25) ** 2)).astype(np.int32)
+
+
 def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("galfit")
     has_statmorph = any(p["name"] == "statmorph" and p["installed"] for p in probe["packages"])
@@ -873,66 +1039,156 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
             ],
             "result": None,
         }
-    if file_path is None or not filename:
-        return {
-            "engine_mode": "analytical_preview",
-            "upstream_available": True,
-            "env_group": "sed",
-            "packages": probe["packages"],
-            "warnings": ["Upload a 2D FITS image to run upstream statmorph morphology."],
-            "result": None,
-        }
 
     import numpy as np  # type: ignore
     from astropy.io import fits  # type: ignore
     import statmorph  # type: ignore
 
-    with fits.open(file_path, memmap=False) as hdul:
-        img = None
-        for hdu in hdul:
-            if getattr(hdu, "data", None) is not None and hasattr(hdu.data, "ndim") and hdu.data.ndim == 2:
-                img = np.asarray(hdu.data, dtype=float)
-                break
-    if img is None or img.size == 0 or img.size > MAX_FITS_PIXELS:
-        return {
-            "engine_mode": "analytical_preview",
-            "upstream_available": True,
-            "env_group": "sed",
-            "packages": probe["packages"],
-            "warnings": ["No valid 2D FITS image (<= 2M pixels) found in uploaded file."],
-            "result": None,
-        }
+    warnings: list[str] = []
+    source_kind = "upload"
+    preset_used = str(params.get("preset") or "exp_disk_n1").strip() or "exp_disk_n1"
+    img = None
+
+    if file_path is None or not filename:
+        source_kind = "preset"
+        img, preset_used = _synthesize_galfit_preset_image(params)
+        display_name = f"preset:{preset_used}"
+    else:
+        display_name = filename
+        ext = Path(filename).suffix.lower()
+        if ext in (".fits", ".fit"):
+            try:
+                with fits.open(file_path, memmap=False) as hdul:
+                    for hdu in hdul:
+                        if (
+                            getattr(hdu, "data", None) is not None
+                            and hasattr(hdu.data, "ndim")
+                            and hdu.data.ndim == 2
+                        ):
+                            img = np.asarray(hdu.data, dtype=float)
+                            break
+            except Exception as exc:
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": [f"Could not read 2D FITS image from '{filename}': {exc}"],
+                    "result": None,
+                }
+            if img is None or img.size == 0 or img.size > MAX_FITS_PIXELS:
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": ["No valid 2D FITS image (<= 2M pixels) found in uploaded file."],
+                    "result": None,
+                }
+        elif ext in (".csv", ".tsv", ".txt", ".dat", ".ecsv"):
+            img = _load_2d_ascii_grid(file_path)
+            if img is None:
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": [
+                        f"Uploaded file '{filename}' is not a rectangular 2D numeric image grid (>= 8x8); upload a 2D FITS image or 2D grid CSV/TXT for upstream statmorph."
+                    ],
+                    "result": None,
+                }
+        else:
+            return {
+                "engine_mode": "analytical_preview",
+                "upstream_available": True,
+                "env_group": "sed",
+                "packages": probe["packages"],
+                "warnings": [
+                    f"Unsupported image format '{ext}' for upstream statmorph; upload a 2D FITS image or 2D numeric grid CSV/TXT."
+                ],
+                "result": None,
+            }
 
     img = np.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
     bg = float(np.median(img))
     img_sub = img - bg
     sigma = float(np.std(img_sub)) or 1.0
-    segmap = (img_sub > 1.5 * sigma).astype(np.int32)
-    if int(np.sum(segmap)) < 9:
-        ny, nx = img.shape
-        yy, xx = np.ogrid[:ny, :nx]
-        r2 = (yy - ny / 2.0) ** 2 + (xx - nx / 2.0) ** 2
-        segmap = (r2 <= max(9.0, (min(ny, nx) * 0.25) ** 2)).astype(np.int32)
+    segmap = _build_connected_segmap(img_sub, sigma)
 
-    gain = max(1.0, float(params.get("snr", 80.0)))
-    morphs = statmorph.source_morphology(img_sub, segmap, gain=gain)
+    # Explicit detector gain (never conflate target S/N with detector gain; safe when gain/snr is None)
+    gain_raw = _safe_float(params.get("gain"))
+    gain = max(1.0, gain_raw) if gain_raw is not None else 100.0
+
+    # Optional Gaussian PSF kernel when psf_fwhm_px > 0
+    psf_fwhm_raw = _safe_float(params.get("psf_fwhm_px"))
+    psf_fwhm_px = max(0.0, min(10.0, psf_fwhm_raw)) if psf_fwhm_raw is not None else 0.0
+    psf_kernel = None
+    if psf_fwhm_px > 0.0:
+        try:
+            from astropy.convolution import Gaussian2DKernel  # type: ignore
+
+            psf_kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
+            psf_kernel.normalize()
+        except Exception:
+            psf_kernel = None
+
+    kwargs: dict[str, Any] = {"gain": gain}
+    if psf_kernel is not None:
+        kwargs["psf"] = psf_kernel
+
+    morphs = statmorph.source_morphology(img_sub, segmap, **kwargs)
     m = morphs[0]
+    gini = _safe_float(getattr(m, "gini", None))
+    m20 = _safe_float(getattr(m, "m20", None))
+    conc = _safe_float(getattr(m, "concentration", None))
+    asym = _safe_float(getattr(m, "asymmetry", None))
+    smooth = _safe_float(getattr(m, "smoothness", None))
+    s_g_m20 = (gini + 0.14 * m20 - 0.33) if (gini is not None and m20 is not None) else None
+    is_merger = bool(
+        (s_g_m20 is not None and s_g_m20 > 0.0) or (asym is not None and asym > 0.35)
+    )
+    if is_merger:
+        morph_class = "Merger / Disturbed"
+    elif (conc is not None and conc >= 3.5) or (
+        gini is not None and m20 is not None and m20 <= -1.67 and gini >= 0.14 * m20 + 0.80
+    ):
+        morph_class = "Early-Type (E/S0)"
+    else:
+        morph_class = "Late-Type (Disk / Spiral)"
+
+    sersic_theta = _safe_float(getattr(m, "sersic_theta", None))
+    sersic_pa_deg = math.degrees(sersic_theta) if sersic_theta is not None else None
+    sersic_ellip = _safe_float(getattr(m, "sersic_ellip", None))
+    sersic_q = (1.0 - sersic_ellip) if sersic_ellip is not None else None
+
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
         "env_group": "sed",
         "packages": probe["packages"],
-        "warnings": [],
+        "warnings": warnings,
         "result": {
-            "filename": filename,
+            "filename": display_name,
+            "source": source_kind,
+            "preset": preset_used if source_kind == "preset" else None,
             "shape": [int(img.shape[0]), int(img.shape[1])],
-            "gini": _safe_float(getattr(m, "gini", None)),
-            "m20": _safe_float(getattr(m, "m20", None)),
-            "concentration": _safe_float(getattr(m, "concentration", None)),
-            "asymmetry": _safe_float(getattr(m, "asymmetry", None)),
-            "smoothness": _safe_float(getattr(m, "smoothness", None)),
+            "gini": gini,
+            "m20": m20,
+            "concentration": conc,
+            "asymmetry": asym,
+            "smoothness": smooth,
             "sersic_n": _safe_float(getattr(m, "sersic_n", None)),
             "sersic_rhalf": _safe_float(getattr(m, "sersic_rhalf", None)),
+            "sersic_q": sersic_q,
+            "sersic_pa_deg": sersic_pa_deg,
+            "rpetro_circ": _safe_float(getattr(m, "rpetro_circ", None)),
+            "rhalf_circ": _safe_float(getattr(m, "rhalf_circ", None)),
+            "s_g_m20": s_g_m20,
+            "is_merger": is_merger,
+            "morph_class": morph_class,
+            "gain": gain,
+            "psf_fwhm_px": psf_fwhm_px,
             "flag": int(getattr(m, "flag", 0)),
         },
     }

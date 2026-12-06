@@ -101,12 +101,16 @@ describe('controlRules: Settings rule table', () => {
 
   it('ionization options name the table each one loads (registry strings from ionization.rs)', () => {
     const byValue = Object.fromEntries(IONIZATION_TABLE_OPTIONS.map((o) => [o.value, o.tip]));
-    assert.match(byValue.hm12, /CLOUDY c17\.03 FG11/);
+    const labelByValue = Object.fromEntries(IONIZATION_TABLE_OPTIONS.map((o) => [o.value, o.label]));
+    assert.equal(labelByValue.fg11, 'FG11');
+    assert.equal(labelByValue.fg20, 'FG20');
+    assert.equal(labelByValue.cie, 'CIE');
+    assert.match(byValue.fg11, /CLOUDY c17\.03 FG11/);
     assert.match(byValue.fg20, /CLOUDY c23\.01 FG20/);
     assert.match(byValue.cie, /CLOUDY toolkit only/);
     // the SpectraPane mapping these tips describe
     const spectra = readUi('components/SpectraPane.ts');
-    assert.match(spectra, /'fg20'\s*\?\s*'c23-fg20'[\s\S]{0,80}'hm12'\s*\?\s*'c17-fg11'\s*:\s*null/);
+    assert.match(spectra, /'fg20'\s*\?\s*'c23-fg20'[\s\S]{0,80}'fg11'\s*\?\s*'c17-fg11'\s*:\s*null/);
   });
 
   it('a layout preset is active only while its density and split still hold', () => {

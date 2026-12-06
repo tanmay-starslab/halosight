@@ -253,23 +253,46 @@ pub async fn xrism_export_handler(
     State(state): State<AppState>,
     Json(req): Json<XrismExportApiRequest>,
 ) -> Response {
-    let fmt_key = req
+    let fmt_raw = req
         .format
         .as_deref()
         .unwrap_or("csv")
         .trim()
         .to_ascii_lowercase();
-    let is_latex = matches!(fmt_key.as_str(), "latex" | "apj_latex" | "tex");
-    let format_label = if is_latex { "latex" } else { "csv" };
+    let (is_latex, format_label, ext) = match fmt_raw.as_str() {
+        "" | "csv" => (false, "csv", "csv"),
+        "latex" | "apj_latex" | "tex" => (true, "latex", "tex"),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Unsupported XRISM export format '{other}'; expected one of: csv, latex, apj_latex, tex")
+                })),
+            )
+                .into_response();
+        }
+    };
 
-    let scope_key = req
+    let scope_raw = req
         .scope
         .as_deref()
         .unwrap_or("combined")
         .trim()
         .to_ascii_lowercase();
-    let include_spec = scope_key != "sz_hydrostatic" && scope_key != "sz";
-    let include_sz = scope_key != "spectrum";
+    let (canonical_scope, include_spec, include_sz) = match scope_raw.as_str() {
+        "" | "combined" => ("combined", true, true),
+        "spectrum" => ("spectrum", true, false),
+        "sz_hydrostatic" | "sz" => ("sz_hydrostatic", false, true),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Unsupported XRISM export scope '{other}'; expected one of: combined, spectrum, sz_hydrostatic, sz")
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let spec_req = match req.spectrum.unwrap_or_default().try_into_core() {
         Ok(r) => r,
@@ -321,11 +344,10 @@ pub async fn xrism_export_handler(
         } else {
             format_xrism_sz_csv(spec_res.as_ref(), sz_res.as_ref())
         };
-        let ext = if is_latex { "tex" } else { "csv" };
-        let filename = format!("cgs_xrism_sz_{scope_key}.{ext}");
+        let filename = format!("cgs_xrism_sz_{canonical_scope}.{ext}");
         XrismExportApiResponse {
             format: format_label.to_string(),
-            scope: scope_key,
+            scope: canonical_scope.to_string(),
             filename,
             content,
         }
@@ -470,5 +492,221 @@ mod tests {
         let json_tex: serde_json::Value = serde_json::from_slice(&body_tex).unwrap();
         assert_json_all_finite(&json_tex, "xrism-export-latex");
         assert!(json_tex["content"].as_str().unwrap().contains("\\begin{deluxetable*}"));
+    }
+
+    #[tokio::test]
+    async fn test_xrism_routes_reject_invalid_preset_format_and_scope_with_400() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r20-xrism-400-test"),
+        );
+        let app = build_router(state);
+
+        // Invalid preset on /api/xrism/spectrum
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/spectrum")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"unknown_cluster"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid preset on /api/xrism/sz-hydrostatic
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/sz-hydrostatic")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"unknown_cluster"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid export format
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"format":"pdf","scope":"combined"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid export scope including path traversal payloads
+        for bad_scope in ["../bad", "../../etc/passwd", "unknown_scope"] {
+            let payload = serde_json::json!({ "format": "csv", "scope": bad_scope }).to_string();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/xrism/export")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "Expected 400 Bad Request for scope '{bad_scope}'"
+            );
+        }
+
+        // Canonical scope alias "sz" returns canonical filename "cgs_xrism_sz_sz_hydrostatic.csv"
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"format":"csv","scope":"sz","sz_hydrostatic":{"preset":"perseus","map_size":32}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["scope"], "sz_hydrostatic");
+        assert_eq!(json["filename"], "cgs_xrism_sz_sz_hydrostatic.csv");
+    }
+
+    #[tokio::test]
+    async fn test_xrism_active_snapshot_routes_derive_params_from_loaded_snapshot() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r20-xrism-active-snap"),
+        );
+        // Load a synthetic hot-cluster snapshot into AppState
+        let mut snap = cgs_core::snapshot::GasSnapshot::load_preset("demo-icm", Some(16)).unwrap();
+        snap.meta.name = "SyntheticClusterTest".to_string();
+        snap.meta.num_cells = 200;
+        snap.meta.box_size_kpc = 2000.0;
+        snap.meta.rvir_kpc = 1200.0;
+        snap.meta.redshift = 0.04;
+        snap.meta.periodic = false;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap.x_kpc.clear();
+        snap.y_kpc.clear();
+        snap.z_kpc.clear();
+        snap.vx_kms.clear();
+        snap.vy_kms.clear();
+        snap.vz_kms.clear();
+        snap.nh_cm3.clear();
+        snap.temp_k.clear();
+        snap.metallicity_zsun.clear();
+        snap.hsml_kpc.clear();
+        snap.mass_msun.clear();
+        snap.x_hi.clear();
+        snap.ne_cm3.clear();
+        snap.bx_ug.clear();
+        snap.by_ug.clear();
+        snap.bz_ug.clear();
+        snap.sfr_msun_yr.clear();
+        snap.dust_msun.clear();
+        snap.stars = None;
+        snap.black_holes = None;
+        snap.element_abundances = None;
+        let target_kt_kev = 9.2_f64;
+        let target_t_k = (target_kt_kev / cgs_core::xrism_sz::XRISM_KB_KEV_K) as f32;
+        for i in 0..200 {
+            let fi = i as f64;
+            let r = 30.0 + (fi / 200.0) * 700.0;
+            let theta = (fi * 2.399963) % (2.0 * std::f64::consts::PI);
+            let phi = ((fi * 0.618034) % 1.0) * 2.0 - 1.0;
+            let s = (1.0 - phi * phi).max(0.0).sqrt();
+            snap.x_kpc.push((r * s * theta.cos()) as f32);
+            snap.y_kpc.push((r * s * theta.sin()) as f32);
+            snap.z_kpc.push((r * phi) as f32);
+            snap.vx_kms.push(0.0);
+            snap.vy_kms.push(0.0);
+            snap.vz_kms.push(if i % 2 == 0 { 280.0 } else { -120.0 });
+            let nh = (0.015 * (1.0 + (r / 120.0).powi(2)).powf(-1.0)) as f32;
+            snap.nh_cm3.push(nh);
+            snap.temp_k.push(target_t_k);
+            snap.metallicity_zsun.push(0.85);
+            snap.hsml_kpc.push(40.0);
+            snap.mass_msun.push(1.0e9);
+            snap.x_hi.push(0.0);
+        }
+        let index = cgs_core::SpatialIndex::build(&snap);
+        {
+            let mut guard = state.loaded.write().unwrap();
+            *guard = Some(std::sync::Arc::new(crate::LoadedSnapshot {
+                snapshot: snap,
+                index,
+                source: "synthetic".to_string(),
+                version: 1,
+            }));
+        }
+
+        let app = build_router(state);
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/spectrum")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"active_snapshot","exposure_ks":100.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let body_spec = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let json_spec: serde_json::Value = serde_json::from_slice(&body_spec).unwrap();
+        assert!(
+            (json_spec["kt_kev"].as_f64().unwrap() - target_kt_kev).abs() < 0.2,
+            "Expected snapshot-derived kT ~ {target_kt_kev} keV, got {}",
+            json_spec["kt_kev"]
+        );
+        assert!(
+            (json_spec["z_fe_solar"].as_f64().unwrap() - 0.85).abs() < 0.05,
+            "Expected snapshot-derived Z_Fe ~ 0.85, got {}",
+            json_spec["z_fe_solar"]
+        );
+
+        let resp_sz = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xrism/sz-hydrostatic")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"preset":"active_snapshot","map_size":40,"n_radial_bins":20}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sz.status(), StatusCode::OK);
+        let body_sz = resp_sz.into_body().collect().await.unwrap().to_bytes();
+        let json_sz: serde_json::Value = serde_json::from_slice(&body_sz).unwrap();
+        assert_json_all_finite(&json_sz, "xrism-active-snap-sz");
+        assert!(json_sz["y500_mpc2"].as_f64().unwrap() > 0.0);
+        assert_eq!(
+            json_sz["source_note"].as_str().unwrap(),
+            "Projected directly from active 3D GasSnapshot"
+        );
     }
 }

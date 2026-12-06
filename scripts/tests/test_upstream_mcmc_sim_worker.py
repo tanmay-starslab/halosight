@@ -338,6 +338,120 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
                 expected_log_norm = -0.5 * 4.0 * math.log(2.0 * math.pi)
                 self.assertAlmostEqual(recorded["dynesty_ll_mid"], expected_log_norm, places=6)
 
+    def test_galfit_probe_and_run_with_mocked_statmorph_fits_csv_preset_and_null_snr(self) -> None:
+        import importlib.util
+        import types
+        from unittest import mock
+
+        sys.path.insert(0, str(WORKER.parent))
+        import upstream_mcmc_sim_worker as w
+
+        # 1. probe_toolkit("galfit") must NOT report upstream_available=True when only galfit binary exists
+        with (
+            mock.patch.object(
+                w,
+                "_probe_package",
+                side_effect=lambda imp, dist: {"name": imp, "installed": False, "version": None},
+            ),
+            mock.patch.object(w.shutil, "which", return_value="/usr/local/bin/galfit"),
+        ):
+            pr = w.probe_toolkit("galfit")
+            self.assertFalse(pr["upstream_available"])
+            self.assertTrue(any(p["name"] == "galfit" and p["installed"] for p in pr["packages"]))
+
+        # 2. Full run_galfit execution paths (2D FITS, 2D CSV grid, non-2D CSV fallback, preset, snr=None)
+        if importlib.util.find_spec("numpy") is None or importlib.util.find_spec("astropy") is None:
+            self.skipTest("numpy/astropy not installed in test Python")
+
+        import numpy as np
+        from astropy.io import fits
+
+        recorded_calls: list[dict] = []
+
+        class _FakeMorph:
+            gini = 0.56
+            m20 = -2.1
+            concentration = 3.4
+            asymmetry = 0.04
+            smoothness = 0.02
+            sersic_n = 1.15
+            sersic_rhalf = 7.8
+            sersic_ellip = 0.25
+            sersic_theta = 0.5
+            rpetro_circ = 12.0
+            rhalf_circ = 6.5
+            flag = 0
+
+        fake_statmorph = types.ModuleType("statmorph")
+
+        def _fake_source_morphology(img_sub, segmap, **kwargs):
+            recorded_calls.append(
+                {
+                    "shape": img_sub.shape,
+                    "seg_unique": sorted(int(v) for v in np.unique(segmap)),
+                    "gain": kwargs.get("gain"),
+                    "has_psf": "psf" in kwargs and kwargs["psf"] is not None,
+                }
+            )
+            return [_FakeMorph()]
+
+        fake_statmorph.source_morphology = _fake_source_morphology  # type: ignore[attr-defined]
+
+        def _probe_ok(imp: str, dist: str) -> dict:
+            return {
+                "name": imp,
+                "installed": imp in ("statmorph", "astropy", "photutils"),
+                "version": "1.0.0" if imp in ("statmorph", "astropy", "photutils") else None,
+            }
+
+        with (
+            mock.patch.dict(sys.modules, {"statmorph": fake_statmorph}),
+            mock.patch.object(w, "_probe_package", side_effect=_probe_ok),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            td_path = Path(td)
+
+            # 2a. 2D FITS with two disconnected islands + snr=None + psf_fwhm_px=2.4
+            ny, nx = 48, 48
+            yy, xx = np.mgrid[0:ny, 0:nx]
+            img = 200.0 * np.exp(-((xx - 24) ** 2 + (yy - 24) ** 2) / 18.0)
+            img += 120.0 * np.exp(-((xx - 5) ** 2 + (yy - 5) ** 2) / 3.0)  # disconnected island
+            fits_p = td_path / "galaxy.fits"
+            fits.PrimaryHDU(img.astype(np.float32)).writeto(fits_p, overwrite=True)
+
+            res_fits = w.run_galfit(
+                fits_p,
+                "galaxy.fits",
+                {"snr": None, "psf_fwhm_px": 2.4},
+            )
+            self.assertEqual(res_fits["engine_mode"], "upstream")
+            self.assertTrue(res_fits["upstream_available"])
+            self.assertEqual(res_fits["result"]["morph_class"], "Early-Type (E/S0)")
+            self.assertEqual(res_fits["result"]["gain"], 100.0)  # explicit gain default, not snr
+            self.assertTrue(recorded_calls[-1]["has_psf"])
+            self.assertEqual(recorded_calls[-1]["seg_unique"], [0, 1])
+
+            # 2b. Non-2D CSV catalog upload must NOT crash or flip upstream_available to False
+            cat_p = td_path / "catalog.csv"
+            cat_p.write_text("id,ra,dec\n1,10.5,-2.1\n2,10.6,-2.0\n", encoding="utf-8")
+            res_cat = w.run_galfit(cat_p, "catalog.csv", {"snr": 80.0})
+            self.assertEqual(res_cat["engine_mode"], "analytical_preview")
+            self.assertTrue(res_cat["upstream_available"])
+            self.assertIsNone(res_cat["result"])
+            self.assertTrue(len(res_cat["warnings"]) >= 1)
+
+            # 2c. Built-in preset run (file_path=None) synthesizes preset and runs upstream statmorph
+            res_preset = w.run_galfit(
+                None,
+                None,
+                {"preset": "devaucouleurs_n4", "psf_fwhm_px": 2.0, "snr": 80.0, "gain": 250.0},
+            )
+            self.assertEqual(res_preset["engine_mode"], "upstream")
+            self.assertTrue(res_preset["upstream_available"])
+            self.assertEqual(res_preset["result"]["source"], "preset")
+            self.assertEqual(res_preset["result"]["preset"], "devaucouleurs_n4")
+            self.assertEqual(recorded_calls[-1]["gain"], 250.0)
+
 
 if __name__ == "__main__":
     unittest.main()
