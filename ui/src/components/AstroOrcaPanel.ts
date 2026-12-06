@@ -48,6 +48,8 @@ export type ApprovalDecision = 'pending' | 'approved' | 'rejected';
 
 export type ExecutionTarget = 'local' | 'slurm';
 
+export type ExecutionMode = 'simulated' | 'live';
+
 export interface SlurmJobSpec {
   partition: string;
   cpus: number;
@@ -68,6 +70,7 @@ export interface SlurmJobSpec {
 export interface NodeSlurmStatusResponse {
   dag_id: string;
   node_id: string;
+  dag_status?: WorkerState;
   node_status: NodeStatus;
   execution_target: ExecutionTarget;
   slurm_available: boolean;
@@ -151,8 +154,6 @@ export interface ExecutionLogEntry {
   message: string;
 }
 
-export type ExecutionMode = 'simulated' | 'live';
-
 export interface WorkflowDag {
   id: string;
   name: string;
@@ -187,6 +188,7 @@ export interface DagTemplate {
   name: string;
   domain: string;
   description: string;
+  execution_mode?: ExecutionMode;
   default_execution_mode?: ExecutionMode;
   live_compatible?: boolean;
   nodes: DagTemplateNodeSpec[];
@@ -317,6 +319,101 @@ export function formatNodeStatusLabel(status: NodeStatus): string {
 export function countPendingApprovals(dag: WorkflowDag | null): number {
   if (!dag) return 0;
   return dag.nodes.filter((n) => n.status === 'pending_approval').length;
+}
+
+const LIVE_EXECUTABLE_LOCAL_TOOLS: ReadonlySet<string> = new Set([
+  'raycast',
+  'voigt_fit',
+  'voigtfit',
+  'tng_spectra',
+  'field_map',
+  'survey',
+  'export',
+  'tng_spectra_catalog',
+  'obs_crossmatch',
+  'survey_catalog',
+  'export_citations',
+  'list_artifacts',
+  'save_artifact',
+  'maps_render',
+  'maps_fits',
+  'export_fits_2d',
+  'export_fits_cube',
+  'spectrum_export',
+  'envs_status',
+  'envs_action',
+  'labs_list',
+  'labs_run',
+  'labs_job_status',
+  'labs_job_cancel',
+]);
+
+export function isDagLiveCompatible(
+  dagOrTpl:
+    | {
+        live_compatible?: boolean;
+        nodes: ReadonlyArray<Pick<DagTemplateNodeSpec, 'tool' | 'execution_target' | 'slurm_spec'>>;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!dagOrTpl) return false;
+  if (dagOrTpl.live_compatible === true) return true;
+  if (dagOrTpl.live_compatible === false) return false;
+  if (dagOrTpl.nodes.length === 0) return false;
+  return dagOrTpl.nodes.every(
+    (node) =>
+      isSlurmTargetedNode(node) ||
+      LIVE_EXECUTABLE_LOCAL_TOOLS.has(node.tool.trim().toLowerCase()),
+  );
+}
+
+export function getDagExecutionMode(
+  dag: Pick<WorkflowDag, 'execution_mode'> | null | undefined,
+): ExecutionMode {
+  return dag?.execution_mode === 'live' ? 'live' : 'simulated';
+}
+
+export function isSimulatedNodeArtifact(
+  dag: Pick<WorkflowDag, 'execution_mode'>,
+  node: Pick<DagNode, 'output_artifact'>,
+): boolean {
+  const art = node.output_artifact;
+  if (!art) return false;
+  if (art.payload?.simulated === false) return false;
+  if (art.kind === 'slurm_sbatch_preview' || art.kind === 'slurm_job_result') return false;
+  if (art.payload?.execution_mode === 'live') return false;
+  if (art.payload?.execution_mode === 'simulated' || art.payload?.simulated === true) return true;
+  return getDagExecutionMode(dag) === 'simulated';
+}
+
+export function parseSlurmWalltimeHours(walltime?: string | null): number | null {
+  if (typeof walltime !== 'string') return null;
+  const trimmed = walltime.trim();
+  if (!trimmed) return null;
+  let days = 0;
+  let timePart = trimmed;
+  const dashIdx = trimmed.indexOf('-');
+  if (dashIdx !== -1) {
+    const d = Number(trimmed.slice(0, dashIdx));
+    if (!Number.isFinite(d) || d < 0) return null;
+    days = d;
+    timePart = trimmed.slice(dashIdx + 1);
+  }
+  const segs = timePart.split(':').map((s) => Number(s));
+  if (segs.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  let hours = 0;
+  if (segs.length === 3) {
+    hours = segs[0] + segs[1] / 60 + segs[2] / 3600;
+  } else if (segs.length === 2) {
+    hours = segs[0] / 60 + segs[1] / 3600;
+  } else if (segs.length === 1) {
+    hours = segs[0] / 60;
+  } else {
+    return null;
+  }
+  const total = days * 24 + hours;
+  return Number.isFinite(total) && total > 0 ? total : null;
 }
 
 export function isSlurmTargetedNode(
@@ -563,34 +660,6 @@ export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string):
   return ordered;
 }
 
-function parseSlurmWalltimeHours(walltime: string | null | undefined): number | null {
-  if (!walltime) return null;
-  const trimmed = walltime.trim();
-  if (!trimmed) return null;
-  let days = 0;
-  let hms = trimmed;
-  const dashIdx = trimmed.indexOf('-');
-  if (dashIdx >= 0) {
-    const d = Number(trimmed.slice(0, dashIdx));
-    if (!Number.isFinite(d) || d < 0) return null;
-    days = d;
-    hms = trimmed.slice(dashIdx + 1);
-  }
-  const parts = hms.split(':').map((p) => Number(p));
-  if (parts.some((p) => !Number.isFinite(p) || p < 0)) return null;
-  let hours = days * 24;
-  if (parts.length === 3) {
-    hours += parts[0] + parts[1] / 60 + parts[2] / 3600;
-  } else if (parts.length === 2) {
-    hours += parts[0] / 60 + parts[1] / 3600;
-  } else if (parts.length === 1) {
-    hours += parts[0] / 60;
-  } else {
-    return null;
-  }
-  return hours > 0 ? hours : null;
-}
-
 /**
  * Estimate HPC resource footprint (CPU-hours, Slurm partition, disk footprint)
  * for approving a Human-in-the-Loop gate and unlocking its downstream subgraph.
@@ -616,25 +685,32 @@ export function estimateGateResourceImpact(
     const nodeDisk = readPositiveNumber(n.params, ['disk_footprint_gb', 'disk_gb']);
     const nodePart = readNonEmptyString(n.params, ['slurm_partition', 'partition']);
 
-    const slurmSpec = n.execution_target === 'slurm' ? n.slurm_spec : null;
-    let slurmCpu: number | null = null;
-    if (slurmSpec && slurmSpec.cpus > 0) {
-      const wallHours = parseSlurmWalltimeHours(slurmSpec.walltime);
-      if (wallHours !== null) {
-        const slurmNodes = slurmSpec.nodes && slurmSpec.nodes > 0 ? slurmSpec.nodes : 1;
-        slurmCpu = slurmNodes * slurmSpec.cpus * wallHours;
+    let slurmCpuHours: number | null = null;
+    let slurmDiskGb: number | null = null;
+    let slurmPart: string | null = null;
+    if (isSlurmTargetedNode(n) && n.slurm_spec) {
+      const walltimeHours = parseSlurmWalltimeHours(n.slurm_spec.walltime);
+      const slurmNodes =
+        n.slurm_spec.nodes && n.slurm_spec.nodes > 0 ? n.slurm_spec.nodes : 1;
+      if (walltimeHours !== null && n.slurm_spec.cpus > 0) {
+        slurmCpuHours = slurmNodes * n.slurm_spec.cpus * walltimeHours;
+      } else if (n.slurm_spec.cpus > 0) {
+        slurmCpuHours = slurmNodes * n.slurm_spec.cpus;
+      }
+      if (n.slurm_spec.mem_gb > 0) {
+        slurmDiskGb = Math.max(profile.diskGb, Number((n.slurm_spec.mem_gb * 0.25).toFixed(2)));
+      }
+      if (n.slurm_spec.partition && n.slurm_spec.partition.trim()) {
+        slurmPart = n.slurm_spec.partition.trim();
       }
     }
-    const slurmPart =
-      slurmSpec && typeof slurmSpec.partition === 'string' && slurmSpec.partition.trim().length > 0
-        ? slurmSpec.partition.trim()
-        : null;
 
-    totalCpu += nodeCpu ?? slurmCpu ?? profile.cpuHours;
-    totalDisk += nodeDisk ?? profile.diskGb;
+    totalCpu += nodeCpu ?? slurmCpuHours ?? profile.cpuHours;
+    totalDisk += nodeDisk ?? slurmDiskGb ?? profile.diskGb;
 
-    if (nodePart) {
-      bestPartition = nodePart;
+    const resolvedPart = nodePart ?? slurmPart;
+    if (resolvedPart) {
+      bestPartition = resolvedPart;
       bestRank = 99;
     } else if (slurmPart && bestRank < 90) {
       bestPartition = slurmPart;
@@ -879,6 +955,8 @@ export class AstroOrcaPanel {
   private pendingFocusNodeId: string | null = null;
   private renderedNodeEls = new Map<string, HTMLElement>();
   private busy = false;
+  private runningDagId: string | null = null;
+  private cancelling = false;
   private errorMessage = '';
   private loadedOnce = false;
   private activeAbort: AbortController | null = null;
@@ -888,6 +966,7 @@ export class AstroOrcaPanel {
   private loadingSlurmStatus = false;
   private gateNotes = new Map<string, string>();
   private slurmStatusAbort: AbortController | null = null;
+  private slurmPollTimer: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
 
   constructor(options: AstroOrcaPanelOptions = {}) {
@@ -970,6 +1049,7 @@ export class AstroOrcaPanel {
     this.slurmStatusAbort = ctrl;
     this.loadingSlurmStatus = true;
     this.render();
+    let shouldRefreshDag = false;
     try {
       const data = await this.fetchJson<NodeSlurmStatusResponse>(
         `/api/orchestrator/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/slurm-status`,
@@ -978,6 +1058,29 @@ export class AstroOrcaPanel {
       );
       if (ctrl.signal.aborted || this.destroyed) return null;
       this.nodeSlurmStatus.set(`${dagId}:${nodeId}`, data);
+
+      const localDag = this.dags.find((d) => d.id === dagId) ?? null;
+      const localNode = localDag?.nodes.find((n) => n.id === nodeId) ?? null;
+      if (localNode) {
+        if (data.slurm_status) {
+          localNode.slurm_status = data.slurm_status;
+        }
+        if (data.slurm_job_id !== undefined) {
+          localNode.slurm_job_id = data.slurm_job_id;
+        }
+        const isTerminal =
+          data.node_status === 'completed' ||
+          data.node_status === 'failed' ||
+          data.node_status === 'cancelled' ||
+          data.node_status === 'rejected';
+        if (
+          localNode.status !== data.node_status ||
+          (data.dag_status && localDag && localDag.status !== data.dag_status) ||
+          (isTerminal && localNode.status === 'running')
+        ) {
+          shouldRefreshDag = true;
+        }
+      }
       return data;
     } catch (err) {
       if (ctrl.signal.aborted || this.destroyed) return null;
@@ -987,8 +1090,38 @@ export class AstroOrcaPanel {
       if (!ctrl.signal.aborted && !this.destroyed) {
         this.loadingSlurmStatus = false;
         this.render();
+        if (shouldRefreshDag) {
+          void this.refresh();
+        }
       }
     }
+  }
+
+  private clearSlurmPollTimer(): void {
+    if (this.slurmPollTimer !== null) {
+      clearTimeout(this.slurmPollTimer);
+      this.slurmPollTimer = null;
+    }
+  }
+
+  private syncSlurmPolling(): void {
+    this.clearSlurmPollTimer();
+    if (this.destroyed || this.loadingSlurmStatus) return;
+    if (this.containerEl === null && !this.isFloated()) return;
+    const active = this.getActiveDag();
+    if (!active) return;
+    const runningSlurmNode = active.nodes.find(
+      (n) => isSlurmTargetedNode(n) && n.status === 'running',
+    );
+    if (!runningSlurmNode) return;
+    const dagId = active.id;
+    const nodeId = runningSlurmNode.id;
+    this.slurmPollTimer = setTimeout(() => {
+      this.slurmPollTimer = null;
+      if (!this.destroyed && (this.containerEl !== null || this.isFloated())) {
+        void this.refreshNodeSlurmStatus(dagId, nodeId);
+      }
+    }, 4000);
   }
 
   isFloated(): boolean {
@@ -1011,7 +1144,19 @@ export class AstroOrcaPanel {
     }
   }
 
+  detachContainer(): void {
+    this.containerEl = null;
+    if (!this.isFloated()) {
+      this.clearSlurmPollTimer();
+    }
+  }
+
   unmount(): void {
+    if (this.isFloated()) {
+      this.containerEl = null;
+      return;
+    }
+    this.clearSlurmPollTimer();
     this.requestSeq += 1;
     this.activeAbort?.abort();
     this.activeAbort = null;
@@ -1019,6 +1164,8 @@ export class AstroOrcaPanel {
     this.slurmStatusAbort?.abort();
     this.slurmStatusAbort = null;
     this.busy = false;
+    this.runningDagId = null;
+    this.cancelling = false;
     this.loadingSlurmStatus = false;
     this.containerEl = null;
   }
@@ -1033,6 +1180,7 @@ export class AstroOrcaPanel {
 
   destroy(): void {
     this.destroyed = true;
+    this.clearSlurmPollTimer();
     this.requestSeq += 1;
     this.activeAbort?.abort();
     this.activeAbort = null;
@@ -1040,6 +1188,8 @@ export class AstroOrcaPanel {
     this.slurmStatusAbort?.abort();
     this.slurmStatusAbort = null;
     this.busy = false;
+    this.runningDagId = null;
+    this.cancelling = false;
     this.loadingSlurmStatus = false;
     this.dockStudio();
     this.containerEl = null;
@@ -1208,6 +1358,10 @@ export class AstroOrcaPanel {
 
   async instantiateTemplate(templateId: string, executionMode?: ExecutionMode): Promise<void> {
     if (!templateId || this.busy || this.destroyed) return;
+    const tpl = this.templates.find((t) => t.id === templateId);
+    const requestedMode = executionMode ?? this.selectedExecutionMode;
+    const resolvedMode: ExecutionMode =
+      requestedMode === 'live' && isDagLiveCompatible(tpl) ? 'live' : 'simulated';
     this.activeAbort?.abort();
     const ctrl = new AbortController();
     const seq = ++this.requestSeq;
@@ -1217,13 +1371,12 @@ export class AstroOrcaPanel {
     this.errorMessage = '';
     this.render();
     try {
-      const mode = executionMode ?? this.selectedExecutionMode;
       const body = await this.fetchJson<{ dag?: WorkflowDag }>(
         '/api/orchestrator/dags',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ template_id: templateId, execution_mode: mode }),
+          body: JSON.stringify({ template_id: templateId, execution_mode: resolvedMode }),
         },
         ctrl.signal,
       );
@@ -1302,6 +1455,62 @@ export class AstroOrcaPanel {
     }
   }
 
+  async toggleActiveDagExecutionMode(dag: WorkflowDag): Promise<void> {
+    if (this.busy || this.destroyed) return;
+    const currentMode = getDagExecutionMode(dag);
+    const targetMode: ExecutionMode = currentMode === 'live' ? 'simulated' : 'live';
+    if (targetMode === 'live' && !isDagLiveCompatible(dag)) {
+      this.errorMessage =
+        'This DAG includes tools without live local executors and must run in Simulated mode (or target Slurm HPC).';
+      this.render();
+      return;
+    }
+    const basePayload = buildForkSubgraphRequest(dag, dag.nodes[0]?.id ?? '');
+    if (!basePayload) return;
+    basePayload.name = `${dag.name.replace(/\s*\((?:Live|Simulated)\)$/i, '')} (${targetMode === 'live' ? 'Live' : 'Simulated'})`;
+    basePayload.execution_mode = targetMode;
+
+    this.activeAbort?.abort();
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
+    this.busy = true;
+    this.errorMessage = '';
+    this.render();
+    try {
+      const body = await this.fetchJson<{ dag?: WorkflowDag }>(
+        '/api/orchestrator/dags',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(basePayload),
+        },
+        ctrl.signal,
+      );
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
+      if (!body.dag) {
+        this.errorMessage = 'Failed to clone DAG in requested execution mode.';
+      } else {
+        this.upsertDag(body.dag);
+        this.onNotify?.(
+          `DAG Switched to ${targetMode === 'live' ? 'Live' : 'Simulated'}`,
+          body.dag.name,
+        );
+      }
+    } catch (err) {
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
+      this.errorMessage = err instanceof Error ? err.message : 'Unable to switch execution mode.';
+    } finally {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
+    }
+  }
+
   async runActiveDag(): Promise<void> {
     const dag = this.getActiveDag();
     if (!dag || this.busy || this.destroyed) return;
@@ -1310,6 +1519,7 @@ export class AstroOrcaPanel {
     const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
     this.activeKind = 'mutation';
+    this.runningDagId = dag.id;
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1344,6 +1554,7 @@ export class AstroOrcaPanel {
       this.errorMessage = err instanceof Error ? err.message : 'Unable to run workflow DAG.';
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
+        this.runningDagId = null;
         this.busy = false;
         this.activeKind = null;
         this.activeAbort = null;
@@ -1456,12 +1667,14 @@ export class AstroOrcaPanel {
 
   async cancelActiveDag(): Promise<void> {
     const dag = this.getActiveDag();
-    if (!dag || this.busy || this.destroyed) return;
+    if (!dag || this.destroyed || this.cancelling) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
     const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
     this.activeKind = 'mutation';
+    this.runningDagId = null;
+    this.cancelling = true;
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1483,6 +1696,7 @@ export class AstroOrcaPanel {
       this.errorMessage = err instanceof Error ? err.message : 'Unable to cancel workflow DAG.';
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
+        this.cancelling = false;
         this.busy = false;
         this.activeKind = null;
         this.activeAbort = null;
@@ -1522,11 +1736,13 @@ export class AstroOrcaPanel {
       if (this.containerEl) {
         this.renderDockedPlaceholder(this.containerEl);
       }
+      this.syncSlurmPolling();
       return;
     }
 
     if (!this.containerEl) return;
     this.renderStudioInto(this.containerEl, false);
+    this.syncSlurmPolling();
   }
 
   private renderDockedPlaceholder(target: HTMLElement): void {
@@ -1757,6 +1973,12 @@ export class AstroOrcaPanel {
     });
     tplField.append(tplLabel, tplSelect);
 
+    const selectedTpl = this.templates.find((t) => t.id === this.selectedTemplateId);
+    const tplLiveCompatible = isDagLiveCompatible(selectedTpl);
+    if (!tplLiveCompatible && this.selectedExecutionMode === 'live') {
+      this.selectedExecutionMode = 'simulated';
+    }
+
     const modeField = document.createElement('label');
     modeField.className = 'agent-ws-field';
     const modeLabel = document.createElement('span');
@@ -1766,7 +1988,7 @@ export class AstroOrcaPanel {
     modeSelect.setAttribute('data-orca-execution-mode', '');
     modeSelect.setAttribute(
       'data-tooltip',
-      'Choose Simulated (synthetic preview stubs) or Live (real local/Slurm tool execution)',
+      'Choose Simulated preview (deterministic synthetic outputs) or Live execution (real local/Slurm tools)',
     );
     const simOpt = document.createElement('option');
     simOpt.value = 'simulated';
@@ -1774,11 +1996,15 @@ export class AstroOrcaPanel {
     simOpt.selected = this.selectedExecutionMode === 'simulated';
     const liveOpt = document.createElement('option');
     liveOpt.value = 'live';
-    liveOpt.textContent = 'Live (Real Execution)';
-    liveOpt.selected = this.selectedExecutionMode === 'live';
+    liveOpt.textContent = tplLiveCompatible
+      ? 'Live (Real Execution)'
+      : 'Live Execution (Slurm/live tools only)';
+    liveOpt.disabled = !tplLiveCompatible;
+    liveOpt.selected = tplLiveCompatible && this.selectedExecutionMode === 'live';
     modeSelect.append(simOpt, liveOpt);
     modeSelect.addEventListener('change', () => {
-      this.selectedExecutionMode = modeSelect.value === 'live' ? 'live' : 'simulated';
+      this.selectedExecutionMode =
+        modeSelect.value === 'live' && tplLiveCompatible ? 'live' : 'simulated';
       this.render();
     });
     modeField.append(modeLabel, modeSelect);
@@ -1799,11 +2025,10 @@ export class AstroOrcaPanel {
 
     row.append(tplField, modeField, createBtn);
 
-    const selectedTpl = this.templates.find((t) => t.id === this.selectedTemplateId);
     const tplDesc = document.createElement('p');
     tplDesc.className = 'astro-orca-muted';
     tplDesc.textContent = selectedTpl
-      ? `${selectedTpl.domain}: ${selectedTpl.description}`
+      ? `${selectedTpl.domain}: ${selectedTpl.description}${tplLiveCompatible ? '' : ' (Starter template runs in Simulated preview mode.)'}`
       : this.busy
         ? 'Loading astrophysics DAG templates...'
         : 'No starter templates available.';
@@ -1995,18 +2220,38 @@ export class AstroOrcaPanel {
     statusPill.textContent = formatWorkerStateLabel(dag.status);
     left.append(statusPill);
 
-    const dagMode: ExecutionMode = dag.execution_mode === 'live' ? 'live' : 'simulated';
-    const modePill = document.createElement('span');
-    modePill.className = `astro-orca-pill is-mode-${dagMode}`;
-    modePill.setAttribute('data-orca-dag-mode', dagMode);
-    modePill.textContent = dagMode === 'live' ? '[LIVE]' : '[SIMULATED]';
-    modePill.setAttribute(
+    const execMode = getDagExecutionMode(dag);
+    const modeBadge = document.createElement('span');
+    modeBadge.className = `astro-orca-pill is-${execMode}-mode is-mode-${execMode}`;
+    modeBadge.setAttribute('data-orca-execution-mode-badge', execMode);
+    modeBadge.setAttribute('data-orca-dag-mode', execMode);
+    modeBadge.setAttribute(
       'data-tooltip',
-      dagMode === 'live'
-        ? 'Live execution mode: runs real local scientific tools and Slurm HPC jobs'
-        : 'Simulated preview mode: local nodes produce synthetic preview artifacts',
+      execMode === 'live'
+        ? 'Live mode: executes real local CGS scientific tools and validated Slurm HPC jobs'
+        : 'Simulated mode: synthesizes deterministic preview artifacts (not live solver output)',
     );
-    left.append(modePill);
+    modeBadge.textContent = execMode === 'live' ? '[LIVE]' : '[SIMULATED]';
+    left.append(modeBadge);
+
+    if (isDagLiveCompatible(dag)) {
+      const modeToggleBtn = document.createElement('button');
+      modeToggleBtn.type = 'button';
+      modeToggleBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+      modeToggleBtn.textContent = execMode === 'live' ? 'Switch to Simulated' : 'Switch to Live';
+      modeToggleBtn.disabled = this.busy;
+      modeToggleBtn.setAttribute('data-orca-toggle-mode', execMode === 'live' ? 'simulated' : 'live');
+      modeToggleBtn.setAttribute(
+        'data-tooltip',
+        execMode === 'live'
+          ? 'Create a Simulated preview copy of this workflow DAG'
+          : 'Create a Live executable copy of this workflow DAG',
+      );
+      modeToggleBtn.addEventListener('click', () => {
+        void this.toggleActiveDagExecutionMode(dag);
+      });
+      left.append(modeToggleBtn);
+    }
 
     const actions = document.createElement('div');
     actions.className = 'agent-ws-card-actions';
@@ -2048,8 +2293,10 @@ export class AstroOrcaPanel {
     cancelBtn.type = 'button';
     cancelBtn.className = 'agent-ws-btn is-danger';
     cancelBtn.textContent = 'Cancel DAG';
+    const isRunningThisDag = this.runningDagId === dag.id;
     cancelBtn.disabled =
-      this.busy ||
+      this.cancelling ||
+      (!isRunningThisDag && this.busy) ||
       dag.status === 'cancelled' ||
       dag.status === 'completed' ||
       dag.status === 'failed';
@@ -2780,6 +3027,16 @@ export class AstroOrcaPanel {
       drawer.append(outHeading);
 
       if (selected.output_artifact) {
+        const artSimulated = isSimulatedNodeArtifact(dag, selected);
+        const artModeBadge = document.createElement('span');
+        artModeBadge.className = `astro-orca-pill is-${artSimulated ? 'simulated-mode' : 'live-mode'}`;
+        artModeBadge.setAttribute(
+          'data-orca-artifact-mode-badge',
+          artSimulated ? 'simulated' : 'live',
+        );
+        artModeBadge.textContent = artSimulated
+          ? 'Simulated Artifact (synthetic preview)'
+          : 'Live Execution Artifact';
         const summary = document.createElement('p');
         summary.className = 'astro-orca-muted';
         summary.textContent = `${selected.output_artifact.name} (${selected.output_artifact.mime_type}): ${selected.output_artifact.summary}`;
@@ -2787,7 +3044,7 @@ export class AstroOrcaPanel {
         pre.className = 'astro-orca-artifact-pre';
         pre.setAttribute('data-orca-artifact-preview', selected.output_artifact.id);
         pre.textContent = JSON.stringify(selected.output_artifact.payload, null, 2);
-        drawer.append(summary, pre);
+        drawer.append(artModeBadge, summary, pre);
       } else {
         const pendingOut = document.createElement('p');
         pendingOut.className = 'astro-orca-muted';

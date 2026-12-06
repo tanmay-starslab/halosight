@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { Window } from 'happy-dom';
 import { buildPopOutUrl } from '../FloatingWindowManager';
 import {
   clampUiBrightness,
@@ -55,8 +56,13 @@ describe('Wave 113: Desktop /docs Portal Parity & Live 3D/UI Brightness Controls
       'native menu handler must handle menu:docs',
     );
     assert.ok(
-      mainSrc.includes("data.type === 'cgs-close-docs-portal'"),
-      'main.ts must listen for cgs-close-docs-portal to close docs-portal floating window',
+      mainSrc.includes("data.type === 'cgs-close-docs-portal'") &&
+        mainSrc.includes("data.type === 'cgs-open-external-url'"),
+      'main.ts must handle cgs-close-docs-portal and cgs-open-external-url messages',
+    );
+    assert.ok(
+      mainSrc.includes('&desktop=1'),
+      'openDocsPortal popOutUrl must pass desktop=1 in Tauri desktop runtime',
     );
 
     const topHeaderSrc = readRepoFile('ui/src/components/TopHeader.ts');
@@ -85,6 +91,123 @@ describe('Wave 113: Desktop /docs Portal Parity & Live 3D/UI Brightness Controls
       'http://127.0.0.1:54123',
     );
     assert.notEqual(untrustedPopUrl, 'https://evil.example/phish');
+  });
+
+  it('prevents 404 "/" navigation in standalone desktop /docs windows and routes external https links safely', () => {
+    const html = readRepoFile('docs-site/index.html');
+    const js = readRepoFile('docs-site/docs.js');
+
+    // Every external https:// link in docs-site/index.html must carry target="_blank" and rel="noopener noreferrer"
+    const externalLinks = html.match(/<a\b[^>]*href="https:\/\/[^"]*"[^>]*>/g) ?? [];
+    assert.ok(externalLinks.length >= 2, 'expected external https links in docs-site/index.html');
+    for (const tag of externalLinks) {
+      assert.match(tag, /\btarget="_blank"/, `External link missing target="_blank": ${tag}`);
+      assert.match(
+        tag,
+        /\brel="noopener noreferrer"/,
+        `External link missing rel="noopener noreferrer": ${tag}`,
+      );
+    }
+
+    // 1. Standalone desktop /docs window (?desktop=1 or cgs-workbench-available=0):
+    // hides Workbench link and prevents "/" navigation while routing external https clicks
+    const standaloneWin = new Window({ url: 'http://127.0.0.1:54123/docs/?theme=dark&desktop=1' });
+    standaloneWin.document.write(html);
+    let closedCount = 0;
+    let assignedUrl = '';
+    standaloneWin.close = () => {
+      closedCount += 1;
+    };
+    const origLocation = standaloneWin.location;
+    Object.defineProperty(standaloneWin, 'location', {
+      configurable: true,
+      value: {
+        search: origLocation.search,
+        pathname: origLocation.pathname,
+        origin: origLocation.origin,
+        href: origLocation.href,
+        replaceState: () => {},
+        assign: (u: string) => {
+          assignedUrl = u;
+        },
+      },
+    });
+    const runDocs = new Function('window', 'document', 'URLSearchParams', 'navigator', js) as (
+      w: unknown,
+      d: unknown,
+      u: typeof URLSearchParams,
+      n: unknown,
+    ) => void;
+    runDocs(standaloneWin, standaloneWin.document, URLSearchParams, {});
+
+    const backLink = standaloneWin.document.querySelector(
+      '.topbar-actions a[href="/"]',
+    ) as HTMLAnchorElement | null;
+    assert.ok(backLink, 'expected Workbench link in docs-site/index.html');
+    assert.equal(backLink.hidden, true, 'Workbench link must be hidden in standalone desktop /docs');
+    assert.equal(backLink.getAttribute('aria-hidden'), 'true');
+
+    let backDefaultPrevented = false;
+    const backEv = new standaloneWin.MouseEvent('click', { bubbles: true, cancelable: true });
+    Object.defineProperty(backEv, 'preventDefault', {
+      value: () => {
+        backDefaultPrevented = true;
+      },
+    });
+    backLink.dispatchEvent(backEv as unknown as Event);
+    assert.equal(backDefaultPrevented, true, 'Workbench click must never navigate to 404 "/"');
+    assert.equal(closedCount, 1, 'Standalone desktop Workbench click should close popup window');
+
+    const arxivLink = standaloneWin.document.querySelector(
+      'a[href^="https://arxiv.org/"]',
+    ) as HTMLAnchorElement | null;
+    assert.ok(arxivLink, 'expected arXiv external link');
+    arxivLink.dispatchEvent(
+      new standaloneWin.MouseEvent('click', { bubbles: true, cancelable: true }) as unknown as Event,
+    );
+    assert.equal(assignedUrl, arxivLink.href);
+    standaloneWin.close = () => {};
+    void standaloneWin.happyDOM.close();
+
+    // 2. Embedded desktop iframe (window.parent !== window + cgs-workbench-available=0):
+    // Workbench link stays visible and posts cgs-close-docs-portal; external links post cgs-open-external-url
+    const embeddedHtml = html.replace(
+      '<head>',
+      '<head>\n  <meta name="cgs-workbench-available" content="0">',
+    );
+    const embeddedWin = new Window({ url: 'http://127.0.0.1:54123/docs/?theme=dark' });
+    embeddedWin.document.write(embeddedHtml);
+    const postedMessages: unknown[] = [];
+    Object.defineProperty(embeddedWin, 'parent', {
+      configurable: true,
+      value: {
+        postMessage: (msg: unknown) => postedMessages.push(msg),
+      },
+    });
+    runDocs(embeddedWin, embeddedWin.document, URLSearchParams, {});
+
+    const embeddedBack = embeddedWin.document.querySelector(
+      '.topbar-actions a[href="/"]',
+    ) as HTMLAnchorElement | null;
+    assert.ok(embeddedBack);
+    assert.equal(embeddedBack.hidden, false, 'Workbench link stays visible inside embedded iframe');
+    embeddedBack.dispatchEvent(
+      new embeddedWin.MouseEvent('click', { bubbles: true, cancelable: true }) as unknown as Event,
+    );
+    assert.deepEqual(postedMessages[0], { type: 'cgs-close-docs-portal' });
+
+    const embeddedArxiv = embeddedWin.document.querySelector(
+      'a[href^="https://arxiv.org/"]',
+    ) as HTMLAnchorElement | null;
+    assert.ok(embeddedArxiv);
+    embeddedArxiv.dispatchEvent(
+      new embeddedWin.MouseEvent('click', { bubbles: true, cancelable: true }) as unknown as Event,
+    );
+    assert.deepEqual(postedMessages[1], {
+      type: 'cgs-open-external-url',
+      url: embeddedArxiv.href,
+    });
+    void embeddedWin.happyDOM.close();
   });
 
   it('provides persisted viewportExposure + uiBrightness settings, 3D HUD popover, Settings sliders, and [0.3, 4.0] shader clamp', () => {
