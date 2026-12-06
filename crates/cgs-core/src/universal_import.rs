@@ -8376,7 +8376,7 @@ x,y,z,n_H,T_K,hsml
         };
         let full_100 = write_tipsy_binary(
             &hdr_trunc,
-            &vec![gas[0].clone(); 100],
+            &vec![gas[0]; 100],
             &[],
             &[],
             true,
