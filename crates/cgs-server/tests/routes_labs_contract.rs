@@ -645,3 +645,42 @@ async fn dm_fit_profiles_and_compare_dual_volume_contract() {
         "expected 4xx for malformed /api/compare/dual-volume, got {bad_cmp_status}"
     );
 }
+
+#[tokio::test]
+async fn toolkit_upload_inspect_utf8_and_negative_contract() {
+    let (app, _guard) = build_demo_app("toolkit_upload_contract");
+
+    // 1. Valid CSV with multi-byte UTF-8 characters straddling byte 200
+    let long_prefix = "x".repeat(199);
+    let csv_body = format!("lambda_A,flux\n{long_prefix}Åμ—rest,1.23e-16\n");
+    let (status, _, text) = send_raw(
+        &app,
+        Method::POST,
+        "/api/toolkit-upload/inspect?toolkit=cloudy&filename=spectrum.csv",
+        Some("text/csv"),
+        csv_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&text).expect("valid JSON response");
+    assert_json_no_nan_or_inf("/api/toolkit-upload/inspect", &parsed, "$");
+    assert_eq!(parsed["toolkit"], "cloudy");
+    assert_eq!(parsed["format"], "csv");
+    assert!(parsed["upload_ref"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("upload://cloudy/")));
+    assert!(parsed["preview_lines"][1]
+        .as_str()
+        .is_some_and(|s| s.ends_with("...")));
+
+    // 2. Unsupported toolkit -> 400 Bad Request
+    let (bad_status, bad_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/toolkit-upload/inspect?toolkit=invalid_toolkit&filename=test.csv",
+        None,
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert!(bad_body["error"].is_string());
+}

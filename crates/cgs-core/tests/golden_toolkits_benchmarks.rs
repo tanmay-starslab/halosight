@@ -1861,6 +1861,56 @@ fn toolkit_32_enzo_grackle_free_fall_and_metallicity_cooling() {
     let res_metal = run_enzo_grackle_toolkit(&req_metal).expect("grackle metal");
     assert!(res_metal.summary.reference_lambda_total > res_prim.summary.reference_lambda_total);
     assert!(res_metal.summary.reference_t_cool_myr < res_prim.summary.reference_t_cool_myr);
+
+    // Preset 9-species H conservation, LW suppression, Jeans scaling & AMR resolution
+    use cgs_core::enzo_grackle_toolkit::{
+        jeans_mass_and_length, solve_primordial_9species, EnzoGracklePreset,
+    };
+    for preset in [
+        EnzoGracklePreset::Pop3Minihalo,
+        EnzoGracklePreset::DcbhLwHalo,
+        EnzoGracklePreset::FirstGalaxyEnriched,
+        EnzoGracklePreset::CgmMilkyWayAmr,
+        EnzoGracklePreset::ClusterCoolCore,
+    ] {
+        let p_req = preset.default_request();
+        let p_res = run_enzo_grackle_toolkit(&p_req)
+            .unwrap_or_else(|e| panic!("enzo-grackle preset '{}' failed: {e}", preset.id()));
+        assert_finite("reference_mu", p_res.summary.reference_mu);
+        assert_finite("reference_t_cool_myr", p_res.summary.reference_t_cool_myr);
+        assert_finite("collapse_t_min_k", p_res.summary.collapse_t_min_k);
+        assert!(p_res.summary.reference_mu >= 0.55 && p_res.summary.reference_mu <= 2.40);
+        assert!(p_res.summary.finest_dx_physical_pc > 0.0);
+        assert!(p_res.enzo_param.contains("LWbackground_intensity"));
+        assert!(p_res.run_grackle_py.contains("chem.H2_self_shielding = 3"));
+        assert!(p_res.bibtex.contains("Bryan2014ApJS..211...19B"));
+
+        let sp = &p_res.species_at_ref;
+        let h_sum = sp.x_hi + sp.x_hii + sp.x_hm + 2.0 * sp.x_h2 + 2.0 * sp.x_h2p;
+        assert_rel_close("enzo H conservation", h_sum, 1.0, 1e-9);
+        assert_eq!(p_res.amr_levels.len(), p_req.max_amr_level as usize + 1);
+        for pair in p_res.amr_levels.windows(2) {
+            assert_rel_close(
+                "enzo AMR dx factor of 2",
+                pair[0].dx_physical_pc / pair[1].dx_physical_pc,
+                2.0,
+                1e-9,
+            );
+        }
+    }
+
+    let pop3 = run_enzo_grackle_toolkit(&EnzoGracklePreset::Pop3Minihalo.default_request()).unwrap();
+    let dcbh = run_enzo_grackle_toolkit(&EnzoGracklePreset::DcbhLwHalo.default_request()).unwrap();
+    assert!(pop3.summary.collapse_t_min_k < 500.0);
+    assert!(dcbh.summary.collapse_t_min_k > 4000.0);
+
+    let (mj_1, lj_1) = jeans_mass_and_length(1000.0, 1.0e3, 1.22);
+    let (mj_4t, lj_4t) = jeans_mass_and_length(4000.0, 1.0e3, 1.22);
+    assert_rel_close("Jeans length T^(1/2) scaling", lj_4t / lj_1, 2.0, 1e-9);
+    assert_rel_close("Jeans mass T^(3/2) scaling", mj_4t / mj_1, 8.0, 1e-9);
+
+    let sp = solve_primordial_9species(1000.0, 1.0e3, 20.0, 0.0, false, 2);
+    assert!(sp.x_h2 > 1.0e-5);
 }
 
 // ============================================================================

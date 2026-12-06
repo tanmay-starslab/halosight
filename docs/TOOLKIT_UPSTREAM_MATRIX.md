@@ -34,7 +34,7 @@ installed and are not verified.
 | dsps | dsps 0.4.8 | native Rust | sed dsps | builtin_preview |
 | eazy-sextractor | eazy 0.8.7 | native Rust | none | - |
 | emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
-| enzo-grackle | not installed | native Rust | none | - |
+| enzo-grackle | not installed | native Rust | mcmc-sim enzo-grackle | analytical_preview |
 | galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
 | galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
 | galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |

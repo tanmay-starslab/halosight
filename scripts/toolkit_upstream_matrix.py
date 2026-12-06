@@ -108,6 +108,9 @@ ROUTES = {
     "swift": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "swift"], {"params": {"preset": "flamingo_l1_m8"}}, "mcmc-sim swift"),
     ],
+    "enzo-grackle": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "enzo-grackle"], {"params": {"preset": "pop3_minihalo"}}, "mcmc-sim enzo-grackle"),
+    ],
 }
 # Backend probe toolkit ids that differ from the UI id.
 PROBE_ALIAS = {"trident": "trident-yt", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}

@@ -121,6 +121,7 @@ export class LabsHubModal {
   private _unsubFavorites: (() => void) | null = null;
   private _unsubBackends: (() => void) | null = null;
   private _unsubSettings: (() => void) | null = null;
+  private toolkitCategoryMap: Map<string, LabHubScienceCategory> | null = null;
   private openRafId: number | null = null;
   readonly el: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -573,10 +574,12 @@ export class LabsHubModal {
     this.searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === 'ArrowDown') {
         const firstTarget =
+          (!this.toolkitsEl.hidden
+            ? this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]')
+            : null) ??
           (!this.toolkitsOnly
             ? this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card')
-            : null) ??
-          this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]');
+            : null);
         if (firstTarget) {
           e.preventDefault();
           if (e.key === 'Enter') {
@@ -742,9 +745,16 @@ export class LabsHubModal {
 
   private syncStarredFilterBtn(): void {
     const favorites = getLabFavorites();
-    const labCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
-    const tkCount = getToolkitRegistry().filter((t) => favorites.has(favoriteKeyForToolkit(t.id))).length;
-    this.starredCountEl.textContent = String(labCount + tkCount);
+    const starredKeys = new Set<string>();
+    for (const e of LABS_HUB_CATALOG) {
+      const k = favoriteKeyForLab(e.id);
+      if (favorites.has(k)) starredKeys.add(k);
+    }
+    for (const t of getToolkitRegistry()) {
+      const k = favoriteKeyForToolkit(t.id);
+      if (favorites.has(k)) starredKeys.add(k);
+    }
+    this.starredCountEl.textContent = String(starredKeys.size);
     this.starredFilterBtn.setAttribute('aria-pressed', String(this.starredOnly));
   }
 
@@ -755,21 +765,37 @@ export class LabsHubModal {
     this.toolkitsFilterBtn.textContent = `Toolkits (${total})`;
   }
 
-  private renderToolkitsSection(): number {
+  private getToolkitCategoryMap(): Map<string, LabHubScienceCategory> {
+    if (!this.toolkitCategoryMap) {
+      const map = new Map<string, LabHubScienceCategory>();
+      for (const entry of LABS_HUB_CATALOG) {
+        const tk = getToolkitById(entry.id);
+        if (tk && !map.has(tk.id)) {
+          map.set(tk.id, entry.category);
+        }
+      }
+      this.toolkitCategoryMap = map;
+    }
+    return this.toolkitCategoryMap;
+  }
+
+  private renderToolkitsSection(): { count: number; favoriteKeys: string[] } {
     const favorites = getLabFavorites();
     const allToolkits = getToolkitRegistry();
-    const matchedToolkits = filterToolkitSpecs(this.searchQuery, 'all', allToolkits);
+    const catMap = this.getToolkitCategoryMap();
+    const searchMatched = filterToolkitSpecs(this.searchQuery, 'all', allToolkits);
+    const categoryMatched =
+      !this.toolkitsOnly && !this.starredOnly && this.activeCategory !== 'all'
+        ? searchMatched.filter((spec) => catMap.get(spec.id) === this.activeCategory)
+        : searchMatched;
     const visibleToolkits = this.starredOnly
-      ? matchedToolkits.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
-      : sortWithFavoritesFirst(matchedToolkits, (spec) => favoriteKeyForToolkit(spec.id), favorites);
-    const showSection =
-      this.toolkitsOnly ||
-      (this.starredOnly && visibleToolkits.length > 0) ||
-      (this.activeCategory === 'all' && visibleToolkits.length > 0);
+      ? categoryMatched.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
+      : sortWithFavoritesFirst(categoryMatched, (spec) => favoriteKeyForToolkit(spec.id), favorites);
+    const showSection = this.toolkitsOnly || visibleToolkits.length > 0;
     this.toolkitsEl.hidden = !showSection;
     if (!showSection) {
       this.toolkitsGridEl.innerHTML = '';
-      return 0;
+      return { count: 0, favoriteKeys: [] };
     }
 
     const backendsPayload = getCachedBackendsStatus();
@@ -852,12 +878,15 @@ export class LabsHubModal {
         `;
       })
       .join('');
-    return visibleToolkits.length;
+    return {
+      count: visibleToolkits.length,
+      favoriteKeys: visibleToolkits.map((spec) => favoriteKeyForToolkit(spec.id)),
+    };
   }
 
   private renderGrid(): void {
     const favorites = getLabFavorites();
-    const visibleToolkitCount = this.renderToolkitsSection();
+    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } = this.renderToolkitsSection();
     this.syncStarredFilterBtn();
     this.syncToolkitsFilterBtn();
 
@@ -884,8 +913,11 @@ export class LabsHubModal {
     const hasSearch = this.searchQuery.trim().length > 0;
     this.missionsEl.hidden = this.starredOnly || this.activeCategory !== 'all' || hasSearch;
     if (this.starredOnly) {
-      const totalStarred = visible.length + visibleToolkitCount;
-      this.countEl.textContent = `${totalStarred} starred`;
+      const visibleKeys = new Set<string>(visible.map((entry) => favoriteKeyForLab(entry.id)));
+      for (const key of visibleToolkitKeys) {
+        visibleKeys.add(key);
+      }
+      this.countEl.textContent = `${visibleKeys.size} starred`;
     } else if (visible.length === 0 && visibleToolkitCount > 0) {
       this.countEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
     } else if (hasSearch && visibleToolkitCount > 0) {

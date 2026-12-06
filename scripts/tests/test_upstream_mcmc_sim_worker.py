@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import math
@@ -12,11 +13,33 @@ from unittest import mock
 WORKER = Path(__file__).resolve().parents[1] / "upstream_mcmc_sim_worker.py"
 
 
+@contextlib.contextmanager
+def _patch_sys_modules(overrides: dict[str, object]):
+    """Temporarily set specific sys.modules keys without evicting unrelated imports on exit."""
+    sentinel = object()
+    previous = {k: sys.modules.get(k, sentinel) for k in overrides}
+    sys.modules.update(overrides)
+    try:
+        yield
+    finally:
+        for k, old in previous.items():
+            if old is sentinel:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old
+
+
 def _load_worker_module():
-    spec = importlib.util.spec_from_file_location("upstream_mcmc_sim_worker", WORKER)
+    name = "upstream_mcmc_sim_worker"
+    spec = importlib.util.spec_from_file_location(name, WORKER)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -405,7 +428,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             }
 
         with (
-            mock.patch.dict(sys.modules, {"statmorph": fake_statmorph}),
+            _patch_sys_modules({"statmorph": fake_statmorph}),
             mock.patch.object(w, "_probe_package", side_effect=_probe_ok),
             tempfile.TemporaryDirectory() as td,
         ):
@@ -634,6 +657,220 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             self.assertEqual(out["result"]["mode"], "catalog_bands")
             self.assertEqual(len(out["result"]["bands"]), 4)
 
+    def test_inspect_enzo_param_parses_key_values_and_legacy_lw_key(self) -> None:
+        mod = _load_worker_module()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "enzo.param"
+            p.write_text(
+                "# Enzo header\n"
+                "ProblemType = 30 // CosmologySimulation\n"
+                "TopGridDimensions = 128 128 128\n"
+                "CosmologyFinalRedshift = 15.000\n"
+                "MaximumRefinementLevel = 16\n"
+                "primordial_chemistry = 2\n"
+                "metal_cooling = 0\n"
+                "UVbackground = 0\n"
+                "LWbackground_intensity = 1000.000\n",
+                encoding="utf-8",
+            )
+            res = self._run("inspect", "enzo-grackle", {"file_path": str(p), "filename": "enzo.param"})
+            self.assertEqual(res["format"], "enzo_param")
+            self.assertEqual(res["columns"], ["parameter", "value"])
+            self.assertEqual(res["header_cards"]["ProblemType"], "30")
+            self.assertEqual(res["header_cards"]["CosmologyFinalRedshift"], "15.000")
+            self.assertEqual(res["header_cards"]["LWbackground_intensity"], "1000.000")
+
+            # Legacy LW_background_J21 fallback compatibility
+            p_legacy = Path(td) / "legacy.param"
+            p_legacy.write_text("LW_background_J21 = 250.0\n", encoding="utf-8")
+            legacy_res = mod.inspect_file(p_legacy, "legacy.param")
+            self.assertEqual(legacy_res["header_cards"]["LWbackground_intensity"], "250.0")
+            self.assertTrue(any("LW_background_J21" in w for w in legacy_res["warnings"]))
+
+    def test_run_enzo_grackle_mocked_pygrackle_initializes_and_computes_cooling(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy not installed")
+        import numpy as np  # type: ignore
+
+        mod = _load_worker_module()
+        recorded: dict[str, object] = {}
+
+        with tempfile.TemporaryDirectory() as td:
+            data_file = Path(td) / "CloudyData_UVB=HM2012.h5"
+            data_file.write_bytes(b"FAKEHDF5")
+
+            class FakeChem:
+                SolarMetalFractionByMass = 0.01295
+
+                def __init__(self) -> None:
+                    self.use_grackle = 0
+                    self.with_radiative_cooling = 0
+                    self.primordial_chemistry = 0
+                    self.metal_cooling = 0
+                    self.UVbackground = 0
+                    self.LWbackground_intensity = 0.0
+                    self.H2_self_shielding = 0
+                    self.grackle_data_file = ""
+                    self.comoving_coordinates = 1
+                    self.a_units = 0.0
+                    self.a_value = 0.0
+                    self.density_units = 0.0
+                    self.length_units = 0.0
+                    self.time_units = 0.0
+
+                def set_velocity_units(self) -> None:
+                    recorded["set_velocity_units"] = True
+
+                def initialize(self) -> int:
+                    recorded["initialized"] = True
+                    recorded["h2_self_shielding"] = self.H2_self_shielding
+                    recorded["lw_intensity"] = self.LWbackground_intensity
+                    recorded["data_file"] = self.grackle_data_file
+                    recorded["density_units"] = self.density_units
+                    return 1
+
+            class FakeFluidContainer(dict):
+                def calculate_cooling_time(self) -> None:
+                    recorded["calc_tcool"] = True
+                    n = len(self["temperature"])
+                    self["cooling_time"] = np.full(n, -0.5, dtype=float)
+
+                def calculate_temperature(self) -> None:
+                    recorded["calc_temp"] = True
+
+                def calculate_mean_molecular_weight(self) -> None:
+                    recorded["calc_mu"] = True
+                    n = len(self["temperature"])
+                    self["mean_molecular_weight"] = np.full(n, 1.22, dtype=float)
+
+            def fake_setup_fc(chem, density, temperature, metal_mass_fraction=0.0, converge=True):
+                recorded["fc_len"] = len(temperature)
+                recorded["fc_converge"] = converge
+                fc = FakeFluidContainer()
+                fc["temperature"] = temperature
+                fc["density"] = density
+                return fc
+
+            fake_pygrackle = types.ModuleType("pygrackle")
+            fake_pygrackle.__file__ = str(Path(td) / "pygrackle" / "__init__.py")
+            fake_pygrackle.chemistry_data = FakeChem  # type: ignore[attr-defined]
+            fake_pygrackle.setup_fluid_container = fake_setup_fc  # type: ignore[attr-defined]
+            fake_utils = types.ModuleType("pygrackle.utilities")
+            fake_consts = types.ModuleType("pygrackle.utilities.physical_constants")
+            fake_consts.mass_hydrogen_cgs = 1.6726219e-24  # type: ignore[attr-defined]
+            fake_consts.sec_per_Myr = 3.15576e13  # type: ignore[attr-defined]
+
+            fake_probe = {
+                "toolkit": "enzo-grackle",
+                "env_group": "cgm",
+                "packages": [
+                    {"name": "pygrackle", "installed": True, "version": "3.2.0"},
+                    {"name": "yt", "installed": True, "version": "4.4.4"},
+                ],
+                "upstream_available": True,
+            }
+
+            with (
+                mock.patch.object(mod, "probe_toolkit", return_value=fake_probe),
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "pygrackle": fake_pygrackle,
+                        "pygrackle.utilities": fake_utils,
+                        "pygrackle.utilities.physical_constants": fake_consts,
+                    },
+                ),
+            ):
+                out = mod.run_enzo_grackle(
+                    None,
+                    None,
+                    {
+                        "redshift": 15.0,
+                        "j21_lw": 1000.0,
+                        "uv_background": True,
+                        "metal_cooling": True,
+                        "grackle_data_file": str(data_file),
+                    },
+                )
+                self.assertEqual(out["engine_mode"], "upstream")
+                self.assertTrue(out["result"]["grackle_initialized"])
+                self.assertEqual(recorded["initialized"], True)
+                self.assertEqual(recorded["h2_self_shielding"], 3)
+                self.assertAlmostEqual(recorded["lw_intensity"], 1000.0)
+                self.assertTrue(recorded["set_velocity_units"])
+                self.assertTrue(recorded["calc_tcool"])
+                self.assertTrue(recorded["calc_temp"])
+                self.assertTrue(recorded["calc_mu"])
+                self.assertEqual(len(out["result"]["cooling_curve"]), 32)
+
+                # Missing data file with UVbackground=True must fail initialization honestly -> analytical_preview
+                out_fail = mod.run_enzo_grackle(
+                    None,
+                    None,
+                    {"uv_background": True, "metal_cooling": True},
+                )
+                self.assertEqual(out_fail["engine_mode"], "analytical_preview")
+                self.assertIsNone(out_fail["result"])
+
+    def test_run_enzo_grackle_mocked_yt_guards_non_hdf5_uploads(self) -> None:
+        mod = _load_worker_module()
+        yt_calls: list[str] = []
+
+        class FakeDs:
+            current_redshift = 2.5
+            domain_dimensions = [64, 64, 64]
+            field_list = [("gas", "density"), ("gas", "temperature")]
+
+        fake_yt = types.ModuleType("yt")
+
+        def fake_load(path: str):
+            yt_calls.append(path)
+            return FakeDs()
+
+        fake_yt.load = fake_load  # type: ignore[attr-defined]
+
+        fake_probe_yt_only = {
+            "toolkit": "enzo-grackle",
+            "env_group": "cgm",
+            "packages": [
+                {"name": "pygrackle", "installed": False, "version": None},
+                {"name": "yt", "installed": True, "version": "4.4.4"},
+            ],
+            "upstream_available": True,
+        }
+
+        with (
+            mock.patch.object(mod, "probe_toolkit", return_value=fake_probe_yt_only),
+            mock.patch.dict(sys.modules, {"yt": fake_yt}),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            td_path = Path(td)
+            param_p = td_path / "enzo.param"
+            param_p.write_text("CosmologyFinalRedshift = 12.0\n", encoding="utf-8")
+            csv_p = td_path / "cooling.csv"
+            csv_p.write_text("T,Lambda\n100,1e-25\n", encoding="utf-8")
+            h5_p = td_path / "DD0010.hdf5"
+            h5_p.write_bytes(b"\x89HDF\r\n\x1a\n")
+
+            # .param and .csv must NOT call yt.load() and must preserve upstream_available=True
+            res_param = mod.run_enzo_grackle(param_p, "enzo.param", {})
+            self.assertEqual(yt_calls, [])
+            self.assertEqual(res_param["engine_mode"], "analytical_preview")
+            self.assertTrue(res_param["upstream_available"])
+
+            res_csv = mod.run_enzo_grackle(csv_p, "cooling.csv", {})
+            self.assertEqual(yt_calls, [])
+            self.assertEqual(res_csv["engine_mode"], "analytical_preview")
+            self.assertTrue(res_csv["upstream_available"])
+
+            # .hdf5 calls yt.load() and returns upstream metadata
+            res_h5 = mod.run_enzo_grackle(h5_p, "DD0010.hdf5", {})
+            self.assertEqual(len(yt_calls), 1)
+            self.assertEqual(res_h5["engine_mode"], "upstream")
+            self.assertEqual(res_h5["result"]["engine"], "yt")
+            self.assertAlmostEqual(res_h5["result"]["current_redshift"], 2.5)
+            self.assertEqual(res_h5["result"]["domain_dimensions"], [64, 64, 64])
+
     def test_gizmo_fire_runs_upstream_on_hdf5_and_falls_back_honestly(self) -> None:
         """Verify gizmo-fire worker probes cleanly and runs gizmo_analysis.io.Read on HDF5 snapshots."""
         import sys
@@ -776,7 +1013,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             csv_p.write_text("log_m500c_msun,f_gas\n14.5,0.12\n", encoding="utf-8")
 
             with mock.patch.object(worker, "probe_toolkit", return_value=fake_probe):
-                with mock.patch.dict(sys.modules, {"swiftsimio": fake_sw}):
+                with _patch_sys_modules({"swiftsimio": fake_sw}):
                     out_h5 = worker.run_swift(h5_p, "flamingo_snap.hdf5", {"preset": "flamingo_l1_m8"})
                     out_csv = worker.run_swift(csv_p, "catalog.csv", {"preset": "flamingo_l1_m8"})
 
