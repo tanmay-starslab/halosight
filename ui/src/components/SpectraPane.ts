@@ -260,6 +260,7 @@ export interface EmissionScaleConditions {
   logZ: number;
   pathKpc: number;
   redshift?: number;
+  model?: CloudyModelId;
 }
 
 const EMISSION_SCALE_CONDITIONS: Record<ScaleId, EmissionScaleConditions> = {
@@ -302,6 +303,10 @@ export interface CloudyEmissivitiesResult {
   logZ: number;
   pathKpc: number;
   redshift: number;
+  model?: string;
+  modelLabel?: string;
+  uvbRedshiftClampedToZ0?: boolean;
+  uvbWarning?: string;
   linesById: Map<string, CloudyEmissionLineResult>;
   linesByShort: Map<string, CloudyEmissionLineResult>;
 }
@@ -375,6 +380,13 @@ export function parseCloudyEmissivitiesPayload(
 
   const parsedLogZ = Number(obj.log_z_sun ?? obj.log_z);
   const parsedRedshift = Number(obj.redshift ?? obj.z);
+  const parsedModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : cond.model;
+  const parsedModelLabel =
+    typeof obj.model_label === 'string' && obj.model_label.trim() ? obj.model_label.trim() : undefined;
+  const uvbRedshiftClampedToZ0 =
+    typeof obj.uvb_redshift_clamped_to_z0 === 'boolean' ? obj.uvb_redshift_clamped_to_z0 : undefined;
+  const uvbWarning =
+    typeof obj.uvb_warning === 'string' && obj.uvb_warning.trim() ? obj.uvb_warning.trim() : undefined;
   return {
     logNh: Number.isFinite(Number(obj.log_nh)) ? Number(obj.log_nh) : cond.logNh,
     logT: Number.isFinite(Number(obj.log_t)) ? Number(obj.log_t) : cond.logT,
@@ -384,6 +396,10 @@ export function parseCloudyEmissivitiesPayload(
       Number.isFinite(parsedRedshift) && parsedRedshift >= 0
         ? parsedRedshift
         : normalizeEmissionRedshift(cond.redshift),
+    model: parsedModel,
+    modelLabel: parsedModelLabel,
+    uvbRedshiftClampedToZ0,
+    uvbWarning,
     linesById,
     linesByShort,
   };
@@ -391,7 +407,8 @@ export function parseCloudyEmissivitiesPayload(
 
 export function getEmissionConditionsCacheKey(cond: EmissionScaleConditions): string {
   const z = normalizeEmissionRedshift(cond.redshift);
-  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}|${z}`;
+  const modelKey = cond.model ?? 'c17-fg11';
+  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}|${z}|${modelKey}`;
 }
 
 export function buildCloudyEmissivitiesUrl(cond: EmissionScaleConditions): string {
@@ -403,6 +420,9 @@ export function buildCloudyEmissivitiesUrl(cond: EmissionScaleConditions): strin
     path_kpc: String(cond.pathKpc),
     z: String(z),
   });
+  if (cond.model) {
+    qs.set('model', cond.model);
+  }
   return `${API_BASE}/api/cloudy/emissivities?${qs.toString()}`;
 }
 
@@ -1808,6 +1828,10 @@ export class SpectraPane {
       if (changed.has('colorblindSafe')) {
         this.syncInspector();
         this.draw();
+      }
+
+      if (changed.has('cloudyModel')) {
+        this.syncEmissionSbStrip(state);
       }
 
       if (reconvolve && !needsCast) {
@@ -4566,7 +4590,7 @@ export class SpectraPane {
     const scale: ScaleId = st.activeObject?.scale ?? 'CGM';
     const baseCond = EMISSION_SCALE_CONDITIONS[scale] ?? EMISSION_SCALE_CONDITIONS.CGM;
     const redshift = resolveEmissionRedshift(st.activeObject?.redshift, getObservatoryState().zObs);
-    const cond: EmissionScaleConditions = { ...baseCond, redshift };
+    const cond: EmissionScaleConditions = { ...baseCond, redshift, model: st.cloudyModel };
     const cached = cloudyEmissivitiesCache.get(getEmissionConditionsCacheKey(cond)) ?? null;
 
     this.renderEmissionSbStrip(cond, cached);
