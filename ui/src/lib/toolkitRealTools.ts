@@ -19,12 +19,13 @@ import {
   installFailureLine,
 } from './backendInstall';
 import {
+  fetchEnvs,
   followEnvOp,
   startEnvAction,
   type EnvOpProgress,
 } from './managedEnvs';
 
-export type UploadedFileFormat = 'csv' | 'json' | 'fits';
+export type UploadedFileFormat = 'csv' | 'json' | 'fits' | 'hdf5';
 
 export type UploadedRow = Record<string, number | string | null>;
 
@@ -75,7 +76,7 @@ export interface ToolkitEnvInstallResult {
   readonly error: string | null;
 }
 
-export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit';
+export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5';
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PARSED_ROWS = 20_000;
 
@@ -197,12 +198,40 @@ export async function triggerToolkitEnvInstall(
 }
 
 /**
- * Detect uploaded file format from extension (or FITS magic header).
+ * Probe whether a managed `uv` environment group is currently installed and ready.
+ */
+export async function probeToolkitEnvReady(
+  envGroup: string,
+  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    const status = await fetchEnvs(false, opts);
+    const group = status.groups.find((g) => g.id === envGroup);
+    return group?.state === 'ready';
+  } catch {
+    return false;
+  }
+}
+
+const HDF5_MAGIC = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+function hasHdf5Magic(bytes?: Uint8Array): boolean {
+  if (!bytes || bytes.length < HDF5_MAGIC.length) return false;
+  for (let i = 0; i < HDF5_MAGIC.length; i += 1) {
+    if (bytes[i] !== HDF5_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Detect uploaded file format from extension (or FITS / HDF5 magic header).
  */
 export function detectUploadedFormat(filename: string, bytes?: Uint8Array): UploadedFileFormat {
   const lower = filename.trim().toLowerCase();
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
   if (lower.endsWith('.json')) return 'json';
+  if (hasHdf5Magic(bytes)) return 'hdf5';
   if (bytes && bytes.length >= 9) {
     const magic = String.fromCharCode(...bytes.slice(0, 9));
     if (magic === 'SIMPLE  =') return 'fits';
@@ -699,7 +728,32 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
 }
 
 /**
- * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, or FITS).
+ * Validate an uploaded HDF5 file (`.hdf5` / `.h5`) by checking its 8-byte
+ * superblock signature and extracting container metadata.
+ */
+export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
+  if (!hasHdf5Magic(bytes)) {
+    throw new Error(`${filename} is not a valid HDF5 file (missing 8-byte HDF5 magic signature)`);
+  }
+  const superblockVersion = bytes.length > 8 ? bytes[8] : 0;
+  const sizeKb = (bytes.length / 1024).toFixed(1);
+  return {
+    filename,
+    format: 'hdf5',
+    columns: [],
+    numericColumns: [],
+    rows: [],
+    rowCount: 0,
+    metadata: {
+      superblock_version: superblockVersion,
+      byte_size: bytes.length,
+    },
+    summary: `${filename} (HDF5 v${superblockVersion}): ${sizeKb} KB, valid signature`,
+  };
+}
+
+/**
+ * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, FITS, or HDF5).
  */
 export async function parseUploadedToolkitFile(file: File): Promise<UploadedToolkitDataset> {
   if (file.size > MAX_UPLOAD_BYTES) {
@@ -710,10 +764,13 @@ export async function parseUploadedToolkitFile(file: File): Promise<UploadedTool
 }
 
 /**
- * Parse raw bytes of an uploaded CSV, JSON, or FITS file.
+ * Parse raw bytes of an uploaded CSV, JSON, FITS, or HDF5 file.
  */
 export function parseUploadedBuffer(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
   const format = detectUploadedFormat(filename, bytes);
+  if (format === 'hdf5') {
+    return parseHdf5Bytes(filename, bytes);
+  }
   if (format === 'fits') {
     return parseFitsBytes(filename, bytes);
   }

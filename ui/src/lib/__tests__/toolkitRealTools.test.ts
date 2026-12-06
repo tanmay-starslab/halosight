@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  TOOLKIT_UPLOAD_ACCEPT,
   buildProvenanceJsonPayload,
   detectUploadedFormat,
   extractNumericPairs,
   formatEngineProvenance,
   parseDelimitedText,
   parseFitsBytes,
+  parseHdf5Bytes,
   parseJsonDataset,
   parseUploadedBuffer,
+  probeToolkitEnvReady,
   triggerToolkitEnvInstall,
 } from '../toolkitRealTools';
 
@@ -243,5 +246,36 @@ describe('toolkitRealTools upload parsing, provenance, managed-env install, and 
     assert.equal(prov.uploaded_file, 'absorbers.fits');
     assert.equal(prov.uploaded_rows, 14);
     assert.ok(typeof prov.exported_at_utc === 'string' && prov.exported_at_utc.length > 10);
+  });
+
+  it('validates HDF5 superblock magic bytes and probes managed env readiness', async () => {
+    assert.ok(TOOLKIT_UPLOAD_ACCEPT.includes('.hdf5'));
+    assert.ok(TOOLKIT_UPLOAD_ACCEPT.includes('.h5'));
+
+    const h5 = new Uint8Array(64);
+    h5.set([0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a, 0x02], 0);
+    assert.equal(detectUploadedFormat('snapshot_001.hdf5', h5), 'hdf5');
+    const ds = parseHdf5Bytes('snapshot_001.hdf5', h5);
+    assert.equal(ds.format, 'hdf5');
+    assert.equal(ds.metadata.superblock_version, 2);
+    assert.ok(ds.summary.includes('HDF5 v2'));
+
+    assert.throws(() => parseUploadedBuffer('bad.h5', new Uint8Array([1, 2, 3, 4])), /magic signature/);
+
+    const ready = await probeToolkitEnvReady('jax', {
+      apiBase: 'http://127.0.0.1:8080',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            root: '/tmp/envs',
+            uv: '/usr/bin/uv',
+            python: '3.12',
+            free_bytes: 1000,
+            groups: [{ id: 'jax', state: 'ready' }],
+          }),
+          { status: 200 },
+        ),
+    });
+    assert.equal(ready, true);
   });
 });

@@ -1,5 +1,4 @@
 import '../styles/athena-toolkit-modal.css';
-import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
@@ -10,7 +9,19 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  exportToolkitScript,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  probeToolkitEnvReady,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type AthenaPresetId =
   | 'sod_shock_tube'
   | 'brio_wu_mhd'
@@ -271,6 +282,12 @@ export class AthenaToolkitModal {
   private result: AthenaRunResponse | null = null;
   private bridgeStatus: AthenaBridgeStatus | null = null;
   private bridgeProbed = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private envReady = false;
+  private upstreamVersion: string | null = null;
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private unsubTheme: (() => void) | null = null;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
@@ -433,15 +450,20 @@ export class AthenaToolkitModal {
     const controller = new AbortController();
     this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/athena/status`, {
-        signal: controller.signal,
-      });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as AthenaBridgeStatus;
-      this.bridgeStatus = data;
+      const [resp, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/athena/status`, {
+          signal: controller.signal,
+        }),
+        probeToolkitEnvReady('cgm', { signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted) return;
+      this.envReady = envReady;
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as AthenaBridgeStatus;
+      }
       this.renderBridgeBadge();
     } catch {
-      // Native Rust solver remains ready even if probe is aborted or unavailable.
+      this.renderBridgeBadge();
     }
   }
 
@@ -478,6 +500,8 @@ export class AthenaToolkitModal {
       const data = (await resp.json()) as AthenaRunResponse;
       if (reqGen !== this.runRequestGen) return;
       this.result = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.loading = false;
       this.errorMsg = null;
       this.renderAllOutputs();
@@ -521,7 +545,11 @@ export class AthenaToolkitModal {
             <span class="athena-subtitle">Stone et al. (2020) and Mignone et al. (2007)</span>
           </div>
           <div class="athena-header-actions">
-            <span class="athena-bridge-badge" data-role="bridge-badge">Native Rust FV-MHD</span>
+            <span class="athena-bridge-badge" data-role="bridge-badge">Analytical Preview</span>
+            <button type="button" class="btn-secondary" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt for Athena++ HDF5 outputs">Install Managed Env (cgm)</button>
+            <button type="button" class="btn-secondary" data-action="run-upstream" style="display:none;" data-tooltip="Verify local Athena++ / yt upstream reader readiness">Run Upstream</button>
+            <button type="button" class="btn-secondary" data-action="export-csv" data-tooltip="Export MHD profile or 2D grid as CSV">Export CSV</button>
+            <button type="button" class="btn-secondary" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
             <button type="button" class="btn-secondary athena-popout-btn" data-action="popout" aria-label="Open in pop-out window">Pop Out</button>
             <button type="button" class="modal-close-btn" data-action="close" aria-label="Close Athena++ / PLUTO Studio">&times;</button>
           </div>
@@ -602,6 +630,16 @@ export class AthenaToolkitModal {
                   <span class="athena-slider-val" data-val="perturbation">0.00</span>
                 </div>
                 <input id="athena-pert-range" type="range" min="0.00" max="2.00" step="0.05" value="0.00" data-ctrl="perturbation" />
+              </div>
+
+              <div class="athena-field-row">
+                <label for="athena-upload-input">User MHD / HDF5 / Profile Data</label>
+                <input id="athena-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn-secondary" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                  <button type="button" class="btn-secondary" data-action="clear-upload" style="display:none;">Clear</button>
+                </div>
+                <span class="athena-slider-val" data-role="upload-status" style="font-size:11px;white-space:normal;">No user dataset loaded</span>
               </div>
 
               <div class="athena-run-actions">
@@ -727,6 +765,20 @@ export class AthenaToolkitModal {
           this.close();
         } else if (action === 'run') {
           void this.runSimulation();
+        } else if (action === 'install-env') {
+          void this.installManagedEnv();
+        } else if (action === 'run-upstream') {
+          void this.runUpstreamCheck();
+        } else if (action === 'upload-file') {
+          this.el.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]')?.click();
+        } else if (action === 'clear-upload') {
+          this.uploadedDataset = null;
+          this.syncUploadUi();
+          if (this.result) this.drawFieldCanvas();
+        } else if (action === 'export-csv') {
+          this.exportCsv();
+        } else if (action === 'export-json') {
+          this.exportJson();
         } else if (action === 'popout') {
           const url = new URL(window.location.href);
           url.searchParams.delete('workspace');
@@ -777,10 +829,12 @@ export class AthenaToolkitModal {
       const dlBtn = target.closest<HTMLElement>('[data-download]');
       if (dlBtn?.dataset.download && this.result) {
         const kind = dlBtn.dataset.download;
-        const text = kind === 'athinput' ? this.result.athinput : this.result.pluto_ini;
+        const rawText = kind === 'athinput' ? this.result.athinput : this.result.pluto_ini;
+        const note = this.uploadedDataset
+          ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+          : '';
         const filename = kind === 'athinput' ? `athinput.${this.config.preset}` : 'pluto.ini';
-        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-        triggerBlobDownload(blob, filename);
+        exportToolkitScript(filename, `${note}${rawText}`);
       }
     });
 
@@ -788,6 +842,12 @@ export class AthenaToolkitModal {
       const target = e.target as HTMLInputElement | HTMLSelectElement | null;
       const ctrl = target?.dataset.ctrl;
       if (!ctrl) return;
+      if (ctrl === 'upload-file' && target instanceof HTMLInputElement) {
+        const file = target.files?.[0];
+        if (file) void this.handleUploadedFile(file);
+        target.value = '';
+        return;
+      }
       if (ctrl === 'riemann_solver') {
         this.config.riemann_solver = target.value as AthenaRiemannSolver;
         void this.runSimulation();
@@ -901,18 +961,172 @@ export class AthenaToolkitModal {
     setVal('perturbation', formatFinite(this.config.perturbation, 2));
   }
 
-  private renderBridgeBadge(): void {
-    if (!this.bridgeBadgeEl || !this.bridgeStatus) return;
+  private currentProvenance() {
     const s = this.bridgeStatus;
-    if (s.athena_available && s.pluto_available) {
-      setDetectedOnlyBadge(this.bridgeBadgeEl, 'Athena++, PLUTO');
-    } else if (s.athena_available) {
-      setDetectedOnlyBadge(this.bridgeBadgeEl, `Athena++ ${s.athena_version ?? ''}`);
-    } else if (s.pluto_available) {
-      setDetectedOnlyBadge(this.bridgeBadgeEl, `PLUTO ${s.pluto_version ?? ''}`);
-    } else {
-      this.bridgeBadgeEl.textContent = 'Native Rust FV-MHD (Deck Export Ready)';
+    const pkgLabel = s?.athena_available
+      ? 'athena_read'
+      : s?.pluto_available
+        ? 'pyPLUTO'
+        : this.envReady
+          ? 'yt (athdf)'
+          : 'athena_read / yt';
+    const upstreamInstalled = Boolean(s?.athena_available || s?.pluto_available || this.envReady);
+    const ver = this.upstreamVersion ?? s?.athena_version ?? s?.pluto_version ?? null;
+    return formatEngineProvenance({
+      toolkitName: 'Athena++ / PLUTO',
+      packageLabel: pkgLabel,
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled,
+      upstreamVersion: ver,
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const prov = this.currentProvenance();
+    if (this.bridgeBadgeEl) {
+      this.bridgeBadgeEl.textContent = prov.badgeText;
+      this.bridgeBadgeEl.dataset.tooltip = prov.tooltip;
     }
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      if (this.statusEl) this.statusEl.textContent = `Loaded ${ds.summary}`;
+      this.opts.onNotify?.('Loaded user dataset', ds.summary);
+      if (this.result) this.drawFieldCanvas();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (st) st.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const clr = this.el.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      onProgress: (txt) => {
+        if (this.statusEl) this.statusEl.textContent = `Installing cgm env: ${txt.slice(0, 80)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed cgm environment ready', 'yt installed for Athena++ HDF5 outputs');
+      await this.probeBridgeStatus();
+    } else {
+      if (this.statusEl) this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderBridgeBadge();
+    }
+  }
+
+  private async runUpstreamCheck(): Promise<void> {
+    const moduleName = this.bridgeStatus?.athena_available
+      ? 'athena_read'
+      : this.bridgeStatus?.pluto_available
+        ? 'pyPLUTO'
+        : 'yt';
+    if (this.statusEl) this.statusEl.textContent = `Probing upstream ${moduleName} reader...`;
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(moduleName)}`);
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        installed?: boolean;
+        version?: string | null;
+        error?: string;
+      };
+      this.upstreamResult = data as Record<string, unknown>;
+      // Interactive MHD time integration runs in HaloSight's built-in Rust FV-MHD solver;
+      // Python athena_read / yt are post-processing readers, so provenance stays Analytical Preview.
+      this.activeEngineMode = 'analytical_preview';
+      if (data.version) this.upstreamVersion = data.version;
+      this.renderBridgeBadge();
+      if (resp.ok && data.ok && data.installed) {
+        const ver = data.version ? ` v${data.version}` : '';
+        if (this.statusEl) {
+          this.statusEl.textContent = `Analytical Preview active (${moduleName}${ver} verified for .athdf / deck post-processing)`;
+        }
+      } else {
+        if (this.statusEl) {
+          this.statusEl.textContent = data.error ?? `Analytical Preview active (${moduleName} not installed)`;
+        }
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      if (this.statusEl) {
+        this.statusEl.textContent = `Upstream check unavailable: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.result) return;
+    if (this.result.dimensions === 2 && this.result.grid_2d) {
+      const g = this.result.grid_2d;
+      const rows: Array<[number, number, number, number, number, number]> = [];
+      for (let j = 0; j < g.ny; j += 1) {
+        for (let i = 0; i < g.nx; i += 1) {
+          const idx = j * g.nx + i;
+          rows.push([i, j, g.rho[idx], g.pressure[idx], g.speed[idx], g.b_mag[idx]]);
+        }
+      }
+      exportToolkitCsv(`athena_${this.config.preset}_2d.csv`, ['i', 'j', 'rho', 'pressure', 'speed', 'b_mag'], rows);
+    } else {
+      exportToolkitCsv(
+        `athena_${this.config.preset}_1d.csv`,
+        ['x', 'rho', 'vx', 'vy', 'pressure', 'bx', 'by', 'mach', 'plasma_beta'],
+        this.result.profile_1d.map((s) => [s.x, s.rho, s.vx, s.vy, s.pressure, s.bx, s.by, s.mach, s.plasma_beta]),
+      );
+    }
+    this.opts.onNotify?.('Exported Athena++ CSV', this.config.preset);
+  }
+
+  private exportJson(): void {
+    if (!this.result) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `athena_${this.config.preset}.json`,
+      {
+        toolkit: 'athena',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'cgm',
+        upstream_version: this.upstreamVersion ?? this.bridgeStatus?.athena_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.config,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported Athena++ JSON', prov.badgeText);
   }
 
   private renderStatus(): void {
@@ -1093,6 +1307,28 @@ export class AthenaToolkitModal {
         else ctx.lineTo(px, py);
       });
       ctx.stroke();
+    }
+
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['x', 'pos', 'r', 'r_kpc'],
+        ['rho', 'density', 'pressure', 'p', 'vx', 'by'],
+      );
+      if (pairs) {
+        const xMaxUp = Math.max(1, ...pairs.xs);
+        ctx.fillStyle = '#fbbf24';
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const xn = xMaxUp > 1 ? pairs.xs[i] / xMaxUp : pairs.xs[i];
+          const yv = pairs.ys[i];
+          if (xn < 0 || xn > 1 || yv < yLo || yv > yHi) continue;
+          const px = padL + xn * plotW;
+          const py = padT + ((yHi - yv) / (yHi - yLo)) * plotH;
+          ctx.beginPath();
+          ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
     }
 
     // Legend

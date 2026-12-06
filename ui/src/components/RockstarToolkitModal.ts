@@ -1,4 +1,3 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -11,7 +10,19 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  exportToolkitScript,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  probeToolkitEnvReady,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -587,6 +598,12 @@ export class RockstarToolkitModal {
   private params: RockstarToolkitParams = { ...DEFAULT_ROCKSTAR_PARAMS };
   private result: RockstarToolkitResponse | null = null;
   private status: RockstarEngineStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private envReady = false;
+  private upstreamVersion: string | null = null;
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private activeTab: RockstarTab = 'phase';
   private activeExport: ExportKind = 'cfg';
   private abortCtrl: AbortController | null = null;
@@ -705,7 +722,11 @@ export class RockstarToolkitModal {
             <div class="rockstar-tk-sub">6D Phase-Space FOF Subhalo Finding, Spherical Overdensities, SHMF, and Merger-Tree MAH (Behroozi+13a,b)</div>
           </div>
           <div class="rockstar-tk-actions">
-            <span class="rockstar-tk-engine-badge" data-slot="engine" role="status" aria-live="polite">Native Rust 6D FOF</span>
+            <span class="rockstar-tk-engine-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="rockstar-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed dyn environment with halotools for halo/SHMF cross-checks">Install Managed Env (dyn)</button>
+            <button type="button" class="rockstar-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Run upstream halo/merger-tree verification in managed env">Run Upstream</button>
+            <button type="button" class="rockstar-tk-btn" data-action="export-csv" data-tooltip="Export halo and subhalo catalog as CSV">Export CSV</button>
+            <button type="button" class="rockstar-tk-btn" data-action="export-json" data-tooltip="Export full halo catalog and engine provenance as JSON">Export JSON</button>
             <button type="button" class="rockstar-tk-btn" data-action="popout" aria-label="Pop out ROCKSTAR Studio in a new window">
               ${iconSvg('hex', 13)} Pop Out
             </button>
@@ -803,6 +824,18 @@ export class RockstarToolkitModal {
                 <input id="rockstar-merger" type="checkbox" data-ctrl="include_major_merger" />
                 <span>Include Major Merger Companion</span>
               </label>
+            </div>
+
+            <div>
+              <div class="rockstar-tk-section-label">User Halo / Catalog Data</div>
+              <div class="rockstar-tk-field">
+                <input id="rockstar-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="rockstar-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                  <button type="button" class="rockstar-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+                </div>
+                <span data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #9fb1c8);">No user dataset loaded</span>
+              </div>
             </div>
 
             <button type="button" class="rockstar-tk-btn primary" data-action="run">Run 6D ROCKSTAR Finder</button>
@@ -912,6 +945,32 @@ export class RockstarToolkitModal {
     backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     backdrop.querySelector('[data-action="run"]')?.addEventListener('click', () => {
       void this.runSolve();
+    });
+    backdrop.querySelector('[data-action="install-env"]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+    backdrop.querySelector('[data-action="run-upstream"]')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+    backdrop.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    backdrop.querySelector('[data-action="export-json"]')?.addEventListener('click', () => {
+      this.exportJson();
+    });
+    const uploadInput = backdrop.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]');
+    backdrop.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    backdrop.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
+      this.renderActiveVisual();
     });
     backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopout());
     backdrop.querySelector('[data-action="copy-export"]')?.addEventListener('click', () => {
@@ -1066,31 +1125,238 @@ export class RockstarToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const s = this.status;
+    const pkgLabel = s?.rockstar_available
+      ? 'rockstar'
+      : s?.ytree_available
+        ? 'ytree'
+        : s?.halotools_available || this.envReady
+          ? 'halotools'
+          : 'rockstar / halotools';
+    const upstreamInstalled = Boolean(s?.external_bridge_ready || this.envReady);
+    const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.halotools_version ?? null;
+    return formatEngineProvenance({
+      toolkitName: 'ROCKSTAR',
+      packageLabel: pkgLabel,
+      envGroup: 'dyn',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled,
+      upstreamVersion: ver,
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.classList.toggle('is-dual', prov.isUpstream || prov.upstreamInstalled);
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const upstreamBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    const st = this.backdrop?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      if (statusLine) {
+        statusLine.innerHTML = `<span>Loaded ${escapeHtml(ds.summary)}</span><span>Behroozi et al. (2013a,b)</span>`;
+      }
+      this.opts.onNotify?.('Loaded user dataset', ds.summary);
+      this.renderActiveVisual();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (st) st.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'dyn',
+      onProgress: (txt) => {
+        if (statusLine) {
+          statusLine.innerHTML = `<span>Installing dyn env: ${escapeHtml(txt.slice(0, 72))}</span><span>Managed uv env</span>`;
+        }
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed dyn environment ready', 'halotools installed for halo cross-checks');
+      await this.fetchStatus();
+    } else {
+      if (statusLine) {
+        statusLine.innerHTML = `<span>Managed env install failed: ${escapeHtml(res.error ?? 'Unknown error')}</span><span>Check server logs</span>`;
+      }
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
+    if (statusLine) {
+      statusLine.innerHTML = '<span>Running upstream halo verification...</span><span>Managed env</span>';
+    }
+    try {
+      if (this.status?.halotools_available || this.envReady) {
+        const resp = await fetch(`${API_BASE}/api/toolkits/halotools/upstream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            preset: 'planck18_z0',
+            redshift: this.params.redshift,
+            log_m_min: Math.max(9.0, this.params.log_host_mass - 3.0),
+            log_m_max: Math.min(16.0, this.params.log_host_mass + 0.5),
+            uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          engine_mode?: string;
+          package?: string;
+          version?: string | null;
+          error?: string;
+        };
+        this.upstreamResult = data as Record<string, unknown>;
+        if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+          this.activeEngineMode = 'upstream';
+          this.upstreamVersion = data.version ?? this.status?.halotools_version ?? null;
+          this.renderEngineBadge();
+          if (statusLine) {
+            statusLine.innerHTML = `<span>Upstream ${escapeHtml(data.package ?? 'halotools')} v${escapeHtml(data.version ?? '')} completed</span><span>Behroozi et al. (2013a,b)</span>`;
+          }
+          return;
+        }
+      }
+
+      const mod = this.status?.ytree_available ? 'ytree' : 'rockstar';
+      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(mod)}`);
+      const data = (await resp.json()) as { ok?: boolean; installed?: boolean; version?: string | null; error?: string };
+      this.upstreamResult = data as Record<string, unknown>;
+      this.activeEngineMode = 'analytical_preview';
+      if (data.version) this.upstreamVersion = data.version;
+      this.renderEngineBadge();
+      if (statusLine) {
+        const msg = resp.ok && data.ok && data.installed
+          ? `Analytical Preview active (${mod}${data.version ? ` v${data.version}` : ''} verified)`
+          : (data.error ?? `Analytical Preview active (${mod} not installed)`);
+        statusLine.innerHTML = `<span>${escapeHtml(msg)}</span><span>Behroozi et al. (2013a,b)</span>`;
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      if (statusLine) {
+        statusLine.innerHTML = `<span>Upstream unavailable: ${escapeHtml(err instanceof Error ? err.message : String(err))}</span><span>Analytical Preview</span>`;
+      }
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.result) return;
+    exportToolkitCsv(
+      `rockstar_${this.params.preset_id ?? 'custom'}_halos.csv`,
+      [
+        'id',
+        'parent_id',
+        'is_subhalo',
+        'n_particles',
+        'bound_fraction',
+        'm_vir_msun',
+        'log_m_vir',
+        'r_vir_kpc',
+        'm_200c_msun',
+        'r_200c_kpc',
+        'v_max_kms',
+        'c_vir',
+        'spin_bullock',
+        'spin_peebles',
+      ],
+      this.result.halos.map((h) => [
+        h.id,
+        h.parent_id,
+        h.is_subhalo,
+        h.n_particles,
+        h.bound_fraction,
+        h.m_vir_msun,
+        h.log_m_vir,
+        h.r_vir_kpc,
+        h.m_200c_msun,
+        h.r_200c_kpc,
+        h.v_max_kms,
+        h.c_vir,
+        h.spin_bullock,
+        h.spin_peebles,
+      ]),
+    );
+    this.opts.onNotify?.('Exported ROCKSTAR CSV', `${this.result.halos.length} halos`);
+  }
+
+  private exportJson(): void {
+    if (!this.result) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `rockstar_${this.params.preset_id ?? 'custom'}.json`,
+      {
+        toolkit: 'rockstar',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'dyn',
+        upstream_version: this.upstreamVersion ?? this.status?.ytree_version ?? this.status?.halotools_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported ROCKSTAR JSON', prov.badgeText);
+  }
+
   private async fetchStatus(): Promise<void> {
     this.statusAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.statusAbortCtrl = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/rockstar/status`, { signal: ctrl.signal });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as RockstarEngineStatus;
-      this.status = data;
-      const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
-      if (badge) {
-        badge.textContent = 'Native Rust 6D FOF';
-        badge.classList.toggle('is-dual', data.external_bridge_ready);
-        badge.dataset.tooltip = data.engine_mode;
-        if (data.external_bridge_ready) {
-          const found = [
-            data.rockstar_available ? 'ROCKSTAR' : '',
-            data.ytree_available ? 'ytree' : '',
-            data.halotools_available ? 'halotools' : '',
-          ].filter(Boolean);
-          setDetectedOnlyBadge(badge, found.join(', '));
-        }
+      const [resp, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/rockstar/status`, { signal: ctrl.signal }),
+        probeToolkitEnvReady('dyn', { signal: ctrl.signal }),
+      ]);
+      if (ctrl.signal.aborted) return;
+      this.envReady = envReady;
+      if (resp.ok) {
+        this.status = (await resp.json()) as RockstarEngineStatus;
       }
+      this.renderEngineBadge();
     } catch {
-      // Aborted or offline
+      this.renderEngineBadge();
     }
   }
 
@@ -1128,6 +1394,8 @@ export class RockstarToolkitModal {
 
       this.result = data;
       this.params = { ...data.params };
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.syncControlsFromParams();
       this.renderResult();
     } catch (err) {
@@ -1410,6 +1678,25 @@ export class RockstarToolkitModal {
       ctx.fill();
     }
 
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['log_mu', 'log10_mu', 'mu', 'm_sub'],
+        ['cumulative_count', 'n_gt', 'count', 'dn_dlog_mu'],
+      );
+      if (pairs) {
+        ctx.fillStyle = '#f97316';
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const xv = pairs.xCol.toLowerCase().includes('log') || pairs.xs[i] <= 0 ? pairs.xs[i] : Math.log10(pairs.xs[i]);
+          const yv = pairs.ys[i] > 0 && !pairs.yCol.toLowerCase().includes('log') ? Math.log10(pairs.ys[i]) : pairs.ys[i];
+          if (xv < xMin || xv > xMax || yv < yMin || yv > yMax) continue;
+          ctx.beginPath();
+          ctx.arc(toX(xv), toY(yv), 4.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText(
@@ -1557,8 +1844,10 @@ export class RockstarToolkitModal {
   private downloadCurrentExport(): void {
     const { filename, content } = this.currentExportText();
     if (!content) return;
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    triggerBlobDownload(blob, filename);
+    const note = this.uploadedDataset
+      ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+      : '';
+    exportToolkitScript(filename, this.activeExport === 'bib' ? content : `${note}${content}`);
     this.opts.onNotify?.(`Downloaded ${filename}`, 'ROCKSTAR / Consistent-Trees export');
   }
 }
