@@ -9,6 +9,7 @@ import {
   isValidScale,
   isValidTheme,
   readPersistedExperienceMode,
+  readUrlThemeOverride,
   store,
 } from './store';
 
@@ -497,7 +498,7 @@ export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'o
 export type AiFallbackProviderId = AiProviderId | 'none';
 export type AiReasoningEffort = 'low' | 'medium' | 'high';
 export type AiKeyStorageMode = 'session' | 'device';
-export type AiToolPolicy = 'ask' | 'read_only_auto' | 'full_auto';
+export type AiToolPolicy = 'ask' | 'auto_readonly' | 'full_auto';
 export type AiToolId =
   | 'raycast'
   | 'voigt_fit'
@@ -991,9 +992,19 @@ export function setAiSessionStorageOptIn(optIn: boolean): void {
   }
 }
 
+function getActiveAiProviderSafe(): AiProviderId | undefined {
+  try {
+    return typeof settingsStore !== 'undefined' ? settingsStore.get().aiProvider : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function getAiSessionApiKey(): string | undefined {
   hydrateAiSessionKeyOnce();
-  return memoryAiApiKey.length > 0 ? memoryAiApiKey : undefined;
+  if (memoryAiApiKey.length > 0) return memoryAiApiKey;
+  const active = getActiveAiProviderSafe();
+  return active ? getAiProviderApiKey(active) : undefined;
 }
 
 export function setAiSessionApiKey(raw: string, optInSessionStorage?: boolean): boolean {
@@ -1087,6 +1098,10 @@ export function getAiProviderApiKey(provider: AiProviderId): string | undefined 
   hydrateProviderKeyOnce(provider);
   const key = memoryProviderKeys[provider];
   if (key && key.length > 0) return key;
+  hydrateAiSessionKeyOnce();
+  if (memoryAiApiKey.length > 0 && provider === getActiveAiProviderSafe()) {
+    return memoryAiApiKey;
+  }
   return undefined;
 }
 
@@ -1135,6 +1150,9 @@ export function clearAiProviderApiKey(provider: AiProviderId): void {
     localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
   } catch {
     // storage unavailable
+  }
+  if (provider === 'openrouter' || provider === getActiveAiProviderSafe()) {
+    clearAiSessionApiKey();
   }
 }
 
@@ -1370,7 +1388,12 @@ function isValidAiReasoningEffort(v: unknown): v is AiReasoningEffort {
 }
 
 function isValidAiToolPolicy(v: unknown): v is AiToolPolicy {
-  return v === 'ask' || v === 'read_only_auto' || v === 'full_auto';
+  return v === 'ask' || v === 'auto_readonly' || v === 'full_auto';
+}
+
+function normalizeAiToolPolicy(v: unknown): AiToolPolicy | undefined {
+  if (v === 'read_only_auto') return 'auto_readonly';
+  return isValidAiToolPolicy(v) ? v : undefined;
 }
 
 export function clampAiTemperature(v: unknown, fallback = 0.2): number {
@@ -1383,9 +1406,9 @@ export function clampAiMaxOutputTokens(v: unknown, fallback = 4096): number {
   return Math.max(256, Math.min(32768, Math.round(v)));
 }
 
-export function clampAiMaxToolSteps(v: unknown, fallback = 12): number {
+export function clampAiMaxToolSteps(v: unknown, fallback = 5): number {
   if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
-  return Math.max(1, Math.min(50, Math.round(v)));
+  return Math.max(1, Math.min(5, Math.round(v)));
 }
 
 export function clampAiTokenBudget(v: unknown, fallback = 32000): number {
@@ -1456,17 +1479,17 @@ export function sanitizeAiProviderProfile(
   }
   const obj = raw as Record<string, unknown>;
   return {
-    baseUrl: obj.baseUrl !== undefined ? sanitizeBaseUrl(obj.baseUrl, def.baseUrl) : def.baseUrl,
-    modelId: obj.modelId !== undefined ? sanitizeModelId(obj.modelId, def.modelId) : def.modelId,
+    baseUrl: typeof obj.baseUrl === 'string' ? sanitizeBaseUrl(obj.baseUrl, def.baseUrl) : def.baseUrl,
+    modelId: typeof obj.modelId === 'string' ? sanitizeModelId(obj.modelId, def.modelId) : def.modelId,
     reasoningEffort: isValidAiReasoningEffort(obj.reasoningEffort)
       ? obj.reasoningEffort
       : def.reasoningEffort,
     temperature:
-      obj.temperature !== undefined
+      typeof obj.temperature === 'number' && Number.isFinite(obj.temperature)
         ? clampAiTemperature(obj.temperature, def.temperature)
         : def.temperature,
     maxOutputTokens:
-      obj.maxOutputTokens !== undefined
+      typeof obj.maxOutputTokens === 'number' && Number.isFinite(obj.maxOutputTokens)
         ? clampAiMaxOutputTokens(obj.maxOutputTokens, def.maxOutputTokens)
         : def.maxOutputTokens,
   };
@@ -1620,7 +1643,7 @@ export function getDefaultSettings(): StudioSettings {
     aiToolPolicy: 'ask',
     aiToolAllowlist: getDefaultAiToolAllowlist(),
     aiFallbackProvider: 'none',
-    aiMaxToolSteps: 12,
+    aiMaxToolSteps: 5,
     aiTokenBudget: 32000,
   };
 }
@@ -1660,7 +1683,9 @@ export function sanitizeSettingsPatch(
 ): Partial<StudioSettings> {
   const out: Partial<StudioSettings> = {};
   if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
-  if (raw.tooltipDelayMs !== undefined) out.tooltipDelayMs = normalizeDelayMs(raw.tooltipDelayMs);
+  if (typeof raw.tooltipDelayMs === 'number' && Number.isFinite(raw.tooltipDelayMs)) {
+    out.tooltipDelayMs = normalizeDelayMs(raw.tooltipDelayMs);
+  }
   if (typeof raw.tooltipShowShortcuts === 'boolean') {
     out.tooltipShowShortcuts = raw.tooltipShowShortcuts;
   }
@@ -1692,9 +1717,16 @@ export function sanitizeSettingsPatch(
   if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
   if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
   if (isValidDensity(raw.uiDensity)) out.uiDensity = raw.uiDensity;
-  if (raw.fontScale !== undefined) out.fontScale = normalizeFontScale(raw.fontScale);
-  if (raw.uiBrightness !== undefined) out.uiBrightness = clampUiBrightness(raw.uiBrightness);
-  if (raw.defaultSpectraSplitPct !== undefined) {
+  if (typeof raw.fontScale === 'number' && Number.isFinite(raw.fontScale)) {
+    out.fontScale = normalizeFontScale(raw.fontScale);
+  }
+  if (typeof raw.uiBrightness === 'number' && Number.isFinite(raw.uiBrightness)) {
+    out.uiBrightness = clampUiBrightness(raw.uiBrightness);
+  }
+  if (
+    typeof raw.defaultSpectraSplitPct === 'number' &&
+    Number.isFinite(raw.defaultSpectraSplitPct)
+  ) {
     out.defaultSpectraSplitPct = clampSpectraSplitPct(raw.defaultSpectraSplitPct);
   }
   if (typeof raw.reducedMotion === 'boolean') out.reducedMotion = raw.reducedMotion;
@@ -1702,10 +1734,10 @@ export function sanitizeSettingsPatch(
   if (isValidScale(raw.defaultScale)) out.defaultScale = raw.defaultScale;
   if (typeof raw.showPerfFooter === 'boolean') out.showPerfFooter = raw.showPerfFooter;
 
-  if (raw.terminalFontSize !== undefined) {
+  if (typeof raw.terminalFontSize === 'number' && Number.isFinite(raw.terminalFontSize)) {
     out.terminalFontSize = clampTerminalFontSize(raw.terminalFontSize);
   }
-  if (raw.terminalHeightPx !== undefined) {
+  if (typeof raw.terminalHeightPx === 'number' && Number.isFinite(raw.terminalHeightPx)) {
     out.terminalHeightPx = clampTerminalHeightPx(raw.terminalHeightPx);
   }
   if (typeof raw.terminalAutoSaveArtifacts === 'boolean') {
@@ -1713,15 +1745,17 @@ export function sanitizeSettingsPatch(
   }
 
   if (isValidRenderer(raw.rendererPreference)) out.rendererPreference = raw.rendererPreference;
-  if (raw.svoBrickBudgetMb !== undefined) {
+  if (typeof raw.svoBrickBudgetMb === 'number' && Number.isFinite(raw.svoBrickBudgetMb)) {
     out.svoBrickBudgetMb = normalizeBrickBudget(raw.svoBrickBudgetMb);
   }
-  if (raw.fpsCap !== undefined) out.fpsCap = normalizeFpsCap(raw.fpsCap);
+  if (raw.fpsCap === 30 || raw.fpsCap === 60 || raw.fpsCap === 120 || raw.fpsCap === 0) {
+    out.fpsCap = normalizeFpsCap(raw.fpsCap);
+  }
   if (typeof raw.powerSaveMode === 'boolean') out.powerSaveMode = raw.powerSaveMode;
   if (isValidProjection(raw.defaultCameraProjection)) {
     out.defaultCameraProjection = raw.defaultCameraProjection;
   }
-  if (raw.viewportExposure !== undefined) {
+  if (typeof raw.viewportExposure === 'number' && Number.isFinite(raw.viewportExposure)) {
     out.viewportExposure = clampViewportExposure(raw.viewportExposure);
   }
 
@@ -1729,12 +1763,26 @@ export function sanitizeSettingsPatch(
   if (isValidLsfMode(raw.lsfMode)) out.lsfMode = raw.lsfMode;
   if (isValidVelocityFrame(raw.velocityFrame)) out.velocityFrame = raw.velocityFrame;
   if (isValidIonizationTable(raw.ionizationTable)) out.ionizationTable = raw.ionizationTable;
-  if (raw.continuumOrder !== undefined) out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
+  if (typeof raw.continuumOrder === 'number' && Number.isFinite(raw.continuumOrder)) {
+    out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
+  }
   if (isValidCosmology(raw.cosmologyPreset)) out.cosmologyPreset = raw.cosmologyPreset;
 
-  if (raw.cacheQuotaMb !== undefined) out.cacheQuotaMb = normalizeCacheQuota(raw.cacheQuotaMb);
-  if (raw.slurmPartition !== undefined) out.slurmPartition = sanitizePartition(raw.slurmPartition);
-  if (raw.slurmCores !== undefined) out.slurmCores = clampSlurmCores(raw.slurmCores);
+  if (
+    raw.cacheQuotaMb === 256 ||
+    raw.cacheQuotaMb === 512 ||
+    raw.cacheQuotaMb === 1024 ||
+    raw.cacheQuotaMb === 2048 ||
+    raw.cacheQuotaMb === 4096
+  ) {
+    out.cacheQuotaMb = normalizeCacheQuota(raw.cacheQuotaMb);
+  }
+  if (typeof raw.slurmPartition === 'string') {
+    out.slurmPartition = sanitizePartition(raw.slurmPartition);
+  }
+  if (typeof raw.slurmCores === 'number' && Number.isFinite(raw.slurmCores)) {
+    out.slurmCores = clampSlurmCores(raw.slurmCores);
+  }
   if (
     raw.backendModeByToolkit &&
     typeof raw.backendModeByToolkit === 'object' &&
@@ -1747,10 +1795,10 @@ export function sanitizeSettingsPatch(
     ? raw.aiProvider
     : (currentProvider ?? 'anthropic');
   if (isValidAiProvider(raw.aiProvider)) out.aiProvider = raw.aiProvider;
-  if (raw.aiBaseUrl !== undefined) {
+  if (typeof raw.aiBaseUrl === 'string') {
     out.aiBaseUrl = sanitizeBaseUrl(raw.aiBaseUrl, AI_PROVIDER_DEFAULTS[effectiveProvider].baseUrl);
   }
-  if (raw.aiModelId !== undefined) {
+  if (typeof raw.aiModelId === 'string') {
     out.aiModelId = sanitizeModelId(raw.aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
   }
   if (typeof raw.aiUseServerEnv === 'boolean') {
@@ -1766,7 +1814,8 @@ export function sanitizeSettingsPatch(
     }
     out.aiProfiles = profiles;
   }
-  if (isValidAiToolPolicy(raw.aiToolPolicy)) out.aiToolPolicy = raw.aiToolPolicy;
+  const normalizedPolicy = normalizeAiToolPolicy(raw.aiToolPolicy);
+  if (normalizedPolicy) out.aiToolPolicy = normalizedPolicy;
   if (
     raw.aiToolAllowlist &&
     typeof raw.aiToolAllowlist === 'object' &&
@@ -1778,10 +1827,10 @@ export function sanitizeSettingsPatch(
     out.aiFallbackProvider =
       raw.aiFallbackProvider === effectiveProvider ? 'none' : raw.aiFallbackProvider;
   }
-  if (raw.aiMaxToolSteps !== undefined) {
+  if (typeof raw.aiMaxToolSteps === 'number' && Number.isFinite(raw.aiMaxToolSteps)) {
     out.aiMaxToolSteps = clampAiMaxToolSteps(raw.aiMaxToolSteps);
   }
-  if (raw.aiTokenBudget !== undefined) {
+  if (typeof raw.aiTokenBudget === 'number' && Number.isFinite(raw.aiTokenBudget)) {
     out.aiTokenBudget = clampAiTokenBudget(raw.aiTokenBudget);
   }
 
@@ -1856,6 +1905,9 @@ export function migratePersistedSettings(raw: Record<string, unknown>): Record<s
       migrated.themePreference = migrated.theme;
     }
   }
+  if (migrated.aiToolPolicy === 'read_only_auto') {
+    migrated.aiToolPolicy = 'auto_readonly';
+  }
   return migrated;
 }
 
@@ -1896,7 +1948,9 @@ export class SettingsStore {
     const persisted = normalizeAiSettingsPatch(readPersistedSettings(), defaults);
     const liveStudio = store.get();
 
-    const initialThemePref = persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
+    const urlTheme = readUrlThemeOverride();
+    const initialThemePref =
+      urlTheme ?? persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
     const initialTheme: ThemeMode =
       initialThemePref === 'system' ? resolveSystemTheme() : initialThemePref;
     const initialExperienceMode: ExperienceMode =
@@ -2084,7 +2138,10 @@ export class SettingsStore {
 
   getBackendMode(toolkitId: string): BackendExecutionMode {
     const key = toolkitId.trim().toLowerCase();
-    return this.state.backendModeByToolkit[key] ?? 'auto';
+    if (!key || !Object.prototype.hasOwnProperty.call(this.state.backendModeByToolkit, key)) {
+      return 'auto';
+    }
+    return this.state.backendModeByToolkit[key];
   }
 
   setBackendMode(toolkitId: string, mode: BackendExecutionMode): void {
