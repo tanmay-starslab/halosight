@@ -7,7 +7,7 @@
  * spectrum the pane shows, derives the website's quality flags and writes the CSV export.
  */
 import { API_BASE } from '../../api/coreClient';
-import { getIonAtomicLine, snrPerPixel } from '../../lib/kinematics';
+import { AOD_CONST, getIonAtomicLine, snrPerPixel } from '../../lib/kinematics';
 import type { IonSpectrum } from '../../types';
 
 /** Flag bits: values as fit.js / tngsight.vpfit FLAGS, plus CAP for "hit the component limit". */
@@ -17,8 +17,6 @@ const SAT_FLUX = 0.05;
 const SAT_TAU0 = 5;
 const DAMPED_LOGN = 19;
 const LOOSE_DEX = 1;
-// Savage & Sembach (1991): N_a = 3.768e14 / (f lambda[A]) * integral tau_a dv [km/s], cm^-2.
-const AOD_CONST = 3.768e14;
 const CHI2NU_POOR = 2;
 const BOUND_TOL = 1e-3;
 // cgs-core voigt_fit LOG_N_MIN/MAX and B_KMS_MIN/MAX: the LM box limits.
@@ -77,6 +75,8 @@ export interface FitInput {
   lsf: CosLsfId | null;
   /** S/N per resolution element, used when the spectrum carries no `fluxErr`. */
   snr: number;
+  /** Observed redshift z_obs used for observed-frame COS grating gating and pixel scale. */
+  redshift?: number;
 }
 
 /** Per-pixel 1 sigma: the error array the noise was drawn with, else the constant continuum sigma. */
@@ -111,6 +111,7 @@ export function buildFitRequest(inp: FitInput): Record<string, unknown> {
       },
     ],
     ...(inp.lsf ? { lsf: inp.lsf } : {}),
+    ...(inp.redshift && Number.isFinite(inp.redshift) && inp.redshift > 0 ? { redshift: inp.redshift } : {}),
     v_window_kms: vWin,
     max_components: FIT_MAX_COMPONENTS,
     delta_bic_threshold: 6,
@@ -280,7 +281,7 @@ export function fitCacheKey(inp: FitInput): string {
   mix(inp.spec.velocity);
   mix(inp.spec.noisy);
   mix(fitSigma(inp));
-  return `${inp.spec.ionId}|${inp.resolvingPower}|${inp.lsf ?? ''}|${(h >>> 0).toString(16)}`;
+  return `${inp.spec.ionId}|${inp.resolvingPower}|${inp.lsf ?? ''}|${inp.redshift ?? 0}|${(h >>> 0).toString(16)}`;
 }
 
 export async function requestIonFit(inp: FitInput, signal?: AbortSignal): Promise<IonFit> {

@@ -197,7 +197,7 @@ export function createTfEditor({onChange = () => {}} = {}) {
     sel = h.i; const B = item(); drag = {x: ev.clientX, y: ev.clientY, k: h.k, c: B.c, w: B.w, lo: B.lo, hi: B.hi, a: B.a, g: (B.g || [0, 1]).slice(), win: st.win.slice(), span: span(), shift: ev.shiftKey, geo: geom(), moved: false};
     try { cv.setPointerCapture(ev.pointerId); } catch { /* synthetic events */ }
     ev.preventDefault(); cv.focus({preventScroll: true}); syncInputs(); draw(); say(); });
-  const gShift = (g0, d) => { const s = g0[1] - g0[0], m = clamp((g0[0] + g0[1]) / 2 + d, s / 2, 1 - s / 2); return [r3(m - s / 2), r3(m + s / 2)]; };
+  const gShift = (g0, d) => { const a = clamp(Math.min(g0[0], g0[1]), 0, 1), b = clamp(Math.max(g0[0], g0[1]), 0, 1), s = b - a, m = clamp((a + b) / 2 + d, s / 2, 1 - s / 2); return [r3(m - s / 2), r3(m + s / 2)]; };
   cv.addEventListener("pointermove", ev => { if (!drag) { cv.style.cursor = hit(ev) ? "grab" : "ew-resize"; return; }
     const G = drag.geo, dx = (ev.clientX - drag.x) / G.w, dy = -(ev.clientY - drag.y) / (G.h - PADT - PADB);
     if (drag.pan) {
@@ -261,7 +261,16 @@ export function createTfEditor({onChange = () => {}} = {}) {
       if (st.twoD && ev.shiftKey) B.g = gShift(B.g || [0, 1], d / 2);
       else B.a = r3(clamp(B.a + d, 0, 1)); emit(true, "key"); say(); }
     else if (k === "+" || k === "=" || k === "-" || k === "_") { custom(); const f = k === "+" || k === "=" ? 1.15 : 1 / 1.15;
-      if (R) { const m = (B.lo + B.hi) / 2, h = Math.max(0.025, (B.hi - B.lo) / 2 * f); B.lo = r3(m - h); B.hi = r3(m + h); } else B.w = r3(clamp(B.w * f, 0.01, 2));
+      if (R) {
+        const fmin = fullMin(), fmax = fullMax(), m = (B.lo + B.hi) / 2, maxH = Math.max(0.025, (fmax - fmin) / 2);
+        const h = clamp((B.hi - B.lo) / 2 * f, 0.025, maxH);
+        let lo = clamp(m - h, fmin, Math.max(fmin, fmax - 0.05));
+        let hi = clamp(m + h, Math.min(fmax, lo + 0.05), fmax);
+        if (hi - lo < 0.05 && fmax - fmin >= 0.05) { if (hi >= fmax) lo = fmax - 0.05; else hi = lo + 0.05; }
+        B.lo = r3(lo); B.hi = r3(hi);
+        if (B.lo < st.win[0]) st.win[0] = r3(Math.max(fmin, B.lo));
+        if (B.hi > st.win[1]) st.win[1] = r3(Math.min(fmax, B.hi));
+      } else B.w = r3(clamp(B.w * f, 0.01, 2));
       emit(true, "key"); say(); }
     else if (k === "Delete" || k === "Backspace") del();
     else return;
@@ -283,8 +292,8 @@ export function createTfEditor({onChange = () => {}} = {}) {
   bandIn("#v3-tf-w", (B, v) => { B.w = posW(+v); });
   itemIn("#v3-tf-a", (B, v) => { B.a = r3(+v); });
   bandIn("#v3-tf-col", (B, v) => { if (/^#[0-9a-f]{6}$/i.test(v)) B.rgb = rgbOf(v); });
-  itemIn("#v3-tf-g0", (B, v) => { const g = B.g || [0, 1]; B.g = [r3(Math.min(+v, g[1] - 0.02)), g[1]]; });
-  itemIn("#v3-tf-g1", (B, v) => { const g = B.g || [0, 1]; B.g = [g[0], r3(Math.max(+v, g[0] + 0.02))]; });
+  itemIn("#v3-tf-g0", (B, v) => { const g = B.g || [0, 1]; const g1 = clamp(g[1], 0, 1); B.g = [r3(clamp(Math.min(+v, g1 - 0.02), 0, g1)), r3(g1)]; });
+  itemIn("#v3-tf-g1", (B, v) => { const g = B.g || [0, 1]; const g0 = clamp(g[0], 0, 1); B.g = [r3(g0), r3(clamp(Math.max(+v, g0 + 0.02), g0, 1))]; });
   q("#v3-tf-2d").addEventListener("change", ev => { st.twoD = ev.target.checked; custom(); emit(true, "2d"); });
   q("#v3-tf-shade").addEventListener("input", ev => { st.shade = +ev.target.value; emit(false, "shade"); });
   q("#v3-tf-shade").addEventListener("change", () => emit(true, "shade"));

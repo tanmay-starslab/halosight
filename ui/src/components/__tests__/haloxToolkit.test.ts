@@ -114,4 +114,22 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
     assert.ok(csv.includes('14.0000,'));
     assert.equal(Object.keys(HALOX_PRESET_MAP).length, 4);
   });
+
+  it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click jax install, upstream halox run, and CSV/JSON export', () => {
+    const modalSrc = readSrc('components/HaloxToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /id="halox-upload-btn"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /probeToolkitEnvReady\('jax'/);
+    assert.match(modalSrc, /\/api\/upstream-dynamics\/run/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /id="halox-install-env-btn"/);
+    assert.match(modalSrc, /id="halox-run-upstream-btn"/);
+    assert.match(modalSrc, /id="halox-json-btn"/);
+    assert.match(modalSrc, /id="halox-csv-btn"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /extractNumericPairs/);
+  });
 });

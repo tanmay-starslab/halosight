@@ -337,13 +337,15 @@ def canonical_key(object_id: str, level: int = 0, field: str = "density") -> str
 
 def parse_canonical_key(key: str) -> tuple[str, int, str]:
     """Parse ``{object_id}/L{level}/{field}`` into ``(object_id, level, field)``."""
-    parts = key.split("/")
-    if len(parts) != 3 or not parts[1].startswith("L"):
+    parts = key.rsplit("/", 2)
+    if (
+        len(parts) != 3
+        or not parts[1].startswith("L")
+        or len(parts[1]) < 2
+        or not (parts[1][1:].isascii() and parts[1][1:].isdigit())
+    ):
         raise ValueError(f"invalid canonical key {key!r}; expected '{{object_id}}/L{{level}}/{{field}}'")
-    try:
-        level = int(parts[1][1:])
-    except ValueError as exc:
-        raise ValueError(f"invalid level in canonical key {key!r}") from exc
+    level = int(parts[1][1:])
     return validate_key_parts(parts[0], level, parts[2])
 
 
@@ -848,6 +850,10 @@ class PackReader:
                     f"zlib entry {idx} has non-zero raw_len {raw_len} with zero compressed_len"
                 )
             if dtype != DTYPE_BYTES:
+                if dx == 0 or dy == 0 or dz == 0:
+                    raise PackFormatError(
+                        f"entry {idx} dtype {DTYPE_ID_TO_NAME[dtype]} requires non-zero dims, got {(dx, dy, dz)}"
+                    )
                 expected_bytes = dx * dy * dz * DTYPE_ELEM_SIZE[dtype]
                 if raw_len != expected_bytes:
                     raise PackFormatError(

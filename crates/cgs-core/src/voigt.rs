@@ -397,7 +397,7 @@ pub struct SynthesisConfig {
     pub lsf: Option<crate::cos_lsf::CosLsf>,
     /// Absorber redshift `z` used to map rest-frame transition wavelengths into the observed frame
     /// `(1 + z) * lambda_rest` when gating and evaluating tabulated instrument LSFs (default `0.0`).
-    #[serde(default)]
+    #[serde(default, alias = "z_obs")]
     pub redshift: f64,
     /// Resolving power for EUV lines (100--912 A); None falls back to `resolving_power`.
     #[serde(default)]
@@ -1415,6 +1415,30 @@ fn build_coarse_lsf_bins(n: usize, m: usize, step: f64) -> Vec<(usize, usize)> {
     bins
 }
 
+/// Extend a uniform velocity grid `vel` by `pad` pixels of spacing `dv` on each side so
+/// optical depth `tau(v)` can be evaluated beyond the window edges before LSF convolution.
+pub(crate) fn build_padded_vel_grid(vel: &[f64], dv: f64, pad: usize) -> Vec<f64> {
+    let n = vel.len();
+    if pad == 0 || n == 0 {
+        return vel.to_vec();
+    }
+    let mut out = Vec::with_capacity(n + 2 * pad);
+    let (first, last) = (vel[0], vel[n - 1]);
+    let step = if n >= 2 && last < first {
+        -dv.abs()
+    } else {
+        dv.abs()
+    };
+    for k in (1..=pad).rev() {
+        out.push(first - (k as f64) * step);
+    }
+    out.extend_from_slice(vel);
+    for k in 1..=pad {
+        out.push(last + (k as f64) * step);
+    }
+    out
+}
+
 impl LsfPlan {
     /// Build a reusable LSF plan matching [`synthesize_ion_spectrum`]'s exact precedence:
     /// when `cos_lsf` is `Some(lsf)` and [`crate::cos_lsf::CosLsf::table_covers`] the
@@ -1436,7 +1460,8 @@ impl LsfPlan {
                 if lsf.uses_fft(n, dv, lambda_obs_a) {
                     return Self::CosFft { lsf, dv, lambda_a: lambda_obs_a };
                 }
-                let mut kernel = lsf.kernel(lambda_obs_a, dv, n);
+                let mut kernel =
+                    lsf.kernel(lambda_obs_a, dv, crate::cos_lsf::MAX_CONVOLVE_RADIUS);
                 let radius = kernel.len() / 2;
                 // Reverse asymmetric COS LSF kernel so `convolve_lsf_with_kernel_into`
                 // computes true convolution `sum_k flux[i - k] * L(k * dv)` matching `CosLsf`.
@@ -1476,6 +1501,50 @@ impl LsfPlan {
             }
         }
         Self::None
+    }
+
+    /// Extra velocity pixels needed on each side of a data grid so `tau(v)` can be evaluated
+    /// beyond the window edges before LSF convolution (0 when no LSF or coarse-grid Gaussian).
+    #[inline]
+    pub(crate) fn pad_radius(&self) -> usize {
+        match self {
+            Self::None | Self::Coarse { .. } => 0,
+            Self::Direct { radius, .. } => *radius,
+            Self::CosFft { lsf, dv, lambda_a } => {
+                lsf.kernel_radius(*lambda_a, *dv, crate::cos_lsf::MAX_CONVOLVE_RADIUS)
+            }
+        }
+    }
+
+    /// Valid-mode convolution of `padded_flux` (length `out.len() + 2 * self.pad_radius()`)
+    /// into `out`, avoiding edge-clamping bias when absorption falls near the window boundary.
+    #[inline]
+    pub(crate) fn convolve_padded_into(&self, padded_flux: &[f64], out: &mut [f64]) {
+        let n = out.len();
+        let pad = self.pad_radius();
+        if pad == 0 || padded_flux.len() != n + 2 * pad {
+            self.convolve_into(&padded_flux[..n], out);
+            return;
+        }
+        match self {
+            Self::Direct { kernel, .. } => {
+                let klen = kernel.len();
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let src = &padded_flux[i..i + klen];
+                    let mut acc = 0.0;
+                    for (&f, &w) in src.iter().zip(kernel.iter()) {
+                        acc += f * w;
+                    }
+                    *slot = acc;
+                }
+            }
+            Self::CosFft { lsf, dv, lambda_a } => {
+                let mut tmp = vec![0.0_f64; padded_flux.len()];
+                lsf.convolve_into(padded_flux, *dv, *lambda_a, &mut tmp);
+                out.copy_from_slice(&tmp[pad..pad + n]);
+            }
+            _ => self.convolve_into(&padded_flux[..n], out),
+        }
     }
 
     /// Convolve `flux` into `out` using the precomputed plan (zero per-call heap allocations
@@ -1684,16 +1753,29 @@ fn eval_voigt_model(
     let lambda_cm = spec.lambda_a * 1e-8;
     let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
-    let mut tau = vec![0.0_f64; v_grid.len()];
-    let mut u_buf = vec![0.0_f64; v_grid.len()];
-    let mut h_buf = vec![0.0_f64; v_grid.len()];
-    let mut comp_tau = vec![0.0_f64; v_grid.len()];
+    let (plan, v_model) = if let Some(r) = resolving_power {
+        if r > 10.0 && v_grid.len() >= 3 {
+            let dv = (v_grid[1] - v_grid[0]).abs();
+            let plan = LsfPlan::build(v_grid.len(), dv, spec.lambda_a, Some(r), None);
+            let v_model = build_padded_vel_grid(v_grid, dv, plan.pad_radius());
+            (plan, v_model)
+        } else {
+            (LsfPlan::None, v_grid.to_vec())
+        }
+    } else {
+        (LsfPlan::None, v_grid.to_vec())
+    };
+    let n_m = v_model.len();
+    let mut tau = vec![0.0_f64; n_m];
+    let mut u_buf = vec![0.0_f64; n_m];
+    let mut h_buf = vec![0.0_f64; n_m];
+    let mut comp_tau = vec![0.0_f64; n_m];
 
     for comp in components {
         eval_component_tau_into(
             a_prefactor,
             coeff_tau,
-            v_grid,
+            &v_model,
             comp,
             &mut u_buf,
             &mut h_buf,
@@ -1704,11 +1786,10 @@ fn eval_voigt_model(
         }
     }
     let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
-    if let Some(r) = resolving_power {
-        if r > 10.0 && v_grid.len() >= 2 {
-            let dv = (v_grid[1] - v_grid[0]).abs();
-            return convolve_lsf(&flux, dv, r);
-        }
+    if v_grid.len() >= 3 && !matches!(plan, LsfPlan::None) {
+        let mut out = vec![0.0_f64; v_grid.len()];
+        plan.convolve_padded_into(&flux, &mut out);
+        return out;
     }
     flux
 }
@@ -1786,7 +1867,20 @@ pub fn fit_voigt_components_with_lsf_at_z(
         };
     }
 
-    let v_slice = &v_grid[..n];
+    // Ensure ascending velocity order before convolution so asymmetric COS LSF wings are never
+    // mirror-flipped when a caller passes a descending grid.
+    let descending = v_grid[0].is_finite()
+        && v_grid[n - 1].is_finite()
+        && v_grid[0] > v_grid[n - 1];
+    let (v_owned, f_owned, e_owned): (Vec<f64>, Vec<f64>, Vec<f64>);
+    let (v_slice, flux_in, err_in): (&[f64], &[f64], &[f64]) = if descending {
+        v_owned = v_grid[..n].iter().rev().copied().collect();
+        f_owned = flux_obs[..n].iter().rev().copied().collect();
+        e_owned = flux_err[..n].iter().rev().copied().collect();
+        (&v_owned, &f_owned, &e_owned)
+    } else {
+        (&v_grid[..n], &flux_obs[..n], &flux_err[..n])
+    };
     let mut v_lo = f64::INFINITY;
     let mut v_hi = f64::NEG_INFINITY;
     let mut n_finite = 0usize;
@@ -1805,11 +1899,11 @@ pub fn fit_voigt_components_with_lsf_at_z(
         };
     }
 
-    let clean_flux: Vec<f64> = flux_obs[..n]
+    let clean_flux: Vec<f64> = flux_in
         .iter()
         .map(|&f| if f.is_finite() { f } else { 1.0 })
         .collect();
-    let clean_err: Vec<f64> = flux_err[..n]
+    let clean_err: Vec<f64> = err_in
         .iter()
         .map(|&e| if e.is_finite() && e > 0.0 { e } else { 0.05 })
         .collect();
@@ -1904,15 +1998,22 @@ pub fn fit_voigt_components_with_lsf_at_z(
     let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
     let lambda_obs_a = spec.lambda_a * (1.0 + z_eff);
     let lsf_plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
+    let pad = if all_v_finite {
+        lsf_plan.pad_radius()
+    } else {
+        0
+    };
+    let v_model = build_padded_vel_grid(v_eval, dv, pad);
+    let n_model = v_model.len();
 
     // Pre-allocate reusable scratch buffers and per-component optical depth cache so the
     // coordinate-refinement loop performs zero per-trial heap allocations and only recomputes
     // the single component being perturbed (and rescales linearly for log10_N trials).
-    let mut u_buf = vec![0.0_f64; n];
-    let mut h_buf = vec![0.0_f64; n];
-    let mut other_tau = vec![0.0_f64; n];
-    let mut cand_tau = vec![0.0_f64; n];
-    let mut flux_buf = vec![0.0_f64; n];
+    let mut u_buf = vec![0.0_f64; n_model];
+    let mut h_buf = vec![0.0_f64; n_model];
+    let mut other_tau = vec![0.0_f64; n_model];
+    let mut cand_tau = vec![0.0_f64; n_model];
+    let mut flux_buf = vec![0.0_f64; n_model];
     let mut model_buf = vec![0.0_f64; n];
     let inv_err: Vec<f64> = clean_err.iter().map(|&e| 1.0 / e.max(0.005)).collect();
 
@@ -1920,11 +2021,11 @@ pub fn fit_voigt_components_with_lsf_at_z(
     let mut comp_taus: Vec<Vec<f64>> = components
         .iter()
         .map(|comp| {
-            let mut ct = vec![0.0_f64; n];
+            let mut ct = vec![0.0_f64; n_model];
             eval_component_tau_into(
                 a_prefactor,
                 coeff_tau,
-                v_eval,
+                &v_model,
                 comp,
                 &mut u_buf,
                 &mut h_buf,
@@ -1942,7 +2043,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
         .collect();
 
     let eval_flux_and_chi2 = |flux_buf: &[f64], model_buf: &mut [f64]| -> f64 {
-        lsf_plan.convolve_into(flux_buf, model_buf);
+        lsf_plan.convolve_padded_into(flux_buf, model_buf);
         let mut c2 = 0.0;
         if all_v_finite {
             for i in 0..n {
@@ -1962,7 +2063,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
     };
 
     // Initial total optical depth, model flux, and chi^2
-    for p in 0..n {
+    for p in 0..n_model {
         let mut t = 0.0;
         for ct in &comp_taus {
             t += ct[p];
@@ -2006,11 +2107,11 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 let n_scale = 10.0_f64.powf(cand - orig);
                 let ct_k = &comp_taus[k];
                 if n_comp == 1 {
-                    for p in 0..n {
+                    for p in 0..n_model {
                         flux_buf[p] = (-(ct_k[p] * n_scale).min(500.0)).exp();
                     }
                 } else {
-                    for p in 0..n {
+                    for p in 0..n_model {
                         flux_buf[p] = (-(other_tau[p] + ct_k[p] * n_scale).min(500.0)).exp();
                     }
                 }
@@ -2036,7 +2137,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    v_eval,
+                    &v_model,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,
@@ -2044,11 +2145,11 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 );
                 if all_v_finite {
                     if n_comp == 1 {
-                        for p in 0..n {
+                        for p in 0..n_model {
                             flux_buf[p] = (-cand_tau[p].min(500.0)).exp();
                         }
                     } else {
-                        for p in 0..n {
+                        for p in 0..n_model {
                             flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
                         }
                     }
@@ -2086,7 +2187,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    v_eval,
+                    &v_model,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,
@@ -2094,11 +2195,11 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 );
                 if all_v_finite {
                     if n_comp == 1 {
-                        for p in 0..n {
+                        for p in 0..n_model {
                             flux_buf[p] = (-cand_tau[p].min(500.0)).exp();
                         }
                     } else {
-                        for p in 0..n {
+                        for p in 0..n_model {
                             flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
                         }
                     }
@@ -2127,6 +2228,9 @@ pub fn fit_voigt_components_with_lsf_at_z(
         }
     }
 
+    if descending {
+        best_model.reverse();
+    }
     let dof = (n_finite as isize - (3 * components.len()) as isize).max(1) as f64;
     VoigtFitResult {
         components,
@@ -3221,9 +3325,12 @@ mod tests {
                 fit_mode2.reduced_chi2
             );
 
-            // Model flux inside the fitter must match CosLsf::convolve to machine precision
-            let fitted_true = eval_voigt_model(ion, &v_grid, &fit_mode1.components, None);
-            let expected_model = cos.convolve(&fitted_true, dv, lam_obs);
+            // Model flux inside the fitter must match padded CosLsf::convolve to machine precision
+            let plan_ref = LsfPlan::build(n, dv, lam_obs, None, Some(cos));
+            let v_pad = build_padded_vel_grid(&v_grid, dv, plan_ref.pad_radius());
+            let fitted_true = eval_voigt_model(ion, &v_pad, &fit_mode1.components, None);
+            let mut expected_model = vec![0.0_f64; n];
+            plan_ref.convolve_padded_into(&fitted_true, &mut expected_model);
             let max_model_diff = fit_mode1
                 .model_flux
                 .iter()
@@ -3300,8 +3407,12 @@ mod tests {
         let sp = synthesize_ion_spectrum(IonId::OVI, &[sample], &cfg);
         assert!(sp.lsf_warning.is_none());
         let fit = sp.voigt_fit.as_ref().expect("voigt_fit must be present");
-        let fitted_true = eval_voigt_model(IonId::OVI, &sp.velocity_kms, &fit.components, None);
-        let expected_cos = cos.convolve(&fitted_true, 2.0, sp.lambda_a * (1.0 + z_ovi));
+        let lam_obs_sp = sp.lambda_a * (1.0 + z_ovi);
+        let plan_ref = LsfPlan::build(sp.velocity_kms.len(), 2.0, lam_obs_sp, None, Some(cos));
+        let v_pad = build_padded_vel_grid(&sp.velocity_kms, 2.0, plan_ref.pad_radius());
+        let fitted_true = eval_voigt_model(IonId::OVI, &v_pad, &fit.components, None);
+        let mut expected_cos = vec![0.0_f64; sp.velocity_kms.len()];
+        plan_ref.convolve_padded_into(&fitted_true, &mut expected_cos);
         let max_diff = fit
             .model_flux
             .iter()
@@ -4016,6 +4127,56 @@ mod tests {
             let f_clean = eval_voigt_model(IonId::CIV, &v_grid, &truth, Some(25_000.0));
             let fit = fit_voigt_components(IonId::CIV, &v_grid, &f_clean, &err, Some(25_000.0), 5);
             assert_components_recovered(&fit, &truth, 0.03, 0.8, 0.8);
+        }
+    }
+
+    #[test]
+    fn r13_fit_voigt_components_descending_v_grid_parity_with_cos_g160m() {
+        let v_asc: Vec<f64> = (-150..=150).map(|i| i as f64 * 2.0).collect();
+        let truth = vec![VoigtComponent {
+            log10_n_cm2: 14.3,
+            b_kms: 15.0,
+            v_center_kms: 10.0,
+        }];
+        let f_true = eval_voigt_model(IonId::CIV, &v_asc, &truth, None);
+        let f_asc = crate::cos_lsf::CosLsf::CosG160mLp4.convolve(
+            &f_true,
+            2.0,
+            IonId::CIV.spec().lambda_a,
+        );
+        let err = vec![0.01; v_asc.len()];
+
+        let v_desc: Vec<f64> = v_asc.iter().rev().copied().collect();
+        let f_desc: Vec<f64> = f_asc.iter().rev().copied().collect();
+
+        let fit_asc = fit_voigt_components_with_lsf(
+            IonId::CIV,
+            &v_asc,
+            &f_asc,
+            &err,
+            Some(18_000.0),
+            Some(crate::cos_lsf::CosLsf::CosG160mLp4),
+            3,
+        );
+        let fit_desc = fit_voigt_components_with_lsf(
+            IonId::CIV,
+            &v_desc,
+            &f_desc,
+            &err,
+            Some(18_000.0),
+            Some(crate::cos_lsf::CosLsf::CosG160mLp4),
+            3,
+        );
+
+        assert_eq!(fit_asc.components.len(), fit_desc.components.len());
+        for (a, d) in fit_asc.components.iter().zip(&fit_desc.components) {
+            assert!((a.log10_n_cm2 - d.log10_n_cm2).abs() < 1e-12);
+            assert!((a.b_kms - d.b_kms).abs() < 1e-12);
+            assert!((a.v_center_kms - d.v_center_kms).abs() < 1e-12);
+        }
+        let model_desc_rev: Vec<f64> = fit_desc.model_flux.iter().rev().copied().collect();
+        for (i, (&a, &d)) in fit_asc.model_flux.iter().zip(&model_desc_rev).enumerate() {
+            assert!((a - d).abs() < 1e-12, "model_flux[{i}]: {a} vs {d}");
         }
     }
 }

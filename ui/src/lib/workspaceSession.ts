@@ -22,6 +22,7 @@ import type {
   IconStyleId,
   ThemePreference,
 } from '../state/settingsStore';
+import { isTransferFunction2DPresetId, type TransferFunction2DPresetId } from './transferFunction2d';
 import type { WorkspaceId } from '../state/workspaceRouter';
 
 export const WORKSPACE_SESSION_SCHEMA = 'halosight.workspace-session' as const;
@@ -71,6 +72,8 @@ export interface WorkspaceSessionBundleV1 {
   sightline: WorkspaceSessionSightlineSpec;
   colormap: ColormapId;
   activeField?: FieldId;
+  transferFunction2dPreset?: TransferFunction2DPresetId | null;
+  tfs?: Record<string, string>;
   backendModeByToolkit: Record<string, BackendExecutionMode>;
 }
 
@@ -102,6 +105,8 @@ export interface WorkspaceSessionCaptureInput {
   ray: RayGeometry;
   colormap: ColormapId;
   activeField?: FieldId;
+  transferFunction2dPreset?: TransferFunction2DPresetId | null;
+  tfs?: Record<string, string>;
   backendModeByToolkit: Record<string, BackendExecutionMode>;
 }
 
@@ -119,6 +124,8 @@ export interface WorkspaceSessionApplyAdapters {
   setIconAndLogoStyle: (iconStyle: IconStyleId, brandLogo: BrandLogoId) => void;
   setSightline: (sightline: WorkspaceSessionSightlineSpec) => void;
   setColormap: (colormap: ColormapId, activeField?: FieldId) => void;
+  setTransferFunction2dPreset?: (presetId: TransferFunction2DPresetId | null) => void;
+  setTfs?: (tfs: Record<string, string>) => void;
   setBackendModeOverrides: (overrides: Record<string, BackendExecutionMode>) => void;
 }
 
@@ -329,6 +336,18 @@ export function canonicalizeWorkspaceSession(
     },
     colormap: bundle.colormap,
     ...(bundle.activeField !== undefined ? { activeField: bundle.activeField } : {}),
+    ...(bundle.transferFunction2dPreset !== undefined
+      ? { transferFunction2dPreset: bundle.transferFunction2dPreset }
+      : {}),
+    ...(bundle.tfs && Object.keys(bundle.tfs).length > 0
+      ? {
+          tfs: Object.fromEntries(
+            Object.entries(bundle.tfs)
+              .filter(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string' && v.length > 0)
+              .sort(([a], [b]) => a.localeCompare(b)),
+          ),
+        }
+      : {}),
     backendModeByToolkit: sortBackendModes(bundle.backendModeByToolkit),
   };
   return out;
@@ -378,6 +397,10 @@ export function captureWorkspaceSession(
     },
     colormap: input.colormap,
     activeField: input.activeField,
+    ...(input.transferFunction2dPreset !== undefined
+      ? { transferFunction2dPreset: input.transferFunction2dPreset }
+      : {}),
+    ...(input.tfs && Object.keys(input.tfs).length > 0 ? { tfs: input.tfs } : {}),
     backendModeByToolkit: cleanOverrides,
   });
 }
@@ -588,6 +611,26 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
   ) {
     return fail('INVALID_FIELD', 'Field "activeField" is not a recognized field identifier.');
   }
+  if (
+    raw.transferFunction2dPreset !== undefined &&
+    raw.transferFunction2dPreset !== null &&
+    (typeof raw.transferFunction2dPreset !== 'string' || !isTransferFunction2DPresetId(raw.transferFunction2dPreset))
+  ) {
+    return fail('INVALID_FIELD', 'Field "transferFunction2dPreset" is not a recognized 2D TF preset.');
+  }
+  let cleanTfs: Record<string, string> | undefined;
+  if (raw.tfs !== undefined) {
+    if (!isPlainRecord(raw.tfs)) {
+      return fail('INVALID_FIELD', 'Field "tfs" must be a key-value map of encoded transfer functions.');
+    }
+    cleanTfs = {};
+    for (const [k, v] of Object.entries(raw.tfs)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(k) || !/^[A-Za-z][A-Za-z0-9_]*$/.test(k) || typeof v !== 'string' || v.length > 1024) {
+        return fail('INVALID_FIELD', `Invalid transfer function entry for field "${k}".`);
+      }
+      if (v.length > 0) cleanTfs[k] = v;
+    }
+  }
 
   // 8. Backend mode overrides
   if (!isPlainRecord(raw.backendModeByToolkit)) {
@@ -647,6 +690,10 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
     },
     colormap: raw.colormap as ColormapId,
     ...(raw.activeField !== undefined ? { activeField: raw.activeField as FieldId } : {}),
+    ...(raw.transferFunction2dPreset !== undefined
+      ? { transferFunction2dPreset: raw.transferFunction2dPreset as TransferFunction2DPresetId | null }
+      : {}),
+    ...(cleanTfs && Object.keys(cleanTfs).length > 0 ? { tfs: cleanTfs } : {}),
     backendModeByToolkit: cleanOverrides,
   });
 
@@ -763,6 +810,14 @@ export function applyWorkspaceSession(
 
   // 6. Active colormap & field
   adapters.setColormap(session.colormap, session.activeField);
+
+  // 6b. Optional 2D TF preset and per-field encoded TFs
+  if (session.transferFunction2dPreset !== undefined) {
+    adapters.setTransferFunction2dPreset?.(session.transferFunction2dPreset);
+  }
+  if (session.tfs && Object.keys(session.tfs).length > 0) {
+    adapters.setTfs?.({ ...session.tfs });
+  }
 
   // 7. Active sightline
   adapters.setSightline({ ...session.sightline });

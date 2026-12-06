@@ -177,6 +177,11 @@ where
     /// Clock-injectable insert for deterministic testing.
     pub fn insert_at(&mut self, key: K, value: V, byte_size: usize, now: Instant) -> usize {
         if self.max_entries == 0 || byte_size > self.max_bytes {
+            // Evict any stale entry under `key` before rejecting an oversized update.
+            if let Some(old) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+                return 1;
+            }
             return 0;
         }
 
@@ -352,22 +357,27 @@ pub struct CircuitPermit {
 }
 
 impl CircuitPermit {
-    /// Record a successful/reachable upstream response, resetting the host circuit to `Closed`.
+    /// Record a successful/reachable upstream response, resetting the host circuit to `Closed`
+    /// only if this permit is still valid for the circuit's current state/generation.
     pub fn record_success(mut self) {
         self.settled = true;
-        self.registry.record_success(&self.key);
+        self.registry
+            .record_permit_success(&self.key, self.probe_generation);
     }
 
-    /// Record an upstream failure.
+    /// Record an upstream failure, enforcing state/generation checks so stale permits cannot
+    /// interfere with an `Open` circuit or an active `HalfOpen` probe.
     pub fn record_failure(mut self) {
         self.settled = true;
-        self.registry.record_failure(&self.key);
+        self.registry
+            .record_permit_failure_at(&self.key, self.probe_generation, Instant::now());
     }
 
     /// Record an upstream failure at an explicit timestamp (primarily for deterministic tests).
     pub fn record_failure_at(mut self, now: Instant) {
         self.settled = true;
-        self.registry.record_failure_at(&self.key, now);
+        self.registry
+            .record_permit_failure_at(&self.key, self.probe_generation, now);
     }
 }
 
@@ -482,6 +492,68 @@ impl CircuitBreakerRegistry {
             // removing it keeps the host table compact for healthy upstreams.
             guard.remove(&key);
         }
+    }
+
+    /// Permit-aware success settlement:
+    /// - A `Closed` permit (`probe_generation == None`) must NOT reset an `Open` or `HalfOpen`
+    ///   circuit tripped by another concurrent request.
+    /// - A `HalfOpen` probe permit (`probe_generation == Some(gen)`) only resets the circuit if
+    ///   it still owns the active probe generation.
+    fn record_permit_success(&self, key: &str, probe_generation: Option<u64>) {
+        if let Ok(mut guard) = self.hosts.lock() {
+            match probe_generation {
+                None => {
+                    if let Some(entry) = guard.get(key) {
+                        if entry.open_until.is_some() || entry.probe_in_flight {
+                            return;
+                        }
+                    }
+                    guard.remove(key);
+                }
+                Some(gen) => {
+                    if let Some(entry) = guard.get(key) {
+                        if entry.probe_in_flight && entry.probe_generation == gen {
+                            guard.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Permit-aware failure settlement:
+    /// - A stale `Closed` permit (`probe_generation == None`) must NOT abort an active `HalfOpen`
+    ///   probe or extend an already-`Open` breaker.
+    /// - A `HalfOpen` probe permit (`probe_generation == Some(gen)`) only re-opens the circuit if
+    ///   it still owns the active probe generation.
+    fn record_permit_failure_at(&self, key: &str, probe_generation: Option<u64>, now: Instant) {
+        let Ok(mut guard) = self.hosts.lock() else {
+            return;
+        };
+        match probe_generation {
+            None => {
+                if let Some(entry) = guard.get(key) {
+                    if entry.open_until.is_some() || entry.probe_in_flight {
+                        return;
+                    }
+                }
+            }
+            Some(gen) => {
+                let Some(entry) = guard.get_mut(key) else {
+                    return;
+                };
+                if !(entry.probe_in_flight && entry.probe_generation == gen) {
+                    return;
+                }
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                entry.last_activity = Some(now);
+                entry.open_until = Some(now + self.cooldown);
+                entry.probe_in_flight = false;
+                return;
+            }
+        }
+        drop(guard);
+        self.record_failure_at(key, now);
     }
 
     /// Record an upstream failure. Trips the circuit after `failure_threshold` consecutive
@@ -814,5 +886,65 @@ mod tests {
         let (hit, ev) = lookup_rwlock_cache(&lock, &"a".to_string());
         assert_eq!(hit, Some(1u32));
         assert_eq!(ev, 0);
+    }
+
+    #[test]
+    fn test_lru_cache_evicts_stale_key_on_oversized_overwrite() {
+        let mut cache: LruTtlCache<String, String> =
+            LruTtlCache::new(4, 100, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(cache.insert_at("k".into(), "stale".into(), 40, t0), 0);
+        assert_eq!(cache.total_bytes(), 40);
+        assert!(cache.contains_fresh_at(&"k".into(), t0));
+
+        // Overwrite with an entry larger than max_bytes (100): must evict stale "k"
+        let evicted = cache.insert_at("k".into(), "too-big".into(), 150, t0 + Duration::from_secs(1));
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(
+            !cache.contains_fresh_at(&"k".into(), t0 + Duration::from_secs(1)),
+            "stale cached value must be evicted on oversized overwrite"
+        );
+    }
+
+    #[test]
+    fn test_circuit_permit_stale_closed_cannot_reset_open_or_abort_half_open_probe() {
+        let cb = CircuitBreakerRegistry::new(1, Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        // Two concurrent Closed permits issued before failure
+        let p1 = cb.allow_request_at("api.example.org", t0).unwrap();
+        let p2 = cb.allow_request_at("api.example.org", t0).unwrap();
+        let p3_stale_fail = cb.allow_request_at("api.example.org", t0).unwrap();
+
+        // p1 fails and trips the circuit to Open
+        p1.record_failure_at(t0);
+        assert_eq!(cb.state_at("api.example.org", t0), CircuitState::Open);
+
+        // Stale concurrent Closed permit p2 succeeds -> must NOT reset Open circuit!
+        p2.record_success();
+        assert_eq!(
+            cb.state_at("api.example.org", t0),
+            CircuitState::Open,
+            "stale Closed permit success must not reset an Open circuit"
+        );
+
+        // Advance past cooldown -> HalfOpen probe permit issued
+        let t1 = t0 + Duration::from_secs(31);
+        assert_eq!(cb.state_at("api.example.org", t1), CircuitState::HalfOpen);
+        let probe = cb.allow_request_at("api.example.org", t1).unwrap();
+        // Second probe while first is in-flight is rejected
+        assert!(cb.allow_request_at("api.example.org", t1).is_none());
+
+        // Stale Closed permit p3 fails during active HalfOpen probe -> must NOT abort probe or re-open!
+        p3_stale_fail.record_failure_at(t1);
+        assert_eq!(
+            cb.state_at("api.example.org", t1),
+            CircuitState::HalfOpen,
+            "stale Closed permit failure must not abort active HalfOpen probe"
+        );
+        // Active probe succeeding cleanly resets the breaker to Closed
+        probe.record_success();
+        assert_eq!(cb.state_at("api.example.org", t1), CircuitState::Closed);
     }
 }

@@ -45,8 +45,8 @@ N_CELLS = 64
 REDSHIFT = 1.0
 HUBBLE = 0.7
 BOX_CKPC_H = 1000.0
-UNIT_LENGTH_CM = 3.085678e21
-UNIT_MASS_G = 2.0 * 1.989e43
+UNIT_LENGTH_CM = 3.0856775814913673e21
+UNIT_MASS_G = 2.0 * 1.988409870698051e43
 UNIT_VEL_CMS = 2.0e5
 FIRE_HELIUM = 0.25  # Metallicity[:, 1]; differs from 1 - 0.76 so per-cell X_H is exercised
 X_H_DEFAULT = 0.76  # bridge fallback when a code stores no per-cell hydrogen fraction (TNG/RAMSES here)
@@ -62,7 +62,7 @@ EAGLE_ELEMENTS = (
     ("Iron", SIMBA_ELEMENTS[8]),
 )
 SIMBA_DUST_CODE = 1e-7
-GIZMO_DEFAULT_UNITS = (3.085678e21, 1.989e43, 1.0e5)  # cm, g, cm/s
+GIZMO_DEFAULT_UNITS = (3.0856775814913673e21, 1.988409870698051e43, 1.0e5)  # cm, g, cm/s
 SWIFT_KERNEL_GAMMA_M4 = math.sqrt(10.0 / 3.0)  # SWIFT src/kernel_hydro.h Cubic spline (M4)
 FLAVORS = ("tng", "fire", "simba", "eagle", "swift", "ramses")
 _M_P_G = 1.67262192369e-24

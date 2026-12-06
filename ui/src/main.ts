@@ -6,6 +6,7 @@ import {
   API_BASE,
   checkBackendHealth,
   formatPhysicalLength,
+  getDesktopBackendError,
   getPhysicalRayBounds,
   initDesktopBackend,
   installDesktopLinkRouting,
@@ -1033,6 +1034,7 @@ function bootstrap(): () => void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
     onControlStatus: (status) => statusBarRef?.setSpectraState(status),
+    isTrustedViewportMessage: (ev) => viewport.isTrustedIframeMessage(ev),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
@@ -6980,10 +6982,76 @@ function bootstrap(): () => void {
   return cleanup;
 }
 
+function showDesktopStatusBanner(level: 'error' | 'warning', message: string): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  const existing = document.getElementById('cgs-desktop-status-banner');
+  existing?.remove();
+
+  const banner = document.createElement('div');
+  banner.id = 'cgs-desktop-status-banner';
+  banner.setAttribute('role', 'alert');
+  banner.style.position = 'fixed';
+  banner.style.top = '12px';
+  banner.style.left = '50%';
+  banner.style.transform = 'translateX(-50%)';
+  banner.style.zIndex = '99999';
+  banner.style.maxWidth = 'min(720px, calc(100vw - 24px))';
+  banner.style.padding = '10px 14px';
+  banner.style.borderRadius = '8px';
+  banner.style.display = 'flex';
+  banner.style.alignItems = 'center';
+  banner.style.gap = '12px';
+  banner.style.fontSize = '13px';
+  banner.style.lineHeight = '1.4';
+  banner.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.35)';
+  banner.style.color = '#fff';
+  banner.style.background = level === 'error' ? '#991b1b' : '#92400e';
+  banner.style.border = level === 'error' ? '1px solid #f87171' : '1px solid #fbbf24';
+
+  const text = document.createElement('span');
+  text.textContent = message;
+
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.textContent = 'Dismiss';
+  dismiss.style.marginLeft = 'auto';
+  dismiss.style.background = 'rgba(255, 255, 255, 0.16)';
+  dismiss.style.color = '#fff';
+  dismiss.style.border = '1px solid rgba(255, 255, 255, 0.35)';
+  dismiss.style.borderRadius = '6px';
+  dismiss.style.padding = '4px 10px';
+  dismiss.style.cursor = 'pointer';
+  dismiss.addEventListener('click', () => banner.remove());
+
+  banner.append(text, dismiss);
+  document.body.appendChild(banner);
+}
+
 if (isTauriRuntime()) {
   installDesktopLinkRouting();
-  void initDesktopBackend().finally(() => {
+  void initDesktopBackend().then((cfg) => {
     bootstrap();
+    const startupError = getDesktopBackendError();
+    if (startupError) {
+      showDesktopStatusBanner(
+        'error',
+        `HaloSight embedded server failed to start: ${startupError}`,
+      );
+      return;
+    }
+    if (cfg) {
+      const missing: string[] = [];
+      if (cfg.portals_ready === false) missing.push('portals');
+      if (cfg.docs_ready === false) missing.push('docs-site');
+      if (cfg.toolkits_ready === false) missing.push('toolkits');
+      if (cfg.scripts_ready === false) missing.push('scripts');
+      if (missing.length > 0) {
+        showDesktopStatusBanner(
+          'warning',
+          `HaloSight desktop bundle is incomplete (missing: ${missing.join(', ')}). Offline portals, docs, or upstream labs may be unavailable.`,
+        );
+      }
+    }
   });
 } else {
   bootstrap();
