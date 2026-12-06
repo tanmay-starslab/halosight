@@ -2238,6 +2238,95 @@ class CgsClient:
         """List curated multi-step Agent Orchestrator DAG templates (`GET /api/orchestrator/templates`)."""
         return self._request_json("GET", "/api/orchestrator/templates")
 
+    def orchestrator_list_dags(self) -> dict[str, Any]:
+        """List all instantiated Agent Orchestrator workflow DAGs (`GET /api/orchestrator/dags`)."""
+        return self._request_json("GET", "/api/orchestrator/dags")
+
+    def orchestrator_create_dag(
+        self,
+        *,
+        template_id: Optional[str] = None,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        nodes: Optional[list[dict[str, Any]]] = None,
+        edges: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Create and validate a workflow DAG (`POST /api/orchestrator/dags`)."""
+        body: dict[str, Any] = {}
+        if template_id is not None:
+            body["template_id"] = template_id
+        if name is not None:
+            body["name"] = name
+        if description is not None:
+            body["description"] = description
+        if execution_mode is not None:
+            body["execution_mode"] = execution_mode
+        if nodes is not None:
+            body["nodes"] = nodes
+        if edges is not None:
+            body["edges"] = edges
+        return self._request_json("POST", "/api/orchestrator/dags", body=body)
+
+    def orchestrator_run_dag(self, dag_id: str) -> dict[str, Any]:
+        """Advance a workflow DAG until completion or an approval gate (`POST /api/orchestrator/dags/{id}/run`)."""
+        return self._request_json("POST", f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/run", body={})
+
+    def orchestrator_approve_node(
+        self,
+        dag_id: str,
+        node_id: str,
+        *,
+        approved: bool,
+        note: Optional[str] = None,
+        decided_by: Optional[str] = None,
+        auto_resume: bool = True,
+    ) -> dict[str, Any]:
+        """Approve or reject a gated DAG node (`POST /api/orchestrator/dags/{id}/nodes/{node_id}/approve`)."""
+        body: dict[str, Any] = {"approved": approved, "auto_resume": auto_resume}
+        if note is not None:
+            body["note"] = note
+        if decided_by is not None:
+            body["decided_by"] = decided_by
+        return self._request_json(
+            "POST",
+            f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/nodes/{urllib.parse.quote(node_id, safe='')}/approve",
+            body=body,
+        )
+
+    def orchestrator_retry_node(
+        self,
+        dag_id: str,
+        node_id: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        auto_resume: bool = True,
+    ) -> dict[str, Any]:
+        """Retry a failed/rejected DAG node (`POST /api/orchestrator/dags/{id}/nodes/{node_id}/retry`)."""
+        body: dict[str, Any] = {"auto_resume": auto_resume}
+        if params is not None:
+            body["params"] = params
+        return self._request_json(
+            "POST",
+            f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/nodes/{urllib.parse.quote(node_id, safe='')}/retry",
+            body=body,
+        )
+
+    def orchestrator_node_slurm_status(self, dag_id: str, node_id: str) -> dict[str, Any]:
+        """Query Slurm status for a DAG node (`GET /api/orchestrator/dags/{id}/nodes/{node_id}/slurm-status`)."""
+        return self._request_json(
+            "GET",
+            f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/nodes/{urllib.parse.quote(node_id, safe='')}/slurm-status",
+        )
+
+    def orchestrator_cancel_dag(self, dag_id: str) -> dict[str, Any]:
+        """Cancel a workflow DAG (`POST /api/orchestrator/dags/{id}/cancel`)."""
+        return self._request_json(
+            "POST",
+            f"/api/orchestrator/dags/{urllib.parse.quote(dag_id, safe='')}/cancel",
+            body={},
+        )
+
     def yt_workbench_status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Query Phase B1 native yt Workbench environment status (`GET /api/yt-workbench/status`)."""
         query = {"refresh": 1} if refresh else None

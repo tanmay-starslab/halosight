@@ -982,6 +982,92 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "executable": True,
         "input_schema": {"type": "object", "properties": {}},
     },
+    "halosight_orchestrator_dags": {
+        "name": "halosight_orchestrator_dags",
+        "description": "List instantiated Agent Orchestrator workflow DAGs via GET /api/orchestrator/dags.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_orchestrator_create_dag": {
+        "name": "halosight_orchestrator_create_dag",
+        "description": "Create and validate an Agent Orchestrator workflow DAG via POST /api/orchestrator/dags.",
+        "read_only": False,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "template_id": {"type": "string"},
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "execution_mode": {"type": "string", "enum": ["simulated", "live"]},
+                "nodes": {"type": "array", "items": {"type": "object"}},
+                "edges": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+    },
+    "halosight_orchestrator_run_dag": {
+        "name": "halosight_orchestrator_run_dag",
+        "description": "Run/advance an Agent Orchestrator workflow DAG via POST /api/orchestrator/dags/{id}/run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "required": ["dag_id"],
+            "properties": {"dag_id": {"type": "string"}},
+        },
+    },
+    "halosight_orchestrator_approve_node": {
+        "name": "halosight_orchestrator_approve_node",
+        "description": "Approve or reject a gated DAG node via POST /api/orchestrator/dags/{id}/nodes/{node_id}/approve.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "required": ["dag_id", "node_id", "approved"],
+            "properties": {
+                "dag_id": {"type": "string"},
+                "node_id": {"type": "string"},
+                "approved": {"type": "boolean"},
+                "note": {"type": "string"},
+                "decided_by": {"type": "string"},
+                "auto_resume": {"type": "boolean"},
+            },
+        },
+    },
+    "halosight_orchestrator_retry_node": {
+        "name": "halosight_orchestrator_retry_node",
+        "description": "Retry a failed or rejected DAG node via POST /api/orchestrator/dags/{id}/nodes/{node_id}/retry.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "required": ["dag_id", "node_id"],
+            "properties": {
+                "dag_id": {"type": "string"},
+                "node_id": {"type": "string"},
+                "params": {"type": "object"},
+                "auto_resume": {"type": "boolean"},
+            },
+        },
+    },
+    "halosight_orchestrator_cancel_dag": {
+        "name": "halosight_orchestrator_cancel_dag",
+        "description": "Cancel an Agent Orchestrator workflow DAG via POST /api/orchestrator/dags/{id}/cancel.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "required": ["dag_id"],
+            "properties": {"dag_id": {"type": "string"}},
+        },
+    },
     "halosight_yt_workbench_status": {
         "name": "halosight_yt_workbench_status",
         "description": (
@@ -2278,6 +2364,7 @@ class CgsMcpServer:
             "halosight_backends_status",
             "halosight_cluster_status",
             "halosight_orchestrator_templates",
+            "halosight_orchestrator_dags",
             "halosight_yt_workbench_status",
             "halosight_upstream_spec_status",
             "halosight_upstream_rt_status",
@@ -2288,6 +2375,7 @@ class CgsMcpServer:
                 "halosight_backends_status": ("/api/backends/status", "true"),
                 "halosight_cluster_status": ("/api/cluster/status", None),
                 "halosight_orchestrator_templates": ("/api/orchestrator/templates", None),
+                "halosight_orchestrator_dags": ("/api/orchestrator/dags", None),
                 "halosight_yt_workbench_status": ("/api/yt-workbench/status", "1"),
                 "halosight_upstream_spec_status": ("/api/upstream-spec/status", "true"),
                 "halosight_upstream_rt_status": ("/api/upstream-rt/status", "true"),
@@ -2309,6 +2397,44 @@ class CgsMcpServer:
             else:
                 path = base_path
             payload = None
+        elif tool_name == "halosight_orchestrator_create_dag":
+            http_method = "POST"
+            path = "/api/orchestrator/dags"
+            payload = {
+                k: arguments[k]
+                for k in ("template_id", "name", "description", "execution_mode", "nodes", "edges")
+                if k in arguments
+            }
+        elif tool_name in ("halosight_orchestrator_run_dag", "halosight_orchestrator_cancel_dag"):
+            dag_id = arguments.get("dag_id")
+            if not isinstance(dag_id, str) or not dag_id.strip():
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"{tool_name} requires non-empty 'dag_id'")
+            action = "run" if tool_name == "halosight_orchestrator_run_dag" else "cancel"
+            http_method = "POST"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id.strip(), safe='')}/{action}"
+            payload = {}
+        elif tool_name == "halosight_orchestrator_approve_node":
+            dag_id = arguments.get("dag_id")
+            node_id = arguments.get("node_id")
+            approved = arguments.get("approved")
+            if not isinstance(dag_id, str) or not dag_id.strip() or not isinstance(node_id, str) or not node_id.strip():
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_orchestrator_approve_node requires 'dag_id' and 'node_id'")
+            if not isinstance(approved, bool):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_orchestrator_approve_node requires boolean 'approved'")
+            http_method = "POST"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id.strip(), safe='')}/nodes/{urllib.parse.quote(node_id.strip(), safe='')}/approve"
+            payload = {"approved": approved}
+            for k in ("note", "decided_by", "auto_resume"):
+                if k in arguments:
+                    payload[k] = arguments[k]
+        elif tool_name == "halosight_orchestrator_retry_node":
+            dag_id = arguments.get("dag_id")
+            node_id = arguments.get("node_id")
+            if not isinstance(dag_id, str) or not dag_id.strip() or not isinstance(node_id, str) or not node_id.strip():
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_orchestrator_retry_node requires 'dag_id' and 'node_id'")
+            http_method = "POST"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id.strip(), safe='')}/nodes/{urllib.parse.quote(node_id.strip(), safe='')}/retry"
+            payload = {k: arguments[k] for k in ("params", "auto_resume") if k in arguments}
         elif tool_name == "halosight_ai_task_cancel":
             try:
                 task_id = validate_task_id(arguments.get("task_id"))
