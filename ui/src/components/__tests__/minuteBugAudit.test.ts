@@ -27,9 +27,12 @@ describe('UI minute-bug audit regressions', () => {
       const added = (src.match(/window\.addEventListener\(/g) ?? []).length;
       const removed = (src.match(/window\.removeEventListener\(/g) ?? []).length;
       assert.ok(
-        added > 0 && removed >= added,
+        removed >= added,
         `${file}: expected removeEventListener (${removed}) >= addEventListener (${added})`,
       );
+      if (added === 0) {
+        assert.match(src, /focusTrap\??\.destroy\(\)/, `${file}: must clean up focusTrap in destroy()`);
+      }
       assert.match(src, /\bdestroy\s*\(\s*\)\s*:\s*void/, `${file}: missing destroy(): void`);
       if (src.includes('new ResizeObserver(')) {
         assert.match(src, /\.disconnect\(\)/, `${file}: ResizeObserver must call disconnect()`);
