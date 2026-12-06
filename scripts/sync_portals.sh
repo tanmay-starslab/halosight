@@ -36,7 +36,12 @@ HALOSIGHT_KEEP=(
   "shared/js/cgs-hf-cache.js"
   "shared/js/progressive_lod.js"
   "cgm/js/viewer3d.js"
-  "cgm/js/vizload.js"
+  "shared/js/vizload.js"
+  "shared/js/volcore.js"
+  "shared/js/tf.js"
+  "shared/js/export3d.js"
+  "shared/js/decode_worker.js"
+  "shared/js/studioHostBridge.js"
   # HaloSight-only exports / URL resolution required by kept viewers, unified3d, and ui tests (#1567)
   "cgm/js/vizdata.js"
   "cgm/js/cloudy_emissivity.js"
@@ -45,12 +50,9 @@ HALOSIGHT_KEEP=(
   "shared/js/fast_viz_wasm.js"
   "shared/js/picker.js"
   # LOD-window columns, strict shader patches and shader guards (#1567: the upstream portal repos do not have them yet)
-  "cgm/js/raymarch.js"
-  "icm/js/raymarch.js"
+  "shared/js/raymarch.js"
   "icm/js/viewer3d.js"
-  "igm/js/raymarch.js"
   "igm/js/viewer3d.js"
-  "ism/js/raymarch.js"
   "ism/js/viewer3d.js"
   # born in HaloSight, no upstream copy: a re-sync deletes portals/cgm and portals/shared wholesale
   "cgm/js/renderStudioCompat.js"

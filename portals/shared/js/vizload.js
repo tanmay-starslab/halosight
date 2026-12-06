@@ -66,13 +66,18 @@ export async function fetchText(url, timeoutMs = 10000) {
 
 let _gl = null, _glFailed = false;
 function getDecodeGL() {
-  if (_glFailed) return null;
+  if (_glFailed || typeof document === "undefined") return null;
   if (_gl && !_gl.isContextLost?.()) return _gl;
   try {
     const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1)
       : (typeof document !== "undefined" ? Object.assign(document.createElement("canvas"), {width: 1, height: 1}) : null);
     const gl = cv?.getContext?.("webgl2", {alpha: true, premultipliedAlpha: false, antialias: false, depth: false, stencil: false});
-    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") { _gl = gl; return _gl; }
+    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") {
+      const dbg = gl.getExtension?.("WEBGL_debug_renderer_info");
+      const ren = String((dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter?.(gl.RENDERER)) || "");
+      if (/SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(ren)) { _glFailed = true; return null; }
+      _gl = gl; return _gl;
+    }
   } catch { /* fall back to 2d canvas */ }
   _glFailed = true; return null;
 }
@@ -123,11 +128,11 @@ function decodeOffThread(blobs, n, kind) {
       const w = new Worker(new URL("./decode_worker.js", import.meta.url), {type: "module"});
       w.onmessage = ev => { const p = dP.get(ev.data.id); dP.delete(ev.data.id); if (!p) return;
         if (ev.data.error) p.reject(Object.assign(new Error(ev.data.error), {decode: true})); else p.resolve({raw: new Uint8Array(ev.data.raw), sha: ev.data.sha}); };
-      w.onerror = ev => { ev.preventDefault?.(); dBroken = true; dPool.length = 0; const ps = [...dP.values()]; dP.clear();
+      w.onerror = ev => { ev.preventDefault?.(); dBroken = true; for (const worker of dPool) worker.terminate(); dPool.length = 0; const ps = [...dP.values()]; dP.clear();
         for (const p of ps) decodeAtlas(p.blobs, p.n, p.kind).then(p.resolve, p.reject); };
       dPool.push(w);
     }
-    const id = ++dN, dW = dPool[id % dPool.length];
+    const id = ++dN, dW = dPool[(id - 1) % dPool.length];
     return new Promise((resolve, reject) => { dP.set(id, {resolve, reject, blobs, n, kind}); dW.postMessage({id, blobs, n, kind}); });
   } catch { dBroken = true; return decodeAtlas(blobs, n, kind); }
 }
@@ -173,10 +178,12 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     const raw = await gunzipIfNeeded(await g.blob.arrayBuffer());
     if (signal?.aborted) throw Object.assign(new Error(`${name}: cancelled`), {cancelled: true});
     if (raw.length !== cube.raw_bytes) throw Object.assign(new Error(`${name}: ${raw.length} bytes after decoding, expected ${cube.raw_bytes}`), {cached: g.cached});
-    const h = await sha256Hex(raw);
-    if (h !== cube.raw_sha256) throw Object.assign(new Error(`${name}: sha256 mismatch`), {cached: g.cached});
+    if (typeof cube.raw_sha256 === "string" && /^[0-9a-f]{64}$/.test(cube.raw_sha256)) {
+      const h = await sha256Hex(raw);
+      if (h !== cube.raw_sha256) throw Object.assign(new Error(`${name}: sha256 mismatch`), {cached: g.cached});
+    }
     if (!g.cached) cachePut(U.gz, g.blob);
-    return {data: raw, format: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes};
+    return {data: raw, format: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes ?? g.blob.size};
   }
   /* run once from the cache (if any); a cached copy that fails decoding or the hash is deleted and refetched once */
   async function verified(fn, urls) {
@@ -186,10 +193,12 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
   async function fromBase(cube, n, kind, b, onBytes, prio, signal) {
     if (signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
     const U = cubeUrls(cube, b), errs = [];
-    try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio, signal), U.webp); }     // 1-2: WebP parts, decode, verify
-    catch (x) { if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true}); errs.push(x); }
-    if (!errs[0].timeout) {                                  // 3: the gzip fallback (not after a stall: same host, it would stall too)
-      try { const r = await verified(rc => gzOnce(cube, U, rc, prio, signal), [U.gz]); r.webpError = errs[0].message; return r; }
+    if (U.webp.length > 0) {
+      try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio, signal), U.webp); }     // 1-2: WebP parts, decode, verify
+      catch (x) { if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true}); errs.push(x); }
+    }
+    if (!errs[0]?.timeout) {                                  // 3: the gzip path (or fallback when webp is absent)
+      try { const r = await verified(rc => gzOnce(cube, U, rc, prio, signal), [U.gz]); if (errs[0]) r.webpError = errs[0].message; return r; }
       catch (x) {
         if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
         if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes)

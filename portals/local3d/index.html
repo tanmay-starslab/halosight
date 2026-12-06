@@ -195,6 +195,7 @@
 <script type="module">
 import { mount } from "/portals/cgm/js/viewer3d.js";
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+import { createStudioHostBridge } from "/portals/shared/js/studioHostBridge.js";
 
 const qs = new URLSearchParams(location.search);
 const themeParam = qs.get("theme");
@@ -400,6 +401,15 @@ class LocalStudioApp extends EventTarget {
 
 const app = new LocalStudioApp();
 let viewer = null;
+let localDisposed = false;
+const studioBridge = createStudioHostBridge({
+  getViewer: () => viewer,
+  getStageEl: () => document.getElementById("v3d-stage"),
+  postToParent,
+  isCancelled: () => localDisposed,
+  exportPrefix: "halosight-local3d",
+});
+document.addEventListener("visibilitychange", studioBridge.onVisibilityChange);
 
 function syncPickerInputs(r) {
   const bEl = document.getElementById("lp-b");
@@ -463,6 +473,7 @@ mount(root, app, {
   species: qs.get("species") || "nH",
 }).then((v) => {
   viewer = v;
+  v.hooks.onDraw = (renderMs) => studioBridge.recordTelemetryFrame(renderMs);
   const h0 = v.manifest?.levels?.L0?.half_kpc;
   if (h0) {
     app.setHalfKpc(h0);
@@ -489,25 +500,19 @@ window.addEventListener("message", (ev) => {
   }
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+  if (msg.type === "cgs-cancel-load") {
+    localDisposed = true;
+    document.removeEventListener("visibilitychange", studioBridge.onVisibilityChange);
+    viewer?.dispose?.();
+    viewer = null;
+  } else if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
     document.documentElement.dataset.theme = msg.theme;
   } else if (msg.type === "cgs-recenter") {
     viewer?.setPreset?.("reset");
   } else if (msg.type === "cgs-toggle-handsfree") {
     document.getElementById("v3-head")?.click();
-  } else if (msg.type === "cgs-export-png") {
-    const canvas = viewer?.canvas;
-    if (canvas) {
-      try {
-        viewer.drawNow?.();
-        const a = document.createElement("a");
-        a.href = canvas.toDataURL("image/png");
-        a.download = `halosight-local3d-${Date.now()}.png`;
-        a.click();
-      } catch (e) {
-        console.warn("PNG export failed:", e);
-      }
-    }
+  } else if (studioBridge.handleStudioMessage(msg)) {
+    return;
   } else if (msg.type === "cgs-sync-ray") {
     if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
       app.customRay = {
