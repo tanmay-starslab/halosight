@@ -7,7 +7,7 @@ use cgs_server::ai_workspace::{
 };
 use cgs_server::{build_router, default_cache_dir, AppState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -690,10 +690,31 @@ async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStat
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct DesktopUpdateProgress {
+    stage: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+fn verify_expected_update_version(expected: Option<&str>, actual: &str) -> Result<(), String> {
+    if let Some(expected_ver) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if expected_ver != actual {
+            return Err(format!(
+                "available update changed from v{expected_ver} to v{actual}; re-check before installing"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Downloads the update, verifies its minisign signature against the embedded public key,
-/// installs it and restarts the app.
+/// emits progress events, shuts down background services, installs it and restarts the app.
 #[tauri::command]
-async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
+async fn desktop_update_install(
+    app: tauri::AppHandle,
+    expected_version: Option<String>,
+) -> Result<(), String> {
     let _guard = install_update_preflight(
         &app.config().plugins,
         &app.state::<UpdateInstallState>().in_flight,
@@ -710,13 +731,71 @@ async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
     )
     .await?
     .ok_or_else(|| "no update available".to_string())?;
+    verify_expected_update_version(expected_version.as_deref(), &update.version)?;
     update.timeout = Some(DESKTOP_UPDATE_INSTALL_TIMEOUT);
+
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let downloaded_for_chunk = Arc::clone(&downloaded);
+    let downloaded_for_finish = Arc::clone(&downloaded);
+    let mut last_pct: Option<u64> = None;
+
     run_with_timeout(
         DESKTOP_UPDATE_INSTALL_TIMEOUT,
         "update download and install",
-        update.download_and_install(|_, _| {}, || {}),
+        update.download_and_install(
+            move |chunk_len, content_length| {
+                let total_dl = downloaded_for_chunk
+                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    .saturating_add(chunk_len as u64);
+                let pct = content_length
+                    .filter(|&total| total > 0)
+                    .map(|total| total_dl.saturating_mul(100) / total);
+                let should_emit = match (pct, last_pct) {
+                    (Some(p), Some(prev)) => p != prev,
+                    (Some(_), None) => true,
+                    (None, _) => {
+                        total_dl == chunk_len as u64
+                            || total_dl % (64 * 1024) < chunk_len as u64
+                    }
+                };
+                if should_emit {
+                    last_pct = pct;
+                    let _ = app_for_chunk.emit(
+                        "cgs-update-progress",
+                        DesktopUpdateProgress {
+                            stage: "downloading",
+                            downloaded_bytes: total_dl,
+                            total_bytes: content_length,
+                        },
+                    );
+                }
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "cgs-update-progress",
+                    DesktopUpdateProgress {
+                        stage: "installing",
+                        downloaded_bytes: downloaded_for_finish.load(Ordering::Relaxed),
+                        total_bytes: None,
+                    },
+                );
+            },
+        ),
     )
     .await?;
+
+    let _ = app.emit(
+        "cgs-update-progress",
+        DesktopUpdateProgress {
+            stage: "restarting",
+            downloaded_bytes: downloaded.load(Ordering::Relaxed),
+            total_bytes: None,
+        },
+    );
+    app.state::<DesktopRuntimeCleanup>()
+        .shutdown_background_services();
     app.restart()
 }
 
@@ -947,21 +1026,57 @@ fn should_open_external_url_from_navigation(
     in_popout_window || in_docs_view
 }
 
+#[derive(Clone)]
+struct DesktopRuntimeCleanup {
+    exit_requested: Arc<AtomicBool>,
+    server_handle: Arc<Mutex<Option<EmbeddedServerHandle>>>,
+    oauth_waiter: Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    oauth_cancel: Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+}
+
+impl DesktopRuntimeCleanup {
+    fn shutdown_background_services(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+        cancel_openrouter_oauth_slot(&self.oauth_waiter, &self.oauth_cancel, None);
+        if let Ok(mut guard) = self.server_handle.lock() {
+            if let Some(mut handle) = guard.take() {
+                handle.shutdown();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn enable_webkit_media_stream(webview: &tauri::Webview<tauri::Wry>) {
+    // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
+    let _ = webview.with_webview(|platform_webview| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = platform_webview.inner().settings() {
+            settings.set_enable_media_stream(true);
+        }
+    });
+}
+
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
-    let server_handle_for_setup = Arc::clone(&server_handle_slot);
     let server_status_slot: Arc<Mutex<EmbeddedServerStatus>> =
         Arc::new(Mutex::new(EmbeddedServerStatus::Starting));
     let server_status_for_setup = Arc::clone(&server_status_slot);
     let oauth_state = OpenRouterOAuthState::default();
-    let oauth_waiter_for_exit = Arc::clone(&oauth_state.waiter);
-    let oauth_cancel_for_exit = Arc::clone(&oauth_state.cancel);
+    let runtime_cleanup = DesktopRuntimeCleanup {
+        exit_requested: Arc::new(AtomicBool::new(false)),
+        server_handle: Arc::clone(&server_handle_slot),
+        oauth_waiter: Arc::clone(&oauth_state.waiter),
+        oauth_cancel: Arc::clone(&oauth_state.cancel),
+    };
+    let runtime_cleanup_for_exit = runtime_cleanup.clone();
 
     let app = tauri::Builder::default()
         .manage(EmbeddedServerState {
             status: server_status_slot,
         })
         .manage(oauth_state)
+        .manage(runtime_cleanup)
         .manage(UpdateInstallState {
             in_flight: Arc::new(AtomicBool::new(false)),
         })
@@ -969,6 +1084,10 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("halosight-external-links")
+                .on_webview_ready(|#[allow(unused_variables)] webview| {
+                    #[cfg(target_os = "linux")]
+                    enable_webkit_media_stream(&webview);
+                })
                 .on_navigation(|webview, url| {
                     let current = webview.url().ok();
                     let port = embedded_server_port(webview);
@@ -1019,19 +1138,6 @@ fn main() {
             desktop_update_install
         ])
         .setup(move |app| {
-            // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.with_webview(|webview| {
-                        use webkit2gtk::{SettingsExt, WebViewExt};
-                        if let Some(settings) = webview.inner().settings() {
-                            settings.set_enable_media_stream(true);
-                        }
-                    });
-                }
-            }
-
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -1056,21 +1162,45 @@ fn main() {
                 toolkits_ready,
                 scripts_ready,
             };
-            match start_embedded_server(portals_dir, docs_dir, readiness, Some(100_000)) {
-                Ok(handle) => {
-                    let config = handle.config.clone();
-                    if let Ok(mut guard) = server_status_for_setup.lock() {
-                        *guard = EmbeddedServerStatus::Ready(config);
+            let cleanup_for_setup = app.state::<DesktopRuntimeCleanup>().inner().clone();
+            let server_status_for_thread = Arc::clone(&server_status_for_setup);
+            if let Err(err) = std::thread::Builder::new()
+                .name("halosight-embedded-server-init".to_string())
+                .spawn(move || {
+                    match start_embedded_server(portals_dir, docs_dir, readiness, Some(100_000)) {
+                        Ok(handle) => {
+                            let config = handle.config.clone();
+                            let mut shutdown_after_unlock = false;
+                            if let Ok(mut guard) = cleanup_for_setup.server_handle.lock() {
+                                if cleanup_for_setup.exit_requested.load(Ordering::SeqCst) {
+                                    shutdown_after_unlock = true;
+                                } else {
+                                    *guard = Some(handle);
+                                }
+                            } else {
+                                shutdown_after_unlock = true;
+                            }
+                            if shutdown_after_unlock {
+                                // Only reachable when RunEvent::Exit raced startup or lock was poisoned.
+                                return;
+                            }
+                            if let Ok(mut guard) = server_status_for_thread.lock() {
+                                *guard = EmbeddedServerStatus::Ready(config);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("HaloSight embedded server startup failed: {err}");
+                            if let Ok(mut guard) = server_status_for_thread.lock() {
+                                *guard = EmbeddedServerStatus::Failed(err);
+                            }
+                        }
                     }
-                    if let Ok(mut guard) = server_handle_for_setup.lock() {
-                        *guard = Some(handle);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("HaloSight embedded server startup failed: {err}");
-                    if let Ok(mut guard) = server_status_for_setup.lock() {
-                        *guard = EmbeddedServerStatus::Failed(err);
-                    }
+                })
+            {
+                let msg = format!("failed to spawn embedded server init thread: {err}");
+                eprintln!("HaloSight embedded server startup failed: {msg}");
+                if let Ok(mut guard) = server_status_for_setup.lock() {
+                    *guard = EmbeddedServerStatus::Failed(msg);
                 }
             }
             Ok(())
@@ -1080,12 +1210,7 @@ fn main() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
-            cancel_openrouter_oauth_slot(&oauth_waiter_for_exit, &oauth_cancel_for_exit, None);
-            if let Ok(mut guard) = server_handle_slot.lock() {
-                if let Some(mut handle) = guard.take() {
-                    handle.shutdown();
-                }
-            }
+            runtime_cleanup_for_exit.shutdown_background_services();
         }
     });
 }
@@ -1503,7 +1628,10 @@ mod tests {
         assert_eq!(popout["windows"], serde_json::json!(["main-created-*"]));
         assert_eq!(
             popout["permissions"],
-            serde_json::json!(["allow-get-embedded-server-config"])
+            serde_json::json!([
+                "allow-get-embedded-server-config",
+                { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
+            ])
         );
     }
 
@@ -1531,8 +1659,17 @@ mod tests {
                 &tauri::ipc::Origin::Local
             )
             .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:opener|open_url",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
 
-        // Pop-out windows must not be permitted to check or install updates.
+        // Pop-out windows can discover the embedded server and open external https links,
+        // but must not be permitted to check/install updates or manage OAuth listeners.
         assert!(authority
             .resolve_access(
                 "desktop_update_check",
@@ -1551,14 +1688,46 @@ mod tests {
             .is_none());
         assert!(authority
             .resolve_access(
+                "start_openrouter_oauth_listener",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "await_openrouter_oauth_callback",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "cancel_openrouter_oauth_listener",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
                 "get_embedded_server_config",
                 "main-created-1",
                 "main-created-1",
                 &tauri::ipc::Origin::Local
             )
             .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:opener|open_url",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
 
-        // Remote origins must never access any custom IPC command.
+        // Remote origins must never access any custom IPC command or opener plugin.
         let remote = tauri::ipc::Origin::Remote {
             url: tauri::Url::parse("https://evil.example/").expect("url"),
         };
@@ -1570,6 +1739,9 @@ mod tests {
             .is_none());
         assert!(authority
             .resolve_access("get_embedded_server_config", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("plugin:opener|open_url", "main-created-1", "main-created-1", &remote)
             .is_none());
     }
 
@@ -1678,6 +1850,81 @@ mod tests {
             let err = timed_out.expect_err("hung future must time out");
             assert!(err.contains("timed out"), "unexpected timeout err: {err}");
         });
+    }
+
+    #[test]
+    fn test_update_install_in_flight_releases_on_async_error_and_checks_version() {
+        assert_eq!(verify_expected_update_version(None, "0.9.0"), Ok(()));
+        assert_eq!(verify_expected_update_version(Some("  "), "0.9.0"), Ok(()));
+        assert_eq!(
+            verify_expected_update_version(Some("0.9.0"), "0.9.0"),
+            Ok(())
+        );
+        let mismatch = verify_expected_update_version(Some("0.9.0"), "0.9.1")
+            .expect_err("mismatched version must fail");
+        assert!(mismatch.contains("0.9.0") && mismatch.contains("0.9.1"));
+
+        let cfg = tauri::utils::config::PluginConfig(
+            serde_json::from_str(
+                r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#,
+            )
+            .expect("plugin json"),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            async fn failing_install(
+                cfg: &tauri::utils::config::PluginConfig,
+                flag: &Arc<AtomicBool>,
+            ) -> Result<(), String> {
+                let _guard = install_update_preflight(cfg, flag)?;
+                assert!(flag.load(Ordering::SeqCst));
+                run_with_timeout(
+                    Duration::from_secs(1),
+                    "update download and install",
+                    async { Err::<(), &str>("signature verification failed") },
+                )
+                .await
+            }
+
+            let err = failing_install(&cfg, &flag)
+                .await
+                .expect_err("failing future must propagate error");
+            assert!(err.contains("signature verification failed"));
+            assert!(
+                !flag.load(Ordering::SeqCst),
+                "UpdateInstallInFlight Drop must release lock after async failure"
+            );
+            assert!(install_update_preflight(&cfg, &flag).is_ok());
+        });
+    }
+
+    #[test]
+    fn test_desktop_runtime_cleanup_shuts_down_server_and_oauth() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let started = rt
+            .block_on(start_openrouter_oauth_loopback(Duration::from_secs(10)))
+            .expect("loopback listener");
+        let handle = start_embedded_server(None, None, BundleReadiness::default(), Some(64))
+            .expect("embedded server should start");
+        let port = handle.config.port;
+
+        let cleanup = DesktopRuntimeCleanup {
+            exit_requested: Arc::new(AtomicBool::new(false)),
+            server_handle: Arc::new(Mutex::new(Some(handle))),
+            oauth_waiter: Arc::new(Mutex::new(Some(("oauth-1".to_string(), started.waiter)))),
+            oauth_cancel: Arc::new(Mutex::new(Some(("oauth-1".to_string(), started.cancel)))),
+        };
+
+        cleanup.shutdown_background_services();
+        assert!(cleanup.exit_requested.load(Ordering::SeqCst));
+        assert!(cleanup.server_handle.lock().unwrap().is_none());
+        assert!(cleanup.oauth_waiter.lock().unwrap().is_none());
+        assert!(cleanup.oauth_cancel.lock().unwrap().is_none());
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "embedded server port {port} must be closed after shutdown_background_services()"
+        );
     }
 
     #[test]

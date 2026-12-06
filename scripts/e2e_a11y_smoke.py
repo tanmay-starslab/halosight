@@ -66,6 +66,13 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
 MIN_TARGET_HEIGHT_PX = 23.9  # 24px target with 0.1px fractional-DPR tolerance
 OFFHOST_RE = re.compile(r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://")
 
+AXE_TAGS = [
+    "wcag2a",
+    "wcag2aa",
+    "wcag21aa",
+    "wcag22aa",
+]
+
 AXE_RULES = [
     "color-contrast",
     "button-name",
@@ -77,15 +84,17 @@ AXE_RULES = [
 
 TARGET_SIZE_JS = """(opts) => {
   const minH = opts.minHeightPx || 23.9;
+  const minW = opts.minWidthPx || minH;
   const root = opts.scopeSelector ? document.querySelector(opts.scopeSelector) : document.body;
   if (!root) return { checked: 0, violations: ['missing scope: ' + opts.scopeSelector] };
   const selector = [
     'button',
     'select',
-    'input:not([type="hidden"]):not([type="range"]):not([type="checkbox"]):not([type="radio"])',
+    'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])',
     '[role="button"]',
     '[role="tab"]',
     '[role="menuitem"]',
+    '[role="switch"]',
   ].join(', ');
   const isVisible = (el) => {
     if (!el.isConnected || el.closest('[hidden], [aria-hidden="true"]')) return false;
@@ -108,6 +117,8 @@ TARGET_SIZE_JS = """(opts) => {
     const r = el.getBoundingClientRect();
     if (r.height < minH) {
       violations.push(`${describe(el)}: height ${r.height.toFixed(1)}px < 24px`);
+    } else if (r.width < minW) {
+      violations.push(`${describe(el)}: width ${r.width.toFixed(1)}px < 24px`);
     }
   }
   return { checked: els.length, violations };
@@ -135,11 +146,11 @@ def run_axe_audit(page: Any, axe_path: Path, scope_selector: Optional[str] = Non
     if not has_axe:
         page.add_script_tag(path=str(axe_path))
     return page.evaluate(
-        """async ({ rules, scopeSelector }) => {
+        """async ({ tags, scopeSelector }) => {
           const ctx = scopeSelector ? document.querySelector(scopeSelector) : document;
           if (!ctx) return { violations: [{ id: 'missing-scope', nodes: [{ target: [scopeSelector] }] }] };
           const res = await window.axe.run(ctx, {
-            runOnly: { type: 'rule', values: rules },
+            runOnly: { type: 'tag', values: tags },
             resultTypes: ['violations'],
           });
           return {
@@ -154,7 +165,7 @@ def run_axe_audit(page: Any, axe_path: Path, scope_selector: Optional[str] = Non
             })),
           };
         }""",
-        {"rules": AXE_RULES, "scopeSelector": scope_selector},
+        {"tags": AXE_TAGS, "scopeSelector": scope_selector},
     )
 
 
@@ -223,6 +234,13 @@ def open_menu_cmd(page: Any, menu: Optional[str], cmd: str, timeout_ms: int) -> 
     item.click()
 
 
+def report_surface(label: str, cnt: int, issues: List[str], all_issues: List[str]) -> None:
+    all_issues.extend(issues)
+    print(f"[{'PASS' if not issues else 'FAIL'}] {label} (controls={cnt}, issues={len(issues)})", flush=True)
+    for item in issues:
+        print(f"    {item}", flush=True)
+
+
 def audit_surface(
     page: Any,
     axe_path: Path,
@@ -243,6 +261,88 @@ def audit_surface(
         )
         issues.append(f"[{label}] axe:{v['id']} ({v.get('impact')}, n={v.get('count')}): {samples}")
     return int(ts.get("checked", 0)), issues
+
+
+def run_keyboard_a11y_checks(page: Any, timeout_ms: int) -> List[str]:
+    issues: List[str] = []
+
+    # 1. TopHeader keyboard menu -> lazy modal -> Tab trap -> Escape focus return to .menu-trigger
+    file_trigger = page.locator('header.top-header button.menu-trigger[data-menu="file"]')
+    file_trigger.focus()
+    page.keyboard.press("Enter")
+    bundler_item = page.locator('header.top-header .menu-dropdown[data-dropdown="file"] button[data-cmd="open-project-bundler"]')
+    bundler_item.wait_for(state="visible", timeout=timeout_ms)
+    bundler_item.focus()
+    page.keyboard.press("Enter")
+    page.locator(".pb-backdrop.open").wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_timeout(150)
+    in_dialog = page.evaluate("() => Boolean(document.querySelector('.pb-backdrop.open')?.contains(document.activeElement))")
+    if not in_dialog:
+        issues.append("[keyboard:topheader-lazy-modal] focus did not move inside ProjectBundleModal on open")
+    for _ in range(4):
+        page.keyboard.press("Tab")
+    still_in_dialog = page.evaluate("() => Boolean(document.querySelector('.pb-backdrop.open')?.contains(document.activeElement))")
+    if not still_in_dialog:
+        issues.append("[keyboard:topheader-lazy-modal] Tab escaped ProjectBundleModal focus trap")
+    page.keyboard.press("Escape")
+    page.locator(".pb-backdrop.open").wait_for(state="hidden", timeout=timeout_ms)
+    page.wait_for_timeout(100)
+    returned_to_trigger = page.evaluate(
+        "() => document.activeElement === document.querySelector('header.top-header button.menu-trigger[data-menu=\"file\"]')"
+    )
+    if not returned_to_trigger:
+        issues.append("[keyboard:topheader-lazy-modal] Escape did not restore focus to File menu trigger")
+
+    # 2. LabsHubModal -> ArchiveCollectorModal handoff + roving tablist Tab behavior
+    open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
+    page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_timeout(180)
+    arch_card = page.locator("[data-labs-hub-modal='true'].open [data-action-key='onOpenArchiveCollector']").first
+    arch_card.click()
+    page.locator("[data-archive-collector-modal].open").wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_timeout(180)
+    in_arch = page.evaluate("() => Boolean(document.querySelector('[data-archive-collector-modal].open')?.contains(document.activeElement))")
+    if not in_arch:
+        issues.append("[keyboard:labs-handoff] stale rAF pulled focus out of ArchiveCollectorModal")
+
+    tab3 = page.locator("[data-archive-collector-modal].open [data-arch-tab='crossmatch']")
+    tab3.click()
+    tab3_ok = page.evaluate(
+        """() => {
+          const t1 = document.querySelector('[data-archive-collector-modal].open [data-arch-tab="cone"]');
+          const t3 = document.querySelector('[data-archive-collector-modal].open [data-arch-tab="crossmatch"]');
+          return t1?.getAttribute('tabindex') === '-1'
+            && t3?.getAttribute('tabindex') === '0'
+            && t3?.getAttribute('aria-selected') === 'true';
+        }"""
+    )
+    if not tab3_ok:
+        issues.append("[keyboard:roving-tablist] clicking tab 3 in ArchiveCollectorModal did not update roving tabindex")
+    page.keyboard.press("Escape")
+    page.locator("[data-archive-collector-modal].open").wait_for(state="hidden", timeout=timeout_ms)
+    page.wait_for_timeout(100)
+
+    # 3. Viewport3D Brightness popover dialog keyboard open, Tab containment, and Escape return
+    bright_btn = page.locator(".viewport-root [data-brightness-toggle]")
+    if bright_btn.is_visible():
+        bright_btn.focus()
+        page.keyboard.press("Enter")
+        pop = page.locator(".viewport-root [data-brightness-popover]")
+        pop.wait_for(state="visible", timeout=timeout_ms)
+        for _ in range(4):
+            page.keyboard.press("Tab")
+        in_pop = page.evaluate("() => Boolean(document.querySelector('.viewport-root [data-brightness-popover]')?.contains(document.activeElement))")
+        if not in_pop:
+            issues.append("[keyboard:brightness-popover] Tab escaped Brightness dialog popover")
+        page.keyboard.press("Escape")
+        pop.wait_for(state="hidden", timeout=timeout_ms)
+        returned_bright = page.evaluate(
+            "() => document.activeElement === document.querySelector('.viewport-root [data-brightness-toggle]')"
+        )
+        if not returned_bright:
+            issues.append("[keyboard:brightness-popover] Escape did not restore focus to Brightness toggle")
+
+    return issues
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -295,6 +395,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ("settings", "file", "open-settings", "[data-settings-modal].open"),
                 ("labs-hub", None, "open-labs-hub", "[data-labs-hub-modal='true'].open"),
                 ("project-bundler", "file", "open-project-bundler", ".pb-backdrop.open"),
+                ("shortcuts", "help", "open-shortcuts", "[data-shortcuts-modal].open"),
             ]
 
             for theme in ("dark", "light"):
@@ -339,11 +440,120 @@ def main(argv: Optional[List[str]] = None) -> int:
                     page.wait_for_timeout(200)
                     cnt, issues = audit_surface(page, axe_path, f"{name}:{theme}", scope_selector=sel)
                     total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] {name}:{theme} (controls={cnt}, issues={len(issues)})")
+                    report_surface(f"{name}:{theme}", cnt, issues, all_issues)
                     page.keyboard.press("Escape")
                     page.locator(sel).wait_for(state="hidden", timeout=timeout_ms)
 
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_timeout(150)
+
+            # CommandPalette, ArchiveCollectorModal, BayesianAbsorberModal (set theme BEFORE opening modal backdrop)
+            for theme in ("dark", "light"):
+                set_theme(page, theme, timeout_ms)
+                page.locator("header.top-header button.header-breadcrumb").click()
+                page.locator(".palette-backdrop.open").wait_for(state="visible", timeout=timeout_ms)
+                page.wait_for_timeout(150)
+                cnt, issues = audit_surface(page, axe_path, f"command-palette:{theme}", scope_selector=".palette-backdrop.open")
+                total_controls += cnt
+                report_surface(f"command-palette:{theme}", cnt, issues, all_issues)
+                page.keyboard.press("Escape")
+                page.locator(".palette-backdrop.open").wait_for(state="hidden", timeout=timeout_ms)
+
+                for lab_name, action_key, lab_sel in (
+                    ("archive-collector", "onOpenArchiveCollector", "[data-archive-collector-modal].open"),
+                    ("bayesian-absorber", "onOpenBayesianLab", ".ba-backdrop.open"),
+                ):
+                    open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
+                    page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(180)
+                    card = page.locator(f"[data-labs-hub-modal='true'].open [data-action-key='{action_key}']").first
+                    card.click()
+                    page.locator(lab_sel).wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(200)
+                    cnt, issues = audit_surface(page, axe_path, f"{lab_name}:{theme}", scope_selector=lab_sel)
+                    total_controls += cnt
+                    report_surface(f"{lab_name}:{theme}", cnt, issues, all_issues)
+                    page.keyboard.press("Escape")
+                    page.locator(lab_sel).wait_for(state="hidden", timeout=timeout_ms)
+
+            # Render Studio drawer on cgm workspace
+            rs_toggle = page.locator(".viewport-root [data-rs-toggle]")
+            if rs_toggle.is_visible():
+                rs_toggle.click()
+                page.locator(".cgs-rs-root[data-open='true']").wait_for(state="visible", timeout=timeout_ms)
+                page.wait_for_timeout(150)
+                cnt, issues = audit_surface(page, axe_path, "render-studio:dark", scope_selector=".cgs-rs-root[data-open='true']")
+                total_controls += cnt
+                report_surface("render-studio:dark", cnt, issues, all_issues)
+                page.locator(".cgs-rs-root [data-rs-toggle]").click()
+
+            # Spectra, Analysis (sub-tab of SpectraPane), 2D Maps, and Studio workspaces
+            page.locator("button.cgs-ws-tab[data-workspace='spectra']").click()
+            page.locator("#cgs-ws-panel-spectra").wait_for(state="visible", timeout=timeout_ms)
+            page.wait_for_timeout(200)
+            cnt, issues = audit_surface(page, axe_path, "workspace-spectra:dark", scope_selector="#cgs-ws-panel-spectra")
+            total_controls += cnt
+            report_surface("workspace-spectra:dark", cnt, issues, all_issues)
+
+            analysis_tab = page.locator("#cgs-ws-panel-spectra button.pane-tab[data-view='analysis']")
+            if analysis_tab.count() > 0:
+                analysis_tab.first.click()
+                page.wait_for_timeout(200)
+                cnt, issues = audit_surface(page, axe_path, "workspace-analysis:dark", scope_selector="#cgs-ws-panel-spectra")
+                total_controls += cnt
+                report_surface("workspace-analysis:dark", cnt, issues, all_issues)
+
+            for ws_id, ws_sel in (
+                ("fits", "#cgs-ws-panel-fits"),
+                ("studio", "#cgs-ws-panel-studio"),
+            ):
+                ws_btn = page.locator(f"button.cgs-ws-tab[data-workspace='{ws_id}']")
+                if ws_btn.count() > 0:
+                    ws_btn.click()
+                    page.locator(ws_sel).wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(200)
+                    cnt, issues = audit_surface(page, axe_path, f"workspace-{ws_id}:dark", scope_selector=ws_sel)
+                    total_controls += cnt
+                    report_surface(f"workspace-{ws_id}:dark", cnt, issues, all_issues)
+            page.locator("button.cgs-ws-tab[data-workspace='cgm']").click()
+            page.wait_for_timeout(150)
+
+            # Non-default accent theme (solar) in dark & light
+            for theme in ("dark", "light"):
+                set_theme(page, theme, timeout_ms)
+                page.evaluate("() => document.documentElement.setAttribute('data-accent-theme', 'solar')")
+                page.wait_for_timeout(100)
+                cnt, issues = audit_surface(page, axe_path, f"accent-solar:{theme}")
+                total_controls += cnt
+                report_surface(f"accent-solar:{theme}", cnt, issues, all_issues)
+            page.evaluate("() => document.documentElement.removeAttribute('data-accent-theme')")
+
+            # Keyboard-only focus trap, lazy modal return, roving tablist, and Brightness popover checks
+            set_theme(page, "dark", timeout_ms)
+            try:
+                kb_issues = run_keyboard_a11y_checks(page, timeout_ms)
+            except Exception as exc:
+                kb_issues = [f"[keyboard-a11y] exception: {exc}"]
+            all_issues.extend(kb_issues)
+            print(f"[{'PASS' if not kb_issues else 'FAIL'}] keyboard-a11y (issues={len(kb_issues)})", flush=True)
+            for item in kb_issues:
+                print(f"    {item}", flush=True)
+
+            # Standalone portals/unified3d/index.html audit
+            u3d_page = context.new_page()
+            u3d_page.set_default_timeout(timeout_ms)
+            try:
+                u3d_page.goto(f"{base_url}/portals/unified3d/index.html", wait_until="domcontentloaded", timeout=timeout_ms)
+                u3d_page.locator("#v3d-left-rail").wait_for(state="visible", timeout=timeout_ms)
+                u3d_page.wait_for_timeout(250)
+                for theme in ("dark", "light"):
+                    u3d_page.evaluate("(t) => document.documentElement.setAttribute('data-theme', t)", theme)
+                    u3d_page.wait_for_timeout(100)
+                    cnt, issues = audit_surface(u3d_page, axe_path, f"unified3d:{theme}")
+                    total_controls += cnt
+                    report_surface(f"unified3d:{theme}", cnt, issues, all_issues)
+            finally:
+                u3d_page.close()
             page.set_viewport_size({"width": 1440, "height": 900})
             set_theme(page, "dark", timeout_ms)
 

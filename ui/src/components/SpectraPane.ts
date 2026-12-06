@@ -3939,7 +3939,9 @@ export class SpectraPane {
           tabindex="0"
           role="application"
           aria-label="Absorption spectra velocity canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to inspect ion."
+          aria-describedby="cgs-spectra-canvas-summary"
         ></canvas>
+        <p id="cgs-spectra-canvas-summary" class="sr-only" data-slot="canvas-summary">Synthetic multi-ion absorption spectrum plotting normalized flux against rest-frame velocity.</p>
         <div class="spectra-retry-bar" data-spectra-retry-bar role="alert" hidden>
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
@@ -4028,7 +4030,8 @@ export class SpectraPane {
             <span class="spectra-xcorr-popover-title" data-slot="xcorr-pop-title">ξ(Δv) OVI vs HI</span>
             <span class="spectra-xcorr-status" data-slot="xcorr-pop-status">Aligned</span>
           </div>
-          <canvas class="spectra-xcorr-canvas" data-slot="xcorr-canvas" width="524" height="196"></canvas>
+          <canvas class="spectra-xcorr-canvas" data-slot="xcorr-canvas" width="524" height="196" role="img" aria-label="Velocity cross-correlation sparkline" aria-describedby="cgs-spectra-xcorr-summary"></canvas>
+          <p id="cgs-spectra-xcorr-summary" class="sr-only">Cross-correlation function ξ(Δv) showing velocity alignment between ion absorption profiles.</p>
           <div class="spectra-xcorr-popover-meta" data-slot="xcorr-pop-meta"></div>
         </div>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>

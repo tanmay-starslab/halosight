@@ -10,7 +10,10 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
+import {
+  McmcSimRealToolsBar,
+  type UploadedDatasetInspection,
+} from '../lib/mcmcSimRealTools';
 export type EnzoGracklePresetId =
   | 'pop3_minihalo'
   | 'dcbh_lw_halo'
@@ -161,6 +164,9 @@ export interface EnzoGrackleParams {
   maxAmrLevel: number;
   jeansRefinementCells: number;
   overdensityRefineFactor: number;
+  hubbleH: number;
+  omegaM: number;
+  omegaB: number;
 }
 
 export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams> = {
@@ -180,6 +186,9 @@ export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams
     maxAmrLevel: 18,
     jeansRefinementCells: 16,
     overdensityRefineFactor: 4.0,
+    hubbleH: 0.6774,
+    omegaM: 0.3089,
+    omegaB: 0.0486,
   },
   dcbh_lw_halo: {
     preset: 'dcbh_lw_halo',
@@ -197,6 +206,9 @@ export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams
     maxAmrLevel: 16,
     jeansRefinementCells: 16,
     overdensityRefineFactor: 4.0,
+    hubbleH: 0.6774,
+    omegaM: 0.3089,
+    omegaB: 0.0486,
   },
   first_galaxy_enriched: {
     preset: 'first_galaxy_enriched',
@@ -214,6 +226,9 @@ export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams
     maxAmrLevel: 14,
     jeansRefinementCells: 8,
     overdensityRefineFactor: 4.0,
+    hubbleH: 0.6774,
+    omegaM: 0.3089,
+    omegaB: 0.0486,
   },
   cgm_milky_way_amr: {
     preset: 'cgm_milky_way_amr',
@@ -231,6 +246,9 @@ export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams
     maxAmrLevel: 10,
     jeansRefinementCells: 4,
     overdensityRefineFactor: 8.0,
+    hubbleH: 0.6774,
+    omegaM: 0.3089,
+    omegaB: 0.0486,
   },
   cluster_cool_core: {
     preset: 'cluster_cool_core',
@@ -248,6 +266,9 @@ export const ENZO_PRESET_DEFAULTS: Record<EnzoGracklePresetId, EnzoGrackleParams
     maxAmrLevel: 8,
     jeansRefinementCells: 4,
     overdensityRefineFactor: 8.0,
+    hubbleH: 0.6774,
+    omegaM: 0.3089,
+    omegaB: 0.0486,
   },
 };
 
@@ -278,6 +299,7 @@ interface PlotPalette {
   total: string;
   atomic: string;
   h2: string;
+  compton: string;
   metals: string;
   heating: string;
   accent: string;
@@ -296,6 +318,7 @@ function getPlotPalette(): PlotPalette {
       total: '#111318',
       atomic: '#1d4ed8',
       h2: '#047857',
+      compton: '#0891b2',
       metals: '#c2410c',
       heating: '#9333ea',
       accent: '#0369a1',
@@ -311,6 +334,7 @@ function getPlotPalette(): PlotPalette {
     total: '#f8fafc',
     atomic: '#60a5fa',
     h2: '#34d399',
+    compton: '#22d3ee',
     metals: '#fb923c',
     heating: '#c084fc',
     accent: '#38bdf8',
@@ -362,9 +386,6 @@ export function fmtLengthPc(pc: number): string {
   return `${au.toFixed(1)} AU`;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 export class EnzoGrackleToolkitModal {
   readonly el: HTMLElement;
   private focusTrap: ModalFocusTrap | null = null;
@@ -373,12 +394,14 @@ export class EnzoGrackleToolkitModal {
   private activeExportKind: 'enzo' | 'grackle' = 'enzo';
   private params: EnzoGrackleParams = { ...ENZO_PRESET_DEFAULTS.pop3_minihalo };
   private data: EnzoGrackleResponse | null = null;
+  private lastUpload: UploadedDatasetInspection | null = null;
+  private lastEnvReady: boolean | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
   private engineChecked = false;
-  private previousFocus: HTMLElement | null = null;
+  private previouslyFocused: HTMLElement | null = null;
 
   private dialogEl!: HTMLElement;
   private canvas!: HTMLCanvasElement;
@@ -424,11 +447,12 @@ export class EnzoGrackleToolkitModal {
 
     if (!this.openFlag) {
       const active = document.activeElement;
-      this.previousFocus = active instanceof HTMLElement ? active : null;
+      this.previouslyFocused =
+        active instanceof HTMLElement && active !== document.body ? active : null;
       this.openFlag = true;
       this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
       this.el.setAttribute('aria-hidden', 'false');
+      (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
       document.addEventListener('keydown', this.boundKeydown);
       uisfx.play('popover-open');
       requestAnimationFrame(() => {
@@ -438,7 +462,7 @@ export class EnzoGrackleToolkitModal {
     }
 
     if (!this.engineChecked) {
-      void this.checkEngineStatus();
+      void this.checkEngineStatus(false);
     }
     void this.realToolsBar?.refreshEnvStatus();
     if (!this.data || shouldApplyPreset) {
@@ -452,7 +476,17 @@ export class EnzoGrackleToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    if (this.focusTrap) {
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
+    } else if (
+      !opts?.silent &&
+      this.previouslyFocused &&
+      this.previouslyFocused !== document.body &&
+      document.contains(this.previouslyFocused)
+    ) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -461,11 +495,6 @@ export class EnzoGrackleToolkitModal {
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
-    const restore = this.previousFocus;
-    this.previousFocus = null;
-    if (restore && restore.isConnected) {
-      restore.focus();
-    }
     this.opts.onClose?.();
   }
 
@@ -500,29 +529,6 @@ export class EnzoGrackleToolkitModal {
       e.stopPropagation();
       e.stopImmediatePropagation();
       this.close();
-      return;
-    }
-    if (e.key === 'Tab') {
-      const focusables = Array.from(
-        this.dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter((el) => !el.hidden && el.offsetParent !== null);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        this.dialogEl.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (e.shiftKey) {
-        if (active === first || active === this.dialogEl || !this.dialogEl.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !this.dialogEl.contains(active)) {
-        e.preventDefault();
-        first.focus();
-      }
     }
   }
 
@@ -571,6 +577,11 @@ export class EnzoGrackleToolkitModal {
                 <option value="cluster_cool_core">Galaxy Cluster Cool Core (z = 0.0)</option>
                 <option value="">Custom Parameters</option>
               </select>
+            </div>
+
+            <div class="enzo-field">
+              <label for="enzo-run-name">Run Identifier</label>
+              <input id="enzo-run-name" type="text" maxlength="48" value="pop3_minihalo_z20" data-param="runName" />
             </div>
 
             <div class="enzo-field">
@@ -630,7 +641,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-j21">Lyman-Werner <em>J</em><sub>21</sub></label>
                   <span data-val="j21Lw">0.0</span>
                 </div>
-                <input id="enzo-j21" type="range" min="0" max="4" step="0.1" value="0" data-param="log10J21" />
+                <input id="enzo-j21" type="range" min="-3" max="5" step="0.1" value="-3" data-param="log10J21" />
               </div>
 
               <div class="enzo-slider">
@@ -638,7 +649,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-box">Box Size (Mpc/<em>h</em>)</label>
                   <span data-val="boxSizeMpcH">0.30</span>
                 </div>
-                <input id="enzo-box" type="range" min="0.1" max="100" step="0.1" value="0.3" data-param="boxSizeMpcH" />
+                <input id="enzo-box" type="range" min="0.05" max="500" step="0.05" value="0.3" data-param="boxSizeMpcH" />
               </div>
 
               <div class="enzo-slider">
@@ -646,7 +657,7 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-maxlvl">Max AMR Level</label>
                   <span data-val="maxAmrLevel">18</span>
                 </div>
-                <input id="enzo-maxlvl" type="range" min="2" max="22" step="1" value="18" data-param="maxAmrLevel" />
+                <input id="enzo-maxlvl" type="range" min="0" max="24" step="1" value="18" data-param="maxAmrLevel" />
               </div>
 
               <div class="enzo-slider">
@@ -654,8 +665,35 @@ export class EnzoGrackleToolkitModal {
                   <label for="enzo-jeans">Jeans Cells <em>N</em><sub>J</sub></label>
                   <span data-val="jeansRefinementCells">16</span>
                 </div>
-                <input id="enzo-jeans" type="range" min="4" max="32" step="2" value="16" data-param="jeansRefinementCells" />
+                <input id="enzo-jeans" type="range" min="4" max="64" step="1" value="16" data-param="jeansRefinementCells" />
               </div>
+
+              <div class="enzo-slider">
+                <div class="enzo-slider-head">
+                  <label for="enzo-overdens">Overdensity Refine Factor</label>
+                  <span data-val="overdensityRefineFactor">4.0</span>
+                </div>
+                <input id="enzo-overdens" type="range" min="2" max="16" step="0.5" value="4" data-param="overdensityRefineFactor" />
+              </div>
+            </div>
+
+            <div class="enzo-field-grid">
+              <div class="enzo-field">
+                <label for="enzo-root-grid">Root Grid</label>
+                <input id="enzo-root-grid" type="number" min="32" max="1024" step="1" value="128" data-param="rootGridDim" />
+              </div>
+              <div class="enzo-field">
+                <label for="enzo-hubble-h"><em>h</em></label>
+                <input id="enzo-hubble-h" type="number" min="0.5" max="0.9" step="0.005" value="0.6774" data-param="hubbleH" />
+              </div>
+              <div class="enzo-field">
+                <label for="enzo-omega-m">Ω<sub>m</sub></label>
+                <input id="enzo-omega-m" type="number" min="0.1" max="0.6" step="0.005" value="0.3089" data-param="omegaM" />
+              </div>
+            </div>
+            <div class="enzo-field">
+              <label for="enzo-omega-b">Baryon Density Ω<sub>b</sub></label>
+              <input id="enzo-omega-b" type="number" min="0.01" max="0.15" step="0.001" value="0.0486" data-param="omegaB" />
             </div>
 
             <div class="enzo-engine-box" data-role="engine-status">
@@ -680,7 +718,7 @@ export class EnzoGrackleToolkitModal {
 
             <div class="enzo-panel-wrap">
               <div class="enzo-canvas-wrap" data-role="canvas-wrap">
-                <canvas class="enzo-canvas" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
+                <canvas role="img" class="enzo-canvas" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
               </div>
 
               <div id="enzo-panel-cooling" role="tabpanel" aria-labelledby="enzo-tab-cooling" class="enzo-subpanel" data-panel="cooling">
@@ -728,9 +766,9 @@ export class EnzoGrackleToolkitModal {
                     </table>
                   </div>
                   <div class="enzo-export-wrap">
-                    <div class="enzo-export-bar">
-                      <button type="button" class="enzo-mini-btn active" data-export-view="enzo">enzo.param</button>
-                      <button type="button" class="enzo-mini-btn" data-export-view="grackle">run_grackle.py</button>
+                    <div class="enzo-export-bar" role="group" aria-label="Export file preview selector">
+                      <button type="button" class="enzo-mini-btn active" data-export-view="enzo" aria-pressed="true">enzo.param</button>
+                      <button type="button" class="enzo-mini-btn" data-export-view="grackle" aria-pressed="false">run_grackle.py</button>
                     </div>
                     <pre class="enzo-code-pre" data-role="export-pre"></pre>
                   </div>
@@ -765,29 +803,57 @@ export class EnzoGrackleToolkitModal {
         acceptExtensions: ['.hdf5', '.h5', '.csv', '.tsv', '.txt', '.dat', '.param', '.json'],
         uploadHint: 'HDF5 / CSV / enzo.param',
         extraNote: 'yt installs via cgm env; pygrackle installs via pip install gracklepy.',
-        getParams: () => ({
-          preset: this.params.preset,
-          run_name: this.params.runName,
-          redshift: this.params.redshift,
-          log10_z_solar: this.params.log10ZSolar,
-          log10_nh_cm3: this.params.log10NhCm3,
-          temperature_k: this.params.temperatureK,
-          j21_lw: this.params.j21Lw,
-          uv_background: this.params.uvBackground,
-          primordial_chemistry: this.params.primordialChemistry,
-          metal_cooling: this.params.metalCooling,
-          box_size_mpc_h: this.params.boxSizeMpcH,
-          max_amr_level: this.params.maxAmrLevel,
-        }),
-        getScriptExport: () =>
+        getParams: () => this.buildRequestPayload(),
+        getScriptExport: (upload, upstreamResult) => {
+          if (!this.data) return null;
+          const lines: string[] = [];
+          if (upload) {
+            lines.push(`# Uploaded dataset: ${upload.filename} (${upload.format})`);
+            if (upload.format === 'hdf5') {
+              lines.push(`# Inspect with yt: import yt; ds = yt.load(${JSON.stringify(upload.filename)})`);
+            }
+          }
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            lines.push(`# Upstream execution (${String(upstreamResult.result.engine ?? 'pygrackle/yt')}): ${JSON.stringify(upstreamResult.result).slice(0, 240)}`);
+          }
+          const prefix = lines.length > 0 ? `${lines.join('\n')}\n` : '';
+          return { filename: 'run_grackle.py', content: `${prefix}${this.data.run_grackle_py}` };
+        },
+        getJsonExport: (_provenance, upload, upstreamResult) =>
           this.data
-            ? { filename: 'run_grackle.py', content: this.data.run_grackle_py }
+            ? {
+                filename: `enzo_grackle_${this.params.runName}.json`,
+                data: {
+                  ...this.data,
+                  uploaded_file: upload
+                    ? {
+                        filename: upload.filename,
+                        format: upload.format,
+                        header_cards: upload.header_cards ?? {},
+                      }
+                    : null,
+                  upstream_result: upstreamResult ?? null,
+                },
+              }
             : null,
-        getJsonExport: () =>
-          this.data
-            ? { filename: `enzo_grackle_${this.params.runName}.json`, data: this.data }
-            : null,
-        getCsvExport: () => {
+        getCsvExport: (_upload, upstreamResult) => {
+          const upCurve =
+            upstreamResult?.engine_mode === 'upstream' &&
+            upstreamResult.result &&
+            Array.isArray(upstreamResult.result.cooling_curve)
+              ? (upstreamResult.result.cooling_curve as Array<Record<string, unknown>>)
+              : null;
+          if (upCurve && upCurve.length > 0) {
+            return {
+              filename: `enzo_grackle_upstream_${this.params.runName}.csv`,
+              headers: ['temperature_k', 'cooling_time_myr', 'mu'],
+              rows: upCurve.map((pt) => [
+                Number(pt.temperature_k),
+                Number(pt.cooling_time_myr),
+                Number(pt.mu),
+              ]),
+            };
+          }
           if (!this.data) return null;
           return {
             filename: `enzo_grackle_cooling_${this.params.runName}.csv`,
@@ -806,6 +872,44 @@ export class EnzoGrackleToolkitModal {
               pt.x_e,
             ]),
           };
+        },
+        onUploadChanged: (upload) => {
+          this.lastUpload = upload;
+          if (upload) {
+            const applied = this.applyUploadedMetadata(upload);
+            if (applied) {
+              this.syncInputsFromParams();
+              void this.runModel();
+            }
+          }
+        },
+        onUpstreamResult: (res) => {
+          if (res.engine_mode === 'upstream' && res.result) {
+            const eng = String(res.result.engine ?? 'upstream');
+            if (eng === 'pygrackle') {
+              const medMu = Number(res.result.median_mu);
+              const minTc = Number(res.result.min_cooling_time_myr);
+              this.statusEl.textContent = `Upstream pygrackle | median mu = ${fmtFinite(medMu, 3)} | min |t_cool| = ${fmtFinite(minTc, 3, 'Myr')}`;
+            } else if (eng === 'yt') {
+              const z = Number(res.result.current_redshift);
+              const fields = Number(res.result.field_count);
+              this.statusEl.textContent = `Upstream yt (${uploadNameOrFallback(this.lastUpload)}) | z = ${fmtFinite(z, 3)} | ${Number.isFinite(fields) ? fields : 0} fields`;
+            } else {
+              this.statusEl.textContent = `Upstream ${eng} completed`;
+            }
+            this.drawActiveCanvas();
+          } else if (res.warnings.length > 0) {
+            this.statusEl.textContent = `Analytical Preview: ${res.warnings[0]}`;
+          }
+        },
+        onStatusChanged: (_mode, _label, envReady) => {
+          if (this.lastEnvReady !== envReady) {
+            const wasKnown = this.lastEnvReady !== null;
+            this.lastEnvReady = envReady;
+            if (wasKnown && this.openFlag) {
+              void this.checkEngineStatus(true);
+            }
+          }
         },
         onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
       });
@@ -865,7 +969,9 @@ export class EnzoGrackleToolkitModal {
       btn.addEventListener('click', () => {
         this.activeExportKind = btn.dataset.exportView === 'grackle' ? 'grackle' : 'enzo';
         this.el.querySelectorAll<HTMLButtonElement>('[data-export-view]').forEach((b) => {
-          b.classList.toggle('active', b === btn);
+          const isCurrent = b === btn;
+          b.classList.toggle('active', isCurrent);
+          b.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
         });
         this.renderExportPreview();
       });
@@ -875,6 +981,7 @@ export class EnzoGrackleToolkitModal {
     const presetSel = this.el.querySelector<HTMLSelectElement>('[data-param="preset"]');
     presetSel?.addEventListener('change', () => {
       const resolved = resolveEnzoPresetId(presetSel.value);
+      this.markPreviewEdited();
       if (resolved) {
         this.params = { ...ENZO_PRESET_DEFAULTS[resolved] };
         this.syncInputsFromParams();
@@ -887,6 +994,7 @@ export class EnzoGrackleToolkitModal {
     // Chemistry mode select
     const chemSel = this.el.querySelector<HTMLSelectElement>('[data-param="primordialChemistry"]');
     chemSel?.addEventListener('change', () => {
+      this.markPreviewEdited();
       this.params.preset = null;
       this.params.primordialChemistry = Number(chemSel.value) || 2;
       this.syncPresetDropdown();
@@ -896,6 +1004,7 @@ export class EnzoGrackleToolkitModal {
     // Checkboxes
     const metalsChk = this.el.querySelector<HTMLInputElement>('[data-param="metalCooling"]');
     metalsChk?.addEventListener('change', () => {
+      this.markPreviewEdited();
       this.params.preset = null;
       this.params.metalCooling = metalsChk.checked;
       this.syncPresetDropdown();
@@ -904,10 +1013,49 @@ export class EnzoGrackleToolkitModal {
 
     const uvbChk = this.el.querySelector<HTMLInputElement>('[data-param="uvBackground"]');
     uvbChk?.addEventListener('change', () => {
+      this.markPreviewEdited();
       this.params.preset = null;
       this.params.uvBackground = uvbChk.checked;
       this.syncPresetDropdown();
       this.scheduleRun();
+    });
+
+    // Text and numeric inputs (runName, rootGridDim, hubbleH, omegaM, omegaB)
+    const runNameInput = this.el.querySelector<HTMLInputElement>('[data-param="runName"]');
+    runNameInput?.addEventListener('input', () => {
+      this.markPreviewEdited();
+      this.params.preset = null;
+      this.params.runName = runNameInput.value.trim() || 'enzo_grackle_run';
+      this.syncPresetDropdown();
+      this.scheduleRun();
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[type="number"]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const key = input.dataset.param;
+        const val = Number(input.value);
+        if (!Number.isFinite(val) || !key) return;
+        this.markPreviewEdited();
+        this.params.preset = null;
+        this.syncPresetDropdown();
+        switch (key) {
+          case 'rootGridDim':
+            this.params.rootGridDim = Math.max(32, Math.min(1024, Math.round(val)));
+            break;
+          case 'hubbleH':
+            this.params.hubbleH = Math.max(0.5, Math.min(0.9, val));
+            break;
+          case 'omegaM':
+            this.params.omegaM = Math.max(0.1, Math.min(0.6, val));
+            break;
+          case 'omegaB':
+            this.params.omegaB = Math.max(0.01, Math.min(0.15, val));
+            break;
+          default:
+            break;
+        }
+        this.scheduleRun();
+      });
     });
 
     // Debounced range sliders: manual edit always clears preset to null
@@ -917,6 +1065,7 @@ export class EnzoGrackleToolkitModal {
         const val = Number(input.value);
         if (!Number.isFinite(val) || !key) return;
 
+        this.markPreviewEdited();
         this.params.preset = null;
         this.syncPresetDropdown();
 
@@ -934,7 +1083,7 @@ export class EnzoGrackleToolkitModal {
             this.params.temperatureK = Math.pow(10, val);
             break;
           case 'log10J21':
-            this.params.j21Lw = val <= 0.01 ? 0 : Math.pow(10, val);
+            this.params.j21Lw = val <= -2.99 ? 0 : Math.pow(10, val);
             break;
           case 'boxSizeMpcH':
             this.params.boxSizeMpcH = val;
@@ -944,6 +1093,9 @@ export class EnzoGrackleToolkitModal {
             break;
           case 'jeansRefinementCells':
             this.params.jeansRefinementCells = Math.round(val);
+            break;
+          case 'overdensityRefineFactor':
+            this.params.overdensityRefineFactor = val;
             break;
           default:
             break;
@@ -984,21 +1136,149 @@ export class EnzoGrackleToolkitModal {
     if (sel) sel.value = this.params.preset ?? '';
   }
 
+  private markPreviewEdited(): void {
+    this.realToolsBar?.setAnalyticalPreviewMode();
+  }
+
+  private buildRequestPayload(): Record<string, unknown> {
+    return {
+      preset: this.params.preset,
+      run_name: this.params.runName,
+      redshift: this.params.redshift,
+      log10_z_solar: this.params.log10ZSolar,
+      log10_nh_cm3: this.params.log10NhCm3,
+      temperature_k: this.params.temperatureK,
+      j21_lw: this.params.j21Lw,
+      uv_background: this.params.uvBackground,
+      primordial_chemistry: this.params.primordialChemistry,
+      metal_cooling: this.params.metalCooling,
+      box_size_mpc_h: this.params.boxSizeMpcH,
+      root_grid_dim: this.params.rootGridDim,
+      max_amr_level: this.params.maxAmrLevel,
+      jeans_refinement_cells: this.params.jeansRefinementCells,
+      overdensity_refine_factor: this.params.overdensityRefineFactor,
+      hubble_h: this.params.hubbleH,
+      omega_m: this.params.omegaM,
+      omega_b: this.params.omegaB,
+    };
+  }
+
+  private applyUploadedMetadata(upload: UploadedDatasetInspection): boolean {
+    const cards = upload.header_cards ?? {};
+    let changed = false;
+    const num = (key: string): number | null => {
+      const raw = cards[key];
+      if (!raw) return null;
+      const tok = raw.trim().split(/\s+/)[0];
+      const v = Number(tok);
+      return Number.isFinite(v) ? v : null;
+    };
+
+    const z = num('CosmologyFinalRedshift') ?? num('Cosmology.CosmologyCurrentRedshift');
+    if (z !== null) {
+      this.params.redshift = Math.max(0, Math.min(30, z));
+      changed = true;
+    }
+    const box = num('CosmologyComovingBoxSize') ?? num('Cosmology.CosmologyComovingBoxSize');
+    if (box !== null) {
+      this.params.boxSizeMpcH = Math.max(0.05, Math.min(500, box));
+      changed = true;
+    }
+    const dim = num('TopGridDimensions');
+    if (dim !== null) {
+      this.params.rootGridDim = Math.max(32, Math.min(1024, Math.round(dim)));
+      changed = true;
+    }
+    const maxLvl = num('MaximumRefinementLevel');
+    if (maxLvl !== null) {
+      this.params.maxAmrLevel = Math.max(0, Math.min(24, Math.round(maxLvl)));
+      changed = true;
+    }
+    const jeansN = num('RefineByJeansLengthSafetyFactor');
+    if (jeansN !== null) {
+      this.params.jeansRefinementCells = Math.max(4, Math.min(64, Math.round(jeansN)));
+      changed = true;
+    }
+    const overdens = num('MinimumOverDensityForRefinement');
+    if (overdens !== null) {
+      this.params.overdensityRefineFactor = Math.max(2, Math.min(16, overdens));
+      changed = true;
+    }
+    const h = num('CosmologyHubbleConstantNow') ?? num('Cosmology.CosmologyHubbleConstantNow');
+    if (h !== null) {
+      this.params.hubbleH = Math.max(0.5, Math.min(0.9, h));
+      changed = true;
+    }
+    const om = num('CosmologyOmegaMatterNow') ?? num('Cosmology.CosmologyOmegaMatterNow');
+    if (om !== null) {
+      this.params.omegaM = Math.max(0.1, Math.min(0.6, om));
+      changed = true;
+    }
+    const ob = num('CosmologyOmegaBaryonNow') ?? num('Cosmology.CosmologyOmegaBaryonNow');
+    if (ob !== null) {
+      this.params.omegaB = Math.max(0.01, Math.min(0.15, ob));
+      changed = true;
+    }
+    const chem = num('primordial_chemistry');
+    if (chem === 1 || chem === 2) {
+      this.params.primordialChemistry = chem;
+      changed = true;
+    }
+    const metals = num('metal_cooling');
+    if (metals !== null) {
+      this.params.metalCooling = metals !== 0;
+      changed = true;
+    }
+    const uvb = num('UVbackground');
+    if (uvb !== null) {
+      this.params.uvBackground = uvb !== 0;
+      changed = true;
+    }
+    const lw = num('LWbackground_intensity') ?? num('LW_background_J21');
+    if (lw !== null) {
+      this.params.j21Lw = Math.max(0, Math.min(1e5, lw));
+      changed = true;
+    }
+    const zMass = num('CosmologySimulationInitialMetallicity');
+    if (zMass !== null && zMass > 0) {
+      const logZ = Math.log10(zMass / 0.01295);
+      if (Number.isFinite(logZ)) {
+        this.params.log10ZSolar = Math.max(-6, Math.min(0.5, logZ));
+        changed = true;
+      }
+    }
+    const dumpName = cards.DataDumpName?.trim();
+    if (dumpName) {
+      this.params.runName = dumpName.replace(/_DD$/i, '').slice(0, 48) || this.params.runName;
+      changed = true;
+    }
+    if (changed) {
+      this.params.preset = null;
+    }
+    return changed;
+  }
+
   private syncInputsFromParams(): void {
     this.syncPresetDropdown();
     const setVal = (param: string, v: string) => {
       const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-param="${param}"]`);
       if (el) el.value = v;
     };
+    setVal('runName', this.params.runName);
     setVal('primordialChemistry', String(this.params.primordialChemistry));
     setVal('redshift', String(this.params.redshift));
     setVal('log10ZSolar', String(this.params.log10ZSolar));
     setVal('log10NhCm3', String(this.params.log10NhCm3));
     setVal('log10Temp', Math.log10(Math.max(10, this.params.temperatureK)).toFixed(2));
-    setVal('log10J21', this.params.j21Lw > 0 ? Math.log10(this.params.j21Lw).toFixed(2) : '0');
+    setVal('log10J21', this.params.j21Lw > 0 ? Math.max(-3, Math.min(5, Math.log10(this.params.j21Lw))).toFixed(2) : '-3');
     setVal('boxSizeMpcH', String(this.params.boxSizeMpcH));
+    setVal('rootGridDim', String(this.params.rootGridDim));
     setVal('maxAmrLevel', String(this.params.maxAmrLevel));
     setVal('jeansRefinementCells', String(this.params.jeansRefinementCells));
+    setVal('overdensityRefineFactor', String(this.params.overdensityRefineFactor));
+    setVal('hubbleH', String(this.params.hubbleH));
+    setVal('omegaM', String(this.params.omegaM));
+    setVal('omegaB', String(this.params.omegaB));
 
     const metalsChk = this.el.querySelector<HTMLInputElement>('[data-param="metalCooling"]');
     if (metalsChk) metalsChk.checked = this.params.metalCooling;
@@ -1017,10 +1297,22 @@ export class EnzoGrackleToolkitModal {
     setText('log10ZSolar', fmtFinite(this.params.log10ZSolar, 2));
     setText('log10NhCm3', fmtFinite(this.params.log10NhCm3, 2));
     setText('temperatureK', fmtFinite(Math.log10(Math.max(10, this.params.temperatureK)), 2));
-    setText('j21Lw', this.params.j21Lw >= 10 ? this.params.j21Lw.toFixed(0) : this.params.j21Lw.toFixed(1));
+    setText(
+      'j21Lw',
+      this.params.j21Lw <= 0
+        ? '0.0'
+        : this.params.j21Lw < 0.1
+          ? this.params.j21Lw.toFixed(3)
+          : this.params.j21Lw < 1
+            ? this.params.j21Lw.toFixed(2)
+            : this.params.j21Lw < 10
+              ? this.params.j21Lw.toFixed(1)
+              : this.params.j21Lw.toFixed(0),
+    );
     setText('boxSizeMpcH', fmtFinite(this.params.boxSizeMpcH, 2));
     setText('maxAmrLevel', String(this.params.maxAmrLevel));
     setText('jeansRefinementCells', String(this.params.jeansRefinementCells));
+    setText('overdensityRefineFactor', fmtFinite(this.params.overdensityRefineFactor, 1));
   }
 
   private scheduleRun(): void {
@@ -1033,12 +1325,13 @@ export class EnzoGrackleToolkitModal {
     }, 120);
   }
 
-  private async checkEngineStatus(): Promise<void> {
+  private async checkEngineStatus(forceRefresh = false): Promise<void> {
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
+    const qs = forceRefresh ? '?refresh=1' : '';
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/enzo-grackle/status`, {
+      const resp = await fetch(`${API_BASE}/api/toolkits/enzo-grackle/status${qs}`, {
         signal: ctrl.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1069,23 +1362,7 @@ export class EnzoGrackleToolkitModal {
     this.runAbort = ctrl;
     this.statusEl.textContent = 'Solving 9-species chemistry, cooling curves, and block-AMR diagnostics...';
 
-    const payload = {
-      preset: this.params.preset,
-      run_name: this.params.runName,
-      redshift: this.params.redshift,
-      log10_z_solar: this.params.log10ZSolar,
-      log10_nh_cm3: this.params.log10NhCm3,
-      temperature_k: this.params.temperatureK,
-      j21_lw: this.params.j21Lw,
-      uv_background: this.params.uvBackground,
-      primordial_chemistry: this.params.primordialChemistry,
-      metal_cooling: this.params.metalCooling,
-      box_size_mpc_h: this.params.boxSizeMpcH,
-      root_grid_dim: this.params.rootGridDim,
-      max_amr_level: this.params.maxAmrLevel,
-      jeans_refinement_cells: this.params.jeansRefinementCells,
-      overdensity_refine_factor: this.params.overdensityRefineFactor,
-    };
+    const payload = this.buildRequestPayload();
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/enzo-grackle/run`, {
@@ -1100,6 +1377,7 @@ export class EnzoGrackleToolkitModal {
       }
       const result = (await resp.json()) as EnzoGrackleResponse;
       if (seq !== this.reqSeq || !this.openFlag) return;
+      this.realToolsBar?.setAnalyticalPreviewMode();
       this.data = result;
       this.renderData();
       this.statusEl.textContent = `${result.preset_label} | Regime: ${result.summary.collapse_regime}`;
@@ -1223,9 +1501,32 @@ export class EnzoGrackleToolkitModal {
 
     const padL = 62;
     const padR = 20;
-    const padT = 26;
     const padB = 42;
     const pw = Math.max(40, w - padL - padR);
+
+    // Compute wrapped legend layout before axes so padT adapts on narrow viewports (e.g., 320px)
+    const legendItems: [string, string][] = [
+      ['Total Λ', pal.total],
+      ['H/He Atomic', pal.atomic],
+      ['H₂ Rovib', pal.h2],
+      ['Compton', pal.compton],
+      ['Metals', pal.metals],
+      ['Heating Γ', pal.heating],
+    ];
+    ctx.font = `11px ${UI_SANS}`;
+    const legendPositions: Array<{ label: string; color: string; x: number; row: number }> = [];
+    let lx = padL + 4;
+    let lRow = 0;
+    for (const [label, color] of legendItems) {
+      const itemW = (typeof ctx.measureText === 'function' ? ctx.measureText(label).width : label.length * 6.5) + 26;
+      if (lx > padL + 4 && lx + itemW > padL + pw) {
+        lx = padL + 4;
+        lRow += 1;
+      }
+      legendPositions.push({ label, color, x: lx, row: lRow });
+      lx += itemW;
+    }
+    const padT = 24 + lRow * 16;
     const ph = Math.max(40, h - padT - padB);
 
     const xMin = 1.0;
@@ -1238,7 +1539,6 @@ export class EnzoGrackleToolkitModal {
     // Grid & axes
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
-    ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = pal.textMuted;
 
     for (let lt = 1; lt <= 8; lt++) {
@@ -1263,6 +1563,12 @@ export class EnzoGrackleToolkitModal {
 
     ctx.strokeStyle = pal.border;
     ctx.strokeRect(padL, padT, pw, ph);
+
+    // Clip all series & reference marker strictly inside the plot frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, pw, ph);
+    ctx.clip();
 
     const drawSeries = (
       selector: (pt: CoolingCurvePoint) => number,
@@ -1299,9 +1605,33 @@ export class EnzoGrackleToolkitModal {
 
     drawSeries((p) => p.lambda_h_he_atomic, pal.atomic, 1.5);
     drawSeries((p) => p.lambda_h2, pal.h2, 1.8);
+    drawSeries((p) => p.lambda_compton, pal.compton, 1.5, true);
     drawSeries((p) => p.lambda_metals, pal.metals, 1.6);
     drawSeries((p) => p.gamma_heating, pal.heating, 1.5, true);
     drawSeries((p) => p.lambda_total, pal.total, 2.3);
+
+    // Reference gas temperature marker
+    const refLogT = Math.log10(Math.max(10, this.data.temperature_k));
+    if (refLogT >= xMin && refLogT <= xMax) {
+      const rx = toX(refLogT);
+      ctx.save();
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rx, padT);
+      ctx.lineTo(rx, padT + ph);
+      ctx.stroke();
+      ctx.fillStyle = pal.accent;
+      ctx.textAlign = rx > padL + pw - 52 ? 'right' : 'left';
+      drawMathText(ctx, 'T_{ref}', rx > padL + pw - 52 ? rx - 4 : rx + 4, padT + 12, {
+        color: pal.accent,
+        align: rx > padL + pw - 52 ? 'right' : 'left',
+      });
+      ctx.restore();
+    }
+
+    ctx.restore(); // end plot clip
 
     // Axis labels
     ctx.fillStyle = pal.text;
@@ -1314,23 +1644,15 @@ export class EnzoGrackleToolkitModal {
     ctx.fillText('Cooling Rate Λ (erg cm³ s⁻¹)', 0, 0);
     ctx.restore();
 
-    // Legend
-    const legendItems: [string, string][] = [
-      ['Total Λ', pal.total],
-      ['H/He Atomic', pal.atomic],
-      ['H₂ Rovib', pal.h2],
-      ['Metals', pal.metals],
-      ['Heating Γ', pal.heating],
-    ];
-    let lx = padL + 8;
+    // Wrapped legend within plot width
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    for (const [label, color] of legendItems) {
-      ctx.fillStyle = color;
-      ctx.fillRect(lx, 8, 12, 3);
+    for (const item of legendPositions) {
+      const ry = 8 + item.row * 16;
+      ctx.fillStyle = item.color;
+      ctx.fillRect(item.x, ry, 12, 3);
       ctx.fillStyle = pal.textMuted;
-      ctx.fillText(label, lx + 16, 13);
-      lx += ctx.measureText(label).width + 30;
+      ctx.fillText(item.label, item.x + 16, ry + 5);
     }
   }
 
@@ -1354,7 +1676,11 @@ export class EnzoGrackleToolkitModal {
     const xMin = 0.0;
     const xMax = 8.0;
     const yMin = 1.0;
-    const yMax = 4.5;
+    const maxTrackLogT = this.data.collapse_track.reduce((mx, pt) => {
+      if (!Number.isFinite(pt.temperature_k) || pt.temperature_k <= 0) return mx;
+      return Math.max(mx, Math.log10(pt.temperature_k));
+    }, 4.2);
+    const yMax = Math.max(4.5, Math.ceil((maxTrackLogT + 0.25) * 2) / 2);
     const toX = (logN: number) => padL + ((logN - xMin) / (xMax - xMin)) * pw;
     const toY = (logT: number) => padT + (1 - (logT - yMin) / (yMax - yMin)) * ph;
 
@@ -1373,7 +1699,7 @@ export class EnzoGrackleToolkitModal {
       ctx.fillText(`10${toSuperscript(ln)}`, x, padT + ph + 16);
     }
 
-    for (let lt = 1; lt <= 4; lt += 1) {
+    for (let lt = 1; lt <= Math.floor(yMax); lt += 1) {
       const y = toY(lt);
       ctx.beginPath();
       ctx.moveTo(padL, y);
@@ -1385,6 +1711,12 @@ export class EnzoGrackleToolkitModal {
 
     ctx.strokeStyle = pal.border;
     ctx.strokeRect(padL, padT, pw, ph);
+
+    // Clip curves and markers strictly inside the plot frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, pw, ph);
+    ctx.clip();
 
     // CMB floor line
     const logTcmb = Math.log10(Math.max(2.7, this.data.summary.t_cmb_k));
@@ -1442,6 +1774,8 @@ export class EnzoGrackleToolkitModal {
       Math.max(padT + 14, ly - 6),
     );
 
+    ctx.restore(); // end plot clip
+
     ctx.fillStyle = pal.text;
     ctx.font = `600 11.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
@@ -1455,4 +1789,8 @@ export class EnzoGrackleToolkitModal {
     ctx.fillText('Collapse Temperature T (K)', 0, 0);
     ctx.restore();
   }
+}
+
+function uploadNameOrFallback(upload: UploadedDatasetInspection | null): string {
+  return upload?.filename ?? 'dataset';
 }

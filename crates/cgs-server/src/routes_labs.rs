@@ -909,6 +909,10 @@ pub fn mount_science_lab_routes(
         .route("/api/movie/finish", post(movie_api::movie_finish_handler))
         .route("/api/movie/mp4", get(movie_api::movie_mp4_handler))
         .route(
+            "/api/movie/job",
+            axum::routing::delete(movie_api::movie_delete_handler),
+        )
+        .route(
             "/api/export/fits-cube",
             post(fits_export_api::export_fits_cube_handler),
         )
@@ -962,7 +966,7 @@ pub fn mount_science_lab_routes(
 pub mod toolkit_upload_api {
     // Bounded, path-safe user dataset upload & inspection endpoint for RT and simulation toolkits.
     //
-    // `POST /api/toolkits/upload-inspect?toolkit=<id>&filename=<name>`
+    // `POST /api/toolkit-upload/inspect?toolkit=<id>&filename=<name>`
     // - Accepts raw file bytes up to [`MAX_TOOLKIT_UPLOAD_BYTES`] (64 MiB).
     // - Validates toolkit slug, sanitizes filename, checks extension allowlist, and writes the
     //   uploaded file into `<cache_dir>/toolkit_uploads/<toolkit>/<upload_id>/<safe_filename>`.
@@ -1003,10 +1007,17 @@ pub mod toolkit_upload_api {
     const MAX_GZIP_FITS_INSPECT_BYTES: usize = 2 * 1024 * 1024;
     /// Timeout for bounded read-only `h5py` HDF5 header inspection.
     const HDF5_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Total retained disk budget across `<cache_dir>/toolkit_uploads`.
+    const MAX_TOOLKIT_UPLOADS_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+    /// Maximum retained upload directories under `<cache_dir>/toolkit_uploads`.
+    const MAX_TOOLKIT_UPLOADS_COUNT: usize = 32;
+    /// Retention TTL for staged uploads under `<cache_dir>/toolkit_uploads`.
+    const TOOLKIT_UPLOAD_TTL: Duration = Duration::from_secs(3600);
 
     static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
     const ALLOWED_TOOLKITS: &[&str] = &[
+        "athena",
         "cloudy",
         "skirt",
         "radmc3d",
@@ -1020,8 +1031,8 @@ pub mod toolkit_upload_api {
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
-        ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".tsv", ".dat", ".txt", ".in", ".ovr",
-        ".ski", ".inp", ".cfg", ".nml", ".par", ".param",
+        ".athdf", ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".tsv", ".dat", ".txt", ".in",
+        ".ovr", ".ski", ".inp", ".cfg", ".nml", ".par", ".param", ".ini", ".mhd",
     ];
 
     #[derive(Debug, Deserialize)]
@@ -1105,7 +1116,10 @@ pub mod toolkit_upload_api {
     }
 
     fn classify_format(filename_lower: &str) -> &'static str {
-        if filename_lower.ends_with(".hdf5") || filename_lower.ends_with(".h5") {
+        if filename_lower.ends_with(".hdf5")
+            || filename_lower.ends_with(".h5")
+            || filename_lower.ends_with(".athdf")
+        {
             "hdf5"
         } else if filename_lower.ends_with(".fits.gz") {
             "fits_gz"
@@ -1125,7 +1139,11 @@ pub mod toolkit_upload_api {
             "radmc3d_inp"
         } else if filename_lower.ends_with(".cfg") || filename_lower.ends_with(".nml") {
             "rascas_cfg"
-        } else if filename_lower.ends_with(".param") || filename_lower.ends_with(".par") {
+        } else if filename_lower.ends_with(".param")
+            || filename_lower.ends_with(".par")
+            || filename_lower.ends_with(".ini")
+            || filename_lower.ends_with(".mhd")
+        {
             "param_file"
         } else {
             "ascii_table"
@@ -1139,6 +1157,101 @@ pub mod toolkit_upload_api {
             .as_millis();
         let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
         format!("up-{ts}-{seq}")
+    }
+
+    fn dir_size_and_mtime(dir: &Path) -> (u64, SystemTime) {
+        let mut total = 0u64;
+        let mut latest = std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        if mtime > latest {
+                            latest = mtime;
+                        }
+                    }
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    } else if meta.is_dir() {
+                        let (sub_bytes, sub_mtime) = dir_size_and_mtime(&path);
+                        total = total.saturating_add(sub_bytes);
+                        if sub_mtime > latest {
+                            latest = sub_mtime;
+                        }
+                    }
+                }
+            }
+        }
+        (total, latest)
+    }
+
+    /// Prune expired and excess upload directories under `<cache_dir>/toolkit_uploads`
+    /// so unreferenced uploads never accumulate unboundedly on disk.
+    pub fn prune_toolkit_uploads(
+        uploads_root: &Path,
+        max_total_bytes: u64,
+        max_entries: usize,
+        max_age: Duration,
+    ) {
+        let Ok(toolkit_dirs) = std::fs::read_dir(uploads_root) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut retained: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for tk_entry in toolkit_dirs.flatten() {
+            let tk_path = tk_entry.path();
+            if !tk_path.is_dir() {
+                continue;
+            }
+            let Ok(upload_dirs) = std::fs::read_dir(&tk_path) else {
+                continue;
+            };
+            for up_entry in upload_dirs.flatten() {
+                let up_path = up_entry.path();
+                if !up_path.is_dir() {
+                    continue;
+                }
+                let (bytes, mtime) = dir_size_and_mtime(&up_path);
+                let age = now.duration_since(mtime).unwrap_or_default();
+                if age >= max_age {
+                    let _ = std::fs::remove_dir_all(&up_path);
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(bytes);
+                retained.push((mtime, up_path, bytes));
+            }
+            if std::fs::read_dir(&tk_path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(&tk_path);
+            }
+        }
+
+        // Oldest-first eviction to respect both total disk quota and entry count.
+        retained.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut remaining_count = retained.len();
+        for (_, up_path, bytes) in retained {
+            if total_bytes <= max_total_bytes && remaining_count <= max_entries {
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&up_path);
+            total_bytes = total_bytes.saturating_sub(bytes);
+            remaining_count = remaining_count.saturating_sub(1);
+            if let Some(parent) = up_path.parent() {
+                if std::fs::read_dir(parent)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
     }
 
     /// Parse a FITS 80-byte card block (primary HDU) in pure Rust.
@@ -1160,16 +1273,19 @@ pub mod toolkit_upload_api {
         let max_cards = (bytes.len() / 80).min(1024);
         for i in 0..max_cards {
             let card = &bytes[i * 80..(i + 1) * 80];
-            let line = String::from_utf8_lossy(card);
-            let key = line[..8].trim();
+            // Slice raw 80-byte FITS columns before lossy UTF-8 conversion so invalid bytes
+            // expanding to U+FFFD cannot shift byte offsets 8/10 across char boundaries.
+            let key_lossy = String::from_utf8_lossy(&card[..8]);
+            let key = key_lossy.trim();
             if key == "END" {
                 found_end = true;
                 break;
             }
-            if key.is_empty() || key == "COMMENT" || key == "HISTORY" || &line[8..10] != "= " {
+            if key.is_empty() || key == "COMMENT" || key == "HISTORY" || &card[8..10] != b"= " {
                 continue;
             }
-            let raw_val = line[10..].trim();
+            let raw_val_lossy = String::from_utf8_lossy(&card[10..]);
+            let raw_val = raw_val_lossy.trim();
             let val_str = if let Some(rest) = raw_val.strip_prefix('\'') {
                 // Quoted FITS string value
                 rest.split('\'').next().unwrap_or("").trim().to_string()
@@ -1236,6 +1352,18 @@ pub mod toolkit_upload_api {
         })
     }
 
+    fn truncate_preview_line(line: &str, max_bytes: usize) -> String {
+        let trimmed = line.trim_end();
+        if trimmed.len() <= max_bytes {
+            return trimmed.to_string();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
+
     fn inspect_text_content(
         text: &str,
         format: &str,
@@ -1244,14 +1372,7 @@ pub mod toolkit_upload_api {
         let preview_lines: Vec<String> = lines
             .iter()
             .take(12)
-            .map(|l| {
-                let trimmed = l.trim_end();
-                if trimmed.len() > 200 {
-                    format!("{}...", &trimmed[..200])
-                } else {
-                    trimmed.to_string()
-                }
-            })
+            .map(|l| truncate_preview_line(l, 200))
             .collect();
 
         let mut detected = Map::new();
@@ -1308,6 +1429,7 @@ pub mod toolkit_upload_api {
         }
 
         // Native parameter extraction for RT / simulation input decks
+        let mut comment_sed_hint: Option<&'static str> = None;
         let mut hubble_param: Option<f64> = None;
         let mut ref_gas_part_mass_code: Option<f64> = None;
         let mut ski_in_source = false;
@@ -1339,11 +1461,25 @@ pub mod toolkit_upload_api {
         };
         for raw in &lines {
             let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with('!')
-                || trimmed.starts_with('%')
-            {
+            if trimmed.is_empty() || trimmed.starts_with('%') {
+                continue;
+            }
+            if trimmed.starts_with('#') || trimmed.starts_with('!') {
+                // HaloSight's own exported FG11/FG20 inline `interpolate` decks identify their
+                // UVB prescription in leading comments (e.g. `# FG11 ...` / `# FG20 ...`).
+                let comment_lower = trimmed.to_ascii_lowercase();
+                if comment_sed_hint.is_none() {
+                    if comment_lower.contains("fg20")
+                        || comment_lower.contains("faucher-giguere (2020)")
+                        || comment_lower.contains("faucher-giguere 2020")
+                    {
+                        comment_sed_hint = Some("fg20");
+                    } else if comment_lower.contains("fg11")
+                        || comment_lower.contains("fg_uvb_dec11")
+                    {
+                        comment_sed_hint = Some("fg11");
+                    }
+                }
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
@@ -1361,45 +1497,152 @@ pub mod toolkit_upload_api {
                 }
             }
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let has_linear = tokens.iter().any(|t| t.eq_ignore_ascii_case("linear"));
+            let has_log = tokens.iter().any(|t| t.eq_ignore_ascii_case("log"));
 
             // CLOUDY .in commands
             if lower.starts_with("hden ") && tokens.len() >= 2 {
                 if let Ok(v) = tokens[1].parse::<f64>() {
-                    detected.insert("log_nh".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        let log_nh = if has_linear {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_nh {
+                            detected.insert("log_nh".to_string(), Value::from(val));
+                        }
+                    }
                 }
             } else if lower.starts_with("metals ") && tokens.len() >= 2 {
                 if let Ok(v) = tokens[1].parse::<f64>() {
-                    detected.insert("log_z_sun".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        // In CLOUDY, `metals <val> log` is log10(Z/Z_sun), while `metals <val> linear`
+                        // (or a positive bare scale factor without `log`) is linear Z/Z_sun.
+                        let log_z = if has_linear || (!has_log && v > 0.0) {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_z {
+                            detected.insert("log_z_sun".to_string(), Value::from(val));
+                        }
+                    }
+                }
+            } else if lower.starts_with("ionization parameter ") && tokens.len() >= 3 {
+                if let Ok(v) = tokens[2].parse::<f64>() {
+                    if v.is_finite() {
+                        let log_u = if has_linear {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_u {
+                            detected.insert("log_u".to_string(), Value::from(val));
+                        }
+                    }
+                }
+            } else if lower.starts_with("cmb") {
+                detected.insert("include_cmb".to_string(), Value::from(true));
+                if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("redshift")) {
+                    if let Some(z_s) = tokens.get(pos + 1) {
+                        if let Ok(z) = z_s.parse::<f64>() {
+                            if z.is_finite() {
+                                detected.insert("redshift".to_string(), Value::from(z));
+                            }
+                        }
+                    }
                 }
             } else if lower.starts_with("table hm12") {
                 detected.insert("sed".to_string(), Value::from("hm12"));
                 if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("redshift")) {
                     if let Some(z_s) = tokens.get(pos + 1) {
                         if let Ok(z) = z_s.parse::<f64>() {
-                            detected.insert("redshift".to_string(), Value::from(z));
+                            if z.is_finite() {
+                                detected.insert("redshift".to_string(), Value::from(z));
+                            }
                         }
                     }
                 }
             } else if lower.starts_with("table fg20") {
                 detected.insert("sed".to_string(), Value::from("fg20"));
-            } else if lower.starts_with("table agn") {
+            } else if lower.starts_with("table fg11") {
+                detected.insert("sed".to_string(), Value::from("fg11"));
+            } else if lower.starts_with("table agn") || lower.starts_with("agn ") {
                 detected.insert("sed".to_string(), Value::from("agn_power_law"));
+                if let Some(idx) = lower.find("a(ox)") {
+                    let rest = &trimmed[idx + "a(ox)".len()..];
+                    if let Some((_, rhs)) = rest.split_once('=') {
+                        let num_s = rhs
+                            .trim()
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .next()
+                            .unwrap_or("");
+                        if let Ok(aox) = num_s.parse::<f64>() {
+                            if aox.is_finite() {
+                                detected.insert("agn_alpha_ox".to_string(), Value::from(aox));
+                            }
+                        }
+                    }
+                }
+            } else if lower.starts_with("interpolate ") {
+                if !detected.contains_key("sed") {
+                    if let Some(hint) = comment_sed_hint {
+                        detected.insert("sed".to_string(), Value::from(hint));
+                    }
+                }
             } else if lower.starts_with("blackbody") {
                 detected.insert("sed".to_string(), Value::from("blackbody"));
                 if tokens.len() >= 2 {
                     if let Ok(t) = tokens[1].parse::<f64>() {
-                        detected.insert("blackbody_temp_k".to_string(), Value::from(t));
+                        if t.is_finite() {
+                            detected.insert("blackbody_temp_k".to_string(), Value::from(t));
+                        }
                     }
                 }
             } else if lower.starts_with("coronal") {
                 detected.insert("sed".to_string(), Value::from("cie"));
+                if tokens.len() >= 2 {
+                    if let Ok(t) = tokens[1].parse::<f64>() {
+                        if t.is_finite() {
+                            let log_t = if has_linear || (!has_log && t > 20.0) {
+                                if t > 0.0 { Some(t.log10()) } else { None }
+                            } else {
+                                Some(t)
+                            };
+                            if let Some(val) = log_t {
+                                detected.insert("log_t_eval".to_string(), Value::from(val));
+                            }
+                        }
+                    }
+                }
+            } else if lower.starts_with("constant temperature ") && tokens.len() >= 3 {
+                if let Ok(t) = tokens[2].parse::<f64>() {
+                    if t.is_finite() {
+                        let log_t = if has_linear || (!has_log && t > 20.0) {
+                            if t > 0.0 { Some(t.log10()) } else { None }
+                        } else {
+                            Some(t)
+                        };
+                        if let Some(val) = log_t {
+                            detected.insert(
+                                "constant_temperature_log".to_string(),
+                                Value::from(val),
+                            );
+                        }
+                    }
+                }
             } else if lower.starts_with("stop column density") && tokens.len() >= 4 {
                 if let Ok(v) = tokens[3].parse::<f64>() {
-                    detected.insert("stop_column_density".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        detected.insert("stop_column_density".to_string(), Value::from(v));
+                    }
                 }
             } else if lower.starts_with("stop temperature") && tokens.len() >= 3 {
                 if let Ok(v) = tokens[2].parse::<f64>() {
-                    detected.insert("stop_temperature_k".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        detected.insert("stop_temperature_k".to_string(), Value::from(v));
+                    }
                 }
             } else if lower.starts_with("cosmic rays") {
                 detected.insert("cosmic_rays".to_string(), Value::from(true));
@@ -1407,7 +1650,7 @@ pub mod toolkit_upload_api {
                 detected.insert("grains".to_string(), Value::from(true));
             }
 
-            // Key = Value style (RADMC-3D radmc3d.inp, RASCAS .cfg/.nml, AREPO param.txt)
+            // Key = Value style (RADMC-3D radmc3d.inp, RASCAS .cfg/.nml, AREPO param.txt, Athena++ athinput / PLUTO pluto.ini)
             let kv: Option<(&str, &str)> = if let Some((k, v)) = trimmed.split_once('=') {
                 Some((k.trim(), v.trim().trim_matches('"').trim_matches('\'')))
             } else if tokens.len() >= 2 && (format == "param_file" || format == "ascii_table") {
@@ -1575,8 +1818,42 @@ pub mod toolkit_upload_api {
                             "inclination" | "inclination_deg" => {
                                 detected.insert("inclination_deg".to_string(), Value::from(num));
                             }
+                            "nx1" if num >= 16.0 => {
+                                detected.insert("nx1".to_string(), Value::from(num.round() as u64));
+                            }
+                            "nx2" if num >= 1.0 => {
+                                detected.insert("nx2".to_string(), Value::from(num.round() as u64));
+                            }
+                            "gamma" if (1.05..=2.5).contains(&num) => {
+                                detected.insert("gamma".to_string(), Value::from(num));
+                            }
+                            "cfl_number" | "cfl" if (0.05..=0.8).contains(&num) => {
+                                detected.insert("cfl".to_string(), Value::from(num));
+                            }
+                            "tlim" | "tstop" | "t_end" if (0.005..=2.5).contains(&num) => {
+                                detected.insert("t_end".to_string(), Value::from(num));
+                            }
+                            "nlim" | "max_steps" if (1.0..=2000.0).contains(&num) => {
+                                detected.insert("max_steps".to_string(), Value::from(num.round() as u64));
+                            }
+                            "b0" | "b0_field" if (-5.0..=5.0).contains(&num) => {
+                                detected.insert("b0".to_string(), Value::from(num));
+                            }
+                            "amp" | "perturbation" if (0.0..=5.0).contains(&num) => {
+                                detected.insert("perturbation".to_string(), Value::from(num));
+                            }
                             _ => {}
                         }
+                    }
+                } else if !v_clean.is_empty() {
+                    match k_lower.as_str() {
+                        "preset" | "preset_id" | "problem_id" => {
+                            detected.insert("preset".to_string(), Value::from(v_clean));
+                        }
+                        "solver" => {
+                            detected.insert("riemann_solver".to_string(), Value::from(v_clean.to_ascii_lowercase()));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1696,6 +1973,7 @@ pub mod toolkit_upload_api {
     groups = []
     datasets = []
     header_attrs = {}
+    athena_attrs = {}
 
     def _scalar(val):
         if hasattr(val, "tolist"):
@@ -1715,6 +1993,9 @@ pub mod toolkit_upload_api {
             for key in ("Redshift", "Time", "BoxSize", "HubbleParam", "Omega0", "OmegaLambda", "NumPart_Total", "NumFilesPerSnapshot"):
                 if key in hdr:
                     header_attrs[key] = _scalar(hdr[key])
+        for key in ("Time", "NumCycles", "RootGridSize", "RootGridX1", "RootGridX2", "RootGridX3", "MeshBlockSize", "NumMeshBlocks", "VariableNames", "DatasetNames", "Coordinates", "MaxLevel"):
+            if key in f.attrs:
+                athena_attrs[key] = _scalar(f.attrs[key])
         def _visit(name, obj):
             if len(datasets) >= 24:
                 return
@@ -1731,6 +2012,7 @@ pub mod toolkit_upload_api {
         "groups": groups,
         "datasets": datasets,
         "header_attrs": header_attrs,
+        "athena_attrs": athena_attrs,
     }))
     "#;
 
@@ -1901,6 +2183,34 @@ pub mod toolkit_upload_api {
                 detected.insert("num_part_total".to_string(), npt.clone());
             }
         }
+        if let Some(ath) = val.get("athena_attrs").and_then(Value::as_object) {
+            if let Some(t) = ath.get("Time").and_then(Value::as_f64) {
+                if t.is_finite() {
+                    detected.insert("time_code".to_string(), Value::from(t));
+                }
+            }
+            if let Some(cyc) = ath.get("NumCycles").and_then(Value::as_u64) {
+                detected.insert("cycle".to_string(), Value::from(cyc));
+            }
+            if let Some(nmb) = ath.get("NumMeshBlocks").and_then(Value::as_u64) {
+                detected.insert("num_meshblocks".to_string(), Value::from(nmb));
+            }
+            if let Some(coords) = ath.get("Coordinates").and_then(Value::as_str) {
+                detected.insert("coordinates".to_string(), Value::from(coords));
+            }
+            if let Some(rgs) = ath.get("RootGridSize").and_then(Value::as_array) {
+                detected.insert("root_grid_size".to_string(), Value::Array(rgs.clone()));
+                if let Some(nx1) = rgs.first().and_then(Value::as_u64) {
+                    detected.insert("nx1".to_string(), Value::from(nx1));
+                }
+                if let Some(nx2) = rgs.get(1).and_then(Value::as_u64) {
+                    detected.insert("nx2".to_string(), Value::from(nx2));
+                }
+            }
+            if let Some(vars) = ath.get("VariableNames") {
+                detected.insert("variable_names".to_string(), vars.clone());
+            }
+        }
 
         (true, groups, datasets, detected, warnings)
     }
@@ -1946,13 +2256,17 @@ pub mod toolkit_upload_api {
         let sha256 = cgs_core::derived_cache::sha256_hex(&body);
         let upload_id = next_upload_id();
 
+        // Evict expired or over-quota staged uploads before storing the incoming file.
+        let uploads_root = state.cache.root().join("toolkit_uploads");
+        prune_toolkit_uploads(
+            &uploads_root,
+            MAX_TOOLKIT_UPLOADS_TOTAL_BYTES.saturating_sub(body.len() as u64),
+            MAX_TOOLKIT_UPLOADS_COUNT.saturating_sub(1),
+            TOOLKIT_UPLOAD_TTL,
+        );
+
         // Persist into confined cache directory before any external inspection.
-        let dir = state
-            .cache
-            .root()
-            .join("toolkit_uploads")
-            .join(&toolkit)
-            .join(&upload_id);
+        let dir = uploads_root.join(&toolkit).join(&upload_id);
         if let Err(err) = std::fs::create_dir_all(&dir) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2294,13 +2608,178 @@ pub mod toolkit_upload_api {
                 .uri("/api/toolkit-upload/inspect?toolkit=colossus&filename=halo_catalog.hdf5")
                 .body(Body::from(h5_bytes))
                 .unwrap();
-            let col_h5_res = app.oneshot(col_h5_req).await.unwrap();
+            let col_h5_res = app.clone().oneshot(col_h5_req).await.unwrap();
             assert_eq!(col_h5_res.status(), StatusCode::OK);
             let col_h5_val: Value =
                 serde_json::from_slice(&col_h5_res.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
             assert_eq!(col_h5_val["toolkit"], "colossus");
             assert_eq!(col_h5_val["format"], "hdf5");
+
+            // 9. Athena++ .athdf magic check + athinput / pluto.ini parameter extraction
+            let mut athdf_bytes = b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00".to_vec();
+            athdf_bytes.extend_from_slice(&[0u8; 32]);
+            let athdf_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=athena&filename=blast.out1.00010.athdf")
+                .body(Body::from(athdf_bytes))
+                .unwrap();
+            let athdf_resp = app.clone().oneshot(athdf_req).await.unwrap();
+            assert_eq!(athdf_resp.status(), StatusCode::OK);
+            let aval: Value =
+                serde_json::from_slice(&athdf_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(aval["format"], "hdf5");
+            assert_eq!(aval["toolkit"], "athena");
+
+            let athinput_body = "<job>\nproblem_id = brio_wu_mhd\n<time>\ncfl_number = 0.35\nnlim = 750\ntlim = 0.15\n<mesh>\nnx1 = 256\nnx2 = 1\n<hydro>\ngamma = 2.0\n<problem>\nb0 = 0.75\namp = 0.05\n";
+            let ath_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=athena&filename=athinput.mhd")
+                .body(Body::from(athinput_body))
+                .unwrap();
+            let ath_resp = app.clone().oneshot(ath_req).await.unwrap();
+            assert_eq!(ath_resp.status(), StatusCode::OK);
+            let pval: Value =
+                serde_json::from_slice(&ath_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(pval["detected_params"]["nx1"], 256);
+            assert_eq!(pval["detected_params"]["gamma"], 2.0);
+            assert_eq!(pval["detected_params"]["cfl"], 0.35);
+            assert_eq!(pval["detected_params"]["t_end"], 0.15);
+            assert_eq!(pval["detected_params"]["max_steps"], 750);
+            assert_eq!(pval["detected_params"]["b0"], 0.75);
+            assert_eq!(pval["detected_params"]["perturbation"], 0.05);
+            assert_eq!(pval["detected_params"]["preset"], "brio_wu_mhd");
+
+            // 10. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
+            let csv_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")
+                .body(Body::from("snapnum,redshift,mvir\n600,0.0,1.1e12\n172,2.0,2.5e11\n"))
+                .unwrap();
+            let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+            assert_eq!(csv_resp.status(), StatusCode::OK);
+            let csv_val: Value = serde_json::from_slice(
+                &csv_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(csv_val["toolkit"], "gizmo-fire");
+            assert_eq!(csv_val["format"], "csv");
+            assert_eq!(csv_val["row_count"], 2);
+            assert_eq!(
+                csv_val["table_columns"],
+                serde_json::json!(["snapnum", "redshift", "mvir"])
+            );
+
+            let gf_fits = make_minimal_fits(128, 128, "FIRE2_M12F_Z2");
+            let gf_fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_proj.fits")
+                .body(Body::from(gf_fits))
+                .unwrap();
+            let gf_fits_resp = app.clone().oneshot(gf_fits_req).await.unwrap();
+            assert_eq!(gf_fits_resp.status(), StatusCode::OK);
+            let gf_fits_val: Value = serde_json::from_slice(
+                &gf_fits_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(gf_fits_val["toolkit"], "gizmo-fire");
+            assert_eq!(gf_fits_val["format"], "fits");
+            assert_eq!(gf_fits_val["detected_params"]["redshift"], 2.35);
+
+            let mut valid_h5 = b"\x89HDF\r\n\x1a\n".to_vec();
+            valid_h5.extend_from_slice(&[0u8; 64]);
+            let h5_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=snapshot_600.hdf5")
+                .body(Body::from(valid_h5))
+                .unwrap();
+            let h5_resp = app.oneshot(h5_req).await.unwrap();
+            assert_eq!(h5_resp.status(), StatusCode::OK);
+            let h5_val: Value = serde_json::from_slice(
+                &h5_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(h5_val["toolkit"], "gizmo-fire");
+            assert_eq!(h5_val["format"], "hdf5");
+            assert_eq!(h5_val["sha256"].as_str().unwrap().len(), 64);
+            assert!(h5_val["upload_ref"]
+                .as_str()
+                .unwrap()
+                .starts_with("upload://gizmo-fire/"));
+        }
+
+        #[test]
+        fn cloudy_in_upload_roundtrip_fg11_fg20_agn_blackbody_and_linear_units() {
+            use cgs_core::cloudy_toolkit::{
+                generate_cloudy_in_deck, CloudySedKind, CloudyToolkitRequest,
+            };
+
+            // 1. HaloSight's own exported FG11 deck
+            let fg11_req = CloudyToolkitRequest {
+                sed: CloudySedKind::Fg11,
+                redshift: 0.45,
+                log_nh: -2.75,
+                log_z_sun: -0.6,
+                stop_column_density: 19.25,
+                stop_temperature_k: 120.0,
+                include_cmb: true,
+                cosmic_rays: true,
+                grains: true,
+                ..Default::default()
+            };
+            let fg11_deck = generate_cloudy_in_deck(&fg11_req, -1.85);
+            let (_, _, _, det_fg11, _) = inspect_text_content(&fg11_deck, "cloudy_in");
+            assert_eq!(det_fg11.get("sed").and_then(Value::as_str), Some("fg11"));
+            assert!((det_fg11["log_nh"].as_f64().unwrap() - (-2.75)).abs() < 1e-6);
+            assert!((det_fg11["log_z_sun"].as_f64().unwrap() - (-0.6)).abs() < 1e-6);
+            assert!((det_fg11["log_u"].as_f64().unwrap() - (-1.85)).abs() < 1e-6);
+            assert!((det_fg11["redshift"].as_f64().unwrap() - 0.45).abs() < 1e-6);
+            assert!((det_fg11["stop_column_density"].as_f64().unwrap() - 19.25).abs() < 1e-6);
+            assert!((det_fg11["stop_temperature_k"].as_f64().unwrap() - 120.0).abs() < 1e-6);
+            assert_eq!(det_fg11["cosmic_rays"].as_bool(), Some(true));
+            assert_eq!(det_fg11["grains"].as_bool(), Some(true));
+
+            // 2. HaloSight's own exported FG20 deck
+            let fg20_deck = generate_cloudy_in_deck(
+                &CloudyToolkitRequest {
+                    sed: CloudySedKind::Fg20,
+                    redshift: 1.5,
+                    ..Default::default()
+                },
+                -1.2,
+            );
+            let (_, _, _, det_fg20, _) = inspect_text_content(&fg20_deck, "cloudy_in");
+            assert_eq!(det_fg20.get("sed").and_then(Value::as_str), Some("fg20"));
+            assert!((det_fg20["redshift"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+            assert!((det_fg20["log_u"].as_f64().unwrap() - (-1.2)).abs() < 1e-6);
+
+            // 3. HaloSight's own exported AGN power-law deck
+            let agn_deck = generate_cloudy_in_deck(
+                &CloudyToolkitRequest {
+                    sed: CloudySedKind::AgnPowerLaw,
+                    agn_alpha_ox: -1.15,
+                    ..Default::default()
+                },
+                -1.5,
+            );
+            let (_, _, _, det_agn, _) = inspect_text_content(&agn_deck, "cloudy_in");
+            assert_eq!(
+                det_agn.get("sed").and_then(Value::as_str),
+                Some("agn_power_law")
+            );
+            assert!((det_agn["agn_alpha_ox"].as_f64().unwrap() - (-1.15)).abs() < 1e-6);
+
+            // 4. Linear qualifiers on hden, metals, ionization parameter
+            let linear_deck = "blackbody 55000 K\nhden 0.01 linear\nmetals 0.1 linear\nionization parameter 0.01 linear\nstop temperature 250 K linear\n";
+            let (_, _, _, det_lin, _) = inspect_text_content(linear_deck, "cloudy_in");
+            assert_eq!(det_lin.get("sed").and_then(Value::as_str), Some("blackbody"));
+            assert!((det_lin["blackbody_temp_k"].as_f64().unwrap() - 55_000.0).abs() < 1e-6);
+            assert!((det_lin["log_nh"].as_f64().unwrap() - (-2.0)).abs() < 1e-6);
+            assert!((det_lin["log_z_sun"].as_f64().unwrap() - (-1.0)).abs() < 1e-6);
+            assert!((det_lin["log_u"].as_f64().unwrap() - (-2.0)).abs() < 1e-6);
+            assert!((det_lin["stop_temperature_k"].as_f64().unwrap() - 250.0).abs() < 1e-6);
         }
 
         #[tokio::test]
@@ -2345,6 +2824,192 @@ pub mod toolkit_upload_api {
                     preset
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn upload_inspect_handles_multibyte_utf8_preview_truncation_and_non_ascii_fits_cards() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            // 1. Multi-byte UTF-8 characters (`Å`, `μ`, `α`, `—`) crossing byte 200 in CSV preview line.
+            let prefix = "a".repeat(199);
+            let csv = format!("col1,col2\n{prefix}Åμα—trailing_data,42.5\n");
+            let csv_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=utf8_boundary.csv")
+                .body(Body::from(csv))
+                .unwrap();
+            let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+            assert_eq!(csv_resp.status(), StatusCode::OK);
+            let csv_val: Value =
+                serde_json::from_slice(&csv_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let preview = csv_val["preview_lines"]
+                .as_array()
+                .expect("preview_lines array");
+            assert_eq!(preview.len(), 2);
+            let second_line = preview[1].as_str().expect("second preview line");
+            assert!(second_line.ends_with("..."));
+            assert!(second_line.len() <= 203);
+            assert!(second_line.starts_with(&prefix));
+
+            // 2. FITS primary header with non-ASCII / invalid UTF-8 bytes in bytes 0..10 of a card.
+            let mut fits_bytes = make_minimal_fits(16, 16, "HALO_UTF8");
+            // Insert a card before END (at card index 7) with invalid UTF-8 in bytes 0..10.
+            let mut bad_card = [b' '; 80];
+            bad_card[0..10].copy_from_slice(&[0xFF, 0xFE, b'K', b'E', b'Y', 0x80, b' ', b' ', 0xC3, b' ']);
+            bad_card[10..17].copy_from_slice(b"ignored");
+            let end_offset = 7 * 80;
+            fits_bytes.splice(end_offset..end_offset, bad_card);
+            // Keep FITS 2880-byte block alignment
+            while !fits_bytes.len().is_multiple_of(2880) {
+                fits_bytes.push(b' ');
+            }
+
+            let parsed = parse_fits_primary_header(&fits_bytes).expect("FITS parse must not fail or panic");
+            assert_eq!(parsed.naxis, Some(2));
+            assert_eq!(parsed.dims, vec![16, 16]);
+
+            let fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=rascas&filename=nonascii_card.fits")
+                .body(Body::from(fits_bytes))
+                .unwrap();
+            let fits_resp = app.oneshot(fits_req).await.unwrap();
+            assert_eq!(fits_resp.status(), StatusCode::OK);
+            let fits_val: Value =
+                serde_json::from_slice(&fits_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(fits_val["fits_hdus"][0]["dims"], serde_json::json!([16, 16]));
+            assert_eq!(fits_val["detected_params"]["redshift"], 2.35);
+        }
+
+        #[test]
+        fn prune_toolkit_uploads_evicts_expired_and_over_quota_uploads() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-prune");
+            let uploads_root = tmp.join("toolkit_uploads");
+            let tk_dir = uploads_root.join("cloudy");
+
+            let d1 = tk_dir.join("up-1");
+            let d2 = tk_dir.join("up-2");
+            let d3 = tk_dir.join("up-3");
+            std::fs::create_dir_all(&d1).unwrap();
+            std::fs::write(d1.join("a.csv"), vec![b'a'; 600]).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+
+            std::fs::create_dir_all(&d2).unwrap();
+            std::fs::write(d2.join("b.csv"), vec![b'b'; 600]).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+
+            std::fs::create_dir_all(&d3).unwrap();
+            std::fs::write(d3.join("c.csv"), vec![b'c'; 600]).unwrap();
+
+            // 1. Quota cap of 1250 bytes + max_entries 10 should evict oldest (up-1) only.
+            prune_toolkit_uploads(&uploads_root, 1250, 10, Duration::from_secs(3600));
+            assert!(!d1.exists(), "oldest upload exceeding byte quota must be evicted");
+            assert!(d2.exists(), "newer upload within quota must remain");
+            assert!(d3.exists(), "newest upload within quota must remain");
+
+            // 2. Count cap of 1 should evict up-2 and keep up-3.
+            prune_toolkit_uploads(&uploads_root, 10_000, 1, Duration::from_secs(3600));
+            assert!(!d2.exists(), "older upload exceeding count cap must be evicted");
+            assert!(d3.exists(), "newest upload within count cap must remain");
+
+            // 3. TTL expiration (max_age = 0) should evict remaining upload and empty toolkit dir.
+            prune_toolkit_uploads(&uploads_root, 10_000, 10, Duration::ZERO);
+            assert!(!d3.exists(), "expired upload must be evicted");
+            assert!(!tk_dir.exists(), "empty toolkit dir must be cleaned up");
+        }
+
+        #[tokio::test]
+        async fn upload_inspect_handles_non_utf8_fits_cards_and_multibyte_text_preview_without_panicking() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8-bounds");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            // 1. FITS header with multi-byte UTF-8 and invalid UTF-8 bytes straddling byte indices 8 and 10
+            let mut fits_bytes = Vec::new();
+            let mut push_raw_card = |raw: &[u8]| {
+                let mut card = [b' '; 80];
+                let n = raw.len().min(80);
+                card[..n].copy_from_slice(&raw[..n]);
+                fits_bytes.extend_from_slice(&card);
+            };
+            push_raw_card(b"SIMPLE  =                    T / standard FITS");
+            // Multi-byte UTF-8 'é' (0xC3 0xA9) straddling byte index 8
+            push_raw_card(b"AAAAAAA\xc3\xa9=                    1 / straddles 8");
+            // Invalid UTF-8 byte 0xFF at index 7 (expands to 3-byte U+FFFD under lossy decode)
+            push_raw_card(b"BBBBBBB\xff=                    2 / invalid at 7");
+            // Multi-byte UTF-8 'λ' (0xCE 0xBB) straddling byte index 10
+            push_raw_card(b"CCCCCCCC=\xce\xbb                   3 / straddles 10");
+            // Valid cards after malformed cards must still parse cleanly
+            push_raw_card(b"BITPIX  =                  -32 / float32");
+            push_raw_card(b"NAXIS   =                    2 / 2D image");
+            push_raw_card(b"NAXIS1  =                   32");
+            push_raw_card(b"NAXIS2  =                   16");
+            push_raw_card(b"OBJECT  = 'HALO_\xff_TEST'");
+            push_raw_card(b"END");
+            while !fits_bytes.len().is_multiple_of(2880) {
+                fits_bytes.push(b' ');
+            }
+
+            // Direct unit check
+            let hdu = parse_fits_primary_header(&fits_bytes)
+                .expect("FITS header with non-ASCII card bytes must not panic");
+            assert_eq!(hdu.bitpix, Some(-32));
+            assert_eq!(hdu.naxis, Some(2));
+            assert_eq!(hdu.dims, vec![32, 16]);
+
+            // HTTP endpoint check
+            let fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=rascas&filename=non_ascii.fits")
+                .body(Body::from(fits_bytes))
+                .unwrap();
+            let fits_resp = app.clone().oneshot(fits_req).await.unwrap();
+            assert_eq!(fits_resp.status(), StatusCode::OK);
+            let fval: Value =
+                serde_json::from_slice(&fits_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(fval["fits_hdus"][0]["dims"], serde_json::json!([32, 16]));
+
+            // 2. Text upload with multi-byte UTF-8 straddling byte offset 200
+            let line_angstrom = format!("{}Å_rest_of_line", "a".repeat(199));
+            let line_emdash = format!("{}—_rest_of_line", "b".repeat(198));
+            let csv_utf8 = format!("col1,col2\n{line_angstrom},1\n{line_emdash},2\n");
+            let text_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=multibyte_preview.csv")
+                .body(Body::from(csv_utf8))
+                .unwrap();
+            let text_resp = app.clone().oneshot(text_req).await.unwrap();
+            assert_eq!(text_resp.status(), StatusCode::OK);
+            let tval: Value =
+                serde_json::from_slice(&text_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let previews = tval["preview_lines"].as_array().expect("preview_lines array");
+            assert_eq!(previews[1].as_str().unwrap(), format!("{}...", "a".repeat(199)));
+            assert_eq!(previews[2].as_str().unwrap(), format!("{}...", "b".repeat(198)));
+
+            // 3. Non-UTF-8 text upload where lossy U+FFFD straddles byte offset 200
+            let mut raw_non_utf8 = vec![b'x'; 199];
+            raw_non_utf8.push(0xFF);
+            raw_non_utf8.extend_from_slice(b",tail\n");
+            let raw_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=lossy_preview.csv")
+                .body(Body::from(raw_non_utf8))
+                .unwrap();
+            let raw_resp = app.oneshot(raw_req).await.unwrap();
+            assert_eq!(raw_resp.status(), StatusCode::OK);
+            let rval: Value =
+                serde_json::from_slice(&raw_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                rval["preview_lines"][0].as_str().unwrap(),
+                format!("{}...", "x".repeat(199))
+            );
         }
     }
 }

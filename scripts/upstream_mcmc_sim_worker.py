@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 import re
 import shutil
 import sys
@@ -41,6 +42,7 @@ TOOLKIT_ENV_GROUPS: dict[str, str | None] = {
     "eazy-sextractor": "sed",
     "swift": "cgm",
     "enzo-grackle": "cgm",
+    "gizmo-fire": "cgm",
 }
 
 TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
@@ -55,6 +57,12 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
     "enzo-grackle": [
         ("pygrackle", "gracklepy"),
         ("yt", "yt"),
+        ("h5py", "h5py"),
+    ],
+    "gizmo-fire": [
+        ("gizmo_analysis", "gizmo-analysis"),
+        ("halo_analysis", "halo-analysis"),
+        ("firestudio", "firestudio"),
         ("h5py", "h5py"),
     ],
 }
@@ -103,6 +111,8 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
         avail = any(p["installed"] and p["name"] in ("swiftsimio", "h5py") for p in pkgs)
     elif toolkit == "enzo-grackle":
         avail = any(p["installed"] and p["name"] in ("pygrackle", "yt") for p in pkgs)
+    elif toolkit == "gizmo-fire":
+        avail = any(p["installed"] and p["name"] == "gizmo_analysis" for p in pkgs)
     else:
         avail = False
     return {
@@ -281,6 +291,48 @@ def _inspect_hdf5(path: Path) -> dict[str, Any]:
     }
 
 
+def _inspect_enzo_param(path: Path, max_rows: int) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    header_cards: dict[str, str] = {}
+    warnings: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Strip C/C++ style // inline comments and trailing # comments
+        no_comment = stripped.split("//", 1)[0].split("#", 1)[0].strip()
+        if "=" not in no_comment:
+            continue
+        key, val = no_comment.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        header_cards[key] = val
+
+    if "LW_background_J21" in header_cards and "LWbackground_intensity" not in header_cards:
+        header_cards["LWbackground_intensity"] = header_cards["LW_background_J21"]
+        warnings.append(
+            "Converted legacy LW_background_J21 parameter to canonical Enzo/Grackle key LWbackground_intensity."
+        )
+
+    preview_rows = [
+        {"parameter": k, "value": v}
+        for k, v in list(header_cards.items())[:max_rows]
+    ]
+    if not header_cards:
+        warnings.append("No key = value Enzo/Grackle parameters found in .param file.")
+
+    return {
+        "format": "enzo_param",
+        "columns": ["parameter", "value"],
+        "row_count": len(header_cards),
+        "header_cards": header_cards,
+        "preview_rows": preview_rows,
+        "warnings": warnings,
+    }
+
+
 def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) -> dict[str, Any]:
     ext = Path(filename).suffix.lower()
     size = path.stat().st_size
@@ -288,6 +340,8 @@ def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) ->
         info = _inspect_fits(path, max_rows)
     elif ext in (".hdf5", ".h5"):
         info = _inspect_hdf5(path)
+    elif ext == ".param":
+        info = _inspect_enzo_param(path, max_rows)
     elif ext == ".json":
         obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         keys = list(obj.keys())[:32] if isinstance(obj, dict) else []
@@ -1908,6 +1962,63 @@ def run_swift(file_path: Path | None, filename: str | None, params: dict[str, An
     }
 
 
+def _resolve_grackle_data_file(params: dict[str, Any], pygrackle_mod: Any) -> Path | None:
+    requested = str(params.get("grackle_data_file") or "").strip()
+    candidates: list[Path] = []
+    if requested:
+        candidates.append(Path(requested))
+    env_file = os.environ.get("GRACKLE_DATA_FILE", "").strip()
+    if env_file:
+        candidates.append(Path(env_file))
+    env_dir = os.environ.get("GRACKLE_INPUT_DATA_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir) / (requested or "CloudyData_UVB=HM2012.h5"))
+    mod_file = getattr(pygrackle_mod, "__file__", None)
+    if mod_file:
+        pkg_dir = Path(mod_file).resolve().parent
+        data_name = requested or "CloudyData_UVB=HM2012.h5"
+        candidates.extend([
+            pkg_dir / "input" / data_name,
+            pkg_dir.parent / "input" / data_name,
+            pkg_dir / "data" / data_name,
+        ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _merge_enzo_param_cards(params: dict[str, Any], cards: dict[str, str]) -> dict[str, Any]:
+    merged = dict(params)
+    if "redshift" not in merged and "CosmologyFinalRedshift" in cards:
+        val = _safe_float(cards["CosmologyFinalRedshift"])
+        if val is not None:
+            merged["redshift"] = val
+    if "primordial_chemistry" not in merged and "primordial_chemistry" in cards:
+        val = _safe_float(cards["primordial_chemistry"])
+        if val is not None:
+            merged["primordial_chemistry"] = int(val)
+    if "metal_cooling" not in merged and "metal_cooling" in cards:
+        val = _safe_float(cards["metal_cooling"])
+        if val is not None:
+            merged["metal_cooling"] = bool(int(val))
+    if "uv_background" not in merged and "UVbackground" in cards:
+        val = _safe_float(cards["UVbackground"])
+        if val is not None:
+            merged["uv_background"] = bool(int(val))
+    if "j21_lw" not in merged:
+        lw_raw = cards.get("LWbackground_intensity", cards.get("LW_background_J21"))
+        val = _safe_float(lw_raw)
+        if val is not None:
+            merged["j21_lw"] = val
+    if "grackle_data_file" not in merged and "grackle_data_file" in cards:
+        merged["grackle_data_file"] = cards["grackle_data_file"]
+    return merged
+
+
 def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("enzo-grackle")
     has_grackle = any(p["name"] == "pygrackle" and p["installed"] for p in probe["packages"])
@@ -1922,56 +2033,307 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             "result": None,
         }
 
+    ext = Path(filename).suffix.lower() if filename else ""
+    effective_params = dict(params)
+    extra_warnings: list[str] = []
+    if file_path is not None and ext == ".param":
+        param_info = _inspect_enzo_param(file_path, MAX_PREVIEW_ROWS)
+        effective_params = _merge_enzo_param_cards(effective_params, param_info.get("header_cards", {}))
+        extra_warnings.extend(param_info.get("warnings", []))
+
     if has_grackle:
-        from pygrackle import chemistry_data  # type: ignore
+        try:
+            import numpy as np  # type: ignore
+            import pygrackle  # type: ignore
+            from pygrackle import chemistry_data, setup_fluid_container  # type: ignore
+            from pygrackle.utilities.physical_constants import mass_hydrogen_cgs, sec_per_Myr  # type: ignore
 
-        chem = chemistry_data()
-        chem.use_grackle = 1
-        chem.with_radiative_cooling = 1
-        chem.primordial_chemistry = int(params.get("primordial_chemistry", 2))
-        chem.metal_cooling = 1 if params.get("metal_cooling", False) else 0
-        chem.UVbackground = 1 if params.get("uv_background", False) else 0
-        return {
-            "engine_mode": "upstream",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": [],
-            "result": {
-                "filename": filename,
-                "primordial_chemistry": int(chem.primordial_chemistry),
-                "metal_cooling": bool(chem.metal_cooling),
-                "uv_background": bool(chem.UVbackground),
-                "grackle_initialized": True,
-            },
-        }
+            chem = chemistry_data()
+            chem.use_grackle = 1
+            chem.with_radiative_cooling = 1
+            chem_mode = int(effective_params.get("primordial_chemistry", 2))
+            if chem_mode not in (1, 2, 3):
+                chem_mode = 2
+            chem.primordial_chemistry = chem_mode
+            chem.metal_cooling = 1 if effective_params.get("metal_cooling", False) else 0
+            chem.UVbackground = 1 if effective_params.get("uv_background", False) else 0
+            chem.LWbackground_intensity = float(effective_params.get("j21_lw", 0.0) or 0.0)
+            chem.H2_self_shielding = 3
 
-    # yt fallback for Enzo AMR HDF5 inspection
+            data_file = _resolve_grackle_data_file(effective_params, pygrackle)
+            if data_file is not None:
+                chem.grackle_data_file = str(data_file)
+            elif chem.UVbackground or chem.metal_cooling:
+                raise FileNotFoundError(
+                    "CloudyData_UVB=HM2012.h5 data file not found; set GRACKLE_DATA_FILE or GRACKLE_INPUT_DATA_DIR."
+                )
+
+            redshift = max(0.0, float(effective_params.get("redshift", 20.0) or 0.0))
+            chem.comoving_coordinates = 0
+            chem.a_units = 1.0
+            chem.a_value = 1.0 / (1.0 + redshift)
+            chem.density_units = mass_hydrogen_cgs
+            chem.length_units = 3.08567758e21
+            chem.time_units = sec_per_Myr
+            chem.set_velocity_units()
+            init_rc = chem.initialize()
+            if init_rc is not None and int(init_rc) == 0:
+                raise RuntimeError("pygrackle chemistry_data.initialize() returned 0")
+
+            log10_nh = float(effective_params.get("log10_nh_cm3", 3.0) or 0.0)
+            nh_ref = 10.0 ** max(-6.0, min(8.0, log10_nh))
+            log10_z = float(effective_params.get("log10_z_solar", -6.0) or -6.0)
+            z_solar = 10.0 ** log10_z if (chem.metal_cooling and log10_z > -5.9) else 0.0
+            solar_z_frac = float(getattr(chem, "SolarMetalFractionByMass", 0.01295))
+
+            temp_grid = np.logspace(1.0, 8.0, 32)
+            fc = setup_fluid_container(
+                chem,
+                density=np.full_like(temp_grid, nh_ref * mass_hydrogen_cgs / 0.76),
+                temperature=temp_grid,
+                metal_mass_fraction=z_solar * solar_z_frac,
+                converge=True,
+            )
+            fc.calculate_cooling_time()
+            fc.calculate_temperature()
+            fc.calculate_mean_molecular_weight()
+
+            t_cool_arr = np.asarray(fc["cooling_time"], dtype=float) * float(chem.time_units) / float(sec_per_Myr)
+            mu_arr = np.asarray(fc["mean_molecular_weight"], dtype=float)
+            data_name = Path(str(getattr(chem, "grackle_data_file", ""))).name or None
+            return {
+                "engine_mode": "upstream",
+                "upstream_available": True,
+                "env_group": "cgm",
+                "packages": probe["packages"],
+                "warnings": extra_warnings,
+                "result": {
+                    "engine": "pygrackle",
+                    "filename": filename,
+                    "primordial_chemistry": int(chem.primordial_chemistry),
+                    "metal_cooling": bool(chem.metal_cooling),
+                    "uv_background": bool(chem.UVbackground),
+                    "j21_lw": float(getattr(chem, "LWbackground_intensity", 0.0)),
+                    "h2_self_shielding": int(getattr(chem, "H2_self_shielding", 3)),
+                    "grackle_initialized": True,
+                    "grackle_data_file": data_name,
+                    "median_mu": _safe_float(float(np.median(mu_arr))),
+                    "min_cooling_time_myr": _safe_float(float(np.min(np.abs(t_cool_arr)))),
+                    "cooling_curve": [
+                        {
+                            "temperature_k": _safe_float(float(temp_grid[i])),
+                            "cooling_time_myr": _safe_float(float(t_cool_arr[i])),
+                            "mu": _safe_float(float(mu_arr[i])),
+                        }
+                        for i in range(len(temp_grid))
+                    ],
+                },
+            }
+        except Exception as exc:
+            extra_warnings.append(f"pygrackle initialization/cooling failed ({exc}); using Analytical Preview.")
+
+    # yt fallback for Enzo AMR HDF5 inspection (never pass .param/.csv to yt.load)
     if has_yt and file_path is not None and filename:
-        import yt  # type: ignore
+        if ext in (".hdf5", ".h5"):
+            try:
+                import yt  # type: ignore
 
-        ds = yt.load(str(file_path))
-        return {
-            "engine_mode": "upstream",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": [],
-            "result": {
-                "filename": filename,
-                "current_redshift": _safe_float(getattr(ds, "current_redshift", None)),
-                "domain_dimensions": [int(x) for x in getattr(ds, "domain_dimensions", [])],
-                "field_count": int(len(getattr(ds, "field_list", []))),
-            },
-        }
+                ds = yt.load(str(file_path))
+                return {
+                    "engine_mode": "upstream",
+                    "upstream_available": True,
+                    "env_group": "cgm",
+                    "packages": probe["packages"],
+                    "warnings": extra_warnings,
+                    "result": {
+                        "engine": "yt",
+                        "filename": filename,
+                        "current_redshift": _safe_float(getattr(ds, "current_redshift", None)),
+                        "domain_dimensions": [int(x) for x in getattr(ds, "domain_dimensions", [])],
+                        "field_count": int(len(getattr(ds, "field_list", []))),
+                    },
+                }
+            except Exception as exc:
+                extra_warnings.append(f"yt.load() failed for '{filename}' ({exc}); using Analytical Preview.")
+        else:
+            extra_warnings.append(
+                f"yt.load() requires an HDF5 (.h5/.hdf5) Enzo/Grackle dataset; '{filename}' ({ext or 'file'}) is inspected for Analytical Preview."
+            )
+
+    if not extra_warnings:
+        extra_warnings.append(
+            "yt is available; upload an Enzo HDF5 (.h5/.hdf5) dataset or install gracklepy for upstream cooling runs."
+        )
 
     return {
         "engine_mode": "analytical_preview",
         "upstream_available": True,
         "env_group": "cgm",
         "packages": probe["packages"],
-        "warnings": ["yt is available; upload an Enzo dataset or install gracklepy for upstream cooling runs."],
+        "warnings": extra_warnings,
         "result": None,
+    }
+
+
+def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    probe = probe_toolkit("gizmo-fire")
+    gizmo_pkg = next((p for p in probe["packages"] if p["name"] == "gizmo_analysis" and p["installed"]), None)
+    if gizmo_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["gizmo_analysis is not installed in the managed cgm environment."],
+            "result": None,
+        }
+    if file_path is None or not filename:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["Upload a GIZMO / FIRE-2 HDF5 snapshot to analyze particles via upstream gizmo_analysis."],
+            "result": None,
+        }
+
+    ext = Path(filename).suffix.lower()
+    if ext not in (".hdf5", ".h5"):
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"Uploaded file {filename!r} is not an HDF5 snapshot (.hdf5/.h5); using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import tempfile
+    import numpy as np  # type: ignore
+    import gizmo_analysis as gizmo  # type: ignore
+
+    with tempfile.TemporaryDirectory(prefix="cgs-gizmo-snap-") as tmp_dir:
+        snap_link = Path(tmp_dir) / "snapshot_000.hdf5"
+        try:
+            snap_link.symlink_to(file_path)
+        except OSError:
+            shutil.copy2(file_path, snap_link)
+
+        header = gizmo.io.Read.read_header(
+            simulation_directory=tmp_dir,
+            snapshot_directory=".",
+            snapshot_value_kind="index",
+            snapshot_value=0,
+            verbose=False,
+        )
+
+        try:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=True,
+                verbose=False,
+            )
+        except Exception:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=False,
+                verbose=False,
+            )
+
+    redshift = _safe_float(header.get("redshift"))
+    box_size = _safe_float(header.get("box.length"))
+    hubble_param = _safe_float(header.get("hubble"))
+    p_nums = header.get("particle.numbers.total")
+    n_gas = int(p_nums[0]) if p_nums is not None and len(p_nums) > 0 else 0
+    n_star = int(p_nums[4]) if p_nums is not None and len(p_nums) > 4 else 0
+
+    r_vir_kpc = float(params.get("r_vir_kpc") or 200.0)
+    r_vir_kpc = max(10.0, min(1000.0, r_vir_kpc))
+
+    # Compute center from star median position (else gas median position)
+    center = np.zeros(3, dtype=np.float64)
+    if "star" in part and "position" in part["star"] and len(part["star"]["position"]) > 0:
+        center = np.median(np.asarray(part["star"]["position"], dtype=np.float64), axis=0)
+    elif "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        center = np.median(np.asarray(part["gas"]["position"], dtype=np.float64), axis=0)
+
+    sfr_10myr = None
+    sfr_100myr = None
+    stellar_mass_msun = None
+    if "star" in part and "mass" in part["star"] and len(part["star"]["mass"]) > 0:
+        smass = np.asarray(part["star"]["mass"], dtype=np.float64)
+        stellar_mass_msun = _safe_float(np.sum(smass))
+        try:
+            ages_gyr = np.asarray(part["star"].prop("age"), dtype=np.float64)
+            sfr_10myr = _safe_float(np.sum(smass[ages_gyr <= 0.01]) / 1.0e7)
+            sfr_100myr = _safe_float(np.sum(smass[ages_gyr <= 0.10]) / 1.0e8)
+        except Exception:
+            pass
+
+    mdot_out_025 = None
+    v_out_95_025 = None
+    eta_m_025 = None
+    eta_z_025 = None
+    gas_mass_msun = None
+    if "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        gpos = np.asarray(part["gas"]["position"], dtype=np.float64) - center
+        gvel = np.asarray(part["gas"]["velocity"], dtype=np.float64)
+        gmass = np.asarray(part["gas"]["mass"], dtype=np.float64)
+        gas_mass_msun = _safe_float(np.sum(gmass))
+        gr = np.linalg.norm(gpos, axis=1)
+        safe_r = np.where(gr > 1e-9, gr, 1.0)
+        gvr = np.sum(gpos * gvel, axis=1) / safe_r
+        shell = (gr >= 0.20 * r_vir_kpc) & (gr <= 0.30 * r_vir_kpc) & (gvr > 0.0)
+        dr_kpc = 0.10 * r_vir_kpc
+        kms_per_kpc_to_yr_inv = 1.0227e-9
+        if np.any(shell):
+            mdot_val = float(np.sum(gmass[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv)
+            mdot_out_025 = _safe_float(mdot_val)
+            v_out_95_025 = _safe_float(np.percentile(gvr[shell], 95.0))
+            if sfr_10myr is not None and sfr_10myr > 1e-6:
+                eta_m_025 = _safe_float(mdot_val / sfr_10myr)
+                try:
+                    gz = np.asarray(part["gas"].prop("massfraction.metals"), dtype=np.float64)
+                    mdot_z = float(
+                        np.sum(gmass[shell] * gz[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv
+                    )
+                    eta_z_025 = _safe_float(min(1.0, max(0.0, mdot_z / (0.032 * sfr_10myr))))
+                except Exception:
+                    pass
+
+    return {
+        "engine_mode": "upstream",
+        "upstream_available": True,
+        "env_group": "cgm",
+        "packages": probe["packages"],
+        "warnings": [],
+        "result": {
+            "filename": filename,
+            "gizmo_analysis_version": gizmo_pkg.get("version"),
+            "redshift": redshift,
+            "box_size_kpc_h": box_size,
+            "hubble_param": hubble_param,
+            "n_gas": n_gas,
+            "n_star": n_star,
+            "gas_mass_msun": gas_mass_msun,
+            "stellar_mass_msun": stellar_mass_msun,
+            "sfr_10myr_msun_yr": sfr_10myr,
+            "sfr_100myr_msun_yr": sfr_100myr,
+            "mdot_out_025rvir_msun_yr": mdot_out_025,
+            "v_out_95_025rvir_kms": v_out_95_025,
+            "eta_m_025rvir": eta_m_025,
+            "eta_z_025rvir": eta_z_025,
+        },
     }
 
 
@@ -2021,6 +2383,7 @@ def main() -> int:
         "eazy-sextractor": run_eazy_sextractor,
         "swift": run_swift,
         "enzo-grackle": run_enzo_grackle,
+        "gizmo-fire": run_gizmo_fire,
     }
     try:
         with contextlib.redirect_stdout(sys.stderr):

@@ -37,19 +37,27 @@ TOOLKITS = {
     "ppxf": "ppxf", "prospector": "prospector", "pyigm": "pyigm", "pynbody": "pynbody-tangos",
     "pyneb": "pyneb", "radex": "radex", "ramses": "ramses", "rascas": "rascas", "rbcodes": "rbcodes",
     "rebound": "rebound", "rockstar": "rockstar", "skirt": "skirt", "smart": "smart", "swift": "swift",
-    "thor": "thor", "trident_yt": "trident", "voigtfit": "voigtfit", "vpfit": "vpfit", "xspec": "xspec",
+    "thor": "thor", "trident_yt": "trident-yt", "voigtfit": "voigtfit", "vpfit": "vpfit", "xspec": "xspec",
 }
 
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
-    "camb-class": "upstream camb/classy via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream (scripts/upstream_cosmo_igm_worker.py)",
-    "colossus": "upstream colossus via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
-    "pyigm": "upstream pyigm FNModel via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
-    "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
-    "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
+    "camb-class": "engine_mode=\"upstream\" via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "grizli": "engine_mode=\"upstream\" via POST /api/toolkits/grizli/run when beams_fits_path (*.beams.fits) is supplied and backend mode is not preview (scripts/upstream_grizli_worker.py)",
+    "halotools": "upstream halomod/halotools via POST /api/toolkits/halotools/upstream or POST /api/toolkits/halotools/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
+    "lenstronomy": "engine_used=\"upstream\" / engine_mode=\"upstream\" via POST /api/toolkits/lenstronomy/run when lenstronomy is installed and engine_mode is auto or upstream (scripts/upstream_lenstronomy_worker.py)",
+    "phoebe": "engine_used=\"upstream_phoebe\" / engine_mode=\"upstream\" via POST /api/toolkits/phoebe/run when phoebe is installed and engine_mode is auto or upstream (scripts/upstream_phoebe_worker.py)",
+    "ppxf": "engine_mode=\"upstream\" via POST /api/toolkits/ppxf/run when ppxf is installed and engine_mode is auto or upstream (scripts/upstream_ppxf_worker.py)",
+    "pyigm": "upstream_pyigm (<ver>) via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream / external_pyneb (crates/cgs-server/src/pyneb_toolkit_api.rs)",
+    "radex": "engine_used=\"upstream_pythonradex\" / engine_mode=\"upstream\" via POST /api/toolkits/radex/run when pythonradex is installed and engine_mode is auto or upstream (scripts/upstream_radex_worker.py)",
+    "rbcodes": "python_rbcodes_bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
                "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
+    "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
+    "rockstar": "engine_used=\"upstream\" via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_rockstar_worker.py)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).
@@ -76,7 +84,7 @@ ROUTES = {
     "linetools": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "line_id"}, "spec line_id")],
     "rbcodes": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "aodm"}, "spec aodm")],
     "voigtfit": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "voigt_fit"}, "spec voigt_fit")],
-    "trident": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
+    "trident-yt": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
     **{e: [("upstream_rt_worker.py", ["run"], {"engine": e, **_RT}, f"rt {e}")]
        for e in ("cloudy", "pyneb", "rascas", "powderday", "thor", "smart")},
     "agama": [("upstream_dynamics_worker.py", ["run"], {"engine": "agama", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics agama orbit")],
@@ -90,6 +98,7 @@ ROUTES = {
         ("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf"),
         ("upstream_cosmo_igm_worker.py", ["--toolkit", "colossus"], {"redshift": 0.2}, "cosmo_igm colossus"),
     ],
+    "halotools": [("upstream_cosmo_igm_worker.py", ["--toolkit", "halotools"], {"preset": "sdss_mr21", "redshift": 0.1}, "cosmo_igm halotools")],
     "camb-class": [("upstream_cosmo_igm_worker.py", ["--toolkit", "camb-class"], {"code_target": "camb", "h0": 67.36, "l_max": 1200, "num_k": 48}, "cosmo_igm camb-class")],
     "pyigm": [("upstream_cosmo_igm_worker.py", ["--toolkit", "pyigm"], {"cddf_model": "prochaska2014", "redshift": 2.4}, "cosmo_igm pyigm")],
     # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.
@@ -106,9 +115,12 @@ ROUTES = {
     "swift": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "swift"], {"params": {"preset": "flamingo_l1_m8"}}, "mcmc-sim swift"),
     ],
+    "enzo-grackle": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "enzo-grackle"], {"params": {"preset": "pop3_minihalo"}}, "mcmc-sim enzo-grackle"),
+    ],
 }
 # Backend probe toolkit ids that differ from the UI id.
-PROBE_ALIAS = {"trident-yt": "trident", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
+PROBE_ALIAS = {"trident": "trident-yt", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
 
 
 def _synthetic_spectrum() -> dict:
@@ -152,9 +164,11 @@ def _run(worker: str, argv: list[str], payload: dict) -> dict:
 
 
 def _endpoints(server: str) -> dict:
-    """POST the two toolkit endpoints that can run upstream code and record `engine_used`.
+    """POST toolkit `/run` endpoints that can execute upstream code and record their engine field.
 
-    The server must run with the same Python on PATH/CGS_PYTHON and pyneb mode set to Upstream.
+    The server must run with the same Python on PATH/CGS_PYTHON. Note that `grizli` requires a
+    confined `*.beams.fits` path to trigger upstream mode on `/run`, so it is skipped here unless
+    probed separately.
     """
     import urllib.request
 
@@ -162,18 +176,34 @@ def _endpoints(server: str) -> dict:
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
     bodies = {
+        "camb-class": {"prefer_upstream": True},
+        "colossus": {"prefer_upstream": True},
+        "halotools": {"prefer_upstream": True},
+        "lenstronomy": {"engine_mode": "auto"},
+        "phoebe": {"engine_mode": "auto"},
+        "ppxf": {"engine_mode": "auto"},
+        "pyigm": {"prefer_upstream": True},
         "pyneb": {"engine_mode": "external_pyneb"},
+        "radex": {"engine_mode": "auto"},
         "rbcodes": {
             "custom_spectrum": {"wavelength_obs_a": spec["wave_a"], "flux": spec["flux"], "error": spec["err"]},
             "z_abs": 0.0, "rest_wavelength_a": 1548.204, "f_osc": 0.1908, "prefer_python_bridge": True,
         },
+        "rebound": {"engine_mode": "auto"},
+        "rockstar": {"prefer_upstream": True},
     }
     out = {}
     for tid, body in bodies.items():
         req = urllib.request.Request(f"{server}/api/toolkits/{tid}/run", data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:
-            out[tid] = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S)).get("engine_used")
+            res = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S))
+            if tid in ("camb-class", "ppxf", "grizli"):
+                out[tid] = res.get("engine_mode") or res.get("engine_used")
+            elif tid == "rebound":
+                out[tid] = res.get("execution_mode") or res.get("engine_used")
+            else:
+                out[tid] = res.get("engine_used") or res.get("engine_mode")
         except Exception as exc:  # report, never hide, an endpoint failure
             out[tid] = f"error: {exc}"[:120]
     return out
@@ -250,7 +280,8 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  Only pyneb and rbcodes can hand the computation to the upstream package.",
+        "  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `halotools`, `rebound`, and `rockstar`",
+        "  can hand the computation to the upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
         "",

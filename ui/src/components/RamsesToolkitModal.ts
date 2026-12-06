@@ -657,7 +657,7 @@ export class RamsesToolkitModal {
     void this.runSimulation();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.focusTrap?.deactivate({ restoreFocus: false });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
@@ -667,7 +667,7 @@ export class RamsesToolkitModal {
       this.root.hidden = true;
       this.root.setAttribute('aria-hidden', 'true');
     }
-    if (this.previousFocus && document.contains(this.previousFocus)) {
+    if (!opts?.silent && this.previousFocus && document.contains(this.previousFocus)) {
       this.previousFocus.focus();
     }
     this.previousFocus = null;
@@ -948,7 +948,7 @@ export class RamsesToolkitModal {
             </div>
 
             <div class="ramses-plot-wrap" id="ramses-plot-panel" role="tabpanel" aria-labelledby="ramses-plot-tab-octree">
-              <canvas class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
+              <canvas role="img" class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
             </div>
 
             <div class="ramses-lower">

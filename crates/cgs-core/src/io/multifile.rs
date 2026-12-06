@@ -491,46 +491,51 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     if format.supports_multifile() {
         if let (Some(parent), Some(fname)) = (path.parent(), path.file_name().and_then(|s| s.to_str()))
         {
-            if let Some(parsed) = parse_hdf5_shard_filename(fname) {
-                let mut siblings: Vec<(u32, PathBuf)> = Vec::new();
-                if let Ok(entries) = fs::read_dir(parent) {
-                    for entry in entries.flatten() {
-                        let ep = entry.path();
-                        if !ep.is_file() {
-                            continue;
-                        }
-                        if let Some(efname) = ep.file_name().and_then(|s| s.to_str()) {
+            if !fname.starts_with('.') {
+                if let Some(parsed) = parse_hdf5_shard_filename(fname) {
+                    let parent_canonical = fs::canonicalize(parent).ok();
+                    let mut siblings: Vec<(u32, PathBuf)> = Vec::new();
+                    if let Ok(entries) = fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let ep = entry.path();
+                            let Some(efname) = ep.file_name().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            if efname.starts_with('.') {
+                                continue;
+                            }
+                            if !is_confined_regular_file(parent_canonical.as_deref(), &ep) {
+                                continue;
+                            }
                             if let Some(other) = parse_hdf5_shard_filename(efname) {
-                                if other.prefix == parsed.prefix
-                                    && other.ext_lower == parsed.ext_lower
-                                {
+                                if other.prefix == parsed.prefix {
                                     siblings.push((other.index, ep));
                                 }
                             }
                         }
                     }
-                }
 
-                siblings.sort_by_key(|(idx, _)| *idx);
-                let indices: Vec<u32> = siblings.iter().map(|(i, _)| *i).collect();
+                    siblings.sort_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)));
+                    let indices: Vec<u32> = siblings.iter().map(|(i, _)| *i).collect();
 
-                // Dot-separated siblings (>= 2) are multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
-                let is_valid_group = siblings.len() >= 2;
+                    // Dot-separated siblings (>= 2) are multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
+                    let is_valid_group = siblings.len() >= 2;
 
-                if is_valid_group {
-                    let shards: Vec<PathBuf> = siblings.into_iter().map(|(_, p)| p).collect();
-                    let total_bytes = sum_file_bytes(&shards)?;
-                    let is_contiguous = check_contiguous_from_zero(&indices);
-                    return Ok(SnapshotShardSet {
-                        format,
-                        display_name: parsed.prefix,
-                        root_path: parent.to_path_buf(),
-                        shards,
-                        shard_indices: indices,
-                        total_bytes,
-                        is_multifile: true,
-                        is_contiguous_from_zero: is_contiguous,
-                    });
+                    if is_valid_group {
+                        let shards: Vec<PathBuf> = siblings.into_iter().map(|(_, p)| p).collect();
+                        let total_bytes = sum_file_bytes(&shards)?;
+                        let is_contiguous = check_contiguous_from_zero(&indices);
+                        return Ok(SnapshotShardSet {
+                            format,
+                            display_name: parsed.prefix,
+                            root_path: parent.to_path_buf(),
+                            shards,
+                            shard_indices: indices,
+                            total_bytes,
+                            is_multifile: true,
+                            is_contiguous_from_zero: is_contiguous,
+                        });
+                    }
                 }
             }
         }
@@ -653,16 +658,41 @@ fn yt_candidate(path: &Path) -> Result<SnapshotShardSet, IoError> {
     })
 }
 
+/// Returns `true` when `entry_path` is a regular file (or a symlink to a regular file whose
+/// canonical target remains inside `dir_canonical`). Escaping or broken symlinks are rejected.
+fn is_confined_regular_file(dir_canonical: Option<&Path>, entry_path: &Path) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(entry_path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() {
+        let Some(root) = dir_canonical else {
+            return false;
+        };
+        let Ok(resolved) = fs::canonicalize(entry_path) else {
+            return false;
+        };
+        resolved.starts_with(root) && resolved.is_file()
+    } else {
+        sym_meta.is_file()
+    }
+}
+
 fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
-    // Group candidate HDF5 shards by (prefix, ext)
-    type GroupKey = (String, String);
-    let mut groups: BTreeMap<GroupKey, Vec<(u32, PathBuf)>> = BTreeMap::new();
+    // Group candidate HDF5 shards by prefix (merging mixed `.hdf5`/`.h5` extensions).
+    let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
     let mut standalone_files: Vec<(FileFormat, PathBuf)> = Vec::new();
+    let dir_canonical = fs::canonicalize(dir).ok();
 
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let ep = entry.path();
-        if !ep.is_file() {
+        let Some(fname) = ep.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if !is_confined_regular_file(dir_canonical.as_deref(), &ep) {
             continue;
         }
         let fmt = FileFormat::from_path(&ep);
@@ -670,13 +700,11 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
             continue;
         }
         if fmt == FileFormat::Hdf5 {
-            if let Some(fname) = ep.file_name().and_then(|s| s.to_str()) {
-                if let Some(parsed) = parse_hdf5_shard_filename(fname) {
-                    groups
-                        .entry((parsed.prefix, parsed.ext_lower))
-                        .or_default()
-                        .push((parsed.index, ep.clone()));
-                }
+            if let Some(parsed) = parse_hdf5_shard_filename(fname) {
+                groups
+                    .entry(parsed.prefix)
+                    .or_default()
+                    .push((parsed.index, ep.clone()));
             }
         }
         standalone_files.push((fmt, ep));
@@ -685,11 +713,11 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
     // Pick the largest group with >= 2 shards; ties go to the lexicographically first prefix
     // (BTreeMap order + strict `>`), which `discover_hdf5_shards` in the bridge mirrors.
     let mut best: Option<(String, Vec<(u32, PathBuf)>)> = None;
-    for ((prefix, _ext), mut entries) in groups {
+    for (prefix, mut entries) in groups {
         if entries.len() < 2 || best.as_ref().is_some_and(|(_, cur)| entries.len() <= cur.len()) {
             continue;
         }
-        entries.sort_by_key(|(idx, _)| *idx);
+        entries.sort_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)));
         best = Some((prefix, entries));
     }
 
@@ -835,20 +863,11 @@ fn load_validated_sidecar_index(shard_set: &SnapshotShardSet) -> Option<(PathBuf
     Some((index_path, dir))
 }
 
-fn infer_cubic_domain_box(dir: &BrickDirectory, box_size_kpc: Option<f64>) -> Option<f64> {
-    box_size_kpc.or_else(|| {
-        let sx = (dir.domain_max[0] - dir.domain_min[0]) as f64;
-        let sy = (dir.domain_max[1] - dir.domain_min[1]) as f64;
-        let sz = (dir.domain_max[2] - dir.domain_min[2]) as f64;
-        if sx > 0.0
-            && (sx - sy).abs() <= 1e-2 * sx.max(1.0)
-            && (sx - sz).abs() <= 1e-2 * sx.max(1.0)
-        {
-            Some(sx)
-        } else {
-            None
-        }
-    })
+/// Only apply periodic wrapping when an explicit positive finite `box_size_kpc` is known.
+/// Inferring periodicity from the gas AABB mis-wraps non-periodic cosmological zoom-ins and
+/// cutouts whose gas extent happens to be roughly cubic.
+fn explicit_periodic_box(box_size_kpc: Option<f64>) -> Option<f64> {
+    box_size_kpc.filter(|l| l.is_finite() && *l > 0.0)
 }
 
 /// Consult a `.cgs-idx` Morton brick directory (if present alongside `shard_set`) to determine
@@ -862,10 +881,10 @@ pub fn plan_brick_index_culling(
     let radius = clean.radius_kpc?;
     let center = clean.center_kpc?;
     let (index_path, dir) = load_validated_sidecar_index(shard_set)?;
-    let inferred_box = infer_cubic_domain_box(&dir, box_size_kpc);
+    let periodic_box = explicit_periodic_box(box_size_kpc);
 
     let (selected_shards, matching_bricks) =
-        dir.query_shards_for_sphere(center, radius, inferred_box);
+        dir.query_shards_for_sphere(center, radius, periodic_box);
     let total_shards = shard_set.shards.len();
     let skipped_shards = total_shards.saturating_sub(selected_shards.len());
 
@@ -880,7 +899,8 @@ pub fn plan_brick_index_culling(
 
 /// Consult a `.cgs-idx` Morton brick directory (if present alongside `shard_set`) to determine
 /// which shards and contiguous brick ranges intersect the requested axis-aligned bounding box
-/// `[xmin, ymin, zmin, xmax, ymax, zmax]` (supporting periodic wrapped intervals).
+/// `[xmin, ymin, zmin, xmax, ymax, zmax]` (supporting periodic wrapped intervals when
+/// `box_size_kpc` is explicitly provided).
 pub fn plan_brick_index_culling_for_bbox(
     shard_set: &SnapshotShardSet,
     bbox: [f64; 6],
@@ -890,11 +910,11 @@ pub fn plan_brick_index_culling_for_bbox(
         return None;
     }
     let (index_path, dir) = load_validated_sidecar_index(shard_set)?;
-    let inferred_box = infer_cubic_domain_box(&dir, box_size_kpc);
-    if inferred_box.is_none() && (bbox[0] > bbox[3] || bbox[1] > bbox[4] || bbox[2] > bbox[5]) {
+    let periodic_box = explicit_periodic_box(box_size_kpc);
+    if periodic_box.is_none() && (bbox[0] > bbox[3] || bbox[1] > bbox[4] || bbox[2] > bbox[5]) {
         return None;
     }
-    let (selected_shards, matching_bricks) = dir.query_shards_for_bbox(bbox, inferred_box);
+    let (selected_shards, matching_bricks) = dir.query_shards_for_bbox(bbox, periodic_box);
     let total_shards = shard_set.shards.len();
     let skipped_shards = total_shards.saturating_sub(selected_shards.len());
 
@@ -2469,7 +2489,7 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None, None, run_oneshot_bridge)
+    load_hdf5_subvolume_impl(path, filter, None, cache, None, None, run_oneshot_bridge)
         .map(|(snap, stats, _)| (snap, stats))
 }
 
@@ -2512,6 +2532,7 @@ pub fn load_hdf5_subvolume_deferring_star_hsml_with_runner(
     let (snap, stats, slot) = load_hdf5_subvolume_impl(
         path,
         filter,
+        None,
         cache,
         Some(star_coords_npy),
         bridge_script_override,
@@ -2572,12 +2593,20 @@ fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotErr
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
     bridge_script_override: Option<&Path>,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(SnapshotError::InvalidFormat(
+                "bbox contains non-finite coordinate".into(),
+            ));
+        }
+    }
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
@@ -2592,9 +2621,13 @@ fn load_hdf5_subvolume_impl(
 
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
-    let cull_plan = plan_brick_index_culling(&shard_set, &clean, None);
+    let cull_plan = if let Some(b) = bbox {
+        plan_brick_index_culling_for_bbox(&shard_set, b, None)
+    } else {
+        plan_brick_index_culling(&shard_set, &clean, None)
+    };
 
-    // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere, skip ALL shards immediately!
+    // If a .cgs-idx Morton index proves zero bricks intersect the requested subvolume, skip ALL shards immediately!
     if let Some(plan) = &cull_plan {
         if plan.matching_bricks.is_empty() {
             let snap = empty_snapshot_for_skipped_subvolume(
@@ -2635,8 +2668,8 @@ fn load_hdf5_subvolume_impl(
         &bridge_script,
         path,
         &clean,
-        cull_plan.as_ref(),
-        shards_total,
+        bbox,
+        cull_plan.as_ref().map(|p| (p, shards_total)),
         defer_star_hsml,
     );
 
@@ -2658,7 +2691,7 @@ fn load_hdf5_subvolume_impl(
             shards_skipped: shards_total.saturating_sub(shards_read),
             raw_cells_scanned: snap.len(),
             cells_loaded: snap.len(),
-            cropped_by_radius: clean.radius_kpc.is_some(),
+            cropped_by_radius: clean.radius_kpc.is_some() || bbox.is_some(),
             strided_by_budget: false,
             elapsed_ms,
             unit_warnings: Vec::new(),
@@ -2670,6 +2703,7 @@ fn load_hdf5_subvolume_impl(
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
     stats.cells_loaded = snap.len();
+    stats.cropped_by_radius |= bbox.is_some();
     stats.elapsed_ms = elapsed_ms;
 
     Ok((snap, stats, star_hsml_slot))
@@ -2703,16 +2737,8 @@ pub fn load_multifile_subvolume_with_bbox(
 
     match shard_set.format {
         FileFormat::Hdf5 | FileFormat::AmrYt => {
-            if bbox.is_some() {
-                let (raw, mut stats) = load_hdf5_subvolume(path, filter)?;
-                let (snap, crop_stats) = filter_snapshot_subvolume_with_bbox(&raw, filter, bbox)?;
-                stats.cells_loaded = snap.len();
-                stats.cropped_by_radius |= crop_stats.cropped_by_radius;
-                stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Ok((snap, stats))
-            } else {
-                load_hdf5_subvolume(path, filter)
-            }
+            load_hdf5_subvolume_impl(path, filter, bbox, None, None, None, run_oneshot_bridge)
+                .map(|(snap, stats, _)| (snap, stats))
         }
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
@@ -2896,8 +2922,8 @@ fn subvolume_bridge_command(
     bridge_script: &Path,
     path: &Path,
     clean: &SubvolumeFilter,
-    cull_plan: Option<&BrickCullPlan>,
-    shards_total: usize,
+    bbox: Option<[f64; 6]>,
+    cull: Option<(&BrickCullPlan, usize)>,
     defer_star_hsml: Option<&Path>,
 ) -> (Command, Option<TempBrickRangesFile>) {
     let mut cmd = Command::new(python);
@@ -2909,10 +2935,14 @@ fn subvolume_bridge_command(
     if let Some(r) = clean.radius_kpc {
         cmd.arg("--radius").arg(format!("{r}"));
     }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
+    }
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    let guard = cull_plan.and_then(|plan| attach_brick_cull_args(&mut cmd, plan, shards_total));
+    let guard = cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
@@ -2994,7 +3024,7 @@ mod tests {
             Path::new("--inspect"),
             &filter,
             None,
-            1,
+            None,
             Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
@@ -3801,6 +3831,7 @@ mod tests {
             &filter,
             None,
             None,
+            None,
             Some(&stub),
             run_oneshot_bridge,
         )
@@ -3912,8 +3943,8 @@ mod tests {
             Path::new("bridge.py"),
             Path::new("snap.hdf5"),
             &filter,
-            Some(&plan),
-            32,
+            None,
+            Some((&plan, 32)),
             None,
         );
         let args: Vec<String> = cmd
@@ -4189,5 +4220,162 @@ mod tests {
         assert_eq!(shard_set.shard_indices, vec![0, 1, 2]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subvolume_bridge_command_forwards_bbox_when_provided() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap.hdf5"),
+            &filter,
+            Some([70.0, 0.0, 0.0, 10.0, 80.0, 80.0]),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args.iter().position(|a| a == "--bbox").expect("--bbox flag");
+        assert_eq!(args[pos + 1], "70,0,0,10,80,80");
+        assert_eq!(&args[args.len() - 2..], ["--", "snap.hdf5"]);
+    }
+
+    #[test]
+    fn test_plan_brick_index_culling_rejects_inverted_bbox_on_non_periodic_cubic_sidecar() {
+        let dir = make_temp_dir("cubic_nonperiodic_sidecar");
+        for i in 0..2u32 {
+            let p = dir.join(format!("zoom_010.{i}.hdf5"));
+            let mut f = fs::File::create(&p).unwrap();
+            f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[i as u8; 32]).unwrap();
+        }
+        let shard_set = resolve_snapshot_shards(&dir).unwrap();
+        let fps = collect_shard_fingerprints(&shard_set).unwrap();
+
+        // Cubic domain [0, 100]^3 — looks cubic, but box_size_kpc is None (non-periodic zoom/cutout).
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [100.0, 100.0, 100.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([5.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [0.0, 40.0, 40.0],
+                bbox_max: [10.0, 60.0, 60.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([95.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [90.0, 40.0, 40.0],
+                bbox_max: [100.0, 60.0, 60.0],
+            },
+        ];
+        let bdir = BrickDirectory::new(dmin, dmax, 2, bricks).with_shard_fingerprints(fps);
+        write_sidecar_index_for_shard_set(&shard_set, &bdir).unwrap();
+
+        // Inverted min > max bbox must be rejected when box_size_kpc is None.
+        assert!(
+            plan_brick_index_culling_for_bbox(
+                &shard_set,
+                [92.0, 40.0, 40.0, 8.0, 60.0, 60.0],
+                None,
+            )
+            .is_none(),
+            "non-periodic cubic sidecar must reject inverted min > max bbox"
+        );
+
+        // With explicit periodic box_size_kpc = Some(100.0), the wrapped bbox matches both shards.
+        let periodic_plan = plan_brick_index_culling_for_bbox(
+            &shard_set,
+            [92.0, 40.0, 40.0, 8.0, 60.0, 60.0],
+            Some(100.0),
+        )
+        .expect("explicit periodic box should accept wrapped bbox");
+        assert_eq!(periodic_plan.selected_shards, vec![0, 1]);
+
+        // Spherical query near x=2 with radius 5 must NOT wrap to x=95 when box_size_kpc is None.
+        let sphere_filter = SubvolumeFilter {
+            center_kpc: Some([2.0, 50.0, 50.0]),
+            radius_kpc: Some(5.0),
+            max_cells: None,
+        };
+        let non_periodic_sphere = plan_brick_index_culling(&shard_set, &sphere_filter, None)
+            .expect("non-periodic sphere query should succeed");
+        assert_eq!(non_periodic_sphere.selected_shards, vec![0]);
+
+        let periodic_sphere = plan_brick_index_culling(&shard_set, &sphere_filter, Some(100.0))
+            .expect("periodic sphere query should wrap to shard 1");
+        assert_eq!(periodic_sphere.selected_shards, vec![0, 1]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_shards_skips_dotfiles_merges_mixed_ext_and_confines_symlinks() {
+        let dir = make_temp_dir("dotfile_mixed_ext_symlink");
+        let outside = make_temp_dir("outside_symlink_target");
+        let write_h5 = |p: &Path| {
+            let mut f = fs::File::create(p).unwrap();
+            f.write_all(crate::io::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 32]).unwrap();
+        };
+
+        let s0 = dir.join("snap_050.0.hdf5");
+        let s1 = dir.join("snap_050.1.h5");
+        write_h5(&s0);
+        write_h5(&s1);
+        // Dotfiles that must be ignored by both directory and sibling-file resolution
+        write_h5(&dir.join(".hidden.0.hdf5"));
+        write_h5(&dir.join(".hidden.1.hdf5"));
+        write_h5(&dir.join("._snap_050.2.hdf5"));
+
+        #[cfg(unix)]
+        {
+            let ext_target = outside.join("secret.hdf5");
+            write_h5(&ext_target);
+            std::os::unix::fs::symlink(&ext_target, dir.join("snap_050.2.hdf5")).unwrap();
+        }
+
+        let dir_set = resolve_snapshot_shards(&dir).unwrap();
+        assert!(dir_set.is_multifile);
+        assert_eq!(dir_set.display_name, "snap_050");
+        assert_eq!(dir_set.shard_indices, vec![0, 1]);
+        assert_eq!(dir_set.shards, vec![s0.clone(), s1.clone()]);
+
+        let file_set = resolve_snapshot_shards(&s0).unwrap();
+        assert_eq!(file_set.shards, dir_set.shards);
+        assert_eq!(file_set.shard_indices, vec![0, 1]);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_subvolume_bridge_command_emits_bbox_arg() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap_001.0.hdf5"),
+            &filter,
+            Some([1.0, 2.0, 3.0, 10.0, 20.0, 30.0]),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let bbox_pos = args
+            .iter()
+            .position(|a| a == "--bbox")
+            .expect("--bbox flag must be emitted");
+        assert_eq!(args[bbox_pos + 1], "1,2,3,10,20,30");
     }
 }

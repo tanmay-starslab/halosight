@@ -522,9 +522,33 @@ def _validate_container_ast_limits(node: Any) -> None:
                 "INVALID_CONTAINER",
                 f"Container tree exceeds maximum node count ({MAX_CONTAINER_NODES})",
             )
-        kind = str(n.get("kind", "")).strip().lower()
+        raw_kind = n.get("kind")
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise WorkerError(
+                "INVALID_CONTAINER",
+                "Container node must include a non-empty 'kind' field",
+            )
+        kind = raw_kind.strip().lower()
+        if kind not in (
+            "all_data",
+            "sphere",
+            "disk",
+            "box",
+            "ray",
+            "ortho_ray",
+            "cut_region",
+            "boolean",
+        ):
+            raise WorkerError(
+                "INVALID_CONTAINER", f"Unsupported container kind: {kind!r}"
+            )
         if kind == "cut_region":
-            _walk(n.get("source", {"kind": "all_data"}), depth + 1)
+            src = n.get("source")
+            if src is None:
+                raise WorkerError(
+                    "INVALID_CONTAINER", "cut_region container requires 'source'"
+                )
+            _walk(src, depth + 1)
         elif kind == "boolean":
             children = n.get("children", [])
             if not isinstance(children, list) or len(children) == 0:
@@ -585,7 +609,13 @@ def _resolve_quantity(ds: Any, value: Any, units: Optional[str]) -> Any:
 
 def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
     """Compile a validated declarative Container AST into a real yt data object."""
-    kind = str(node.get("kind", "all_data")).strip().lower()
+    raw_kind = node.get("kind")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raise WorkerError(
+            "INVALID_CONTAINER",
+            "Container node must include a non-empty 'kind' field",
+        )
+    kind = raw_kind.strip().lower()
 
     if kind == "all_data":
         return ds.all_data()
@@ -746,7 +776,11 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
 
 
 def _register_derived_fields(
-    ds: Any, derived_fields: Sequence[Dict[str, Any]], unyt: Any, np: Any
+    ds: Any,
+    derived_fields: Sequence[Dict[str, Any]],
+    unyt: Any,
+    np: Any,
+    user_fields: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Validate and register AST-whitelisted derived fields on `ds`."""
     if len(derived_fields) > MAX_DERIVED_FIELDS:
@@ -755,6 +789,9 @@ def _register_derived_fields(
         )
     constants, funcs = _build_math_env(np, unyt)
     registered: List[Dict[str, Any]] = []
+    user_field_set = set(user_fields or ())
+    known_fields = set(ds.derived_field_list) | set(ds.field_list)
+    seen_new: set[Tuple[str, str]] = set()
 
     for spec in derived_fields:
         if not isinstance(spec, dict):
@@ -764,6 +801,17 @@ def _register_derived_fields(
         if not FIELD_IDENT_RE.match(ftype) or not FIELD_IDENT_RE.match(fname):
             raise WorkerError(
                 "INVALID_FIELD", f"Invalid derived field name: ({ftype!r}, {fname!r})"
+            )
+        target_key = (ftype, fname)
+        if target_key in seen_new:
+            raise WorkerError(
+                "INVALID_FIELD",
+                f"Duplicate derived field ({ftype!r}, {fname!r}) in request",
+            )
+        if target_key in known_fields and target_key not in user_field_set:
+            raise WorkerError(
+                "INVALID_FIELD",
+                f"Cannot override built-in or on-disk field ({ftype!r}, {fname!r}); choose a distinct derived field name",
             )
         formula = str(spec.get("formula", "")).strip()
         target_units = str(spec.get("units", "dimensionless")).strip() or "dimensionless"
@@ -777,11 +825,15 @@ def _register_derived_fields(
         if not isinstance(raw_aliases, dict) or len(raw_aliases) > 12:
             raise WorkerError("INVALID_FIELD", "Derived field aliases must be a dict (<= 12 entries)")
         aliases: Dict[str, Tuple[str, str]] = {}
-        known_fields = set(ds.derived_field_list) | set(ds.field_list)
         for alias, fspec in raw_aliases.items():
             if not isinstance(alias, str) or not ALIAS_IDENT_RE.match(alias):
                 raise WorkerError("INVALID_FIELD", f"Invalid alias name: {alias!r}")
             ft, fn = _validate_field_tuple(fspec)
+            if (ft, fn) == target_key:
+                raise WorkerError(
+                    "INVALID_FIELD",
+                    f"Derived field ({ftype!r}, {fname!r}) cannot reference itself in alias '{alias}'",
+                )
             if (ft, fn) not in known_fields:
                 raise WorkerError(
                     "INVALID_FIELD",
@@ -841,12 +893,14 @@ def _register_derived_fields(
             return _field_fn
 
         ds.add_field(
-            (ftype, fname),
+            target_key,
             function=_make_field_fn(tree, aliases, target_units),
             units=target_units,
             sampling_type=sampling_type,
-            force_override=True,
+            force_override=target_key in user_field_set,
         )
+        seen_new.add(target_key)
+        known_fields.add(target_key)
         registered.append(
             {
                 "field": [ftype, fname],
@@ -888,6 +942,7 @@ def _render_matplotlib_2d(
     log_scale: bool,
     zlim: Optional[Sequence[float]],
     np: Any,
+    on_axes: Optional[Callable[[Any, Any], None]] = None,
 ) -> Tuple[str, float, float, Dict[str, float]]:
     import matplotlib
     matplotlib.use("Agg")
@@ -943,6 +998,8 @@ def _render_matplotlib_2d(
     ax.tick_params(colors="#94a3b8", labelsize=8)
     for spine in ax.spines.values():
         spine.set_color("#334155")
+    if on_axes is not None:
+        on_axes(fig, ax)
     fig.tight_layout()
     fig.canvas.draw()
     pos = ax.get_position()
@@ -1003,23 +1060,144 @@ def _render_matplotlib_1d(
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _validate_annotations(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise WorkerError("PLOT_ERROR", "plot annotations must be a list of at most 16 items")
+    out: List[str] = []
+    for item in raw:
+        ann = str(item).strip()
+        if ann not in ALLOWED_ANNOTATIONS:
+            raise WorkerError("PLOT_ERROR", f"Unsupported plot annotation: {item!r}")
+        if ann not in out:
+            out.append(ann)
+    return out
+
+
+def _apply_annotations_mpl(
+    ax: Any,
+    annotations: Sequence[str],
+    ds: Any,
+    data_source: Any,
+    frb: Any,
+    img_arr: Any,
+    axis: Any,
+    bounds: Sequence[float],
+    w_units: Any,
+    center_arg: Any,
+    np: Any,
+) -> None:
+    """Apply supported plot annotations onto the matplotlib Axes for slice/projection plots."""
+    if not annotations:
+        return
+    xmin, xmax, ymin, ymax = float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])
+    ax_x_idx, ax_y_idx, ax_x_lbl, ax_y_lbl = _in_plane_axes(axis)
+    for ann in annotations:
+        if ann == "timestamp":
+            if getattr(ds, "cosmological_simulation", False):
+                lbl = f"z = {float(getattr(ds, 'current_redshift', 0.0)):.3f}"
+            else:
+                ct = getattr(ds, "current_time", None)
+                lbl = f"t = {float(ct.v):.3g} {ct.units}" if ct is not None else "t = 0"
+            ax.text(
+                0.03, 0.95, lbl, transform=ax.transAxes,
+                color="#f8fafc", fontsize=8, va="top",
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="#0f172a", alpha=0.75, edgecolor="#475569"),
+            )
+        elif ann == "scale":
+            span_x = xmax - xmin
+            bar_len = span_x * 0.2
+            x0 = xmax - span_x * 0.06 - bar_len
+            y0 = ymin + (ymax - ymin) * 0.07
+            ax.plot([x0, x0 + bar_len], [y0, y0], color="#f8fafc", linewidth=2.2)
+            ax.text(
+                x0 + 0.5 * bar_len, y0 + (ymax - ymin) * 0.025,
+                f"{bar_len:.3g} {w_units}", color="#f8fafc", fontsize=7.5, ha="center", va="bottom",
+            )
+        elif ann == "contour":
+            data = np.asarray(img_arr, dtype=np.float64)
+            finite = data[np.isfinite(data)]
+            if finite.size > 0 and float(np.max(finite)) > float(np.min(finite)):
+                ax.contour(
+                    data, levels=5, origin="lower", extent=[xmin, xmax, ymin, ymax],
+                    colors="#e2e8f0", linewidths=0.7, alpha=0.65,
+                )
+        elif ann == "grids":
+            from matplotlib.patches import Rectangle
+            for g in getattr(ds.index, "grids", [])[:256]:
+                le = g.LeftEdge.in_units(w_units).v
+                re_ = g.RightEdge.in_units(w_units).v
+                ax.add_patch(
+                    Rectangle(
+                        (float(le[ax_x_idx]), float(le[ax_y_idx])),
+                        float(re_[ax_x_idx] - le[ax_x_idx]),
+                        float(re_[ax_y_idx] - le[ax_y_idx]),
+                        fill=False, edgecolor="#94a3b8", linewidth=0.5, alpha=0.5,
+                    )
+                )
+        elif ann == "sphere":
+            from matplotlib.patches import Circle
+            cx = float(center_arg[ax_x_idx].in_units(w_units).v) if hasattr(center_arg[ax_x_idx], "in_units") else float(center_arg[ax_x_idx])
+            cy = float(center_arg[ax_y_idx].in_units(w_units).v) if hasattr(center_arg[ax_y_idx], "in_units") else float(center_arg[ax_y_idx])
+            r = 0.2 * min(abs(xmax - xmin), abs(ymax - ymin))
+            ax.add_patch(Circle((cx, cy), r, fill=False, edgecolor="#38bdf8", linewidth=1.1, linestyle="--"))
+        elif ann in ("velocity", "magnetic_field"):
+            prefix = "velocity" if ann == "velocity" else "magnetic_field"
+            fx, fy = ("gas", f"{prefix}_{ax_x_lbl}"), ("gas", f"{prefix}_{ax_y_lbl}")
+            known = set(ds.derived_field_list) | set(ds.field_list)
+            if fx in known and fy in known:
+                vx = np.asarray(frb[fx].v, dtype=np.float64)
+                vy = np.asarray(frb[fy].v, dtype=np.float64)
+                step = max(1, min(vx.shape) // 16)
+                xs = np.linspace(xmin, xmax, vx.shape[1])[::step]
+                ys = np.linspace(ymin, ymax, vx.shape[0])[::step]
+                ax.quiver(xs, ys, vx[::step, ::step], vy[::step, ::step], color="#f8fafc", alpha=0.7)
+        elif ann == "particles":
+            px_f, py_f = ("all", f"particle_position_{ax_x_lbl}"), ("all", f"particle_position_{ax_y_lbl}")
+            known = set(ds.derived_field_list) | set(ds.field_list)
+            if px_f in known and py_f in known:
+                px = np.asarray(data_source[px_f].in_units(w_units).v, dtype=np.float64)
+                py = np.asarray(data_source[py_f].in_units(w_units).v, dtype=np.float64)
+                m = np.isfinite(px) & np.isfinite(py)
+                if np.any(m):
+                    stride = max(1, int(np.count_nonzero(m)) // 500)
+                    ax.scatter(px[m][::stride], py[m][::stride], s=4, c="#fbbf24", alpha=0.7)
+
+
 def _emit_container_python(node: Dict[str, Any], var_name: str = "ad") -> Tuple[List[str], str]:
     """Emit safe PEP 8 Python lines constructing the container AST."""
     lines: List[str] = []
     counter = [0]
 
+    def _emit_center(n: Dict[str, Any]) -> str:
+        c_spec = n.get("center", "c")
+        c_units = str(n.get("center_units") or "code_length").strip() or "code_length"
+        if isinstance(c_spec, (list, tuple)) and len(c_spec) == 3:
+            vals = [float(x) for x in c_spec]
+            if c_units != "code_length":
+                return f"ds.arr({vals!r}, {c_units!r})"
+            return repr(vals)
+        return repr(c_spec)
+
     def _emit(n: Dict[str, Any], target: Optional[str] = None) -> str:
         counter[0] += 1
         name = target or f"reg_{counter[0]}"
-        kind = str(n.get("kind", "all_data")).strip().lower()
+        raw_kind = n.get("kind")
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise WorkerError(
+                "INVALID_CONTAINER",
+                "Container node must include a non-empty 'kind' field",
+            )
+        kind = raw_kind.strip().lower()
         if kind == "all_data":
             lines.append(f"{name} = ds.all_data()")
         elif kind == "sphere":
-            c = repr(n.get("center", "c"))
+            c = _emit_center(n)
             r = (float(n.get("radius", 0.25)), str(n.get("radius_units", "code_length")))
             lines.append(f"{name} = ds.sphere({c}, {r!r})")
         elif kind == "disk":
-            c = repr(n.get("center", "c"))
+            c = _emit_center(n)
             norm = [float(x) for x in n.get("normal", [0.0, 0.0, 1.0])]
             r = (float(n.get("radius", 0.25)), str(n.get("radius_units", "code_length")))
             h = (float(n.get("height", 0.1)), str(n.get("height_units", "code_length")))
@@ -1157,6 +1335,27 @@ def generate_reproducible_script(
     weight_field = plot_spec.get("weight_field")
     method = str(plot_spec.get("method", "integrate"))
 
+    annotations = [str(a).strip() for a in (plot_spec.get("annotations") or []) if str(a).strip() in ALLOWED_ANNOTATIONS]
+
+    def _emit_annotations(target_lines: List[str]) -> None:
+        for ann in annotations:
+            if ann == "grids":
+                target_lines.append("p.annotate_grids()")
+            elif ann == "velocity":
+                target_lines.append("p.annotate_velocity()")
+            elif ann == "magnetic_field":
+                target_lines.append("p.annotate_magnetic_field()")
+            elif ann == "particles":
+                target_lines.append("p.annotate_particles(1.0)")
+            elif ann == "timestamp":
+                target_lines.append("p.annotate_timestamp()")
+            elif ann == "scale":
+                target_lines.append("p.annotate_scale()")
+            elif ann == "sphere":
+                target_lines.append("p.annotate_sphere(ds.domain_center, radius=(0.2, 'unitary'))")
+            elif ann == "contour":
+                target_lines.append(f"p.annotate_contour({field!r})")
+
     lines.append(f"# Plot / Product ({mode})")
     if mode == "slice":
         lines.append(
@@ -1164,6 +1363,7 @@ def generate_reproducible_script(
         )
         lines.append(f"p.set_cmap({field!r}, {cmap!r})")
         lines.append(f"p.set_log({field!r}, {log_scale!r})")
+        _emit_annotations(lines)
         lines.append("p.save('halosight_yt_slice.png')")
     elif mode == "projection":
         wf_arg = f", weight_field={tuple(weight_field)!r}" if weight_field else ""
@@ -1173,6 +1373,7 @@ def generate_reproducible_script(
         )
         lines.append(f"p.set_cmap({field!r}, {cmap!r})")
         lines.append(f"p.set_log({field!r}, {log_scale!r})")
+        _emit_annotations(lines)
         lines.append("p.save('halosight_yt_projection.png')")
     elif mode == "profile_1d":
         x_field = tuple(plot_spec.get("x_field", ["index", "radius"]))
@@ -1270,9 +1471,21 @@ class YtWorkbenchWorker:
             gc.collect()
 
     def _dataset_key(self, canonical: Path) -> str:
+        h = hashlib.sha256()
         st = canonical.stat()
-        raw = f"{canonical}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()[:16]
+        h.update(f"{canonical}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8"))
+        if canonical.is_dir():
+            for child in sorted(canonical.iterdir(), key=lambda p: p.name)[:64]:
+                with contextlib.suppress(OSError):
+                    cst = child.stat()
+                    h.update(f"|{child.name}:{cst.st_mtime_ns}:{cst.st_size}".encode("utf-8"))
+        elif canonical.parent.is_dir():
+            for sib in sorted(canonical.parent.iterdir(), key=lambda p: p.name)[:64]:
+                if sib.name.startswith(canonical.stem) or sib.name in ("Header", "Level_0"):
+                    with contextlib.suppress(OSError):
+                        sst = sib.stat()
+                        h.update(f"|{sib.name}:{sst.st_mtime_ns}:{sst.st_size}".encode("utf-8"))
+        return h.hexdigest()[:16]
 
     def register_dataset_instance(
         self, dataset_id: str, ds: Any, label: str, export_path: Optional[str] = None
@@ -1463,11 +1676,11 @@ class YtWorkbenchWorker:
 
         derived_fields = params.get("derived_fields") or []
         prev_user_fields = self._user_derived_fields.get(ds_id, [])
-        next_keys = {
-            (str(df.get("ftype", "gas")).strip() or "gas", str(df.get("name", "")).strip())
-            for df in derived_fields
-            if isinstance(df, dict) and str(df.get("name", "")).strip()
-        }
+        # Validate new derived fields against non-user built-in/on-disk fields before mutating ds.
+        registered_fields = _register_derived_fields(
+            ds, derived_fields, unyt, np, user_fields=prev_user_fields
+        )
+        next_keys = {(r["field"][0], r["field"][1]) for r in registered_fields}
         for stale_key in prev_user_fields:
             if stale_key not in next_keys:
                 with contextlib.suppress(Exception):
@@ -1475,12 +1688,13 @@ class YtWorkbenchWorker:
                 with contextlib.suppress(Exception):
                     if stale_key in ds.derived_field_list:
                         ds.derived_field_list.remove(stale_key)
-        registered_fields = _register_derived_fields(ds, derived_fields, unyt, np)
         self._user_derived_fields[ds_id] = [
             (r["field"][0], r["field"][1]) for r in registered_fields
         ]
 
-        container_ast = params.get("container") or {"kind": "all_data"}
+        container_ast = params.get("container")
+        if container_ast is None:
+            container_ast = {"kind": "all_data"}
         _validate_container_ast_limits(container_ast)
         data_source = _build_container(ds, container_ast, unyt)
 
@@ -1495,6 +1709,12 @@ class YtWorkbenchWorker:
             "volume_stats",
         ):
             raise WorkerError("PLOT_ERROR", f"Unsupported plot mode: {mode!r}")
+        annotations = _validate_annotations(plot_spec.get("annotations"))
+        if annotations and mode not in ("slice", "projection"):
+            raise WorkerError(
+                "PLOT_ERROR",
+                f"Plot annotations are only supported for slice and projection modes, not {mode!r}",
+            )
 
         field = _validate_field_tuple(plot_spec.get("field", ["gas", "density"]))
         known_fields = set(ds.derived_field_list) | set(ds.field_list)
@@ -1562,6 +1782,9 @@ class YtWorkbenchWorker:
                     log_scale,
                     zlim,
                     np,
+                    on_axes=lambda _fig, ax_obj: _apply_annotations_mpl(
+                        ax_obj, annotations, ds, data_source, frb, img.v, axis, bounds, w_units, center_arg, np
+                    ),
                 )
                 down = _downsample_2d(img.v, np)
                 frb_payload = {
@@ -1616,6 +1839,9 @@ class YtWorkbenchWorker:
                     log_scale,
                     zlim,
                     np,
+                    on_axes=lambda _fig, ax_obj: _apply_annotations_mpl(
+                        ax_obj, annotations, ds, data_source, frb, img.v, axis, bounds, w_units, center_arg, np
+                    ),
                 )
                 down = _downsample_2d(img.v, np)
                 frb_payload = {
@@ -1765,11 +1991,14 @@ class YtWorkbenchWorker:
                         "PLOT_ERROR",
                         f"Dataset has no particle positions for particle type '{ptype}'",
                     )
-                px = data_source[px_field].v
-                py = data_source[py_field].v
+                px = np.asarray(data_source[px_field].v, dtype=np.float64)
+                py = np.asarray(data_source[py_field].v, dtype=np.float64)
+                finite_mask = np.isfinite(px) & np.isfinite(py)
+                px = px[finite_mask]
+                py = py[finite_mask]
                 if px.size == 0:
                     raise WorkerError(
-                        "PLOT_ERROR", f"No particles found for type '{ptype}' in container"
+                        "PLOT_ERROR", f"No finite particles found for type '{ptype}' in container"
                     )
                 hist, xedges, yedges = np.histogram2d(px, py, bins=n_bins)
                 mat = hist.T
@@ -1883,6 +2112,7 @@ class YtWorkbenchWorker:
             "engine_mode": "upstream",
             "mode": mode,
             "field": list(field),
+            "annotations": annotations,
             "registered_derived_fields": registered_fields,
             "png_base64": png_base64,
             "frb": frb_payload,

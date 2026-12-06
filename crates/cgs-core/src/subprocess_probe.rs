@@ -301,6 +301,85 @@ pub fn run_bounded_command_with_stdin_timeout(
     )
 }
 
+/// Ordered candidate Python interpreters: explicit `preferred_python` (e.g. a managed `uv` env,
+/// marked `isolate = true`), then `CGS_PYTHON`, `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, `CONDA_PREFIX`,
+/// and finally `python3` / `python` on `PATH`.
+pub fn resolve_python_candidates(preferred_python: Option<&str>) -> Vec<(String, bool)> {
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut push_unique = |path: String, isolate: bool| {
+        if !path.is_empty() && !candidates.iter().any(|(existing, _)| existing == &path) {
+            candidates.push((path, isolate));
+        }
+    };
+
+    if let Some(pref) = preferred_python.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(pref.to_string(), true);
+    }
+    if let Ok(cgs_py) = std::env::var("CGS_PYTHON") {
+        let trimmed = cgs_py.trim();
+        if !trimmed.is_empty() {
+            push_unique(trimmed.to_string(), false);
+        }
+    }
+    for env_var in ["CGS_PYTHON_ENV", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                let cand = std::path::Path::new(root).join(rel);
+                if cand.is_file() {
+                    push_unique(cand.to_string_lossy().into_owned(), false);
+                    break;
+                }
+            }
+        }
+    }
+    for fallback in ["python3", "python"] {
+        push_unique(fallback.to_string(), false);
+    }
+    candidates
+}
+
+/// Cache key capturing `preferred_python` and active Python environment variables so TTL
+/// probe caches invalidate immediately when the interpreter configuration changes.
+pub fn python_env_cache_key(preferred_python: Option<&str>) -> String {
+    let pref = preferred_python.map(str::trim).unwrap_or("");
+    let cgs_py = std::env::var("CGS_PYTHON").unwrap_or_default();
+    let cgs_env = std::env::var("CGS_PYTHON_ENV").unwrap_or_default();
+    let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
+    let conda = std::env::var("CONDA_PREFIX").unwrap_or_default();
+    let path = std::env::var("PATH").unwrap_or_default();
+    format!("{pref}\0{cgs_py}\0{cgs_env}\0{venv}\0{conda}\0{path}")
+}
+
+/// Strip directory prefixes from an executable path so HTTP responses never leak host paths.
+pub fn sanitized_exe_label(raw: &str) -> String {
+    std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3")
+        .to_string()
+}
+
+/// Strip user-site/override env vars when probing an isolated managed Python environment.
+pub fn apply_isolated_python_env(cmd: &mut Command, isolate: bool) {
+    if isolate {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

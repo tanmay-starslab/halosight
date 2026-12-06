@@ -801,7 +801,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "environments".into(),
                 method: "GET".into(),
                 endpoint: "/api/envs".into(),
-                description: "Inspect app-managed uv Python environments (cgm, sed, dyn, jax), lock hashes, installed package versions, and self-test status.".into(),
+                description: "Inspect app-managed uv Python environments (cgm, sed, dyn, jax, ppxf, radex, cigale), lock hashes, installed package versions, and self-test status.".into(),
                 read_only: true,
                 requires_confirmation: false,
                 executable: true,
@@ -819,7 +819,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "environments".into(),
                 method: "POST".into(),
                 endpoint: "/api/envs/{group}/{action}".into(),
-                description: "Install, update, repair, or remove a managed uv toolkit environment group (cgm, sed, dyn, jax).".into(),
+                description: "Install, update, repair, or remove a managed uv toolkit environment group (cgm, sed, dyn, jax, ppxf, radex, cigale).".into(),
                 read_only: false,
                 requires_confirmation: true,
                 executable: true,
@@ -827,7 +827,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "group": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Managed environment group ID (e.g., cgm, sed, dyn, jax)." },
+                        "group": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Managed environment group ID (cgm, sed, dyn, jax, ppxf, radex, cigale)." },
                         "action": { "type": "string", "enum": ["install", "update", "repair", "remove"], "description": "Environment lifecycle action." }
                     },
                     "required": ["group", "action"]
@@ -911,6 +911,58 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "job_id": { "type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Lab job ID to cancel." }
                     },
                     "required": ["job_id"]
+                }),
+            },
+            AiToolSpec {
+                name: "toolkit_status".into(),
+                title: "Dual-Engine Toolkit Status".into(),
+                category: "toolkits".into(),
+                method: "GET".into(),
+                endpoint: "/api/toolkits/{toolkit_id}/status".into(),
+                description: "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status (or /bridge, /engines for toolkits mounted on those subpaths) across all 46 canonical toolkits.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit_id": {
+                            "type": "string",
+                            "enum": crate::CANONICAL_TOOLKIT_SLUGS,
+                            "pattern": "^[a-z0-9_-]+$",
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                        }
+                    },
+                    "required": ["toolkit_id"]
+                }),
+            },
+            AiToolSpec {
+                name: "toolkit_run".into(),
+                title: "Run Dual-Engine Toolkit".into(),
+                category: "toolkits".into(),
+                method: "POST".into(),
+                endpoint: "/api/toolkits/{toolkit_id}/run".into(),
+                description: "Run any of the 46 canonical dual-engine astrophysics toolkits via POST /api/toolkits/{toolkit_id}/run.".into(),
+                read_only: false,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit_id": {
+                            "type": "string",
+                            "enum": crate::CANONICAL_TOOLKIT_SLUGS,
+                            "pattern": "^[a-z0-9_-]+$",
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                        },
+                        "payload": {
+                            "type": "object",
+                            "description": "JSON request payload forwarded to the toolkit endpoint."
+                        }
+                    },
+                    "required": ["toolkit_id"]
                 }),
             },
         ],
@@ -4176,6 +4228,16 @@ const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
         read_only: false,
         requires_confirmation: true,
     },
+    ExecutableToolMeta {
+        name: "toolkit_status",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "toolkit_run",
+        read_only: false,
+        requires_confirmation: true,
+    },
 ];
 
 fn lookup_executable_tool(name: &str) -> Option<ExecutableToolMeta> {
@@ -5127,6 +5189,100 @@ pub async fn execute_scientific_tool(
                 )
                 .await;
                 decode_handler_response(resp).await
+            }
+        }
+        "toolkit_status" => {
+            let toolkit_id = args
+                .get("toolkit_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !crate::CANONICAL_TOOLKIT_SLUGS.contains(&toolkit_id) {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!(
+                            "Unknown toolkit_id '{toolkit_id}'; expected one of the {} canonical toolkit slugs",
+                            crate::CANONICAL_TOOLKIT_SLUGS.len()
+                        )
+                    }),
+                )
+            } else {
+                let subpath = crate::toolkit_status_subpath(toolkit_id);
+                let uri = format!("/api/toolkits/{toolkit_id}/{subpath}");
+                match Box::pin(crate::invoke_local_api_bytes(
+                    state.clone(),
+                    "GET",
+                    &uri,
+                    None,
+                ))
+                .await
+                {
+                    Ok((code, _, raw)) => {
+                        let st = StatusCode::from_u16(code)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        let val = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
+                            json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
+                        });
+                        (st, val)
+                    }
+                    Err(msg) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": msg }),
+                    ),
+                }
+            }
+        }
+        "toolkit_run" => {
+            let toolkit_id = args
+                .get("toolkit_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !crate::CANONICAL_TOOLKIT_SLUGS.contains(&toolkit_id) {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!(
+                            "Unknown toolkit_id '{toolkit_id}'; expected one of the {} canonical toolkit slugs",
+                            crate::CANONICAL_TOOLKIT_SLUGS.len()
+                        )
+                    }),
+                )
+            } else {
+                let payload_opt = match args.get("payload") {
+                    None | Some(Value::Null) => Ok(json!({})),
+                    Some(v) if v.is_object() => Ok(v.clone()),
+                    Some(_) => Err("toolkit_run 'payload' must be a JSON object"),
+                };
+                match payload_opt {
+                    Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+                    Ok(payload) => {
+                        let uri = format!("/api/toolkits/{toolkit_id}/run");
+                        match Box::pin(crate::invoke_local_api_bytes(
+                            state.clone(),
+                            "POST",
+                            &uri,
+                            Some(payload),
+                        ))
+                        .await
+                        {
+                            Ok((code, _, raw)) => {
+                                let st = StatusCode::from_u16(code)
+                                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                                let val =
+                                    serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
+                                        json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
+                                    });
+                                (st, val)
+                            }
+                            Err(msg) => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({ "error": msg }),
+                            ),
+                        }
+                    }
+                }
             }
         }
         _ => (
@@ -13997,7 +14153,7 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "read-only tool {ro_tool} failed");
         }
-        for gated_tool in ["envs_action", "labs_run", "labs_job_cancel"] {
+        for gated_tool in ["envs_action", "labs_run", "labs_job_cancel", "toolkit_run"] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -14019,5 +14175,158 @@ mod tests {
                 "mutating tool {gated_tool} must require confirmation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cycle2_parity_ai_tools_exposes_all_46_toolkits_and_all_7_env_groups() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("cycle2-parity")));
+
+        // 1. GET /api/ai/tools lists toolkit_status, toolkit_run (all 46 slugs) and all 7 env groups
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest = read_json(manifest_resp).await;
+        let tools = manifest["tools"].as_array().expect("tools array");
+
+        let find_tool = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing tool {name} in /api/ai/tools"))
+        };
+
+        for env_tool in ["envs_status", "envs_action"] {
+            let desc = find_tool(env_tool)["description"].as_str().unwrap_or("");
+            for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+                assert!(
+                    desc.contains(group),
+                    "{env_tool} description must mention bundled env group '{group}': {desc}"
+                );
+            }
+        }
+        let group_prop_desc = find_tool("envs_action")["input_schema"]["properties"]["group"]
+            ["description"]
+            .as_str()
+            .unwrap_or("");
+        for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+            assert!(
+                group_prop_desc.contains(group),
+                "envs_action group property must mention '{group}': {group_prop_desc}"
+            );
+        }
+
+        for tk_tool in ["toolkit_status", "toolkit_run"] {
+            let spec = find_tool(tk_tool);
+            assert_eq!(spec["executable"], true);
+            let enum_vals: Vec<&str> = spec["input_schema"]["properties"]["toolkit_id"]["enum"]
+                .as_array()
+                .expect("toolkit_id enum array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(enum_vals.len(), crate::CANONICAL_TOOLKIT_SLUGS.len());
+            assert_eq!(enum_vals, crate::CANONICAL_TOOLKIT_SLUGS);
+            assert_eq!(resolve_live_dag_tool(tk_tool), Some(tk_tool));
+        }
+
+        // 2. toolkit_status executes across /status, /bridge, and /engines subpaths
+        for slug in ["cloudy", "prospector", "skirt"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": "toolkit_status",
+                                "arguments": { "toolkit_id": slug }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "toolkit_status failed for {slug}");
+            let body = read_json(resp).await;
+            assert_eq!(body["ok"], true);
+        }
+
+        // 3. toolkit_status rejects unknown toolkit_id with 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "nonexistent_slug" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. toolkit_run succeeds when confirmed=true and rejects non-object payload
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": { "toolkit_id": "cloudy", "payload": {} }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_body = read_json(run_resp).await;
+        assert_eq!(run_body["ok"], true);
+
+        let bad_payload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": { "toolkit_id": "cloudy", "payload": [1, 2, 3] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_payload_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

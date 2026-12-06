@@ -36,7 +36,7 @@ UPSTREAM_RUNNER_RS = REPO_ROOT / "crates" / "cgs-server" / "src" / "upstream_run
 UI_TOOLKIT_REGISTRY_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts"
 UI_TOOLKIT_IDS_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitIds.ts"
 
-CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".dat", ".csv", ".txt"}
+CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".athdf", ".dat", ".csv", ".txt"}
 VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:\.dev\d+)?$")
 
 
@@ -138,9 +138,9 @@ def test_ui_toolkit_registry_declares_upstream_package_probe_version_and_extensi
     ui_specs = _parse_ui_toolkit_specs()
     assert len(ui_specs) == 47, f"Expected 47 built-in UI toolkits (46 dual-engine + yt-workbench), got {len(ui_specs)}"
 
-    # Map canonical 46 toolkit slugs to UI registry IDs (trident-yt -> trident)
+    # Canonical 46 toolkit slugs + yt-workbench (exact 1-to-1 parity with UI registry IDs)
     canonical = set(live_client.CANONICAL_TOOLKIT_SLUGS)
-    expected_ui_ids = (canonical - {"trident-yt"}) | {"trident", "yt-workbench"}
+    expected_ui_ids = canonical | {"yt-workbench"}
     assert set(ui_specs.keys()) == expected_ui_ids
 
     # Build lookup from probe catalog
@@ -303,9 +303,29 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "phoebe", "colossus"), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, phoebe, and colossus endpoints can run upstream"
+            assert tid in (
+                "camb-class",
+                "pyneb",
+                "rbcodes",
+                "ppxf",
+                "lenstronomy",
+                "radex",
+                "pyigm",
+                "halotools",
+                "phoebe",
+                "colossus",
+                "grizli",
+                "rebound",
+                "rockstar",
+            ), (
+                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, halotools, phoebe, colossus, grizli, rebound, and rockstar endpoints can run upstream"
             )
+    import toolkit_upstream_matrix as tm
+
+    assert "halotools" in tm.ENDPOINT_UPSTREAM
+    assert "halotools" in tm.ROUTES
+    assert rows["halotools"][2] != "native Rust"
+    assert rows["halotools"][3] != "none"
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
@@ -340,6 +360,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "eazy-sextractor",
         "swift",
         "enzo-grackle",
+        "gizmo-fire",
         "rockstar",
     }
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
@@ -352,8 +373,8 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle"):
         assert f'"{tid}"' in mcmc_src, f"{tid} missing from upstream_mcmc_sim_worker.py"
 
-    backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
-                      "dynesty": "emcee-dynesty", "sep": "eazy-sextractor"}
+    backend_to_tid = {"yt": "trident-yt", "trident": "trident-yt", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
+                      "dynesty": "emcee-dynesty", "sep": "eazy-sextractor", "halomod": "halotools"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
     unverified = {"cloudy", "agama", "powderday", "radmc3d", "smart"}  # code path exists; not installable on the CI/sc112 hosts
     assert "def _run_upstream_smart(" in (REPO_ROOT / "scripts/upstream_rt_worker.py").read_text(encoding="utf-8")

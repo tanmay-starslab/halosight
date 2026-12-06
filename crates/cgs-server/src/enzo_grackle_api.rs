@@ -8,15 +8,18 @@
 //! - `GET /api/toolkits/enzo-grackle/status`: returns cached (60s TTL), shared-deadline
 //!   (`<= 2.5s`), path-free local bridge status for `enzo`, `pygrackle`, and `yt`.
 
+use crate::{backends_api::BackendExecutionMode, resolve_python_executable, AppState};
 use axum::{
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::enzo_grackle_toolkit::{
-    detect_local_enzo_grackle_status, run_enzo_grackle_toolkit, EnzoGracklePreset,
+    probe_enzo_grackle_status_with_candidates, run_enzo_grackle_toolkit, EnzoGracklePreset,
     EnzoGrackleRequest, EnzoGrackleResponse,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 fn parse_opt_f64(map: &Map<String, Value>, key: &str, dest: &mut f64) -> Result<(), String> {
@@ -165,8 +168,38 @@ fn parse_enzo_grackle_request(body: Value) -> Result<EnzoGrackleRequest, String>
     Ok(req)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct EnzoGrackleStatusQuery {
+    pub refresh: Option<String>,
+}
+
+fn enzo_grackle_probe_candidates(state: &AppState) -> Vec<(String, bool)> {
+    let (resolved_py, group) = state
+        .envs
+        .toolkit_python("enzo-grackle", resolve_python_executable);
+    let mut owned: Vec<(String, bool)> = Vec::new();
+    if group.is_some() {
+        // Managed `cgm` env is active: probe only that isolated venv so status reflects
+        // the interpreter executed by `upstream_mcmc_sim_worker.py`.
+        owned.push((resolved_py, true));
+    } else {
+        if !resolved_py.is_empty() {
+            owned.push((resolved_py, false));
+        }
+        for fallback in ["python3", "python"] {
+            if !owned.iter().any(|(p, _)| p == fallback) {
+                owned.push((fallback.to_string(), false));
+            }
+        }
+    }
+    owned
+}
+
 /// `POST /api/toolkits/enzo-grackle/run`
-pub async fn enzo_grackle_run_handler(Json(body): Json<Value>) -> Response {
+pub async fn enzo_grackle_run_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
     let req = match parse_enzo_grackle_request(body) {
         Ok(r) => r,
         Err(msg) => {
@@ -178,29 +211,159 @@ pub async fn enzo_grackle_run_handler(Json(body): Json<Value>) -> Response {
         }
     };
 
+    let mode = match state.backends.mode_for("enzo-grackle") {
+        BackendExecutionMode::Auto => match state.backends.mode_for("pygrackle") {
+            BackendExecutionMode::Auto => state.backends.mode_for("yt"),
+            other => other,
+        },
+        other => other,
+    };
+
+    let mut upstream_pygrackle_ready = false;
+    if mode == BackendExecutionMode::Upstream {
+        let candidates = enzo_grackle_probe_candidates(&state);
+        let probe = tokio::task::spawn_blocking(move || {
+            let refs: Vec<(&str, bool)> = candidates
+                .iter()
+                .map(|(p, iso)| (p.as_str(), *iso))
+                .collect();
+            probe_enzo_grackle_status_with_candidates(&refs, false)
+        })
+        .await;
+        match probe {
+            Ok(status) if !status.external_bridge_ready => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "Backend execution mode for enzo-grackle is set to 'upstream', but neither gracklepy/pygrackle nor enzo is installed in the managed 'cgm' or active Python environment. Install gracklepy / enzo or switch mode to 'auto' or 'preview'."
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(status) => {
+                upstream_pygrackle_ready = status.pygrackle_available;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Enzo/Grackle bridge probe failed: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let req_for_worker = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<EnzoGrackleResponse, String> {
         run_enzo_grackle_toolkit(&req)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Enzo/Grackle toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if mode == BackendExecutionMode::Upstream && upstream_pygrackle_ready {
+        let worker_payload = serde_json::json!({
+            "file_path": null,
+            "filename": null,
+            "params": {
+                "redshift": req_for_worker.redshift,
+                "log10_z_solar": req_for_worker.log10_z_solar,
+                "log10_nh_cm3": req_for_worker.log10_nh_cm3,
+                "temperature_k": req_for_worker.temperature_k,
+                "j21_lw": req_for_worker.j21_lw,
+                "uv_background": req_for_worker.uv_background,
+                "primordial_chemistry": req_for_worker.primordial_chemistry,
+                "metal_cooling": req_for_worker.metal_cooling,
+            },
+        });
+        match crate::emcee_dynesty_api::run_mcmc_sim_worker(
+            &state,
+            "enzo-grackle",
+            "run",
+            &worker_payload,
+            60,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Enzo/Grackle toolkit worker failed: {e}") })),
-        )
-            .into_response(),
+        .await
+        {
+            Ok(worker_out) if worker_out["engine_mode"] == "upstream" => {
+                if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.insert(
+                            "engine_used".to_string(),
+                            Value::String("upstream_pygrackle".to_string()),
+                        );
+                        obj.insert(
+                            "upstream_result".to_string(),
+                            worker_out["result"].clone(),
+                        );
+                    }
+                    return (StatusCode::OK, Json(out_val)).into_response();
+                }
+            }
+            Ok(worker_out) => {
+                let reason = worker_out["warnings"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("pygrackle initialization failed");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": format!("Upstream pygrackle execution did not succeed in 'upstream' mode: {reason}")
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": format!("Upstream pygrackle worker failed in 'upstream' mode: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 /// `GET /api/toolkits/enzo-grackle/status`
-pub async fn enzo_grackle_status_handler() -> Response {
-    match tokio::task::spawn_blocking(detect_local_enzo_grackle_status).await {
+pub async fn enzo_grackle_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<EnzoGrackleStatusQuery>,
+) -> Response {
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let candidates = enzo_grackle_probe_candidates(&state);
+    match tokio::task::spawn_blocking(move || {
+        let refs: Vec<(&str, bool)> = candidates
+            .iter()
+            .map(|(p, iso)| (p.as_str(), *iso))
+            .collect();
+        probe_enzo_grackle_status_with_candidates(&refs, force_refresh)
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -398,6 +561,189 @@ mod tests {
         assert!(val.get("python_executable").is_none());
         assert!(!raw_text.contains("/usr/"), "Must not leak host paths: {raw_text}");
         assert!(!raw_text.contains("/home/"), "Must not leak host paths: {raw_text}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn enzo_grackle_run_rejects_wrong_type_negative_and_non_finite_inputs() {
+        let (app, tmp) = test_app();
+
+        for payload in [
+            serde_json::json!({ "preset": "pop3_minihalo", "redshift": "abc" }),
+            serde_json::json!({ "preset": "pop3_minihalo", "max_amr_level": -1 }),
+            serde_json::json!({ "preset": "pop3_minihalo", "uv_background": "yes" }),
+            serde_json::json!({ "preset": "pop3_minihalo", "run_name": 12345 }),
+            serde_json::json!({ "preset": "pop3_minihalo", "root_grid_dim": -64 }),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/enzo-grackle/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "Expected 400 BAD_REQUEST for invalid payload: {payload}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enzo_grackle_status_uses_managed_cgm_env_supports_refresh_and_honors_backend_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-managed-cgm-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("managed_envs");
+        std::fs::create_dir_all(&envs_root).unwrap();
+        std::fs::set_permissions(&envs_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env_dir = "abcdef0123456789-fedcba9876543210";
+        let cgm_group = envs_root.join("envs").join("cgm");
+        let cgm_bin = cgm_group.join(env_dir).join("venv").join("bin");
+        std::fs::create_dir_all(&cgm_bin).unwrap();
+        let fake_py = cgm_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":null,\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(cgm_group.join("current"), format!("{env_dir}\n")).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // 1. Managed cgm env probe detects yt 4.4.4 and no pygrackle
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/enzo-grackle/status?refresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        if std::env::var_os("CGS_PYTHON")
+            .map(|v| v.to_string_lossy().trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(v1["yt_available"], true);
+            assert_eq!(v1["yt_version"], "4.4.4");
+            assert_eq!(v1["pygrackle_available"], false);
+        }
+        assert!(v1.get("python_executable").is_none());
+
+        // 2. Setting backend mode to `upstream` when pygrackle/enzo is absent returns 503 on /run
+        let mode_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "id": "enzo-grackle", "mode": "upstream" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_up.status(), StatusCode::OK);
+
+        if !v1["external_bridge_ready"].as_bool().unwrap_or(false) {
+            let run_up = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/enzo-grackle/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run_up.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // 3. Switching mode to `preview` allows native Rust run to return 200
+        let mode_prev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "id": "enzo-grackle", "mode": "preview" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_prev.status(), StatusCode::OK);
+
+        let run_prev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/enzo-grackle/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_prev.status(), StatusCode::OK);
+
+        // 4. Update fake python to report gracklepy 3.2.1; ?refresh=1 bypasses cache
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":\"3.2.1\",\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/enzo-grackle/status?refresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        if std::env::var_os("CGS_PYTHON")
+            .map(|v| v.to_string_lossy().trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(v2["pygrackle_available"], true);
+            assert_eq!(v2["pygrackle_version"], "3.2.1");
+            assert_eq!(v2["external_bridge_ready"], true);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

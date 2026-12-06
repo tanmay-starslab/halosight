@@ -77,7 +77,7 @@ export interface ToolkitEnvInstallResult {
   readonly error: string | null;
 }
 
-export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5,.nml';
+export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5,.nml,.athdf';
 export const TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT = TOOLKIT_UPLOAD_ACCEPT;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PARSED_ROWS = 20_000;
@@ -231,9 +231,8 @@ function hasHdf5Magic(bytes?: Uint8Array): boolean {
  */
 export function detectUploadedFormat(filename: string, bytes?: Uint8Array): UploadedFileFormat {
   const lower = filename.trim().toLowerCase();
-  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5') || lower.endsWith('.athdf')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
-  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.json')) return 'json';
   if (hasHdf5Magic(bytes)) return 'hdf5';
   if (bytes && bytes.length >= 9) {

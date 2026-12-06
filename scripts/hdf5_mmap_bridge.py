@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import ctypes
 import gc
+import io
 import json
 import math
 import os
@@ -229,6 +231,46 @@ def _swift_kernel_gamma(f, warn) -> float:
     return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
 
 
+def _is_confined_regular_file(real_dir: str, entry: os.DirEntry) -> bool:
+    """Return True if `entry` is a regular file, or a symlink to a regular file confined inside `real_dir`."""
+    try:
+        if entry.is_symlink():
+            real_ep = os.path.realpath(entry.path)
+            if os.path.commonpath([real_dir, real_ep]) != real_dir:
+                return False
+            return os.path.isfile(real_ep)
+        return entry.is_file(follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_shard_indices(prefix: str, ordered: list[tuple[int, str, int]]) -> None:
+    """Enforce the same completeness invariants as `SnapshotShardSet::incomplete_reason` in Rust."""
+    if len(ordered) < 2:
+        return
+    indices = [idx for idx, _, _ in ordered]
+    for i in range(len(indices) - 1):
+        if indices[i] == indices[i + 1]:
+            raise ValueError(
+                f"multi-file snapshot '{prefix}' has two files for shard {indices[i]} "
+                "(e.g. .1 and .01); keep one"
+            )
+    missing: list[int] = []
+    nxt = 0
+    for idx in indices:
+        while nxt < idx and len(missing) < 16:
+            missing.append(nxt)
+            nxt += 1
+        if len(missing) >= 16:
+            break
+        nxt = max(nxt, idx + 1)
+    if missing:
+        raise ValueError(
+            f"multi-file snapshot '{prefix}' is missing shard(s) {missing}; "
+            "loading it would leave holes in the volume"
+        )
+
+
 def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     """
     Auto-discover all sibling HDF5 shards when given either:
@@ -239,7 +281,8 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     """
     abs_path = os.path.abspath(path)
     if os.path.isdir(abs_path):
-        groups: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
+        real_dir = os.path.realpath(abs_path)
+        groups: dict[str, list[tuple[int, str, int]]] = {}
         singles: list[tuple[str, int]] = []
         with os.scandir(abs_path) as it:
             for entry in it:
@@ -249,25 +292,27 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
                 low = name.lower()
                 if not (low.endswith(".hdf5") or low.endswith(".h5")):
                     continue
+                if not _is_confined_regular_file(real_dir, entry):
+                    continue
                 try:
-                    if not entry.is_file():
-                        continue
                     sz = entry.stat().st_size
                 except OSError:
                     continue
                 m = SHARD_RE.match(name)
                 if m:
-                    key = (m.group("prefix"), m.group("ext").lower())
+                    # Group by prefix alone so mixed `.hdf5`/`.h5` shard sets are not split.
+                    key = m.group("prefix")
                     groups.setdefault(key, []).append((int(m.group("idx")), entry.path, sz))
                 else:
                     singles.append((entry.path, sz))
 
         # Same rule as resolve_directory_shards in crates/cgs-core/src/io/multifile.rs:
-        # largest group of >= 2 shards, ties to the lexicographically first (prefix, ext).
+        # largest group of >= 2 shards, ties to the lexicographically first prefix.
         multi = {k: v for k, v in groups.items() if len(v) >= 2}
         if multi:
             best_key = min(multi.keys(), key=lambda k: (-len(multi[k]), k))
-            ordered = sorted(multi[best_key], key=lambda item: item[0])
+            ordered = sorted(multi[best_key], key=lambda item: (item[0], item[1]))
+            _validate_shard_indices(best_key, ordered)
             shards = [p for _, p, _ in ordered]
             total_bytes = sum(sz for _, _, sz in ordered)
             return shards, total_bytes
@@ -284,26 +329,29 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     # File path: check if it belongs to a multi-file shard series
     parent = os.path.dirname(abs_path)
     base = os.path.basename(abs_path)
-    m = SHARD_RE.match(base)
+    m = SHARD_RE.match(base) if not base.startswith(".") else None
     if m and parent and os.path.isdir(parent):
+        real_parent = os.path.realpath(parent)
         target_prefix = m.group("prefix")
-        target_ext = m.group("ext").lower()
         matches: list[tuple[int, str, int]] = []
         with os.scandir(parent) as it:
             for entry in it:
+                if entry.name.startswith("."):
+                    continue
                 em = SHARD_RE.match(entry.name)
                 if not em:
                     continue
-                if em.group("prefix") == target_prefix and em.group("ext").lower() == target_ext:
+                if em.group("prefix") == target_prefix:
+                    if not _is_confined_regular_file(real_parent, entry):
+                        continue
                     try:
-                        if not entry.is_file():
-                            continue
                         sz = entry.stat().st_size
                     except OSError:
                         continue
                     matches.append((int(em.group("idx")), entry.path, sz))
-        if matches:
-            matches.sort(key=lambda item: item[0])
+        if len(matches) >= 2:
+            matches.sort(key=lambda item: (item[0], item[1]))
+            _validate_shard_indices(target_prefix, matches)
             return [p for _, p, _ in matches], sum(sz for _, _, sz in matches)
 
     try:
@@ -686,15 +734,20 @@ def _is_cutout_file(f, header, path: str) -> bool:
 
 
 def _detection_shard(shards: list[str]) -> str:
-    """First shard holding PartType0 (multi-file shard 0 can be header-only), else shards[0]."""
+    """First shard holding non-empty PartType0 (multi-file shard 0 can be header-only or empty), else shards[0]."""
+    fallback_with_pt0: Optional[str] = None
     for sp in shards:
         try:
             with _open_h5(sp) as f:
                 if "PartType0" in f:
-                    return sp
+                    if fallback_with_pt0 is None:
+                        fallback_with_pt0 = sp
+                    pt0 = f["PartType0"]
+                    if "Coordinates" in pt0 and int(pt0["Coordinates"].shape[0]) > 0:
+                        return sp
         except OSError:
             continue
-    return shards[0]
+    return fallback_with_pt0 if fallback_with_pt0 is not None else shards[0]
 
 
 def _eagle_element_dset(pt0, element: str):
@@ -1051,10 +1104,669 @@ def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
     }
 
 
+def _build_inspect_manifest(
+    *,
+    path: str,
+    resolved_path: str,
+    fmt: str,
+    sim_code: str,
+    code_type_id: int,
+    shards: list[str],
+    total_bytes: int,
+    t0: float,
+    t_h5: Optional[float] = None,
+    num_files_header: Optional[int] = None,
+    redshift: Optional[float] = None,
+    box_size_kpc: Optional[float] = None,
+    hubble: Optional[float] = None,
+    omega_m: Optional[float] = None,
+    omega_lambda: Optional[float] = None,
+    gas_count: int = 0,
+    dm_count: int = 0,
+    stars_count: int = 0,
+    bh_count: int = 0,
+    gas_fields: Optional[list[str]] = None,
+    star_fields: Optional[list[str]] = None,
+    dm_fields: Optional[list[str]] = None,
+    bh_fields: Optional[list[str]] = None,
+    top_groups: Optional[list[str]] = None,
+    header_attrs: Optional[list[str]] = None,
+    part_types_present: Optional[list[str]] = None,
+    part_counts: Optional[dict[str, int]] = None,
+) -> dict[str, Any]:
+    now = time.perf_counter()
+    return {
+        "path": path,
+        "resolved_path": resolved_path,
+        "format": fmt,
+        "sim_code": sim_code,
+        "code_type_id": code_type_id,
+        "cutout_source": "",
+        "simulation_name": "",
+        "shard_count": len(shards),
+        "num_files_header": len(shards) if num_files_header is None else int(num_files_header),
+        "shards": shards,
+        "total_bytes": int(total_bytes),
+        "redshift": None if redshift is None else round(float(redshift), 6),
+        "box_size_kpc": None if box_size_kpc is None else round(float(box_size_kpc), 6),
+        "hubble": None if hubble is None else round(float(hubble), 6),
+        "omega_m": None if omega_m is None else round(float(omega_m), 6),
+        "omega_lambda": None if omega_lambda is None else round(float(omega_lambda), 6),
+        "is_cutout": False,
+        "top_groups": top_groups or [],
+        "header_attrs": header_attrs or [],
+        "part_types_present": part_types_present or [],
+        "part_counts": part_counts if part_counts is not None else {},
+        "gas_count": int(gas_count),
+        "dm_count": int(dm_count),
+        "stars_count": int(stars_count),
+        "bh_count": int(bh_count),
+        "total_particles": int(gas_count + dm_count + stars_count + bh_count),
+        "gas_fields": gas_fields or [],
+        "star_fields": star_fields or [],
+        "dm_fields": dm_fields or [],
+        "bh_fields": bh_fields or [],
+        "inspect_ms": round((now - (t_h5 if t_h5 is not None else t0)) * 1000.0, 3),
+        "total_wall_ms": round((now - t0) * 1000.0, 3),
+    }
+
+
+def _inspect_ramses_output(info_path: str, orig_path: str, t0: float) -> dict[str, Any]:
+    """Header-only inspection of a RAMSES `output_XXXXX/info_XXXXX.txt`."""
+    kv: dict[str, str] = {}
+    with open(info_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip().lower()] = v.strip()
+    folder = os.path.dirname(os.path.abspath(info_path))
+    m_out = re.fullmatch(r"info_(\d+)\.txt", os.path.basename(info_path))
+    out_tag = m_out.group(1) if m_out else None
+    files: list[str] = []
+    total_bytes = 0
+    for name in sorted(os.listdir(folder)):
+        p = os.path.join(folder, name)
+        if not os.path.isfile(p):
+            continue
+        if out_tag is None or out_tag in name or name == "hydro_file_descriptor.txt":
+            files.append(p)
+            with contextlib.suppress(OSError):
+                total_bytes += os.path.getsize(p)
+
+    def _f(key: str) -> Optional[float]:
+        try:
+            v = float(kv[key])
+            return v if math.isfinite(v) else None
+        except (KeyError, ValueError):
+            return None
+
+    boxlen = _f("boxlen")
+    unit_l = _f("unit_l")
+    box_size_kpc = (boxlen * unit_l / UNIT_LENGTH_CM) if (boxlen and unit_l and boxlen > 0 and unit_l > 0) else None
+    aexp = _f("aexp")
+    h0 = _f("h0")
+    is_cosmo = h0 is not None and h0 > 0.0 and aexp is not None and aexp > 0.0
+    redshift = max(1.0 / aexp - 1.0, 0.0) if is_cosmo and aexp else None
+    hubble = (h0 / 100.0) if is_cosmo and h0 else None
+    omega_m = _f("omega_m") if is_cosmo else None
+    omega_lambda = _f("omega_l") if is_cosmo else None
+
+    gas_fields: list[str] = []
+    desc_path = os.path.join(folder, "hydro_file_descriptor.txt")
+    if os.path.isfile(desc_path):
+        with open(desc_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m_var = re.match(r"^\s*variable\s+#\s*\d+\s*:\s*(\S+)", line)
+                if m_var:
+                    gas_fields.append(m_var.group(1))
+    if not gas_fields and out_tag:
+        hydro0 = os.path.join(folder, f"hydro_{out_tag}.out00001")
+        if os.path.isfile(hydro0):
+            with contextlib.suppress(OSError, struct.error):
+                with open(hydro0, "rb") as hf:
+                    # Fortran unformatted records: ncpu (i4), nvar (i4)
+                    rec1 = hf.read(12)
+                    rec2 = hf.read(12)
+                    if len(rec1) == 12 and len(rec2) == 12:
+                        nvar = struct.unpack("<i", rec2[4:8])[0]
+                        if nvar >= 5:
+                            gas_fields = ["Density", "x-velocity", "y-velocity", "z-velocity", "Pressure"]
+                            if 5 < nvar < 11:
+                                gas_fields.append("Metallicity")
+
+    return _build_inspect_manifest(
+        path=orig_path,
+        resolved_path=os.path.abspath(info_path),
+        fmt="ramses",
+        sim_code="RAMSES",
+        code_type_id=6,
+        shards=files or [os.path.abspath(info_path)],
+        num_files_header=int(float(kv["ncpu"])) if "ncpu" in kv else len(files),
+        total_bytes=total_bytes,
+        t0=t0,
+        redshift=redshift,
+        box_size_kpc=box_size_kpc,
+        hubble=hubble,
+        omega_m=omega_m,
+        omega_lambda=omega_lambda,
+        gas_fields=gas_fields,
+        header_attrs=sorted(kv.keys()),
+    )
+
+
+def _inspect_enzo_param(param_path: str, orig_path: str, t0: float) -> dict[str, Any]:
+    """Header-only inspection of an Enzo parameter file + `.hierarchy`."""
+    kv: dict[str, str] = {}
+    labels: list[tuple[int, str]] = []
+    with open(param_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "=" not in line:
+                continue
+            k, v = (t.strip() for t in line.split("=", 1))
+            kv[k] = v
+            m_lbl = re.fullmatch(r"DataLabel\[(\d+)\]", k)
+            if m_lbl:
+                labels.append((int(m_lbl.group(1)), v))
+    labels.sort()
+    gas_fields = [name for _, name in labels]
+
+    def _f(key: str) -> Optional[float]:
+        try:
+            v = float(kv[key])
+            return v if math.isfinite(v) else None
+        except (KeyError, ValueError):
+            return None
+
+    length_cm = _f("LengthUnits")
+    box_size_kpc = None
+    if length_cm and length_cm > 0.0:
+        try:
+            le = [float(x) for x in kv.get("DomainLeftEdge", "0 0 0").split()]
+            re_ = [float(x) for x in kv.get("DomainRightEdge", "1 1 1").split()]
+            span_code = max(r - l for l, r in zip(le, re_))
+            box_size_kpc = span_code * length_cm / UNIT_LENGTH_CM
+        except ValueError:
+            box_size_kpc = None
+
+    is_cosmo = kv.get("ComovingCoordinates", "0").strip() == "1"
+    redshift = _f("CosmologyCurrentRedshift") if is_cosmo else None
+    hubble = _f("CosmologyHubbleConstantNow") if is_cosmo else None
+    omega_m = _f("CosmologyOmegaMatterNow") if is_cosmo else None
+    omega_lambda = _f("CosmologyOmegaLambdaNow") if is_cosmo else None
+
+    gas_count = 0
+    hier_path = param_path + ".hierarchy"
+    if os.path.isfile(hier_path):
+        dims: Optional[list[int]] = None
+        starts: Optional[list[int]] = None
+        ends: Optional[list[int]] = None
+        with open(hier_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("GridStartIndex"):
+                    starts = [int(x) for x in line.split("=", 1)[1].split()]
+                elif line.startswith("GridEndIndex"):
+                    ends = [int(x) for x in line.split("=", 1)[1].split()]
+                elif line.startswith("GridDimension"):
+                    dims = [int(x) for x in line.split("=", 1)[1].split()]
+                if starts is not None and ends is not None:
+                    gas_count += int(math.prod(max(0, e - s + 1) for s, e in zip(starts, ends)))
+                    dims = starts = ends = None
+                elif line.strip() == "" and dims is not None:
+                    gas_count += int(math.prod(dims))
+                    dims = None
+        if starts is not None and ends is not None:
+            gas_count += int(math.prod(max(0, e - s + 1) for s, e in zip(starts, ends)))
+        elif dims is not None:
+            gas_count += int(math.prod(dims))
+    if gas_count == 0 and "TopGridDimensions" in kv:
+        with contextlib.suppress(ValueError):
+            gas_count = int(math.prod(int(x) for x in kv["TopGridDimensions"].split()))
+
+    abs_param = os.path.abspath(param_path)
+    folder = os.path.dirname(abs_param)
+    stem = os.path.basename(abs_param)
+    shards = [
+        os.path.join(folder, name)
+        for name in sorted(os.listdir(folder))
+        if (name == stem or name.startswith(stem + ".")) and os.path.isfile(os.path.join(folder, name))
+    ]
+    total_bytes = sum(os.path.getsize(s) for s in shards)
+    return _build_inspect_manifest(
+        path=orig_path,
+        resolved_path=abs_param,
+        fmt="enzo",
+        sim_code="Enzo",
+        code_type_id=10,
+        shards=shards or [abs_param],
+        total_bytes=total_bytes,
+        t0=t0,
+        redshift=redshift,
+        box_size_kpc=box_size_kpc,
+        hubble=hubble,
+        omega_m=omega_m,
+        omega_lambda=omega_lambda,
+        gas_count=gas_count,
+        gas_fields=gas_fields,
+        header_attrs=sorted(kv.keys()),
+    )
+
+
+def _inspect_amrex_plotfile(plt_dir: str, orig_path: str, t0: float) -> dict[str, Any]:
+    """Header-only inspection of an AMReX/BoxLib plotfile directory (`Header` + `Level_0`)."""
+    abs_dir = os.path.abspath(plt_dir)
+    header_path = os.path.join(abs_dir, "Header")
+    with open(header_path, encoding="utf-8", errors="replace") as fh:
+        lines = [ln.strip() for ln in fh]
+    idx = 0
+    _version = lines[idx] if idx < len(lines) else ""
+    idx += 1
+    n_fields = int(lines[idx]) if idx < len(lines) and lines[idx].isdigit() else 0
+    idx += 1
+    gas_fields = lines[idx : idx + n_fields]
+    idx += n_fields
+    dim = int(lines[idx]) if idx < len(lines) else 3
+    idx += 1
+    _time = lines[idx] if idx < len(lines) else "0"
+    idx += 1
+    _finest_level = int(lines[idx]) if idx < len(lines) else 0
+    idx += 1
+    prob_lo = [float(x) for x in lines[idx].split()] if idx < len(lines) else []
+    idx += 1
+    prob_hi = [float(x) for x in lines[idx].split()] if idx < len(lines) else []
+    idx += 1
+
+    box_size_kpc = None
+    if len(prob_lo) == dim and len(prob_hi) == dim:
+        span_raw = max(hi - lo for lo, hi in zip(prob_lo, prob_hi))
+        # BoxLib / Castro / HyperCLaw headers store prob_lo/prob_hi in CGS cm (~1e18-1e25).
+        if span_raw >= 1e15:
+            box_size_kpc = span_raw / UNIT_LENGTH_CM
+
+    gas_count = 0
+    for ln in lines[idx:]:
+        m_box = re.search(r"\(\((\-?\d+),(\-?\d+),(\-?\d+)\)\s+\((\-?\d+),(\-?\d+),(\-?\d+)\)", ln)
+        if m_box:
+            coords = [int(m_box.group(i)) for i in range(1, 7)]
+            gas_count = (coords[3] - coords[0] + 1) * (coords[4] - coords[1] + 1) * (coords[5] - coords[2] + 1)
+            break
+
+    shards: list[str] = []
+    total_bytes = 0
+    for root, _, fnames in os.walk(abs_dir):
+        for fn in sorted(fnames):
+            fp = os.path.join(root, fn)
+            shards.append(fp)
+            with contextlib.suppress(OSError):
+                total_bytes += os.path.getsize(fp)
+
+    return _build_inspect_manifest(
+        path=orig_path,
+        resolved_path=abs_dir,
+        fmt="boxlib_native",
+        sim_code="AMReX/BoxLib",
+        code_type_id=YT_GENERIC_CODE_TYPE,
+        shards=shards or [header_path],
+        total_bytes=total_bytes,
+        t0=t0,
+        box_size_kpc=box_size_kpc,
+        gas_count=gas_count,
+        gas_fields=sorted(gas_fields),
+    )
+
+
+def _read_gadget_binary_header(path: str) -> Optional[tuple[str, tuple]]:
+    """Read a Gadget-1 or Gadget-2 binary 256-byte header, else return None."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(280)
+    except OSError:
+        return None
+    if len(head) < 264:
+        return None
+    for endian in ("<", ">"):
+        rec0 = struct.unpack(f"{endian}i", head[0:4])[0]
+        offset = 0
+        if rec0 == 8 and len(head) >= 280 and head[4:8] == b"HEAD":
+            # Gadget-2 format-2 tag block (16 bytes) precedes the 256-byte header record.
+            rec1 = struct.unpack(f"{endian}i", head[12:16])[0]
+            if rec1 == 8:
+                offset = 16
+        if len(head) < offset + 264:
+            continue
+        b0 = struct.unpack(f"{endian}i", head[offset : offset + 4])[0]
+        b1 = struct.unpack(f"{endian}i", head[offset + 260 : offset + 264])[0]
+        if b0 == 256 and b1 == 256:
+            fields = struct.unpack(f"{endian}6i6dddii6iiidddd", head[offset + 4 : offset + 4 + 160])
+            return endian, fields
+    return None
+
+
+def _inspect_gadget_binary(path: str, t0: float) -> Optional[dict[str, Any]]:
+    """Header-only inspection of a Gadget format-1/2 binary snapshot or shard directory."""
+    target = path
+    shards: list[str] = []
+    if os.path.isdir(path):
+        candidates = sorted(
+            os.path.join(path, name)
+            for name in os.listdir(path)
+            if os.path.isfile(os.path.join(path, name)) and _read_gadget_binary_header(os.path.join(path, name)) is not None
+        )
+        if not candidates:
+            return None
+        shards = candidates
+        target = candidates[0]
+    else:
+        if _read_gadget_binary_header(path) is None:
+            return None
+        abs_p = os.path.abspath(path)
+        parent = os.path.dirname(abs_p)
+        base = os.path.basename(abs_p)
+        m_num = re.fullmatch(r"(.+\.)(\d+)", base)
+        if m_num:
+            prefix = m_num.group(1)
+            siblings = [
+                (int(fn[len(prefix) :]), os.path.join(parent, fn))
+                for fn in os.listdir(parent)
+                if fn.startswith(prefix) and fn[len(prefix) :].isdigit() and os.path.isfile(os.path.join(parent, fn))
+            ]
+            siblings.sort()
+            shards = [p for _, p in siblings] or [abs_p]
+        else:
+            shards = [abs_p]
+
+    parsed = _read_gadget_binary_header(target)
+    if parsed is None:
+        return None
+    _, fields = parsed
+    npart = fields[0:6]
+    time_a = float(fields[12])
+    redshift = float(fields[13])
+    nall = fields[16:22]
+    num_files = int(fields[23]) if fields[23] > 0 else len(shards)
+    boxsize = float(fields[24])
+    omega0 = float(fields[25])
+    omega_lambda = float(fields[26])
+    hubble_param = float(fields[27])
+
+    counts = list(nall) if sum(nall) > 0 else list(npart)
+    if sum(nall) == 0 and len(shards) > 1:
+        counts = [0] * 6
+        for sp in shards:
+            sp_parsed = _read_gadget_binary_header(sp)
+            if sp_parsed is not None:
+                for i in range(6):
+                    counts[i] += int(sp_parsed[1][i])
+
+    is_cosmo = omega0 > 0.0 or omega_lambda > 0.0
+    box_size_kpc = None
+    if math.isfinite(boxsize) and boxsize > 0.0:
+        if is_cosmo and hubble_param > 0.0 and time_a > 0.0:
+            box_size_kpc = boxsize * time_a / hubble_param
+        else:
+            box_size_kpc = boxsize
+
+    part_counts = {f"PartType{i}": int(counts[i]) for i in range(6)}
+    part_types_present = [f"PartType{i}" for i in range(6) if counts[i] > 0]
+    total_bytes = sum(os.path.getsize(s) for s in shards if os.path.isfile(s))
+    return _build_inspect_manifest(
+        path=path,
+        resolved_path=os.path.abspath(target),
+        fmt="gadget_binary",
+        sim_code="Gadget-binary",
+        code_type_id=YT_GENERIC_CODE_TYPE,
+        shards=shards,
+        num_files_header=num_files,
+        total_bytes=total_bytes,
+        t0=t0,
+        redshift=redshift if math.isfinite(redshift) else None,
+        box_size_kpc=box_size_kpc,
+        hubble=hubble_param if (is_cosmo and math.isfinite(hubble_param) and hubble_param > 0) else None,
+        omega_m=omega0 if is_cosmo else None,
+        omega_lambda=omega_lambda if is_cosmo else None,
+        gas_count=counts[0],
+        dm_count=counts[1],
+        stars_count=counts[4],
+        bh_count=counts[5],
+        part_types_present=part_types_present,
+        part_counts=part_counts,
+    )
+
+
+def _inspect_via_yt(target: str, orig_path: str, t0: float) -> Optional[dict[str, Any]]:
+    """Lightweight yt metadata inspection fallback for non-HDF5/non-PartType0 yt targets."""
+    try:
+        import yt
+    except ImportError:
+        return None
+    yt.set_log_level(40)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ds = yt.load(target)
+            _ = ds.field_list
+    except Exception:
+        return None
+    dtype = str(getattr(ds, "dataset_type", "yt") or "yt")
+    code_type_id = _amr_code_type_from_yt_dataset(ds)
+    box_size_kpc = None
+    with contextlib.suppress(Exception):
+        box_size_kpc = float(ds.domain_width.to("kpc").d.max())
+    is_cosmo = bool(getattr(ds, "cosmological_simulation", False))
+    redshift = None
+    with contextlib.suppress(Exception):
+        z = getattr(ds, "current_redshift", None)
+        if z is not None and math.isfinite(float(z)):
+            redshift = float(z)
+    hubble = float(ds.hubble_constant) if is_cosmo and hasattr(ds, "hubble_constant") else None
+    omega_m = float(ds.omega_matter) if is_cosmo and hasattr(ds, "omega_matter") else None
+    omega_lambda = float(ds.omega_lambda) if is_cosmo and hasattr(ds, "omega_lambda") else None
+    gas_fields = sorted({fn for ft, fn in getattr(ds, "field_list", []) if ft in ("gas", "Gas", "stream", dtype)})
+    if not gas_fields:
+        gas_fields = sorted({fn for _, fn in getattr(ds, "field_list", [])})
+    total_bytes = os.path.getsize(target) if os.path.isfile(target) else 0
+    return _build_inspect_manifest(
+        path=orig_path,
+        resolved_path=os.path.abspath(target),
+        fmt=dtype,
+        sim_code=dtype,
+        code_type_id=code_type_id,
+        shards=[os.path.abspath(target)],
+        total_bytes=total_bytes,
+        t0=t0,
+        redshift=redshift,
+        box_size_kpc=box_size_kpc,
+        hubble=hubble,
+        omega_m=omega_m,
+        omega_lambda=omega_lambda,
+        gas_fields=gas_fields,
+    )
+
+
+def _inspect_non_parttype0_hdf5(
+    f,
+    path: str,
+    primary: str,
+    shards: list[str],
+    total_bytes: int,
+    t0: float,
+    t_h5: float,
+) -> dict[str, Any]:
+    """Header-only inspection for FLASH, Cholla, ytdata, and other non-PartType0 HDF5 datasets."""
+    top_groups = sorted(str(k) for k in f.keys())
+    header_attrs = sorted(str(k) for k in f.attrs.keys())
+
+    # 1. FLASH HDF5 checkpoint / plotfile
+    if "sim info" in f or ("real runtime parameters" in f and "bounding box" in f):
+        def _flash_table(dset_name: str) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            if dset_name not in f:
+                return out
+            for row in f[dset_name][...]:
+                name = row["name"].decode("utf-8", errors="ignore").strip()
+                out[name] = row["value"]
+            return out
+
+        iscal = _flash_table("integer scalars")
+        rscal = _flash_table("real scalars")
+        rpar = _flash_table("real runtime parameters")
+        lpar = _flash_table("logical runtime parameters")
+
+        nxb = int(iscal.get("nxb", 0))
+        nyb = int(iscal.get("nyb", 0))
+        nzb = int(iscal.get("nzb", 0))
+        if "node type" in f:
+            import numpy as np
+
+            n_leaf = int(np.count_nonzero(np.asarray(f["node type"]) == 1))
+        else:
+            n_leaf = int(iscal.get("globalnumblocks", 0))
+        gas_count = max(0, n_leaf * nxb * nyb * nzb)
+
+        box_size_kpc = None
+        if all(k in rpar for k in ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")):
+            spans = [
+                float(rpar["xmax"] - rpar["xmin"]),
+                float(rpar["ymax"] - rpar["ymin"]),
+                float(rpar["zmax"] - rpar["zmin"]),
+            ]
+            box_size_kpc = max(spans) / UNIT_LENGTH_CM
+
+        gas_fields: list[str] = []
+        if "unknown names" in f:
+            for item in f["unknown names"][...]:
+                raw = item.flat[0] if hasattr(item, "flat") else item
+                val = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+                if val:
+                    gas_fields.append(val)
+
+        use_cosmo = bool(lpar.get("usecosmology", 0))
+        redshift = float(rscal["redshift"]) if "redshift" in rscal and math.isfinite(float(rscal["redshift"])) else None
+        hubble = float(rpar["hubbleconstant"]) / 100.0 if (use_cosmo and "hubbleconstant" in rpar) else None
+        omega_m = float(rpar["omegamatter"]) if (use_cosmo and "omegamatter" in rpar) else None
+        omega_lambda = float(rpar["omegalambda"]) if (use_cosmo and "omegalambda" in rpar) else None
+        return _build_inspect_manifest(
+            path=path,
+            resolved_path=primary,
+            fmt="flash_hdf5",
+            sim_code="FLASH",
+            code_type_id=YT_GENERIC_CODE_TYPE,
+            shards=shards,
+            total_bytes=total_bytes,
+            t0=t0,
+            t_h5=t_h5,
+            redshift=redshift,
+            box_size_kpc=box_size_kpc,
+            hubble=hubble,
+            omega_m=omega_m,
+            omega_lambda=omega_lambda,
+            gas_count=gas_count,
+            gas_fields=sorted(gas_fields),
+            top_groups=top_groups,
+            header_attrs=header_attrs,
+        )
+
+    # 2. Cholla HDF5 grid
+    if "dims" in f.attrs and "domain" in f.attrs and "bounds" in f.attrs:
+        dims = [int(x) for x in f.attrs["dims"]]
+        gas_count = int(math.prod(dims))
+        domain = [float(x) for x in f.attrs["domain"]]
+        box_size_kpc = None
+        if "length_unit" in f.attrs:
+            lu = float(f.attrs["length_unit"][0] if hasattr(f.attrs["length_unit"], "__len__") else f.attrs["length_unit"])
+            if math.isfinite(lu) and lu > 0.0:
+                box_size_kpc = max(domain) * lu / UNIT_LENGTH_CM
+        gas_fields = sorted(
+            str(k) for k in top_groups if hasattr(f[k], "shape") and len(f[k].shape) == 3
+        )
+        return _build_inspect_manifest(
+            path=path,
+            resolved_path=primary,
+            fmt="cholla",
+            sim_code="Cholla",
+            code_type_id=YT_GENERIC_CODE_TYPE,
+            shards=shards,
+            total_bytes=total_bytes,
+            t0=t0,
+            t_h5=t_h5,
+            box_size_kpc=box_size_kpc,
+            gas_count=gas_count,
+            gas_fields=gas_fields,
+            top_groups=top_groups,
+            header_attrs=header_attrs,
+        )
+
+    # 3. ytdata HDF5 container / grid
+    data_type_attr = _attr_str(f.attrs.get("data_type", ""))
+    if data_type_attr.startswith("yt_"):
+        gas_fields = []
+        for grp_name in ("grid", "data"):
+            if grp_name in f and hasattr(f[grp_name], "keys"):
+                gas_fields = sorted(str(k) for k in f[grp_name].keys())
+                break
+        gas_count = 0
+        if "domain_dimensions" in f.attrs:
+            gas_count = int(math.prod(int(x) for x in f.attrs["domain_dimensions"]))
+        box_size_kpc = None
+        if "domain_left_edge" in f.attrs and "domain_right_edge" in f.attrs:
+            span = max(float(r - l) for l, r in zip(f.attrs["domain_left_edge"], f.attrs["domain_right_edge"]))
+            le_u = _attr_str(f.attrs.get("domain_left_edge_units", "code_length"))
+            lu_val = float(f.attrs.get("length_unit", 1.0))
+            lu_u = _attr_str(f.attrs.get("length_unit_units", "cm"))
+            unit_to_kpc = {"kpc": 1.0, "Mpc": 1e3, "pc": 1e-3, "cm": 1.0 / UNIT_LENGTH_CM, "m": 100.0 / UNIT_LENGTH_CM}
+            if le_u in unit_to_kpc:
+                box_size_kpc = span * unit_to_kpc[le_u]
+            elif le_u == "code_length" and lu_u in unit_to_kpc:
+                box_size_kpc = span * lu_val * unit_to_kpc[lu_u]
+        is_cosmo = bool(int(f.attrs.get("cosmological_simulation", 0)))
+        redshift = _attr_float(f.attrs.get("current_redshift"), None) if "current_redshift" in f.attrs else None
+        hubble = _attr_float(f.attrs.get("hubble_constant"), None) if is_cosmo else None
+        omega_m = _attr_float(f.attrs.get("omega_matter"), None) if is_cosmo else None
+        omega_lambda = _attr_float(f.attrs.get("omega_lambda"), None) if is_cosmo else None
+        return _build_inspect_manifest(
+            path=path,
+            resolved_path=primary,
+            fmt="ytdata",
+            sim_code="ytdata",
+            code_type_id=YT_GENERIC_CODE_TYPE,
+            shards=shards,
+            total_bytes=total_bytes,
+            t0=t0,
+            t_h5=t_h5,
+            redshift=redshift,
+            box_size_kpc=box_size_kpc,
+            hubble=hubble,
+            omega_m=omega_m,
+            omega_lambda=omega_lambda,
+            gas_count=gas_count,
+            gas_fields=gas_fields,
+            top_groups=top_groups,
+            header_attrs=header_attrs,
+        )
+
+    yt_fallback = _inspect_via_yt(primary, path, t0)
+    if yt_fallback is not None:
+        return yt_fallback
+
+    return _build_inspect_manifest(
+        path=path,
+        resolved_path=primary,
+        fmt="hdf5",
+        sim_code="yt",
+        code_type_id=YT_GENERIC_CODE_TYPE,
+        shards=shards,
+        total_bytes=total_bytes,
+        t0=t0,
+        t_h5=t_h5,
+        top_groups=top_groups,
+        header_attrs=header_attrs,
+    )
+
+
 def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     """
     Fast header-only inspection for HDF5 single files, multi-file shards, `snapdir_*`
-    directories, `.npz`, and `.npy` files. Loads ZERO particle arrays.
+    directories, `.npz`, `.npy`, and yt-backed AMR/particle formats. Loads ZERO bulk arrays.
     """
     t0 = time.perf_counter()
     if not os.path.exists(path):
@@ -1063,11 +1775,24 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     lower = path.lower()
     if os.path.isfile(path) and (lower.endswith(".npz") or lower.endswith(".npy")):
         return inspect_npz_or_npy(path, t0)
+
+    amr_target = _find_amr_output(path)
+    if amr_target is not None:
+        if re.fullmatch(r"info_\d+\.txt", os.path.basename(amr_target)):
+            return _inspect_ramses_output(amr_target, path, t0)
+        return _inspect_enzo_param(amr_target, path, t0)
+
     if os.path.isdir(path):
+        if os.path.isfile(os.path.join(path, "Header")) and os.path.isdir(os.path.join(path, "Level_0")):
+            return _inspect_amrex_plotfile(path, path, t0)
         path = _latest_athena_dump(path) or path
     athena = _athena_root_attrs(path)
     if athena is not None:
         return inspect_athena_pp(path, athena, t0)
+
+    gadget_bin = _inspect_gadget_binary(path, t0)
+    if gadget_bin is not None:
+        return gadget_bin
 
     if primary_only and os.path.isfile(path):
         abs_p = os.path.abspath(path)
@@ -1079,9 +1804,21 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     else:
         shards, total_bytes = discover_hdf5_shards(path)
     if not shards:
+        yt_fallback = _inspect_via_yt(path, path, t0)
+        if yt_fallback is not None:
+            return yt_fallback
         raise FileNotFoundError(f"No HDF5 snapshot files found in: {path}")
 
     primary = shards[0]
+    try:
+        with open(primary, "rb") as _hdr:
+            is_h5 = _hdr.read(8) == b"\x89HDF\r\n\x1a\n"
+    except OSError:
+        is_h5 = False
+    if not is_h5:
+        yt_fallback = _inspect_via_yt(path, path, t0)
+        if yt_fallback is not None:
+            return yt_fallback
     import h5py  # noqa: F401 - ensure module import is outside pure HDF5 header timing
     t_h5 = time.perf_counter()
     det_shard = _detection_shard(shards) if len(shards) > 1 else primary
@@ -1146,6 +1883,13 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                 "inspect_ms": round(h5_inspect_ms, 3),
                 "total_wall_ms": round(total_ms, 3),
             }
+        if "PartType0" not in f and not (
+            "Header" in f
+            and any(k in f["Header"].attrs for k in ("NumPart_Total", "NumPart_ThisFile"))
+        ):
+            return _inspect_non_parttype0_hdf5(
+                f, path, primary, shards, total_bytes, t0, t_h5
+            )
         header = f["Header"].attrs if "Header" in f else {}
         z, _a, h, box_size_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f, sim_code)
 
@@ -1157,6 +1901,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         n_high = _attr_int_list(header.get("NumPart_Total_HighWord", []))
         n_this = _attr_int_list(header.get("NumPart_ThisFile", []))
 
+        top_set: set[str] = set(str(k) for k in f.keys())
         counts_arr: list[int] = [0] * 6
         if n_total and sum(n_total) > 0:
             for i in range(min(6, len(n_total))):
@@ -1166,14 +1911,21 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
             for i in range(min(6, len(n_this))):
                 counts_arr[i] = int(n_this[i])
         else:
-            # Multi-file without NumPart_Total: read ONLY dataset shape[0] from each shard
-            for pt_idx in range(6):
-                pt_name = f"PartType{pt_idx}"
-                if pt_name in f and "Coordinates" in f[pt_name]:
-                    counts_arr[pt_idx] = int(f[pt_name]["Coordinates"].shape[0])
+            # Multi-file without NumPart_Total: prefer NumPart_ThisFile consistently on shard 0
+            # and shards 1..N, falling back to dataset shape[0] when absent/zero.
+            if n_this and sum(n_this) > 0:
+                for i in range(min(6, len(n_this))):
+                    counts_arr[i] += int(n_this[i])
+            else:
+                for pt_idx in range(6):
+                    pt_name = f"PartType{pt_idx}"
+                    if pt_name in f and "Coordinates" in f[pt_name]:
+                        counts_arr[pt_idx] = int(f[pt_name]["Coordinates"].shape[0])
             if len(shards) > 1:
                 for shard_path in shards[1:]:
                     with _open_h5(shard_path) as sf:
+                        for k in sf.keys():
+                            top_set.add(str(k))
                         sh = sf["Header"].attrs if "Header" in sf else {}
                         sthis = _attr_int_list(sh.get("NumPart_ThisFile", []))
                         if sthis and sum(sthis) > 0:
@@ -1187,9 +1939,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
 
         part_counts = {f"PartType{i}": int(counts_arr[i]) for i in range(6)}
 
-        top_groups = sorted(str(k) for k in f.keys())
+        top_groups = sorted(top_set)
         part_types_present = [k for k in top_groups if k.startswith("PartType")]
-        top_set = set(top_groups)
 
         def list_group_fields(h5f, group_name: str) -> list[str]:
             if group_name not in h5f:
@@ -1203,11 +1954,16 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         dm_fields = list_group_fields(f, "PartType1")
         star_fields = list_group_fields(f, "PartType4")
         bh_fields = list_group_fields(f, "PartType5")
+
+        def _missing_part_types() -> bool:
+            return any(counts_arr[i] > 0 and f"PartType{i}" not in top_set for i in range(6))
+
         need_more_fields = (
             (not gas_fields and (counts_arr[0] > 0 or det_shard != primary))
             or (not dm_fields and counts_arr[1] > 0)
             or (not star_fields and counts_arr[4] > 0)
             or (not bh_fields and counts_arr[5] > 0)
+            or _missing_part_types()
         )
         if len(shards) > 1 and need_more_fields:
             scan_shards = [det_shard] if det_shard != primary else []
@@ -1223,14 +1979,13 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                     if not bh_fields:
                         bh_fields = list_group_fields(fd, "PartType5")
                     for k in fd.keys():
-                        ks = str(k)
-                        if ks not in top_set:
-                            top_set.add(ks)
+                        top_set.add(str(k))
                 still_missing = (
                     (not gas_fields and counts_arr[0] > 0)
                     or (not dm_fields and counts_arr[1] > 0)
                     or (not star_fields and counts_arr[4] > 0)
                     or (not bh_fields and counts_arr[5] > 0)
+                    or _missing_part_types()
                 )
                 if not still_missing:
                     break
@@ -2334,6 +3089,9 @@ def load_parttype0_multifile(
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
         is_cutout_meta = _is_cutout_file(f0, header0, primary)
         hdr_num_files = int(_attr_float(header0.get("NumFilesPerSnapshot", 0), 0.0))
+        primary_z_raw = _attr_float(header0, "Redshift", None)
+        primary_box_raw = _attr_float(header0, "BoxSize", None)
+        primary_h_raw = _attr_float(header0, "HubbleParam", None)
         hdr_n_gas = None
         nt = _attr_int_list(header0.get("NumPart_Total", []))
         if nt:
@@ -2384,6 +3142,37 @@ def load_parttype0_multifile(
     has_elem_abund = False
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
+            if idx != 0 and "Header" in sf:
+                sh = sf["Header"].attrs
+                sh_name = os.path.basename(shards[idx])
+                if hdr_num_files > 0 and "NumFilesPerSnapshot" in sh:
+                    sf_nf = int(_attr_float(sh.get("NumFilesPerSnapshot", 0), 0.0))
+                    if sf_nf > 0 and sf_nf != hdr_num_files:
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"NumFilesPerSnapshot={sf_nf} != shard 0 value {hdr_num_files}"
+                        )
+                if primary_z_raw is not None and "Redshift" in sh:
+                    sf_z = _attr_float(sh, "Redshift", None)
+                    if sf_z is not None and abs(sf_z - primary_z_raw) > 1e-4 * max(1.0, abs(primary_z_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"Redshift={sf_z} != shard 0 value {primary_z_raw}"
+                        )
+                if primary_box_raw is not None and "BoxSize" in sh:
+                    sf_box = _attr_float(sh, "BoxSize", None)
+                    if sf_box is not None and abs(sf_box - primary_box_raw) > 1e-4 * max(1.0, abs(primary_box_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"BoxSize={sf_box} != shard 0 value {primary_box_raw}"
+                        )
+                if primary_h_raw is not None and "HubbleParam" in sh:
+                    sf_h = _attr_float(sh, "HubbleParam", None)
+                    if sf_h is not None and abs(sf_h - primary_h_raw) > 1e-4 * max(1.0, abs(primary_h_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"HubbleParam={sf_h} != shard 0 value {primary_h_raw}"
+                        )
             if "PartType0" in sf and "Coordinates" in sf["PartType0"]:
                 pt0_meta = sf["PartType0"]
                 cnt = int(pt0_meta["Coordinates"].shape[0])
@@ -3039,6 +3828,9 @@ def load_parttype0_multifile(
     if bfield_ug is not None:
         bfield_ug = bfield_ug @ rot_mat.T
 
+    # `.cgs-idx` indexes PartType0 gas coordinates only; scan all shards for PartType4/PartType5
+    # (which still apply bbox/radius spatial filtering) so stars and black holes residing in
+    # non-gas-matching shards are never silently dropped.
     stars = _load_stars_multifile(
         shards=shards,
         a=a,
@@ -3055,7 +3847,7 @@ def load_parttype0_multifile(
         bbox=bbox,
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
-        active_shard_indices=active_shard_indices,
+        active_shard_indices=None,
         chunk_rows=chunk_rows,
         code_age=star_code_age,
         defer_hsml_path=defer_star_hsml_path,
@@ -3076,7 +3868,7 @@ def load_parttype0_multifile(
         bbox=bbox,
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
-        active_shard_indices=active_shard_indices,
+        active_shard_indices=None,
     )
 
     # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
@@ -3543,6 +4335,73 @@ def load_amr_via_yt(
     return meta, arrays, stars, stats
 
 
+def _yt_periodic_bbox_boxes(bbox, left_kpc, right_kpc, domain_kpc, per):
+    """Decompose a raw-domain `bbox` into yt `ds.box` intervals + periodic center/span.
+
+    Splits periodic axes crossing a box seam or with `xmin > xmax` into sub-intervals inside
+    `[domain_left_edge, domain_right_edge]` so `ds.box` neither crashes nor clips negative coords.
+    """
+    import itertools
+    import numpy as np
+
+    lo = np.asarray(bbox[:3], dtype=np.float64)
+    hi = np.asarray(bbox[3:], dtype=np.float64)
+    if lo.shape != (3,) or hi.shape != (3,) or not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+        raise ValueError("Invalid bbox: coordinates must be finite")
+
+    axis_intervals: list[list[tuple[float, float]]] = []
+    bbox_center = np.zeros(3, dtype=np.float64)
+    span = np.zeros(3, dtype=np.float64)
+    for ax in range(3):
+        a = float(lo[ax])
+        b = float(hi[ax])
+        if not bool(per[ax]):
+            if a > b:
+                raise ValueError(f"Invalid non-periodic bbox on axis {ax}: min ({a}) > max ({b})")
+            axis_span = b - a
+            span[ax] = axis_span
+            bbox_center[ax] = 0.5 * (a + b)
+            axis_intervals.append([(a, b)])
+            continue
+
+        L = float(domain_kpc[ax])
+        dom_lo = float(left_kpc[ax])
+        dom_hi = float(right_kpc[ax])
+        if L <= 0.0:
+            if a > b:
+                raise ValueError(f"Invalid bbox on axis {ax}: min ({a}) > max ({b})")
+            span[ax] = b - a
+            bbox_center[ax] = 0.5 * (a + b)
+            axis_intervals.append([(a, b)])
+            continue
+
+        if a > b:
+            axis_span = float((b - a) % L)
+            u0 = dom_lo + float((a - dom_lo) % L)
+        else:
+            axis_span = b - a
+            u0 = a
+        span[ax] = axis_span
+        bbox_center[ax] = dom_lo + float((u0 - dom_lo + 0.5 * axis_span) % L)
+        if axis_span >= L:
+            axis_intervals.append([(dom_lo, dom_hi)])
+        elif axis_span <= 0.0:
+            axis_intervals.append([(u0, u0)])
+        else:
+            k = math.floor((u0 - dom_lo) / L)
+            s0 = u0 - k * L
+            s1 = s0 + axis_span
+            if s1 <= dom_hi:
+                axis_intervals.append([(s0, s1)])
+            else:
+                axis_intervals.append([(s0, dom_hi), (dom_lo, dom_lo + (s1 - dom_hi))])
+
+    boxes: list[tuple[list[float], list[float]]] = []
+    for ix, iy, iz in itertools.product(*axis_intervals):
+        boxes.append(([ix[0], iy[0], iz[0]], [ix[1], iy[1], iz[1]]))
+    return boxes, bbox_center, span
+
+
 def amr_cells_from_yt(
     ds,
     code_type: int,
@@ -3557,25 +4416,49 @@ def amr_cells_from_yt(
     import numpy as np
 
     t0 = time.perf_counter()
+    per = np.asarray(ds.periodicity, dtype=bool)
     domain_kpc = ds.domain_width.to("kpc").d
+    left_kpc = ds.domain_left_edge.to("kpc").d
+    right_kpc = ds.domain_right_edge.to("kpc").d
+    has_radius = radius_kpc is not None and radius_kpc > 0.0
+
+    bbox_center = None
+    bbox_span = None
+    box_region = None
+    if bbox is not None:
+        boxes, bbox_center, bbox_span = _yt_periodic_bbox_boxes(
+            bbox, left_kpc, right_kpc, domain_kpc, per
+        )
+        yt_boxes = [
+            ds.box(
+                ds.arr(le, "kpc").to("code_length"),
+                ds.arr(re_, "kpc").to("code_length"),
+            )
+            for le, re_ in boxes
+        ]
+        box_region = yt_boxes[0] if len(yt_boxes) == 1 else ds.union(yt_boxes)
+
     if center_kpc is not None:
         center = np.asarray(center_kpc, dtype=np.float64)
-    elif bbox is not None:
-        center = 0.5 * (np.asarray(bbox[:3]) + np.asarray(bbox[3:]))
+    elif bbox_center is not None:
+        center = bbox_center
     else:
         center = ds.domain_center.to("kpc").d.astype(np.float64)
 
     # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
     # halo guess; add a density-peak pass if users crop AMR runs without a center.
     # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
-    if radius_kpc is not None and radius_kpc > 0.0:
-        region = ds.sphere(ds.arr(center, "kpc"), ds.quan(radius_kpc, "kpc"))
-        if bbox is not None:
-            region = ds.intersection([region, ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))])
+    if has_radius:
+        region = ds.sphere(
+            ds.arr(center, "kpc").to("code_length"),
+            ds.quan(radius_kpc, "kpc").to("code_length"),
+        )
+        if box_region is not None:
+            region = ds.intersection([region, box_region])
         box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
-    elif bbox is not None:
-        region = ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))
-        box_size_kpc = max(bbox[3] - bbox[0], bbox[4] - bbox[1], bbox[5] - bbox[2], 1.0)
+    elif box_region is not None:
+        region = box_region
+        box_size_kpc = max(float(np.max(bbox_span)), 1.0)
     else:
         region = ds.all_data()
         box_size_kpc = float(np.max(domain_kpc))
@@ -3658,6 +4541,8 @@ def amr_cells_from_yt(
         sel = slice((-seen) % step, m, step)  # global stride across chunks
         seen += m
         k_sel = len(range(m)[sel])
+        if k_sel == 0:
+            continue
         for name, (units, default) in specs.items():
             if name in present:
                 parts[name].append(np.asarray(chunk[names[name]].to(units).d[sel], dtype=np.float64))
@@ -3682,7 +4567,6 @@ def amr_cells_from_yt(
 
     # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
     coords = coords - center
-    per = np.asarray(ds.periodicity, dtype=bool)
     coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
     n = coords.shape[0]
     if hi_mode == "number_density":
@@ -3691,7 +4575,11 @@ def amr_cells_from_yt(
         x_hi = np.clip(cols["hi_raw"], 0.0, 1.0)
     else:
         x_hi = np.zeros(n, dtype=np.float64)
-    r_p90 = float(np.percentile(np.linalg.norm(coords, axis=1), 90.0)) if n else 1.0
+    norms = np.linalg.norm(coords, axis=1)
+    finite_norms = norms[np.isfinite(norms)]
+    r_p90 = float(np.percentile(finite_norms, 90.0)) if finite_norms.size else 1.0
+    if not math.isfinite(r_p90):
+        r_p90 = 1.0
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
     arrays = {
@@ -3711,6 +4599,7 @@ def amr_cells_from_yt(
     if bfield:
         for ax in "xyz":
             arrays[f"b{ax}_ug"] = f4(cols[f"magnetic_field_{ax}"])
+    is_periodic_full_box = bool(np.all(per)) and not has_radius and bbox is None
     meta = {
         "num_cells": n,
         "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
@@ -3718,19 +4607,30 @@ def amr_cells_from_yt(
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
         "rvir_kpc": max(min(r_p90, 0.5 * box_size_kpc), 1.0),
         "code_type": code_type,
-        "periodic": bool(np.all(per) and radius_kpc is None and bbox is None),
+        "periodic": is_periodic_full_box,
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
         "lhat": (0.0, 0.0, 1.0),
     }
+    achieved_stride = max(float(n_raw) / float(n), 1.0) if (step > 1 and n > 0) else None
+    stride_warnings = (
+        [
+            f"Subsampled by max_cells budget (stride_factor={achieved_stride:.2f}x); "
+            f"extensive totals (mass, SFR, dust) reflect the loaded subset"
+        ]
+        if achieved_stride is not None
+        else []
+    )
     stats = {
         "shards_total": 1,
         "shards_read": 1,
         "shards_skipped": 0,
         "raw_cells_scanned": int(n_raw),
         "cells_loaded": int(n),
-        "cropped_by_radius": bool(radius_kpc),
+        "cropped_by_radius": bool(has_radius or bbox is not None),
         "strided_by_budget": step > 1,
+        "stride_factor": achieved_stride,
+        "sampling": "stride" if step > 1 else "full",
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         "periodicity": [bool(p) for p in per],
         # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
@@ -3738,7 +4638,8 @@ def amr_cells_from_yt(
             f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
             for k, d in defaulted
         ]
-        + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else []),
+        + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else [])
+        + stride_warnings,
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.

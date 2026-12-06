@@ -1,5 +1,5 @@
 import '../styles/roi-bundle-panel.css';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonTransition } from '../types';
@@ -785,13 +785,13 @@ export class RoiBundlePanel {
       </header>
       <div class="roi-body">
         <div class="roi-tabs" role="tablist" aria-label="ROI Probe Mode">
-          <button type="button" class="roi-tab-btn is-active" role="tab" aria-selected="true" data-roi-tab="2d-pixels">2D Pixels</button>
-          <button type="button" class="roi-tab-btn" role="tab" aria-selected="false" data-roi-tab="3d-cells">3D Cells</button>
-          <button type="button" class="roi-tab-btn" role="tab" aria-selected="false" data-roi-tab="bundle">n×n Bundle (16 Ions)</button>
+          <button type="button" class="roi-tab-btn is-active" role="tab" tabindex="0" aria-selected="true" data-roi-tab="2d-pixels">2D Pixels</button>
+          <button type="button" class="roi-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-roi-tab="3d-cells">3D Cells</button>
+          <button type="button" class="roi-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-roi-tab="bundle">n×n Bundle (16 Ions)</button>
         </div>
         <div class="roi-controls-row" data-slot="roi-sub-controls"></div>
         <div class="roi-canvas-well">
-          <canvas class="roi-canvas" data-slot="roi-canvas"></canvas>
+          <canvas role="img" class="roi-canvas" data-slot="roi-canvas" aria-label="Roi Bundle roi plot"></canvas>
           <div class="roi-hover-readout" data-slot="roi-hover"></div>
         </div>
         <div class="roi-stats-grid" data-slot="roi-stats"></div>
@@ -1229,10 +1229,9 @@ export class RoiBundlePanel {
   // ===== Rendering =====
 
   private syncTabButtons(): void {
+    syncRovingTablistState(Array.from(this.tabButtons), (btn) => btn.dataset.roiTab === this.activeTab);
     this.tabButtons.forEach((btn) => {
-      const isActive = btn.dataset.roiTab === this.activeTab;
-      btn.classList.toggle('is-active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.roiTab === this.activeTab)(btn));
     });
   }
 
