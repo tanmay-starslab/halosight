@@ -261,7 +261,7 @@ function ensureStyles(): void {
 .rebound-tk-range:focus-visible,
 .rebound-tk-tab:focus-visible,
 .rebound-tk-check:focus-visible {
-  outline: 2px solid var(--accent-primary, #38bdf8);
+  outline: 2px solid var(--accent-primary-text, #38bdf8);
   outline-offset: 2px;
 }
 .rebound-tk-body {

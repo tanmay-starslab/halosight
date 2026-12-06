@@ -31,7 +31,7 @@
 }
 
 .arepo-card:focus {
-  outline: 2px solid var(--accent-primary);
+  outline: 2px solid var(--accent-primary-text);
   outline-offset: -2px;
 }
 
@@ -71,7 +71,7 @@
   height: 30px;
   border-radius: 8px;
   background: var(--bg-elevated);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .arepo-header-actions {
@@ -91,7 +91,7 @@
 }
 
 .arepo-btn:hover {
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
 }
 
 .arepo-btn-primary {
@@ -114,7 +114,7 @@
 
 .arepo-close:hover {
   color: var(--text-primary);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
 }
 
 .arepo-body {
@@ -231,7 +231,7 @@
 
 .arepo-tab.active {
   background: var(--bg-elevated);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -299,7 +299,7 @@
 
 .arepo-mini-tab.active {
   background: var(--bg-canvas);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
   color: var(--text-primary);
 }
 
