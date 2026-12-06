@@ -450,3 +450,65 @@ def test_run_pipeline_thor_static_infalling_low_nh_and_line_selection() -> None:
     blue_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] < 0)
     red_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] > 0)
     assert blue_i > red_i
+
+
+def test_radmc3d_binary_case_b_runs_mctherm_before_sed_and_writes_grid_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bin = tmp_path / "radmc3d"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    calls: list[list[str]] = []
+    seen_files: set[str] = set()
+
+    def fake_run_subprocess(cmd: list[str], cwd: str, timeout: int):
+        calls.append(cmd)
+        work = Path(cwd)
+        if cmd[1] == "mctherm":
+            for req in (
+                "radmc3d.inp",
+                "wavelength_micron.inp",
+                "amr_grid.inp",
+                "dust_density.inp",
+                "stars.inp",
+                "dustopac.inp",
+                "dustkappa_halosight.inp",
+            ):
+                if (work / req).is_file():
+                    seen_files.add(req)
+            (work / "dust_temperature.dat").write_text("1\n64\n1\n", encoding="utf-8")
+            return 0, "mctherm ok", ""
+        if cmd[1] == "sed":
+            assert (work / "dust_temperature.dat").is_file(), "mctherm must run before sed"
+            (work / "spectrum.out").write_text(
+                "1\n3\n\n0.55 1.2e-12\n2.20 3.4e-12\n870.0 9.5e-11\n",
+                encoding="utf-8",
+            )
+            return 0, "sed ok", ""
+        return 1, "", "unexpected subcommand"
+
+    monkeypatch.setattr(worker, "_pkg_version", lambda *a, **k: (False, None))
+    monkeypatch.setattr(worker, "_find_binary", lambda names, env_var=None: (True, str(fake_bin), "radmc3d"))
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", fake_run_subprocess)
+
+    res = worker.run_pipeline(
+        {
+            "engine": "radmc3d",
+            "prefer_upstream": True,
+            "params": {"engine": "radmc3d", "inclination_deg": 65.0},
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert [c[1] for c in calls] == ["mctherm", "sed"]
+    assert {
+        "radmc3d.inp",
+        "wavelength_micron.inp",
+        "amr_grid.inp",
+        "dust_density.inp",
+        "stars.inp",
+        "dustopac.inp",
+        "dustkappa_halosight.inp",
+    }.issubset(seen_files)
+    assert len(res["emergent_spectrum"]) == 3

@@ -73,6 +73,8 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
         "astropy",
         "scipy",
         "cloudy",
+        "skirt",
+        "radmc3d",
         "eazy-sextractor",
         "sep",
     ):
@@ -183,7 +185,7 @@ def test_no_install_cmd_names_a_package_missing_from_pypi() -> None:
             assert cmd not in missing, f"{spec.id}: {cmd}"
 
 
-def test_thor_backend_spec_is_binary_without_thor_orbit(tmp_path, monkeypatch) -> None:
+def test_thor_backend_spec_is_binary_without_thor_orbit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     spec = next(s for s in probe.BACKEND_CATALOG if s.id == "thor")
     assert spec.kind == "binary"
     assert spec.pip_package == "thor"
@@ -200,3 +202,27 @@ def test_thor_backend_spec_is_binary_without_thor_orbit(tmp_path, monkeypatch) -
     assert probed["kind"] == "binary"
     assert probed["installed"] is True
     assert probed["binary_name"] == "thor"
+
+
+def test_skirt_and_radmc3d_env_var_binary_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_skirt = tmp_path / "skirt"
+    fake_skirt.write_text("#!/bin/sh\necho 'SKIRT 9.0.1'\n", encoding="utf-8")
+    fake_skirt.chmod(0o755)
+    fake_radmc = tmp_path / "radmc3d"
+    fake_radmc.write_text("#!/bin/sh\necho 'RADMC-3D 2.0.1'\n", encoding="utf-8")
+    fake_radmc.chmod(0o755)
+
+    monkeypatch.setenv("SKIRT_EXE", str(fake_skirt))
+    monkeypatch.setenv("RADMC3D_EXE", str(fake_radmc))
+
+    skirt_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "skirt")
+    radmc_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "radmc3d")
+    assert radmc_spec.toolkit_id == "skirt"
+    assert radmc_spec.kind == "binary"
+
+    skirt_res = probe.probe_spec(skirt_spec)
+    radmc_res = probe.probe_spec(radmc_spec)
+    assert skirt_res["installed"] is True
+    assert skirt_res["binary_path"] == str(fake_skirt)
+    assert radmc_res["installed"] is True
+    assert radmc_res["binary_path"] == str(fake_radmc)
