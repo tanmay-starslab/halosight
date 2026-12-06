@@ -73,8 +73,14 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
         "astropy",
         "scipy",
         "cloudy",
+        "eazy-sextractor",
+        "sep",
     ):
         assert required in ids, f"Missing required backend entry: {required}"
+
+    sep_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "sep")
+    assert sep_spec.toolkit_id == "eazy-sextractor"
+    assert sep_spec.import_name == "sep"
 
     cloudy_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "cloudy")
     assert cloudy_spec.kind == "binary"
