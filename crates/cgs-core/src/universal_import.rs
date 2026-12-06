@@ -334,6 +334,31 @@ pub struct UnitConversionSpec {
     /// `SnapshotMeta::cosmology`; `None` when the header has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+    /// Multiplicative factor converting raw smoothing length `h` to compact-support radius `H = kernel_gamma * h`.
+    /// Defaults to `1.0` (Gadget/AREPO/CGS); set to `HydroScheme/Kernel gamma` (default `sqrt(10/3) ≈ 1.825742`) for SWIFT.
+    #[serde(default = "default_hsml_kernel_gamma")]
+    pub hsml_kernel_gamma: f64,
+}
+
+/// Default SWIFT 3D kernel_gamma = H/h for Cubic spline (M4): `sqrt(10/3) ≈ 1.825741858`.
+/// Matches `SWIFT_KERNEL_GAMMA_3D["Cubic spline (M4)"]` in `scripts/hdf5_mmap_bridge.py`.
+pub const SWIFT_DEFAULT_KERNEL_GAMMA: f64 = 1.825_741_858_350_553_8;
+
+fn default_hsml_kernel_gamma() -> f64 {
+    1.0
+}
+
+/// Map a SWIFT `HydroScheme/Kernel function` name to its 3D compact-support ratio `H/h`.
+pub fn swift_kernel_gamma_from_name(name: &str) -> Option<f64> {
+    match name.trim() {
+        "Cubic spline (M4)" => Some((10.0_f64 / 3.0).sqrt()),
+        "Quartic spline (M5)" => Some((375.0_f64 / 92.0).sqrt()),
+        "Quintic spline (M6)" => Some((135.0_f64 / 28.0).sqrt()),
+        "Wendland C2" => Some((15.0_f64 / 4.0).sqrt()),
+        "Wendland C4" => Some((39.0_f64 / 8.0).sqrt()),
+        "Wendland C6" => Some(6.0_f64.sqrt()),
+        _ => None,
+    }
 }
 
 impl Default for UnitConversionSpec {
@@ -369,6 +394,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
             UnitPreset::AstroKpcMsunKms => Self {
                 preset,
@@ -393,6 +419,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
             UnitPreset::Gadget4 => Self {
                 preset,
@@ -417,6 +444,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
             UnitPreset::Swift => Self {
                 preset,
@@ -441,6 +469,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: SWIFT_DEFAULT_KERNEL_GAMMA,
             },
             UnitPreset::Ramses => Self {
                 preset,
@@ -465,6 +494,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
             UnitPreset::Enzo => Self {
                 preset,
@@ -489,6 +519,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
             UnitPreset::Tipsy => Self {
                 preset,
@@ -513,6 +544,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
+                hsml_kernel_gamma: 1.0,
             },
         }
     }
@@ -858,9 +890,16 @@ pub struct ParsedRawDataset {
     pub redshift: f64,
     pub box_size_kpc_hint: Option<f64>,
     pub rvir_kpc_hint: Option<f64>,
+    /// True when the source declares a periodic simulation domain (`BoxSize > 0`).
+    pub periodic_hint: bool,
     pub num_dm_particles: usize,
     pub num_star_particles: usize,
     pub stars: Option<StarParticles>,
+    /// Preserved native `GasSnapshot` for `.hdf5`/`.h5`/`.athdf`/`.npz`/`.cgs-snap`/`snapdir_*`
+    /// loads so optional physics blocks (`element_abundances`, `stars`, `black_holes`, `ne_cm3`,
+    /// `sfr_msun_yr`, `dust_msun`), galaxy frame (`xhat/yhat/lhat`), `periodic`, and `cosmology`
+    /// survive round-trip conversion without loss.
+    pub native_snapshot: Option<GasSnapshot>,
     pub inferred_units: UnitConversionSpec,
     /// Native snapshot readers already return physical units; unit overrides are ignored.
     pub units_locked: bool,
@@ -1372,37 +1411,19 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
         };
     }
 
-    // 5. Legacy Gadget-2 Fortran binary (first 4 bytes == 256 block size)
-    if head_bytes.len() >= 264 {
-        let le_blk = u32::from_le_bytes([
-            head_bytes[0],
-            head_bytes[1],
-            head_bytes[2],
-            head_bytes[3],
-        ]);
-        let be_blk = u32::from_be_bytes([
-            head_bytes[0],
-            head_bytes[1],
-            head_bytes[2],
-            head_bytes[3],
-        ]);
-        if le_blk == 256 || be_blk == 256 {
-            let bo = if le_blk == 256 {
-                "little_endian"
-            } else {
-                "big_endian"
-            };
-            evidence.push(format!("Gadget-2 256-byte Fortran header block ({bo})"));
-            return FormatDetectionResult {
-                format: DatasetFormat::Gadget4Arepo,
-                format_id: DatasetFormat::Gadget4Arepo.id().into(),
-                display_name: DatasetFormat::Gadget4Arepo.display_name().into(),
-                confidence: 0.91,
-                evidence,
-                byte_order: Some(bo.into()),
-                delimiter: None,
-            };
-        }
+    // 5. Legacy Gadget-2 Fortran binary (256-byte header block with matching leading & trailing markers)
+    if let Some(is_be) = is_gadget2_fortran_binary(head_bytes) {
+        let bo = if is_be { "big_endian" } else { "little_endian" };
+        evidence.push(format!("Gadget-2 256-byte Fortran header block ({bo})"));
+        return FormatDetectionResult {
+            format: DatasetFormat::Gadget4Arepo,
+            format_id: DatasetFormat::Gadget4Arepo.id().into(),
+            display_name: DatasetFormat::Gadget4Arepo.display_name().into(),
+            confidence: 0.91,
+            evidence,
+            byte_order: Some(bo.into()),
+            delimiter: None,
+        };
     }
 
     // 6. Fallback to filename extension hints
@@ -1905,9 +1926,11 @@ pub fn parse_tipsy_binary(
         redshift,
         box_size_kpc_hint: None,
         rvir_kpc_hint: None,
+        periodic_hint: false,
         num_dm_particles: ndark,
         num_star_particles: nstar,
         stars,
+        native_snapshot: None,
         inferred_units: UnitConversionSpec::from_preset(UnitPreset::Tipsy),
         units_locked: false,
         notes: vec![format!(
@@ -2186,9 +2209,11 @@ pub fn parse_ramses_dataset(
         redshift,
         box_size_kpc_hint: Some(box_kpc),
         rvir_kpc_hint: Some(box_kpc * 0.35),
+        periodic_hint: box_kpc.is_finite() && box_kpc > 0.0,
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
+        native_snapshot: None,
         inferred_units: units,
         units_locked: false,
         notes: vec![format!(
@@ -2369,9 +2394,11 @@ pub fn parse_enzo_dataset(
         redshift,
         box_size_kpc_hint: Some(box_kpc),
         rvir_kpc_hint: Some(box_kpc * 0.25),
+        periodic_hint: box_kpc.is_finite() && box_kpc > 0.0,
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
+        native_snapshot: None,
         inferred_units: units,
         units_locked: false,
         notes: vec![format!(
@@ -2401,7 +2428,19 @@ pub fn parse_astropy_ecsv(
             continue;
         }
         if let Some(comment) = trimmed.strip_prefix('#') {
+            // Strip at most one leading space after '#' to distinguish top-level YAML keys
+            // (e.g. `# meta:`, `# datatype:`, `# delimiter:`) from indented column properties
+            // (e.g. `#   unit: kpc`).
+            let raw_yaml = comment.strip_prefix(' ').unwrap_or(comment);
+            let is_top_level_key = !raw_yaml.starts_with(' ')
+                && !raw_yaml.starts_with('\t')
+                && !raw_yaml.starts_with('-')
+                && !raw_yaml.starts_with('%')
+                && raw_yaml.contains(':');
             let c = comment.trim();
+            if is_top_level_key {
+                current_col = None;
+            }
             if let Some(rest) = c.strip_prefix("delimiter:") {
                 let d = rest.trim().trim_matches(['"', '\'']);
                 if d == "\\t" || d == "\t" {
@@ -2410,6 +2449,7 @@ pub fn parse_astropy_ecsv(
                     delimiter = ch;
                 }
             } else if c.starts_with("- {") && c.ends_with('}') {
+                current_col = None;
                 let inner = &c[3..c.len() - 1];
                 let mut cname = None;
                 let mut cunit = None;
@@ -2467,16 +2507,26 @@ pub fn parse_astropy_ecsv(
         return Err(UniversalImportError::EmptyDataset);
     }
 
-    // First non-comment line in ECSV is the column header row
+    // First non-comment line in ECSV is the column header row; always map positional CSV cells
+    // using the CSV header row names so YAML `datatype:` / CSV header order mismatches still
+    // bind each column's values to the right name and YAML unit/datatype metadata.
     let header_cols: Vec<String> = split_row(data_lines[0], delimiter)
         .into_iter()
         .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
         .collect();
-    if col_names.is_empty() {
-        col_names = header_cols.clone();
+    if col_names.len() > MAX_TEXT_TABLE_COLUMNS {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "ECSV YAML column count {} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})",
+            col_names.len()
+        )));
     }
+    let active_cols = if !header_cols.is_empty() {
+        header_cols
+    } else {
+        col_names
+    };
 
-    let ncols = col_names.len();
+    let ncols = active_cols.len();
     if ncols == 0 {
         return Err(UniversalImportError::EmptyDataset);
     }
@@ -2491,9 +2541,11 @@ pub fn parse_astropy_ecsv(
         .min(MAX_TEXT_TABLE_CELLS / ncols);
     let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
+    let mut truncated_rows: usize = 0;
     for row_line in &data_lines[1..] {
         let cells = split_row(row_line, delimiter);
         if cells.len() < ncols {
+            truncated_rows += 1;
             continue;
         }
         total_cells = total_cells.checked_add(ncols).ok_or_else(|| {
@@ -2511,7 +2563,7 @@ pub fn parse_astropy_ecsv(
     }
 
     let mut columns = BTreeMap::new();
-    for (i, cn) in col_names.into_iter().enumerate() {
+    for (i, cn) in active_cols.into_iter().enumerate() {
         col_dtypes
             .entry(cn.clone())
             .or_insert_with(|| "float64".to_string());
@@ -2524,6 +2576,16 @@ pub fn parse_astropy_ecsv(
 
     let mut units = UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms);
     apply_inferred_units_from_strings(&mut units, &col_units);
+
+    let mut notes = vec![format!(
+        "Parsed Astropy ECSV header (delimiter {:?}, z = {:.3}).",
+        delimiter, redshift
+    )];
+    if truncated_rows > 0 {
+        notes.push(format!(
+            "Warning: skipped {truncated_rows} truncated ECSV row(s) with fewer than {ncols} columns."
+        ));
+    }
 
     Ok(ParsedRawDataset {
         dataset_name: name.to_string(),
@@ -2545,15 +2607,14 @@ pub fn parse_astropy_ecsv(
         redshift,
         box_size_kpc_hint: box_kpc_hint,
         rvir_kpc_hint: box_kpc_hint.map(|b| b * 0.4),
+        periodic_hint: false,
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
+        native_snapshot: None,
         inferred_units: units,
         units_locked: false,
-        notes: vec![format!(
-            "Parsed Astropy ECSV header (delimiter {:?}, z = {:.3}).",
-            delimiter, redshift
-        )],
+        notes,
     })
 }
 
@@ -2666,6 +2727,27 @@ pub fn parse_gadget_swift_json(
 
     units.comoving_a_scaling = comoving;
     units.little_h_scaling = comoving && !is_swift;
+    // SWIFT stores SmoothingLengths as h; support radius is H = kernel_gamma * h
+    // (matches `_swift_kernel_gamma` in `scripts/hdf5_mmap_bridge.py`).
+    if is_swift {
+        let hydro = val.get("HydroScheme").and_then(|v| v.as_object());
+        let explicit_gamma = hydro
+            .and_then(|hs| hs.get("Kernel gamma"))
+            .and_then(|v| v.as_f64())
+            .filter(|g| g.is_finite() && *g > 1.0);
+        let named_gamma = hydro
+            .and_then(|hs| hs.get("Kernel function"))
+            .and_then(|v| v.as_str())
+            .and_then(swift_kernel_gamma_from_name);
+        if let Some(g) = explicit_gamma.or(named_gamma) {
+            units.hsml_kernel_gamma = g;
+        } else {
+            units.hsml_kernel_gamma = SWIFT_DEFAULT_KERNEL_GAMMA;
+            notes.push(
+                "SWIFT HydroScheme Kernel gamma not found; SmoothingLengths scaled to support radius assuming SWIFT's default Cubic spline (M4) kernel (gamma = 1.825742).".into(),
+            );
+        }
+    }
     // Only header values: a preset's default h must not pose as the file's cosmology.
     units.cosmology = match (comoving, header_h, header_omega0, header_omega_l) {
         (true, Some(h), Some(om), Some(ol)) => {
@@ -2833,6 +2915,7 @@ pub fn parse_gadget_swift_json(
         redshift,
         box_size_kpc_hint: box_hint,
         rvir_kpc_hint: box_hint.map(|b| b * 0.42),
+        periodic_hint: box_hint.is_some_and(|b| b.is_finite() && b > 0.0),
         num_dm_particles: hdr
             .get("NumPart_DM")
             .and_then(|v| v.as_u64())
@@ -2842,9 +2925,362 @@ pub fn parse_gadget_swift_json(
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
         stars: None,
+        native_snapshot: None,
         inferred_units: units,
         units_locked: false,
         notes,
+    })
+}
+
+/// Detect a legacy Gadget-2 Type-1 Fortran unformatted binary snapshot by checking
+/// matching 256-byte leading and trailing record markers for the header block.
+/// Returns `Some(true)` for big-endian, `Some(false)` for little-endian, or `None`.
+pub fn is_gadget2_fortran_binary(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 264 {
+        return None;
+    }
+    let le_lead = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let le_trail = u32::from_le_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
+    if le_lead == 256 && le_trail == 256 {
+        return Some(false);
+    }
+    let be_lead = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let be_trail = u32::from_be_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
+    if be_lead == 256 && be_trail == 256 {
+        return Some(true);
+    }
+    None
+}
+
+/// Parse a legacy Gadget-2 Type-1 Fortran unformatted binary snapshot (`.snap`)
+/// containing a 256-byte header followed by POS, VEL, ID, optional MASS, U, and optional
+/// RHO / NE / NH / HSML / SFR gas blocks (little-endian or big-endian, f32 or f64).
+pub fn parse_gadget2_binary(
+    bytes: &[u8],
+    name: &str,
+) -> Result<ParsedRawDataset, UniversalImportError> {
+    let is_be = is_gadget2_fortran_binary(bytes).ok_or_else(|| {
+        UniversalImportError::InvalidFormat(
+            "Invalid Gadget-2 binary: missing 256-byte Fortran header block markers".into(),
+        )
+    })?;
+    let bo = if is_be { "big_endian" } else { "little_endian" };
+
+    let read_u32 = |buf: &[u8], off: usize| -> u32 {
+        let arr = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+        if is_be { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+    };
+    let read_i32 = |buf: &[u8], off: usize| -> i32 {
+        let arr = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+        if is_be { i32::from_be_bytes(arr) } else { i32::from_le_bytes(arr) }
+    };
+    let read_f32 = |buf: &[u8], off: usize| -> f32 {
+        let arr = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+        if is_be { f32::from_be_bytes(arr) } else { f32::from_le_bytes(arr) }
+    };
+    let read_f64 = |buf: &[u8], off: usize| -> f64 {
+        let arr = [
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ];
+        if is_be { f64::from_be_bytes(arr) } else { f64::from_le_bytes(arr) }
+    };
+
+    let read_record = |pos: &mut usize, label: &str| -> Result<&[u8], UniversalImportError> {
+        if *pos + 8 > bytes.len() {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Truncated Gadget-2 binary before {label} block"
+            )));
+        }
+        let rec_len = read_u32(bytes, *pos) as usize;
+        let payload_start = *pos + 4;
+        let payload_end = payload_start.checked_add(rec_len).ok_or_else(|| {
+            UniversalImportError::InvalidFormat(format!("Gadget-2 {label} block length overflow"))
+        })?;
+        let trail_end = payload_end.checked_add(4).ok_or_else(|| {
+            UniversalImportError::InvalidFormat(format!("Gadget-2 {label} block length overflow"))
+        })?;
+        if trail_end > bytes.len() {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Truncated Gadget-2 binary inside {label} block (expected {rec_len} bytes)"
+            )));
+        }
+        let trail_len = read_u32(bytes, payload_end) as usize;
+        if trail_len != rec_len {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Mismatched Fortran record markers around Gadget-2 {label} block ({rec_len} vs {trail_len})"
+            )));
+        }
+        *pos = trail_end;
+        Ok(&bytes[payload_start..payload_end])
+    };
+
+    let read_floats = |buf: &[u8], expected_count: usize, label: &str| -> Result<Vec<f64>, UniversalImportError> {
+        if buf.len() == expected_count.saturating_mul(4) {
+            let mut out = Vec::with_capacity(expected_count);
+            for i in 0..expected_count {
+                out.push(read_f32(buf, i * 4) as f64);
+            }
+            Ok(out)
+        } else if buf.len() == expected_count.saturating_mul(8) {
+            let mut out = Vec::with_capacity(expected_count);
+            for i in 0..expected_count {
+                out.push(read_f64(buf, i * 8));
+            }
+            Ok(out)
+        } else {
+            Err(UniversalImportError::InvalidFormat(format!(
+                "Unexpected Gadget-2 {label} block size: {} bytes for {expected_count} floats",
+                buf.len()
+            )))
+        }
+    };
+
+    let mut pos = 0usize;
+    let hdr = read_record(&mut pos, "HEADER")?;
+    if hdr.len() != 256 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Gadget-2 header block must be 256 bytes, got {}",
+            hdr.len()
+        )));
+    }
+
+    let mut npart = [0u32; 6];
+    for (i, slot) in npart.iter_mut().enumerate() {
+        *slot = read_u32(hdr, i * 4);
+    }
+    let mut mass_table = [0.0f64; 6];
+    for (i, slot) in mass_table.iter_mut().enumerate() {
+        *slot = read_f64(hdr, 24 + i * 8);
+    }
+    let time = read_f64(hdr, 72);
+    let hdr_redshift = read_f64(hdr, 80);
+    let flag_sfr = read_i32(hdr, 88);
+    let flag_cooling = read_i32(hdr, 120);
+    let box_size = read_f64(hdr, 128);
+    let omega0 = read_f64(hdr, 136);
+    let omega_lambda = read_f64(hdr, 144);
+    let hubble_param = read_f64(hdr, 152);
+
+    let n_gas = npart[0] as usize;
+    if n_gas == 0 {
+        return Err(UniversalImportError::InvalidFormat(
+            "Gadget-2 binary snapshot contains 0 PartType0 gas particles".into(),
+        ));
+    }
+    let n_tot: usize = npart
+        .iter()
+        .try_fold(0usize, |acc, &c| acc.checked_add(c as usize))
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Gadget-2 particle count overflow".into()))?;
+    if n_tot > 50_000_000 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Gadget-2 particle count {n_tot} exceeds in-memory binary limit"
+        )));
+    }
+
+    // POS (3 * n_tot)
+    let pos_rec = read_record(&mut pos, "POS")?;
+    let pos_vals = read_floats(pos_rec, n_tot * 3, "POS")?;
+    // VEL (3 * n_tot)
+    let vel_rec = read_record(&mut pos, "VEL")?;
+    let vel_vals = read_floats(vel_rec, n_tot * 3, "VEL")?;
+    // ID (n_tot u32 or u64)
+    let id_rec = read_record(&mut pos, "ID")?;
+    if id_rec.len() != n_tot.saturating_mul(4) && id_rec.len() != n_tot.saturating_mul(8) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
+            id_rec.len()
+        )));
+    }
+
+    // Optional MASS block for particle types with mass_table[t] == 0.0
+    let mut n_var_mass = 0usize;
+    for t in 0..6 {
+        if npart[t] > 0 && mass_table[t] == 0.0 {
+            n_var_mass = n_var_mass.saturating_add(npart[t] as usize);
+        }
+    }
+    let gas_masses = if n_var_mass > 0 {
+        let mass_rec = read_record(&mut pos, "MASS")?;
+        let mass_vals = read_floats(mass_rec, n_var_mass, "MASS")?;
+        if mass_table[0] > 0.0 {
+            vec![mass_table[0]; n_gas]
+        } else {
+            mass_vals[..n_gas].to_vec()
+        }
+    } else {
+        vec![mass_table[0]; n_gas]
+    };
+
+    // Gas-only blocks: U (required), then optional RHO, [NE, NH if flag_cooling], HSML, [SFR if flag_sfr]
+    let u_rec = read_record(&mut pos, "U")?;
+    let gas_u = read_floats(u_rec, n_gas, "U")?;
+
+    let gas_rho = if pos < bytes.len() {
+        let rec = read_record(&mut pos, "RHO")?;
+        Some(read_floats(rec, n_gas, "RHO")?)
+    } else {
+        None
+    };
+    let (gas_ne, gas_nh) = if flag_cooling != 0 && pos < bytes.len() {
+        let ne_rec = read_record(&mut pos, "NE")?;
+        let ne = Some(read_floats(ne_rec, n_gas, "NE")?);
+        let nh = if pos < bytes.len() {
+            let nh_rec = read_record(&mut pos, "NH")?;
+            Some(read_floats(nh_rec, n_gas, "NH")?)
+        } else {
+            None
+        };
+        (ne, nh)
+    } else {
+        (None, None)
+    };
+    let gas_hsml = if pos < bytes.len() {
+        let rec = read_record(&mut pos, "HSML")?;
+        Some(read_floats(rec, n_gas, "HSML")?)
+    } else {
+        None
+    };
+    let gas_sfr = if flag_sfr != 0 && pos < bytes.len() {
+        let rec = read_record(&mut pos, "SFR")?;
+        Some(read_floats(rec, n_gas, "SFR")?)
+    } else {
+        None
+    };
+
+    let mut x = Vec::with_capacity(n_gas);
+    let mut y = Vec::with_capacity(n_gas);
+    let mut z = Vec::with_capacity(n_gas);
+    let mut vx = Vec::with_capacity(n_gas);
+    let mut vy = Vec::with_capacity(n_gas);
+    let mut vz = Vec::with_capacity(n_gas);
+    for i in 0..n_gas {
+        x.push(pos_vals[i * 3]);
+        y.push(pos_vals[i * 3 + 1]);
+        z.push(pos_vals[i * 3 + 2]);
+        vx.push(vel_vals[i * 3]);
+        vy.push(vel_vals[i * 3 + 1]);
+        vz.push(vel_vals[i * 3 + 2]);
+    }
+
+    let mut columns = BTreeMap::new();
+    let mut column_units = BTreeMap::new();
+    let mut column_dtypes = BTreeMap::new();
+    let comoving = (omega0.is_finite() && omega0 > 0.0)
+        || (omega_lambda.is_finite() && omega_lambda > 0.0)
+        || (hdr_redshift.is_finite() && hdr_redshift > 0.0);
+    let len_unit_hint = if comoving { "ckpc/h" } else { "kpc" };
+    let mass_unit_hint = if comoving { "1e10 Msun/h" } else { "1e10 Msun" };
+
+    for (cname, vec_data, unit_str) in [
+        ("PartType0/Coordinates[x]", x, len_unit_hint),
+        ("PartType0/Coordinates[y]", y, len_unit_hint),
+        ("PartType0/Coordinates[z]", z, len_unit_hint),
+        ("PartType0/Velocities[x]", vx, "km/s"),
+        ("PartType0/Velocities[y]", vy, "km/s"),
+        ("PartType0/Velocities[z]", vz, "km/s"),
+        ("PartType0/Masses", gas_masses, mass_unit_hint),
+        ("PartType0/InternalEnergy", gas_u, "(km/s)^2"),
+    ] {
+        columns.insert(cname.into(), vec_data);
+        column_units.insert(cname.into(), unit_str.into());
+        column_dtypes.insert(cname.into(), "float32".into());
+    }
+    if let Some(rho) = gas_rho {
+        columns.insert("PartType0/Density".into(), rho);
+        column_units.insert("PartType0/Density".into(), "code_density".into());
+        column_dtypes.insert("PartType0/Density".into(), "float32".into());
+    }
+    if let Some(ne) = gas_ne {
+        columns.insert("PartType0/ElectronAbundance".into(), ne);
+        column_units.insert("PartType0/ElectronAbundance".into(), "dimensionless".into());
+        column_dtypes.insert("PartType0/ElectronAbundance".into(), "float32".into());
+    }
+    if let Some(nh) = gas_nh {
+        columns.insert("PartType0/NeutralHydrogenAbundance".into(), nh);
+        column_units.insert("PartType0/NeutralHydrogenAbundance".into(), "dimensionless".into());
+        column_dtypes.insert("PartType0/NeutralHydrogenAbundance".into(), "float32".into());
+    }
+    if let Some(hsml) = gas_hsml {
+        columns.insert("PartType0/SmoothingLength".into(), hsml);
+        column_units.insert("PartType0/SmoothingLength".into(), len_unit_hint.into());
+        column_dtypes.insert("PartType0/SmoothingLength".into(), "float32".into());
+    }
+    if let Some(sfr) = gas_sfr {
+        columns.insert("PartType0/StarFormationRate".into(), sfr);
+        column_units.insert("PartType0/StarFormationRate".into(), "Msun/yr".into());
+        column_dtypes.insert("PartType0/StarFormationRate".into(), "float32".into());
+    }
+
+    let mut units = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+    units.comoving_a_scaling = comoving;
+    units.little_h_scaling = comoving;
+    if hubble_param.is_finite() && hubble_param > 0.0 {
+        units.hubble_h = hubble_param;
+    }
+    let redshift = if comoving {
+        if time.is_finite() && time > 0.0 && time <= 1.0001 {
+            units.scale_factor_a = time;
+        } else if hdr_redshift.is_finite() && hdr_redshift >= 0.0 {
+            units.scale_factor_a = 1.0 / (1.0 + hdr_redshift);
+        }
+        if hdr_redshift.is_finite() && hdr_redshift >= 0.0 {
+            hdr_redshift
+        } else {
+            (1.0 / units.scale_factor_a.max(1e-4) - 1.0).max(0.0)
+        }
+    } else {
+        units.scale_factor_a = 1.0;
+        if hdr_redshift.is_finite() && hdr_redshift >= 0.0 { hdr_redshift } else { 0.0 }
+    };
+    units.cosmology = if comoving && hubble_param.is_finite() && hubble_param > 0.0 && omega0.is_finite() && omega0 > 0.0 && omega_lambda.is_finite() {
+        crate::cosmology::FlatLcdmCosmology::from_header(hubble_param, omega0, omega_lambda)
+    } else {
+        None
+    };
+
+    let box_hint = if box_size.is_finite() && box_size > 0.0 {
+        Some(units.length_to_kpc(box_size))
+    } else {
+        None
+    };
+
+    Ok(ParsedRawDataset {
+        dataset_name: name.to_string(),
+        detection: FormatDetectionResult {
+            format: DatasetFormat::Gadget4Arepo,
+            format_id: DatasetFormat::Gadget4Arepo.id().into(),
+            display_name: DatasetFormat::Gadget4Arepo.display_name().into(),
+            confidence: 0.96,
+            evidence: vec![
+                format!("Gadget-2 Type-1 Fortran binary ({bo}): {n_gas} gas, {} DM, {} stars", npart[1], npart[4]),
+                format!("Header: comoving={comoving}, z={redshift:.3}, a={:.4}, h={:.4}", units.scale_factor_a, units.hubble_h),
+            ],
+            byte_order: Some(bo.into()),
+            delimiter: None,
+        },
+        columns,
+        column_units,
+        column_dtypes,
+        redshift,
+        box_size_kpc_hint: box_hint,
+        rvir_kpc_hint: box_hint.map(|b| b * 0.42),
+        periodic_hint: box_hint.is_some(),
+        num_dm_particles: npart[1] as usize,
+        num_star_particles: npart[4] as usize,
+        stars: None,
+        native_snapshot: None,
+        inferred_units: units,
+        units_locked: false,
+        notes: vec![format!(
+            "Decoded legacy Gadget-2 Type-1 Fortran binary ({bo}, {n_gas} PartType0 gas particles)."
+        )],
     })
 }
 
@@ -2880,9 +3316,11 @@ pub fn parse_delimited_table(
         redshift: 0.0,
         box_size_kpc_hint: None,
         rvir_kpc_hint: None,
+        periodic_hint: false,
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
+        native_snapshot: None,
         inferred_units: units,
         units_locked: false,
         notes: vec![format!(
@@ -3072,12 +3510,68 @@ fn split_inline_unit(hdr: &str) -> (String, Option<String>) {
     (hdr.to_string(), None)
 }
 
-fn split_row(line: &str, delim: char) -> Vec<&str> {
+/// Split a delimited record with RFC-4180 quote handling (`"..."` and `""` escapes).
+fn split_row(line: &str, delim: char) -> Vec<String> {
     if delim == ' ' {
-        line.split_whitespace().collect()
-    } else {
-        line.split(delim).collect()
+        let mut fields = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' && cur.is_empty() {
+                in_quotes = true;
+            } else if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    fields.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            fields.push(cur);
+        }
+        return fields;
     }
+
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' && cur.trim().is_empty() {
+            cur.clear();
+            in_quotes = true;
+        } else if ch == delim {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
 }
 
 fn detect_ecsv_delimiter(text: &str) -> char {
@@ -3549,6 +4043,7 @@ fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
 /// in [`convert_to_gas_snapshot`], eliminating repeated branch dispatch, divisions, and `sqrt`s.
 struct HoistedUnitFactors {
     length_scale: f64,
+    hsml_scale: f64,
     velocity_scale: f64,
     mass_scale: f64,
     density_scale: f64,
@@ -3592,6 +4087,12 @@ impl HoistedUnitFactors {
         let len_a = if u.comoving_a_scaling { a } else { 1.0 };
         let len_h = if u.little_h_scaling { 1.0 / h } else { 1.0 };
         let length_scale = len_base * len_a * len_h;
+        let kernel_gamma = if u.hsml_kernel_gamma.is_finite() && u.hsml_kernel_gamma > 0.0 {
+            u.hsml_kernel_gamma
+        } else {
+            1.0
+        };
+        let hsml_scale = length_scale * kernel_gamma;
 
         let vel_base = match u.velocity_unit {
             VelocityUnit::KmPerS => 1.0,
@@ -3674,6 +4175,7 @@ impl HoistedUnitFactors {
 
         Self {
             length_scale,
+            hsml_scale,
             velocity_scale,
             mass_scale,
             density_scale,
@@ -3829,6 +4331,29 @@ pub fn convert_to_gas_snapshot(
     dataset_name_override: Option<&str>,
 ) -> Result<(GasSnapshot, ImportDiagnostics), UniversalImportError> {
     let t0 = Instant::now();
+    // Fast-path: preserve native snapshots (`.hdf5`, `.h5`, `.athdf`, `.npz`, `.cgs-snap`,
+    // `snapdir_*`) directly when using the default native mapping so optional physics blocks
+    // (`element_abundances`, `stars`, `black_holes`, `ne_cm3`, `sfr_msun_yr`, `dust_msun`),
+    // galaxy frame (`xhat/yhat/lhat`), `periodic`, and `cosmology` survive intact.
+    if let Some(native) = &raw.native_snapshot {
+        if is_default_native_mapping(mapping) {
+            let mut snap = native.clone();
+            if let Some(name) = dataset_name_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                snap.meta.name = name.to_string();
+            }
+            let diagnostics = diagnostics_from_gas_snapshot(
+                &snap,
+                raw.detection.format,
+                Vec::new(),
+                t0.elapsed().as_secs_f64() * 1000.0,
+            )?;
+            return Ok((snap, diagnostics));
+        }
+    }
+
     let get_col = |opt: &Option<String>| -> Option<&[f64]> {
         opt.as_deref()
             .and_then(|name| raw.columns.get(name))
@@ -4007,7 +4532,7 @@ pub fn convert_to_gas_snapshot(
 
         let h_raw = col_hsml
             .and_then(|c| c.get(i).copied())
-            .map(|v| v * hoisted.length_scale)
+            .map(|v| v * hoisted.hsml_scale)
             .and_then(positive_finite_f32);
         hsml_kpc.push(h_raw.unwrap_or(0.0));
 
@@ -4109,7 +4634,20 @@ pub fn convert_to_gas_snapshot(
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(box_size_kpc * 0.40);
 
-    let center_shift = if bmin[0] >= 0.0 && bmin[1] >= 0.0 && bmin[2] >= 0.0 && bmax[0] > max_span * 0.6 {
+    let periodic_box = raw.periodic_hint && box_size_kpc.is_finite() && box_size_kpc > 0.0;
+    let wrap_periodic = |delta: f64| -> f64 {
+        if periodic_box {
+            delta - box_size_kpc * (delta / box_size_kpc).round()
+        } else {
+            delta
+        }
+    };
+
+    let center_shift = if bmin[0] >= 0.0
+        && bmin[1] >= 0.0
+        && bmin[2] >= 0.0
+        && bmax[0].max(bmax[1]).max(bmax[2]) > max_span * 0.6
+    {
         [
             sum_pos[0] / n as f64,
             sum_pos[1] / n as f64,
@@ -4119,14 +4657,21 @@ pub fn convert_to_gas_snapshot(
         [0.0, 0.0, 0.0]
     };
     if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
+        bmin = [f64::INFINITY; 3];
+        bmax = [f64::NEG_INFINITY; 3];
         for i in 0..n {
-            x_kpc[i] = finite_f32_or(x_kpc[i] as f64 - center_shift[0], 0.0);
-            y_kpc[i] = finite_f32_or(y_kpc[i] as f64 - center_shift[1], 0.0);
-            z_kpc[i] = finite_f32_or(z_kpc[i] as f64 - center_shift[2], 0.0);
-        }
-        for ax in 0..3 {
-            bmin[ax] -= center_shift[ax];
-            bmax[ax] -= center_shift[ax];
+            let nx = wrap_periodic(x_kpc[i] as f64 - center_shift[0]);
+            let ny = wrap_periodic(y_kpc[i] as f64 - center_shift[1]);
+            let nz = wrap_periodic(z_kpc[i] as f64 - center_shift[2]);
+            x_kpc[i] = finite_f32_or(nx, 0.0);
+            y_kpc[i] = finite_f32_or(ny, 0.0);
+            z_kpc[i] = finite_f32_or(nz, 0.0);
+            bmin[0] = bmin[0].min(x_kpc[i] as f64);
+            bmin[1] = bmin[1].min(y_kpc[i] as f64);
+            bmin[2] = bmin[2].min(z_kpc[i] as f64);
+            bmax[0] = bmax[0].max(x_kpc[i] as f64);
+            bmax[1] = bmax[1].max(y_kpc[i] as f64);
+            bmax[2] = bmax[2].max(z_kpc[i] as f64);
         }
     }
 
@@ -4203,9 +4748,9 @@ pub fn convert_to_gas_snapshot(
         }
         if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
             for i in 0..sp.len() {
-                sp.x_kpc[i] = finite_f32_or(sp.x_kpc[i] as f64 - center_shift[0], 0.0);
-                sp.y_kpc[i] = finite_f32_or(sp.y_kpc[i] as f64 - center_shift[1], 0.0);
-                sp.z_kpc[i] = finite_f32_or(sp.z_kpc[i] as f64 - center_shift[2], 0.0);
+                sp.x_kpc[i] = finite_f32_or(wrap_periodic(sp.x_kpc[i] as f64 - center_shift[0]), 0.0);
+                sp.y_kpc[i] = finite_f32_or(wrap_periodic(sp.y_kpc[i] as f64 - center_shift[1]), 0.0);
+                sp.z_kpc[i] = finite_f32_or(wrap_periodic(sp.z_kpc[i] as f64 - center_shift[2]), 0.0);
             }
         }
         sp
@@ -4213,7 +4758,7 @@ pub fn convert_to_gas_snapshot(
 
     let snapshot = GasSnapshot {
         meta: SnapshotMeta {
-            periodic: false,
+            periodic: periodic_box,
             name: dataset_name.clone(),
             format: raw.detection.format.sim_format(),
             num_cells: n,
@@ -4345,9 +4890,11 @@ pub fn parse_dataset_bytes(
                 redshift,
                 box_size_kpc_hint,
                 rvir_kpc_hint,
+                periodic_hint: false,
                 num_dm_particles: 0,
                 num_star_particles: 0,
                 stars: None,
+                native_snapshot: None,
                 inferred_units,
                 units_locked: false,
                 notes,
@@ -4377,6 +4924,9 @@ pub fn parse_dataset_bytes(
                     return parse_gadget_swift_json(text, label);
                 }
             }
+            if is_gadget2_fortran_binary(bytes).is_some() {
+                return parse_gadget2_binary(bytes, label);
+            }
             Err(UniversalImportError::InvalidFormat(
                 "Binary HDF5 files must be inspected via local file path (or provide exported JSON/ECSV schema payload)".into(),
             ))
@@ -4393,8 +4943,241 @@ pub fn parse_dataset_bytes(
     }
 }
 
+/// Default cell cap applied when importing native snapshots (`.hdf5`, `.h5`, `.athdf`,
+/// `.npz`, `.cgs-snap`, `snapdir_*`) through the universal importer without an explicit `max_cells`.
+pub const DEFAULT_NATIVE_IMPORT_MAX_CELLS: usize = 500_000;
+
+/// Hard upper bound for `max_cells` on universal-importer native snapshot loads.
+pub const MAX_NATIVE_IMPORT_CELLS: usize = 5_000_000;
+
+fn is_cgs1_bin_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"CGS1"
+}
+
+/// Returns `true` when `path` refers to a native snapshot format handled by the streaming
+/// multi-file/native loader (`.cgs-snap`, `.npz`, `.hdf5`, `.h5`, `.athdf`, CGS1 `.bin`,
+/// or a multi-file `snapdir_*` HDF5 shard directory).
+pub fn is_native_snapshot_path(path: &Path) -> bool {
+    if path.is_dir() {
+        return crate::io::resolve_snapshot_shards(path).is_ok();
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "cgs-snap" | "npz" | "hdf5" | "h5" | "athdf" => true,
+        "bin" => is_cgs1_bin_file(path),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `mapping` maps every populated field to its canonical native snapshot column.
+pub fn is_default_native_mapping(mapping: &SchemaMapping) -> bool {
+    let matches_opt = |field: &Option<String>, expected: &str| -> bool {
+        match field.as_deref() {
+            None => true,
+            Some(v) => v == expected,
+        }
+    };
+    mapping.x.as_deref() == Some("x_kpc")
+        && mapping.y.as_deref() == Some("y_kpc")
+        && mapping.z.as_deref() == Some("z_kpc")
+        && mapping.density.as_deref() == Some("nh_cm3")
+        && mapping.temperature.as_deref() == Some("temp_k")
+        && matches_opt(&mapping.vx, "vx_kms")
+        && matches_opt(&mapping.vy, "vy_kms")
+        && matches_opt(&mapping.vz, "vz_kms")
+        && matches_opt(&mapping.mass, "mass_msun")
+        && matches_opt(&mapping.metallicity, "metallicity_zsun")
+        && matches_opt(&mapping.hsml, "hsml_kpc")
+        && matches_opt(&mapping.x_hi, "x_hi")
+        && matches_opt(&mapping.electron_abundance, "ne_cm3")
+        && matches_opt(&mapping.star_formation_rate, "sfr_msun_yr")
+        && matches_opt(&mapping.bx, "bx_ug")
+        && matches_opt(&mapping.by, "by_ug")
+        && matches_opt(&mapping.bz, "bz_ug")
+}
+
+fn dataset_format_for_sim(sim: SimFormat) -> DatasetFormat {
+    match sim {
+        SimFormat::Eagle => DatasetFormat::SwiftHdf5,
+        SimFormat::Ramses => DatasetFormat::RamsesAmr,
+        SimFormat::Enzo => DatasetFormat::EnzoAmr,
+        _ => DatasetFormat::Gadget4Arepo,
+    }
+}
+
+/// Compute [`ImportDiagnostics`] directly from a [`GasSnapshot`] without allocating `f64` column maps.
+pub fn diagnostics_from_gas_snapshot(
+    snap: &GasSnapshot,
+    format: DatasetFormat,
+    warnings: Vec<String>,
+    elapsed_ms: f64,
+) -> Result<ImportDiagnostics, UniversalImportError> {
+    let n = snap.len();
+    if n == 0 {
+        return Err(UniversalImportError::EmptyDataset);
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut total_gas_mass_msun = 0.0_f64;
+    let mut log_nh_vals = Vec::with_capacity(n);
+    let mut log_t_vals = Vec::with_capacity(n);
+    let mut log_m_vals = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let px = snap.x_kpc[i] as f64;
+        let py = snap.y_kpc[i] as f64;
+        let pz = snap.z_kpc[i] as f64;
+        if px.is_finite() {
+            bmin[0] = bmin[0].min(px);
+            bmax[0] = bmax[0].max(px);
+        }
+        if py.is_finite() {
+            bmin[1] = bmin[1].min(py);
+            bmax[1] = bmax[1].max(py);
+        }
+        if pz.is_finite() {
+            bmin[2] = bmin[2].min(pz);
+            bmax[2] = bmax[2].max(pz);
+        }
+        let m = snap.mass_msun[i] as f64;
+        if m.is_finite() && m > 0.0 {
+            total_gas_mass_msun += m;
+        }
+        log_nh_vals.push((snap.nh_cm3[i] as f64).max(1e-12).log10());
+        log_t_vals.push((snap.temp_k[i] as f64).max(1.0).log10());
+        log_m_vals.push((snap.mass_msun[i] as f64).max(1e-6).log10());
+    }
+    for ax in 0..3 {
+        if !bmin[ax].is_finite() {
+            bmin[ax] = 0.0;
+        }
+        if !bmax[ax].is_finite() {
+            bmax[ax] = 0.0;
+        }
+    }
+
+    let log_nh_hist = build_histogram_1d_owned("log10 n_H", "cm^-3", log_nh_vals, 24);
+    let log_temp_hist = build_histogram_1d_owned("log10 T", "K", log_t_vals, 24);
+    let log_mass_hist = build_histogram_1d_owned("log10 M_cell", "Msun", log_m_vals, 20);
+    let median_temp_k = 10.0_f64.powf(log_temp_hist.p50);
+    let inferred_scale = infer_cosmic_scale(snap.meta.box_size_kpc, median_temp_k).to_string();
+
+    Ok(ImportDiagnostics {
+        dataset_name: snap.meta.name.clone(),
+        format_id: format.id().into(),
+        format_label: format.display_name().into(),
+        num_gas_cells: n,
+        num_dm_particles: 0,
+        num_star_particles: snap.stars.as_ref().map_or(0, StarParticles::len),
+        redshift: snap.meta.redshift,
+        box_size_kpc: snap.meta.box_size_kpc,
+        rvir_kpc: snap.meta.rvir_kpc,
+        inferred_scale,
+        bbox_min_kpc: bmin,
+        bbox_max_kpc: bmax,
+        total_gas_mass_msun,
+        has_velocities: !snap.vx_kms.is_empty(),
+        has_metallicity: !snap.metallicity_zsun.is_empty(),
+        has_bfield: snap.has_bfield(),
+        log_nh_hist,
+        log_temp_hist,
+        log_mass_hist,
+        warnings,
+        elapsed_ms,
+    })
+}
+
+fn load_native_snapshot_capped(
+    path: &Path,
+    max_cells: Option<usize>,
+) -> Result<(GasSnapshot, Vec<String>), UniversalImportError> {
+    let effective_cap = max_cells
+        .unwrap_or(DEFAULT_NATIVE_IMPORT_MAX_CELLS)
+        .clamp(1, MAX_NATIVE_IMPORT_CELLS);
+    let filter = crate::io::SubvolumeFilter {
+        center_kpc: None,
+        radius_kpc: None,
+        max_cells: Some(effective_cap),
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (snap, stats) = if path.is_file() && ext == "bin" && is_cgs1_bin_file(path) {
+        let raw = GasSnapshot::load_cgs1_file(path).map_err(|e| {
+            UniversalImportError::InvalidFormat(format!("Native CGS1 loader failed: {e}"))
+        })?;
+        raw.filter_subvolume(&filter)
+    } else {
+        GasSnapshot::load_multifile_subvolume(path, &filter).map_err(|e| {
+            UniversalImportError::InvalidFormat(format!("Native snapshot loader failed: {e}"))
+        })?
+    };
+    let mut warnings = stats.unit_warnings;
+    if stats.strided_by_budget || stats.raw_cells_scanned > snap.len() {
+        warnings.push(format!(
+            "Native snapshot capped to {} cells (max_cells = {}, scanned {} raw cells).",
+            snap.len(),
+            effective_cap,
+            stats.raw_cells_scanned
+        ));
+    }
+    Ok((snap, warnings))
+}
+
+/// Fast-path native snapshot loader for `/api/import/load`: loads `.hdf5`, `.h5`, `.athdf`,
+/// `.npz`, `.cgs-snap`, CGS1 `.bin`, or `snapdir_*` directly into a [`GasSnapshot`] with a
+/// bounded `max_cells` budget and zero `f64` `BTreeMap` duplication, preserving all optional
+/// physics blocks (`element_abundances`, `stars`, `black_holes`, `ne_cm3`, `sfr_msun_yr`,
+/// `dust_msun`), galaxy frame (`xhat/yhat/lhat`), `periodic`, and `cosmology`.
+pub fn load_native_snapshot_direct(
+    path: &Path,
+    max_cells: Option<usize>,
+    dataset_name_override: Option<&str>,
+) -> Result<(GasSnapshot, ImportDiagnostics), UniversalImportError> {
+    if !path.exists() {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Path does not exist: {}",
+            path.display()
+        )));
+    }
+    let t0 = Instant::now();
+    let (mut snap, warnings) = load_native_snapshot_capped(path, max_cells)?;
+    if let Some(name) = dataset_name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        snap.meta.name = name.to_string();
+    } else if snap.meta.name.is_empty() {
+        snap.meta.name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Native Snapshot")
+            .to_string();
+    }
+    let format = dataset_format_for_sim(snap.meta.format);
+    let diagnostics = diagnostics_from_gas_snapshot(
+        &snap,
+        format,
+        warnings,
+        t0.elapsed().as_secs_f64() * 1000.0,
+    )?;
+    Ok((snap, diagnostics))
+}
+
 /// Parse a dataset from a local filesystem path (supports Tipsy, RAMSES `info_*.txt` + sibling hydro table,
-/// Enzo, ECSV, CSV/TSV/IPAC, structured Gadget/SWIFT JSON, and native `.cgs-snap` / `.npz` / `.hdf5`).
+/// Enzo, ECSV, CSV/TSV/IPAC, structured Gadget/SWIFT JSON, Gadget-2 `.snap` binary, and native
+/// `.cgs-snap` / `.npz` / `.hdf5` / `.h5` / `.athdf` / `snapdir_*`).
 pub fn parse_dataset_path(path: &Path) -> Result<ParsedRawDataset, UniversalImportError> {
     parse_dataset_path_with_sibling_check(path, &default_sibling_check)
 }
@@ -4423,6 +5206,16 @@ pub fn parse_dataset_path_with_sibling_check(
     path: &Path,
     sibling_check: &dyn Fn(&Path) -> Result<PathBuf, UniversalImportError>,
 ) -> Result<ParsedRawDataset, UniversalImportError> {
+    parse_dataset_path_with_options(path, None, sibling_check)
+}
+
+/// [`parse_dataset_path_with_sibling_check`] with an optional `max_cells` budget for native
+/// snapshot formats (defaults to [`DEFAULT_NATIVE_IMPORT_MAX_CELLS`] when `None`).
+pub fn parse_dataset_path_with_options(
+    path: &Path,
+    max_cells: Option<usize>,
+    sibling_check: &dyn Fn(&Path) -> Result<PathBuf, UniversalImportError>,
+) -> Result<ParsedRawDataset, UniversalImportError> {
     if !path.exists() {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Path does not exist: {}",
@@ -4430,18 +5223,15 @@ pub fn parse_dataset_path_with_sibling_check(
         )));
     }
     let filename = path.file_name().and_then(|s| s.to_str());
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
 
-    // Native CGS1 / NPZ / HDF5 direct path handling
-    if matches!(ext.as_str(), "cgs-snap" | "npz" | "hdf5" | "h5") {
-        let snap = GasSnapshot::load_from_path(path).map_err(|e| {
-            UniversalImportError::InvalidFormat(format!("Native snapshot loader failed: {e}"))
-        })?;
-        return Ok(parsed_raw_from_snapshot(snap, filename.unwrap_or("Native Snapshot")));
+    // Native CGS1 / NPZ / HDF5 / Athena++ (.athdf) / snapdir_* direct path handling
+    if is_native_snapshot_path(path) {
+        let (snap, warnings) = load_native_snapshot_capped(path, max_cells)?;
+        return Ok(parsed_raw_from_snapshot(
+            snap,
+            filename.unwrap_or("Native Snapshot"),
+            warnings,
+        ));
     }
 
     let bytes = fs::read(path)?;
@@ -4470,7 +5260,11 @@ pub fn parse_dataset_path_with_sibling_check(
 /// Sibling hydro tables searched next to a RAMSES `info_XXXXX.txt`, in order.
 const RAMSES_SIBLING_TABLES: [&str; 4] = ["hydro_cells.csv", "hydro_cells.txt", "hydro.csv", "hydro.txt"];
 
-fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset {
+fn parsed_raw_from_snapshot(
+    snap: GasSnapshot,
+    label: &str,
+    extra_notes: Vec<String>,
+) -> ParsedRawDataset {
     let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let to_f64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| x as f64).collect() };
     columns.insert("x_kpc".into(), to_f64(&snap.x_kpc));
@@ -4485,18 +5279,19 @@ fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset 
     columns.insert("metallicity_zsun".into(), to_f64(&snap.metallicity_zsun));
     columns.insert("hsml_kpc".into(), to_f64(&snap.hsml_kpc));
     columns.insert("x_hi".into(), to_f64(&snap.x_hi));
+    if snap.ne_cm3.len() == snap.len() {
+        columns.insert("ne_cm3".into(), to_f64(&snap.ne_cm3));
+    }
+    if snap.sfr_msun_yr.len() == snap.len() {
+        columns.insert("sfr_msun_yr".into(), to_f64(&snap.sfr_msun_yr));
+    }
     if snap.has_bfield() {
         columns.insert("bx_ug".into(), to_f64(&snap.bx_ug));
         columns.insert("by_ug".into(), to_f64(&snap.by_ug));
         columns.insert("bz_ug".into(), to_f64(&snap.bz_ug));
     }
 
-    let format = match snap.meta.format {
-        SimFormat::Eagle => DatasetFormat::SwiftHdf5,
-        SimFormat::Ramses => DatasetFormat::RamsesAmr,
-        SimFormat::Enzo => DatasetFormat::EnzoAmr,
-        _ => DatasetFormat::Gadget4Arepo,
-    };
+    let format = dataset_format_for_sim(snap.meta.format);
 
     let column_dtypes = columns
         .keys()
@@ -4513,13 +5308,31 @@ fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset 
     column_units.insert("temp_k".into(), "K".into());
     column_units.insert("mass_msun".into(), "Msun".into());
     column_units.insert("metallicity_zsun".into(), "Z_sun".into());
+    if columns.contains_key("ne_cm3") {
+        column_units.insert("ne_cm3".into(), "cm^-3".into());
+    }
+    if columns.contains_key("sfr_msun_yr") {
+        column_units.insert("sfr_msun_yr".into(), "Msun/yr".into());
+    }
+
+    let dataset_name = if snap.meta.name.is_empty() {
+        label.to_string()
+    } else {
+        snap.meta.name.clone()
+    };
+    let redshift = snap.meta.redshift;
+    let box_size_kpc_hint = Some(snap.meta.box_size_kpc);
+    let rvir_kpc_hint = Some(snap.meta.rvir_kpc);
+    let periodic_hint = snap.meta.periodic;
+    let num_star_particles = snap.stars.as_ref().map_or(0, StarParticles::len);
+    let stars = snap.stars.clone();
+    let mut inferred_units = UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms);
+    inferred_units.cosmology = snap.meta.cosmology;
+    let mut notes = vec!["Loaded via native pure-Rust snapshot reader.".into()];
+    notes.extend(extra_notes);
 
     ParsedRawDataset {
-        dataset_name: if snap.meta.name.is_empty() {
-            label.to_string()
-        } else {
-            snap.meta.name.clone()
-        },
+        dataset_name,
         detection: FormatDetectionResult {
             format,
             format_id: format.id().into(),
@@ -4532,15 +5345,17 @@ fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset 
         columns,
         column_units,
         column_dtypes,
-        redshift: snap.meta.redshift,
-        box_size_kpc_hint: Some(snap.meta.box_size_kpc),
-        rvir_kpc_hint: Some(snap.meta.rvir_kpc),
+        redshift,
+        box_size_kpc_hint,
+        rvir_kpc_hint,
+        periodic_hint,
         num_dm_particles: 0,
-        num_star_particles: snap.stars.as_ref().map_or(0, StarParticles::len),
-        stars: snap.stars,
-        inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
+        num_star_particles,
+        stars,
+        native_snapshot: Some(snap),
+        inferred_units,
         units_locked: true,
-        notes: vec!["Loaded via native pure-Rust snapshot reader.".into()],
+        notes,
     }
 }
 
@@ -6146,9 +6961,11 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             redshift: 0.0,
             box_size_kpc_hint: Some(100.0),
             rvir_kpc_hint: Some(40.0),
+            periodic_hint: false,
             num_dm_particles: 0,
             num_star_particles: 0,
             stars: None,
+            native_snapshot: None,
             inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
             units_locked: false,
             notes: vec![],
@@ -6535,5 +7352,444 @@ x,y,z,n_H,T_K,Z
             1e-5,
             "Z mass_fraction->Z_sun",
         );
+    }
+
+    #[test]
+    fn test_native_cgs_snap_roundtrip_preserves_elements_stars_bhs_frame_and_cosmology() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        let n = snap.len();
+        snap.meta.periodic = true;
+        snap.meta.cosmology = crate::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.meta.xhat = [0.0, 1.0, 0.0];
+        snap.meta.yhat = [0.0, 0.0, 1.0];
+        snap.meta.lhat = [1.0, 0.0, 0.0];
+        snap.ne_cm3 = vec![0.0123; n];
+        snap.sfr_msun_yr = vec![0.456; n];
+        snap.dust_msun = vec![78.9; n];
+        snap.black_holes = Some(crate::snapshot::BlackHoleParticles {
+            x_kpc: vec![1.5],
+            y_kpc: vec![-2.5],
+            z_kpc: vec![0.5],
+            vx_kms: vec![10.0],
+            vy_kms: vec![-5.0],
+            vz_kms: vec![2.0],
+            mass_msun: vec![4.2e6],
+            mdot_msun_yr: vec![0.02],
+            cum_egy_therm: vec![1.0],
+            cum_egy_kin: vec![0.5],
+            eddington_ratio: vec![0.05],
+        });
+        snap.element_abundances = Some(crate::snapshot::ElementAbundances {
+            c_frac: vec![2.1e-3; n],
+            n_frac: vec![6.5e-4; n],
+            o_frac: vec![5.4e-3; n],
+            ne_frac: vec![1.2e-3; n],
+            mg_frac: vec![6.8e-4; n],
+            si_frac: vec![6.4e-4; n],
+            fe_frac: vec![1.1e-3; n],
+            h_frac: vec![0.74; n],
+        });
+
+        let dir = std::env::temp_dir().join(format!("cgs-r9-native-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("full_physics.cgs-snap");
+        std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        // 0. Direct parsed_raw_from_snapshot -> convert_to_gas_snapshot (mirrors HDF5 bridge
+        //    output which carries periodic, cosmology, and galaxy frame vectors xhat/yhat/lhat)
+        let raw_mem = parsed_raw_from_snapshot(snap.clone(), "hdf5_full", Vec::new());
+        let rep_mem = inspect_parsed_dataset(&raw_mem, None, None).unwrap();
+        let (out_mem, _) = convert_to_gas_snapshot(
+            &raw_mem,
+            &rep_mem.suggested_mapping,
+            &rep_mem.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_mem.len(), n);
+        assert!(out_mem.meta.periodic, "periodic must survive native round-trip");
+        assert_eq!(out_mem.meta.cosmology, snap.meta.cosmology);
+        assert_eq!(out_mem.meta.xhat, [0.0, 1.0, 0.0]);
+        assert_eq!(out_mem.meta.yhat, [0.0, 0.0, 1.0]);
+        assert_eq!(out_mem.meta.lhat, [1.0, 0.0, 0.0]);
+        assert_eq!(out_mem.ne_cm3.len(), n);
+        assert_eq!(out_mem.sfr_msun_yr.len(), n);
+        assert_eq!(out_mem.dust_msun.len(), n);
+        assert!(out_mem.stars.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(out_mem.black_holes.as_ref().map(|b| b.len()), Some(1));
+        assert!(out_mem.element_abundances.as_ref().is_some_and(|e| e.len() == n));
+
+        // 1. parse_dataset_path + convert_to_gas_snapshot on .cgs-snap preserves all CGS1 v3 blocks
+        let raw = parse_dataset_path(&path).unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (out, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert_eq!(out.len(), n);
+        assert_eq!(out.ne_cm3.len(), n);
+        assert_eq!(out.sfr_msun_yr.len(), n);
+        assert_eq!(out.dust_msun.len(), n);
+        assert!(out.stars.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(out.black_holes.as_ref().map(|b| b.len()), Some(1));
+        assert!(out.element_abundances.as_ref().is_some_and(|e| e.len() == n));
+        assert_rel_close(out.element_abundances.as_ref().unwrap().o_frac[0] as f64, 5.4e-3, 1e-5, "O mass fraction");
+
+        // 2. load_native_snapshot_direct enforces max_cells cap while preserving blocks
+        let (capped, diag) = load_native_snapshot_direct(&path, Some(32), Some("capped-halo")).unwrap();
+        assert!(capped.len() <= 32 && !capped.is_empty(), "expected <= 32 cells, got {}", capped.len());
+        assert_eq!(capped.meta.name, "capped-halo");
+        assert_eq!(capped.ne_cm3.len(), capped.len());
+        assert_eq!(capped.sfr_msun_yr.len(), capped.len());
+        assert_eq!(capped.dust_msun.len(), capped.len());
+        assert_eq!(capped.black_holes.as_ref().map(|b| b.len()), Some(1));
+        assert!(capped.element_abundances.as_ref().is_some_and(|e| e.len() == capped.len()));
+        assert!(diag.warnings.iter().any(|w| w.contains("capped")), "expected cap warning: {:?}", diag.warnings);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_swift_smoothing_lengths_apply_kernel_gamma() {
+        let make_payload = |hydro_scheme: serde_json::Value| {
+            serde_json::json!({
+                "Header": {
+                    "Redshift": 0.0,
+                    "Scale-factor": 1.0,
+                    "BoxSize": 25.0,
+                    "Cosmological run": 0
+                },
+                "Units": {
+                    "Unit length in cgs (U_L)": MPC_CM,
+                    "Unit mass in cgs (U_M)": 1.0e10 * MSUN_G,
+                    "Unit velocity in cgs (U_V)": 1.0e5
+                },
+                "Cosmology": {
+                    "h": 0.6777,
+                    "Omega_m": 0.307,
+                    "Omega_lambda": 0.693,
+                    "Redshift": 0.0,
+                    "Scale-factor": 1.0
+                },
+                "HydroScheme": hydro_scheme,
+                "PartType0": {
+                    "Coordinates": [[0.01, -0.02, 0.03]],
+                    "Velocities": [[10.0, -5.0, 2.0]],
+                    "Densities": [1.0e-5],
+                    "Temperatures": [1.0e5],
+                    "Masses": [1.0e-4],
+                    "SmoothingLengths": [0.002],
+                    "SmoothedMetalMassFractions": [0.0127]
+                }
+            })
+            .to_string()
+        };
+
+        // 1. Explicit HydroScheme["Kernel gamma"] (e.g. Wendland C4)
+        let explicit_gamma = (39.0_f64 / 8.0).sqrt();
+        let raw_exp = parse_dataset_bytes(
+            make_payload(serde_json::json!({ "Kernel gamma": explicit_gamma })).as_bytes(),
+            Some("c4.swift.json"),
+        )
+        .unwrap();
+        let rep_exp = inspect_parsed_dataset(&raw_exp, None, None).unwrap();
+        let (snap_exp, _) = convert_to_gas_snapshot(
+            &raw_exp,
+            &rep_exp.suggested_mapping,
+            &rep_exp.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(
+            snap_exp.hsml_kpc[0] as f64,
+            0.002 * 1000.0 * explicit_gamma,
+            1e-5,
+            "SWIFT explicit Kernel gamma hsml_kpc",
+        );
+
+        // 2. Named HydroScheme["Kernel function"] ("Wendland C2" -> sqrt(15/4))
+        let c2_gamma = (15.0_f64 / 4.0).sqrt();
+        let raw_c2 = parse_dataset_bytes(
+            make_payload(serde_json::json!({ "Kernel function": "Wendland C2" })).as_bytes(),
+            Some("c2.swift.json"),
+        )
+        .unwrap();
+        let rep_c2 = inspect_parsed_dataset(&raw_c2, None, None).unwrap();
+        let (snap_c2, _) = convert_to_gas_snapshot(
+            &raw_c2,
+            &rep_c2.suggested_mapping,
+            &rep_c2.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(
+            snap_c2.hsml_kpc[0] as f64,
+            0.002 * 1000.0 * c2_gamma,
+            1e-5,
+            "SWIFT Wendland C2 hsml_kpc",
+        );
+
+        // 3. Missing HydroScheme defaults to Cubic spline (M4) gamma = sqrt(10/3) ≈ 1.825742 with warning
+        let raw_def = parse_dataset_bytes(
+            make_payload(serde_json::json!({})).as_bytes(),
+            Some("default.swift.json"),
+        )
+        .unwrap();
+        assert!(
+            raw_def.notes.iter().any(|n| n.contains("Kernel gamma")),
+            "expected fallback Kernel gamma note, got {:?}",
+            raw_def.notes
+        );
+        let rep_def = inspect_parsed_dataset(&raw_def, None, None).unwrap();
+        let (snap_def, _) = convert_to_gas_snapshot(
+            &raw_def,
+            &rep_def.suggested_mapping,
+            &rep_def.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(
+            snap_def.hsml_kpc[0] as f64,
+            0.002 * 1000.0 * SWIFT_DEFAULT_KERNEL_GAMMA,
+            1e-5,
+            "SWIFT default M4 hsml_kpc",
+        );
+    }
+
+    #[test]
+    fn test_gadget2_fortran_binary_snap_le_and_be_roundtrip() {
+        let build_gadget2 = |is_be: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            let push_u32 = |v: &mut Vec<u8>, x: u32| {
+                v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+            };
+            let push_i32 = |v: &mut Vec<u8>, x: i32| {
+                v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+            };
+            let push_f32 = |v: &mut Vec<u8>, x: f32| {
+                v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+            };
+            let push_f64 = |v: &mut Vec<u8>, x: f64| {
+                v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+            };
+            let push_record = |dst: &mut Vec<u8>, payload: &[u8]| {
+                push_u32(dst, payload.len() as u32);
+                dst.extend_from_slice(payload);
+                push_u32(dst, payload.len() as u32);
+            };
+
+            // 256-byte Gadget-2 header: 2 gas, 1 DM, 1 star
+            let mut hdr = Vec::with_capacity(256);
+            for c in [2u32, 1, 0, 0, 1, 0] {
+                push_u32(&mut hdr, c);
+            }
+            for m in [0.0f64, 1e-4, 0.0, 0.0, 1e-5, 0.0] {
+                push_f64(&mut hdr, m);
+            }
+            push_f64(&mut hdr, 0.5); // time = a = 0.5 (z = 1.0)
+            push_f64(&mut hdr, 1.0); // redshift
+            push_i32(&mut hdr, 1); // flag_sfr
+            push_i32(&mut hdr, 0); // flag_feedback
+            for c in [2u32, 1, 0, 0, 1, 0] {
+                push_u32(&mut hdr, c);
+            }
+            push_i32(&mut hdr, 1); // flag_cooling
+            push_i32(&mut hdr, 1); // num_files
+            push_f64(&mut hdr, 1000.0); // box_size [ckpc/h]
+            push_f64(&mut hdr, 0.3089); // omega0
+            push_f64(&mut hdr, 0.6911); // omega_lambda
+            push_f64(&mut hdr, 0.6774); // hubble_param
+            hdr.resize(256, 0);
+            push_record(&mut out, &hdr);
+
+            // POS (4 particles * 3 f32)
+            let mut pos_blk = Vec::new();
+            for v in [100.0f32, 200.0, 300.0, 120.0, 210.0, 310.0, 500.0, 500.0, 500.0, 110.0, 205.0, 305.0] {
+                push_f32(&mut pos_blk, v);
+            }
+            push_record(&mut out, &pos_blk);
+
+            // VEL (4 particles * 3 f32)
+            let mut vel_blk = Vec::new();
+            for v in [40.0f32, -20.0, 10.0, -30.0, 15.0, -5.0, 0.0, 0.0, 0.0, 5.0, 5.0, 5.0] {
+                push_f32(&mut vel_blk, v);
+            }
+            push_record(&mut out, &vel_blk);
+
+            // ID (4 * u32)
+            let mut id_blk = Vec::new();
+            for id in [1u32, 2, 3, 4] {
+                push_u32(&mut id_blk, id);
+            }
+            push_record(&mut out, &id_blk);
+
+            // MASS (2 variable-mass gas particles)
+            let mut mass_blk = Vec::new();
+            for m in [1.0e-5f32, 2.0e-5] {
+                push_f32(&mut mass_blk, m);
+            }
+            push_record(&mut out, &mass_blk);
+
+            // U, RHO, NE, NH, HSML, SFR (each 2 gas f32)
+            for vals in [
+                [400.0f32, 800.0],   // U
+                [1.0e-4f32, 2.0e-4], // RHO
+                [1.15f32, 1.15],     // NE
+                [0.01f32, 0.02],     // NH
+                [10.0f32, 12.0],     // HSML
+                [0.25f32, 0.0],      // SFR
+            ] {
+                let mut blk = Vec::new();
+                for v in vals {
+                    push_f32(&mut blk, v);
+                }
+                push_record(&mut out, &blk);
+            }
+            out
+        };
+
+        for (is_be, expected_bo) in [(false, "little_endian"), (true, "big_endian")] {
+            let bytes = build_gadget2(is_be);
+            let det = detect_dataset_format(Some("snapshot_050.snap"), &bytes);
+            assert_eq!(det.format, DatasetFormat::Gadget4Arepo);
+            assert_eq!(det.byte_order.as_deref(), Some(expected_bo));
+
+            let raw = parse_dataset_bytes(&bytes, Some("snapshot_050.snap")).unwrap();
+            assert_eq!(raw.num_dm_particles, 1);
+            assert_eq!(raw.num_star_particles, 1);
+            assert!(raw.periodic_hint);
+            assert!(raw.columns.contains_key("PartType0/Density"));
+            assert!(raw.columns.contains_key("PartType0/InternalEnergy"));
+            assert!(raw.columns.contains_key("PartType0/SmoothingLength"));
+
+            let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+            let (snap, _) =
+                convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                    .unwrap();
+            assert_eq!(snap.len(), 2);
+            assert!(snap.meta.periodic);
+            assert!(snap.meta.cosmology.is_some());
+            assert_eq!(snap.ne_cm3.len(), 2);
+            assert_eq!(snap.sfr_msun_yr.len(), 2);
+            assert_rel_close(snap.sfr_msun_yr[0] as f64, 0.25, 1e-5, "Gadget-2 SFR");
+            assert!(snap.temp_k[0] > 1000.0 && snap.temp_k[1] > snap.temp_k[0]);
+        }
+    }
+
+    #[test]
+    fn test_corner_box_y_z_axis_and_periodic_wrapping() {
+        let mut columns = BTreeMap::new();
+        // Thin disk in X ([1, 2]) but near the [0, 100) periodic boundary along Y and Z!
+        columns.insert("x".into(), vec![1.0, 1.5, 2.0]);
+        columns.insert("y".into(), vec![92.0, 96.0, 98.0]);
+        columns.insert("z".into(), vec![88.0, 91.0, 94.0]);
+        columns.insert("nh".into(), vec![1e-2, 2e-2, 1e-2]);
+        columns.insert("temp".into(), vec![1e4, 2e4, 3e4]);
+
+        let raw = ParsedRawDataset {
+            dataset_name: "yz_disk".into(),
+            detection: FormatDetectionResult {
+                format: DatasetFormat::Gadget4Arepo,
+                format_id: DatasetFormat::Gadget4Arepo.id().into(),
+                display_name: DatasetFormat::Gadget4Arepo.display_name().into(),
+                confidence: 1.0,
+                evidence: vec![],
+                byte_order: None,
+                delimiter: None,
+            },
+            columns,
+            column_units: BTreeMap::new(),
+            column_dtypes: BTreeMap::new(),
+            redshift: 0.0,
+            box_size_kpc_hint: Some(100.0),
+            rvir_kpc_hint: Some(40.0),
+            periodic_hint: true,
+            num_dm_particles: 0,
+            num_star_particles: 0,
+            stars: None,
+            native_snapshot: None,
+            inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
+            units_locked: false,
+            notes: vec![],
+        };
+        let mapping = SchemaMapping {
+            x: Some("x".into()),
+            y: Some("y".into()),
+            z: Some("z".into()),
+            density: Some("nh".into()),
+            temperature: Some("temp".into()),
+            ..Default::default()
+        };
+        let (snap, _) = convert_to_gas_snapshot(&raw, &mapping, &raw.inferred_units, None).unwrap();
+        assert!(snap.meta.periodic, "periodic box must preserve meta.periodic");
+        // Centroid-centered even though X is tiny ([1, 2])
+        assert!(
+            snap.y_kpc.iter().all(|&y| y.abs() < 10.0),
+            "expected Y to be centered around 0, got {:?}",
+            snap.y_kpc
+        );
+        assert!(
+            snap.z_kpc.iter().all(|&z| z.abs() < 10.0),
+            "expected Z to be centered around 0, got {:?}",
+            snap.z_kpc
+        );
+    }
+
+    #[test]
+    fn test_ecsv_meta_block_reordered_header_truncated_rows_and_csv_quotes() {
+        let ecsv = "\
+# %ECSV 1.0
+# ---
+# datatype:
+# - name: x
+#   unit: kpc
+#   datatype: float64
+# - name: y
+#   unit: kpc
+#   datatype: float64
+# - name: z
+#   unit: kpc
+#   datatype: float64
+# - name: n_H
+#   unit: cm**-3
+#   datatype: float64
+# - name: T_K
+#   unit: K
+#   datatype: float64
+# meta:
+#   unit: bogus_meta_unit
+#   datatype: bogus_meta_dtype
+#   redshift: 0.42
+z,y,x,T_K,n_H
+30.0,20.0,10.0,15000.0,0.02
+1.0,2.0
+";
+        let raw = parse_astropy_ecsv(ecsv, "reordered.ecsv").unwrap();
+        // meta: block must NOT overwrite T_K's unit or datatype
+        assert_eq!(raw.column_units.get("T_K").map(String::as_str), Some("K"));
+        assert_eq!(raw.column_dtypes.get("T_K").map(String::as_str), Some("float64"));
+        // CSV header order (z,y,x,T_K,n_H) must bind each column's values to the right name
+        assert_eq!(raw.columns["x"], vec![10.0]);
+        assert_eq!(raw.columns["y"], vec![20.0]);
+        assert_eq!(raw.columns["z"], vec![30.0]);
+        assert_eq!(raw.columns["T_K"], vec![15000.0]);
+        assert_eq!(raw.columns["n_H"], vec![0.02]);
+        // Truncated row must emit a warning note instead of silently disappearing
+        assert!(
+            raw.notes.iter().any(|n| n.contains("truncated")),
+            "expected truncated row warning, got {:?}",
+            raw.notes
+        );
+
+        // RFC-4180 quoted CSV field containing commas must not shift columns
+        let quoted_csv = "\
+label,x,y,z,n_H,T_K
+\"halo, central \"\"A\"\"\",-5.0,12.0,7.0,0.03,25000
+";
+        let raw_csv = parse_delimited_table(quoted_csv, "quoted.csv").unwrap();
+        assert_eq!(raw_csv.columns["x"], vec![-5.0]);
+        assert_eq!(raw_csv.columns["y"], vec![12.0]);
+        assert_eq!(raw_csv.columns["z"], vec![7.0]);
+        assert_eq!(raw_csv.columns["n_H"], vec![0.03]);
+        assert_eq!(raw_csv.columns["T_K"], vec![25000.0]);
     }
 }
