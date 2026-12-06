@@ -475,6 +475,19 @@ pub async fn regions_pv_slice_handler(
     };
 
     if is_snapshot_mode {
+        // The caller asked for no demo: a demo_scale request or an empty server would cut the built-in demo halo.
+        if req.use_demo_if_unloaded == Some(false) {
+            let has_loaded = state.loaded.read().ok().is_some_and(|g| g.is_some());
+            if req.demo_scale.is_some() || !has_loaded {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "No snapshot loaded: PV needs a loaded snapshot or IFU cube"
+                    })),
+                )
+                    .into_response();
+            }
+        }
         let loaded = crate::maps_api::pick_snapshot(
             &state,
             req.demo_scale.as_deref(),
@@ -1212,6 +1225,37 @@ mod tests {
         assert!(json["pv"]["vmax"].as_f64().unwrap() > 0.0, "center 256x256 slit on 3D snapshot must return non-zero PV signal");
         let len_kpc = json["pv"]["slit_length_kpc"].as_f64().unwrap();
         assert!((len_kpc - 200.0).abs() < 1e-3, "expected 200 kpc slit length, got {len_kpc}");
+    }
+
+    #[tokio::test]
+    async fn test_api_pv_slice_snapshot_without_demo_is_refused() {
+        // c4 edge-2d-spectra finding 1: a hosted map must never get a PV cut of the demo halo.
+        for demo_scale in [Some("cgm"), None] {
+            let app = test_router();
+            let mut body = serde_json::json!({
+                "slit": { "x0": 64.0, "y0": 128.0, "x1": 192.0, "y1": 128.0, "width_px": 4.0 },
+                "source_mode": "snapshot",
+                "view": "xz",
+                "map_width": 256,
+                "map_height": 256,
+                "use_demo_if_unloaded": false
+            });
+            if let Some(d) = demo_scale {
+                body["demo_scale"] = serde_json::json!(d);
+            }
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "demo_scale = {demo_scale:?}");
+        }
     }
 
     #[tokio::test]

@@ -128,6 +128,8 @@ interface ImportInspectionReport {
   discovered_columns: DiscoveredColumn[];
   suggested_mapping: SchemaMapping;
   suggested_units: UnitConversionSpec;
+  /** Native snapshots are already physical; the server ignores unit overrides for them. */
+  units_locked?: boolean;
   diagnostics: ImportDiagnostics;
   preview_rows: Record<string, number>[];
   notes: string[];
@@ -199,8 +201,8 @@ const MAPPING_FIELDS: readonly MappingFieldSpec[] = [
   { key: 'x', label: 'Position X', required: true, hint: 'x_kpc' },
   { key: 'y', label: 'Position Y', required: true, hint: 'y_kpc' },
   { key: 'z', label: 'Position Z', required: true, hint: 'z_kpc' },
-  { key: 'density', label: 'Density (ρ / nₕ)', required: false, hint: 'cm⁻³' },
-  { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: false, hint: 'K' },
+  { key: 'density', label: 'Density (ρ / nₕ)', required: true, hint: 'cm⁻³' },
+  { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: true, hint: 'K' },
   { key: 'mass', label: 'Cell / Particle Mass', required: false, hint: 'Msun' },
   { key: 'metallicity', label: 'Metallicity (Z)', required: false, hint: 'Z☉' },
   { key: 'hsml', label: 'Smoothing / Cell Size', required: false, hint: 'kpc' },
@@ -287,6 +289,20 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
   },
 ];
 
+/** Mirrors `MAX_UPLOAD_BYTES` in `crates/cgs-server/src/universal_import_api.rs`. */
+export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const UPLOAD_TOO_LARGE_MSG = `File is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB. Enter its path instead.`;
+/** Native snapshots are read on the server from a local path, never uploaded. */
+const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.npz', '.cgs-snap'];
+const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.arrow', '.ipc', '.cgsarrow'];
+const TEXT_UPLOAD_EXTS = ['.txt', '.enzo', '.ecsv', '.csv', '.tsv', '.tab', '.ipac', '.tbl', '.dat', '.json'];
+
+async function responseError(resp: Response): Promise<string> {
+  if (resp.status === 413) return UPLOAD_TOO_LARGE_MSG;
+  const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+  return errBody?.error || `HTTP ${resp.status}`;
+}
+
 function formatMassMsun(msun: number): string {
   if (!Number.isFinite(msun) || msun <= 0) return '0 Msun';
   const exp = Math.floor(Math.log10(msun));
@@ -363,6 +379,7 @@ export class UniversalImporterModal {
   private warningsEl!: HTMLElement;
   private loadBtnEl!: HTMLButtonElement;
   private resetBtnEl!: HTMLButtonElement;
+  private unitsNoteEl!: HTMLElement;
 
   constructor(private callbacks: UniversalImporterModalCallbacks = {}) {
     this.el = document.createElement('div');
@@ -442,7 +459,7 @@ export class UniversalImporterModal {
 
           <div class="uimp-input-row">
             <div class="uimp-drop-zone" data-slot="drop-zone" tabindex="0" role="button" aria-label="Drop or select simulation file">
-              <input type="file" class="uimp-file-input" data-slot="file-input" accept=".tipsy,.std,.txt,.enzo,.ecsv,.csv,.tsv,.ipac,.tbl,.json,.bin,.cgs-snap,.npz,.hdf5,.h5" hidden />
+              <input type="file" class="uimp-file-input" data-slot="file-input" accept="${[...BINARY_UPLOAD_EXTS, ...TEXT_UPLOAD_EXTS].join(',')}" hidden />
               <span class="uimp-drop-icon">${iconSvg('file', 14)}</span>
               <span class="uimp-drop-text">Drop file or click to browse (.tipsy, info_*.txt, .enzo, .ecsv, .csv, .tsv, .json)</span>
             </div>
@@ -461,6 +478,7 @@ export class UniversalImporterModal {
             </div>
 
             <div class="uimp-units-grid">
+              <p class="uimp-units-note" data-slot="units-note" hidden>Native snapshot: already in physical units.</p>
               <label class="uimp-field uimp-field-wide">
                 <span>Unit System Preset</span>
                 <select class="uimp-select" data-slot="unit-preset">
@@ -596,6 +614,7 @@ export class UniversalImporterModal {
     this.warningsEl = this.el.querySelector('[data-slot="warnings-box"]')!;
     this.loadBtnEl = this.el.querySelector('[data-action="load-studio"]')!;
     this.resetBtnEl = this.el.querySelector('[data-action="reset-map"]')!;
+    this.unitsNoteEl = this.el.querySelector('[data-slot="units-note"]')!;
 
     this.renderDemoPills(FALLBACK_DEMOS);
   }
@@ -767,14 +786,16 @@ export class UniversalImporterModal {
 
   private async handleUploadedFile(file: File): Promise<void> {
     const lower = file.name.toLowerCase();
-    const isBinary =
-      lower.endsWith('.tipsy') ||
-      lower.endsWith('.std') ||
-      lower.endsWith('.bin') ||
-      lower.endsWith('.hdf5') ||
-      lower.endsWith('.h5') ||
-      lower.endsWith('.npz') ||
-      lower.endsWith('.cgs-snap');
+    if (NATIVE_PATH_EXTS.some((ext) => lower.endsWith(ext))) {
+      this.setStatus(`${file.name} is a native snapshot. Enter its path to inspect it.`, true);
+      this.pathInputEl?.focus();
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      this.setStatus(UPLOAD_TOO_LARGE_MSG, true);
+      return;
+    }
+    const isBinary = BINARY_UPLOAD_EXTS.some((ext) => lower.endsWith(ext));
     try {
       if (isBinary) {
         const buf = await file.arrayBuffer();
@@ -807,7 +828,33 @@ export class UniversalImporterModal {
   }
 
   private hasValidReportForActiveSource(): boolean {
-    return this.report !== null && this.isSameSource(this.reportSource, this.activeSource);
+    return (
+      this.report !== null &&
+      this.isSameSource(this.reportSource, this.activeSource) &&
+      this.requiredFieldsMapped()
+    );
+  }
+
+  /** Load refuses placeholder values, so every REQ row must point at a column. */
+  private requiredFieldsMapped(): boolean {
+    return MAPPING_FIELDS.every((f) => !f.required || Boolean(this.currentMapping[f.key]));
+  }
+
+  private applyUnitsLock(locked: boolean): void {
+    for (const el of [
+      this.presetSelectEl,
+      this.lengthUnitEl,
+      this.densityUnitEl,
+      this.thermalUnitEl,
+      this.metUnitEl,
+      this.scaleFactorEl,
+      this.hubbleEl,
+      this.comovingAEl,
+      this.littleHEl,
+    ]) {
+      el.disabled = locked;
+    }
+    this.unitsNoteEl.hidden = !locked;
   }
 
   private buildSourceBody(source: ActiveSourcePayload = this.activeSource): Record<string, unknown> {
@@ -854,9 +901,9 @@ export class UniversalImporterModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const msg = await responseError(resp);
         if (!isCurrent()) return;
-        throw new Error(errBody?.error || `HTTP ${resp.status}`);
+        throw new Error(msg);
       }
 
       const report = (await resp.json()) as ImportInspectionReport;
@@ -898,6 +945,7 @@ export class UniversalImporterModal {
   private renderReport(rep: ImportInspectionReport): void {
     this.formatBadgeEl.textContent = `${rep.detection.display_name} (${Math.round(rep.detection.confidence * 100)}%)`;
     this.syncUnitInputsFromSpec(rep.suggested_units);
+    this.applyUnitsLock(Boolean(rep.units_locked));
 
     const colMap = new Map<string, DiscoveredColumn>();
     for (const c of rep.discovered_columns) {
@@ -909,9 +957,11 @@ export class UniversalImporterModal {
       const colInfo = selected ? colMap.get(selected) : undefined;
       const rangeStr = colInfo
         ? `${formatCompact(colInfo.sample_min)} to ${formatCompact(colInfo.sample_max)}${colInfo.inferred_unit ? ` [${colInfo.inferred_unit}]` : ''}`
-        : 'Default fallback';
+        : field.required
+          ? 'Placeholder in preview'
+          : 'Default fallback';
       const optionsHtml = [
-        `<option value="">-- Unmapped (auto default) --</option>`,
+        `<option value="">${field.required ? 'Unmapped (preview only)' : 'Unmapped (default)'}</option>`,
         ...rep.discovered_columns.map(
           (c) =>
             `<option value="${escapeHtml(c.name)}"${c.name === selected ? ' selected' : ''}>${escapeHtml(c.name)}${c.inferred_unit ? ` (${escapeHtml(c.inferred_unit)})` : ''}</option>`,
@@ -1214,9 +1264,9 @@ export class UniversalImporterModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const msg = await responseError(resp);
         if (!isCurrent()) return;
-        throw new Error(errBody?.error || `HTTP ${resp.status}`);
+        throw new Error(msg);
       }
       const loaded = (await resp.json()) as ImportLoadResponse;
       if (!isCurrent()) return;

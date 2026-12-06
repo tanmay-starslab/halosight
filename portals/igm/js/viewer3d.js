@@ -42,6 +42,7 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
   THERMO_KEYS, thermoList, thermoField, computeThermoCube,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
 import {makeMaterial} from "./raymarch.js?v=20261124c";
+import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
@@ -289,7 +290,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-leg .bar{height:10px;border-radius:2px;border:1px solid var(--s-rule)}
 .v3d-leg .ticks{position:relative;height:14px}.v3d-leg .ticks span{position:absolute;transform:translateX(-50%);top:1px}
 .v3d-leg .ttl{font:500 11.5px var(--sans,system-ui,sans-serif);color:var(--s-ink);margin-bottom:3px}
-.v3d-leg .st{margin-top:4px;font:11px var(--sans,system-ui,sans-serif)}.v3d-leg .st i{display:inline-block;width:46px;height:8px;border-radius:2px;vertical-align:middle;margin-right:6px;background:linear-gradient(90deg,#4d6fd0,#fff4e6,#ffb347)}
+.v3d-leg .st{margin-top:4px;font:11px var(--sans,system-ui,sans-serif);pointer-events:auto;cursor:help}.v3d-leg .st i{display:inline-block;width:46px;height:8px;border-radius:2px;vertical-align:middle;margin-right:6px;background:linear-gradient(90deg,#4d6fd0,#fff4e6,#ffb347)}
 .v3d-scale{left:50%;bottom:12px;transform:translateX(-50%);font:11px var(--mono,ui-monospace,monospace);text-align:center;padding:3px 8px}
 .v3d-scale i{display:block;height:6px;border:1.5px solid var(--s-ink2);border-top:0;margin:0 auto 2px}
 /* vel3d: the words at the two ends of a diverging velocity bar */
@@ -776,7 +777,7 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.uniforms.uL1Half = {value: 100.0 * boxScale};
-  RM.material.fragmentShader = RM.material.fragmentShader
+  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uL1Half; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
@@ -854,7 +855,7 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.015, 0.09, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
-      "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+      "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
   const half = lv => {
     const h = manifest?.levels?.[lv]?.half_kpc;
     if (Number.isFinite(h) && h > 0) return h;
@@ -1069,6 +1070,8 @@ vec3 starAt(vec3 p, int l) {`)
         keys.push(keyOf("gas", k, L)); if (weighted(k) && mode === "integral") keys.push(keyOf("gas", "nH", L));
         const ek = emisKey(k); if (ek && ek !== k) keys.push(keyOf("gas", ek, L)); }
       else if (manifest.stars?.cubes?.[L]) keys.push(keyOf("stars", "", L)); }
+    /* lodWindow keeps S0 in slot 0 of a column once the window slides, so it is needed even where viewPlan skips it */
+    if (layer.stars && manifest.stars?.cubes?.S0 && mode !== "volume" && calcWinIdx() > 0 && !keys.includes(keyOf("stars", "", "S0"))) keys.push(keyOf("stars", "", "S0"));
     let ks = keys.filter(x => { const [kind, kk, L] = x.split("|");
       return kind === "stars" || (kind === "vel" ? VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) : kind === "emis" ? (fld("nH")?.cubes?.[L] && fld("T")?.cubes?.[L]) : fld(kk)?.cubes?.[L]); });
     /* Phase 3 thumbnail: only L0 / L1 of the field (and nH weights) are fetched for it; stars and finer levels are used only
@@ -1244,15 +1247,17 @@ vec3 starAt(vec3 p, int l) {`)
   const gpuBytes = () => [...TEX.values()].reduce((a, it) => a + it.bytes, 0);
   const SLOT = {gas: ["uGas0", "uGas1", "uGas2"], w: ["uW0", "uW1", "uW2"], stars: ["uStar0", "uStar1", "uStar2"], vel: ["uVel0", "uVel1", "uVel2"]};
   const haveOf = slot => (slot === SLOT.gas ? U.uGasHave.value : slot === SLOT.w ? U.uWHave.value : slot === SLOT.vel ? U.uVelHave.value : U.uStarHave.value);
-  let curWinIdx = 0;
+  let curWinIdx = 0, curWin = "L0,L1,L2";
   function calcWinIdx() {
     if (!manifest || !species) return 0;
-    const hvPhys = hVis(), vel = isVel(species);
+    /* a column binds L0 outside slot 1 (lodWindow), so it slides only once the whole frame (half-diagonal, plus a panned
+       target) fits inside the slot-1 box; else the frame edge would drop from L1/L2 to L0 */
+    const col = mode !== "volume", hvPhys = col ? hVis() * Math.hypot(1, perspCam.aspect || 1) + controls.target.length() : hVis(), vel = isVel(species);
     const hasG = L => mode === "emission" && !vel ? TEX.has(keyOf("emis", emisLine, L))
       : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
     const h2 = half("L2"), h3 = half("L3");
-    const th2 = H0 === 400 ? 0.88 * h3 : 1.2 * h3;
-    const th1 = H0 === 400 ? 0.88 * h2 : 1.2 * h2;
+    const th2 = H0 === 400 || col ? 0.88 * h3 : 1.2 * h3;
+    const th1 = H0 === 400 || col ? 0.88 * h2 : 1.2 * h2;
     if (GAS_L.includes("L4") && hvPhys <= th2 && hasG("L4") && hasG("L3")) return 2;
     if (GAS_L.includes("L3") && hvPhys <= th1 && hasG("L3")) return 1;
     return 0;
@@ -1265,11 +1270,12 @@ vec3 starAt(vec3 p, int l) {`)
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
   function bindAll(wInstant = false, skipRender = false) {
     if (!manifest) return;
-    const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
-    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
-    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    const winIdx = calcWinIdx(); curWinIdx = winIdx;
+    /* a column (integral, emission) keeps L0/S0 in slot 0 so the ray is not cut to the window's box (lodWindow) */
+    const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S");
+    const winChanged = gWin.join() !== curWin; curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = winIdx === 0 ? mask0() : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
@@ -1797,8 +1803,8 @@ vec3 starAt(vec3 p, int l) {`)
   function zoomW() { const t = Math.min(1, Math.max(0, (hVis() / boxScale - STAR_ZOOM.h[0]) / (STAR_ZOOM.h[1] - STAR_ZOOM.h[0]))); return t * t * (3 - 2 * t); }
   function mu0Eff() { return layer.mu0 + STAR_ZOOM.dmag[0] + (STAR_ZOOM.dmag[1] - STAR_ZOOM.dmag[0]) * zoomW(); }
   var lastMuTxt = "", scaleH = 0, scaleW = "", scaleL = 0, scaleHidden = null;   // var: legend() may run before this line is reached
-  function starLegend() { const t = `stars: g, r, i asinh (Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²)`;
-    if (t !== lastMuTxt) { q(".v3d-leg .st span").textContent = lastMuTxt = t; } }
+  function starLegend() { const t = `g, r, i asinh stretch: Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²`;   // short swatch label; full stretch in the tip
+    if (t !== lastMuTxt) { const st = q(".v3d-leg .st"); st.querySelector("span").textContent = "Stars g r i"; st.dataset.tip = lastMuTxt = t; } }
   function scale() {   // a round length at the orbit target's distance, in CSS px
     const sc = q(".v3d-scale"), h = scaleH || (scaleH = stage.clientHeight || 400);
     const pxPerKpc = h / (2 * Math.max(hVis(), 1e-7));
@@ -2108,7 +2114,7 @@ vec3 starAt(vec3 p, int l) {`)
     controls.minDistance = H0 === 400 ? (manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15) : 0.25 * finestHalf;
     controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
 
-    curWinIdx = 0;
+    curWinIdx = 0; curWin = "L0,L1,L2";
     U.uHalf.value.set(half("L0"), half("L1"), half("L2"));
     if (!U.uBoxHalf) U.uBoxHalf = {value: half("L0")}; else U.uBoxHalf.value = half("L0");
     U.uMask0.value = mask0();

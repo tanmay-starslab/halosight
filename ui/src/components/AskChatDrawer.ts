@@ -58,10 +58,24 @@ export interface AskChatDrawerOptions {
   getContext: () => AskStudioContext;
   onNavigate?: (action: AskNavigateAction) => void;
   onToolCall?: AskToolHandler;
+  /** Taken before the first tool call of a turn so the reply can offer a one-step Undo. */
+  snapshotState?: () => AskUndoSnapshot;
   onOpenWorkspace?: () => void;
   onClose?: () => void;
   apiBase?: string;
   fetchImpl?: typeof fetch;
+}
+
+export interface AskUndoSnapshot {
+  /** True when the app state differs from the snapshot. */
+  changed(): boolean;
+  restore(): void;
+}
+
+/** Per-turn record of tools that ran, kept even when the turn ends in an abort or an error. */
+interface AskTurnRecord {
+  tools: string[];
+  snapshot: AskUndoSnapshot | null;
 }
 
 interface AskReplyAction {
@@ -79,6 +93,7 @@ interface AskReplyBlock {
   citations?: string[];
   actions?: AskReplyAction[];
   note?: string;
+  undo?: AskUndoSnapshot;
 }
 
 interface ChatQuotaInfo {
@@ -91,14 +106,14 @@ interface ChatQuotaInfo {
   perHourLimit?: number;
 }
 
-type RemoteContentBlock =
+export type RemoteContentBlock =
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
   | { type: 'thinking'; thinking: string; signature: string }
   | { type: 'redacted_thinking'; data: string };
 
-interface RemoteMessage {
+export interface RemoteMessage {
   role: 'user' | 'assistant';
   content: string | RemoteContentBlock[];
 }
@@ -133,6 +148,9 @@ const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
 const MAX_QUESTION_CHARS = 2000;
 const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
+/** Byte budget for the messages of one request; the server rejects more than 49,152 (chat.rs max_bytes). */
+export const REMOTE_REQUEST_BYTES = 45_000;
+const TRUNCATED_TOOL_RESULT = '{"truncated":true,"note":"older tool result removed to fit the request size limit"}';
 export const MAX_COMPOSER_HEIGHT_PX = 120;
 
 export const ASK_STARTER_PROMPTS = [
@@ -437,6 +455,7 @@ const SVG_ICONS = {
   send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
   copy: '<rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.5"/><path d="M3.2 10.6V3.9a1.4 1.4 0 0 1 1.4-1.4h5.6"/>',
   reask: '<path d="M3.2 8a4.8 4.8 0 1 0 1.45-3.45"/><path d="M3.2 2.8v2.8H6"/>',
+  undo: '<path d="M5.6 3.6 2.6 6.6l3 3"/><path d="M2.6 6.6h6.9a3.4 3.4 0 0 1 0 6.8H7"/>',
   external: '<path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4"/><path d="M7.5 8.5 13.5 2.5"/>',
 } as const;
 
@@ -584,27 +603,90 @@ export function resolveConfiguredApiBase(explicit?: string): string | null {
 }
 
 export function safeSerializeToolResult(value: unknown, maxChars = 7800): string {
-  const seen = new WeakSet<object>();
+  // Objects on the path from the root: only these make a cycle; repeated shared objects are fine.
+  const ancestors: object[] = [];
   try {
-    const raw = JSON.stringify(value ?? { ok: true }, (_key, val: unknown) => {
+    const raw = JSON.stringify(value ?? { ok: true }, function (this: unknown, _key, val: unknown) {
       if (typeof val === 'bigint') {
         return val.toString();
       }
       if (val !== null && typeof val === 'object') {
-        if (seen.has(val)) {
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+        if (ancestors.includes(val)) {
           return '[Circular]';
         }
-        seen.add(val);
+        ancestors.push(val);
       }
       return val;
     });
     if (typeof raw === 'string') {
-      return raw.slice(0, maxChars);
+      return raw.length <= maxChars ? raw : truncateJson(JSON.parse(raw) as unknown, maxChars);
     }
   } catch {
     // Fall through to safe fallback payload.
   }
   return JSON.stringify({ ok: false, error: 'Tool result could not be serialized' });
+}
+
+/** Shorten arrays and strings until the JSON fits, so the model always gets valid JSON marked truncated. */
+function truncateJson(value: unknown, maxChars: number): string {
+  const shrink = (v: unknown, items: number, chars: number, depth: number): unknown => {
+    if (typeof v === 'string') return v.length > chars ? `${v.slice(0, chars)}…` : v;
+    if (Array.isArray(v)) return v.slice(0, items).map((x) => shrink(x, items, chars, depth + 1));
+    if (v !== null && typeof v === 'object') {
+      if (depth > 6) return '[…]';
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x, items, chars, depth + 1)]));
+    }
+    return v;
+  };
+  const isPlainObject = value !== null && typeof value === 'object' && !Array.isArray(value);
+  for (let items = 1000, chars = 4000; items >= 1; items = Math.floor(items * 0.7), chars = Math.floor(chars * 0.7)) {
+    const small = shrink(value, items, chars, 0);
+    const out = JSON.stringify(
+      isPlainObject ? { ...(small as Record<string, unknown>), truncated: true } : { truncated: true, value: small },
+    );
+    if (out.length <= maxChars) return out;
+  }
+  const ok = isPlainObject ? (value as Record<string, unknown>).ok : undefined;
+  return JSON.stringify({ ...(typeof ok === 'boolean' ? { ok } : {}), truncated: true, note: 'tool result too large to return' });
+}
+
+function utf8Bytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+function isPlainUserTurn(m: RemoteMessage): boolean {
+  return m.role === 'user' && !(Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'));
+}
+
+/**
+ * Fit the messages of one request into `maxBytes` (UTF-8 JSON, as the server measures them): drop the
+ * oldest whole turns first, then replace tool results with a stub, oldest first. Tool use and result
+ * pairs and the final user message stay intact, so the server's pairing checks still pass.
+ */
+export function fitRemoteMessages(messages: RemoteMessage[], maxBytes = REMOTE_REQUEST_BYTES): RemoteMessage[] {
+  let out = messages;
+  while (utf8Bytes(out) > maxBytes) {
+    const next = out.findIndex((m, i) => i > 0 && isPlainUserTurn(m));
+    if (next < 0) break;
+    out = out.slice(next);
+  }
+  if (utf8Bytes(out) <= maxBytes) return out;
+  out = out.map((m) => ({ ...m, content: Array.isArray(m.content) ? m.content.map((b) => ({ ...b })) : m.content }));
+  for (const m of out) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type !== 'tool_result' || b.content === TRUNCATED_TOOL_RESULT) continue;
+      b.content = TRUNCATED_TOOL_RESULT;
+      if (utf8Bytes(out) <= maxBytes) return out;
+    }
+  }
+  return out;
+}
+
+/** The server's 422 for a request over its message count or byte limit (chat.rs validate_messages). */
+export function isRemoteSizeError(status: number, detail: string): boolean {
+  return status === 422 && /^(messages exceed \d+ bytes|at most \d+ messages)$/.test(detail.trim());
 }
 
 export function splitMarkdownBlocks(text: string): string[] {
@@ -646,6 +728,40 @@ export function splitMarkdownBlocks(text: string): string[] {
 function appendInlineFormatted(target: HTMLElement, text: string): void {
   // formatInlineLatexHtml escapes all HTML first (XSS-safe), preserves `code`, renders **bold**, $...$ LaTeX, and astro math.
   target.innerHTML = formatInlineLatexHtml(text);
+}
+
+const isPipeRow = (s: string): boolean => /^\|.*\|$/.test(s);
+const isTableSeparator = (s: string): boolean => /^\|(\s*:?-+:?\s*\|)+$/.test(s);
+
+function splitTableCells(row: string): string[] {
+  return row
+    .slice(1, -1)
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
+function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'ask-msg-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'ask-msg-table';
+  const addRow = (parent: HTMLElement, cells: string[], tag: 'th' | 'td') => {
+    const tr = document.createElement('tr');
+    for (const cell of cells) {
+      const el = document.createElement(tag);
+      appendInlineFormatted(el, cell);
+      tr.appendChild(el);
+    }
+    parent.appendChild(tr);
+  };
+  const thead = document.createElement('thead');
+  addRow(thead, header, 'th');
+  const tbody = document.createElement('tbody');
+  for (const r of rows) addRow(tbody, r, 'td');
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
 }
 
 export function appendMarkdownParagraph(container: HTMLElement, block: string): void {
@@ -692,7 +808,8 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
     fenceLines = [];
   };
 
-  for (const rawLine of rawLines) {
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
     const trimmed = rawLine.trim();
     if (!inFence) {
       const openFenceMatch = trimmed.match(/^```([^`]*)$/);
@@ -721,8 +838,34 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
       continue;
     }
 
+    // A pipe row is a table only when a |---| separator follows, so prose like |b| < 30 stays text.
+    if (isPipeRow(trimmed) && isTableSeparator(rawLines[i + 1]?.trim() ?? '')) {
+      flushPara();
+      flushList();
+      const rows: string[][] = [];
+      for (i += 2; i < rawLines.length && isPipeRow(rawLines[i].trim()); i++) {
+        rows.push(splitTableCells(rawLines[i].trim()));
+      }
+      i -= 1;
+      container.appendChild(buildMarkdownTable(splitTableCells(trimmed), rows));
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+?)(?:\s+#+)?$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      const p = document.createElement('p');
+      p.className = 'ask-msg-p ask-msg-h';
+      const strong = document.createElement('strong');
+      appendInlineFormatted(strong, headingMatch[1]);
+      p.appendChild(strong);
+      container.appendChild(p);
+      continue;
+    }
+
     const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    const olMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
     if (ulMatch) {
       flushPara();
       if (curListKind !== 'ul') {
@@ -741,9 +884,11 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
         curList = document.createElement('ol');
         curList.className = 'ask-msg-list';
         curListKind = 'ol';
+        const start = Number.parseInt(olMatch[1], 10);
+        if (start !== 1) (curList as HTMLOListElement).start = start;
       }
       const li = document.createElement('li');
-      appendInlineFormatted(li, olMatch[1]);
+      appendInlineFormatted(li, olMatch[2]);
       curList!.appendChild(li);
     } else {
       flushList();
@@ -1300,6 +1445,39 @@ function ensureAskDrawerStyles(): void {
 
     .ask-msg-list li {
       line-height: 1.48;
+    }
+
+    .ask-msg-table-wrap {
+      max-width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+    }
+
+    .ask-msg-table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-table th,
+    .ask-msg-table td {
+      padding: 4px 8px;
+      text-align: left;
+      white-space: nowrap;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .ask-msg-table th {
+      font-weight: 600;
+      background: color-mix(in srgb, var(--bg-surface-2) 60%, transparent);
+    }
+
+    .ask-msg-table tbody tr:last-child td {
+      border-bottom: 0;
     }
 
     .ask-msg-points {
@@ -2381,6 +2559,9 @@ export class AskChatDrawer {
   private readonly getContext: () => AskStudioContext;
   private readonly onNavigate?: (action: AskNavigateAction) => void;
   private readonly onToolCall?: AskToolHandler;
+  private readonly snapshotState?: () => AskUndoSnapshot;
+  /** Only the latest turn's Undo stays live; older ones are removed. */
+  private undoBtnEl: HTMLButtonElement | null = null;
   private readonly onOpenWorkspace?: () => void;
   private readonly onClose?: () => void;
   private readonly fetchImpl: typeof fetch;
@@ -2435,6 +2616,7 @@ export class AskChatDrawer {
       this.getContext = optionsOrGetContext.getContext;
       this.onNavigate = optionsOrGetContext.onNavigate;
       this.onToolCall = optionsOrGetContext.onToolCall;
+      this.snapshotState = optionsOrGetContext.snapshotState;
       this.onOpenWorkspace = optionsOrGetContext.onOpenWorkspace;
       this.onClose = optionsOrGetContext.onClose;
       this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
@@ -2721,6 +2903,12 @@ export class AskChatDrawer {
 
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        // Escape that cancels an IME composition belongs to the input method, not the drawer.
+        // stopPropagation keeps the global Escape handler (modalManager) from closing the drawer instead.
+        if (e.isComposing || e.keyCode === 229) {
+          e.stopPropagation();
+          return;
+        }
         consumeEscapeEvent(e);
         this.close();
         return;
@@ -2907,6 +3095,8 @@ export class AskChatDrawer {
       sections.push(reply.points.map((pt) => `${pt.label}: ${pt.detail}`).join('\n'));
     }
     if (reply.note) sections.push(reply.note);
+    // A notice-only bubble (a stopped turn) copies its notice rather than nothing.
+    if (sections.length === 0 && reply.notice) sections.push(reply.notice);
     return sections.join('\n\n');
   }
 
@@ -3095,17 +3285,16 @@ export class AskChatDrawer {
     copyBtn.append(createSvgIcon('copy', 12), copyLabel);
     copyBtn.addEventListener('click', () => {
       const plain = this.formatReplyPlainText(reply);
-      const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-      if (nav?.clipboard?.writeText) {
-        void nav.clipboard.writeText(plain).catch(() => {});
-      }
       uisfx.play('click');
-      copyBtn.classList.add('is-copied');
-      copyLabel.textContent = 'Copied';
-      window.setTimeout(() => {
-        copyBtn.classList.remove('is-copied');
-        copyLabel.textContent = 'Copy';
-      }, 1500);
+      // Clipboard API is missing on plain-http LAN origins; report what really happened.
+      void copyTextToClipboard(plain).then((ok) => {
+        copyBtn.classList.toggle('is-copied', ok);
+        copyLabel.textContent = ok ? 'Copied' : 'Copy failed';
+        window.setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          copyLabel.textContent = 'Copy';
+        }, 1500);
+      });
     });
     tools.appendChild(copyBtn);
 
@@ -3126,6 +3315,30 @@ export class AskChatDrawer {
       tools.appendChild(reaskBtn);
     }
 
+    const undo = reply.undo;
+    if (undo) {
+      this.undoBtnEl?.remove();
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'ask-meta-btn';
+      undoBtn.setAttribute('data-ask-undo', '');
+      undoBtn.setAttribute('aria-label', 'Undo assistant changes');
+      undoBtn.dataset.tooltip = 'Restore the object, sightline, instrument and view from before this answer';
+      const undoLabel = document.createElement('span');
+      undoLabel.textContent = 'Undo';
+      undoBtn.append(createSvgIcon('undo', 12), undoLabel);
+      undoBtn.addEventListener('click', () => {
+        if (this.undoBtnEl !== undoBtn) return;
+        undo.restore();
+        uisfx.play('click');
+        undoBtn.disabled = true;
+        undoLabel.textContent = 'Undone';
+        this.undoBtnEl = null;
+      });
+      tools.appendChild(undoBtn);
+      this.undoBtnEl = undoBtn;
+    }
+
     metaRow.append(draftTag, tools);
     bubble.appendChild(metaRow);
 
@@ -3136,6 +3349,7 @@ export class AskChatDrawer {
   private clearConversation(): void {
     this.history = [];
     this.remoteHistory = [];
+    this.undoBtnEl = null;
     this.logEl.replaceChildren(this.emptyEl);
     this.refreshContextBanner();
     this.inputEl.focus();
@@ -3211,7 +3425,7 @@ export class AskChatDrawer {
   private async postChatTurn(
     messages: RemoteMessage[],
     turnSignal: AbortSignal,
-  ): Promise<{ res: Response; timedOut: boolean }> {
+  ): Promise<{ res: Response; payload: unknown }> {
     const controller = new AbortController();
     let timedOut = false;
     const onTurnAbort = () => controller.abort();
@@ -3231,7 +3445,16 @@ export class AskChatDrawer {
         body: JSON.stringify({ messages }),
         signal: controller.signal,
       });
-      return { res, timedOut };
+      // Read the body while the timer and turn abort are still armed; a stalled body must not hang the turn.
+      const payload = await new Promise<unknown>((resolve) => {
+        if (controller.signal.aborted) return resolve(null);
+        controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+        res.json().then(resolve, () => resolve(null));
+      });
+      if (timedOut && !turnSignal.aborted) {
+        throw Object.assign(new Error('Request timed out'), { isTimeout: true });
+      }
+      return { res, payload };
     } catch (err) {
       if (timedOut && !turnSignal.aborted) {
         throw Object.assign(new Error('Request timed out'), { isTimeout: true });
@@ -3247,6 +3470,7 @@ export class AskChatDrawer {
     question: string,
     ctx: AskStudioContext,
     turnSignal: AbortSignal,
+    turn: AskTurnRecord = { tools: [], snapshot: null },
   ): Promise<RemoteQueryOutcome> {
     if (turnSignal.aborted) {
       return { kind: 'aborted' };
@@ -3260,12 +3484,14 @@ export class AskChatDrawer {
       ...trimRemoteHistory(this.remoteHistory, 12),
       { role: 'user', content: `${prefix}\n${question}` },
     ];
-    const executedTools: string[] = [];
+    const executedTools = turn.tools;
+    let droppedHistory = false;
 
     try {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         if (turnSignal.aborted) return { kind: 'aborted' };
-        const { res } = await this.postChatTurn(working, turnSignal);
+        working.splice(0, working.length, ...fitRemoteMessages(working));
+        const { res, payload: body } = await this.postChatTurn(working, turnSignal);
         if (turnSignal.aborted) return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
           const retryHeader = res.headers.get('retry-after');
@@ -3276,7 +3502,7 @@ export class AskChatDrawer {
               : res.status === 429
                 ? 30
                 : 5;
-          const errJson = (await res.json().catch(() => null)) as { detail?: string } | null;
+          const errJson = body as { detail?: string } | null;
           return {
             kind: 'rate_limited',
             status: res.status,
@@ -3285,7 +3511,7 @@ export class AskChatDrawer {
           };
         }
         if (!res.ok) {
-          const errJson = (await res.json().catch(() => null)) as {
+          const errJson = body as {
             detail?: string;
             error?: string;
           } | null;
@@ -3295,6 +3521,16 @@ export class AskChatDrawer {
               : typeof errJson?.error === 'string'
                 ? errJson.error
                 : '';
+          const turnStart = working.findIndex(isPlainUserTurn);
+          const lastQuestion = working.length - 1 - [...working].reverse().findIndex(isPlainUserTurn);
+          if (!droppedHistory && isRemoteSizeError(res.status, detail) && lastQuestion > turnStart) {
+            // Too much history: forget earlier turns and resend this one; tools that ran are not re-run.
+            droppedHistory = true;
+            this.remoteHistory = [];
+            working.splice(0, lastQuestion);
+            round -= 1;
+            continue;
+          }
           return {
             kind: 'error',
             reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`,
@@ -3302,7 +3538,7 @@ export class AskChatDrawer {
           };
         }
 
-        const payload = (await res.json().catch(() => null)) as {
+        const payload = body as {
           content?: Array<Record<string, unknown>>;
           stop_reason?: string | null;
           answer?: string;
@@ -3369,6 +3605,7 @@ export class AskChatDrawer {
           const toolResults: RemoteContentBlock[] = [];
           for (const tu of toolUseBlocks) {
             if (turnSignal.aborted) return { kind: 'aborted' };
+            turn.snapshot ??= this.snapshotState?.() ?? null;
             executedTools.push(describeToolAction(tu.name, tu.input));
             let resultObj: Record<string, unknown>;
             let isError = false;
@@ -3552,6 +3789,9 @@ export class AskChatDrawer {
     }
 
     this.appendUserMessage(clean);
+    this.undoBtnEl?.remove();
+    this.undoBtnEl = null;
+    const turn: AskTurnRecord = { tools: [], snapshot: null };
     const turnController = new AbortController();
     this.activeTurnController = turnController;
     this.setBusy(true);
@@ -3564,7 +3804,7 @@ export class AskChatDrawer {
         if (turnController.signal.aborted) {
           aborted = true;
         } else if (this.remoteAvailable) {
-          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal);
+          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal, turn);
           if (outcome.kind === 'aborted' || turnController.signal.aborted) {
             aborted = true;
           } else if (outcome.kind === 'ok') {
@@ -3613,8 +3853,17 @@ export class AskChatDrawer {
       }
     }
 
+    const undo = turn.snapshot?.changed() ? turn.snapshot : undefined;
     if (aborted || turnController.signal.aborted || !reply) {
+      // Tools may already have changed the app before the stop; say so instead of leaving no trace.
+      if (turn.tools.length > 0) {
+        this.appendBotMessage({ notice: `Stopped. Already ran: ${turn.tools.join(', ')}.`, paragraphs: [], undo });
+      }
       return;
+    }
+    if (turn.tools.length > 0) {
+      reply.toolBadges ??= turn.tools;
+      reply.undo = undo;
     }
 
     this.history.push(

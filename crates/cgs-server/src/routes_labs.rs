@@ -96,13 +96,18 @@ pub fn mount_science_lab_routes(
             "/api/import/formats",
             get(universal_import_api::import_formats_handler),
         )
+        // Uploads arrive base64-encoded in JSON; axum's 2 MB default would reject them silently.
         .route(
             "/api/import/inspect",
-            post(universal_import_api::import_inspect_handler),
+            post(universal_import_api::import_inspect_handler).layer(
+                axum::extract::DefaultBodyLimit::max(universal_import_api::MAX_IMPORT_BODY_BYTES),
+            ),
         )
         .route(
             "/api/import/load",
-            post(universal_import_api::import_load_handler),
+            post(universal_import_api::import_load_handler).layer(
+                axum::extract::DefaultBodyLimit::max(universal_import_api::MAX_IMPORT_BODY_BYTES),
+            ),
         )
         .route(
             "/api/import/columnar/export",
@@ -940,4 +945,5 @@ pub fn mount_science_lab_routes(
             "/api/science/synthetic-ifu/fits",
             post(synthetic_ifu_api::fits_handler),
         )
+        .route("/api/science/ppv/fits", post(synthetic_ifu_api::ppv_fits_handler))
 }

@@ -1,0 +1,1707 @@
+//! Shared lab framework: toolkits described by `toolkits/<id>/toolkit.toml` run their real
+//! upstream package as durable jobs.
+//!
+//! - `GET  /api/labs` and `GET /api/labs/{id}`: manifests (form spec) plus upstream availability
+//! - `POST /api/labs/sessions/{sid}/inputs/{slot}?toolkit=&name=`: upload one input file
+//! - `GET|PUT /api/labs/sessions/{sid}`, `GET /api/labs/sessions`: saved lab sessions
+//! - `POST /api/labs/run`: validate options against the manifest and start a job
+//! - `GET  /api/labs/jobs`, `GET /api/labs/jobs/{id}`: status read from the job directory
+//! - `GET  /api/labs/jobs/{id}/log`, `/files/{*path}`, `/export`; `POST /api/labs/jobs/{id}/cancel`
+//!
+//! A job is a directory (`<cache>/labs/jobs/<id>`): `request.json`, `state.json` (the record),
+//! `events.ndjson` (written by `toolkits/_runtime/halosight_lab_run.py`), `log.txt` (full
+//! stdout and stderr), `inputs/`, `artifacts/`, `run.py`, `provenance.json`. Records survive a
+//! server restart; a job that was running when the server stopped is reported as interrupted.
+//! Concurrency is shared with `/api/upstream/run` through the same semaphore.
+
+use axum::{
+    body::Bytes,
+    extract::{Path as AxumPath, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use tokio::sync::Notify;
+
+use crate::backends_api::resolve_python_executable;
+use crate::upstream_runner::{
+    allowed_upstream_data_roots, configure_sanitized_python_env, validate_upstream_local_path,
+};
+use crate::{security, AppState};
+
+/// Hard cap on any uploaded input, whatever the manifest says.
+pub const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest session document accepted by `PUT /api/labs/sessions/{sid}`.
+const MAX_SESSION_BYTES: usize = 256 * 1024;
+/// Largest `events.ndjson` read back for a status request.
+const MAX_EVENTS_BYTES: u64 = 4 * 1024 * 1024;
+/// Bytes of `log.txt` returned inline with a status request (the whole log is at `/log`).
+const LOG_TAIL_BYTES: u64 = 16 * 1024;
+/// Jobs listed by `GET /api/labs/jobs`.
+const MAX_LISTED: usize = 50;
+const OPTION_TYPES: &[&str] = &["float", "int", "bool", "enum", "string"];
+
+// ---------------------------------------------------------------- manifest
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabManifest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub native_fallback: Option<String>,
+    pub upstream: LabUpstream,
+    #[serde(default)]
+    pub inputs: Vec<LabInput>,
+    #[serde(default)]
+    pub options: Vec<LabOption>,
+    #[serde(default)]
+    pub actions: Vec<LabAction>,
+    #[serde(default)]
+    pub cluster: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabUpstream {
+    pub package: String,
+    pub import: String,
+    #[serde(default)]
+    pub tested_version: Option<String>,
+    #[serde(default)]
+    pub licence: Option<String>,
+    #[serde(default)]
+    pub redistributable: bool,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub citation: Option<String>,
+    #[serde(default)]
+    pub bibcode: Option<String>,
+    #[serde(default)]
+    pub backend_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabInput {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub example: Option<String>,
+}
+
+fn default_max_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabOption {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub label: String,
+    pub default: Value,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub advanced: bool,
+    #[serde(default)]
+    pub help: Option<String>,
+    /// Display condition `"<option> == <literal>"`; the UI hides the field otherwise.
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabAction {
+    pub id: String,
+    pub label: String,
+    pub entry: String,
+    #[serde(default = "default_timeout")]
+    pub timeout_s: u64,
+    #[serde(default)]
+    pub max_timeout_s: Option<u64>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+}
+
+fn default_timeout() -> u64 {
+    600
+}
+
+fn is_slug(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Structural checks so a bad manifest fails at load, not halfway through a run.
+pub fn validate_manifest(m: &LabManifest) -> Result<(), String> {
+    if !is_slug(&m.id, 48) {
+        return Err(format!("manifest id '{}' must be a lowercase slug", m.id));
+    }
+    if m.actions.is_empty() {
+        return Err(format!("{}: no [[actions]]", m.id));
+    }
+    for a in &m.actions {
+        let (file, func) = a.entry.split_once(':').ok_or(format!(
+            "{}: entry '{}' is not file.py:function",
+            m.id, a.entry
+        ))?;
+        let ok_file = file.ends_with(".py")
+            && !file.contains('/')
+            && !file.contains('\\')
+            && !file.starts_with('.');
+        let ok_func =
+            !func.is_empty() && func.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_slug(&a.id, 48) || !ok_file || !ok_func {
+            return Err(format!(
+                "{}: bad action '{}' entry '{}'",
+                m.id, a.id, a.entry
+            ));
+        }
+    }
+    for i in &m.inputs {
+        if !is_slug(&i.id, 48) || i.extensions.iter().any(|e| !e.starts_with('.')) {
+            return Err(format!("{}: bad input '{}'", m.id, i.id));
+        }
+    }
+    for o in &m.options {
+        if !is_slug(&o.id, 48) || !OPTION_TYPES.contains(&o.kind.as_str()) {
+            return Err(format!(
+                "{}: bad option '{}' of type '{}'",
+                m.id, o.id, o.kind
+            ));
+        }
+        if o.kind == "enum" && o.choices.is_empty() {
+            return Err(format!("{}: enum option '{}' has no choices", m.id, o.id));
+        }
+        check_option_value(o, &o.default).map_err(|e| format!("{}: default of {e}", m.id))?;
+    }
+    Ok(())
+}
+
+fn check_option_value(o: &LabOption, v: &Value) -> Result<Value, String> {
+    let bounds = |x: f64| -> Result<(), String> {
+        if o.min.is_some_and(|lo| x < lo) || o.max.is_some_and(|hi| x > hi) {
+            return Err(format!(
+                "'{}' = {x} is outside [{:?}, {:?}]",
+                o.id, o.min, o.max
+            ));
+        }
+        Ok(())
+    };
+    match o.kind.as_str() {
+        "float" => {
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or(format!("'{}' must be a finite number", o.id))?;
+            bounds(x)?;
+            Ok(json!(x))
+        }
+        "int" => {
+            let x = v.as_i64().ok_or(format!("'{}' must be an integer", o.id))?;
+            bounds(x as f64)?;
+            Ok(json!(x))
+        }
+        "bool" => v
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or(format!("'{}' must be true or false", o.id)),
+        "enum" => match v.as_str() {
+            Some(s) if o.choices.iter().any(|c| c == s) => Ok(json!(s)),
+            _ => Err(format!("'{}' must be one of {:?}", o.id, o.choices)),
+        },
+        "string" => match v.as_str() {
+            Some(s) if s.len() <= 1024 && !s.chars().any(char::is_control) => Ok(json!(s)),
+            _ => Err(format!("'{}' must be a short single-line string", o.id)),
+        },
+        other => Err(format!("unknown option type '{other}'")),
+    }
+}
+
+/// Unknown keys are rejected, missing keys take the manifest default.
+pub fn validate_options(
+    m: &LabManifest,
+    given: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    if let Some(k) = given
+        .keys()
+        .find(|k| !m.options.iter().any(|o| &o.id == *k))
+    {
+        return Err(format!("unknown option '{k}' for {}", m.id));
+    }
+    let mut out = Map::new();
+    for o in &m.options {
+        let v = given.get(&o.id).unwrap_or(&o.default);
+        out.insert(o.id.clone(), check_option_value(o, v)?);
+    }
+    Ok(out)
+}
+
+pub fn locate_toolkits_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CGS_TOOLKITS_DIR") {
+        let p = PathBuf::from(p.trim());
+        if p.join("_runtime").is_dir() {
+            return std::fs::canonicalize(&p).ok();
+        }
+    }
+    [
+        PathBuf::from("toolkits"),
+        PathBuf::from("../toolkits"),
+        PathBuf::from("../../toolkits"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../toolkits"),
+    ]
+    .into_iter()
+    .find(|c| c.join("_runtime").is_dir())
+    .and_then(|c| std::fs::canonicalize(c).ok())
+}
+
+pub fn load_manifest(toolkits: &Path, id: &str) -> Result<LabManifest, String> {
+    if !is_slug(id, 48) {
+        return Err("invalid lab id".into());
+    }
+    let path = toolkits.join(id).join("toolkit.toml");
+    let text = std::fs::read_to_string(&path).map_err(|_| format!("no lab '{id}'"))?;
+    let m: LabManifest = toml::from_str(&text).map_err(|e| format!("{id}/toolkit.toml: {e}"))?;
+    if m.id != id {
+        return Err(format!("{id}/toolkit.toml declares id '{}'", m.id));
+    }
+    validate_manifest(&m)?;
+    Ok(m)
+}
+
+pub fn list_manifests(toolkits: &Path) -> Vec<Result<LabManifest, String>> {
+    let mut ids: Vec<String> = std::fs::read_dir(toolkits)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("toolkit.toml").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    ids.sort();
+    ids.iter().map(|id| load_manifest(toolkits, id)).collect()
+}
+
+// ---------------------------------------------------------------- state
+
+/// Cancel flag and wake-up for one running job.
+type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
+
+#[derive(Clone, Default)]
+pub struct LabsState {
+    active: Arc<Mutex<HashMap<String, CancelHandle>>>,
+    seq: Arc<AtomicU64>,
+    /// Interpreter and toolkits-folder overrides used by tests.
+    python_override: Arc<Mutex<Option<String>>>,
+    toolkits_override: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl LabsState {
+    #[cfg(test)]
+    pub fn set_overrides(&self, py: Option<String>, toolkits: Option<PathBuf>) {
+        *self.python_override.lock().unwrap() = py;
+        *self.toolkits_override.lock().unwrap() = toolkits;
+    }
+
+    fn toolkits_dir(&self) -> Option<PathBuf> {
+        self.toolkits_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(locate_toolkits_dir)
+    }
+
+    /// Interpreter for a lab and the managed env group it lives in: the test override, else the
+    /// installed managed env named by the manifest's `env`, else the default chain (group `None`).
+    fn python_for(
+        &self,
+        envs: &crate::envs::EnvsManager,
+        m: &LabManifest,
+    ) -> (String, Option<String>) {
+        if let Some(py) = self.python_override.lock().ok().and_then(|g| g.clone()) {
+            return (py, None);
+        }
+        m.env
+            .as_deref()
+            .and_then(|g| Some((envs.managed_python_for_group(g)?, g)))
+            .map(|(p, g)| (p.to_string_lossy().into_owned(), Some(g.to_string())))
+            .unwrap_or_else(|| (resolve_python_executable(), None))
+    }
+
+    fn is_active(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .map(|g| g.contains_key(id))
+            .unwrap_or(false)
+    }
+}
+
+fn labs_root(state: &AppState) -> PathBuf {
+    state.cache.root().join("labs")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn err(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
+}
+
+fn gate(state: &AppState) -> Result<(), Response> {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if allowed {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, reason))
+    }
+}
+
+fn toolkits_or_err(state: &AppState) -> Result<PathBuf, Response> {
+    state.labs.toolkits_dir().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "toolkits/ folder not found; set CGS_TOOLKITS_DIR",
+        )
+    })
+}
+
+fn is_job_id(s: &str) -> bool {
+    s.starts_with("lab-") && is_slug(s, 64)
+}
+
+/// Keep `[A-Za-z0-9._-]`, at most 100 chars, never a leading dot.
+pub fn sanitize_file_name(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(100)
+        .collect();
+    let clean = clean.trim_start_matches('.').to_string();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn has_allowed_ext(name: &str, slot: &LabInput) -> bool {
+    let lower = name.to_ascii_lowercase();
+    slot.extensions.is_empty()
+        || slot
+            .extensions
+            .iter()
+            .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
+}
+
+// ---------------------------------------------------------------- engine probe
+
+/// Version of the upstream distribution in the lab interpreter, without importing it.
+/// `env_group` is the managed env it was probed in (`None`: the default interpreter), and
+/// `env` the group the manifest asks for, so the UI can offer that install.
+async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabManifest) -> Value {
+    let python = python.as_str();
+    let mut cmd = Command::new(python);
+    cmd.arg("-I")
+        .arg("-c")
+        .arg("import sys, importlib.metadata as m\ntry: print(m.version(sys.argv[1]))\nexcept Exception: print('')")
+        .arg(&m.upstream.package)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    configure_sanitized_python_env(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+    let version = match out {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    };
+    json!({
+        "available": !version.is_empty(),
+        "version": (!version.is_empty()).then_some(version),
+        "python": security::sanitized_path_label(Path::new(python)),
+        "env_group": env_group,
+        "env": m.env,
+    })
+}
+
+pub(crate) async fn labs_list_handler(State(state): State<AppState>) -> Response {
+    let dir = match toolkits_or_err(&state) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let mut labs = Vec::new();
+    let mut errors = Vec::new();
+    for m in list_manifests(&dir) {
+        match m {
+            Ok(m) => {
+                let engine = probe_upstream(state.labs.python_for(&state.envs, &m), &m).await;
+                labs.push(
+                    json!({ "id": m.id, "name": m.name, "summary": m.summary, "engine": engine }),
+                );
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    Json(json!({ "labs": labs, "errors": errors })).into_response()
+}
+
+pub(crate) async fn lab_get_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let dir = match toolkits_or_err(&state) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let m = match load_manifest(&dir, &id) {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
+    };
+    let engine = probe_upstream(state.labs.python_for(&state.envs, &m), &m).await;
+    Json(json!({ "manifest": m, "engine": engine })).into_response()
+}
+
+// ---------------------------------------------------------------- inputs and sessions
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    toolkit: String,
+    name: String,
+}
+
+fn session_dir(state: &AppState, sid: &str) -> Result<PathBuf, Response> {
+    if !is_slug(sid, 64) || sid.len() < 8 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "session id must be 8-64 chars of [a-z0-9_-]",
+        ));
+    }
+    Ok(labs_root(state).join("sessions").join(sid))
+}
+
+pub(crate) async fn lab_upload_handler(
+    State(state): State<AppState>,
+    AxumPath((sid, slot)): AxumPath<(String, String)>,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = gate(&state) {
+        return r;
+    }
+    let dir = match toolkits_or_err(&state) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let m = match load_manifest(&dir, &q.toolkit) {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
+    };
+    let Some(spec) = m.inputs.iter().find(|i| i.id == slot) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("{} has no input '{slot}'", m.id),
+        );
+    };
+    let Some(name) = sanitize_file_name(&q.name) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "file name is empty after sanitising",
+        );
+    };
+    if !has_allowed_ext(&name, spec) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("{} accepts {}", spec.label, spec.extensions.join(", ")),
+        );
+    }
+    if body.len() as u64 > spec.max_bytes.min(MAX_UPLOAD_BYTES) {
+        return err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{} is limited to {} bytes", spec.label, spec.max_bytes),
+        );
+    }
+    let sdir = match session_dir(&state, &sid) {
+        Ok(d) => d.join("inputs"),
+        Err(r) => return r,
+    };
+    let file = format!("{slot}__{name}");
+    if let Err(e) =
+        std::fs::create_dir_all(&sdir).and_then(|_| std::fs::write(sdir.join(&file), &body))
+    {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not store the upload: {e}"),
+        );
+    }
+    let preview: Vec<String> = String::from_utf8_lossy(&body[..body.len().min(8192)])
+        .lines()
+        .take(40)
+        .map(|l| l.chars().take(240).collect())
+        .collect();
+    Json(json!({ "ok": true, "ref": format!("session:{sid}/{file}"), "name": name, "bytes": body.len(), "preview": preview }))
+        .into_response()
+}
+
+pub(crate) async fn lab_session_put_handler(
+    State(state): State<AppState>,
+    AxumPath(sid): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = gate(&state) {
+        return r;
+    }
+    let dir = match session_dir(&state, &sid) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if body.len() > MAX_SESSION_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "session document too large");
+    }
+    let mut doc: Map<String, Value> = match serde_json::from_slice(&body) {
+        Ok(Value::Object(o)) => o,
+        _ => return err(StatusCode::BAD_REQUEST, "session must be a JSON object"),
+    };
+    if !doc
+        .get("toolkit")
+        .and_then(Value::as_str)
+        .is_some_and(|t| is_slug(t, 48))
+    {
+        return err(StatusCode::BAD_REQUEST, "session.toolkit must be a lab id");
+    }
+    doc.insert("id".into(), json!(sid));
+    doc.insert("updated_ms".into(), json!(now_ms()));
+    let text = Value::Object(doc).to_string();
+    if let Err(e) =
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("session.json"), text))
+    {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not save the session: {e}"),
+        );
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub(crate) async fn lab_session_get_handler(
+    State(state): State<AppState>,
+    AxumPath(sid): AxumPath<String>,
+) -> Response {
+    let dir = match session_dir(&state, &sid) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match std::fs::read_to_string(dir.join("session.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        Some(v) => Json(v).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no such session"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SessionsQuery {
+    #[serde(default)]
+    toolkit: Option<String>,
+}
+
+pub(crate) async fn lab_sessions_list_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SessionsQuery>,
+) -> Response {
+    let root = labs_root(&state).join("sessions");
+    let mut out: Vec<Value> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("session.json")).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| q.toolkit.as_deref().is_none_or(|t| v.get("toolkit").and_then(Value::as_str) == Some(t)))
+        .map(|v| json!({ "id": v["id"], "toolkit": v["toolkit"], "title": v.get("title").cloned().unwrap_or(Value::Null), "updated_ms": v["updated_ms"] }))
+        .collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v["updated_ms"].as_u64().unwrap_or(0)));
+    out.truncate(MAX_LISTED);
+    Json(json!({ "sessions": out })).into_response()
+}
+
+// ---------------------------------------------------------------- run
+
+#[derive(Deserialize)]
+pub struct LabRunRequest {
+    toolkit: String,
+    action: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    inputs: HashMap<String, String>,
+    #[serde(default)]
+    options: Map<String, Value>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+/// `session:<sid>/<file>`, `example`, or `path:<server path>` inside the allowed data roots.
+fn resolve_input_ref(
+    state: &AppState,
+    toolkits: &Path,
+    m: &LabManifest,
+    spec: &LabInput,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let path = if let Some(rest) = raw.strip_prefix("session:") {
+        let (sid, file) = rest.split_once('/').ok_or("bad session reference")?;
+        let clean = sanitize_file_name(file)
+            .filter(|c| c == file)
+            .ok_or("bad file name in reference")?;
+        if !is_slug(sid, 64) {
+            return Err("bad session id in reference".into());
+        }
+        labs_root(state)
+            .join("sessions")
+            .join(sid)
+            .join("inputs")
+            .join(clean)
+    } else if raw == "example" {
+        let ex = spec
+            .example
+            .as_deref()
+            .ok_or(format!("{} has no example for '{}'", m.id, spec.id))?;
+        let p = std::fs::canonicalize(toolkits.join(&m.id).join(ex))
+            .map_err(|_| "example file missing".to_string())?;
+        if !p.starts_with(toolkits.join(&m.id)) {
+            return Err("example escapes the toolkit folder".into());
+        }
+        p
+    } else if let Some(p) = raw.strip_prefix("path:") {
+        let roots = allowed_upstream_data_roots(Some(state.cache.root()));
+        validate_upstream_local_path(p.trim(), &roots, false).map_err(|(_, e)| e)?
+    } else {
+        return Err(format!("unknown input reference for '{}'", spec.id));
+    };
+    if !path.is_file() {
+        return Err(format!("input '{}' is not a file", spec.id));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !has_allowed_ext(name, spec) {
+        return Err(format!(
+            "{} accepts {}",
+            spec.label,
+            spec.extensions.join(", ")
+        ));
+    }
+    if path.metadata().map(|md| md.len()).unwrap_or(u64::MAX) > spec.max_bytes.min(MAX_UPLOAD_BYTES)
+    {
+        return Err(format!(
+            "{} is limited to {} bytes",
+            spec.label, spec.max_bytes
+        ));
+    }
+    Ok(path)
+}
+
+fn write_state(job_dir: &Path, state: &Value) {
+    let tmp = job_dir.join("state.json.tmp");
+    if std::fs::write(&tmp, state.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, job_dir.join("state.json"));
+    }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+pub(crate) async fn lab_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LabRunRequest>,
+) -> Response {
+    if let Err(r) = gate(&state) {
+        return r;
+    }
+    if req.target.as_deref().is_some_and(|t| t != "local") {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "only target \"local\" is available in this version",
+        );
+    }
+    let toolkits = match toolkits_or_err(&state) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let m = match load_manifest(&toolkits, &req.toolkit) {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
+    };
+    let Some(action) = m.actions.iter().find(|a| a.id == req.action).cloned() else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("{} has no action '{}'", m.id, req.action),
+        );
+    };
+    let options = match validate_options(&m, &req.options) {
+        Ok(o) => o,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    if let Some(k) = req
+        .inputs
+        .keys()
+        .find(|k| !m.inputs.iter().any(|i| &i.id == *k))
+    {
+        return err(StatusCode::BAD_REQUEST, format!("unknown input '{k}'"));
+    }
+    let mut inputs = Map::new();
+    for spec in &m.inputs {
+        match req.inputs.get(&spec.id) {
+            Some(raw) => match resolve_input_ref(&state, &toolkits, &m, spec, raw) {
+                Ok(p) => {
+                    inputs.insert(spec.id.clone(), json!(p.to_string_lossy()));
+                }
+                Err(e) => return err(StatusCode::BAD_REQUEST, e),
+            },
+            None if spec.required => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("{} is required", spec.label),
+                )
+            }
+            None => {}
+        }
+    }
+    if let Some(sid) = req.session_id.as_deref() {
+        if !is_slug(sid, 64) {
+            return err(StatusCode::BAD_REQUEST, "bad session id");
+        }
+    }
+    let cap = action
+        .max_timeout_s
+        .unwrap_or(action.timeout_s)
+        .max(action.timeout_s);
+    let timeout_s = req.timeout_s.unwrap_or(action.timeout_s).clamp(1, cap);
+
+    let job_id = format!(
+        "lab-{}-{}",
+        now_ms(),
+        state.labs.seq.fetch_add(1, Ordering::Relaxed)
+    );
+    let job_dir = labs_root(&state).join("jobs").join(&job_id);
+    if let Err(e) = std::fs::create_dir_all(&job_dir) {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not create the job folder: {e}"),
+        );
+    }
+    let request = json!({
+        "toolkit": m.id, "action": action.id, "entry": action.entry,
+        "toolkit_dir": toolkits.join(&m.id).to_string_lossy(),
+        "inputs": inputs, "options": options,
+    });
+    let _ = std::fs::write(job_dir.join("request.json"), request.to_string());
+    let (python, env_group) = state.labs.python_for(&state.envs, &m);
+    let record = json!({
+        "job_id": job_id, "toolkit": m.id, "action": action.id, "status": "queued",
+        "session_id": req.session_id, "options": options, "timeout_s": timeout_s,
+        "created_ms": now_ms(), "target": "local", "env_group": env_group,
+    });
+    write_state(&job_dir, &record);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    if let Ok(mut g) = state.labs.active.lock() {
+        g.insert(job_id.clone(), (cancel.clone(), notify.clone()));
+    }
+    let runtime = toolkits.join("_runtime").join("halosight_lab_run.py");
+    let st = state.clone();
+    let id = job_id.clone();
+    tokio::spawn(async move {
+        execute_lab_job(
+            &st,
+            &job_dir,
+            record,
+            &python,
+            &runtime,
+            Duration::from_secs(timeout_s),
+            cancel,
+            notify,
+        )
+        .await;
+        if let Ok(mut g) = st.labs.active.lock() {
+            g.remove(&id);
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "job_id": job_id, "status": "queued" })),
+    )
+        .into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_lab_job(
+    state: &AppState,
+    job_dir: &Path,
+    mut record: Value,
+    python: &str,
+    runtime: &Path,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) {
+    let finish = |record: &mut Value, status: &str, error: Option<String>, code: Option<i32>| {
+        record["status"] = json!(status);
+        record["error"] = json!(error);
+        record["exit_code"] = json!(code);
+        record["finished_ms"] = json!(now_ms());
+        write_state(job_dir, record);
+    };
+    let sem = state.upstream_runner.concurrency_sem.clone();
+    let _permit = tokio::select! {
+        biased;
+        _ = wait_cancel(&cancel, &notify) => return finish(&mut record, "cancelled", Some("cancelled while queued".into()), None),
+        p = sem.acquire_owned() => match p { Ok(p) => p, Err(_) => return finish(&mut record, "failed", Some("runner shutting down".into()), None) },
+    };
+    let log = match std::fs::File::create(job_dir.join("log.txt")) {
+        Ok(f) => f,
+        Err(e) => return finish(&mut record, "failed", Some(format!("log file: {e}")), None),
+    };
+    let log_err = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => return finish(&mut record, "failed", Some(format!("log file: {e}")), None),
+    };
+    let mut cmd = Command::new(python);
+    cmd.arg("-I").arg(runtime).arg("--job-dir").arg(job_dir);
+    configure_sanitized_python_env(&mut cmd);
+    cmd.env("MPLBACKEND", "Agg");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.current_dir(job_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .kill_on_drop(true);
+    security::prepare_isolated_subprocess(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return finish(
+                &mut record,
+                "failed",
+                Some(format!("could not start {python}: {e}")),
+                None,
+            )
+        }
+    };
+    let mut guard = security::ChildProcessGroupGuard::new(child.id());
+    record["status"] = json!("running");
+    record["started_ms"] = json!(now_ms());
+    record["pid"] = json!(child.id());
+    write_state(job_dir, &record);
+
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_cancel(&cancel, &notify) => Err(("cancelled", "cancelled by user".to_string())),
+        _ = tokio::time::sleep(timeout) => Err(("failed", format!("stopped after the {} s time limit", timeout.as_secs()))),
+        s = child.wait() => Ok(s),
+    };
+    match outcome {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            let done = read_events(job_dir)
+                .0
+                .into_iter()
+                .rev()
+                .find(|e| e["t"] == "done");
+            let ok = status.success() && done.as_ref().is_some_and(|d| d["ok"] == true);
+            let error = if ok {
+                None
+            } else {
+                Some(
+                    done.and_then(|d| d["error"].as_str().map(String::from))
+                        .unwrap_or_else(|| format!("process exited with {status}")),
+                )
+            };
+            finish(
+                &mut record,
+                if ok { "succeeded" } else { "failed" },
+                error,
+                status.code(),
+            );
+        }
+        Ok(Err(e)) => {
+            guard.kill_now();
+            guard.disarm();
+            finish(
+                &mut record,
+                "failed",
+                Some(format!("wait failed: {e}")),
+                None,
+            );
+        }
+        Err((status, msg)) => {
+            guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            guard.disarm();
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .open(job_dir.join("log.txt"))
+            {
+                let _ = writeln!(f, "[halosight] {msg}");
+            }
+            finish(&mut record, status, Some(msg), None);
+        }
+    }
+}
+
+async fn wait_cancel(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let n = notify.notified();
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        n.await;
+    }
+}
+
+/// Parsed events plus a flag for a truncated file. Unparseable lines are skipped.
+fn read_events(job_dir: &Path) -> (Vec<Value>, bool) {
+    let path = job_dir.join("events.ndjson");
+    let len = path.metadata().map(|m| m.len()).unwrap_or(0);
+    let text = read_tail(&path, MAX_EVENTS_BYTES);
+    let events = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    (events, len > MAX_EVENTS_BYTES)
+}
+
+fn read_tail(path: &Path, max: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max {
+        let _ = f.seek(SeekFrom::Start(len - max));
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(max).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn job_dir_checked(state: &AppState, id: &str) -> Result<PathBuf, Response> {
+    if !is_job_id(id) {
+        return Err(err(StatusCode::BAD_REQUEST, "bad job id"));
+    }
+    let dir = labs_root(state).join("jobs").join(id);
+    if dir.join("state.json").is_file() {
+        Ok(dir)
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "no such job"))
+    }
+}
+
+/// The record, with a job that is not running in this server process reported as interrupted.
+fn current_record(state: &AppState, id: &str, dir: &Path) -> Value {
+    let mut rec = read_json(&dir.join("state.json")).unwrap_or_else(|| json!({ "job_id": id }));
+    let live = matches!(rec["status"].as_str(), Some("queued" | "running"));
+    if live && !state.labs.is_active(id) {
+        rec["status"] = json!("interrupted");
+        rec["error"] =
+            json!("the server stopped while this job was running; partial results are kept");
+        write_state(dir, &rec);
+    }
+    rec
+}
+
+fn job_view(state: &AppState, id: &str, dir: &Path) -> Value {
+    let rec = current_record(state, id, dir);
+    let (events, truncated) = read_events(dir);
+    let mut progress = Value::Null;
+    let mut stage = Value::Null;
+    let mut engines = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut logs = Vec::new();
+    let mut summary = Value::Null;
+    for e in &events {
+        match e["t"].as_str() {
+            Some("progress") => {
+                progress = e["frac"].clone();
+                stage = e["stage"].clone();
+            }
+            Some("engine") => engines.push(e.clone()),
+            Some("artifact") => artifacts.push(e.clone()),
+            Some("log") => logs.push(e["msg"].clone()),
+            Some("done") => summary = e.get("summary").cloned().unwrap_or(Value::Null),
+            _ => {}
+        }
+    }
+    let skip = logs.len().saturating_sub(50);
+    json!({
+        "job": rec, "progress": progress, "stage": stage, "engines": engines, "artifacts": artifacts,
+        "messages": &logs[skip..], "summary": summary, "events_truncated": truncated,
+        "log_tail": read_tail(&dir.join("log.txt"), LOG_TAIL_BYTES),
+    })
+}
+
+pub(crate) async fn lab_job_get_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match job_dir_checked(&state, &id) {
+        Ok(dir) => Json(job_view(&state, &id, &dir)).into_response(),
+        Err(r) => r,
+    }
+}
+
+pub(crate) async fn lab_jobs_list_handler(State(state): State<AppState>) -> Response {
+    let root = labs_root(&state).join("jobs");
+    let mut ids: Vec<String> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_job_id(n))
+        .collect();
+    // ids are lab-<ms>-<seq>; newest first
+    ids.sort_by_key(|n| {
+        std::cmp::Reverse(
+            n.split('-')
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0),
+        )
+    });
+    ids.truncate(MAX_LISTED);
+    let jobs: Vec<Value> = ids
+        .iter()
+        .map(|id| current_record(&state, id, &root.join(id)))
+        .collect();
+    Json(json!({ "jobs": jobs })).into_response()
+}
+
+pub(crate) async fn lab_job_cancel_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = gate(&state) {
+        return r;
+    }
+    if let Err(r) = job_dir_checked(&state, &id) {
+        return r;
+    }
+    let entry = state
+        .labs
+        .active
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&id).cloned());
+    match entry {
+        Some((flag, notify)) => {
+            flag.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            Json(json!({ "ok": true, "cancel_requested": true })).into_response()
+        }
+        None => {
+            Json(json!({ "ok": true, "cancel_requested": false, "note": "job is not running" }))
+                .into_response()
+        }
+    }
+}
+
+pub(crate) async fn lab_job_log_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let dir = match job_dir_checked(&state, &id) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let text = std::fs::read(dir.join("log.txt")).unwrap_or_default();
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}-log.txt\""),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        text,
+    )
+        .into_response()
+}
+
+/// Files a client may fetch: recorded artifacts plus run.py and provenance.json.
+fn servable_files(dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = read_events(dir)
+        .0
+        .iter()
+        .filter(|e| e["t"] == "artifact")
+        .filter_map(|e| e["path"].as_str().map(String::from))
+        .collect();
+    files.extend(["run.py".to_string(), "provenance.json".to_string()]);
+    files
+}
+
+pub(crate) async fn lab_job_file_handler(
+    State(state): State<AppState>,
+    AxumPath((id, rel)): AxumPath<(String, String)>,
+) -> Response {
+    let dir = match job_dir_checked(&state, &id) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if rel.contains("..") || !servable_files(&dir).contains(&rel) {
+        return err(StatusCode::NOT_FOUND, "not an artifact of this job");
+    }
+    let path = dir.join(&rel);
+    let Ok(canon) = std::fs::canonicalize(&path) else {
+        return err(StatusCode::NOT_FOUND, "missing file");
+    };
+    if !std::fs::canonicalize(&dir).is_ok_and(|d| canon.starts_with(d)) {
+        return err(StatusCode::NOT_FOUND, "not an artifact of this job");
+    }
+    let Ok(bytes) = std::fs::read(&canon) else {
+        return err(StatusCode::NOT_FOUND, "missing file");
+    };
+    let lower = rel.to_ascii_lowercase();
+    let (ctype, inline) = if lower.ends_with(".png") {
+        ("image/png", true)
+    } else if lower.ends_with(".json") {
+        ("application/json", true)
+    } else {
+        ("application/octet-stream", false)
+    };
+    let name = sanitize_file_name(&rel).unwrap_or_else(|| "artifact".into());
+    let disp = if inline {
+        "inline".to_string()
+    } else {
+        format!("attachment; filename=\"{name}\"")
+    };
+    (
+        [
+            (header::CONTENT_TYPE, ctype.to_string()),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// `.hslab.zip`: inputs, artifacts, run.py, provenance, events, log and a citation note.
+pub fn build_export_zip(
+    dir: &Path,
+    manifest: Option<&LabManifest>,
+    session: Option<&Value>,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut add = |name: &str, data: &[u8]| -> std::io::Result<()> {
+            zip.start_file(name, opts).map_err(std::io::Error::other)?;
+            zip.write_all(data)
+        };
+        for name in [
+            "run.py",
+            "provenance.json",
+            "events.ndjson",
+            "log.txt",
+            "state.json",
+        ] {
+            if let Ok(data) = std::fs::read(dir.join(name)) {
+                add(name, &data)?;
+            }
+        }
+        for sub in ["inputs", "artifacts"] {
+            for e in std::fs::read_dir(dir.join(sub))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let p = e.path();
+                if p.is_file() && !p.is_symlink() {
+                    if let (Some(n), Ok(data)) =
+                        (p.file_name().and_then(|n| n.to_str()), std::fs::read(&p))
+                    {
+                        add(&format!("{sub}/{n}"), &data)?;
+                    }
+                }
+            }
+        }
+        if let Some(s) = session {
+            add("session.json", s.to_string().as_bytes())?;
+        }
+        if let Some(m) = manifest {
+            let u = &m.upstream;
+            let note = format!(
+                "Please cite {} when you use these results.\n{}\nADS: https://ui.adsabs.harvard.edu/abs/{}\n",
+                u.package,
+                u.citation.as_deref().unwrap_or(""),
+                u.bibcode.as_deref().unwrap_or("").replace('&', "%26")
+            );
+            add("CITATION.txt", note.as_bytes())?;
+        }
+        zip.finish().map_err(std::io::Error::other)?;
+    }
+    Ok(buf.into_inner())
+}
+
+pub(crate) async fn lab_job_export_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let dir = match job_dir_checked(&state, &id) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let rec = read_json(&dir.join("state.json")).unwrap_or(Value::Null);
+    let toolkit = rec["toolkit"].as_str().unwrap_or("lab").to_string();
+    let manifest = state
+        .labs
+        .toolkits_dir()
+        .and_then(|t| load_manifest(&t, &toolkit).ok());
+    let session = rec["session_id"]
+        .as_str()
+        .filter(|s| is_slug(s, 64))
+        .and_then(|sid| {
+            read_json(
+                &labs_root(&state)
+                    .join("sessions")
+                    .join(sid)
+                    .join("session.json"),
+            )
+        });
+    let dir2 = dir.clone();
+    let zipped = tokio::task::spawn_blocking(move || {
+        build_export_zip(&dir2, manifest.as_ref(), session.as_ref())
+    })
+    .await;
+    match zipped {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{toolkit}-{id}.hslab.zip\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not build the export",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "cgs-labs-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn repo_toolkits() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../toolkits")
+            .canonicalize()
+            .unwrap()
+    }
+
+    /// A throwaway toolkit: `echo` writes a table and an engine record, `slow` sleeps.
+    fn demo_toolkits(root: &Path) -> PathBuf {
+        let tk = root.join("toolkits");
+        std::fs::create_dir_all(tk.join("_runtime")).unwrap();
+        std::fs::copy(
+            repo_toolkits().join("_runtime/halosight_lab_run.py"),
+            tk.join("_runtime/halosight_lab_run.py"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(tk.join("demo")).unwrap();
+        std::fs::write(
+            tk.join("demo/toolkit.toml"),
+            r#"id = "demo"
+name = "Demo"
+[upstream]
+package = "demo-pkg"
+import = "demo"
+[[inputs]]
+id = "data"
+kind = "line_flux_table"
+label = "Data"
+required = true
+extensions = [".dat"]
+max_bytes = 1000
+[[options]]
+id = "scale"
+type = "float"
+label = "Scale"
+default = 2.0
+min = 0.0
+max = 10.0
+[[options]]
+id = "mode"
+type = "enum"
+label = "Mode"
+choices = ["a", "b"]
+default = "a"
+[[actions]]
+id = "echo"
+label = "Run"
+entry = "adapter.py:echo"
+timeout_s = 60
+[[actions]]
+id = "slow"
+label = "Slow"
+entry = "adapter.py:slow"
+timeout_s = 60
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tk.join("demo/adapter.py"),
+            r#"import time
+def echo(ctx, inputs, options):
+    n = len(open(inputs["data"]).read().split())
+    ctx.engine("count", "demo-pkg", "9.9")
+    rel = ctx.write_json("t.json", {"columns": [{"id": "n", "label": "N"}], "rows": [[n * options["scale"]]]})
+    ctx.artifact("table", rel, "Counts")
+    ctx.progress(1.0, "done")
+    return {"n": n}
+def slow(ctx, inputs, options):
+    ctx.progress(None, "sleeping")
+    time.sleep(60)
+def run_script(action, inputs, options):
+    return "print('standalone')\n"
+"#,
+        )
+        .unwrap();
+        tk
+    }
+
+    async fn call(app: &axum::Router, method: &str, uri: &str, body: Body) -> (StatusCode, Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn wait_terminal(app: &axum::Router, id: &str) -> Value {
+        for _ in 0..300 {
+            let (_, v) = call(app, "GET", &format!("/api/labs/jobs/{id}"), Body::empty()).await;
+            if matches!(
+                v["job"]["status"].as_str(),
+                Some("succeeded" | "failed" | "cancelled" | "interrupted")
+            ) {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("job {id} did not finish");
+    }
+
+    #[test]
+    fn pyneb_manifest_loads_and_options_validate() {
+        let m = load_manifest(&repo_toolkits(), "pyneb").expect("pyneb manifest");
+        assert_eq!(m.upstream.import, "pyneb");
+        let defaults = validate_options(&m, &Map::new()).unwrap();
+        assert_eq!(defaults["temp_diag"], "[NII] 5755/6584");
+        assert_eq!(defaults["mc_samples"], 0);
+
+        let mut bad = Map::new();
+        bad.insert("not_an_option".into(), json!(1));
+        assert!(validate_options(&m, &bad)
+            .unwrap_err()
+            .contains("unknown option"));
+        let mut bad = Map::new();
+        bad.insert("balmer_ratio".into(), json!(9.0));
+        assert!(validate_options(&m, &bad).is_err());
+        let mut bad = Map::new();
+        bad.insert("den_diag".into(), json!("[SII] 6731/6716; rm -rf"));
+        assert!(validate_options(&m, &bad).is_err());
+        let mut bad = Map::new();
+        bad.insert("mc_samples".into(), json!(1.5));
+        assert!(validate_options(&m, &bad).is_err());
+    }
+
+    #[test]
+    fn manifest_validation_rejects_unsafe_entries_and_bad_defaults() {
+        let mut m = load_manifest(&repo_toolkits(), "pyneb").unwrap();
+        m.actions[0].entry = "../evil.py:run".into();
+        assert!(validate_manifest(&m).is_err());
+        let mut m = load_manifest(&repo_toolkits(), "pyneb").unwrap();
+        m.options[0].default = json!("not_a_choice");
+        assert!(validate_manifest(&m).is_err());
+        assert!(load_manifest(&repo_toolkits(), "../etc").is_err());
+    }
+
+    #[test]
+    fn file_names_are_sanitised() {
+        assert_eq!(
+            sanitize_file_name("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            sanitize_file_name("..\\x y;$(z).dat").as_deref(),
+            Some("xyz.dat")
+        );
+        assert_eq!(sanitize_file_name(".hidden").as_deref(), Some("hidden"));
+        assert_eq!(sanitize_file_name("///"), None);
+    }
+
+    #[tokio::test]
+    async fn http_lab_upload_run_artifacts_export_cancel_and_restart() {
+        let root = tmp_dir("http");
+        let tk = demo_toolkits(&root);
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        state.labs.set_overrides(Some("python3".into()), Some(tk));
+        let app = crate::build_router(state.clone());
+        let sid = "s-test-session-1";
+
+        // manifest and engine probe (demo-pkg is not installed)
+        let (code, v) = call(&app, "GET", "/api/labs/demo", Body::empty()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["manifest"]["options"][0]["id"], "scale");
+        assert_eq!(v["engine"]["available"], false);
+
+        // upload: traversal in the name is stripped, wrong extension and oversize refused
+        let up =
+            |name: &str| format!("/api/labs/sessions/{sid}/inputs/data?toolkit=demo&name={name}");
+        let (code, v) = call(&app, "POST", &up("..%2F..%2Fx.dat"), Body::from("a b c")).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["ref"], format!("session:{sid}/data__x.dat"));
+        let (code, _) = call(&app, "POST", &up("x.sh"), Body::from("a")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(&app, "POST", &up("big.dat"), Body::from(vec![b'a'; 2000])).await;
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // run validation
+        let run = |action: &str, options: Value, input: &str| {
+            Body::from(json!({ "toolkit": "demo", "action": action, "session_id": sid, "inputs": { "data": input }, "options": options }).to_string())
+        };
+        let r#ref = format!("session:{sid}/data__x.dat");
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            run("echo", json!({ "bogus": 1 }), &r#ref),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            run("echo", json!({}), "path:/etc/passwd"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            run("echo", json!({}), &format!("session:{sid}/../../x")),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // a real run: engine record, typed artifact, run.py, provenance
+        let (code, v) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            run("echo", json!({ "scale": 3.0 }), &r#ref),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        let id = v["job_id"].as_str().unwrap().to_string();
+        let v = wait_terminal(&app, &id).await;
+        assert_eq!(v["job"]["status"], "succeeded", "{v}");
+        assert_eq!(v["engines"][0]["package"], "demo-pkg");
+        assert_eq!(v["summary"]["n"], 3);
+        let (code, t) = call(
+            &app,
+            "GET",
+            &format!("/api/labs/jobs/{id}/files/artifacts/t.json"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(t["rows"][0][0], 9.0);
+        let (code, _) = call(
+            &app,
+            "GET",
+            &format!("/api/labs/jobs/{id}/files/request.json"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            code,
+            StatusCode::NOT_FOUND,
+            "request.json holds server paths and is not served"
+        );
+        let (code, p) = call(
+            &app,
+            "GET",
+            &format!("/api/labs/jobs/{id}/files/provenance.json"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(p["inputs"]["data"]["bytes"], 5);
+        assert_eq!(p["inputs"]["data"]["sha256"].as_str().unwrap().len(), 64);
+
+        let zip_bytes =
+            build_export_zip(&root.join("cache/labs/jobs").join(&id), None, None).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        for name in [
+            "run.py",
+            "provenance.json",
+            "inputs/data__x.dat",
+            "artifacts/t.json",
+            "log.txt",
+        ] {
+            assert!(zip.by_name(name).is_ok(), "{name} missing from export");
+        }
+
+        // cancel kills the process group
+        let (_, v) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            run("slow", json!({}), &r#ref),
+        )
+        .await;
+        let slow = v["job_id"].as_str().unwrap().to_string();
+        let mut pid = None;
+        for _ in 0..100 {
+            let (_, v) = call(
+                &app,
+                "GET",
+                &format!("/api/labs/jobs/{slow}"),
+                Body::empty(),
+            )
+            .await;
+            if v["stage"] == "sleeping" {
+                pid = v["job"]["pid"].as_u64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pid = pid.expect("slow job started");
+        let (code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/labs/jobs/{slow}/cancel"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let v = wait_terminal(&app, &slow).await;
+        assert_eq!(v["job"]["status"], "cancelled");
+        #[cfg(unix)]
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // SAFETY: signal 0 only checks whether the pid still exists.
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            assert!(!alive, "cancelled job left process {pid} behind");
+        }
+
+        // a record left "running" by a previous server process reads back as interrupted
+        let ghost = root.join("cache/labs/jobs/lab-1-999");
+        std::fs::create_dir_all(&ghost).unwrap();
+        write_state(
+            &ghost,
+            &json!({ "job_id": "lab-1-999", "status": "running", "toolkit": "demo" }),
+        );
+        let (_, v) = call(&app, "GET", "/api/labs/jobs/lab-1-999", Body::empty()).await;
+        assert_eq!(v["job"]["status"], "interrupted");
+        let (code, _) = call(&app, "GET", "/api/labs/jobs/..%2Fetc", Body::empty()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // sessions round-trip and list
+        let (code, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/labs/sessions/{sid}"),
+            Body::from(json!({ "toolkit": "demo", "title": "x.dat", "jobs": [id] }).to_string()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let (_, v) = call(
+            &app,
+            "GET",
+            "/api/labs/sessions?toolkit=demo",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(v["sessions"][0]["id"], sid);
+        let (code, _) = call(&app, "PUT", "/api/labs/sessions/BAD", Body::from("{}")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

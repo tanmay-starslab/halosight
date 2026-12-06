@@ -56,6 +56,11 @@ fn sed_run_semaphore() -> &'static Semaphore {
 const PROBE_TIMEOUT_SECS: u64 = 15;
 /// Maximum wall-clock timeout for `POST /api/upstream-sed/run`.
 const RUN_TIMEOUT_SECS: u64 = 60;
+/// Upstream msaexp `fit_redshift` takes ~30-100 s per spectrum (more on wide z ranges).
+/// The worker is killed on timeout, or when the client aborts the request (`kill_on_drop`).
+const MSAEXP_RUN_TIMEOUT_SECS: u64 = 600;
+/// Allowed NIRSpec dispersers for msaexp runs.
+const ALLOWED_MSAEXP_GRATINGS: &[&str] = &["prism", "g140m", "g235m", "g395m"];
 /// Maximum stdout bytes accepted from `scripts/upstream_sed_worker.py`.
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum local photometry/spectrum file size (50 MiB).
@@ -90,6 +95,9 @@ pub struct UpstreamSedPackageStatus {
     pub installed: bool,
     pub version: Option<String>,
     pub install_command: String,
+    /// Managed env this row was probed in (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +156,9 @@ pub struct UpstreamSedRunRequest {
     pub n_steps: usize,
     #[serde(default = "default_seed")]
     pub seed: u64,
+    /// NIRSpec disperser for msaexp (`prism`, `g140m`, `g235m`, `g395m`); inferred when absent.
+    #[serde(default)]
+    pub grating: Option<String>,
 }
 
 fn default_engine() -> String {
@@ -228,14 +239,15 @@ pub struct CornerMarginals {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// Non-redshift fields are null when the engine does not fit them (msaexp fits z only).
 pub struct BestFitSummary {
     pub z: f64,
-    pub log_mstar: f64,
-    pub av_mag: f64,
-    pub log_age_gyr: f64,
-    pub log_z_zsun: f64,
-    pub sfr_msun_yr: f64,
-    pub m_uv: f64,
+    pub log_mstar: Option<f64>,
+    pub av_mag: Option<f64>,
+    pub log_age_gyr: Option<f64>,
+    pub log_z_zsun: Option<f64>,
+    pub sfr_msun_yr: Option<f64>,
+    pub m_uv: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,7 +265,8 @@ pub struct UpstreamSedRunResponse {
     pub reduced_chi2: f64,
     pub dof: usize,
     pub bic: f64,
-    pub log_evidence: f64,
+    /// Null when the engine does not compute an evidence (msaexp chi2 grid).
+    pub log_evidence: Option<f64>,
     pub best_fit: BestFitSummary,
     pub sed_curve: Vec<SedCurvePoint>,
     pub obs_residuals: Vec<ObsResidualPoint>,
@@ -261,6 +274,9 @@ pub struct UpstreamSedRunResponse {
     pub corner_marginals: CornerMarginals,
     pub reproducible_script: String,
     pub bibtex: String,
+    /// Managed env the run used (`envs`); `None`: the default interpreter.
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 /// Resolve `scripts/upstream_sed_worker.py` across repo root, crate test dir, or env override.
@@ -271,12 +287,7 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             return Ok(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/upstream_sed_worker.py"),
-        PathBuf::from("../scripts/upstream_sed_worker.py"),
-        PathBuf::from("../../scripts/upstream_sed_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/upstream_sed_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("upstream_sed_worker.py");
     for c in candidates {
         if c.is_file() {
             return Ok(std::fs::canonicalize(&c).unwrap_or(c));
@@ -288,7 +299,19 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     )
 }
 
+/// Managed env a run of `engine` uses: only run engines route; samplers run inside the
+/// engine's interpreter.
+fn engine_group(engine: &str) -> Option<&'static str> {
+    let e = engine.trim().to_ascii_lowercase();
+    ALLOWED_SED_ENGINES
+        .contains(&e.as_str())
+        .then(|| crate::envs::group_for_toolkit(&e))
+        .flatten()
+}
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
+    (python_exe, group): (&str, Option<&str>),
     mode: &str,
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
@@ -310,9 +333,7 @@ async fn invoke_worker(
     };
 
     let script = resolve_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let python_exe = resolve_python_executable();
-
-    let mut cmd = Command::new(&python_exe);
+    let mut cmd = Command::new(python_exe);
     cmd.arg(&script)
         .arg("--mode")
         .arg(mode)
@@ -333,6 +354,7 @@ async fn invoke_worker(
         }
     }
     cmd.env("MPLBACKEND", "Agg");
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     #[cfg(unix)]
     {
@@ -458,17 +480,71 @@ pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Respo
             .into_response();
     }
 
-    match invoke_worker("status", None, PROBE_TIMEOUT_SECS).await {
-        Ok(bytes) => match serde_json::from_slice::<UpstreamSedStatusResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
-            )
-                .into_response(),
-        },
-        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    let default_python = resolve_python_executable();
+    let parsed = invoke_worker((&default_python, None), "status", None, PROBE_TIMEOUT_SECS)
+        .await
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Invalid worker status JSON: {e}"),
+                )
+            })
+        });
+    let mut val = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+    };
+    overlay_managed_status(&state, &mut val).await;
+    match serde_json::from_value::<UpstreamSedStatusResponse>(val) {
+        Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Invalid worker status JSON: {e}") })),
+        )
+            .into_response(),
     }
+}
+
+/// Rows of engines that run in an installed managed env describe that env; the engine list and
+/// count follow. Sampler rows stay those of the default interpreter.
+async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
+    let groups = state
+        .envs
+        .managed_groups(ALLOWED_SED_ENGINES.iter().copied());
+    if groups.is_empty() {
+        return;
+    }
+    for (g, py) in groups {
+        let probe = invoke_worker((&py, Some(g)), "status", None, PROBE_TIMEOUT_SECS)
+            .await
+            .map_err(|(_, e)| e)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        crate::envs::overlay_status_rows(
+            val,
+            &probe,
+            g,
+            ("packages", "name", "installed"),
+            engine_group,
+        );
+    }
+    let rows = val["packages"].as_array().cloned().unwrap_or_default();
+    let installed = |p: &&serde_json::Value| p["installed"] == true;
+    val["installed_count"] = serde_json::json!(rows.iter().filter(installed).count());
+    val["upstream_engines_available"] = rows
+        .iter()
+        .filter(installed)
+        .filter(|p| {
+            // the worker's own rule (`handle_status`)
+            matches!(
+                p["category"].as_str(),
+                Some("jwst_spectroscopy" | "sed_modeling" | "spectroscopy" | "cosmology_lensing")
+            )
+        })
+        .map(|p| p["name"].clone())
+        .collect();
 }
 
 /// `POST /api/upstream-sed/load-photometry`
@@ -550,7 +626,16 @@ pub async fn upstream_sed_load_photometry_handler(
         }
     };
 
-    match invoke_worker("load-photometry", Some(&payload), PROBE_TIMEOUT_SECS).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = resolve_python_executable();
+    match invoke_worker(
+        (&default_python, None),
+        "load-photometry",
+        Some(&payload),
+        PROBE_TIMEOUT_SECS,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<LoadPhotometryResponse>(&bytes) {
             Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
             Err(e) => (
@@ -626,6 +711,14 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
             ));
         }
     }
+    if let Some(g) = &req.grating {
+        if !ALLOWED_MSAEXP_GRATINGS.contains(&g.trim().to_ascii_lowercase().as_str()) {
+            return Err(format!(
+                "Unsupported grating '{g}'. Allowed: {}",
+                ALLOWED_MSAEXP_GRATINGS.join(", ")
+            ));
+        }
+    }
     if !(8..=64).contains(&req.n_walkers) {
         return Err("n_walkers must be between 8 and 64".to_string());
     }
@@ -665,9 +758,24 @@ pub async fn upstream_sed_run_handler(
         }
     };
 
-    match invoke_worker("run", Some(&payload), RUN_TIMEOUT_SECS).await {
+    let timeout = if req.engine.trim().eq_ignore_ascii_case("msaexp") && req.data_kind == "spectrum_1d" {
+        MSAEXP_RUN_TIMEOUT_SECS
+    } else {
+        RUN_TIMEOUT_SECS
+    };
+    let (python, group) = match engine_group(&req.engine) {
+        Some(_) => state.envs.toolkit_python(
+            &req.engine.trim().to_ascii_lowercase(),
+            resolve_python_executable,
+        ),
+        None => (resolve_python_executable(), None),
+    };
+    match invoke_worker((&python, group), "run", Some(&payload), timeout).await {
         Ok(bytes) => match serde_json::from_slice::<UpstreamSedRunResponse>(&bytes) {
-            Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
+            Ok(mut parsed) => {
+                parsed.env_group = group.map(str::to_string);
+                (StatusCode::OK, Json(parsed)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("Invalid SED run JSON: {e}") })),
@@ -705,8 +813,16 @@ mod tests {
             n_walkers: 16,
             n_steps: 80,
             seed: 7,
+            grating: None,
         };
         assert!(validate_run_request(&req).is_err());
+
+        let mut bad_grating = req.clone();
+        bad_grating.engine = "msaexp".to_string();
+        bad_grating.grating = Some("g999x; rm".to_string());
+        assert!(validate_run_request(&bad_grating).is_err());
+        bad_grating.grating = Some("G395M".to_string());
+        assert!(validate_run_request(&bad_grating).is_ok());
 
         req.engine = "msaexp".to_string();
         req.priors.insert("z".to_string(), [5.0, 2.0]);

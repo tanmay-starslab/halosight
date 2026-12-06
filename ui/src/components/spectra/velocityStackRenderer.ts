@@ -7,7 +7,7 @@ import {
   type SubsetFluxOverlaySeries,
 } from '../../lib/velocityBrush';
 import type { IonSpectrum, LosProfileSample, SpectralBand, StudioState } from '../../types';
-import { drawMathText, measureMathText } from '../../utils/mathFormat';
+import { drawMathText, measureMathText, spaceIonLabel } from '../../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../../utils/typography';
 import type {
   ActiveHostedSummary,
@@ -506,7 +506,7 @@ export function drawVelocityStackCanvas(
     ctx.fillStyle = isSelected ? pal.accentText : pal.textPrimary;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(spec.label, dotX + 7, midY + 0.5);
+    ctx.fillText(spaceIonLabel(spec.label), dotX + 7, midY + 0.5);
     ctx.restore();
 
     // Right-aligned tabular log N (11.5px) OR inline windowed caliper readout (W ... mÅ  N ...)

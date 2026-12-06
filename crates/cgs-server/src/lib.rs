@@ -8,6 +8,8 @@ pub mod api_helpers;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
+pub mod backends_install;
+pub mod envs;
 pub mod bayesian_api;
 pub(crate) mod binary_payload;
 pub mod blazar_neutrino_api;
@@ -84,6 +86,8 @@ pub mod proto_disk_api;
 pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
+pub mod pty_api;
+pub mod labs_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
@@ -99,6 +103,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
+pub mod star_hsml;
 pub mod starforge_api;
 pub mod stellar_evo_api;
 pub mod stellar_wind_api;
@@ -410,6 +415,8 @@ pub struct CachedVoronoiIndex {
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
+    /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
+    pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
@@ -458,8 +465,11 @@ pub struct AppState {
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
+    pub labs: labs_api::LabsState,
     pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
+    /// App-managed Python environments for upstream toolkits (`/api/envs*`).
+    pub envs: Arc<envs::EnvsManager>,
     /// Per-server 2-slot concurrency semaphore guarding `POST /api/export/fits-2d` before body buffering.
     pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
@@ -537,6 +547,7 @@ impl AppState {
         Self {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
+            star_hsml: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
@@ -589,8 +600,10 @@ impl AppState {
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
             upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
+            labs: labs_api::LabsState::default(),
             worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
+            envs: Arc::new(envs::EnvsManager::from_env()),
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -700,6 +713,12 @@ impl AppState {
     /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
     pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
         self.remote_ssh = manager;
+        self
+    }
+
+    /// Override the managed-environments manager (tests use a temp root and a fake uv).
+    pub fn with_envs_manager(mut self, envs: envs::EnvsManager) -> Self {
+        self.envs = Arc::new(envs);
         self
     }
 
@@ -1068,6 +1087,17 @@ impl AppState {
         source: String,
     ) -> SnapshotOpenResponse {
         let index = SpatialIndex::build(&snapshot);
+        self.install_indexed_snapshot(snapshot, index, source)
+    }
+
+    /// Install a snapshot whose KD-tree was already built, so a caller can check for
+    /// cancellation between the (slow) build and the swap.
+    pub fn install_indexed_snapshot(
+        &self,
+        snapshot: GasSnapshot,
+        index: SpatialIndex,
+        source: String,
+    ) -> SnapshotOpenResponse {
         let build_ms = index.build_ms;
         let meta = snapshot.meta.clone();
         let entry = Arc::new(LoadedSnapshot {
@@ -1559,6 +1589,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
+        .route("/api/backends/install", post(backends_install::backends_install_handler))
+        .route("/api/envs", get(envs::envs_status_handler))
+        .route("/api/envs/cache", delete(envs::envs_clear_cache_handler))
+        .route("/api/envs/ops/{op}/events", get(envs::envs_events_handler))
+        .route("/api/envs/ops/{op}/cancel", post(envs::envs_cancel_handler))
+        .route("/api/envs/{group}/{action}", post(envs::envs_action_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
@@ -1792,6 +1828,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/sessions/{id}/clear",
             post(terminal_api::session_clear_handler),
         )
+        .route("/api/terminal/pty", get(pty_api::pty_ws_handler))
         // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
         .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
         .route(
@@ -2117,6 +2154,26 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/upstream/browse",
             get(upstream_runner::upstream_browse_handler),
         )
+        // Shared lab framework: manifest-driven toolkits run their upstream package as jobs
+        .route("/api/labs", get(labs_api::labs_list_handler))
+        .route("/api/labs/run", post(labs_api::lab_run_handler))
+        .route("/api/labs/jobs", get(labs_api::lab_jobs_list_handler))
+        .route("/api/labs/jobs/{id}", get(labs_api::lab_job_get_handler))
+        .route("/api/labs/jobs/{id}/cancel", post(labs_api::lab_job_cancel_handler))
+        .route("/api/labs/jobs/{id}/log", get(labs_api::lab_job_log_handler))
+        .route("/api/labs/jobs/{id}/export", get(labs_api::lab_job_export_handler))
+        .route("/api/labs/jobs/{id}/files/{*path}", get(labs_api::lab_job_file_handler))
+        .route("/api/labs/sessions", get(labs_api::lab_sessions_list_handler))
+        .route(
+            "/api/labs/sessions/{sid}",
+            get(labs_api::lab_session_get_handler).put(labs_api::lab_session_put_handler),
+        )
+        .route(
+            "/api/labs/sessions/{sid}/inputs/{slot}",
+            post(labs_api::lab_upload_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(labs_api::MAX_UPLOAD_BYTES as usize)),
+        )
+        .route("/api/labs/{id}", get(labs_api::lab_get_handler))
         // Phase B3: Real Upstream Photoionization, Radiative Transfer & Nebular Pipeline Wrapper
         .route(
             "/api/upstream-rt/status",
@@ -3616,49 +3673,39 @@ fn validate_bagpipes_request(req: &cgs_core::BagpipesRunRequest) -> Result<(), S
             return Err(format!("{name} must be finite, got {val}"));
         }
     }
-    if req.redshift < 0.0 {
-        return Err(format!("redshift must be >= 0, got {}", req.redshift));
-    }
-    if req.metallicity_zsun <= 0.0 {
-        return Err(format!(
-            "metallicity_zsun must be > 0, got {}",
-            req.metallicity_zsun
-        ));
-    }
-    if req.tau_gyr <= 0.0 {
-        return Err(format!("tau_gyr must be > 0, got {}", req.tau_gyr));
-    }
-    if req.age_gyr <= 0.0 {
-        return Err(format!("age_gyr must be > 0, got {}", req.age_gyr));
-    }
-    if req.av_mag < 0.0 {
-        return Err(format!("av_mag must be >= 0, got {}", req.av_mag));
-    }
-    if req.dust_eta <= 0.0 {
-        return Err(format!("dust_eta must be > 0, got {}", req.dust_eta));
-    }
-    if req.velocity_dispersion_kms <= 0.0 {
-        return Err(format!(
-            "velocity_dispersion_kms must be > 0, got {}",
-            req.velocity_dispersion_kms
-        ));
-    }
-    if req.spec_snr <= 0.0 {
-        return Err(format!("spec_snr must be > 0, got {}", req.spec_snr));
-    }
-    if req.phot_snr <= 0.0 {
-        return Err(format!("phot_snr must be > 0, got {}", req.phot_snr));
+    // Same bounds the core clamps to (tau_gyr/age_gyr vs. cosmic age are clamped and reported).
+    if let Some(msg) = req.range_error() {
+        return Err(msg);
     }
     Ok(())
 }
 
-/// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.
+/// POST `/api/toolkits/bagpipes/run` — Bagpipes Spectro-Photometric Galaxy Studio.
+///
+/// Defaults are seeded from `preset_id` (e.g. `{"preset_id": "jwst_highz_z6"}` runs that preset)
+/// and any explicitly supplied JSON keys override them.
 async fn bagpipes_run_handler(
-    axum::Json(req): axum::Json<cgs_core::BagpipesRunRequest>,
+    axum::Json(raw_payload): axum::Json<serde_json::Value>,
 ) -> Result<
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
+    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+        for (k, v) in override_map {
+            if !v.is_null() {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let req: cgs_core::BagpipesRunRequest = serde_json::from_value(base).map_err(|err| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Bagpipes request: {err}") })),
+        )
+    })?;
     if let Err(msg) = validate_bagpipes_request(&req) {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,
@@ -3723,6 +3770,12 @@ async fn prospector_run_handler(
             axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {err}") })),
         )
     })?;
+    if let Some(msg) = req.observed_photometry_error() {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {msg}") })),
+        ));
+    }
 
     let resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req))
         .await

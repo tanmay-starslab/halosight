@@ -27,7 +27,7 @@ import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
 from .jupyter import (
-    CgsResponse,
+    CgsResponse,  # noqa: F401  (re-exported for `from cgs_client.client import CgsResponse`)
     HaloSightWidget,
     embed_workbench,
     render_client_html,
@@ -1867,7 +1867,7 @@ class CgsClient:
         return self.toolkit_run("powderday", body)
 
     def grizli_status(self) -> dict[str, Any]:
-        """Query Dual-Engine grizli JWST/HST slitless grism bridge readiness (`GET /api/toolkits/grizli/status`)."""
+        """Report the synthetic grism engine and whether Python grizli is installed (`GET /api/toolkits/grizli/status`)."""
         return self.toolkit_status("grizli")
 
     def grizli_run(
@@ -1875,7 +1875,7 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run Dual-Engine grizli multi-PA 2D grism forward-modeling, p(z) fitting, and 2D line maps."""
+        """Run the synthetic multi-PA grism forward model (not upstream grizli): p(z) fit and measured line fluxes."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("grizli", body)
@@ -1933,7 +1933,7 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Solve a velocity-anisotropic phase-space-truncated equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
+        """Solve a velocity-anisotropic, radially tapered equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("pianistpy", body)

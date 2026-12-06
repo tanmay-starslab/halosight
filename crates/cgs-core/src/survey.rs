@@ -9,7 +9,7 @@
 //! 3D ray endpoints `(p0_kpc, p1_kpc)` for direct 3D viewport rendering and instant jump-to-ray
 //! 16-ion Voigt spectrum synthesis.
 
-use crate::absorbers::{default_log_n_min, spice_extract, Absorber, SpiceConfig};
+use crate::absorbers::{spice_extract, Absorber, SpiceConfig};
 use crate::ionization::{
     IonId, IonizationModel, ALL_IONS, NUM_IONS,
 };
@@ -1199,7 +1199,6 @@ pub fn cast_sightline_survey(
             for &(cell_idx, _s_mid, dl_kpc) in &segments {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
                 let temp = snapshot.temp_k[cell_idx] as f64;
-                let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
                 if nh.is_finite() && nh > peak_nh_cm3 {
                     peak_nh_cm3 = nh;
                 }
@@ -1209,8 +1208,7 @@ pub fn cast_sightline_survey(
                 covered_path_kpc += dl_kpc;
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
-                let mut dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
-                snapshot.apply_snapshot_hi(cell_idx, &mut dens);
+                let dens = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
                 for k in 0..NUM_IONS {
                     col_cm2[k] += dens[k] * dl_cm;
                 }
@@ -1279,13 +1277,13 @@ pub fn cast_survey_absorber_catalog(
     let n_radial_bins = cfg.radial_bins.clamp(1, MAX_ABSORBER_RADIAL_BINS);
     let plan = plan_survey_rays(snapshot, &cfg.survey, 1);
     let model = cfg.survey.ionization_model;
-    let spice = cfg.spice;
+    let spice = cfg.spice.clone();
 
     if snapshot.is_empty() {
         let ion_summaries = target_ions
             .iter()
             .map(|&ion| {
-                let log_n_min = spice.log_n_min.unwrap_or_else(|| default_log_n_min(ion));
+                let log_n_min = spice.log_n_min_for(ion);
                 IonCatalogSummary {
                     ion: ion.spec().name.to_string(),
                     log_n_min,
@@ -1367,8 +1365,7 @@ pub fn cast_survey_absorber_catalog(
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 covered_path_kpc += dl_kpc;
                 total_nh_cm2 += nh * dl_cm;
-                let mut ion_densities = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
-                snapshot.apply_snapshot_hi(cell_idx, &mut ion_densities);
+                let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
                 for k in 0..NUM_IONS {
                     col_cm2[k] += ion_densities[k] * dl_cm;
                 }
@@ -1519,7 +1516,7 @@ pub fn cast_survey_absorber_catalog(
         .enumerate()
         .map(|(ii, &ion)| {
             let name = ion.spec().name;
-            let log_n_min = spice.log_n_min.unwrap_or_else(|| default_log_n_min(ion));
+            let log_n_min = spice.log_n_min_for(ion);
             let all_log_n = std::mem::take(&mut per_ion_all_log_n[ii]);
             let n_covered_rays = per_ion_covered_rays[ii];
             let bin_covered = &per_ion_bin_covered[ii];
@@ -1614,6 +1611,7 @@ pub fn cast_survey_absorber_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::absorbers::{default_log_n_min, LogNMin};
     use crate::kinematics::fold_azimuth_deg;
     use crate::math_util::norm3;
 
@@ -1803,7 +1801,7 @@ mod tests {
                 seed: 1234,
                 ionization_model: IonizationModel::Cloudy17Fg11,
             },
-            spice,
+            spice: spice.clone(),
             ions: Vec::new(),
             radial_bins: 1,
         };
@@ -1961,7 +1959,7 @@ mod tests {
         let strong_hi_thresh = 0.5 * (hi_in_med + hi_out_med);
         let strong_cfg = SurveyAbsorberCatalogConfig {
             spice: SpiceConfig {
-                log_n_min: Some(strong_hi_thresh),
+                log_n_min: Some(LogNMin::All(strong_hi_thresh)),
                 ..SpiceConfig::default()
             },
             ions: vec![IonId::HI],

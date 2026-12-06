@@ -183,3 +183,65 @@ def test_star_bbox_wraps_across_the_periodic_edge(br, tmp_path: Path) -> None:
     _write_stars(path, coords)
     out = _stars(br, [path], bbox=(-5.0, 45.0, 45.0, 5.0, 55.0, 55.0), periodic_box=100.0)
     assert out["x_kpc"].size == 2
+
+
+def _rotating_box(path: Path, comoving: bool) -> None:
+    """A box filled with gas plus a dense ring in the y-z plane spinning about +x at the centre."""
+    rng = np.random.default_rng(7)
+    box = 1000.0
+    fill = rng.uniform(0.0, box, size=(2_000, 3))
+    phi = np.linspace(0.0, 2.0 * np.pi, 200, endpoint=False)
+    ring = np.full((200, 3), box / 2)
+    ring[:, 1] += 5.0 * np.cos(phi)
+    ring[:, 2] += 5.0 * np.sin(phi)
+    vels = np.zeros((2_200, 3))
+    vels[2_000:, 1] = -100.0 * np.sin(phi)
+    vels[2_000:, 2] = 100.0 * np.cos(phi)
+    extra = {"ComovingIntegrationOn": int(comoving), "Omega0": 0.3 if comoving else 0.0}
+    _write(path, np.vstack([fill, ring]), box, vels=vels, header_extra=extra)
+    with h5py.File(path, "r+") as f:
+        rho = f["PartType0/Density"][...]
+        rho[2_000:] = 1e-2  # densest cells: the load centres on the ring
+        f["PartType0/Density"][...] = rho
+
+
+def test_uncropped_cosmological_box_keeps_the_simulation_axes(br, tmp_path: Path) -> None:
+    path = tmp_path / "box.hdf5"
+    _rotating_box(path, comoving=True)
+    meta, *_ = br.load_parttype0_multifile(str(path))
+    assert meta["xhat"] == (1.0, 0.0, 0.0) and meta["yhat"] == (0.0, 1.0, 0.0)
+    assert meta["lhat"] == (0.0, 0.0, 1.0)
+
+
+def test_isolated_run_still_rotates_into_the_disk_frame(br, tmp_path: Path) -> None:
+    path = tmp_path / "iso.hdf5"
+    _rotating_box(path, comoving=False)
+    meta, *_ = br.load_parttype0_multifile(str(path))
+    np.testing.assert_allclose(meta["lhat"], (1.0, 0.0, 0.0), atol=1e-6)
+
+
+def test_cropped_cosmological_load_still_rotates_into_the_disk_frame(br, tmp_path: Path) -> None:
+    path = tmp_path / "box.hdf5"
+    _rotating_box(path, comoving=True)
+    meta, *_ = br.load_parttype0_multifile(str(path), center_kpc=(500.0, 500.0, 500.0), radius_kpc=50.0)
+    np.testing.assert_allclose(meta["lhat"], (1.0, 0.0, 0.0), atol=1e-6)
+
+
+def test_simba_gizmo_default_units_are_notes_not_warnings(br, tmp_path: Path) -> None:
+    import hdf5_fixture
+
+    # GIZMO User Guide, "Snapshot & Initial Condition Files > Units": 1 h^-1 kpc, 1e10 h^-1 Msun, 1 km/s.
+    assert (br.UNIT_LENGTH_CM, br.UNIT_MASS_G, br.UNIT_VEL_CMS) == (3.085678e21, 1.989e43, 1.0e5)
+    simba, fire = tmp_path / "simba.hdf5", tmp_path / "fire.hdf5"
+    hdf5_fixture.write_fixture(str(simba), "simba")
+    hdf5_fixture.write_fixture(str(fire), "fire")
+    *_, stats = br.load_parttype0_multifile(str(simba))
+    # The fixture has no Velocities on purpose (identity disk frame); that is the only warning left.
+    assert stats["unit_warnings"] == ["Gas Velocities not found; velocities set to 0 km/s"]
+    notes ="\n".join(stats["unit_notes"])
+    for key in ("UnitLength_in_cm", "UnitMass_in_g", "UnitVelocity_in_cm_per_s", "ComovingIntegrationOn"):
+        assert key in notes
+    # Other codes keep the same fallbacks as warnings.
+    *_, stats = br.load_parttype0_multifile(str(fire))
+    assert any("ComovingIntegrationOn" in w for w in stats["unit_warnings"])
+    assert stats["unit_notes"] == []

@@ -49,7 +49,6 @@ UNIT_LENGTH_CM = 3.085678e21  # 1 kpc in cm
 UNIT_VEL_CMS = 1.0e5          # 1 km/s in cm/s
 MSUN_G = 1.98847e33
 YR_TO_S = 3.15576e7
-AREPO_B_TO_UG = 2.60          # Arepo/Gadget B code unit -> physical uG via (h / a^2) * 2.60
 
 # CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
 CGS1_VERSION = 4
@@ -60,6 +59,9 @@ CGS1_FLAG_DUST = 1 << 3
 CGS1_FLAG_STAR_KINEMATICS = 1 << 4
 CGS1_FLAG_BLACK_HOLES = 1 << 5
 CGS1_FLAG_ELEMENT_ABUNDANCES = 1 << 6
+# Per-cell hydrogen mass fraction X_H (the one n_H was built with), so n_X / n_H = (X_el / X_H)(m_H / m_X)
+# is exact downstream (#1448). Written right after the element block; readers without it use 0.76.
+CGS1_FLAG_H_MASS_FRACTION = 1 << 7
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -77,6 +79,7 @@ SLAB_ROWS = 524_288
 SIMBA_GAS_FIELDS = frozenset({"GrackleHI", "Dust_Masses", "NWindLaunches", "FractionH2", "DelayTime"})
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
 ENZO_GRID_RE = re.compile(r"^Grid\d+$")
+FIRE_NAME_RE = re.compile(r"\bfire\b")
 
 
 def _open_h5(path: str):
@@ -178,6 +181,46 @@ def _attr_int_list(val: Any) -> list[int]:
         return [int(val)]
     except Exception:
         return []
+
+
+def _positive_unit(val: Any, name: str) -> float:
+    """A code-unit attribute that is present must be finite and > 0; anything else is a broken file."""
+    v = _attr_float(val, None)
+    if v is None or v <= 0.0:
+        raise ValueError(f"Snapshot unit attribute {name!r} must be a finite positive number, got {val!r}")
+    return v
+
+
+# SWIFT kernel_gamma = H/h for 3D runs, from SWIFT src/kernel_hydro.h (keyed by its kernel_name).
+# SWIFT writes SmoothingLengths as h ("FWHM of the kernel", SPHENIX hydro_io.h); the support radius
+# is H = kernel_gamma * h, written to /HydroScheme "Kernel gamma" (src/hydro_properties.c).
+SWIFT_KERNEL_GAMMA_3D = {
+    "Cubic spline (M4)": math.sqrt(10.0 / 3.0),
+    "Quartic spline (M5)": math.sqrt(375.0 / 92.0),
+    "Quintic spline (M6)": math.sqrt(135.0 / 28.0),
+    "Wendland C2": math.sqrt(15.0 / 4.0),
+    "Wendland C4": math.sqrt(39.0 / 8.0),
+    "Wendland C6": math.sqrt(6.0),
+}
+# SWIFT configure.ac: --with-kernel default is cubic-spline.
+SWIFT_DEFAULT_KERNEL = "Cubic spline (M4)"
+
+
+def _swift_kernel_gamma(f, warn) -> float:
+    """H/h for a SWIFT snapshot: /HydroScheme "Kernel gamma", else the "Kernel function" name, else
+    SWIFT's default cubic spline (with a warning)."""
+    hs = f["HydroScheme"].attrs if "HydroScheme" in f else {}
+    g = _attr_float(hs, "Kernel gamma", None)
+    if g is not None and g > 1.0:
+        return g
+    name = _attr_str(hs, "Kernel function", "")
+    if name in SWIFT_KERNEL_GAMMA_3D:
+        return SWIFT_KERNEL_GAMMA_3D[name]
+    warn(
+        "SWIFT HydroScheme Kernel gamma not found; SmoothingLengths scaled to support radius "
+        f"assuming SWIFT's default {SWIFT_DEFAULT_KERNEL} kernel"
+    )
+    return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
 
 
 def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
@@ -290,13 +333,16 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     readme = _attr_str(header.get("ReadMe", "")).lower()
     run_label = _attr_str(header.get("RunLabel", "")).lower()
     base_lower = os.path.basename(path).lower()
+    # Slimmed cutouts rename every code's fields to the TNG schema (GFM_*), so the run name they
+    # keep in CutoutInfo.Selection["source"] is the only record of the code that made them.
+    source = _cutout_source(f)
 
     # SIMBA / MUFASA: two or more of the SIMBA-specific gas fields (same rule as Rust
     # SimCodeKind::detect_from_hdf5_schema, pinned by scripts/tests/simba_detection_cases.json),
     # or the run name in the header. AGS-Softening alone is generic GIZMO, not SIMBA.
     if (
         len(SIMBA_GAS_FIELDS & pt0_keys) >= 2
-        or any(tok in sim_name or tok in readme for tok in ("simba", "mufasa"))
+        or any(tok in sim_name or tok in readme or tok in source for tok in ("simba", "mufasa"))
     ):
         return "SIMBA", 3
 
@@ -320,6 +366,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     if (
         "feedback in realistic environments" in readme
         or "fire" in readme
+        or FIRE_NAME_RE.search(sim_name)
+        or FIRE_NAME_RE.search(source)
         or "Compactify_Version" in h_keys
         or ("SmoothingLength" in pt0_keys and "Metallicity" in pt0_keys and "GFM_Metallicity" not in pt0_keys)
     ):
@@ -335,8 +383,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     ):
         return "AREPO/TNG", 0
 
-    # Grid / AMR codes
-    if "prim" in f or "rho" in f:
+    # Grid / AMR codes. Athena++ .athdf files carry these root attributes (outputs/athena_hdf5.cpp).
+    if ATHENA_ROOT_ATTRS <= set(getattr(f, "attrs", {}).keys()):
         return "Athena++", 5
     if "hydro" in f:
         return "RAMSES", 6
@@ -351,6 +399,17 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
 
     return "Generic", 1
 
+
+def _cutout_source(f) -> str:
+    """Lower-case CutoutInfo.Selection["source"] ("fire-2 m12i_res7100 snapshot 600"), or ""."""
+    try:
+        sel = json.loads(_attr_str(f["CutoutInfo"].attrs["Selection"]))
+        return str(sel.get("source", "")).lower() if isinstance(sel, dict) else ""
+    except Exception:
+        return ""
+
+
+ATHENA_ROOT_ATTRS = frozenset({"RootGridX1", "RootGridSize", "MeshBlockSize", "DatasetNames", "VariableNames"})
 
 MAX_NPY_HEADER_BYTES = 65536
 
@@ -481,8 +540,9 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
 
 
 def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
-    """Honor EAGLE/SWIFT per-dataset `CGSConversionFactor`, `aexp-scale-exponent`,
-    and `h-scale-exponent` attributes when present on an HDF5 dataset."""
+    """Honor EAGLE per-dataset `CGSConversionFactor`, `aexp-scale-exponent` and `h-scale-exponent`
+    attributes. SWIFT writes different names ("Conversion factor to CGS (...)", "a-scale exponent"),
+    so this returns None for SWIFT and the SWIFT branch scales from the Units group instead."""
     if dset is None or not hasattr(dset, "attrs"):
         return None
     attrs = dset.attrs
@@ -531,12 +591,17 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
     `Parameters` group, then the EAGLE/SWIFT `Units` group, then GIZMO aliases
     (SWIFT: `Unit length in cgs (U_L)`, U_V = U_L / U_t).
-    Every fallback to a default is recorded in `warnings`."""
+    Every fallback to a default is recorded in `warnings`, except the GIZMO defaults on SIMBA
+    files, which go to `notes` (SIMBA writes no Unit* attributes and is always a cosmological run)."""
     header = f["Header"].attrs if "Header" in f else {}
     params = f["Parameters"].attrs if "Parameters" in f else {}
     units_grp = f["Units"].attrs if "Units" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
     warnings: list[str] = []
+    notes: list[str] = []
+    # GIZMO User Guide, "Snapshot & Initial Condition Files > Units": params.txt defaults are
+    # 1 h^-1 kpc, 10^10 h^-1 Msun and 1 km/s, i.e. UNIT_LENGTH_CM, UNIT_MASS_G, UNIT_VEL_CMS.
+    gizmo_default = notes if sim_code == "SIMBA" else warnings
 
     def lookup(*keys):
         for grp in (header, params, units_grp):
@@ -548,15 +613,23 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     def unit(keys, default, label):
         v = lookup(*keys)
         if v is None:
-            warnings.append(f"{keys[0]} not found, assuming {label}")
+            gizmo_default.append(f"{keys[0]} not found, assuming {label}")
             return default
-        return _attr_float(v, default)
+        return _positive_unit(v, keys[0])
 
     if sim_code == "SWIFT" and "Units" in f:
         u_attrs = f["Units"].attrs
-        unit_len_cm = _attr_float(u_attrs.get("Unit length in cgs (U_L)", 3.085678e24), 3.085678e24)
-        unit_mass_g = _attr_float(u_attrs.get("Unit mass in cgs (U_M)", UNIT_MASS_G), UNIT_MASS_G)
-        unit_time_s = _attr_float(u_attrs.get("Unit time in cgs (U_t)", 0.0), 0.0)
+
+        def swift_unit(key, default, label):
+            if key not in u_attrs:
+                if default is not None:
+                    warnings.append(f"{key} not found, assuming {label}")
+                return default
+            return _positive_unit(u_attrs[key], key)
+
+        unit_len_cm = swift_unit("Unit length in cgs (U_L)", 3.085678e24, "Mpc")
+        unit_mass_g = swift_unit("Unit mass in cgs (U_M)", UNIT_MASS_G, "1e10 Msun")
+        unit_time_s = swift_unit("Unit time in cgs (U_t)", None, "") or 0.0
         if unit_time_s > 0.0:
             unit_vel_cms = unit_len_cm / unit_time_s
         else:
@@ -597,7 +670,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         if has_cosmo_group or has_nonzero_omega or z > 0.0:
             comoving = True
             if not has_cosmo_group:
-                warnings.append(
+                gizmo_default.append(
                     "ComovingIntegrationOn not found; assuming comoving units from header cosmology "
                     "(set ComovingIntegrationOn=0 for isolated runs)"
                 )
@@ -613,6 +686,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
         "time": _attr_float(header.get("Time", 0.0), 0.0),
         "warnings": warnings,
+        "notes": notes,
     }
 
 
@@ -654,6 +728,79 @@ def _extract_cosmology_and_box(
     return z, a, h, box_size_kpc, omega_m, omega_lambda
 
 
+def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
+    """Header-only manifest of an Athena++ dump: code-unit domain, mesh and variables.
+
+    No cosmology: Athena++ runs carry none, so redshift, hubble and the Omegas are null. The box
+    size in kpc is reported only when units are known (`_athena_options`).
+    """
+    lo = [float(attrs[f"RootGridX{d}"][0]) for d in (1, 2, 3)]
+    hi = [float(attrs[f"RootGridX{d}"][1]) for d in (1, 2, 3)]
+    mb = [int(v) for v in attrs["MeshBlockSize"]]
+    nblocks = int(attrs.get("NumMeshBlocks", 0))
+    variables = [_attr_str(v) for v in attrs["VariableNames"]]
+    box_size_kpc = units = None
+    units_error = None
+    try:
+        opts = _athena_options(path)
+        units = {k: list(v) for k, v in opts["units_override"].items()}
+        num, unit = opts["units_override"]["length_unit"]
+        try:
+            import unyt
+
+            box_size_kpc = float(max(h - l for l, h in zip(lo, hi)) * unyt.unyt_quantity(num, unit).to("kpc").v)
+        except ImportError:
+            pass
+    except ValueError as exc:
+        units_error = str(exc)
+    return {
+        "path": path,
+        "resolved_path": os.path.abspath(path),
+        "format": "athdf",
+        "sim_code": "Athena++",
+        "code_type_id": 5,
+        "shard_count": 1,
+        "num_files_header": 1,
+        "shards": [os.path.abspath(path)],
+        "total_bytes": int(os.path.getsize(path)),
+        "redshift": None,
+        "box_size_kpc": box_size_kpc,
+        "hubble": None,
+        "omega_m": None,
+        "omega_lambda": None,
+        "is_cutout": False,
+        "coordinates": _attr_str(attrs.get("Coordinates", b"")),
+        "time_code": float(attrs.get("Time", 0.0)),
+        "cycle": int(attrs.get("NumCycles", 0)),
+        "domain_left_code": lo,
+        "domain_right_code": hi,
+        "root_grid_size": [int(v) for v in attrs["RootGridSize"]],
+        "root_grid_ratio": [float(attrs[f"RootGridX{d}"][2]) for d in (1, 2, 3)],
+        "meshblock_size": mb,
+        "num_meshblocks": nblocks,
+        "max_level": int(attrs.get("MaxLevel", 0)),
+        "datasets": [_attr_str(v) for v in attrs["DatasetNames"]],
+        "gas_fields": variables,
+        "code_units": units,
+        "units_error": units_error,
+        "top_groups": [],
+        "header_attrs": sorted(str(k) for k in attrs),
+        "part_types_present": [],
+        "part_counts": {},
+        # Athena++ writes leaf MeshBlocks only, so every cell in the file is a leaf cell.
+        "gas_count": nblocks * mb[0] * mb[1] * mb[2],
+        "dm_count": 0,
+        "stars_count": 0,
+        "bh_count": 0,
+        "total_particles": 0,
+        "star_fields": [],
+        "dm_fields": [],
+        "bh_fields": [],
+        "inspect_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "total_wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
 def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     """
     Fast header-only inspection for HDF5 single files, multi-file shards, `snapdir_*`
@@ -666,6 +813,11 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
     lower = path.lower()
     if os.path.isfile(path) and (lower.endswith(".npz") or lower.endswith(".npy")):
         return inspect_npz_or_npy(path, t0)
+    if os.path.isdir(path):
+        path = _latest_athena_dump(path) or path
+    athena = _athena_root_attrs(path)
+    if athena is not None:
+        return inspect_athena_pp(path, athena, t0)
 
     if primary_only and os.path.isfile(path):
         abs_p = os.path.abspath(path)
@@ -954,6 +1106,36 @@ def _bbox_mask(coords, bbox, periodic_box: float):
     return np.all(np.abs(d) <= 0.5 * (hi - lo), axis=1)
 
 
+def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
+    """Shrinking-sphere centre (Power et al. 2003, MNRAS 338, 14): weighted mean of the
+    points inside a sphere that shrinks by 2.5% per step, until fewer than min(1000, 1% of the
+    input) points remain (at least 8). Distances are minimum-image around `start`, so a
+    clump that straddles a periodic edge is not split, and the result is wrapped into the box."""
+    import numpy as np
+
+    start = np.asarray(start, dtype=np.float64)
+    d = _periodic_diff(np.asarray(coords, dtype=np.float64), start, periodic_box)
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+    n = d.shape[0]
+    if n == 0 or not np.any(w > 0.0):
+        return start
+    stop_n = max(8, min(1000, n // 100))
+    c = np.zeros(3, dtype=np.float64)
+    r = float(np.sqrt(np.max(np.sum(d * d, axis=1)))) * 1.0001
+    r_min = 1e-9 * max(r, 1e-30)
+    while r > r_min:
+        inside = np.sum((d - c) ** 2, axis=1) <= r * r
+        wi = w[inside]
+        if wi.size < stop_n or not np.any(wi > 0.0):
+            break
+        c = np.sum(d[inside] * wi[:, None], axis=0) / float(np.sum(wi))
+        r *= 0.975
+    out = start + c
+    if periodic_box > 0.0:
+        out = np.remainder(out, periodic_box)
+    return out
+
+
 def _estimate_dense_center(
     shards: list[str],
     active_shard_indices: list[int],
@@ -962,81 +1144,58 @@ def _estimate_dense_center(
     mass_scale_msun: float,
     rho_to_cgs: float,
     m0_default: float,
+    periodic_box: float = 0.0,
 ):
-    """Fast bounded-RAM scout pass (< 50 ms typical) to locate the densest halo center."""
+    """Halo centre for a radius crop with no centre given: stream every active cell in bounded
+    chunks, keep the densest 0.5% (at most 1,000,000), then run a periodic shrinking sphere on them,
+    mass-weighted, from the global density peak. Reads Density for every cell, and Coordinates and
+    Masses only for chunks that hold a candidate."""
     import numpy as np
 
     total_active = sum(shard_counts[i] for i in active_shard_indices)
-    sample_coords = []
-    sample_weights = []
-
-    if total_active <= 524_288:
-        # Small cutout: exact dense center from all active cells in one pass
-        for idx in active_shard_indices:
-            n_sh = shard_counts[idx]
-            if n_sh <= 0:
-                continue
-            with _open_h5(shards[idx]) as sf:
-                pt0 = sf["PartType0"]
-                c = np.asarray(pt0["Coordinates"][:], dtype=np.float64) * coord_scale
-                rho_key = _first_present(pt0, ("Density", "Densities"))
-                mass_key = _first_present(pt0, ("Masses", "Mass"))
-                rho = (
-                    np.asarray(pt0[rho_key][:], dtype=np.float64) * rho_to_cgs
-                    if rho_key is not None
-                    else np.ones(c.shape[0], dtype=np.float64)
-                )
-                mass = (
-                    np.asarray(pt0[mass_key][:], dtype=np.float64) * mass_scale_msun
-                    if mass_key is not None
-                    else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
-                )
-                sample_coords.append(c)
-                sample_weights.append(np.maximum(mass * rho, 0.0))
-    else:
-        # Large multi-million snapshot: sample compact contiguous mini-blocks (gzip-chunk-friendly)
-        pick_shards = active_shard_indices[: min(4, len(active_shard_indices))]
-        block_len = 8_192
-        n_blocks = 4
-        for idx in pick_shards:
-            n_sh = shard_counts[idx]
-            if n_sh <= 0:
-                continue
-            with _open_h5(shards[idx]) as sf:
-                pt0 = sf["PartType0"]
-                rho_key = _first_present(pt0, ("Density", "Densities"))
-                mass_key = _first_present(pt0, ("Masses", "Mass"))
-                max_start = max(0, n_sh - block_len)
-                for bi in range(n_blocks):
-                    s0 = int(round(bi * max_start / max(1, n_blocks - 1)))
-                    s1 = min(n_sh, s0 + block_len)
-                    c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64) * coord_scale
-                    rho = (
-                        np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
-                        if rho_key is not None
-                        else np.ones(c.shape[0], dtype=np.float64)
-                    )
-                    mass = (
-                        np.asarray(pt0[mass_key][s0:s1], dtype=np.float64) * mass_scale_msun
-                        if mass_key is not None
-                        else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
-                    )
-                    sample_coords.append(c)
-                    sample_weights.append(np.maximum(mass * rho, 0.0))
-
-    if not sample_coords:
+    if total_active <= 0:
         return np.zeros(3, dtype=np.float64)
-    all_c = np.concatenate(sample_coords, axis=0)
-    all_w = np.concatenate(sample_weights, axis=0)
-    n = all_c.shape[0]
-    if n >= 32:
-        k_top = max(16, int(0.005 * n))
-        top_idx = np.argpartition(all_w, -k_top)[-k_top:]
-        w_top = all_w[top_idx]
-        w_sum = float(np.sum(w_top))
-        if w_sum > 0.0:
-            return np.sum(all_c[top_idx] * w_top[:, None], axis=0) / w_sum
-    return np.median(all_c, axis=0)
+    k_top = int(min(1_000_000, max(16, int(0.005 * total_active))))
+    chunk_rows = 1 << 21
+    cand_rho = np.empty(0, dtype=np.float64)
+    cand_c = np.empty((0, 3), dtype=np.float64)
+    cand_m = np.empty(0, dtype=np.float64)
+    thresh = -np.inf
+    for idx in active_shard_indices:
+        n_sh = shard_counts[idx]
+        if n_sh <= 0:
+            continue
+        with _open_h5(shards[idx]) as sf:
+            pt0 = sf["PartType0"]
+            rho_key = _first_present(pt0, ("Density", "Densities"))
+            mass_key = _first_present(pt0, ("Masses", "Mass"))
+            for s0 in range(0, n_sh, chunk_rows):
+                s1 = min(n_sh, s0 + chunk_rows)
+                rho = (
+                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
+                    if rho_key is not None
+                    else np.ones(s1 - s0, dtype=np.float64)
+                )
+                keep = np.isfinite(rho) & (rho >= thresh)
+                if not np.any(keep):
+                    continue
+                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * coord_scale
+                m = (
+                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * mass_scale_msun
+                    if mass_key is not None
+                    else np.full(int(np.count_nonzero(keep)), m0_default * mass_scale_msun)
+                )
+                cand_rho = np.concatenate([cand_rho, rho[keep]])
+                cand_c = np.concatenate([cand_c, c])
+                cand_m = np.concatenate([cand_m, m])
+                if cand_rho.size > k_top:
+                    top = np.argpartition(cand_rho, -k_top)[-k_top:]
+                    cand_rho, cand_c, cand_m = cand_rho[top], cand_c[top], cand_m[top]
+                    thresh = float(np.min(cand_rho))
+    if cand_rho.size == 0:
+        return np.zeros(3, dtype=np.float64)
+    peak = cand_c[int(np.argmax(cand_rho))]
+    return _shrinking_sphere_center(cand_c, cand_m, peak, periodic_box)
 
 
 def _plan_shard_slices(
@@ -1107,11 +1266,31 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
+# Largest star count the pure-NumPy exact 16-NN path takes when SciPy is missing: O(N^2) time,
+# about 15 s at 10,000 stars and 5 min at 50,000 on one HPC core.
+_NUMPY_KNN_MAX_STARS = 10_000
+
+
+def _knn16_numpy_exact(coords_rel, k_eff):
+    """Exact distance to the k_eff-th nearest other star, by chunked pairwise differences."""
+    import numpy as np
+
+    n = coords_rel.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    rows = max(1, (1 << 22) // max(n, 1))  # bounds each (rows, n, 3) block to ~100 MB
+    for s0 in range(0, n, rows):
+        diff = coords_rel[s0:s0 + rows, None, :] - coords_rel[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        out[s0:s0 + rows] = np.partition(d2, k_eff, axis=1)[:, k_eff]
+    return np.sqrt(np.maximum(out, 0.0))
+
+
 def _compute_adaptive_stellar_hsml(coords_rel):
     """
     Compute adaptive 16-NN stellar smoothing lengths [kpc] clamped to [0.02, 25.0] kpc
-    using scipy.spatial.cKDTree when PartType4 lacks an explicit StellarHsml dataset.
-    Falls back gracefully to exact pairwise / radial-shell scaling if scipy is absent or N < 17.
+    when PartType4 lacks an explicit StellarHsml dataset: scipy.spatial.cKDTree, or the same
+    exact distances from pairwise NumPy when SciPy is absent and N <= _NUMPY_KNN_MAX_STARS.
+    Raises RuntimeError rather than approximating when SciPy is absent for larger N.
     """
     import numpy as np
 
@@ -1121,10 +1300,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
     if n_stars == 1:
         return np.full(1, 0.35, dtype=np.float64)
 
+    coords_rel = np.asarray(coords_rel, dtype=np.float64)
     if n_stars >= 17:
         try:
             from scipy.spatial import cKDTree
-
+        except ImportError:
+            cKDTree = None
+        if cKDTree is not None:
             tree = cKDTree(coords_rel)
             try:
                 dists, _ = tree.query(coords_rel, k=17, workers=-1)
@@ -1132,21 +1314,13 @@ def _compute_adaptive_stellar_hsml(coords_rel):
                 # Older SciPy releases use n_jobs instead of workers
                 dists, _ = tree.query(coords_rel, k=17, n_jobs=-1)
             return np.clip(np.asarray(dists[:, -1], dtype=np.float64), 0.02, 25.0)
-        except Exception:
-            pass
 
-    if n_stars <= 512:
-        k_eff = min(n_stars - 1, 16)
-        diff = coords_rel[:, None, :] - coords_rel[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        part = np.partition(d2, k_eff, axis=1)[:, k_eff]
-        return np.clip(np.sqrt(np.maximum(part, 0.0)), 0.02, 25.0)
-
-    # Large-N pure-NumPy fallback when SciPy is unavailable: radial local density estimator
-    r = np.linalg.norm(coords_rel, axis=1)
-    r_med = max(float(np.median(r)), 0.5)
-    h_est = 0.12 * (r_med / max(n_stars ** (1.0 / 3.0), 1.0)) * (1.0 + 3.0 * (r / r_med) ** 1.35)
-    return np.clip(h_est, 0.02, 25.0)
+    if n_stars > _NUMPY_KNN_MAX_STARS:
+        raise RuntimeError(
+            f"{n_stars} stars have no StellarHsml dataset and SciPy is not installed: "
+            "16-NN smoothing lengths need scipy.spatial.cKDTree (pip install scipy)"
+        )
+    return np.clip(_knn16_numpy_exact(coords_rel, min(n_stars - 1, 16)), 0.02, 25.0)
 
 
 def _load_stars_multifile(
@@ -1168,8 +1342,16 @@ def _load_stars_multifile(
     active_shard_indices: Optional[list[int]] = None,
     chunk_rows: int = SLAB_ROWS,
     code_age: Optional[tuple[float, float]] = None,
+    defer_hsml_path: Optional[str] = None,
+    warn=lambda _msg: None,
+    note=lambda _msg: None,
 ) -> Optional[dict]:
-    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards."""
+    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards.
+
+    With `defer_hsml_path`, stars without an explicit smoothing length keep the 0.35 kpc
+    placeholder and their f64 halo-relative coordinates are saved there (`.npy`), so
+    `--star-hsml-from` can run the same 16-NN computation later, only when stars are rendered.
+    """
     import numpy as np
 
     indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
@@ -1282,6 +1464,8 @@ def _load_stars_multifile(
                 )
                 phot_sel = read_star_field(phot_key)
                 mass_raw = read_star_field(mass_key)
+                if mass_raw is None:
+                    warn("Star Masses not found; placeholder 8.5e4 Msun per star particle")
                 mass_sel = (
                     mass_raw * mass_scale_msun
                     if mass_raw is not None
@@ -1300,6 +1484,7 @@ def _load_stars_multifile(
                 elif sft_full is not None:
                     age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, omega_m or 0.3089, omega_lambda or 0.6911)
                 else:
+                    warn("Star formation times not found; placeholder age 5 Gyr for every star")
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
                 met_raw = read_star_field(met_key)
                 if met_raw is not None:
@@ -1307,6 +1492,7 @@ def _load_stars_multifile(
                         met_raw = met_raw[:, 0]
                     met_sel = np.clip(met_raw / Z_SOLAR, 1e-6, 1e2)
                 else:
+                    warn("Star Metallicity not found; placeholder Z = 1 Zsun for every star")
                     met_sel = np.full(ns, 1.0, dtype=np.float64)
 
                 hsml_sel = np.clip(hsml_sel, 0.02, 25.0)
@@ -1318,6 +1504,7 @@ def _load_stars_multifile(
                     lum_r = np.power(10.0, -0.4 * mr)
                     lum_i = np.power(10.0, -0.4 * mi)
                 else:
+                    note("No stellar photometry in the file; star g/r/i luminosities use fixed M/L ratios")
                     lum_g = mass_sel * (10.0 ** (-0.4 * 5.12))
                     lum_r = mass_sel * (10.0 ** (-0.4 * 4.65))
                     lum_i = mass_sel * (10.0 ** (-0.4 * 4.53))
@@ -1380,7 +1567,12 @@ def _load_stars_multifile(
         met_all = met_all[::sub]
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
-    if not has_explicit_hsml:
+    hsml_deferred = False
+    if not has_explicit_hsml and defer_hsml_path:
+        np.save(defer_hsml_path, coords_rel, allow_pickle=False)
+        hsml_all = np.clip(hsml_all, 0.02, 25.0)
+        hsml_deferred = True
+    elif not has_explicit_hsml:
         hsml_all = _compute_adaptive_stellar_hsml(coords_rel)
     else:
         hsml_all = np.clip(hsml_all, 0.02, 25.0)
@@ -1395,6 +1587,7 @@ def _load_stars_multifile(
         "lum_r": np.ascontiguousarray(lr_all, dtype="<f4"),
         "lum_i": np.ascontiguousarray(li_all, dtype="<f4"),
         "has_kinematics": bool(has_star_kinematics),
+        "hsml_deferred": hsml_deferred,
     }
     if has_star_kinematics:
         out.update({
@@ -1529,6 +1722,7 @@ def load_parttype0_multifile(
     selected_shards: Optional[set[int]] = None,
     brick_ranges: Optional[dict[int, list[tuple[int, int]]]] = None,
     chunk_rows: int = SLAB_ROWS,
+    defer_star_hsml_path: Optional[str] = None,
 ) -> tuple[dict, dict, Optional[dict], dict]:
     """
     Memory-safe, schema-agnostic single-file & multi-file HDF5 subvolume streamer.
@@ -1569,7 +1763,8 @@ def load_parttype0_multifile(
             star_code_age = (units_info["time"], unit_time_gyr)
         m_tab = header0.get("MassTable", [1e-5])
         m0_default = _attr_float(m_tab[0] if len(m_tab) > 0 else 1e-5, 1e-5)
-        if m0_default <= 0.0:
+        m0_from_table = m0_default > 0.0
+        if not m0_from_table:
             m0_default = 1e-5
 
         vel_unit_kms = unit_vel_cms / UNIT_VEL_CMS
@@ -1610,6 +1805,9 @@ def load_parttype0_multifile(
         if nt:
             nhw = _attr_int_list(header0.get("NumPart_Total_HighWord", []))
             hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
+        # SWIFT stores h; the deposit kernels take the support radius H = kernel_gamma * h.
+        hsml_to_support = _swift_kernel_gamma(f0, units_info["warnings"].append) if sim_code == "SWIFT" else 1.0
+        has_box_size = "BoxSize" in header0
 
     # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
     load_warnings = units_info["warnings"]
@@ -1626,7 +1824,9 @@ def load_parttype0_multifile(
             "the snapshot may be incomplete"
         )
 
-    periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
+    if not has_box_size:
+        _warn_once("Header BoxSize not found; periodic wrapping is off")
+    periodic_box = header_box_kpc if (has_box_size and header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
 
     # Determine active shard indices (respecting .cgs-idx shard/brick culling before touching bulk files)
     active_shard_indices: list[int] = []
@@ -1693,6 +1893,7 @@ def load_parttype0_multifile(
                 mass_scale_msun,
                 rho_to_cgs,
                 m0_default,
+                periodic_box,
             )
 
     has_spatial_filter = bbox is not None or radius_sq is not None
@@ -1886,12 +2087,14 @@ def load_parttype0_multifile(
                 if v_sel is not None:
                     v_sel = v_sel * local_vel_scale
                 else:
+                    _warn_once("Gas Velocities not found; velocities set to 0 km/s")
                     v_sel = np.zeros((ns, 3), dtype=np.float64)
 
                 rho_raw = read_field(rho_key)
                 if rho_raw is not None:
                     rho_cgs = rho_raw * local_rho_to_cgs
                 else:
+                    _warn_once("Gas Density not found; placeholder rho = 1e-27 g/cm^3 for every cell")
                     rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
                 xh_sel = None
                 gfm_metals_sel = None
@@ -1920,6 +2123,8 @@ def load_parttype0_multifile(
                 if m_raw is not None:
                     m_sel = m_raw * local_mass_scale_msun
                 else:
+                    if not m0_from_table:
+                        _warn_once("Gas Masses not found and MassTable[0] is 0; placeholder mass = 1e-5 code units")
                     m_sel = np.full(ns, m0_default * local_mass_scale_msun, dtype=np.float64)
 
                 xe_raw = read_field(xe_key)
@@ -1939,6 +2144,7 @@ def load_parttype0_multifile(
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
                     else:
+                        _warn_once("Gas Temperature and InternalEnergy not found; placeholder T = 1e5 K for every cell")
                         t_sel = np.full(ns, 1e5, dtype=np.float64)
                 t_sel = np.clip(t_sel, 10.0, 1e10)
 
@@ -1950,12 +2156,13 @@ def load_parttype0_multifile(
                         z_raw = z_raw[:, 0]
                     z_sel = z_raw / Z_SOLAR
                 else:
+                    _warn_once("Gas Metallicity not found; placeholder Z = 0.3 Zsun for every cell")
                     z_sel = np.full(ns, 0.3, dtype=np.float64)
                 z_sel = np.clip(z_sel, 1e-6, 1e2)
 
                 h_raw = read_field(hsml_key)
                 if h_raw is not None:
-                    h_sel = np.maximum(h_raw * local_coord_scale, 1e-3)
+                    h_sel = np.maximum(h_raw * local_coord_scale * hsml_to_support, 1e-3)
                 else:
                     vol_cm3 = (m_sel * MSUN_G) / np.maximum(rho_cgs, 1e-40)
                     r_cm = (3.0 * vol_cm3 / (4.0 * np.pi)) ** (1.0 / 3.0)
@@ -2009,6 +2216,8 @@ def load_parttype0_multifile(
                                 arr_el = read_dset(eagle_elem[el_name])
                                 if arr_el is not None:
                                     elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
+                    # 8th column: the X_H used for n_H above (per cell, or XH_DEFAULT)
+                    elem_sel = np.column_stack([elem_sel, np.broadcast_to(xh_sel, (ns,))])
                     elem_abund_parts.append(elem_sel)
 
                 coords_parts.append(c_sel)
@@ -2128,22 +2337,23 @@ def load_parttype0_multifile(
     elif cutout_center is not None:
         center = cutout_center
     elif n >= 100:
+        # Same rule as the radius-crop centre: shrinking sphere on the densest 0.5%, from the peak.
         k_top = max(16, int(0.005 * n))
         top_idx = np.argpartition(nh_cm3, -k_top)[-k_top:]
-        w_top = masses_msun[top_idx] * nh_cm3[top_idx]
-        w_sum = float(np.sum(w_top))
-        if w_sum > 0.0:
-            center = np.sum(coords[top_idx] * w_top[:, None], axis=0) / w_sum
-        else:
-            center = np.median(coords, axis=0)
+        peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
+        center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
     else:
         center = np.median(coords, axis=0)
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
+    if not has_box_size:
+        # No header box: size from the loaded cells, not the 1000-code-unit fallback.
+        header_box_kpc = max(2.0 * float(np.max(r_all)), 1.0) if n > 0 else 1.0
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
+    full_box = False
     if radius_kpc is not None and radius_kpc > 0.0:
         box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
         rvir_kpc = max(min(r_p90, float(radius_kpc) * 0.85), 1.0)
@@ -2167,6 +2377,12 @@ def load_parttype0_multifile(
     else:
         box_size_kpc = header_box_kpc
         rvir_kpc = max(r_p90, 1.0)
+        # Uncropped cosmological box: keep the simulation axes, since one galaxy's disk
+        # must not set the frame of the whole volume. Isolated runs keep their disk frame.
+        full_box = (
+            units_info["comoving"] and center_kpc is None and cutout_center is None
+            and selected_shards is None and brick_ranges is None
+        )
 
     # Subtract systemic velocity using inner galaxy gas
     r_inner = min(30.0, 0.15 * box_size_kpc * 0.5)
@@ -2184,7 +2400,9 @@ def load_parttype0_multifile(
     disk_mask = inner_mask & (nh_cm3 > 1e-3)
     if int(np.count_nonzero(disk_mask)) < 32:
         disk_mask = inner_mask
-    if int(np.count_nonzero(disk_mask)) >= 32:
+    if full_box:
+        xhat, yhat, lhat = build_disk_frame(np.zeros(3))
+    elif int(np.count_nonzero(disk_mask)) >= 32:
         l_vec = np.sum(
             masses_msun[disk_mask, None] * np.cross(coords[disk_mask], vels[disk_mask]),
             axis=0,
@@ -2219,6 +2437,9 @@ def load_parttype0_multifile(
         active_shard_indices=active_shard_indices,
         chunk_rows=chunk_rows,
         code_age=star_code_age,
+        defer_hsml_path=defer_star_hsml_path,
+        warn=_warn_once,
+        note=lambda m: units_info["notes"].append(m) if m not in units_info["notes"] else None,
     )
 
     black_holes = _load_black_holes_multifile(
@@ -2275,6 +2496,7 @@ def load_parttype0_multifile(
     if elem_abund is not None:
         for j_el, key_el in enumerate(CGS1_ELEMENT_KEYS):
             arrays[key_el] = np.ascontiguousarray(elem_abund[:, j_el], dtype="<f4")
+        arrays["elem_h_frac"] = np.ascontiguousarray(elem_abund[:, 7], dtype="<f4")
     if black_holes is not None:
         arrays["_black_holes"] = black_holes
 
@@ -2295,6 +2517,8 @@ def load_parttype0_multifile(
         "omega_m": None if omega_m is None else float(omega_m),
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
+        "unit_notes": list(units_info["notes"]),
+        "star_hsml_deferred": bool(stars is not None and stars.get("hsml_deferred")),
     }
     return meta, arrays, stars, stats
 
@@ -2383,6 +2607,10 @@ def _find_yt_output(path: str) -> Optional[str]:
     amr = _find_amr_output(path)
     if amr:
         return amr
+    if os.path.isdir(path):
+        athena = _latest_athena_dump(path)
+        if athena:
+            return athena
     if path.lower().endswith((".npz", ".npy")):
         return None
     probe = path
@@ -2391,6 +2619,8 @@ def _find_yt_output(path: str) -> Optional[str]:
         if not shards:
             return path
         probe = shards[0]
+    if _athena_root_attrs(probe) is not None:
+        return probe  # Athena++ under any name; the bridge opens it with AthenaPPDataset
     if not probe.lower().endswith((".hdf5", ".h5")):
         return probe
     try:
@@ -2425,10 +2655,182 @@ def _amr_code_type_from_yt_dataset(ds) -> int:
     return YT_GENERIC_CODE_TYPE
 
 
-def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
+# Athena++ (.athdf) ------------------------------------------------------------------------------
+# .athdf files store code units only, no boundary conditions and no thermodynamics. These are
+# taken from `--athena-units FILE`, else `athena_units.json` next to the dump, else (gamma and
+# periodicity only) the single `athinput.*` file in the same directory.
+ATHENA_UNITS_FILE = "athena_units.json"
+ATHENA_UNIT_KEYS = ("length_unit", "mass_unit", "time_unit")
+# Coordinates values Athena++ writes for Cartesian meshes (Minkowski is flat-space GR Cartesian).
+ATHENA_CARTESIAN = ("cartesian", "minkowski")
+
+
+def _athena_root_attrs(path: str) -> Optional[dict]:
+    """Root attributes of an Athena++ .athdf file (any extension), else None."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        import h5py
+
+        try:
+            with _open_h5(path) as f:
+                attrs = dict(f.attrs)
+        except OSError:
+            # Already open in this process (e.g. by yt) with HDF5 file locking on.
+            with h5py.File(path, "r") as f:
+                attrs = dict(f.attrs)
+    except Exception:
+        return None
+    return attrs if ATHENA_ROOT_ATTRS <= set(attrs) else None
+
+
+def _parse_athinput(path: str) -> dict:
+    """`<mesh>` boundary flags and `<hydro>` gamma from an Athena++ athinput file."""
+    block, out = "", {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("<") and line.endswith(">"):
+                block = line[1:-1].strip()
+            elif "=" in line:
+                key, val = (t.strip() for t in line.split("=", 1))
+                out[f"{block}/{key}"] = val
+    res: dict[str, Any] = {}
+    bcs = [(out.get(f"mesh/ix{d}_bc"), out.get(f"mesh/ox{d}_bc")) for d in (1, 2, 3)]
+    if all(ix and ox for ix, ox in bcs):
+        res["periodicity"] = [ix == "periodic" and ox == "periodic" for ix, ox in bcs]
+    for key in ("gamma", "iso_sound_speed"):
+        if f"hydro/{key}" in out:
+            res[key] = float(out[f"hydro/{key}"])
+    return res
+
+
+def _athena_unit(value) -> tuple[float, str]:
+    """`[1.0, "kpc"]` or `"1 kpc"` -> (1.0, "kpc")."""
+    if isinstance(value, str):
+        num, _, unit = value.strip().partition(" ")
+        value = (num, unit.strip())
+    try:
+        num, unit = value
+        num = float(num)
+    except (TypeError, ValueError):
+        raise ValueError(f"Athena++ unit must be [number, unit name], got {value!r}") from None
+    if not (math.isfinite(num) and num > 0.0) or not unit:
+        raise ValueError(f"Athena++ unit must be a positive number and a unit name, got {value!r}")
+    return num, str(unit)
+
+
+def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
+    """Units, mu, gamma and periodicity for an Athena++ dump, with where each came from."""
+    folder = os.path.dirname(os.path.abspath(path))
+    opts: dict[str, Any] = {}
+    src: dict[str, str] = {}
+    inputs = sorted(n for n in os.listdir(folder) if n.startswith("athinput"))
+    if len(inputs) == 1:
+        for k, v in _parse_athinput(os.path.join(folder, inputs[0])).items():
+            opts[k], src[k] = v, inputs[0]
+    side = units_file or os.path.join(folder, ATHENA_UNITS_FILE)
+    if units_file or os.path.isfile(side):
+        with open(side, encoding="utf-8") as fh:
+            user = json.load(fh)
+        unknown = set(user) - {*ATHENA_UNIT_KEYS, "mu", "gamma", "iso_sound_speed", "periodicity"}
+        if unknown:
+            raise ValueError(f"{side}: unknown keys {sorted(unknown)}")
+        for k, v in user.items():
+            opts[k], src[k] = v, os.path.basename(side)
+    missing = [k for k in ATHENA_UNIT_KEYS if k not in opts]
+    if missing:
+        raise ValueError(
+            f"{os.path.basename(path)} is an Athena++ dump in code units and no {', '.join(missing)} "
+            f"was given. Write {ATHENA_UNITS_FILE} next to it (or pass --athena-units FILE), e.g. "
+            '{"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], "time_unit": [1, "Myr"]} '
+            "(optional: mu, gamma, iso_sound_speed, periodicity)"
+        )
+    out = {
+        "units_override": {k: _athena_unit(opts[k]) for k in ATHENA_UNIT_KEYS},
+        "parameters": {},
+        "sources": src,
+    }
+    per = opts.get("periodicity")
+    if per is None:
+        per, src["periodicity"] = [False, False, False], "default (not periodic)"
+    # Strict bools: bool("false") is True, so a quoted value would silently wrap the box.
+    if not (isinstance(per, (list, tuple)) and len(per) == 3 and all(isinstance(p, bool) for p in per)):
+        raise ValueError(f"periodicity needs 3 booleans, got {per!r}")
+    out["parameters"]["periodicity"] = tuple(per)
+    for k in ("mu", "gamma", "iso_sound_speed"):
+        if k in opts:
+            val = float(opts[k])
+            if not (math.isfinite(val) and val > 0.0):
+                raise ValueError(f"Athena++ {k} must be positive, got {opts[k]!r}")
+            out["parameters"][k] = val
+    return out
+
+
+def _latest_athena_dump(folder: str) -> Optional[str]:
+    """Latest Athena++ dump (by Time, then NumCycles) among the .athdf files of a directory."""
+    best = None
+    for name in os.listdir(folder):
+        if not name.lower().endswith(".athdf"):
+            continue
+        p = os.path.join(folder, name)
+        attrs = _athena_root_attrs(p)
+        if attrs is not None:
+            key = (float(attrs.get("Time", 0.0)), int(attrs.get("NumCycles", 0)), name)
+            best = max(best, (key, p)) if best else (key, p)
+    return best[1] if best else None
+
+
+def _load_athena_pp(path: str, attrs: dict, units_file: Optional[str]):
+    """Open an Athena++ dump with explicit units; return (ds, notes for unit_warnings)."""
+    coords = _attr_str(attrs.get("Coordinates", b"")).lower()
+    if coords not in ATHENA_CARTESIAN:
+        raise ValueError(
+            f"{os.path.basename(path)} uses Athena++ {coords or 'unknown'} coordinates; "
+            "only cartesian and minkowski meshes are supported"
+        )
+    opts = _athena_options(path, units_file)
+    from yt.frontends.athena_pp.api import AthenaPPDataset
+
+    # Built directly, not through yt.load, so upper-case or renamed files open too (yt only
+    # recognises a lower-case .athdf suffix). yt's default "gaussian" magnetic normalisation is
+    # right here: Athena++ uses mu_0 = 1 with P* = P + B^2/2 (Stone et al. 2020, ApJS 249, 4,
+    # Sec. 3.1), so B_G = sqrt(4 pi P_unit) B_code.
+    ds = AthenaPPDataset(path, units_override=opts["units_override"], parameters=opts["parameters"])
+    src = opts["sources"]
+    iso = opts["parameters"].get("iso_sound_speed")
+    iso_note = []
+    if iso is not None and ("gas", "temperature") not in ds.derived_field_list:
+        # Isothermal EOS P = rho c_s^2 (no pressure in the dump), so T = mu m_H c_s^2 / k_B.
+        from yt.units import kboltz, mh
+
+        t_iso = (ds.mu * mh * ds.quan(iso, "code_velocity") ** 2 / kboltz).to("K")
+        ds.add_field(
+            ("gas", "temperature"),
+            function=lambda field, data: data["index", "ones"] * t_iso,
+            sampling_type="cell",
+            units="K",
+            force_override=True,
+        )
+        iso_note = [f"Athena++ isothermal: c_s {iso:g} code units ({src['iso_sound_speed']}), T {float(t_iso):.4g} K"]
+    units = ", ".join(f"{k.split('_')[0]} {v[0]:g} {v[1]}" for k, v in opts["units_override"].items())
+    per = "".join(ax for ax, p in zip("xyz", ds.periodicity) if p) or "none"
+    notes = [
+        f"Athena++ code units: {units} ({src['length_unit']})",
+        f"Athena++ periodic axes: {per} ({src['periodicity']})",
+        f"Athena++ mu {float(ds.mu):.4g} ({src.get('mu', 'yt default')}), "
+        f"gamma {float(ds.gamma):.4g} ({src.get('gamma', 'yt default')})",
+    ] + iso_note
+    return ds, notes
+
+
+def load_amr_via_yt(
+    path: str, athena_units: Optional[str] = None, **kwargs
+) -> tuple[dict, dict, None, dict]:
     """Open any 3D Cartesian output yt reads and return its gas as CGS1.
 
     Grid and AMR codes give their leaf cells; particle codes give their SPH gas particles.
+    Athena++ dumps need explicit units (`_athena_options`).
     """
     try:
         import yt
@@ -2440,8 +2842,16 @@ def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
     from yt.utilities.exceptions import YTAmbiguousDataType, YTUnidentifiedDataType
 
     yt.set_log_level(40)
+    athena = _athena_root_attrs(path)
+    notes: list[str] = []
     try:
-        ds = yt.load(path)
+        if athena is not None:
+            ds, notes = _load_athena_pp(path, athena, athena_units)
+        else:
+            ds = yt.load(path)
+            if str(getattr(ds, "dataset_type", "")).startswith("athena_pp"):
+                # Root attributes unreadable, so yt would load it in its cgs default units.
+                raise ValueError(f"cannot read the Athena++ root attributes of {path}; refusing cgs code units")
     except YTUnidentifiedDataType as exc:
         raise ValueError(f"yt {yt.__version__} does not recognise {path} as a format it can read") from exc
     except YTAmbiguousDataType as exc:
@@ -2472,6 +2882,7 @@ def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
         ds, _amr_code_type_from_yt_dataset(ds), ptype=ptype, **kwargs
     )
     stats["reader"] = reader
+    stats["unit_warnings"] = notes + stats.get("unit_warnings", [])
     return meta, arrays, stars, stats
 
 
@@ -2550,6 +2961,14 @@ def amr_cells_from_yt(
         raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
+    # Cell-centred B in uG. shortcut: only Athena++ (code_type 5) is checked against a known field
+    # (scripts/tests/test_athena_pp_bridge.py); add other yt frontends with their own B test.
+    bfield = code_type == 5 and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
+    if bfield:
+        for ax in "xyz":
+            specs[f"magnetic_field_{ax}"] = ("uG", None)
+            names[f"magnetic_field_{ax}"] = ("gas", f"magnetic_field_{ax}")
+            present.add(f"magnetic_field_{ax}")
     parts: dict[str, list] = {k: [] for k in specs}
     seen = 0
     for chunk in region.chunks([], "io"):
@@ -2568,6 +2987,7 @@ def amr_cells_from_yt(
     coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
     vels = np.stack([cols[f"velocity_{ax}"] for ax in "xyz"], axis=1)
     nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+    n_tclip = int(np.count_nonzero((cols["temperature"] < 10.0) | (cols["temperature"] > 1e10)))
     temp_k = np.clip(cols["temperature"], 10.0, 1e10)
     z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
     if ptype is None:
@@ -2600,6 +3020,9 @@ def amr_cells_from_yt(
         "mass_msun": f4(masses_msun),
         "x_hi": f4(np.zeros(n)),
     }
+    if bfield:
+        for ax in "xyz":
+            arrays[f"b{ax}_ug"] = f4(cols[f"magnetic_field_{ax}"])
     meta = {
         "num_cells": n,
         "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
@@ -2620,11 +3043,13 @@ def amr_cells_from_yt(
         "cropped_by_radius": bool(radius_kpc),
         "strided_by_budget": step > 1,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "periodicity": [bool(p) for p in per],
         # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
         "unit_warnings": [
             f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
             for k, d in defaulted
-        ],
+        ]
+        + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else []),
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
@@ -2658,6 +3083,8 @@ def write_cgs1(
         flags |= CGS1_FLAG_DUST
     if all(k in arrays for k in CGS1_ELEMENT_KEYS):
         flags |= CGS1_FLAG_ELEMENT_ABUNDANCES
+        if "elem_h_frac" in arrays:
+            flags |= CGS1_FLAG_H_MASS_FRACTION
     num_stars = int(stars["x_kpc"].shape[0]) if stars is not None else 0
     has_star_kin = bool(stars is not None and num_stars > 0 and stars.get("has_kinematics"))
     if has_star_kin:
@@ -2720,6 +3147,8 @@ def write_cgs1(
     if flags & CGS1_FLAG_ELEMENT_ABUNDANCES:
         for key in CGS1_ELEMENT_KEYS:
             stream.write(_checked_bytes(key, arrays[key], num_cells))
+        if flags & CGS1_FLAG_H_MASS_FRACTION:
+            stream.write(_checked_bytes("elem_h_frac", arrays["elem_h_frac"], num_cells))
 
     # Disk frame (xhat, yhat, lhat) + optional PartType4 star particles
     xh = meta["xhat"]
@@ -2840,6 +3269,29 @@ def main() -> int:
         help="Emit CGS_STREAM_STATS JSON telemetry line to stderr",
     )
     parser.add_argument(
+        "--defer-star-hsml",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Skip the stellar 16-NN smoothing lengths (0.35 kpc placeholder) and save the star "
+        "coordinates to NPY for a later --star-hsml-from call",
+    )
+    parser.add_argument(
+        "--star-hsml-from",
+        type=str,
+        default=None,
+        metavar="NPY",
+        help="Compute the deferred stellar 16-NN smoothing lengths from NPY; writes little-endian "
+        "float32 [kpc] to stdout",
+    )
+    parser.add_argument(
+        "--athena-units",
+        type=str,
+        default=None,
+        help=f"JSON file with Athena++ length_unit, mass_unit, time_unit (and mu, gamma, periodicity); "
+        f"default: {ATHENA_UNITS_FILE} next to the dump",
+    )
+    parser.add_argument(
         "--unix-socket",
         type=str,
         default=None,
@@ -2874,6 +3326,19 @@ def main() -> int:
                 resp = {"ok": False, "error": _describe_error(exc, req_path)}
             sys.stdout.write(_dumps_strict_json(resp) + "\n")
             sys.stdout.flush()
+        return 0
+
+    if args.star_hsml_from:
+        try:
+            import numpy as np
+
+            coords_rel = np.load(args.star_hsml_from, allow_pickle=False)
+            hsml = _compute_adaptive_stellar_hsml(coords_rel)
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: deferred star hsml failed for {args.star_hsml_from}: {exc}\n")
+            return 1
+        sys.stdout.buffer.write(np.ascontiguousarray(hsml, dtype="<f4").tobytes())
+        sys.stdout.buffer.flush()
         return 0
 
     # Resolve target path (supports both `--inspect <path>` and `<path> --inspect`)
@@ -2911,6 +3376,7 @@ def main() -> int:
         if amr_target:
             meta, arrays, stars, stats = load_amr_via_yt(
                 amr_target,
+                athena_units=args.athena_units,
                 max_cells=args.max_cells,
                 bbox=bbox,
                 center_kpc=center_kpc,
@@ -2926,6 +3392,7 @@ def main() -> int:
                 selected_shards=selected_shards,
                 brick_ranges=brick_ranges,
                 chunk_rows=args.chunk_rows,
+                defer_star_hsml_path=args.defer_star_hsml,
             )
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")

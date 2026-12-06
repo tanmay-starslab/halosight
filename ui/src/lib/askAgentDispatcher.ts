@@ -8,10 +8,80 @@ import type {
   SpectraViewMode,
   TransferPresetId,
 } from '../types';
-import type { AskNavigateAction, AskStudioContext } from '../components/AskChatDrawer';
+import type { AskNavigateAction, AskStudioContext, AskUndoSnapshot } from '../components/AskChatDrawer';
 import type { VoInteropTabId } from '../components/VoInteropModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { CameraPreset, Viewport3D } from '../components/Viewport3D';
+
+/**
+ * Which arguments of each server tool (CHAT_TOOLS_JSON in crates/cgs-server/src/chat.rs) this view
+ * applies. The same schema also serves the hosted portals, so it advertises arguments HaloSight
+ * cannot honour. `ignored` arguments are accepted and reported back as not applied; `unsupported`
+ * arguments narrow results, so the call fails rather than return unfiltered data as if filtered.
+ * Any other key in the input is reported as ignored too.
+ */
+export interface AskToolArgSpec {
+  applied: readonly string[];
+  ignored?: readonly string[];
+  unsupported?: Readonly<Record<string, string>>;
+}
+
+const NEEDS_COMPONENT_FITS =
+  'needs per-component Voigt fits (velocity and b per component), which the sightline catalog in this view does not carry';
+const NOT_IN_CATALOG = 'is not recorded in the HaloSight object catalog';
+
+export const ASK_TOOL_ARGS: Readonly<Record<string, AskToolArgSpec>> = {
+  set_instrument: { applied: ['R', 'snr', 'vhw', 'fit'], ignored: ['layout', 'ions', 'vc'] },
+  select_sightline: { applied: ['id'] },
+  search_sightlines: { applied: ['query'] },
+  'search_sightlines.query': {
+    applied: ['ion', 'n_min', 'n_max', 'logN_min', 'logN_max', 'b_kpc', 'orientation', 'sort', 'limit'],
+    unsupported: { sep_kms: NEEDS_COMPONENT_FITS, b_min: NEEDS_COMPONENT_FITS, b_max: NEEDS_COMPONENT_FITS },
+  },
+  request_sightline: { applied: ['orientation', 'b_kpc', 'azimuth_deg'], ignored: ['seed'] },
+  show_3d: { applied: ['species', 'emission_line', 'preset', 'mode', 'tf'] },
+  get_page_state: { applied: [] },
+  list_galaxies: {
+    applied: [
+      'sim', 'scale', 'sort', 'order', 'central', 'logMstar_min', 'logMstar_max',
+      'logM200c_min', 'logM200c_max', 'sfr_min', 'sfr_max', 'query', 'limit',
+    ],
+    unsupported: { gas_poor: NOT_IN_CATALOG, spectra: NOT_IN_CATALOG },
+  },
+  select_galaxy: { applied: ['id'] },
+  set_view: { applied: ['tab'] },
+  open_lab: { applied: ['lab', 'tab'] },
+};
+
+/** Server tools this view has no handler for; they return ok:false with this reason. */
+export const ASK_UNSUPPORTED_TOOLS: Readonly<Record<string, string>> = {
+  request_custom_ray: 'Custom point-to-point rays are not available in HaloSight chat; use request_sightline.',
+};
+
+/** Keys of `input` the spec does not apply (ignored), and narrowing keys it cannot apply (unsupported). */
+export function auditToolArgs(
+  input: Record<string, unknown>,
+  spec: AskToolArgSpec,
+): { ignored: string[]; unsupported: string[] } {
+  const ignored: string[] = [];
+  const unsupported: string[] = [];
+  for (const key of Object.keys(input)) {
+    // null means "not set" (no filter), so it must not fail the call as an unsupported filter.
+    if (input[key] == null || spec.applied.includes(key)) continue;
+    if (spec.unsupported && Object.hasOwn(spec.unsupported, key)) unsupported.push(key);
+    else ignored.push(key);
+  }
+  return { ignored, unsupported };
+}
+
+/** Schema ranges of set_instrument (chat.rs); the store applies its own, possibly tighter, bounds after. */
+const INSTRUMENT_BOUNDS = {
+  rUV: [5000, 150000],
+  rEUV: [5000, 150000],
+  rXray: [100, 5000],
+  snr: [2, 100],
+  velWindow: [10, 1500],
+} as const;
 
 export interface AskAgentDispatcherHost {
   spectra: SpectraPane;
@@ -49,6 +119,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
   getAskContext: () => AskStudioContext;
   handleAskNavigate: (action: AskNavigateAction) => void;
   handleAskToolCall: (name: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  snapshotAskState: () => AskUndoSnapshot;
 } {
   const getAskContext = (): AskStudioContext => {
     const st = store.get();
@@ -118,7 +189,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     }
   };
 
-  const handleAskToolCall = async (
+  const runAskTool = async (
     name: string,
     input: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
@@ -428,18 +499,29 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
 
     if (name === 'select_galaxy') {
       const needle = String(input.id ?? '').trim();
+      if (!needle) return { ok: false, error: 'Missing galaxy id' };
       const needleLower = needle.toLowerCase();
       const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-      const found =
+      let found =
         all.find((o) => o.id === needle || o.rawId === needle) ??
         all.find(
           (o) =>
             o.id.toLowerCase() === needleLower ||
             o.rawId?.toLowerCase() === needleLower ||
-            o.name.toLowerCase() === needleLower ||
-            o.name.toLowerCase().includes(needleLower),
+            o.name.toLowerCase() === needleLower,
         ) ??
         null;
+      if (!found) {
+        const partial = all.filter((o) => o.name.toLowerCase().includes(needleLower));
+        if (partial.length > 1) {
+          return {
+            ok: false,
+            error: `'${needle}' matches ${partial.length} objects; give the exact id`,
+            candidates: partial.slice(0, 5).map((o) => ({ id: o.rawId ?? o.id, name: o.name })),
+          };
+        }
+        found = partial[0] ?? null;
+      }
       if (!found) {
         return { ok: false, error: `Galaxy or object '${needle}' not found in studio catalog` };
       }
@@ -483,13 +565,39 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           (typeof e.logN_aod?.[ion] === 'number' && Number.isFinite(e.logN_aod[ion])
             ? e.logN_aod[ion]
             : undefined);
+        const nRaw = e.ions?.[ion]?.n_comp ?? e.n_fit?.[ion];
         return {
           id: e.id,
           b_kpc: e.b_kpc,
           orientation: e.orientation ?? 'random',
           logN: logN ?? null,
+          n_comp: typeof nRaw === 'number' && Number.isFinite(nRaw) ? nRaw : null,
         };
       });
+      const notes: string[] = [];
+      if (typeof q.logN_min === 'number' || typeof q.logN_max === 'number') {
+        notes.push('logN filters apply to the total column of the ion on each sightline, not to single components.');
+      }
+      const wantsN = typeof q.n_min === 'number' || typeof q.n_max === 'number' || q.sort === 'n';
+      if (wantsN) {
+        if (!filtered.some((r) => r.n_comp !== null)) {
+          return {
+            ok: false,
+            ion,
+            error: `Component counts for ${ion} are not in this sightline catalog, so n_min, n_max and sort 'n' cannot be applied.`,
+          };
+        }
+        notes.push('n_comp counts all fitted components of the ion; sightlines without a fit are excluded.');
+        filtered = filtered.filter((r) => r.n_comp !== null);
+      }
+      if (typeof q.n_min === 'number') {
+        const nMin = q.n_min;
+        filtered = filtered.filter((r) => (r.n_comp as number) >= nMin);
+      }
+      if (typeof q.n_max === 'number') {
+        const nMax = q.n_max;
+        filtered = filtered.filter((r) => (r.n_comp as number) <= nMax);
+      }
       if (typeof q.logN_min === 'number') {
         filtered = filtered.filter((r) => r.logN !== null && r.logN >= (q.logN_min as number));
       }
@@ -505,19 +613,26 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         filtered = filtered.filter((r) => r.orientation.toLowerCase() === ori);
       }
       const sortMode = typeof q.sort === 'string' ? q.sort : 'score';
+      let sortApplied: string;
       if (sortMode === 'b_kpc') {
         filtered.sort((a, b) => a.b_kpc - b.b_kpc);
+        sortApplied = 'b_kpc ascending';
+      } else if (sortMode === 'n') {
+        filtered.sort((a, b) => (b.n_comp as number) - (a.n_comp as number) || (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
+        sortApplied = 'n_comp descending';
       } else {
         filtered.sort((a, b) => (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
+        sortApplied = 'logN descending';
       }
-      const limit =
-        typeof q.limit === 'number' && Number.isFinite(q.limit)
-          ? Math.max(1, Math.min(15, Math.trunc(q.limit)))
-          : 8;
+      const requested = typeof q.limit === 'number' && Number.isFinite(q.limit) ? Math.trunc(q.limit) : 8;
+      const limit = Math.max(1, Math.min(15, requested));
       return {
         ok: true,
         ion,
         total_matched: filtered.length,
+        sort_applied: sortApplied,
+        ...(limit !== requested ? { limit_applied: limit } : {}),
+        ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
         matches: filtered.slice(0, limit),
       };
     }
@@ -525,41 +640,73 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     if (name === 'select_sightline') {
       const sid = typeof input.id === 'string' ? input.id.trim() : '';
       if (!sid) return { ok: false, error: 'Missing sightline id' };
+      if (!host.spectra.hasHostedSightline(sid)) {
+        return { ok: false, error: `Sightline '${sid}' is not in the open object's sightline catalog` };
+      }
       host.spectra.selectHostedSightline({ sid }, { dispatchEvent: true });
-      return { ok: true, id: sid, selected: store.getSelectedSightlineId() };
+      const selected = store.getSelectedSightlineId();
+      return selected === sid
+        ? { ok: true, id: sid, selected }
+        : { ok: false, id: sid, selected, error: `Sightline '${sid}' could not be opened` };
     }
 
     if (name === 'set_instrument') {
+      type BoundedField = keyof typeof INSTRUMENT_BOUNDS;
       const patch: Partial<ReturnType<typeof store.get>['spectraControls']> = {};
-      if (input.R && typeof input.R === 'object') {
+      const requested: Partial<Record<BoundedField, number>> = {};
+      const ignored: string[] = [];
+      // One value, or the first of a two-case pair (two-case layouts exist only in the portals).
+      const take = (v: unknown, path: string): number | undefined => {
+        if (Array.isArray(v) && v.length > 1) ignored.push(`${path}[1]`);
+        const first: unknown = Array.isArray(v) ? v[0] : v;
+        if (typeof first === 'number' && Number.isFinite(first)) return first;
+        if (v !== undefined) ignored.push(path);
+        return undefined;
+      };
+      const setBounded = (field: BoundedField, v: number | undefined): void => {
+        if (v === undefined) return;
+        const [lo, hi] = INSTRUMENT_BOUNDS[field];
+        requested[field] = v;
+        patch[field] = Math.min(hi, Math.max(lo, v));
+      };
+      if (input.R && typeof input.R === 'object' && !Array.isArray(input.R)) {
         const rObj = input.R as Record<string, unknown>;
-        const firstNum = (v: unknown): number | undefined => {
-          if (typeof v === 'number' && Number.isFinite(v)) return v;
-          if (Array.isArray(v) && typeof v[0] === 'number' && Number.isFinite(v[0])) return v[0];
-          return undefined;
-        };
-        const uv = firstNum(rObj.uv);
-        const euv = firstNum(rObj.euv);
-        const xray = firstNum(rObj.xray);
-        if (uv !== undefined) patch.rUV = uv;
-        if (euv !== undefined) patch.rEUV = euv;
-        if (xray !== undefined) patch.rXray = xray;
+        setBounded('rUV', take(rObj.uv, 'R.uv'));
+        setBounded('rEUV', take(rObj.euv, 'R.euv'));
+        setBounded('rXray', take(rObj.xray, 'R.xray'));
+        for (const k of Object.keys(rObj)) if (!['uv', 'euv', 'xray'].includes(k)) ignored.push(`R.${k}`);
+      } else if (input.R != null) {
+        ignored.push('R');
       }
-      if (typeof input.snr === 'number' && Number.isFinite(input.snr)) {
-        patch.snr = input.snr;
-      } else if (Array.isArray(input.snr) && typeof input.snr[0] === 'number') {
-        patch.snr = input.snr[0];
-      }
-      if (typeof input.vhw === 'number' && Number.isFinite(input.vhw)) {
-        patch.velWindow = input.vhw;
-      }
+      setBounded('snr', take(input.snr, 'snr'));
+      setBounded('velWindow', take(input.vhw, 'vhw'));
       if (typeof input.fit === 'boolean') {
         patch.showVoigtFit = input.fit;
+      } else if (input.fit != null) {
+        ignored.push('fit');
       }
-      if (Object.keys(patch).length > 0) {
-        store.updateSpectraControls(patch);
+      if (Object.keys(patch).length === 0) {
+        if (Object.keys(input).length === 0) return { ok: true, spectraControls: store.get().spectraControls };
+        return {
+          ok: false,
+          error: 'None of the given instrument settings can be applied in this view',
+          spectraControls: store.get().spectraControls,
+          ...(ignored.length > 0 ? { ignored } : {}),
+        };
       }
-      return { ok: true, spectraControls: store.get().spectraControls };
+      store.updateSpectraControls(patch);
+      const applied = store.get().spectraControls;
+      // Report every value that differs from the request (schema range, store bounds or rounding).
+      const clamped: Record<string, [number, number]> = {};
+      for (const [field, v] of Object.entries(requested) as Array<[BoundedField, number]>) {
+        if (applied[field] !== v) clamped[field] = [v, applied[field]];
+      }
+      return {
+        ok: true,
+        spectraControls: applied,
+        ...(Object.keys(clamped).length > 0 ? { clamped } : {}),
+        ...(ignored.length > 0 ? { ignored } : {}),
+      };
     }
 
     if (name === 'request_sightline') {
@@ -581,11 +728,118 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         b_kpc: Number((impactB * halfBoxKpc).toFixed(2)),
         azimuth_deg: az,
         inclination_deg: inc,
+        // Random orientations need the seeded generator of the portals; the inclination is kept.
+        ...(input.orientation === 'random' ? { ignored: ['orientation=random'] } : {}),
       };
     }
 
     return { ok: false, error: `Tool '${name}' is not supported in this HaloSight view.` };
   };
 
-  return { getAskContext, handleAskNavigate, handleAskToolCall };
+  const handleAskToolCall = async (
+    name: string,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    if (Object.hasOwn(ASK_UNSUPPORTED_TOOLS, name)) {
+      return { ok: false, error: ASK_UNSUPPORTED_TOOLS[name] };
+    }
+    const spec = Object.hasOwn(ASK_TOOL_ARGS, name) ? ASK_TOOL_ARGS[name] : undefined;
+    const audit = spec ? auditToolArgs(input, spec) : { ignored: [], unsupported: [] };
+    const query = input.query;
+    const querySpec = ASK_TOOL_ARGS[`${name}.query`];
+    if (querySpec && query && typeof query === 'object' && !Array.isArray(query)) {
+      const q = auditToolArgs(query as Record<string, unknown>, querySpec);
+      audit.ignored.push(...q.ignored.map((k) => `query.${k}`));
+      audit.unsupported.push(...q.unsupported.map((k) => `query.${k}`));
+    }
+    if (audit.unsupported.length > 0) {
+      const reasons = audit.unsupported.map((key) => {
+        const leaf = key.replace(/^query\./, '');
+        const why = (querySpec?.unsupported?.[leaf] ?? spec?.unsupported?.[leaf]) || 'cannot be applied';
+        return `${key} ${why}`;
+      });
+      return {
+        ok: false,
+        error: `Not applied, so no results are returned: ${reasons.join('; ')}.`,
+        unsupported: audit.unsupported,
+      };
+    }
+    const result = await runAskTool(name, input);
+    const branchIgnored = Array.isArray(result.ignored) ? (result.ignored as string[]) : [];
+    const ignored = [...audit.ignored, ...branchIgnored];
+    if (ignored.length === 0) return result;
+    return {
+      ...result,
+      ignored,
+      note: [result.note, `Not applied in this view: ${ignored.join(', ')}.`].filter(Boolean).join(' '),
+    };
+  };
+
+  /**
+   * Captures every store slice the tools above write, for the chat's one-step Undo.
+   * Camera presets and opened labs or panels are not captured and stay as they are.
+   */
+  const snapshotAskState = (): AskUndoSnapshot => {
+    const capture = () => {
+      const st = store.get();
+      return {
+        objectId: st.activeObject.id,
+        sid: store.getSelectedSightlineId(),
+        custom: store.isCustomRayActive(),
+        matchNearest: store.shouldMatchNearestSightline(),
+        ray: { ...st.ray },
+        spectraControls: { ...st.spectraControls },
+        transfer: { ...st.transfer },
+        layoutMode: st.layoutMode,
+        renderMode: st.renderMode,
+        activeField: st.activeField,
+        activeEmissionLine: st.activeEmissionLine,
+        // selectObject resets these on an object switch, so they must come back too.
+        suiteFilter: st.suiteFilter,
+        searchQuery: st.searchQuery,
+        zoomCenter: st.zoomCenter,
+        zoomHalfExtent: st.zoomHalfExtent,
+        lodLevel: st.lodLevel,
+        rightTab: host.getActiveRightTab(host.spectra.el),
+      };
+    };
+    const prev = capture();
+    const prevObject = store.get().activeObject;
+    const key = JSON.stringify(prev);
+    return {
+      changed: () => JSON.stringify(capture()) !== key,
+      restore: () => {
+        // Object first: selectObject resets the sightline flags and clamps the ray and velocity window.
+        const objectChanged = store.get().activeObject.id !== prev.objectId;
+        if (objectChanged) store.selectObject(prevObject);
+        if (prev.custom) {
+          store.updateRay({ ...prev.ray, custom: true });
+        } else {
+          // The pane's hosted catalog still belongs to the other object right after a switch; use the store alone then.
+          if (!objectChanged && prev.sid && prev.sid !== store.getSelectedSightlineId()) {
+            host.spectra.selectHostedSightline({ sid: prev.sid }, { dispatchEvent: true });
+          }
+          store.selectSightline(prev.sid, prev.ray, { matchNearest: prev.matchNearest });
+        }
+        store.updateSpectraControls(prev.spectraControls);
+        store.patch({
+          transfer: prev.transfer,
+          layoutMode: prev.layoutMode,
+          renderMode: prev.renderMode,
+          activeField: prev.activeField,
+          activeEmissionLine: prev.activeEmissionLine,
+          suiteFilter: prev.suiteFilter,
+          searchQuery: prev.searchQuery,
+          zoomCenter: prev.zoomCenter,
+          zoomHalfExtent: prev.zoomHalfExtent,
+          lodLevel: prev.lodLevel,
+        });
+        if (host.getActiveRightTab(host.spectra.el) !== prev.rightTab) {
+          host.setActiveRightTab(host.spectra.el, prev.rightTab);
+        }
+      },
+    };
+  };
+
+  return { getAskContext, handleAskNavigate, handleAskToolCall, snapshotAskState };
 }

@@ -45,7 +45,7 @@ Cosmological simulations \sep 3D Gaussian splatting \sep Scientific visualizatio
 \label{sec:intro}
 %% ============================================================================
 
-Cosmological hydrodynamic simulations such as IllustrisTNG \citep{Nelson2019,Pillepich2019}, TNG-Cluster \citep{Nelson2024}, FIRE-2 \citep{Hopkins2018}, EAGLE \citep{Schaye2015}, SIMBA \citep{Dave2019}, and FOGGIE \citep{Peeples2019} resolve multiphase baryonic gas across extreme dynamic ranges in density, temperature, and spatial scale \citep{Tumlinson2017}. Analyzing these outputs typically forces researchers to split their workflow across disconnected tools: batch Python pipelines for HDF5 snapshot ingestion and synthetic absorption-line generation \citep{Turk2011,Hummels2017,Boyd2023}, offline ray-tracing or projection scripts for 2D maps \citep{Gurvich2022,NelsonTemet}, and separate 3D viewers \citep{Ahrens2005,Gurvich2023,Byrohl2025} that rarely maintain a live link between 3D multiphase gas topology and 1D quasar (QSO) absorption spectra.
+Cosmological hydrodynamic simulations such as IllustrisTNG \citep{Nelson2019,Pillepich2019}, TNG-Cluster \citep{Nelson2024}, FIRE-2 \citep{Hopkins2018}, EAGLE \citep{Schaye2015}, SIMBA \citep{Dave2019}, and FOGGIE \citep{Peeples2019} resolve multiphase baryonic gas across extreme dynamic ranges in density, temperature, and spatial scale \citep{Tumlinson2017}. Analyzing these outputs typically forces researchers to split their workflow across disconnected tools: batch Python pipelines for HDF5 snapshot ingestion and synthetic absorption-line generation \citep{Turk2011,Hummels2017,Boyd2020}, offline ray-tracing or projection scripts for 2D maps \citep{Gurvich2022,NelsonTemet}, and separate 3D viewers \citep{Ahrens2005,Gurvich2023} that rarely maintain a live link between 3D multiphase gas topology and 1D quasar (QSO) absorption spectra.
 
 Two technical barriers are particularly acute for interactive multi-scale 3D/2D exploration:
 \begin{enumerate}
@@ -203,7 +203,7 @@ A central design principle of \halosight{} is the explicit separation between vi
 \begin{quote}
 \emph{\astrogs{} is 100\% training-free and strictly scoped to real-time 3D and 2D rendering only. All 1D QSO synthetic absorption spectroscopy remains 100\% on native simulation particles and unstructured Voronoi cells.}
 \end{quote}
-Specifically, whenever a user places or drags a 3D sightline in the observatory, \texttt{cgs-core} performs exact SALSA-style \citep{Boyd2023} Voronoi bisector ray-stepping over an immutable 3D KD-tree of native simulation cells, reconstructing cold effective-equation-of-state ISM gas to $T_{\mathrm{cold}} = 10^3\,\mathrm{K}$ \citep{Springel2003}, evaluating 16-ion photoionization/collisional equilibrium fractions from embedded 4D CLOUDY~c17.03 / FG11 tables \citep{Ferland2017,FaucherGiguere2009} (plus a CLOUDY~c23.01 / FG20 table built with the same deck; \citealt{FaucherGiguere2020}), and synthesizing exact Voigt optical-depth profiles via a 40-term \texttt{f64} Weideman rational Faddeeva kernel \citep{Weideman1994}. Downstream Apparent Optical Depth kinematics \citep{Savage1991}, damped Levenberg--Marquardt Voigt fitting, and censored-likelihood Bayesian photoionization inference via affine-invariant MCMC \citep{Goodman2010,Fumagalli2016} and nested sampling \citep{Skilling2004} therefore operate exclusively on unsmoothed native cell properties.
+Specifically, whenever a user places or drags a 3D sightline in the observatory, \texttt{cgs-core} performs exact SALSA-style \citep{Nelson2026salsa} Voronoi bisector ray-stepping over an immutable 3D KD-tree of native simulation cells, reconstructing cold effective-equation-of-state ISM gas to $T_{\mathrm{cold}} = 10^3\,\mathrm{K}$ \citep{Springel2003}, evaluating 16-ion photoionization/collisional equilibrium fractions from embedded 4D CLOUDY~c17.03 / FG11 tables \citep{Ferland2017,FaucherGiguere2009} (plus a CLOUDY~c23.01 / FG20 table built with the same deck; \citealt{FaucherGiguere2020}), and synthesizing exact Voigt optical-depth profiles via a 40-term \texttt{f64} Weideman rational Faddeeva kernel \citep{Weideman1994}. Downstream Apparent Optical Depth kinematics \citep{Savage1991}, damped Levenberg--Marquardt Voigt fitting, and censored-likelihood Bayesian photoionization inference via affine-invariant MCMC \citep{Goodman2010,Fumagalli2016} and nested sampling \citep{Skilling2004} therefore operate exclusively on unsmoothed native cell properties.
 
 %% ============================================================================
 \section{Verification and Quantitative Benchmarks}
@@ -255,8 +255,8 @@ Complementing the \astrogs{} suite, \halosight{}'s deterministic physics verific
   \item \texttt{yt} \citep{Turk2011} remains the gold standard for general-purpose scriptable Python analysis across virtually every AMR, SPH, and moving-mesh code, with a vast ecosystem of derived fields, whereas \halosight{} focuses on compiled interactive 3D/2D/1D exploration with zero Python C-extension build friction.
   \item \texttt{Firefly} \citep{Gurvich2023} excels at browser-based interactive 3D exploration and public outreach for millions of point particles, but renders isotropic billboards rather than moment-conserving anisotropic EWA Gaussians coupled to 1D absorption spectroscopy.
   \item \texttt{FIREstudio} \citep{Gurvich2022} produces high-quality publication-grade 2D SPH gas and mock Hubble stellar images in batch Python, but is not an interactive WebGPU 3D observatory or 1D Voigt spectroscopy workbench.
-  \item \texttt{Trident} \citep{Hummels2017} and \texttt{SALSA} \citep{Boyd2023} provide mature, extensively validated Python frameworks for batch synthetic QSO absorption-line surveys and clump extraction over \texttt{yt}; \halosight{} adopts exact SALSA-style Voronoi bisector ray-stepping in pure Rust for millisecond interactive sightlines and interoperates via IVOA SAMP \citep{Taylor2015} and Python script export.
-  \item \texttt{THOR} \citep{Byrohl2025} pioneers real-time GPU volumetric rendering directly on unstructured Voronoi meshes (and inspired \halosight{}'s nested $256^3$ volumetric studio), whereas \halosight{} adds training-free moment-conserving \astrogs{} for multi-code SPH/Voronoi/dust splatting, offline \cgspack{}/\cgssplt{} streaming, and coupled 1D spectroscopy.
+  \item \texttt{Trident} \citep{Hummels2017} and \texttt{SALSA} \citep{Boyd2020} provide mature, extensively validated Python frameworks for batch synthetic QSO absorption-line surveys and clump extraction over \texttt{yt}; \halosight{} adopts exact SALSA-style \citep{Nelson2026salsa} Voronoi bisector ray-stepping in pure Rust for millisecond interactive sightlines and interoperates via IVOA SAMP \citep{Taylor2015} and Python script export.
+  \item \texttt{THOR} \citep{Byrohl2026} is a GPU-accelerated, MPI-parallel radiative-transfer code for resonant emission lines that runs on grid-based and gridless simulation data (and inspired \halosight{}'s nested $256^3$ volumetric studio), whereas \halosight{} adds training-free moment-conserving \astrogs{} for multi-code SPH/Voronoi/dust splatting, offline \cgspack{}/\cgssplt{} streaming, and coupled 1D spectroscopy.
   \item \texttt{temet} \citep{NelsonTemet} provides deep, domain-specialized AREPO/IllustrisTNG catalog analysis, tracer tracking, and batch visualization in Python; \halosight{} provides an interactive cross-suite 3D/1D front end spanning 11 simulation suites alongside local HDF5 snapshots.
 \end{itemize}
 
@@ -284,11 +284,11 @@ Software & Primary Focus & 3D Rendering Engine & LOD / Streaming & 1D QSO Spectr
 \texttt{Trident} & Synthetic absorption & Via \texttt{yt} & Via \texttt{yt} & Full multi-ion & Python / \texttt{yt} / \\
 \citep{Hummels2017} & spectrum generation & (batch) &  & Voigt + LSF & CLOUDY tables \\
 \addlinespace
-\texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & Voronoi/AMR & Python / \texttt{yt} / \\
-\citep{Boyd2023} & clump extraction & (batch) &  & clump spectra & \texttt{Trident} \\
+\texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & \texttt{Trident} spectra, & Python / \texttt{yt} / \\
+\citep{Boyd2020} & clump extraction & (batch) &  & absorber catalogs & \texttt{Trident} \\
 \addlinespace
-\texttt{THOR} & Real-time Voronoi & GPU unstructured & Native Voronoi & None & C++ / CUDA / \\
-\citep{Byrohl2025} & volumetric rendering & Voronoi raymarcher & mesh traversal &  & OptiX \\
+\texttt{THOR} & Resonant-line & N/A & Grid-based and & Ly$\alpha$ forest; & C++ / MPI / \\
+\citep{Byrohl2026} & radiative transfer & (RT code) & gridless inputs & Ly$\alpha$/Mg\,\textsc{ii} emission & CPU + GPU \\
 \addlinespace
 \texttt{temet} & AREPO / TNG analysis & Offscreen 2D/3D & TNG snapshot / & Auxiliary & Python / C / \\
 \citep{NelsonTemet} & \& batch visualization & SPH/Voronoi maps & subfind chunks & pipelines & HDF5 \\

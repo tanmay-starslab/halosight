@@ -2,6 +2,8 @@ import '../styles/settings-modal.css';
 import '../styles/settings-accent-theme.css';
 import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
+import { ManagedEnvsSection } from './ManagedEnvsSection';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
@@ -74,6 +76,7 @@ import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS, shortcutScope } from './ShortcutsModal';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
@@ -391,9 +394,9 @@ function renderShortcutTableRows(): string {
     const rows = group.items
       .map((item) => {
         const keysHtml = item.keys
-          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(k)}</kbd>`)
+          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(formatShortcutLabel(k))}</kbd>`)
           .join('<span class="settings-shortcut-or" aria-hidden="true">/</span>');
-        const keywords = `${group.title} ${item.description} ${item.keys.join(' ')}`.toLowerCase();
+        const keywords = `${group.title} ${item.description} ${item.keys.map((k) => formatShortcutLabel(k)).join(' ')}`.toLowerCase();
         return `
           <tr class="settings-shortcut-row" data-shortcut-item data-search-text="${escapeHtml(keywords)}">
             <td class="settings-shortcut-cat">${escapeHtml(group.title)}</td>
@@ -440,6 +443,9 @@ export class SettingsModal {
   private backendsCmdFlavor: BackendCmdFlavor = 'pip';
   private backendsLoading = false;
   private backendsError: string | null = null;
+  /** The running or last finished in-app install, shown under its row. */
+  private backendInstall: { id: string; line: string; running: boolean } | null = null;
+  private managedEnvs: ManagedEnvsSection | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
@@ -502,6 +508,7 @@ export class SettingsModal {
       }
       if (this.activeTab === 'scientific_backends') {
         void this.refreshBackendsStatus(false);
+        void this.managedEnvs?.refresh();
       }
     }
       this._bindRovingTablists();
@@ -549,6 +556,7 @@ export class SettingsModal {
     }
     if (normalized === 'scientific_backends' && this.openState) {
       void this.refreshBackendsStatus(false);
+      void this.managedEnvs?.refresh();
     }
   }
 
@@ -651,7 +659,7 @@ export class SettingsModal {
           <div class="settings-header-left">
             <span class="settings-header-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 22)}</span>
             <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
-            <kbd class="kbd settings-shortcut-badge">⌘,</kbd>
+            <kbd class="kbd settings-shortcut-badge">${formatShortcutLabel('Mod+,')}</kbd>
           </div>
           <div class="settings-header-actions">
             <button type="button" class="mini-pill-btn" data-action="export-settings" aria-label="Export settings JSON">Export JSON</button>
@@ -744,14 +752,14 @@ export class SettingsModal {
 
               <div class="settings-group" data-slot="experience-mode-group">
                 <div class="settings-group-heading">Experience Mode</div>
-                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced research hints callouts onboarding">
+                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced hints explanations physical intuition onboarding">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Workspace Experience</div>
-                    <div class="settings-row-sub">Guided mode shows plain-language scientific hints; Advanced mode keeps the full workbench quiet. All tools remain available in both modes.</div>
+                    <div class="settings-row-sub">Guided turns Physical Intuition cards on by default in Spectra and the Labs Hub. Every tool stays available in both modes.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Workspace experience mode">
-                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided / Beginner</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced Research</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced</button>
                   </div>
                 </div>
               </div>
@@ -1611,6 +1619,10 @@ export class SettingsModal {
                 <div class="settings-backends-error" data-slot="backends-error" role="alert" hidden></div>
               </div>
 
+              <div class="settings-diag-card settings-backends-env-card settings-envs-card" data-slot="managed-envs" data-search-row data-search-keywords="managed environments install update remove repair uv lock pinned disk cache">
+                <div class="settings-backends-empty">Loading environments...</div>
+              </div>
+
               <div class="settings-group settings-backends-toolbar" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
                 <div class="settings-backends-controls-row">
                   <input
@@ -2077,6 +2089,8 @@ export class SettingsModal {
     });
 
     this.bindBackendsEvents();
+    const envsHost = this.el.querySelector<HTMLElement>('[data-slot="managed-envs"]');
+    if (envsHost) this.managedEnvs = new ManagedEnvsSection(envsHost, (title, detail) => this.opts.onNotify?.(title, detail));
 
     // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
@@ -3041,6 +3055,16 @@ export class SettingsModal {
         return;
       }
 
+      const installBtn = target.closest<HTMLButtonElement>('[data-action="install-backend"]');
+      if (installBtn) {
+        const pkgId = installBtn.dataset.backendId;
+        if (pkgId && !this.backendInstall?.running) {
+          uisfx.play('select');
+          void this.runBackendInstall(pkgId);
+        }
+        return;
+      }
+
       const copyBtn = target.closest<HTMLButtonElement>('[data-action="copy-backend-cmd"]');
       if (copyBtn) {
         const cmd = copyBtn.dataset.cmd ?? '';
@@ -3066,6 +3090,41 @@ export class SettingsModal {
       this.opts.onNotify?.(toastTitle, cmd);
     } else {
       this.opts.onNotify?.('Copy failed', cmd);
+    }
+  }
+
+  private async runBackendInstall(pkgId: string): Promise<void> {
+    const pkg = this.backendsPayload?.packages.find((p) => p.id === pkgId);
+    const name = pkg?.name ?? pkgId;
+    this.backendInstall = { id: pkgId, line: 'Starting pip', running: true };
+    this.renderBackendsList();
+    let lastLog: string | null = null;
+    const showLine = (line: string) => {
+      if (this.backendInstall?.id !== pkgId) return;
+      this.backendInstall.line = line;
+      this.el.querySelectorAll<HTMLElement>('[data-backend-progress]').forEach((el) => {
+        if (el.dataset.backendProgress === pkgId) el.textContent = line;
+      });
+    };
+    let ok = false;
+    try {
+      const result = await installBackendPackage(pkgId, (line) => {
+        lastLog = line;
+        showLine(line);
+      });
+      ok = result.ok;
+      if (!ok) showLine(installFailureLine(result, lastLog));
+      this.opts.onNotify?.(ok ? `Installed ${name}` : `Install failed: ${name}`, ok ? undefined : this.backendInstall?.line);
+    } catch (err) {
+      showLine(err instanceof Error ? err.message : String(err));
+      this.opts.onNotify?.(`Install failed: ${name}`, this.backendInstall?.line);
+    }
+    if (this.backendInstall?.id === pkgId) this.backendInstall.running = false;
+    if (ok) {
+      this.backendInstall = null;
+      await this.refreshBackendsStatus(true);
+    } else {
+      this.renderBackendsList();
     }
   }
 
@@ -3350,6 +3409,20 @@ export class SettingsModal {
           ? ' data-tooltip="Installed; the toolkit still runs the built-in engine"'
           : '';
         const cmd = this.resolveCommandForPackage(pkg);
+        const install = this.backendInstall?.id === pkg.id ? this.backendInstall : null;
+        const installBtn = canInstallBackend(pkg)
+          ? `<button
+                type="button"
+                class="mini-pill-btn settings-backend-install-btn"
+                data-action="install-backend"
+                data-backend-id="${escapeHtml(pkg.id)}"
+                data-tooltip="Run ${escapeHtml(pkg.install_cmd)} in the server environment"
+                ${this.backendInstall?.running ? 'disabled' : ''}
+              >${install?.running ? 'Installing' : 'Install'}</button>`
+          : '';
+        const progress = install
+          ? `<div class="settings-backend-progress mono" role="status" data-backend-progress="${escapeHtml(pkg.id)}">${escapeHtml(install.line)}</div>`
+          : '';
         const cmdBtnLabel =
           this.backendsCmdFlavor === 'upgrade'
             ? 'Copy Upgrade'
@@ -3409,7 +3482,9 @@ export class SettingsModal {
                 data-cmd="${escapeHtml(cmd)}"
                 data-tooltip="${escapeHtml(cmd)}"
               >${cmdBtnLabel}</button>
+              ${installBtn}
             </div>
+            ${progress}
           </div>
         `;
       })

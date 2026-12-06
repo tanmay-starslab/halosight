@@ -2,7 +2,7 @@ import { hashSeed } from '../utils/sharedHelpers';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
-import { snrPerPixel } from '../lib/kinematics';
+import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, readPayload } from './binaryPayload';
 
 import type {
@@ -320,6 +320,8 @@ export interface StreamingLoadStats {
   cropped_by_radius: boolean;
   strided_by_budget: boolean;
   elapsed_ms: number;
+  /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
+  unit_warnings?: string[];
 }
 
 export interface SnapshotOpenResponse {
@@ -410,6 +412,46 @@ export async function desktopUpdateInstall(): Promise<void> {
   const invoke = tauriInvoke();
   if (!invoke) throw new Error('In-app updates need the desktop app');
   await invoke<void>('desktop_update_install');
+}
+
+/** The absolute URL when `raw` leaves the app over https; null for app, loopback, relative, other schemes and userinfo. */
+export function externalHttpsUrl(raw: string, base: string): string | null {
+  try {
+    const url = new URL(raw, base);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Desktop only. Tauri opens window.open and target=_blank to the app or the embedded server as pop-out
+ * windows (onNewWindow in tauri.conf.json) and drops everything else, so https links go to the system
+ * browser through the opener plugin instead.
+ */
+export function installDesktopLinkRouting(win: Window = window): boolean {
+  const invoke = tauriInvoke();
+  if (!invoke) return false;
+  const openExternal = (url: string) => {
+    invoke<void>('plugin:opener|open_url', { url }).catch((err) => console.warn('Could not open link', err));
+  };
+  const nativeOpen = win.open.bind(win);
+  win.open = (url?: string | URL, target?: string, features?: string) => {
+    const href = url === undefined ? null : externalHttpsUrl(String(url), win.location.href);
+    if (!href) return nativeOpen(url, target, features);
+    openExternal(href);
+    return null;
+  };
+  win.document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0) return;
+    const link = (ev.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+    if (!link || link.target.toLowerCase() !== '_blank' || link.hasAttribute('download')) return;
+    const href = externalHttpsUrl(link.href, win.location.href);
+    if (!href) return;
+    ev.preventDefault();
+    openExternal(href);
+  });
+  return true;
 }
 
 /** The release installer matching this desktop's OS and CPU (server reports Rust OS/ARCH names). */
@@ -2128,9 +2170,12 @@ export function buildHostedIonSpectra(
   for (const ionKey of orderedKeys) {
     const line = decoded.lines[ionKey];
     if (!line) continue;
-    const meta = ION_META_BY_KEY.get(ionKey);
+    const speciesMeta = ION_META_BY_KEY.get(ionKey);
+    // Use the catalog row only when it is the same transition: hosted Si IV is the 1403 line, the row is 1394.
+    const meta =
+      speciesMeta && !(line.rest > 0 && Math.abs(speciesMeta.wavelengthA - line.rest) > 0.5) ? speciesMeta : undefined;
     const ionId = meta?.id ?? `${ionKey}_${Math.round(line.rest)}`;
-    const band = meta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
+    const band = speciesMeta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
     const wavelengthA = Number.isFinite(line.rest) && line.rest > 0 ? line.rest : (meta?.wavelengthA ?? 1215.67);
     const label = meta?.label ?? `${ionKey} ${wavelengthA >= 100 ? Math.round(wavelengthA) : wavelengthA.toFixed(1)}`;
     const R = bypassLsf
@@ -2152,10 +2197,11 @@ export function buildHostedIonSpectra(
 
     let voigtFit: Float32Array<ArrayBuffer> = lsfFlux;
     if (detailComps.length > 0) {
+      const ref = getIonAtomicLine(ionId, wavelengthA);
       const atom: AtomicLineData = compsData.atomic[ionKey] ?? {
         lam0_A: wavelengthA,
-        f: meta?.fOsc ?? 0.2,
-        gamma_s: meta?.gamma ?? 1e8,
+        f: ref.fOsc,
+        gamma_s: ref.gammaS,
       };
       const padV = R > 0 ? Math.max(80, (C_KMS / Math.max(300, R)) * 3) : 80;
       const fineDu = Math.max(0.5, Math.min(2.0, (2 * (vWin + padV)) / 2400));
@@ -2207,6 +2253,8 @@ export function buildHostedIonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      ...(compsData.atomic[ionKey] ? { atom: compsData.atomic[ionKey] } : {}),
     });
   }
 
@@ -2306,6 +2354,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
       intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
       noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
+      ...(Array.isArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err as number[]) } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(
@@ -2751,6 +2800,8 @@ export function synthesize16IonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      atom: { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
     };
   });
 }

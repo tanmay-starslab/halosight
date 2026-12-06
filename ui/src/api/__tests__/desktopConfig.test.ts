@@ -5,9 +5,11 @@ import { afterEach, describe, it } from 'node:test';
 import {
   API_BASE,
   configureEmbeddedServer,
+  externalHttpsUrl,
   getApiBase,
   getDesktopAuthToken,
   initDesktopBackend,
+  installDesktopLinkRouting,
   toServerAssetUrl,
 } from '../client';
 import { resolveLiveWsUrl } from '../liveRpc';
@@ -162,18 +164,170 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(calls[4].auth, null);
   });
 
-  it('src-tauri/tauri.conf.json CSP allows local loopback scripts and Hugging Face LFS redirects', () => {
+  it('src-tauri/tauri.conf.json CSP never trusts scripts from loopback ports and keeps loopback for data, frames and HF redirects', () => {
     const repoRoot = resolve(process.cwd(), '..');
     const tauriConf = JSON.parse(readFileSync(resolve(repoRoot, 'src-tauri/tauri.conf.json'), 'utf8')) as {
       app: { security: { csp: string } };
       bundle: { resources: Record<string, string> };
     };
-    const csp = tauriConf.app.security.csp;
-    assert.match(csp, /script-src[^;]*http:\/\/127\.0\.0\.1:\*/);
-    assert.match(csp, /connect-src[^;]*https:\/\/\*\.huggingface\.co/);
-    assert.match(csp, /connect-src[^;]*https:\/\/\*\.xethub\.hf\.co/);
+    const directives = new Map(
+      tauriConf.app.security.csp
+        .split(';')
+        .map((d) => d.trim().split(/\s+/))
+        .filter((parts) => parts[0])
+        .map((parts) => [parts[0], parts.slice(1)] as const),
+    );
+    const sources = (name: string) => directives.get(name) ?? [];
+    // The embedded server binds an ephemeral port, so a loopback wildcard here admits any local program's script
+    // into the tauri://localhost document, which can invoke get_embedded_server_config and read the launch token.
+    for (const name of ['default-src', 'script-src']) {
+      assert.deepEqual(sources(name), ["'self'", 'tauri:'], `${name} must stay app-only`);
+    }
+    for (const [name, list] of directives) {
+      assert.ok(!list.includes('asset:'), `${name} lists asset: but assetProtocol is not enabled`);
+      assert.ok(!list.includes("'unsafe-eval'") && !list.includes('*'), `${name} must not allow eval or any host`);
+    }
+    assert.deepEqual(sources('base-uri'), ["'self'"]);
+    assert.deepEqual(sources('form-action'), ["'none'"]);
+    assert.deepEqual(sources('frame-ancestors'), ["'none'"]);
+    assert.deepEqual(sources('object-src'), ["'none'"]);
+    // The 3D iframe, docs and stories load from the embedded server; data goes through fetch and WebSocket.
+    for (const name of ['connect-src', 'img-src', 'frame-src']) {
+      assert.ok(sources(name).includes('http://127.0.0.1:*'), `${name} keeps the embedded server`);
+    }
+    assert.ok(sources('connect-src').includes('ws://127.0.0.1:*'));
+    assert.ok(sources('connect-src').includes('https://*.huggingface.co'));
+    assert.ok(sources('connect-src').includes('https://*.xethub.hf.co'));
     assert.equal(tauriConf.bundle.resources['../portals'], 'portals');
     assert.equal(tauriConf.bundle.resources['../docs-site'], 'docs-site');
+  });
+
+  it('desktop pop-outs open as Tauri windows scoped to the app and loopback, and the capability stays least-privilege', () => {
+    const tauriDir = resolve(process.cwd(), '..', 'src-tauri');
+    const conf = JSON.parse(readFileSync(join(tauriDir, 'tauri.conf.json'), 'utf8')) as {
+      app: { windows: Array<{ label: string; onNewWindow?: { action: string; urls?: string[] } }> };
+    };
+    assert.equal(conf.app.windows.length, 1);
+    assert.equal(conf.app.windows[0].label, 'main');
+    // Without onNewWindow Tauri denies every window.open and target=_blank (toolkit pop-outs, docs, updates).
+    assert.deepEqual(conf.app.windows[0].onNewWindow, {
+      action: 'allowTauriWindow',
+      urls: ['tauri://localhost/**', 'http://tauri.localhost/**', 'http://127.0.0.1:*/**'],
+    });
+    const cap = JSON.parse(readFileSync(join(tauriDir, 'capabilities/default.json'), 'utf8')) as {
+      windows: string[];
+      permissions: unknown[];
+    };
+    // Exact label: pop-out windows are labelled main-created-N and get no permissions.
+    assert.deepEqual(cap.windows, ['main']);
+    assert.deepEqual(cap.permissions, [
+      'core:event:allow-listen',
+      'core:event:allow-unlisten',
+      { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
+    ]);
+    const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
+    assert.match(mainRs, /\.plugin\(tauri_plugin_opener::init\(\)\)/);
+    // The launch token comes from the OS CSPRNG on every platform, never from a hash of pid and time.
+    assert.match(mainRs, /getrandom::fill\(&mut bytes\)/);
+    assert.doesNotMatch(mainRs, /RandomState|\/dev\/urandom/);
+  });
+
+  it('externalHttpsUrl sends only absolute https links outside the app to the system browser', () => {
+    const base = 'tauri://localhost/';
+    assert.equal(externalHttpsUrl('https://github.com/tanmay-starslab/halosight', base), 'https://github.com/tanmay-starslab/halosight');
+    assert.equal(externalHttpsUrl('//huggingface.co/datasets/x', 'https://app.example/'), 'https://huggingface.co/datasets/x');
+    // App pop-outs and the embedded server stay inside the app (Tauri windows via onNewWindow).
+    assert.equal(externalHttpsUrl('?toolkit=phoebe', base), null);
+    assert.equal(externalHttpsUrl('/docs/', base), null);
+    assert.equal(externalHttpsUrl('tauri://localhost/?workspace=spectra', base), null);
+    assert.equal(externalHttpsUrl('http://127.0.0.1:49152/docs/?token=t', base), null);
+    // Other schemes and look-alikes never reach the opener.
+    assert.equal(externalHttpsUrl('http://example.com/', base), null);
+    assert.equal(externalHttpsUrl('javascript:alert(1)', base), null);
+    assert.equal(externalHttpsUrl('file:///etc/passwd', base), null);
+    assert.equal(externalHttpsUrl('https://github.com@evil.example/', base), null);
+    assert.equal(externalHttpsUrl('https://user:pw@example.com/', base), null);
+    assert.equal(externalHttpsUrl('https://[bad', base), null);
+    assert.equal(externalHttpsUrl('', base), null);
+  });
+
+  it('installDesktopLinkRouting opens external https links through the opener and passes app pop-outs to window.open', () => {
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const nativeOpened: Array<[string | URL | undefined, string | undefined, string | undefined]> = [];
+    let clickListener: ((ev: unknown) => void) | null = null;
+    const popup = { closed: false };
+    const win = {
+      location: { href: 'tauri://localhost/', protocol: 'tauri:', hostname: 'localhost', search: '' },
+      __TAURI__: {
+        core: {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            invoked.push({ cmd, args });
+          },
+        },
+      },
+      open(url?: string | URL, target?: string, features?: string) {
+        nativeOpened.push([url, target, features]);
+        return popup;
+      },
+      document: {
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          if (type === 'click') clickListener = fn;
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).window = win;
+    assert.equal(installDesktopLinkRouting(win as unknown as Window), true);
+
+    // External https: opener, no native window, returns null.
+    assert.equal(win.open('https://github.com/tanmay-starslab/halosight', '_blank', 'noopener,noreferrer'), null);
+    // App pop-out and loopback docs keep the native return so callers (workspaceRouter) see the window.
+    assert.equal(win.open('tauri://localhost/?toolkit=phoebe', '_blank'), popup);
+    assert.equal(win.open('http://127.0.0.1:49152/docs/?token=t', '_blank', 'noopener'), popup);
+    assert.deepEqual(invoked, [{ cmd: 'plugin:opener|open_url', args: { url: 'https://github.com/tanmay-starslab/halosight' } }]);
+    assert.equal(nativeOpened.length, 2);
+
+    // Anchor clicks: only target=_blank https links without download, and only when nobody handled the click.
+    const anchor = (href: string, target: string, download = false) => ({
+      href,
+      target,
+      hasAttribute: (name: string) => name === 'download' && download,
+    });
+    const click = (link: unknown, extra: Record<string, unknown> = {}) => {
+      let prevented = false;
+      clickListener?.({
+        defaultPrevented: false,
+        button: 0,
+        target: { closest: () => link },
+        preventDefault: () => {
+          prevented = true;
+        },
+        ...extra,
+      });
+      return prevented;
+    };
+    const release = 'https://github.com/tanmay-starslab/halosight/releases/download/v0.8.2/HaloSight_aarch64.dmg';
+    assert.equal(click(anchor(release, '_blank')), true);
+    assert.equal(click(anchor('https://example.com/same-window', '')), false);
+    assert.equal(click(anchor('https://example.com/file.csv', '_blank', true)), false);
+    assert.equal(click(anchor('http://127.0.0.1:49152/docs/', '_blank')), false);
+    assert.equal(click(anchor('https://example.com/handled', '_blank'), { defaultPrevented: true }), false);
+    assert.equal(click(anchor('https://example.com/middle', '_blank'), { button: 1 }), false);
+    assert.equal(click(null), false);
+    assert.deepEqual(
+      invoked.map((c) => c.args?.url),
+      ['https://github.com/tanmay-starslab/halosight', release],
+    );
+  });
+
+  it('installDesktopLinkRouting is a no-op in the browser', () => {
+    const win = {
+      location: { href: 'http://studio.example:8790/', protocol: 'http:', hostname: 'studio.example', search: '' },
+      open: () => null,
+    };
+    (globalThis as Record<string, unknown>).window = win;
+    const before = win.open;
+    assert.equal(installDesktopLinkRouting(win as unknown as Window), false);
+    assert.equal(win.open, before);
   });
 
   it('desktop shell can get the camera for Hands-Free on macOS and Linux', () => {
@@ -193,7 +347,10 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
     assert.match(mainRs, /set_enable_media_stream\(true\)/);
     // Camera only for the app's own origins (is_app_origin, unit-tested in main.rs); microphone always denied.
-    assert.match(mainRs, /PermissionKind::Camera if webview\.url\(\)\.is_ok_and\(\|u\| is_app_origin\(&u\)\) => \{\s*PermissionResponse::Allow/);
+    assert.match(
+      mainRs,
+      /PermissionKind::Camera\s+if webview\.url\(\)\.is_ok_and\(\|u\| \{\s*is_app_origin\(&u, embedded_server_port\(&webview\), cfg!\(debug_assertions\)\)\s*\}\) =>\s*\{\s*PermissionResponse::Allow/,
+    );
     assert.match(mainRs, /PermissionKind::Microphone => PermissionResponse::Deny/);
     assert.doesNotMatch(mainRs, /PermissionKind::Microphone => (tauri::webview::)?PermissionResponse::Allow/);
     // macOS too: with no handler, wry's WKUIDelegate grants camera and microphone to any origin or frame.
@@ -230,7 +387,7 @@ describe('Tauri desktop dynamic port & token discovery', () => {
   });
 
   it('ui/src opens no server request that bypasses the desktop base URL and token', () => {
-    // Only fetch (wrapped), resolveLiveWsUrl and toServerAssetUrl add the embedded base and token.
+    // Only fetch (wrapped), resolveLiveWsUrl, buildPtySocketUrl and toServerAssetUrl add the embedded base and token.
     const srcRoot = resolve(process.cwd(), 'src');
     const walk = (dir: string): string[] =>
       readdirSync(dir).flatMap((e) => {
@@ -244,7 +401,9 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
         const code = line.replace(/\/\/.*$/, '');
         if (/^\s*\*/.test(code)) return;
-        if (/new\s+WebSocket\s*\(/.test(code) && rel !== 'api/liveRpc.ts') offenders.push(`${rel}:${i + 1} WebSocket`);
+        // liveRpc and the PTY shell build their socket URL from API_BASE plus the desktop token.
+        const wsAllowed = rel === 'api/liveRpc.ts' || rel === 'lib/ptyTerminal.ts';
+        if (/new\s+WebSocket\s*\(/.test(code) && !wsAllowed) offenders.push(`${rel}:${i + 1} WebSocket`);
         // EventSource, XHR and sendBeacon cannot carry the Bearer header.
         if (/new\s+(EventSource|XMLHttpRequest)\s*\(|sendBeacon\s*\(/.test(code)) offenders.push(`${rel}:${i + 1} primitive`);
         // Root-relative server paths in element URLs resolve against tauri://localhost.

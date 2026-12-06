@@ -15,7 +15,9 @@ import { tactileSound } from '../utils/tactileSound';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { headerViewTooltips, noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
+import { latestView3dRules, starToggleReasons, VIEW3D_RULES_EVENT } from '../lib/controlGate';
 import { WorkspaceBar } from './WorkspaceBar';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 let menuDropdownCssReady = false;
 let menuDropdownCssPromise: Promise<boolean> | null = null;
@@ -344,6 +346,8 @@ export class TopHeader {
     }
   };
 
+  private readonly onView3dRules = (): void => this.sync(store.get());
+
   constructor(actions: TopHeaderActions) {
     ensureTopHeaderStyles();
     this.actions = actions;
@@ -406,7 +410,7 @@ export class TopHeader {
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
-                <span class="menu-kbd">⌘O</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
                 <span>Universal Multi-Code Importer…</span>
@@ -433,7 +437,7 @@ export class TopHeader {
                 <span>Python Console</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-check="notebook"></span>
-                  <span class="menu-kbd">⇧⌘J</span>
+                  <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+J')}</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
@@ -442,7 +446,7 @@ export class TopHeader {
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Settings…</span>
-                <span class="menu-kbd">⌘,</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+,')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
@@ -464,7 +468,7 @@ export class TopHeader {
                 <span>Atlas Sidebar</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-check="railVisible"></span>
-                  <span class="menu-kbd">\\ / ⌘B</span>
+                  <span class="menu-kbd">${formatShortcutLabel('\\ / Mod+B')}</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-3d-pane">
@@ -552,7 +556,7 @@ export class TopHeader {
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Studio Settings…</span>
-                <span class="menu-kbd">⌘,</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+,')}</span>
               </button>
             </div>
           </div>
@@ -879,6 +883,7 @@ export class TopHeader {
 
     window.addEventListener('click', this.onWindowClick);
     window.addEventListener('keydown', this.onWindowKeyDown);
+    window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
   }
 
   private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
@@ -1401,6 +1406,15 @@ export class TopHeader {
       if (hasHalo) delete virialItem.dataset.tooltip;
       else virialItem.dataset.tooltip = noHostHaloReason(state.activeObject.scale);
     }
+    // Stars and dust follow the shared 3D rules (no star particles; dust needs stars), like the drawer.
+    const starReasons = starToggleReasons(latestView3dRules()?.rules);
+    for (const [cmd, reason] of [['toggle-stars', starReasons.stars], ['toggle-dust', starReasons.dust]] as const) {
+      const item = this.el.querySelector<HTMLElement>(`[data-cmd="${cmd}"]`);
+      if (!item) continue;
+      item.setAttribute('aria-disabled', String(Boolean(reason)));
+      if (reason) item.dataset.tooltip = reason;
+      else delete item.dataset.tooltip;
+    }
 
     const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');
     if (uiModeMenuLabel) {
@@ -1429,7 +1443,7 @@ export class TopHeader {
         }
       </span>
       ${SEARCH_PALETTE_ICON_SVG}
-      <kbd class="kbd crumb-kbd">⌘K</kbd>
+      <kbd class="kbd crumb-kbd">${formatShortcutLabel('Mod+K')}</kbd>
     `;
 
     const nextThemeLabel = state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
@@ -1444,9 +1458,11 @@ export class TopHeader {
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
     if (themeMenuLabel) themeMenuLabel.textContent = nextThemeLabel;
 
+    // A gated stars/dust item is not drawn, so no check; the stored choice is kept for the next object.
+    const gatedOff: Partial<Record<string, string | null>> = { stars: starReasons.stars, dust: starReasons.dust };
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);
-      if (node) node.textContent = state.layers[key] ? '✓' : '';
+      if (node) node.textContent = state.layers[key] && !gatedOff[key] ? '✓' : '';
     };
     setCheck('stars');
     setCheck('dust');
@@ -1547,6 +1563,7 @@ export class TopHeader {
     this.unsubSettings = null;
     window.removeEventListener('click', this.onWindowClick);
     window.removeEventListener('keydown', this.onWindowKeyDown);
+    window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.workspaceBar?.destroy();
     this.el.remove();
   }

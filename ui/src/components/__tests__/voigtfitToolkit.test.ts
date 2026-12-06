@@ -31,6 +31,38 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.ok(req.line_tags.includes('HI_1215'));
   });
 
+  it('fixes T in the damped-H I presets, matching the Rust presets', () => {
+    // H I b is not measured in a DLA or sub-DLA, so a free T runs to its bound.
+    assert.equal(defaultVoigtfitRequest('dla_z25').fit_temperature, false);
+    assert.equal(defaultVoigtfitRequest('sub_dla_z18').fit_temperature, false);
+    assert.equal(defaultVoigtfitRequest('cgm_civ_siiv').fit_temperature, true);
+    assert.equal(defaultVoigtfitRequest('mgii_outflow').fit_temperature, false);
+  });
+
+  it('places the COS preset where C IV and Si IV fall in the G160M table, matching Rust', () => {
+    // G160M/1611 LP4 table: 1420-1782 A. At z = 0.2415 C IV sat at 1922 A, outside the grating.
+    const cgm = defaultVoigtfitRequest('cgm_civ_siiv');
+    assert.equal(cgm.z_sys, 0.13);
+    assert.equal(cgm.lsf_mode, 'cos_g160m_lp4');
+    for (const lam of [1548.204, 1550.781, 1393.76]) {
+      const obs = lam * (1 + cgm.z_sys);
+      assert.ok(obs >= 1420 && obs <= 1782, `${lam} A lands at ${obs.toFixed(1)} A`);
+    }
+  });
+
+  it('shows bound and fixed values without error bars, exports CSV, and does not claim a Python run', () => {
+    const modalSrc = src('components/VoigtfitToolkitModal.ts');
+    assert.match(modalSrc, /c\.at_bound\?\.includes\(name\)/);
+    assert.match(modalSrc, /c\.log_t_fixed === true/);
+    assert.match(modalSrc, /termination === 'stalled'/);
+    assert.match(modalSrc, /data-vf-tab="csv"/);
+    assert.match(modalSrc, /exportTab === 'csv'\) return this\.lastResult\.csv_table/);
+    assert.match(modalSrc, /voigtfit_components\.csv/);
+    assert.ok(!modalSrc.includes('Rust + Python VoigtFit'), 'badge must not claim the fit ran in Python');
+    // The results column is a flex column; without flex-shrink: 0 the table collapsed to 2px.
+    assert.match(modalSrc, /\.vf-tk-table-wrap \{[^}]*flex-shrink: 0;/);
+  });
+
   it('formats finite and non-finite KPI values safely', () => {
     assert.equal(fmtFinite(1.045, 2), '1.04');
     assert.equal(fmtFinite(-28.5, 1), '\u221228.5');

@@ -1,0 +1,1706 @@
+//! App-managed Python environments for upstream toolkits (uv route).
+//!
+//! Each group (`toolkits/envs/<group>/{pyproject.toml,uv.lock}`, bundled into the binary) is
+//! installed with one button into `<root>/envs/<group>/<lockhash>-<op>/venv`, where `<root>` is
+//! `CGS_ENVS_DIR` or the per-user app data dir. A build never touches the live env: it runs in a
+//! fresh dir, and `envs/<group>/current` (a plain file holding the dir name) is flipped only after
+//! the self-test passes. Cancel kills the process group and deletes the fresh dir, so a working
+//! env can never be half-broken by a cancel, a timeout or a crash.
+//!
+//! - Installs are `uv sync --frozen` against the bundled lock (sha256 for every registry file,
+//!   commit SHA for git sources) with uv-managed CPython 3.12, `UV_NO_CONFIG=1` and a cleared
+//!   environment, so user `uv.toml`/`pip.conf`/`UV_*`/`PIP_*` settings cannot steer them.
+//! - No uv on the machine: the op first fetches the uv pinned in `toolkits/envs/uv-pins.txt`
+//!   (bundled archive, else the release download), sha256-checked, into `<root>/tools/uv/<ver>/`.
+//! - Requests name a group id only; specs, paths and arguments come from the bundled table.
+//! - The bundled lock differing from the installed one means "update available"; nothing
+//!   updates on its own.
+//! - Progress is reported as real phases (step k of n) plus uv's own output lines. The op log is
+//!   kept on disk (`<root>/ops/<op>.ndjson`), so a client that reconnects resumes the stream.
+
+use crate::AppState;
+use axum::{
+    body::Body,
+    extract::{Path as AxPath, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+pub const PYTHON_VERSION: &str = "3.12";
+const UV_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_CONCURRENT_OPS: usize = 2;
+/// shortcut: rough wheel-to-disk unpack factor for the free-space check; measure per group later.
+const UNPACK_FACTOR: u64 = 3;
+const NET_TIMEOUT: Duration = Duration::from_secs(6);
+/// Pinned uv release used when no uv is found; see the file's header.
+const UV_PINS: &str = include_str!("../../../toolkits/envs/uv-pins.txt");
+const UV_RELEASES: &str = "https://github.com/astral-sh/uv/releases/download";
+/// Refuse a uv download larger than this (the archives are about 20 MB).
+const UV_MAX_DOWNLOAD: usize = 256 << 20;
+
+/// Groups bundled with this build. Each entry is one uv project; see `toolkits/envs/README.md`.
+macro_rules! bundled {
+    ($($id:literal),* $(,)?) => {
+        &[$(($id,
+            include_str!(concat!("../../../toolkits/envs/", $id, "/pyproject.toml")),
+            include_str!(concat!("../../../toolkits/envs/", $id, "/uv.lock")))),*]
+    };
+}
+const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax");
+
+/// Self-test run inside the new env with `python -I`: import every module listed under
+/// `[tool.halosight] selftest-imports` and record the interpreter version.
+const SELFTEST_PY: &str = r#"
+import importlib, json, platform, sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    cfg = tomllib.load(fh)
+mods = cfg.get("tool", {}).get("halosight", {}).get("selftest-imports", [])
+res = {"python": platform.python_version(), "imports": {}, "ok": True}
+for m in mods:
+    try:
+        importlib.import_module(m)
+        res["imports"][m] = "ok"
+    except BaseException as e:
+        res["imports"][m] = (type(e).__name__ + ": " + str(e))[:300]
+        res["ok"] = False
+with open(sys.argv[2], "w") as fh:
+    json.dump(res, fh, indent=1)
+for m, r in res["imports"].items():
+    print("import " + m + ": " + r)
+sys.exit(0 if res["ok"] else 1)
+"#;
+
+// ---------------------------------------------------------------------------------------------
+// Group specs and lock parsing
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct GroupSpec {
+    pub id: String,
+    pub pyproject: String,
+    pub lock: String,
+}
+
+impl GroupSpec {
+    pub fn new(id: &str, pyproject: &str, lock: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            pyproject: pyproject.to_string(),
+            lock: lock.to_string(),
+        }
+    }
+
+    pub fn lock_hash(&self) -> String {
+        lock_hash(&self.lock)
+    }
+
+    pub fn description(&self) -> String {
+        self.pyproject
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("description = \"")?.strip_suffix('"'))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Normalised names of the direct dependencies (the group's member packages).
+    pub fn direct_deps(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut inside = false;
+        for line in self.pyproject.lines() {
+            let t = line.trim();
+            if t.starts_with("dependencies = [") {
+                inside = true;
+                continue;
+            }
+            if inside {
+                if t.starts_with(']') {
+                    break;
+                }
+                let req = t.trim_matches(|c| c == '"' || c == ',' || c == ' ');
+                let name: String = req
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+                    .collect();
+                if !name.is_empty() {
+                    out.push(normalize_name(&name));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Toolkit to env group, keyed by lowercase backend id, worker engine name or import root. A key
+/// is listed only when the package it names is a member of that group's bundled lock (a test
+/// checks every self-test import); anything absent has no managed env.
+const TOOLKIT_GROUPS: &[(&str, &str)] = &[
+    ("specutils", "cgm"),
+    ("linetools", "cgm"),
+    ("voigtfit", "cgm"),
+    ("rbcodes", "cgm"),
+    ("pyigm", "cgm"),
+    ("yt", "cgm"),
+    ("trident", "cgm"),
+    ("trident-yt", "cgm"),
+    ("salsa", "cgm"),
+    ("osyris", "cgm"),
+    ("swiftsimio", "cgm"),
+    ("pynbody", "cgm"),
+    ("pynbody-tangos", "cgm"),
+    ("tangos", "cgm"),
+    ("pyneb", "cgm"),
+    ("colossus", "cgm"),
+    ("emcee", "cgm"),
+    ("dynesty", "cgm"),
+    ("emcee-dynesty", "cgm"),
+    ("fsps", "sed"),
+    ("sedpy", "sed"),
+    ("prospect", "sed"),
+    ("prospector", "sed"),
+    ("bagpipes", "sed"),
+    ("nautilus", "sed"),
+    ("eazy", "sed"),
+    ("eazy-sextractor", "sed"),
+    ("photutils", "sed"),
+    ("statmorph", "sed"),
+    ("sep", "sed"),
+    ("galpy", "dyn"),
+    ("gala", "dyn"),
+    ("galpy-gala", "dyn"),
+    ("camb", "dyn"),
+    ("classy", "dyn"),
+    ("camb-class", "dyn"),
+    ("lenstronomy", "dyn"),
+    ("rebound", "dyn"),
+    ("halotools", "dyn"),
+    ("halomod", "dyn"),
+    ("hmf", "dyn"),
+    ("jax", "jax"),
+    ("galax", "jax"),
+    ("halox", "jax"),
+    ("dsps", "jax"),
+    ("diffstar", "jax"),
+    ("pianistpy", "jax"),
+];
+
+/// Env group of a toolkit id, engine name or (dotted) module path.
+pub fn group_for_toolkit(id: &str) -> Option<&'static str> {
+    let root = id.trim().split('.').next()?.to_ascii_lowercase();
+    TOOLKIT_GROUPS
+        .iter()
+        .find(|(k, _)| *k == root)
+        .map(|(_, g)| *g)
+}
+
+/// Keep a managed interpreter from importing the server's own packages (`PYTHONPATH`, user
+/// site), which would make it report and run software that is not in its lock.
+pub fn isolate_managed_python(cmd: &mut tokio::process::Command, group: Option<&str>) {
+    if group.is_some() {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
+/// Overlay one managed env's probe onto a worker status payload. `rows_key` holds an array or
+/// a map of row objects named by `id_key`; rows that `route` sends to `group` take `flag` and
+/// `version` from the same row of `probe` and gain `env_group`. A failed group probe makes those
+/// rows read not installed, since runs of those toolkits use that env.
+pub fn overlay_status_rows(
+    base: &mut Value,
+    probe: &Result<Value, String>,
+    group: &str,
+    (rows_key, id_key, flag): (&str, &str, &str),
+    route: impl Fn(&str) -> Option<&'static str>,
+) {
+    fn rows(v: &mut Value) -> Vec<&mut Value> {
+        match v {
+            Value::Array(a) => a.iter_mut().collect(),
+            Value::Object(o) => o.values_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
+    let fresh: Vec<Value> = match probe {
+        Ok(p) => p.get(rows_key).map_or_else(Vec::new, |r| match r {
+            Value::Array(a) => a.clone(),
+            Value::Object(o) => o.values().cloned().collect(),
+            _ => Vec::new(),
+        }),
+        Err(_) => Vec::new(),
+    };
+    let Some(base_rows) = base.get_mut(rows_key) else {
+        return;
+    };
+    for row in rows(base_rows) {
+        let Some(id) = row.get(id_key).and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if route(&id) != Some(group) {
+            continue;
+        }
+        let same = fresh
+            .iter()
+            .find(|f| f.get(id_key).and_then(Value::as_str) == Some(id.as_str()));
+        row[flag] = same
+            .and_then(|f| f.get(flag))
+            .cloned()
+            .unwrap_or(json!(false));
+        row["version"] = same
+            .and_then(|f| f.get("version"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        row["env_group"] = json!(group);
+    }
+}
+
+pub fn bundled_groups() -> Vec<GroupSpec> {
+    BUNDLED
+        .iter()
+        .map(|(id, py, lock)| GroupSpec::new(id, py, lock))
+        .collect()
+}
+
+fn normalize_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['_', '.'], "-")
+}
+
+/// Stable identity of a lock file: FNV-1a 64 over its bytes with `\r` dropped, so a CRLF checkout
+/// hashes like the LF original. (Integrity of the packages themselves comes from the lock's sha256s.)
+pub fn lock_hash(lock: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in lock.bytes().filter(|b| *b != b'\r') {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: String,
+    pub git: bool,
+    /// Largest wheel for this host (or the sdist when no wheel fits): an upper bound on download.
+    pub download_bytes: u64,
+}
+
+fn wheel_fits_host(file: &str) -> bool {
+    let any = file.ends_with("-any.whl");
+    let os = any
+        || if cfg!(target_os = "macos") {
+            file.contains("macosx")
+        } else if cfg!(windows) {
+            file.contains("win")
+        } else {
+            file.contains("linux")
+        };
+    let arch = any
+        || file.contains("universal2")
+        || match std::env::consts::ARCH {
+            "x86_64" => file.contains("x86_64") || file.contains("amd64"),
+            "aarch64" => file.contains("aarch64") || file.contains("arm64"),
+            _ => true,
+        };
+    let py = file.contains("cp312") || file.contains("abi3") || file.contains("py3");
+    os && arch && py
+}
+
+fn field_u64(line: &str, key: &str) -> Option<u64> {
+    let rest = &line[line.find(key)? + key.len()..];
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// Parse a `uv.lock`: one entry per `[[package]]`, skipping the group's own virtual project.
+pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
+    let mut out: Vec<LockedPackage> = Vec::new();
+    let mut cur: Option<(LockedPackage, u64, bool)> = None; // (pkg, sdist size, virtual)
+    let flush = |cur: &mut Option<(LockedPackage, u64, bool)>, out: &mut Vec<LockedPackage>| {
+        if let Some((mut p, sdist, virt)) = cur.take() {
+            if !virt && !p.name.is_empty() {
+                if p.download_bytes == 0 {
+                    p.download_bytes = sdist;
+                }
+                out.push(p);
+            }
+        }
+    };
+    for line in lock.lines() {
+        if line.starts_with("[[package]]") {
+            flush(&mut cur, &mut out);
+            let p = LockedPackage {
+                name: String::new(),
+                version: String::new(),
+                git: false,
+                download_bytes: 0,
+            };
+            cur = Some((p, 0, false));
+            continue;
+        }
+        let Some((p, sdist, virt)) = cur.as_mut() else {
+            continue;
+        };
+        if let Some(v) = line
+            .strip_prefix("name = \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            if p.name.is_empty() {
+                p.name = v.to_string();
+            }
+        } else if let Some(v) = line
+            .strip_prefix("version = \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            if p.version.is_empty() {
+                p.version = v.to_string();
+            }
+        } else if line.starts_with("source = {") {
+            p.git |= line.contains("git = \"");
+            *virt |= line.contains("virtual = ") || line.contains("editable = ");
+        } else if line.starts_with("sdist = {") {
+            *sdist = field_u64(line, "size = ").unwrap_or(0);
+        } else if line.contains(".whl\"") {
+            let url = line.split('"').nth(1).unwrap_or("");
+            let file = url.rsplit('/').next().unwrap_or("");
+            if wheel_fits_host(file) {
+                p.download_bytes = p
+                    .download_bytes
+                    .max(field_u64(line, "size = ").unwrap_or(0));
+            }
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn version_map(lock: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for p in parse_lock(lock) {
+        map.entry(normalize_name(&p.name))
+            .and_modify(|v| {
+                if !v.split(" | ").any(|x| x == p.version) {
+                    v.push_str(" | ");
+                    v.push_str(&p.version);
+                }
+            })
+            .or_insert(p.version);
+    }
+    map
+}
+
+/// Packages whose locked version differs between two locks: `(name, from, to)`.
+pub fn lock_changes(old: &str, new: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    let (a, b) = (version_map(old), version_map(new));
+    let mut names: Vec<&String> = a.keys().chain(b.keys()).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|n| a.get(*n) != b.get(*n))
+        .map(|n| (n.clone(), a.get(n).cloned(), b.get(n).cloned()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths and the install plan
+// ---------------------------------------------------------------------------------------------
+
+/// `CGS_ENVS_DIR`, else the per-user app data dir (never a cache dir: users clear those).
+pub fn default_root() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = env("CGS_ENVS_DIR") {
+        return Some(dir);
+    }
+    if cfg!(target_os = "macos") {
+        return env("HOME").map(|h| h.join("Library/Application Support/HaloSight"));
+    }
+    if cfg!(windows) {
+        return env("LOCALAPPDATA").map(|d| d.join("HaloSight"));
+    }
+    env("XDG_DATA_HOME")
+        .or_else(|| env("HOME").map(|h| h.join(".local/share")))
+        .map(|d| d.join("halosight"))
+}
+
+/// `<16 hex lock hash>-<16 hex op id>`: the only names the manager ever creates or deletes.
+pub fn is_env_dir_name(name: &str) -> bool {
+    name.len() == 33
+        && name.as_bytes()[16] == b'-'
+        && name
+            .chars()
+            .enumerate()
+            .all(|(i, c)| i == 16 || c.is_ascii_hexdigit())
+}
+
+fn is_op_id(id: &str) -> bool {
+    id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn venv_python(env_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        env_dir.join("venv").join("Scripts").join("python.exe")
+    } else {
+        env_dir.join("venv").join("bin").join("python")
+    }
+}
+
+fn find_on_path(exe: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{exe}.exe")
+    } else {
+        exe.to_string()
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
+}
+
+/// Recursive size of a directory (symlinks are not followed).
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn free_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let probe = probe.canonicalize().ok()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .iter()
+        .filter(|d| probe.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+}
+
+/// One spawned command of an install. `program` and `args` never contain request text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub phase: &'static str,
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+/// One pinned uv release asset (`toolkits/envs/uv-pins.txt`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvPin {
+    pub version: String,
+    pub asset: String,
+    pub sha256: String,
+    pub url: String,
+}
+
+/// The uv release asset for this host; Linux uses the static musl build (no glibc floor).
+pub fn host_uv_asset() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "uv-x86_64-unknown-linux-musl.tar.gz",
+        ("linux", "aarch64") => "uv-aarch64-unknown-linux-musl.tar.gz",
+        ("macos", "x86_64") => "uv-x86_64-apple-darwin.tar.gz",
+        ("macos", "aarch64") => "uv-aarch64-apple-darwin.tar.gz",
+        ("windows", "x86_64") => "uv-x86_64-pc-windows-msvc.zip",
+        ("windows", "aarch64") => "uv-aarch64-pc-windows-msvc.zip",
+        _ => return None,
+    })
+}
+
+/// Parse a pins file (version line, then `<sha256>  <asset>` lines) for one asset.
+pub fn uv_pin_for(pins: &str, asset: &str) -> Option<UvPin> {
+    let mut lines = pins
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let version = lines.next()?.to_string();
+    let sha256 = lines.find_map(|l| {
+        let (h, a) = l.split_once("  ")?;
+        (a.trim() == asset && h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| h.to_ascii_lowercase())
+    })?;
+    Some(UvPin {
+        url: format!("{UV_RELEASES}/{version}/{asset}"),
+        version,
+        asset: asset.to_string(),
+        sha256,
+    })
+}
+
+fn uv_exe() -> &'static str {
+    if cfg!(windows) {
+        "uv.exe"
+    } else {
+        "uv"
+    }
+}
+
+/// Check `bytes` against the pin's sha256, then unpack only the `uv` binary into
+/// `<tools_dir>/<version>/` through a staging dir named by `tag`. Nothing is unpacked on a
+/// mismatch, and a failure leaves no partial dir. A dir already in place (another op won) is kept.
+pub fn install_uv_archive(
+    bytes: &[u8],
+    pin: &UvPin,
+    tools_dir: &Path,
+    tag: &str,
+) -> Result<PathBuf, String> {
+    let got = cgs_core::derived_cache::sha256_hex(bytes);
+    if got != pin.sha256 {
+        return Err(format!(
+            "{} failed its sha256 check (expected {}, got {got}); nothing was installed.",
+            pin.asset, pin.sha256
+        ));
+    }
+    let dest = tools_dir.join(&pin.version);
+    let exe = dest.join(uv_exe());
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let tmp = tools_dir.join(format!(".{}-{tag}", pin.version));
+    let res = (|| -> Result<(), String> {
+        let data = archive_member(bytes, &pin.asset, uv_exe())?;
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        std::fs::write(tmp.join(uv_exe()), data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.join(uv_exe()), std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    match res {
+        Ok(()) => Ok(exe),
+        Err(_) if exe.is_file() => Ok(exe),
+        Err(e) => Err(format!("Could not unpack {}: {e}", pin.asset)),
+    }
+}
+
+/// The bytes of the regular file whose last path component is `name`, from a `.zip` or `.tar.gz`.
+fn archive_member(bytes: &[u8], asset: &str, name: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let last = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    if asset.ends_with(".zip") {
+        let mut zip =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+            if f.is_file() && last(f.name()) == name {
+                let mut out = Vec::new();
+                f.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+        }
+    } else {
+        // Minimal ustar/GNU reader: 512-byte headers, octal size, data padded to 512.
+        let mut r = flate2::read::GzDecoder::new(bytes);
+        let mut hdr = [0u8; 512];
+        loop {
+            r.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            if hdr.iter().all(|b| *b == 0) {
+                break;
+            }
+            let field = |a: usize, b: usize| {
+                String::from_utf8_lossy(&hdr[a..b])
+                    .trim_matches(|c: char| c == '\0' || c == ' ')
+                    .to_string()
+            };
+            let size = u64::from_str_radix(&field(124, 136), 8)
+                .map_err(|_| "corrupt tar header".to_string())?;
+            let padded = size.div_ceil(512) * 512;
+            if matches!(hdr[156], b'0' | 0) && last(&field(0, 100)) == name {
+                let mut out = vec![0u8; size as usize];
+                r.read_exact(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+            std::io::copy(&mut (&mut r).take(padded), &mut std::io::sink())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Err(format!("{asset} has no {name}"))
+}
+
+/// GET `url` into memory, capped at `UV_MAX_DOWNLOAD`.
+async fn download_capped(url: &str) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(NET_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Download of {url} failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download of {url} failed: {e}"))?
+    {
+        out.extend_from_slice(&chunk);
+        if out.len() > UV_MAX_DOWNLOAD {
+            return Err(format!(
+                "Download of {url} is larger than expected; refused."
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Test hook for the reachability check.
+#[derive(Clone, Debug)]
+pub enum NetCheck {
+    Real,
+    Fixed(Result<(), String>),
+}
+
+pub struct Op {
+    pub id: String,
+    pub group: String,
+    pub kind: String,
+    cancel: CancellationToken,
+    finished: AtomicBool,
+}
+
+pub struct EnvsManager {
+    root: Option<PathBuf>,
+    groups: Vec<GroupSpec>,
+    uv_override: Option<PathBuf>,
+    /// uv to fetch when none is found; `None` on hosts without a pinned build.
+    uv_pin: Option<UvPin>,
+    /// Dir that may hold the pinned archive shipped with the app (`toolkits/envs`), used before
+    /// any download.
+    uv_bundle_dir: Option<PathBuf>,
+    uv_search_path: bool,
+    net: NetCheck,
+    timeout: Duration,
+    ops: Mutex<HashMap<String, Arc<Op>>>,
+    seq: AtomicU64,
+}
+
+enum StepEnd {
+    Ok,
+    Failed(Option<i32>),
+    Cancelled,
+    TimedOut,
+}
+
+impl EnvsManager {
+    pub fn new(root: Option<PathBuf>, groups: Vec<GroupSpec>) -> Self {
+        Self {
+            root,
+            groups,
+            uv_override: None,
+            uv_pin: host_uv_asset().and_then(|a| uv_pin_for(UV_PINS, a)),
+            uv_bundle_dir: None,
+            uv_search_path: true,
+            net: NetCheck::Real,
+            timeout: UV_TIMEOUT,
+            ops: Mutex::new(HashMap::new()),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let mut m = Self::new(default_root(), bundled_groups());
+        m.uv_bundle_dir = crate::labs_api::locate_toolkits_dir().map(|d| d.join("envs"));
+        m
+    }
+
+    /// Test hook: no `CGS_UV` or `PATH` lookup, and fetch uv from `pin` (bundle dir first).
+    pub fn with_uv_bootstrap_only(
+        mut self,
+        pin: Option<UvPin>,
+        bundle_dir: Option<PathBuf>,
+    ) -> Self {
+        self.uv_pin = pin;
+        self.uv_bundle_dir = bundle_dir;
+        self.uv_search_path = false;
+        self
+    }
+
+    pub fn with_uv(mut self, uv: PathBuf) -> Self {
+        self.uv_override = Some(uv);
+        self
+    }
+
+    pub fn with_net_check(mut self, net: NetCheck) -> Self {
+        self.net = net;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn group(&self, id: &str) -> Option<&GroupSpec> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    fn group_dir(&self, id: &str) -> Option<PathBuf> {
+        Some(self.root.as_ref()?.join("envs").join(id))
+    }
+
+    fn read_pointer(&self, id: &str, file: &str) -> Option<String> {
+        let name = std::fs::read_to_string(self.group_dir(id)?.join(file)).ok()?;
+        let name = name.trim().to_string();
+        is_env_dir_name(&name).then_some(name)
+    }
+
+    /// The live env dir of a group, if `current` names a valid existing dir.
+    pub fn current_dir(&self, id: &str) -> Option<PathBuf> {
+        let dir = self.group_dir(id)?.join(self.read_pointer(id, "current")?);
+        dir.is_dir().then_some(dir)
+    }
+
+    /// Interpreter of a group's installed managed env. `None` when `CGS_PYTHON` is set (it
+    /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
+    /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
+    pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        Some(venv_python(&self.current_dir(id)?)).filter(|p| p.is_file())
+    }
+
+    /// Group and interpreter of the installed managed env a toolkit runs in (see
+    /// `managed_python_for_group`); `None` also when the toolkit has no group.
+    pub fn managed_python_for_toolkit(&self, id: &str) -> Option<(&'static str, PathBuf)> {
+        let group = group_for_toolkit(id)?;
+        Some((group, self.managed_python_for_group(group)?))
+    }
+
+    /// Interpreter a run of toolkit `id` uses: its installed managed env, else `fallback()` (the
+    /// old chain, which honours `CGS_PYTHON`). The group is `None` for the fallback.
+    pub fn toolkit_python(
+        &self,
+        id: &str,
+        fallback: impl FnOnce() -> String,
+    ) -> (String, Option<&'static str>) {
+        match self.managed_python_for_toolkit(id) {
+            Some((g, p)) => (p.to_string_lossy().into_owned(), Some(g)),
+            None => (fallback(), None),
+        }
+    }
+
+    /// Every installed managed env (group, interpreter): a cache key for probes.
+    pub fn installed_envs(&self) -> Vec<(&'static str, String)> {
+        self.managed_groups(TOOLKIT_GROUPS.iter().map(|(k, _)| *k))
+    }
+
+    /// Installed managed envs (group, interpreter) that any of `ids` runs in, once per group.
+    pub fn managed_groups<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        for id in ids {
+            if let Some((g, p)) = self.managed_python_for_toolkit(id) {
+                if !out.iter().any(|(h, _)| *h == g) {
+                    out.push((g, p.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        out
+    }
+
+    /// uv binary: test override, `CGS_UV`, the pinned `<root>/tools/uv/<version>/uv`,
+    /// `<root>/tools/uv/uv`, then `PATH`. `None` means the next op fetches the pinned uv.
+    pub fn find_uv(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.uv_override {
+            return Some(p.clone());
+        }
+        if let Some(p) = self.cgs_uv().map(PathBuf::from) {
+            return p.is_file().then_some(p);
+        }
+        if let Some(tools) = self.root.as_ref().map(|r| r.join("tools").join("uv")) {
+            let pinned = self.uv_pin.as_ref().map(|p| tools.join(&p.version));
+            for dir in pinned.into_iter().chain([tools.clone()]) {
+                let p = dir.join(uv_exe());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        self.uv_search_path.then(|| find_on_path("uv")).flatten()
+    }
+
+    /// `CGS_UV`, unless the test hook turned host lookups off.
+    fn cgs_uv(&self) -> Option<OsString> {
+        std::env::var_os("CGS_UV").filter(|v| self.uv_search_path && !v.is_empty())
+    }
+
+    /// The uv the next op would fetch: only when none is found, and never when `CGS_UV` is set
+    /// (a wrong `CGS_UV` stays an error rather than silently triggering a download).
+    fn bootstrap_pin(&self) -> Option<UvPin> {
+        if self.cgs_uv().is_some() || self.find_uv().is_some() {
+            return None;
+        }
+        self.uv_pin.clone()
+    }
+
+    /// Fetch the pinned uv: the archive shipped in `toolkits/envs` if present, else the release
+    /// download; either way the sha256 is checked before anything is unpacked.
+    async fn bootstrap_uv(
+        &self,
+        pin: &UvPin,
+        tag: &str,
+        cancel: &CancellationToken,
+        frame: &mut impl FnMut(Value),
+    ) -> Result<PathBuf, (String, bool)> {
+        let tools = self
+            .root
+            .as_ref()
+            .ok_or(("No app data directory".to_string(), false))?
+            .join("tools")
+            .join("uv");
+        std::fs::create_dir_all(&tools).map_err(|e| (e.to_string(), false))?;
+        let bundled = self
+            .uv_bundle_dir
+            .as_ref()
+            .map(|d| d.join(&pin.asset))
+            .filter(|p| p.is_file());
+        let bytes = if let Some(p) = bundled {
+            frame(
+                json!({ "t": "log", "line": format!("Using the bundled uv {} ({})", pin.version, p.display()) }),
+            );
+            std::fs::read(&p).map_err(|e| (e.to_string(), false))?
+        } else {
+            frame(
+                json!({ "t": "log", "line": format!("uv not found; downloading uv {} from {}", pin.version, pin.url) }),
+            );
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(("Cancelled".into(), true)),
+                r = download_capped(&pin.url) => r.map_err(|e| (e, false))?,
+            }
+        };
+        let exe = install_uv_archive(&bytes, pin, &tools, tag).map_err(|e| (e, false))?;
+        frame(
+            json!({ "t": "log", "line": format!("sha256 ok; uv {} installed at {}", pin.version, exe.display()) }),
+        );
+        Ok(exe)
+    }
+
+    /// The commands that build `env_dir` from the group's bundled lock. Pure; exposed for tests.
+    pub fn plan(&self, uv: &Path, env_dir: &Path) -> Vec<Step> {
+        let project = env_dir.join("project");
+        let s = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let sync = |extra: &[&str]| {
+            let mut a = s(&[
+                "sync",
+                "--frozen",
+                "--no-install-project",
+                "--managed-python",
+                "--python",
+            ]);
+            a.push(PYTHON_VERSION.into());
+            a.extend(s(&["--no-progress", "--color", "never", "--project"]));
+            a.push(project.clone().into_os_string());
+            a.extend(s(extra));
+            a
+        };
+        let mut selftest = s(&["-I", "-c", SELFTEST_PY]);
+        selftest.push(project.join("pyproject.toml").into_os_string());
+        selftest.push(env_dir.join("selftest.json").into_os_string());
+        vec![
+            Step {
+                phase: "python",
+                program: uv.to_path_buf(),
+                // `--no-bin`: never drop a `python3.12` shim into the user's ~/.local/bin.
+                args: s(&[
+                    "python",
+                    "install",
+                    PYTHON_VERSION,
+                    "--no-bin",
+                    "--no-progress",
+                    "--color",
+                    "never",
+                ]),
+            },
+            Step {
+                phase: "sync",
+                program: uv.to_path_buf(),
+                args: sync(&[]),
+            },
+            Step {
+                phase: "verify",
+                program: uv.to_path_buf(),
+                args: sync(&["--check"]),
+            },
+            Step {
+                phase: "selftest",
+                program: venv_python(env_dir),
+                args: selftest,
+            },
+        ]
+    }
+
+    /// Cleared environment plus an allowlist (PATH, home, temp, proxies, CA bundles), then uv's
+    /// own settings pointing into the managed root.
+    pub fn step_env(&self, env_dir: &Path) -> Vec<(OsString, OsString)> {
+        const KEEP: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "all_proxy",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ];
+        let mut env: Vec<(OsString, OsString)> = KEEP
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+            .collect();
+        let root = self.root.clone().unwrap_or_default();
+        for (k, v) in [
+            ("UV_NO_CONFIG", OsString::from("1")),
+            ("UV_PYTHON_DOWNLOADS", "automatic".into()),
+            (
+                "UV_CACHE_DIR",
+                root.join("cache").join("uv").into_os_string(),
+            ),
+            (
+                "UV_PYTHON_INSTALL_DIR",
+                root.join("python").into_os_string(),
+            ),
+            (
+                "UV_PYTHON_BIN_DIR",
+                root.join("python").join("bin").into_os_string(),
+            ),
+            (
+                "UV_PROJECT_ENVIRONMENT",
+                env_dir.join("venv").into_os_string(),
+            ),
+            ("GIT_TERMINAL_PROMPT", "0".into()),
+            ("PYTHONUNBUFFERED", "1".into()),
+            ("PYTHONNOUSERSITE", "1".into()),
+        ] {
+            env.push((OsString::from(k), v));
+        }
+        env
+    }
+
+    fn active_op(&self, group: &str) -> Option<Arc<Op>> {
+        let ops = self.ops.lock().ok()?;
+        ops.values()
+            .find(|o| o.group == group && !o.finished.load(Ordering::SeqCst))
+            .cloned()
+    }
+
+    fn is_running(&self, op_id: &str) -> bool {
+        self.ops
+            .lock()
+            .ok()
+            .and_then(|ops| ops.get(op_id).map(|o| !o.finished.load(Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+
+    pub fn op_log_path(&self, op_id: &str) -> Option<PathBuf> {
+        is_op_id(op_id).then(|| {
+            self.root
+                .as_ref()
+                .map(|r| r.join("ops").join(format!("{op_id}.ndjson")))
+        })?
+    }
+
+    fn new_op_id(&self) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        lock_hash(&format!("{nanos}-{}-{seq}", std::process::id()))
+    }
+
+    /// Delete env dirs that neither `current` nor `previous` names (leftovers of a crash).
+    fn sweep(&self, group: &str) {
+        let Some(gdir) = self.group_dir(group) else {
+            return;
+        };
+        let keep = [
+            self.read_pointer(group, "current"),
+            self.read_pointer(group, "previous"),
+        ];
+        let Ok(rd) = std::fs::read_dir(&gdir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if is_env_dir_name(&name) && !keep.iter().flatten().any(|k| *k == name) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    fn ensure_root(&self) -> Result<PathBuf, String> {
+        let root = self
+            .root
+            .clone()
+            .ok_or("No app data directory: set CGS_ENVS_DIR")?;
+        std::fs::create_dir_all(root.join("ops"))
+            .map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&root)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode();
+            if mode & 0o002 != 0 {
+                return Err(format!(
+                    "Refusing a world-writable environments root: {}",
+                    root.display()
+                ));
+            }
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(root)
+    }
+
+    async fn check_network(&self, needs_github: bool) -> Result<(), String> {
+        match &self.net {
+            NetCheck::Fixed(r) => r.clone(),
+            NetCheck::Real => {
+                // reqwest honours HTTP(S)_PROXY, unlike a raw TCP connect.
+                let client = reqwest::Client::builder()
+                    .timeout(NET_TIMEOUT)
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let mut hosts = vec![
+                    "https://pypi.org/simple/",
+                    "https://files.pythonhosted.org/",
+                ];
+                if needs_github {
+                    hosts.push("https://github.com/");
+                }
+                for url in hosts {
+                    client.head(url).send().await.map_err(|e| {
+                        format!("Offline: cannot reach {url} ({e}). Installed environments keep working.")
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Status of every bundled group (`GET /api/envs`).
+    pub fn status(&self, sizes: bool) -> Value {
+        let root = self.root.as_deref();
+        let groups: Vec<Value> = self.groups.iter().map(|g| self.group_status(g)).collect();
+        let mut out = json!({
+            "root": root.map(|r| r.display().to_string()),
+            "uv": self.find_uv().map(|p| p.display().to_string()),
+            "uv_bootstrap": self.bootstrap_pin().map(|p| p.version),
+            "python": PYTHON_VERSION,
+            "free_bytes": root.and_then(free_bytes),
+            "groups": groups,
+        });
+        if sizes {
+            if let Some(r) = root {
+                out["python_bytes"] = json!(dir_size(&r.join("python")));
+                out["cache_bytes"] = json!(dir_size(&r.join("cache")));
+            }
+        }
+        out
+    }
+
+    fn group_status(&self, g: &GroupSpec) -> Value {
+        let op = self.active_op(&g.id);
+        if op.is_none() {
+            self.sweep(&g.id);
+        }
+        let pointer_exists = self
+            .group_dir(&g.id)
+            .is_some_and(|d| d.join("current").exists());
+        let cur = self.current_dir(&g.id);
+        let installed_lock = cur
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join("project").join("uv.lock")).ok());
+        let bundled_hash = g.lock_hash();
+        let installed_hash = installed_lock.as_deref().map(lock_hash);
+        let state = match (&op, &cur) {
+            (Some(_), _) => "installing",
+            (None, None) if pointer_exists => "broken",
+            (None, None) => "absent",
+            (None, Some(d)) if !venv_python(d).is_file() => "broken",
+            (None, Some(_)) if installed_hash.as_deref() != Some(bundled_hash.as_str()) => {
+                "update-available"
+            }
+            _ => "ready",
+        };
+        let bundled = version_map(&g.lock);
+        let installed = installed_lock
+            .as_deref()
+            .map(version_map)
+            .unwrap_or_default();
+        let pkgs = parse_lock(&g.lock);
+        let packages: Vec<Value> = g
+            .direct_deps()
+            .iter()
+            .map(|n| {
+                json!({
+                    "name": n,
+                    "version": bundled.get(n),
+                    "installed_version": installed.get(n),
+                    "git": pkgs.iter().any(|p| normalize_name(&p.name) == *n && p.git),
+                })
+            })
+            .collect();
+        let changes: Vec<Value> = match installed_lock.as_deref() {
+            Some(old) if state == "update-available" => lock_changes(old, &g.lock)
+                .into_iter()
+                .map(|(n, a, b)| json!({ "name": n, "from": a, "to": b }))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let read_json = |f: &str| {
+            cur.as_ref()
+                .and_then(|d| std::fs::read_to_string(d.join(f)).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        };
+        json!({
+            "id": g.id,
+            "description": g.description(),
+            "state": state,
+            "bundled_lock": bundled_hash,
+            "installed_lock": installed_hash,
+            "size_bytes": read_json("size.json").and_then(|v| v.get("bytes").cloned()),
+            "download_estimate_bytes": pkgs.iter().map(|p| p.download_bytes).sum::<u64>(),
+            "locked_packages": pkgs.len(),
+            "packages": packages,
+            "changes": changes,
+            "selftest": read_json("selftest.json"),
+            "op": op.map(|o| json!({ "id": o.id, "kind": o.kind })),
+        })
+    }
+
+    /// Start install/update/repair of a group. Returns the op id.
+    pub async fn start(
+        self: &Arc<Self>,
+        group: &str,
+        kind: &str,
+    ) -> Result<String, (StatusCode, String)> {
+        let spec = self.group(group).cloned().ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Unknown environment {group:?}"),
+        ))?;
+        let uv = self.find_uv();
+        let bootstrap = self.bootstrap_pin();
+        if uv.is_none() && bootstrap.is_none() {
+            return Err((
+                StatusCode::CONFLICT,
+                "uv was not found. Install uv (https://docs.astral.sh/uv/) or set CGS_UV."
+                    .to_string(),
+            ));
+        }
+        let root = self.ensure_root().map_err(|e| (StatusCode::CONFLICT, e))?;
+        let pkgs = parse_lock(&spec.lock);
+        let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
+        if let Some(free) = free_bytes(&root) {
+            if free < 2 * estimate {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!(
+                        "Not enough disk space: {} MB free, about {} MB needed.",
+                        free >> 20,
+                        (2 * estimate) >> 20
+                    ),
+                ));
+            }
+        }
+        let needs_github =
+            pkgs.iter().any(|p| p.git) || !root.join("python").is_dir() || bootstrap.is_some();
+        self.check_network(needs_github)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+        let op = {
+            let mut ops = self
+                .ops
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock".to_string()))?;
+            let running: Vec<&Arc<Op>> = ops
+                .values()
+                .filter(|o| !o.finished.load(Ordering::SeqCst))
+                .collect();
+            if running.iter().any(|o| o.group == group) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("An operation on {group} is already running."),
+                ));
+            }
+            if running.len() >= MAX_CONCURRENT_OPS {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Two environment operations are already running.".into(),
+                ));
+            }
+            ops.retain(|_, o| !o.finished.load(Ordering::SeqCst));
+            let op = Arc::new(Op {
+                id: self.new_op_id(),
+                group: group.to_string(),
+                kind: kind.to_string(),
+                cancel: CancellationToken::new(),
+                finished: AtomicBool::new(false),
+            });
+            ops.insert(op.id.clone(), op.clone());
+            op
+        };
+        let log_path = root.join("ops").join(format!("{}.ndjson", op.id));
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| {
+                op.finished.store(true, Ordering::SeqCst);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Cannot write op log: {e}"),
+                )
+            })?;
+        let mgr = self.clone();
+        let op_id = op.id.clone();
+        tokio::spawn(async move { mgr.run_op(op, spec, uv, bootstrap, log).await });
+        Ok(op_id)
+    }
+
+    async fn run_op(
+        self: Arc<Self>,
+        op: Arc<Op>,
+        spec: GroupSpec,
+        uv: Option<PathBuf>,
+        bootstrap: Option<UvPin>,
+        mut log: std::fs::File,
+    ) {
+        let mut frame = |v: Value| {
+            let _ = writeln!(log, "{v}");
+            let _ = log.flush();
+        };
+        let gdir = self.group_dir(&spec.id).unwrap_or_default();
+        let dir_name = format!("{}-{}", spec.lock_hash(), op.id);
+        let env_dir = gdir.join(&dir_name);
+        frame(json!({ "t": "start", "group": spec.id, "kind": op.kind, "lock": spec.lock_hash() }));
+        let result: Result<(), (String, bool)> = async {
+            let project = env_dir.join("project");
+            std::fs::create_dir_all(&project).map_err(|e| (e.to_string(), false))?;
+            std::fs::write(project.join("pyproject.toml"), &spec.pyproject)
+                .map_err(|e| (e.to_string(), false))?;
+            std::fs::write(project.join("uv.lock"), &spec.lock)
+                .map_err(|e| (e.to_string(), false))?;
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let extra = usize::from(bootstrap.is_some());
+            let total = self.plan(Path::new("uv"), &env_dir).len() + extra;
+            let uv = match (uv, &bootstrap) {
+                (Some(uv), _) => uv,
+                (None, Some(pin)) => {
+                    frame(json!({ "t": "phase", "phase": "uv", "step": 1, "of": total }));
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.bootstrap_uv(pin, &op.id, &op.cancel, &mut frame),
+                    )
+                    .await
+                    .map_err(|_| ("Timed out fetching uv".to_string(), false))??
+                }
+                (None, None) => return Err(("uv was not found".into(), false)),
+            };
+            let steps = self.plan(&uv, &env_dir);
+            let env = self.step_env(&env_dir);
+            for (i, step) in steps.iter().enumerate() {
+                frame(
+                    json!({ "t": "phase", "phase": step.phase, "step": i + 1 + extra, "of": total }),
+                );
+                let mut cmd = tokio::process::Command::new(&step.program);
+                cmd.args(&step.args)
+                    .env_clear()
+                    .envs(env.iter().cloned())
+                    .current_dir(&env_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
+                match run_step(cmd, &mut frame, &op.cancel, deadline).await {
+                    Ok(StepEnd::Ok) => {}
+                    Ok(StepEnd::Failed(code)) => {
+                        return Err((
+                            format!(
+                                "{} failed (exit code {})",
+                                step.phase,
+                                code.map_or("none".into(), |c| c.to_string())
+                            ),
+                            false,
+                        ))
+                    }
+                    Ok(StepEnd::Cancelled) => return Err(("Cancelled".into(), true)),
+                    Ok(StepEnd::TimedOut) => {
+                        return Err((
+                            format!("Timed out after {} min", self.timeout.as_secs() / 60),
+                            false,
+                        ))
+                    }
+                    Err(e) => return Err((e, false)),
+                }
+            }
+            let size = dir_size(&env_dir);
+            let _ = std::fs::write(
+                env_dir.join("size.json"),
+                json!({ "bytes": size }).to_string(),
+            );
+            self.commit(&spec.id, &dir_name)
+                .map_err(|e| (format!("Could not activate the environment: {e}"), false))?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => frame(json!({ "t": "done", "ok": true, "cancelled": false, "error": null })),
+            Err((err, cancelled)) => {
+                // The child is already reaped; the fresh dir is never `current`, so delete it.
+                if self.read_pointer(&spec.id, "current").as_deref() != Some(dir_name.as_str()) {
+                    let _ = std::fs::remove_dir_all(&env_dir);
+                }
+                frame(json!({ "t": "done", "ok": false, "cancelled": cancelled, "error": err }));
+            }
+        }
+        op.finished.store(true, Ordering::SeqCst);
+    }
+
+    /// Flip `current` to the new dir (write then rename), keep the old one as `previous`.
+    fn commit(&self, group: &str, dir_name: &str) -> std::io::Result<()> {
+        let gdir = self
+            .group_dir(group)
+            .ok_or_else(|| std::io::Error::other("no root"))?;
+        let old = self.read_pointer(group, "current");
+        let tmp = gdir.join("current.tmp");
+        std::fs::write(&tmp, dir_name)?;
+        std::fs::rename(&tmp, gdir.join("current"))?;
+        if let Some(old) = old.filter(|o| o != dir_name) {
+            std::fs::write(gdir.join("previous"), old)?;
+        }
+        self.sweep(group);
+        Ok(())
+    }
+
+    pub fn cancel(&self, op_id: &str) -> bool {
+        let ops = self.ops.lock();
+        match ops.ok().and_then(|o| o.get(op_id).cloned()) {
+            Some(op) if !op.finished.load(Ordering::SeqCst) => {
+                op.cancel.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Delete a group's environments. Returns the bytes freed.
+    pub fn remove(&self, group: &str) -> Result<u64, (StatusCode, String)> {
+        self.group(group).ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Unknown environment {group:?}"),
+        ))?;
+        if self.active_op(group).is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("An operation on {group} is running."),
+            ));
+        }
+        let Some(gdir) = self.group_dir(group).filter(|d| d.is_dir()) else {
+            return Ok(0);
+        };
+        let freed = dir_size(&gdir);
+        std::fs::remove_dir_all(&gdir)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(freed)
+    }
+
+    /// Clear uv's download cache (never the managed Python or the envs).
+    pub fn clear_cache(&self) -> Result<u64, (StatusCode, String)> {
+        if self
+            .ops
+            .lock()
+            .map(|o| o.values().any(|o| !o.finished.load(Ordering::SeqCst)))
+            .unwrap_or(true)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "An environment operation is running.".into(),
+            ));
+        }
+        let Some(cache) = self
+            .root
+            .as_ref()
+            .map(|r| r.join("cache"))
+            .filter(|d| d.is_dir())
+        else {
+            return Ok(0);
+        };
+        let freed = dir_size(&cache);
+        std::fs::remove_dir_all(&cache)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(freed)
+    }
+}
+
+fn kill_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: SIGKILL to the step's own process group (`process_group(0)`).
+        unsafe { kill(-pid, 9) };
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+async fn run_step(
+    mut cmd: tokio::process::Command,
+    frame: &mut impl FnMut(Value),
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<StepEnd, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start {:?}: {e}", cmd.as_std().get_program()))?;
+    let pid = child.id();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    for pipe in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            // Bytes, not `lines()`: one non-UTF-8 line would end the reader and SIGPIPE the build.
+            let mut lines = BufReader::new(pipe).split(b'\n');
+            while let Ok(Some(raw)) = lines.next_segment().await {
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches('\r')
+                    .to_string();
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    let end = loop {
+        tokio::select! {
+            line = rx.recv() => match line {
+                Some(line) => frame(json!({ "t": "log", "line": line })),
+                None => break None,
+            },
+            _ = cancel.cancelled() => break Some(StepEnd::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => break Some(StepEnd::TimedOut),
+        }
+    };
+    if let Some(end) = end {
+        kill_group(pid);
+        let _ = child.kill().await; // also reaps, so the dir can be deleted safely
+        return Ok(end);
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    Ok(if status.success() {
+        StepEnd::Ok
+    } else {
+        StepEnd::Failed(status.code())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------------------------
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct StatusQuery {
+    #[serde(default)]
+    pub sizes: Option<u8>,
+}
+
+/// `GET /api/envs[?sizes=1]`
+pub async fn envs_status_handler(
+    State(state): State<AppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    let mgr = state.envs.clone();
+    match tokio::task::spawn_blocking(move || mgr.status(q.sizes == Some(1))).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST /api/envs/{group}/{install|update|repair|remove}`
+pub async fn envs_action_handler(
+    State(state): State<AppState>,
+    AxPath((group, action)): AxPath<(String, String)>,
+) -> Response {
+    if let Some(resp) = crate::backends_install::install_gate(&state) {
+        return resp;
+    }
+    match action.as_str() {
+        "install" | "update" | "repair" => match state.envs.start(&group, &action).await {
+            Ok(op_id) => (StatusCode::ACCEPTED, Json(json!({ "op_id": op_id }))).into_response(),
+            Err((code, msg)) => json_error(code, msg),
+        },
+        "remove" => {
+            let mgr = state.envs.clone();
+            match tokio::task::spawn_blocking(move || mgr.remove(&group)).await {
+                Ok(Ok(freed)) => Json(json!({ "ok": true, "freed_bytes": freed })).into_response(),
+                Ok(Err((code, msg))) => json_error(code, msg),
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        _ => json_error(StatusCode::NOT_FOUND, format!("Unknown action {action:?}")),
+    }
+}
+
+/// `DELETE /api/envs/cache`
+pub async fn envs_clear_cache_handler(State(state): State<AppState>) -> Response {
+    if let Some(resp) = crate::backends_install::install_gate(&state) {
+        return resp;
+    }
+    let mgr = state.envs.clone();
+    match tokio::task::spawn_blocking(move || mgr.clear_cache()).await {
+        Ok(Ok(freed)) => Json(json!({ "ok": true, "freed_bytes": freed })).into_response(),
+        Ok(Err((code, msg))) => json_error(code, msg),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST /api/envs/ops/{op}/cancel`
+pub async fn envs_cancel_handler(
+    State(state): State<AppState>,
+    AxPath(op_id): AxPath<String>,
+) -> Response {
+    if let Some(resp) = crate::backends_install::install_gate(&state) {
+        return resp;
+    }
+    if state.envs.cancel(&op_id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        json_error(StatusCode::NOT_FOUND, "No running operation with that id")
+    }
+}
+
+/// `GET /api/envs/ops/{op}/events`: the op log as NDJSON from the start, following it until the
+/// `done` frame. Works after a reconnect; an op cut off by a server restart ends with an error.
+pub async fn envs_events_handler(
+    State(state): State<AppState>,
+    AxPath(op_id): AxPath<String>,
+) -> Response {
+    let Some(path) = state.envs.op_log_path(&op_id).filter(|p| p.is_file()) else {
+        return json_error(StatusCode::NOT_FOUND, "Unknown operation");
+    };
+    let (mut tx, rx) = tokio::io::duplex(16 * 1024);
+    let mgr = state.envs.clone();
+    tokio::spawn(async move {
+        let mut offset = 0usize;
+        let mut pending = String::new();
+        loop {
+            let running = mgr.is_running(&op_id);
+            let bytes = tokio::fs::read(&path).await.unwrap_or_default();
+            if bytes.len() > offset {
+                pending.push_str(&String::from_utf8_lossy(&bytes[offset..]));
+                offset = bytes.len();
+            }
+            let mut done = false;
+            while let Some(nl) = pending.find('\n') {
+                let line: String = pending.drain(..=nl).collect();
+                done |= serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .is_some_and(|v| v["t"] == "done");
+                if tx.write_all(line.as_bytes()).await.is_err() {
+                    return; // client gone; the op itself keeps running
+                }
+            }
+            if done {
+                break;
+            }
+            if !running {
+                let end = json!({ "t": "done", "ok": false, "cancelled": false, "error": "Operation was interrupted (server restarted)" });
+                let _ = tx.write_all(format!("{end}\n").as_bytes()).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let _ = tx.shutdown().await;
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(rx)),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests;

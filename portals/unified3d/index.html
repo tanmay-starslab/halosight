@@ -87,6 +87,15 @@
   }
 })();
 </script>
+<script>
+/* Set theme and UI mode before first paint: the module script runs after the rail markup is drawn,
+   so an Explorer load showed the 3D rail under the host's object picker until then. */
+(function () {
+  var q = new URLSearchParams(location.search), t = q.get("theme");
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  document.documentElement.dataset.uiMode = q.get("ui_mode") === "explorer" ? "explorer" : "research";
+})();
+</script>
 <link rel="stylesheet" href="/portals/cgm/css/tokens.css">
 <link rel="stylesheet" href="/portals/cgm/css/page.css">
 <script src="/portals/cgm/js/cgs-hf-cache.js"></script>
@@ -324,14 +333,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* Stages >= 820px: the star stretch caption (Q, mu0,eff) wraps to a second line instead of being cut off.
-     Narrower stages keep one line because the Voronoi badge and scale bar are lifted to a fixed legend height there. */
-  @media (min-width: 820px) {
-    #v3d-stage .v3d-leg .st {
-      white-space: normal;
-      overflow: visible;
-    }
-  }
+  /* The star line is a short "Stars g r i" swatch; the full asinh stretch is in its tip, so it stays on one line. */
   #v3d-stage .v3d-leg .v3d-tag {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
     font-size: 12.5px !important;
@@ -1736,6 +1738,44 @@
     text-align: right;
     color: var(--ink, #f2f2f3);
   }
+  .pk-two-point {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--cg-edge, rgba(127, 127, 140, 0.28));
+  }
+  .pk-two-point h3 {
+    margin: 0 0 4px;
+    font: 600 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--ink, #f2f2f3);
+  }
+  .pk-two-point .pk-source {
+    margin: 0 0 6px;
+    font: 500 12px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--muted, #a1a1aa);
+  }
+  .pk-two-point .pk-read {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 4px 0 6px;
+    font: 500 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted, #a1a1aa);
+  }
+  .pk-two-point .pk-read > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pk-two-point .pk-read b {
+    font-weight: 500;
+  }
+  .pk-two-point .pk-read .num {
+    color: var(--ink, #f2f2f3);
+  }
+  .pk-two-point .pk-source[data-ok="false"] {
+    color: var(--warn, #d9a441);
+  }
   .local-picker-note {
     font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     color: var(--cgs-faint, #8b8b96);
@@ -2360,8 +2400,16 @@
   [data-ui-mode="explorer"] .v3d-id,
   [data-ui-mode="explorer"] .v3d-pv,
   [data-ui-mode="explorer"] .v3d-tt,
-  [data-ui-mode="explorer"] .v3d-msg {
+  [data-ui-mode="explorer"] .v3d-msg:not(.bad) {
     display: none !important;
+  }
+  /* Errors stay visible in explorer, centred between the host picker (top-left) and story card (top-right). */
+  [data-ui-mode="explorer"] #v3d-stage .v3d-msg.bad {
+    left: 50% !important;
+    transform: translateX(-50%);
+    max-width: min(420px, calc(100% - 760px)) !important;
+    min-width: 220px;
+    white-space: normal !important;
   }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
@@ -2449,8 +2497,8 @@
         <span class="v3d-superres-title">Exact Voronoi Inspector</span>
         <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS</span>
       </div>
-      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Exact Voronoi render mode">
-        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" data-tip-title="60 FPS Adaptive Clipmap" data-tip="Real-time WebGL2 multi-level 256³ volume raymarcher for smooth 60 FPS orbiting." data-tip-physics="5-level nested clipmap  |  GPU raymarching">60 FPS Clipmap</button>
+      <div class="v3d-render-seg" role="group" aria-label="Nested LOD or Exact Voronoi render mode">
+        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" data-tip-title="Nested LOD volume" data-tip="WebGL2 raymarcher over nested cubes centred on the object, finer toward the centre." data-tip-physics="Fixed-origin nested levels  |  GPU raymarching">Nested LOD</button>
         <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" data-tip-title="Exact Voronoi Inspector" data-tip="Progressive Rust SALSA Voronoi cell bisector projection rendered automatically when camera settles." data-tip-physics="Exact ungridded AREPO Voronoi polyhedra">Exact Voronoi</button>
         <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" data-tip-title="Exact Voronoi Slice" data-tip="Zero-blur focal-plane cross-section through the native unstructured Voronoi mesh." data-tip-physics="Exact cell-by-cell midplane slice">Voronoi Slice</button>
       </div>
@@ -2493,7 +2541,7 @@
         <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
       </div>
       <div class="v3d-render-seg" id="v3d-gpu-toggle-row" role="group" aria-label="Select WebGL2 or WebGPU Compute renderer" hidden style="display:none;">
-        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level raymarcher">WebGL2</button>
         <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" data-tooltip="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
       </div>
       <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
@@ -2525,7 +2573,7 @@
       </svg>
       <span>Cycle Field</span>
     </button>
-    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 clipmap raymarching and WebGPU HDR compute." data-tip-placement="right">
+    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 raymarching and WebGPU HDR compute." data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="4" y="4" width="8" height="8" rx="1.5"/>
         <path d="M6.5 6.5h3v3h-3zM6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6h2.2M1.8 10h2.2M12 6h2.2M12 10h2.2"/>
@@ -2562,6 +2610,14 @@
       </svg>
       <span>ROI Probe</span>
     </button>
+    <button type="button" class="v3d-pill-btn" id="pill-two-point" aria-pressed="false" aria-label="Two-point ray: click two points to cast a sightline" data-tip-title="Two-Point Ray" data-tip="Click two points in 3D (or type the endpoints) to cast a new sightline and compute its spectra. Esc stops picking." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="3.5" cy="12.5" r="1.8"/>
+        <circle cx="12.5" cy="3.5" r="1.8"/>
+        <path d="M4.8 11.2l6.4-6.4" stroke-dasharray="2 1.6"/>
+      </svg>
+      <span>Two-Point Ray</span>
+    </button>
     <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
@@ -2573,11 +2629,12 @@
 
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
-import { view3dControlRules, firstExplorerField, gateControl, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
+import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
   isWebGpuAvailable,
   WebGpuRaymarchEngine,
@@ -7620,6 +7677,80 @@ function attachRayPicker() {
   for (const id of ["lp-b", "lp-az", "lp-inc"]) {
     document.getElementById(id)?.addEventListener("input", onInput);
   }
+  attachTwoPointPicker(host);
+}
+
+/* Two-point custom rays: the shared picker (click two points, drag handles, type endpoints, live L/b/theta).
+   The app casts the ray on the active object's own cells and answers with cgs:custom-ray-result; whether this
+   object has cells at all comes from the app (cgs:custom-ray-source), never from a guess here. */
+let twoPoint = null;
+const twoPointState = { source: null, waiting: null };
+/* The 3D world uses simulation box axes about the galaxy centre (the cube is drawn through the frame's xhat, yhat, Lhat
+   rows), while the server's loaded cells sit in that disk frame. Picked points go to the app in the cell frame and come
+   back to the world frame for drawing, so the spectrum and the drawn line are the same segment. */
+function twoPointRows() {
+  const f = viewer?.frame || app.config.frame || {};
+  return [f.xhat || [1, 0, 0], f.yhat || [0, 1, 0], f.Lhat || [0, 0, 1]];
+}
+function worldToCells(p) {
+  return twoPointRows().map((r) => r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+}
+function cellsToWorld(p) {
+  const [x, y, l] = twoPointRows();
+  return [0, 1, 2].map((k) => x[k] * p[0] + y[k] * p[1] + l[k] * p[2]);
+}
+function attachTwoPointPicker(host) {
+  try { twoPoint?.destroy?.(); } catch { /* ignore */ }
+  const box = document.createElement("div");
+  box.className = "pk-two-point";
+  box.innerHTML = `<h3>Two-point ray</h3><p class="pk-source" id="pk-source" aria-live="polite">Checking whether this object has cell data…</p>`;
+  host.appendChild(box);
+  const embedded = Boolean(window.parent && window.parent !== window);
+  const bridge = {
+    config: app.config,
+    getState: () => ({ api: embedded, job: twoPointState.source && !twoPointState.source.ok ? "unavailable" : null, id: app.selectedId }),
+    entry: (id) => app.entry(id),
+    select: () => {},
+    showTab: () => {},
+    async submitCustom({ p0_kpc, p1_kpc }) {
+      let id = null;
+      try { id = await customRayId(p0_kpc, p1_kpc); } catch { id = null; }
+      if (!id) return { status: "error", message: "Could not compute the ray id in this browser." };
+      if (!embedded) return { status: "error", message: "Custom rays are cast by the HaloSight app; open this view there." };
+      clearTimeout(twoPointState.waiting?.timer);
+      twoPointState.waiting = {
+        id,
+        timer: setTimeout(() => settleTwoPoint({ id, ok: false, message: "no answer from the app after 330 s" }), 330_000),
+      };
+      postToParent({ type: "cgs:custom-ray", id, p0_kpc: worldToCells(p0_kpc), p1_kpc: worldToCells(p1_kpc) });
+      // The picker words a queued job for the website's job server; say what happens here instead.
+      setTimeout(() => {
+        const m = box.querySelector("#pk-msg");
+        if (m && m.dataset.kind === "job" && twoPointState.waiting?.id === id) m.textContent = `Casting ${id} on this object's cells…`;
+      }, 0);
+      return { status: "queued", id };
+    },
+  };
+  twoPoint = attachTwoPointPickerUi(viewer, box, bridge);
+  setTwoPointSource(twoPointState.source);
+  postToParent({ type: "cgs:custom-ray-hello" });
+}
+function setTwoPointSource(src) {
+  twoPointState.source = src && typeof src.text === "string" ? { ok: Boolean(src.ok), text: src.text } : null;
+  const el = document.getElementById("pk-source");
+  if (el && twoPointState.source) {
+    el.textContent = twoPointState.source.text;
+    el.dataset.ok = String(twoPointState.source.ok);
+  }
+  window.dispatchEvent(new CustomEvent("tng:backend"));
+}
+function settleTwoPoint(res) {
+  const w = twoPointState.waiting;
+  if (!w || res.id !== w.id) return;
+  clearTimeout(w.timer);
+  twoPointState.waiting = null;
+  const detail = { id: w.id, message: String(res.message || "") };
+  window.dispatchEvent(new CustomEvent(res.ok ? "tng:done" : "tng:error", { detail }));
 }
 
 let drawerOpen = false;
@@ -7761,6 +7892,9 @@ const aimReticleEl = document.getElementById("v3d-aim-reticle");
 let homeCameraPose = null;
 let camAnimToken = 0;
 let explorerLayerSeq = 0;
+let explorerSavedGasMix = null;
+// Gas mix parked by the gas layer toggle (gasLayerMix); 0.85 until the first toggle-off records the real one.
+let gasLayerParkedMix = 0.85;
 let camAnimRaf = 0;
 let pendingCameraPreset = null;
 let currentCameraPreset = null;
@@ -8784,6 +8918,23 @@ pillRoiModeBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
   setRoiMode(!roiMode);
 });
+document.getElementById("pill-two-point")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (roiMode) setRoiMode(false);
+  setDrawerOpen(true);
+  setDrawerTab("overlays");
+  viewer?.hooks?.togglePick?.();
+  syncTwoPointPill();
+  requestAnimationFrame(() => document.querySelector(".pk-two-point")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+});
+function syncTwoPointPill() {
+  const on = Boolean(viewer?.picking);
+  const btn = document.getElementById("pill-two-point");
+  btn?.classList.toggle("active", on);
+  btn?.setAttribute("aria-pressed", String(on));
+}
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") setTimeout(syncTwoPointPill, 0); });
+document.addEventListener("click", (e) => { if (e.target?.closest?.("#pk-mode")) setTimeout(syncTwoPointPill, 0); });
 
 function forwardKeyToParent(e) {
   if (cancelled) return;
@@ -8975,7 +9126,8 @@ window.addEventListener("keydown", (e) => {
 
   if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-  const isQuestion = key === "?" || (e.shiftKey && code === "Slash");
+  // Match ? by the typed key: on QWERTZ Shift+Slash types "_".
+  const isQuestion = key === "?";
   const isShiftedGlobal =
     e.shiftKey &&
     (lower === "e" ||
@@ -8994,10 +9146,15 @@ window.addEventListener("keydown", (e) => {
       code === "Backslash" ||
       key === "[" ||
       key === "]" ||
+      // Camera presets by typed digit (numpad) or physical key, like the host (AZERTY types & é " à).
       key === "1" ||
       key === "2" ||
       key === "3" ||
       key === "0" ||
+      code === "Digit1" ||
+      code === "Digit2" ||
+      code === "Digit3" ||
+      code === "Digit0" ||
       lower === "a" ||
       lower === "t" ||
       lower === "e" ||
@@ -9683,9 +9840,15 @@ window.addEventListener("message", (ev) => {
     if (nextUiMode === "explorer" && drawerOpen) {
       setDrawerOpen(false, { silent: true });
     }
+    if (nextUiMode !== "explorer" && explorerSavedGasMix !== null) {
+      viewer?.setStars?.({ gasMix: explorerSavedGasMix });
+      explorerSavedGasMix = null;
+    }
     requestAnimationFrame(() => viewer?.resize?.());
   } else if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
     const sp = msg.species.trim();
+    // A direct species request ends any explorer-layer candidate loop still in flight.
+    explorerLayerSeq++;
     if (sp && viewer?.setSpecies) {
       void viewer.setSpecies(sp, { nonBlocking: true });
     }
@@ -9702,6 +9865,8 @@ window.addEventListener("message", (ev) => {
       magnetic: { on: true, dust: true, gasMix: 0.86, mix: 0.88 },
     };
     if (STAR_MIX[layerId] && firstExplorerField(layerId, view3dFacts().fields) && viewer?.setSpecies) {
+      // Explorer layers set their own gas/star mix; keep the research value to put back on exit.
+      if (explorerSavedGasMix === null) explorerSavedGasMix = viewer.getSceneSnapshot?.()?.layers?.gasMix ?? null;
       viewer?.setStars?.(STAR_MIX[layerId]);
       void (async () => {
         for (const cand of EXPLORER_LAYERS[layerId].fields) {
@@ -9844,7 +10009,9 @@ window.addEventListener("message", (ev) => {
     postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
   } else if (msg.type === "cgs-toggle-layer") {
     if (msg.layer === "gas" && typeof msg.value === "boolean") {
-      viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });
+      const g = gasLayerMix(msg.value, viewer?.getSceneSnapshot?.()?.layers?.gasMix, gasLayerParkedMix);
+      gasLayerParkedMix = g.parked;
+      viewer?.setStars?.({ gasMix: g.gasMix });
     } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ on: msg.value });
     } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
@@ -9926,6 +10093,10 @@ window.addEventListener("message", (ev) => {
         console.warn("PNG export failed:", e);
       }
     }
+  } else if (msg.type === "cgs:custom-ray-source") {
+    setTwoPointSource(msg);
+  } else if (msg.type === "cgs:custom-ray-result") {
+    settleTwoPoint({ id: String(msg.id || ""), ok: msg.ok === true, message: msg.message });
   } else if (msg.type === "cgs-local-survey") {
     const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
     const r200 = app.halfKpc || 246.4;
@@ -9937,8 +10108,9 @@ window.addEventListener("message", (ev) => {
         : Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
       const azimuthDeg = Number(row.azimuth_deg ?? row.az_deg ?? 0);
       const inclinationDeg = Number(row.inclination_deg ?? 90);
-      const p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
-      const p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      let p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
+      let p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      if (row.source === "custom-two-point" && p0 && p1) { p0 = cellsToWorld(p0); p1 = cellsToWorld(p1); }
       const geom = p0 && p1
         ? { p0, p1, b_kpc: bKpc }
         : rayEndpoints(app.halfKpc, impactB, azimuthDeg, inclinationDeg);
@@ -10121,7 +10293,7 @@ var webgpuUsable = false;
     pill.dataset.gpuBackend = mode;
     const accel = mode === "webgpu" ? (engine?.getStatus?.().accelMode || "dense") : "webgl2";
     pill.dataset.gpuAccel = accel;
-    pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU HDR") : "WebGL2";
+    pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU") : "WebGL2";
     toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
       const isAct = btn.dataset.v3dGpuMode === mode;
       btn.classList.toggle("active", isAct);
@@ -10134,7 +10306,8 @@ var webgpuUsable = false;
       histCanvas.hidden = mode !== "webgpu";
       histCanvas.style.display = mode === "webgpu" ? "block" : "none";
     }
-    if (canvas) canvas.hidden = mode !== "webgpu";
+    // Draw only real bricks: without them the overlay holds the all-zero seed volume and adds nothing true.
+    if (canvas) canvas.hidden = mode !== "webgpu" || accel !== "svo";
   };
 
   let svoBricksAbort = null;
@@ -10264,12 +10437,10 @@ var webgpuUsable = false;
       webgpuUsable = false;
       scheduleView3dRules();
     },
-    onDeviceLost: () => {
-      pill.dataset.tip = "WebGPU device lost; fell back to WebGL2";
-      postToParent({
-        type: "cgs:webgpu-device-lost",
-        reason: "WebGPU device lost; fell back to WebGL2",
-      });
+    onDeviceLost: (info) => {
+      const reason = info?.reason === "error" ? "WebGPU error; fell back to WebGL2" : "WebGPU device lost; fell back to WebGL2";
+      pill.dataset.tip = reason;
+      postToParent({ type: "cgs:webgpu-device-lost", reason });
     },
     onRender: (renderMs) => {
       recordTelemetryFrame(renderMs);
@@ -10357,6 +10528,12 @@ const VIEW3D_RULE_TARGETS = {
   webgpu: ['[data-v3d-gpu-mode="webgpu"]', "#pill-gpu-toggle"],
 };
 
+// True unless the frame basis is absent or the identity (xhat, yhat, Lhat = box x, y, z).
+function diskFrameRotated(F) {
+  if (!F?.xhat || !F?.yhat || !F?.Lhat) return false;
+  return ![F.xhat, F.yhat, F.Lhat].every((a, i) => a.every((c, j) => Math.abs(c / (Math.hypot(...a) || 1) - (i === j ? 1 : 0)) < 1e-6));
+}
+
 function view3dFacts() {
   const el = (sel) => document.querySelector(sel);
   const pressed = (sel) => el(sel)?.getAttribute("aria-pressed") === "true";
@@ -10375,8 +10552,9 @@ function view3dFacts() {
     blackHole: resolveSmbhReadoutInfo() !== null,
     mode: renderMode,
     species: viewer?.species || fieldA,
-    projection: pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp",
+    projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
+    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
@@ -10392,6 +10570,8 @@ function view3dFacts() {
     backdrop: studioBackdrop,
     webgpuSupported: webgpuUsable,
     webgpuBricks: Boolean(adaptiveLodState.wireframeEnabled) || (adaptiveLodState.bricks?.length || 0) > 0,
+    // Bricks sit in the loaded (disk) frame like the cube (rebuildSvoWireframe3D); the WGSL camera does not rotate into it yet (#1446)
+    webgpuFrameRotated: diskFrameRotated(isLocalViz ? viewer?.frame : null),
     fields,
   };
 }
@@ -10432,6 +10612,7 @@ function applyView3dRules() {
     scale: facts.scale,
     projection: facts.projection,
     fov: facts.fov,
+    starsAvailable: facts.starsAvailable,
     starsOn: facts.starsOn,
     dustOn: facts.dustOn,
     dustLaw: facts.dustLaw,

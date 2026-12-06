@@ -1234,7 +1234,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domain: 'synthetic-spectra',
     domainLabel: 'JWST/HST Slitless Grism Spectroscopy',
     summary:
-      'JWST NIRISS (GR150R/C), NIRCam WFSS, and HST WFC3 (G102/G141) multi-PA 2D dispersed grism beam forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line maps.',
+      'Synthetic forward model (not upstream grizli) for JWST NIRISS (GR150R/C), NIRCam WFSS and HST WFC3 (G102/G141): multi-PA 2D grism beams, contamination subtraction, template p(z) fit and line fluxes measured from the fit, plus a run_grizli.py export for real beams.',
     citation: 'Brammer (2019), ASCL 1905.001 (gbrammer/grizli); Brammer & Matharu (2021), Zenodo',
     bibtex: `@software{Brammer2019grizli,
   author    = {Brammer, Gabriel},
@@ -1391,13 +1391,17 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domain: 'dynamics',
     domainLabel: 'Anisotropic Halo ICs',
     summary:
-      'Spherical velocity-anisotropic phase-space-truncated equilibrium halos (Osipkov-Merritt & Cuddeford) with Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
-    citation: 'Chiang (2024), PIANISTpy; Binney & Tremaine (2008); Cuddeford (1991), MNRAS, 253, 414',
-    bibtex: `@misc{ChiangPIANISTpy,
-  author       = {Chiang, Barry T.},
-  title        = {{PIANISTpy}: Particle Initial conditions with ANISoTropy},
-  howpublished = {GitHub repository, \\url{https://github.com/barrytchiang/PIANISTpy}},
-  year         = {2024}
+      'Spherical velocity-anisotropic equilibrium halos (Osipkov-Merritt & Cuddeford) with a radial density taper, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    citation: 'Chiang, van den Bosch & Schive (2026), arXiv:2610.28758; Binney & Tremaine (2008); Cuddeford (1991), MNRAS, 253, 414',
+    bibtex: `@article{Chiang2026PIANISTpy,
+  author        = {Chiang, Barry T. and van den Bosch, Frank C. and Schive, Hsi-Yu},
+  title         = {{PIANISTpy}: A JAX-based Python package for velocity-anisotropic astrophysical equilibrium models},
+  journal       = {arXiv e-prints},
+  year          = {2026},
+  eprint        = {2610.28758},
+  archivePrefix = {arXiv},
+  doi           = {10.48550/arXiv.2610.28758},
+  url           = {https://github.com/barrytchiang/PIANISTpy}
 }`,
     nativeEngineLabel: 'Instant Rust Anisotropic DF & IC Solver',
     externalCodeName: 'PIANISTpy + JAX',
@@ -1405,7 +1409,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'pianistpy',
     minUpstreamVersion: '0.1.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git',
+    installCmd: 'pip install pianistpy',
     canonicalDeckFilename: 'run_pianistpy.py',
     supportsPopout: true,
     deepLinkLabId: 'pianistpy',
@@ -2394,7 +2398,8 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
         `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
-        `fit = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], t0=t0)`,
+        `fit, fig = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], templates=t0)`,
+        `print('Best-fit grism z:', fit['zbest'])`,
       ].join('\n');
 
     case 'msaexp':
@@ -2402,13 +2407,15 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import msaexp.spectrum`,
         `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
-        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `# msaexp >= 0.9 returns (Figure, astropy Table, dict); the best redshift is data["z"]`,
+        `fig, sp, data = msaexp.spectrum.fit_redshift(`,
         `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
         `    z0=[0.1, 15.0],`,
         `    nspline=6,`,
         `    scale_disp=1.3,`,
         `    is_prism=True,`,
         `)`,
+        `print("z =", data["z"])`,
       ].join('\n');
 
     case 'agama':

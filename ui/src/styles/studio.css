@@ -3700,51 +3700,7 @@ html[data-font-scale='120'] {
   background: var(--accent-soft);
 }
 
-.spectra-beginner-callout,
-.labs-beginner-callout {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--text-secondary);
-  font-size: var(--fs-xs, 11.5px);
-  line-height: 1.38;
-}
-
-.spectra-beginner-callout {
-  margin: 0 10px 6px;
-  flex-shrink: 0;
-}
-
-.labs-beginner-callout {
-  margin: 0 0 12px;
-}
-
-.beginner-callout-badge {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--accent-border);
-  color: var(--accent-text);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.beginner-callout-text {
-  min-width: 0;
-}
-
-[data-experience-mode='advanced'] [data-beginner-callout],
-[data-experience-mode='advanced'] .beginner-callout,
-[data-beginner-explanations='false'] [data-beginner-callout],
-[data-beginner-explanations='false'] .beginner-callout {
-  display: none !important;
-}
+/* The Guided-mode callouts were folded into the Physical Intuition strip (physical-intuition-strip.css). */
 
 /* Extracted to ui/src/styles/physical-intuition-strip.css (Wave-106C lazy-loaded by LabsHubModal.ts & SpectraPane.ts) */
 
@@ -4178,4 +4134,10 @@ input[type='range']::-webkit-slider-thumb:hover {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+
+/* Controls gated by a rule table (lib/controlGate.ts): visibly unavailable, reason in the tooltip. */
+[data-rule-off]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }

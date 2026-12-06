@@ -41,7 +41,6 @@ def _write_synthetic_salsa_spectra_h5(
 ) -> None:
     n_spec = ray_pos.shape[0]
     lambda0_2796 = 2796.3543
-    lambda0_2803 = 2803.5315
     vel = np.linspace(-200.0, 200.0, 41, dtype=np.float64)
     wave = lambda0_2796 * (1.0 + redshift) * (1.0 + vel / C_LIGHT_KMS)
 

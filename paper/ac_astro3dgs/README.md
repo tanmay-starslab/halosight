@@ -9,7 +9,7 @@ This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSig
 ## Files
 
 - `manuscript.tex` — Elsevier `elsarticle` (`preprint,12pt,authoryear`) LaTeX source referencing `figures/fig1_moment_conservation_lod.pdf`, `figures/fig2_psnr_vs_prefix_budget.pdf`, `figures/fig3_build_and_render_scaling.pdf`, and `figures/table1_benchmarks.tex`.
-- `references.bib` — Verified BibTeX bibliography (all DOIs cross-checked against `paper/paper.bib` and primary publisher records).
+- `references.bib` — BibTeX bibliography. `scripts/check_bib_dois.py` checks every DOI against its registry record (title and first author); the stored records in `paper/bib_doi_manifest.json` are enforced offline by `scripts/tests/test_bib_doi_manifest.py`.
 - `README.md` — Build and benchmark/figure reproduction instructions (this file).
 - `figures/` *(generated, not committed)* — Publication-grade Okabe-Ito vector `.pdf`, 300 DPI `.png`, and `table1_benchmarks.tex` artifacts produced by `scripts/generate_ac_paper_figures.py`.
 

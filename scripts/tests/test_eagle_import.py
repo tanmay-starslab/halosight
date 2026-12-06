@@ -256,3 +256,51 @@ def test_eagle_shard_selection_does_not_report_incomplete():
         meta, _arrays, _stars, stats = br.load_parttype0_multifile(snap, selected_shards={0})
         assert meta["num_cells"] == N_PER_SHARD
         assert not any("incomplete" in w for w in stats["unit_warnings"])
+
+
+def test_eagle_cutout_file_skips_incomplete_checks():
+    # A cutout keeps the parent header (NumFilesPerSnapshot 2, NumPart_Total 8) but holds 4 cells
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "cutout_halo42.hdf5")
+        _write_shard(p, 0, 2)
+        meta, _arrays, _stars, stats = br.load_parttype0_multifile(p)
+        assert meta["code_type"] == 4
+        assert meta["num_cells"] == N_PER_SHARD
+        assert not any("incomplete" in w for w in stats["unit_warnings"])
+
+
+def test_eagle_numpart_total_highword_is_counted():
+    # NumPart_Total_HighWord holds the upper 32 bits: low 8 + (1 << 32) gas cells in the header
+    with tempfile.TemporaryDirectory() as d:
+        snap = _write_snapshot(d)
+        with h5py.File(os.path.join(snap, "snap_014_z001p000.0.hdf5"), "r+") as f:
+            f["Header"].attrs["NumPart_Total_HighWord"] = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint32)
+        _meta, _arrays, _stars, stats = br.load_parttype0_multifile(snap)
+        assert any(f"NumPart_Total lists {2 * N_PER_SHARD + (1 << 32)} gas cells" in w for w in stats["unit_warnings"])
+
+
+def test_eagle_not_detected_from_file_name():
+    # A TNG-layout file whose name contains "eagle" stays AREPO/TNG: detection reads groups and labels only
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "tng50_vs_eagle_cutout.hdf5")
+        with h5py.File(p, "w") as f:
+            hdr = f.create_group("Header")
+            hdr.attrs["HubbleParam"] = 0.6774
+            hdr.attrs["Redshift"] = 0.0
+            hdr.attrs["Time"] = 1.0
+            hdr.attrs["BoxSize"] = 35000.0
+            hdr.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0])
+            hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0])
+            g = f.create_group("PartType0")
+            g["Coordinates"] = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], float) + 100.0
+            g["Velocities"] = np.zeros((4, 3))
+            g["Masses"] = np.full(4, 1e-5)
+            g["Density"] = np.full(4, 1e-3)
+            g["InternalEnergy"] = np.full(4, 1e4)
+            g["ElectronAbundance"] = np.full(4, 1.1)
+            g["GFM_Metallicity"] = np.full(4, 0.0127)
+            g["GFM_Metals"] = np.tile([0.75, 0.24, 0, 0, 0, 0, 0, 0, 0, 0.0127], (4, 1))
+        with h5py.File(p) as f:
+            assert br.detect_sim_code(f, p)[0] != "EAGLE"
+        meta, _arrays, _stars, _stats = br.load_parttype0_multifile(p)
+        assert meta["code_type"] != 4

@@ -226,6 +226,8 @@ export {
 };
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
+// logTpeak belongs to the ion stage, so the hosted Si IV 1403 member shares the 1394 row.
+ION_META_BY_ID.set('SiIV_1403', ION_META_BY_ID.get('SiIV_1394')!);
 
 const ANALYSIS_STYLES_ID = 'cgs-analysis-wave10-styles';
 

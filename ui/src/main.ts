@@ -8,6 +8,7 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   initDesktopBackend,
+  installDesktopLinkRouting,
   isTauriRuntime,
   openNativeSnapshot,
   toServerAssetUrl,
@@ -42,6 +43,7 @@ import {
   type RayPickResult,
   type RoiSelectionResult,
 } from './components/Viewport3D';
+import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import {
   CATALOG_OBJECTS,
@@ -131,6 +133,7 @@ import type {
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
 import {
+  formatShortcutLabel,
   isMacPlatform,
   isTypedCharChord,
   primaryShortcutAction,
@@ -641,7 +644,9 @@ function installWindowHdf5DropOverlay(
         voxelizeLatencyMs: res.latencyMs,
         lastError: null,
       });
-      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)`);
+      const nWarn = res.streamingStats?.unit_warnings?.length ?? 0;
+      const warnTxt = nWarn > 0 ? `, ${nWarn} import ${nWarn === 1 ? 'warning' : 'warnings'}` : '';
+      showToast(`Loaded ${res.object.name}`, `${res.latencyMs.toFixed(1)} ms (Rust Engine)${warnTxt}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       openHdf5ModalPrefilled(fullPath, `Failed to open dropped simulation: ${msg}`);
@@ -1123,6 +1128,7 @@ function bootstrap(): void {
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
+    onControlStatus: (status) => statusBarRef?.setSpectraState(status),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
@@ -1333,7 +1339,6 @@ function bootstrap(): void {
           onOpenProjectBundler: () => {
             openProjectBundler();
           },
-          getActiveSpectra: () => spectra.getActiveSpectra(),
         });
         explorerHudInstance = inst;
         viewport.el.appendChild(inst.el);
@@ -1346,8 +1351,21 @@ function bootstrap(): void {
     return explorerHudPromise;
   };
   if (store.get().uiMode === 'explorer') {
-    void ensureExplorerHudMounted().catch(() => {});
+    void ensureExplorerHudMounted().catch(() => setUiMode('research', { silentToast: true }));
   }
+  // Every path into explorer (hash navigation, Labs mission, palette) gets the same entry work as setUiMode.
+  wireExplorerEntry({
+    subscribe: (fn) => store.subscribe(fn),
+    onEnter: () => {
+      modalManager.closeAll({ silent: true, includeNonExclusive: true });
+      if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
+    },
+    mount: ensureExplorerHudMounted,
+    fallback: () => {
+      setUiMode('research', { silentToast: true });
+      showToast('Explorer Mode unavailable', 'Could not load Explorer shell assets. Please try again.');
+    },
+  });
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
@@ -1381,6 +1399,8 @@ function bootstrap(): void {
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
   });
   statusBarRef = statusBar;
+  const spectraStatus = spectra.getControlStatus();
+  if (spectraStatus) statusBar.setSpectraState(spectraStatus);
   viewport.onTelemetry(({ fps, renderer }) => {
     statusBar.setTelemetry({ fps, renderer });
   });
@@ -2294,8 +2314,6 @@ function bootstrap(): void {
       new m.RoiBundlePanel({
         getActiveObject: () => store.get().activeObject,
         getEngineMode: () => store.get().engineMode,
-        getHostedSightlines: () => spectra.getActiveAnalysisCatalogEntries(),
-        getActiveSpectra: () => spectra.getActiveSpectra(),
         onClose: () => {
           roiModeActive = false;
           viewport.setRoiMode(false);
@@ -3715,6 +3733,7 @@ function bootstrap(): void {
         getContext: handlers.getAskContext,
         onNavigate: handlers.handleAskNavigate,
         onToolCall: handlers.handleAskToolCall,
+        snapshotState: handlers.snapshotAskState,
         onOpenWorkspace: () => {
           void agentDashboardModal.open();
         },
@@ -4658,7 +4677,7 @@ function bootstrap(): void {
     viewport.setRenderMode(next);
     uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
     showToast(
-      next === 'voronoi' ? 'Exact Voronoi Inspector' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Exact Voronoi Inspector' : 'Nested LOD volume',
       next === 'voronoi' ? 'Rust SALSA Voronoi bisector projection' : 'WebGL2 multi-level volume',
     );
   };
@@ -4677,7 +4696,6 @@ function bootstrap(): void {
     if (next) {
       void roiBundlePanel.openWith((inst) => {
         inst.setActiveObject(store.get().activeObject, store.get().engineMode);
-        inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
         inst.open();
       });
       showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
@@ -4830,7 +4848,6 @@ function bootstrap(): void {
 
     void roiBundlePanel.openWith((inst) => {
       inst.setActiveObject(obj, st.engineMode);
-      inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
       inst.setRoiBox(payload, { openPanel: true });
     });
     uisfx.play('popover-open');
@@ -4958,6 +4975,19 @@ function bootstrap(): void {
   };
 
   viewport.onRayPick(handleViewportRayPick);
+  viewport.onCustomRay((ray) => {
+    void spectra
+      .castCustomRay(ray, (entries, activeId) => viewport.setLocalSurvey(entries, activeId))
+      .then((r) => {
+        viewport.postCustomRayResult(ray.id, r.ok, r.message);
+        if (r.ok) showToast(`Cast custom ray ${ray.id}`, `${r.message}; spectra are in the Spectra view`);
+        else showToast(`Custom ray ${ray.id} not cast`, r.message);
+      })
+      .catch((err: unknown) => {
+        console.error('custom ray failed', err);
+        viewport.postCustomRayResult(ray.id, false, err instanceof Error ? err.message : String(err));
+      });
+  });
   viewport.onRoiSelected(handleViewportRoiSelected);
 
   let paletteInstance: import('./components/CommandPalette').CommandPalette | null = null;
@@ -5326,8 +5356,7 @@ function bootstrap(): void {
       void upstreamDynamicsWorkbenchModal.open();
     },
     onStartMissionBeginnerHalo: () => {
-      activateWorkspace('cgm');
-      store.setUiMode('explorer');
+      setUiMode('explorer', { silentToast: true });
       showToast("Beginner Mission", "Orbit the 3D galaxy halo and inspect sightlines");
     },
     onStartMissionFitsGalaxy: () => {
@@ -5383,7 +5412,6 @@ function bootstrap(): void {
     ).detail;
     if (!detail || !Array.isArray(detail.entries)) return;
     viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
-    roiBundlePanel.getInstance()?.setHostedSightlines(detail.entries);
     const nRays = detail.nRays ?? detail.entries.length;
     const ms = detail.elapsedMs ?? 0;
     const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
@@ -5439,7 +5467,7 @@ function bootstrap(): void {
       figBtn.dataset.cmd = 'export-figure';
       figBtn.innerHTML = `
         <span>Export Publication Figure…</span>
-        <span class="menu-kbd">⌘⇧E</span>
+        <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+E')}</span>
       `;
       figBtn.addEventListener('click', () => openExportStudio('figure'));
       insertIntoFileMenu(figBtn);
@@ -5453,7 +5481,7 @@ function bootstrap(): void {
       sessBtn.dataset.cmd = 'export-session';
       sessBtn.innerHTML = `
         <span>Save / Load Research Session…</span>
-        <span class="menu-kbd">⌘S</span>
+        <span class="menu-kbd">${formatShortcutLabel('Mod+S')}</span>
       `;
       sessBtn.addEventListener('click', () => openExportStudio('session'));
       insertIntoFileMenu(sessBtn);
@@ -6466,7 +6494,8 @@ function bootstrap(): void {
 
     const st = store.get();
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
-    const isQuestionKey = noCommandMods && (e.key === '?' || (e.shiftKey && e.code === 'Slash'));
+    // Typed key only: on QWERTZ Shift+Slash types '_'.
+    const isQuestionKey = noCommandMods && e.key === '?';
     if (isQuestionKey && !isInput) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
@@ -6952,6 +6981,7 @@ function bootstrap(): void {
 }
 
 if (isTauriRuntime()) {
+  installDesktopLinkRouting();
   void initDesktopBackend().finally(() => {
     bootstrap();
   });

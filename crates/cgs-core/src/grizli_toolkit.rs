@@ -1,28 +1,23 @@
-//! Dual-Engine grizli — Grism Redshift & Line Analysis Software for Space-Based Slitless Spectroscopy
+//! grizli toolkit: a synthetic slitless-grism forward model with a grizli script export
 //! (gbrammer/grizli; Brammer 2019; Brammer & Matharu 2021; Matharu et al. 2023).
 //!
-//! Provides a self-contained, physically authentic native Rust multi-PA slitless 2D grism
-//! forward-modeling, contamination subtraction, joint 2D redshift fitting `p(z)`, and
-//! spatially resolved 2D emission-line map engine paired with canonical `run_grizli.py`
-//! script export, BibTeX citations, and a safe, cached, bounded-timeout local Python
-//! `grizli` bridge probe via `crate::subprocess_probe`:
+//! The run path is NOT upstream grizli. It is a self-contained Rust forward model that
+//! builds synthetic multi-PA 2D beams, extracts a 1D spectrum, scans a template
+//! `chi^2(z)` and measures line fluxes from the fitted template coefficients. The exported
+//! `run_grizli.py` targets the grizli 1.14.3 API for running the real code on real
+//! `*.beams.fits` files. The status probe only reports whether Python grizli is installed.
 //!
-//! - **Supported Instruments & Dispersers**:
-//!   - JWST NIRISS `GR150R` & `GR150C` ($0.80\text{--}2.22\,\mu\text{m}$, $R \approx 150$)
-//!   - JWST NIRCam LW WFSS `F356W` ($3.14\text{--}3.98\,\mu\text{m}$, $R \approx 1600$) & `F444W` ($3.88\text{--}4.98\,\mu\text{m}$, $R \approx 1600$)
-//!   - HST WFC3/IR `G102` ($0.80\text{--}1.15\,\mu\text{m}$, $R \approx 210$) & `G141` ($1.075\text{--}1.70\,\mu\text{m}$, $R \approx 130$)
-//! - **Multi-PA 2D Dispersed Grism Beam Forward-Modeling & Contamination Subtraction**:
-//!   Rotates the direct Sérsic + PSF continuum and emission-line morphologies into each
-//!   observing position angle (PA), disperses through the grism sensitivity curve, injects
-//!   PA-dependent neighbor contamination traces, and performs 2D contamination subtraction.
-//! - **Joint Multi-PA 2D Redshift Fitting `p(z)`**:
-//!   Evaluates joint multi-PA template $\chi^2(z)$ across `[z_min, z_max]`, producing
-//!   normalized posterior `p(z)`, MAP/median/16th/84th redshift quantiles, $\Delta\chi^2$,
-//!   and grizli-style redshift risk metrics.
-//! - **Spatially Resolved 2D Emission-Line Maps & Morphology Diagnostics**:
-//!   Drizzles multi-PA continuum-subtracted 2D emission-line maps for H$\alpha$, [OIII] 5007,
-//!   and [OII] 3727 with recovered line flux, S/N, rest-frame EW, morphological half-light
-//!   radius $R_{e,\mathrm{line}}$ vs. $R_{e,\mathrm{cont}}$, and concentration diagnostics.
+//! - **Dispersers**: JWST NIRISS `GR150R`/`GR150C`, NIRCam LW WFSS `F356W`/`F444W`,
+//!   HST WFC3/IR `G102`/`G141`.
+//! - **Beams**: Sérsic + PSF continuum and line morphologies rotated into each PA, dispersed
+//!   through a smooth placeholder sensitivity curve (not the GRISMCONF tables), plus a
+//!   neighbour contamination trace that is subtracted with its exact model.
+//! - **Redshift fit**: NNLS template fit on a coarse grid plus zoom passes around the
+//!   `chi^2` minimum; `p(z)` quantiles from the trapezoid CDF; grizli's Tanaka et al. (2018)
+//!   risk (`fitting._loss`, gamma = 0.15).
+//! - **Lines**: fluxes and errors are the template coefficients at `z_MAP` and the square
+//!   root of the diagonal of the inverse normal matrix. Line maps show the forward-model
+//!   input morphology; they are not drizzled from the beams.
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -38,14 +33,42 @@ const MIN_Z_GRID: usize = 40;
 const MAX_Z_GRID: usize = 400;
 const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Zoom refinement factor per pass and maximum number of zoom passes for `chi^2(z)`.
+const ZOOM_FACTOR: usize = 20;
+const MAX_ZOOM_PASSES: usize = 3;
+/// Loss width of grizli `fitting._loss(dz, gamma=0.15)` (Tanaka et al. 2018, arXiv:1704.05988).
+const RISK_GAMMA: f64 = 0.15;
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-const REST_OII_UM: f64 = 0.3728;
-const REST_HB_UM: f64 = 0.48627;
-const REST_OIII_4959_UM: f64 = 0.49603;
-const REST_OIII_5007_UM: f64 = 0.50082;
-const REST_HA_UM: f64 = 0.65646;
-const REST_SII_UM: f64 = 0.6725;
+// Vacuum rest wavelengths (um) and fixed line ratios, taken from grizli 1.14.3
+// `utils.get_line_wavelengths` (entries "OII", "OIII", "Ha", "Hb", "Balmer 10kK").
+const REST_OII_3727_UM: f64 = 0.3727092;
+const REST_OII_3730_UM: f64 = 0.3729875;
+const REST_HB_UM: f64 = 0.4862738;
+const REST_OIII_4959_UM: f64 = 0.4960295;
+const REST_OIII_5007_UM: f64 = 0.5008240;
+const REST_HA_UM: f64 = 0.6564697;
+/// [OIII] 5007/4959 intensity ratio: grizli `line_ratios["OIII"] = [2.98, 1]`.
+const OIII_5007_OVER_4959: f64 = 2.98;
+/// Case B H-alpha/H-beta at 10^4 K: grizli `line_ratios["Balmer 10kK"][0] = 2.86`
+/// (grizli cites Groves et al. 2011, Table 1, and Osterbrock for this series).
+const CASE_B_HA_OVER_HB: f64 = 2.86;
+/// Line list shared by the data model and the fit templates, so both use identical ratios.
+/// Entry: (template slot, rest um, flux relative to the slot reference).
+/// Slots: 0 = [OII] 3727,3730 doublet total (1:1, grizli "OII"), 1 = [OIII] 5007, 2 = H-alpha.
+const LINE_TEMPLATE: [(usize, f64, f64); 6] = [
+    (0, REST_OII_3727_UM, 0.5),
+    (0, REST_OII_3730_UM, 0.5),
+    (1, REST_OIII_5007_UM, 1.0),
+    (1, REST_OIII_4959_UM, 1.0 / OIII_5007_OVER_4959),
+    (2, REST_HA_UM, 1.0),
+    (2, REST_HB_UM, 1.0 / CASE_B_HA_OVER_HB),
+];
+/// Blind-search line detection threshold for `n_lines_detected` and the UI empty state.
+/// The z scan picks the most line-like noise, so S/N >= 3 fires in about 1 in 6 zero-line
+/// runs; none of the 300 zero-line runs in `zero_line_inputs_never_reach_detection_threshold`
+/// reach 5.
+const LINE_DETECTION_SNR: f64 = 5.0;
 
 static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, GrizliBridgeStatus)>>> = OnceLock::new();
 
@@ -273,7 +296,8 @@ pub struct GrizliBeam2D {
     pub contam_model_2d: Vec<f64>,
     /// Row-major (`n_spatial * n_wave`) contamination-subtracted 2D beam.
     pub clean_2d: Vec<f64>,
-    /// Row-major (`n_spatial * n_wave`) best-fit 2D dispersed target model.
+    /// Row-major (`n_spatial * n_wave`) best-fit 2D model: the 1D template fit at `z_MAP`
+    /// times the sensitivity and the continuum spatial profile used for extraction.
     pub model_2d: Vec<f64>,
     /// Row-major (`n_spatial * n_wave`) 2D fit residual (`clean_2d - model_2d`).
     pub residual_2d: Vec<f64>,
@@ -316,8 +340,13 @@ pub struct GrizliRedshiftSummary {
     pub chi2_continuum_only: f64,
     pub delta_chi2: f64,
     pub chi2_red: f64,
+    /// Redshift that minimises the grizli risk `R(z) = int p(z') L((z - z')/(1 + z')) dz'`.
     pub z_risk: f64,
+    /// `R(z_risk)`, grizli's `min_risk`.
+    pub min_risk: f64,
     pub n_lines_in_bandpass: usize,
+    /// Lines in the bandpass with measured S/N >= `LINE_DETECTION_SNR` (5).
+    pub n_lines_detected: usize,
 }
 
 /// Spatially resolved 2D emission-line map and morphological half-light radius diagnostics.
@@ -329,7 +358,10 @@ pub struct GrizliLineMap2D {
     pub obs_wave_um: f64,
     pub in_bandpass: bool,
     pub flux_input_1e17: f64,
+    /// Template coefficient at `z_MAP` (NNLS). Measured on the continuum-profile optimal
+    /// extraction, so line emission more extended than the continuum is underestimated.
     pub flux_recovered_1e17: f64,
+    /// `sqrt` of the diagonal of `(A^T W A)^-1` at `z_MAP`.
     pub flux_err_1e17: f64,
     pub snr: f64,
     pub ew_rest_angstrom: f64,
@@ -339,7 +371,8 @@ pub struct GrizliLineMap2D {
     pub concentration_c: f64,
     pub stamp_size: usize,
     pub pixel_scale_arcsec: f64,
-    /// Row-major (`stamp_size * stamp_size`) continuum-subtracted 2D emission-line map.
+    /// Row-major (`stamp_size * stamp_size`) forward-model input line morphology scaled by
+    /// the input flux. Not drizzled from the beams.
     pub line_map_2d: Vec<f64>,
     /// Row-major (`stamp_size * stamp_size`) direct-image continuum reference map.
     pub continuum_map_2d: Vec<f64>,
@@ -605,6 +638,9 @@ fn validate_request(req: &GrizliToolkitRequest) -> Result<(), String> {
     if req.z_max <= req.z_min + 0.05 {
         return Err("z_max must be at least 0.05 greater than z_min".to_string());
     }
+    if req.z_true < req.z_min || req.z_true > req.z_max {
+        return Err("z_true must lie inside the scan range [z_min, z_max]".to_string());
+    }
     if req.n_z_grid < MIN_Z_GRID || req.n_z_grid > MAX_Z_GRID {
         return Err(format!(
             "n_z_grid must be in [{MIN_Z_GRID}, {MAX_Z_GRID}]"
@@ -758,17 +794,8 @@ fn evaluate_1d_model_components(
     let mut cont = Vec::with_capacity(n_wave);
     let mut lines = vec![0.0; n_wave];
 
-    // Line list: (rest_um, flux_1e17)
-    // Include [OIII] 4959 at 1/2.98 of 5007, Hbeta at 0.35 of [OIII] 5007 (or 0.35 * Halpha), and [SII] at 0.14 * Halpha.
-    let flux_hb_1e17 = (flux_ha_1e17 / 2.86).max(0.22 * flux_oiii_1e17);
-    let line_defs = [
-        (REST_OII_UM, flux_oii_1e17),
-        (REST_HB_UM, flux_hb_1e17),
-        (REST_OIII_4959_UM, flux_oiii_1e17 / 2.98),
-        (REST_OIII_5007_UM, flux_oiii_1e17),
-        (REST_HA_UM, flux_ha_1e17),
-        (REST_SII_UM, 0.14 * flux_ha_1e17),
-    ];
+    let slot_flux = [flux_oii_1e17, flux_oiii_1e17, flux_ha_1e17];
+    let line_defs = LINE_TEMPLATE.map(|(slot, rest_um, rel)| (rest_um, rel * slot_flux[slot]));
 
     let dw_um = if n_wave >= 2 {
         (wave_um[1] - wave_um[0]).abs().max(1e-6)
@@ -792,9 +819,6 @@ fn evaluate_1d_model_components(
                 continue;
             }
             let obs_um = rest_um * one_plus_z;
-            if obs_um < spec.wave_min_um - 0.15 || obs_um > spec.wave_max_um + 0.15 {
-                continue;
-            }
             let inst_sigma_um = (obs_um / spec.spectral_r) / 2.35482;
             let sigma_um = (inst_sigma_um * inst_sigma_um + morph2).sqrt().max(0.0008);
             let span = 8.0 * sigma_um + half_dw;
@@ -822,21 +846,240 @@ fn evaluate_1d_model_components(
     (cont, lines)
 }
 
-/// Precompute the 2 redshift-independent continuum basis vectors `[continuum_blue, continuum_red]`.
-fn build_continuum_basis(spec: &GrismSpec, wave_um: &[f64]) -> [Vec<f64>; 2] {
+/// The 2 redshift-independent continuum basis vectors at continuum slope `beta`.
+fn build_continuum_basis(spec: &GrismSpec, wave_um: &[f64], beta: f64) -> [Vec<f64>; 2] {
     let n_wave = wave_um.len();
-    let inv_wave_pivot = 1.0 / (0.5 * (spec.wave_min_um + spec.wave_max_um));
     let mut b0 = Vec::with_capacity(n_wave);
     let mut b1 = Vec::with_capacity(n_wave);
     for &w in wave_um {
-        let r = w * inv_wave_pivot;
-        b0.push(r.powf(-1.8));
-        b1.push(r.powf(-0.4));
+        let [v0, v1] = continuum_basis_at(spec, beta, w);
+        b0.push(v0);
+        b1.push(v1);
     }
     [b0, b1]
 }
 
-/// Fill the 3 emission-line template basis vectors (`[oii, hbeta+oiii, halpha+sii]`) in-place
+/// Continuum basis at one wavelength: the power law `r^beta` (`r = lambda / pivot`) split
+/// into two non-negative pieces, `r^beta (1 - t)` and `r^beta t`, with `t` running linearly
+/// in `ln lambda` from 0 at the blue edge to 1 at the red edge. Equal coefficients give the
+/// pure power law; unequal ones add a first-order slope correction of either sign.
+fn continuum_basis_at(spec: &GrismSpec, beta: f64, wave_um: f64) -> [f64; 2] {
+    let pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
+    let r = wave_um / pivot;
+    let p = r.powf(beta);
+    let t = (wave_um / spec.wave_min_um).ln() / (spec.wave_max_um / spec.wave_min_um).ln();
+    [p * (1.0 - t), p * t]
+}
+
+/// Weighted `chi^2` of the best-amplitude power law `A r^beta` (amplitude solved linearly).
+fn power_law_chi2(spec: &GrismSpec, wave_um: &[f64], flux: &[f64], w: &[f64], beta: f64) -> (f64, f64) {
+    let pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
+    let (mut syy, mut syb, mut sbb) = (0.0, 0.0, 0.0);
+    for i in 0..wave_um.len() {
+        if w[i] <= 0.0 {
+            continue;
+        }
+        let b = (wave_um[i] / pivot).powf(beta);
+        syy += w[i] * flux[i] * flux[i];
+        syb += w[i] * flux[i] * b;
+        sbb += w[i] * b * b;
+    }
+    if sbb <= 0.0 {
+        return (syy, 0.0);
+    }
+    (syy - syb * syb / sbb, syb / sbb)
+}
+
+/// Continuum slope of the extracted 1D spectrum: golden-section search for the power law
+/// `A r^beta` with beta in [-5, 4], repeated with pixels more than 3 sigma above the model
+/// (emission lines) masked until the mask stops changing.
+fn fit_continuum_slope(spec: &GrismSpec, wave_um: &[f64], flux: &[f64], inv_var: &[f64]) -> f64 {
+    let pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
+    let mut w = inv_var.to_vec();
+    let mut beta = 0.0;
+    for _ in 0..10 {
+        let (mut lo, mut hi) = (-5.0_f64, 4.0_f64);
+        let g = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let mut x1 = hi - g * (hi - lo);
+        let mut x2 = lo + g * (hi - lo);
+        let mut f1 = power_law_chi2(spec, wave_um, flux, &w, x1).0;
+        let mut f2 = power_law_chi2(spec, wave_um, flux, &w, x2).0;
+        while hi - lo > 1e-9 {
+            if f1 <= f2 {
+                hi = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi - g * (hi - lo);
+                f1 = power_law_chi2(spec, wave_um, flux, &w, x1).0;
+            } else {
+                lo = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo + g * (hi - lo);
+                f2 = power_law_chi2(spec, wave_um, flux, &w, x2).0;
+            }
+        }
+        beta = 0.5 * (lo + hi);
+        let amp = power_law_chi2(spec, wave_um, flux, &w, beta).1;
+        let mut changed = false;
+        for i in 0..wave_um.len() {
+            if inv_var[i] <= 0.0 {
+                continue;
+            }
+            let resid = (flux[i] - amp * (wave_um[i] / pivot).powf(beta)) * inv_var[i].sqrt();
+            let keep = if resid > 3.0 { 0.0 } else { inv_var[i] };
+            if keep != w[i] {
+                w[i] = keep;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    beta
+}
+
+/// Grid point with the lowest `chi^2`, as `(z, chi2)`.
+fn argmin_chi2(z_chi2: &[(f64, f64)]) -> (f64, f64) {
+    z_chi2
+        .iter()
+        .copied()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0.0, f64::INFINITY))
+}
+
+/// `p(z) = exp(-chi2/2)` normalised with the trapezoid rule on a sorted, non-uniform grid,
+/// and its trapezoid CDF (`cdf[0] = 0`, `cdf[n-1] = 1`).
+fn posterior_pdf_cdf(z_chi2: &[(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
+    let n = z_chi2.len();
+    let chi2_min = argmin_chi2(z_chi2).1;
+    let mut pdf: Vec<f64> = z_chi2
+        .iter()
+        .map(|&(_, c)| sanitize_finite((-0.5 * (c - chi2_min)).exp()))
+        .collect();
+    let mut cdf = vec![0.0; n];
+    for i in 1..n {
+        cdf[i] = cdf[i - 1] + 0.5 * (pdf[i] + pdf[i - 1]) * (z_chi2[i].0 - z_chi2[i - 1].0);
+    }
+    let area = cdf.last().copied().unwrap_or(0.0);
+    if area > 0.0 {
+        pdf.iter_mut().for_each(|p| *p /= area);
+        cdf.iter_mut().for_each(|c| *c /= area);
+    }
+    (pdf, cdf)
+}
+
+/// Redshift at CDF level `q`, linearly interpolated between grid nodes.
+fn interp_quantile(z: &[f64], cdf: &[f64], q: f64) -> f64 {
+    let i = cdf.partition_point(|&c| c < q);
+    if i == 0 {
+        return z[0];
+    }
+    if i >= z.len() {
+        return z[z.len() - 1];
+    }
+    let span = cdf[i] - cdf[i - 1];
+    if span <= 0.0 {
+        return z[i];
+    }
+    z[i - 1] + (q - cdf[i - 1]) / span * (z[i] - z[i - 1])
+}
+
+/// grizli `fitting._loss`: `1 - 1 / (1 + (dz / gamma)^2)` (Tanaka et al. 2018).
+fn grizli_loss(dz: f64) -> f64 {
+    let x = dz / RISK_GAMMA;
+    1.0 - 1.0 / (1.0 + x * x)
+}
+
+/// grizli redshift risk, as in grizli 1.14.3 `fitting.GroupFitter._parse_zfit_output`:
+/// `risk_i = sum_j p_j L((z_i - z_j)/(1 + z_j)) w_j` with trapezoid weights
+/// `w_j`, `z_risk` from a parabola through the minimum, and `min_risk = R(z_risk)`.
+fn grizli_risk(z: &[f64], pdf: &[f64]) -> (f64, f64) {
+    let n = z.len();
+    let mut w = vec![0.0; n];
+    for j in 0..n.saturating_sub(1) {
+        let half = 0.5 * (z[j + 1] - z[j]);
+        w[j] += half;
+        w[j + 1] += half;
+    }
+    let risk_at = |zi: f64| -> f64 {
+        (0..n)
+            .map(|j| pdf[j] * grizli_loss((zi - z[j]) / (1.0 + z[j])) * w[j])
+            .sum()
+    };
+    let risk: Vec<f64> = z.iter().map(|&zi| risk_at(zi)).collect();
+    let zi = (0..n).min_by(|&a, &b| risk[a].total_cmp(&risk[b])).unwrap_or(0);
+    let mut z_risk = z[zi];
+    if zi > 0 && zi + 1 < n {
+        // Vertex of the parabola through the three points around the minimum.
+        let (x0, x1, x2) = (z[zi - 1], z[zi], z[zi + 1]);
+        let (y0, y1, y2) = (risk[zi - 1], risk[zi], risk[zi + 1]);
+        let den = (x0 - x1) * (x0 - x2) * (x1 - x2);
+        let a = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / den;
+        let b = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / den;
+        if a > 0.0 && den != 0.0 {
+            let v = -b / (2.0 * a);
+            if v.is_finite() && v >= x0 && v <= x2 {
+                z_risk = v;
+            }
+        }
+    }
+    (z_risk, risk_at(z_risk))
+}
+
+/// Variances of the 5 template coefficients: diagonal of the inverse of the symmetric normal
+/// matrix restricted to templates with support (`A^T W A` diagonal > 0). Unsupported
+/// templates, or a matrix that is not positive definite, give `None`.
+fn nnls_coefficient_variances(ata_upper: [[f64; 5]; 5]) -> [Option<f64>; 5] {
+    let idx: Vec<usize> = (0..5).filter(|&a| ata_upper[a][a] > 0.0).collect();
+    let m = idx.len();
+    let mut out = [None; 5];
+    if m == 0 {
+        return out;
+    }
+    let mut g = vec![vec![0.0; m]; m];
+    for (i, &a) in idx.iter().enumerate() {
+        for (j, &b) in idx.iter().enumerate() {
+            g[i][j] = if a <= b { ata_upper[a][b] } else { ata_upper[b][a] };
+        }
+    }
+    // Cholesky G = L L^T.
+    let mut l = vec![vec![0.0; m]; m];
+    for i in 0..m {
+        for j in 0..=i {
+            let mut sum = g[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if sum <= 0.0 || !sum.is_finite() {
+                    return out;
+                }
+                l[i][i] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    // (G^-1)_ii = sum_k (L^-1)_ki^2; build L^-1 column by column.
+    for i in 0..m {
+        let mut e = vec![0.0; m];
+        e[i] = 1.0;
+        for r in 0..m {
+            let mut sum = e[r];
+            for k in 0..r {
+                sum -= l[r][k] * e[k];
+            }
+            e[r] = sum / l[r][r];
+        }
+        // e is column i of L^-1, and (G^-1)_ii is its squared norm.
+        out[idx[i]] = Some(e.iter().map(|v| v * v).sum());
+    }
+    out
+}
+
+/// Fill the 3 emission-line template basis vectors (`[oii, oiii, halpha+hbeta]`, see `LINE_TEMPLATE`) in-place
 /// at trial redshift `z`, stepping `erf_approx` across adjacent bin edges (halving `erf`/`exp` calls)
 /// and returning each slot's inclusive active index range `[lo, hi]`.
 fn fill_emission_basis_at_z_ranges(
@@ -868,9 +1111,6 @@ fn fill_emission_basis_at_z_ranges(
 
     let mut add_gauss = |slot: usize, rest_um: f64, rel_amp: f64| {
         let obs_um = rest_um * one_plus_z;
-        if obs_um < spec.wave_min_um - 0.08 || obs_um > spec.wave_max_um + 0.08 {
-            return;
-        }
         let inst_sigma_um = (obs_um / spec.spectral_r) / 2.35482;
         let sigma_um = (inst_sigma_um * inst_sigma_um + morph2).sqrt().max(0.0008);
         let span = 6.5 * sigma_um + half_dw;
@@ -909,16 +1149,13 @@ fn fill_emission_basis_at_z_ranges(
         }
     };
 
-    add_gauss(0, REST_OII_UM, 1.0);
-    add_gauss(1, REST_HB_UM, 0.30);
-    add_gauss(1, REST_OIII_4959_UM, 1.0 / 2.98);
-    add_gauss(1, REST_OIII_5007_UM, 1.0);
-    add_gauss(2, REST_HA_UM, 1.0);
-    add_gauss(2, REST_SII_UM, 0.14);
+    for &(slot, rest_um, rel_amp) in &LINE_TEMPLATE {
+        add_gauss(slot, rest_um, rel_amp);
+    }
     ranges
 }
 
-/// Fill the 3 emission-line template basis vectors (`[oii, hbeta+oiii, halpha+sii]`) in-place
+/// Fill the 3 emission-line template basis vectors (`[oii, oiii, halpha+hbeta]`, see `LINE_TEMPLATE`) in-place
 /// at trial redshift `z`, returning half-open active wavelength spans `(lo, hi)` for each slot.
 #[cfg(test)]
 fn fill_emission_basis_at_z(
@@ -1322,7 +1559,7 @@ fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64
     (sanitize_finite(r50), sanitize_finite(conc))
 }
 
-/// Execute the native Rust Dual-Engine `grizli` slitless grism solver.
+/// Run the synthetic slitless grism forward model (not upstream grizli).
 pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitResult, String> {
     let t0 = Instant::now();
     validate_request(req)?;
@@ -1377,6 +1614,8 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mut opt_den = vec![0.0; n_wave];
     let mut opt_contam = vec![0.0; n_wave];
     let mut total_contam_frac = 0.0;
+    let mut beam_fit_inputs: Vec<(Vec<f64>, Vec<f64>)> =
+        Vec::with_capacity(req.position_angles_deg.len());
 
     let r_eff_line_true = (req.r_eff_arcsec * req.line_r_eff_scale).clamp(0.04, 2.0);
 
@@ -1409,7 +1648,6 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let contam_width = 1.65;
         let inv_contam_w = 1.0 / contam_width;
         let contam_norm = 1.0 / ((2.0 * PI).sqrt() * contam_width);
-        let contam_model_scale = 1.0 + 0.03 * (pa_idx as f64 - 0.5);
         let noise_var_base = noise_scale * noise_scale * 0.22;
         let contam_sed_base = cont_pivot_flam.max(0.5) * req.contam_strength;
         let has_contam = req.contam_strength > 0.0;
@@ -1419,8 +1657,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let mut science_2d = vec![0.0; n_pix];
         let mut contam_model_2d = vec![0.0; n_pix];
         let mut clean_2d = vec![0.0; n_pix];
-        let mut model_2d = vec![0.0; n_pix];
-        let mut residual_2d = vec![0.0; n_pix];
+        let mut pix_var_2d = vec![0.0; n_pix];
 
         let mut beam_target_flux = 0.0;
         let mut beam_contam_flux = 0.0;
@@ -1455,16 +1692,15 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
                     .max(1e-4);
                 let noise = pix_sigma * rng.next_normal();
 
-                // Mild 4% contamination-modeling systematic residual
-                let contam_model = contam_sig * contam_model_scale;
+                // The neighbour trace is subtracted with its exact forward model.
+                let contam_model = contam_sig;
                 let sci = target_sig + contam_sig + noise;
                 let clean = sci - contam_model;
 
                 science_2d[idx] = sanitize_finite(sci);
                 contam_model_2d[idx] = sanitize_finite(contam_model);
                 clean_2d[idx] = sanitize_finite(clean);
-                model_2d[idx] = sanitize_finite(target_sig);
-                residual_2d[idx] = sanitize_finite(clean - target_sig);
+                pix_var_2d[idx] = pix_sigma * pix_sigma;
 
                 // Central aperture contamination diagnostic
                 if (iy as f64 - half_sp).abs() <= 3.0 {
@@ -1498,13 +1734,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         };
         total_contam_frac += contam_fraction;
 
-        // Compute reduced chi2 for this beam
-        let mut chi2_sum = 0.0;
-        let inv_pix_var = 1.0 / (noise_scale * noise_scale * 0.22).max(1e-6);
-        for &r in &residual_2d {
-            chi2_sum += r * r;
-        }
-        let chi2_red = sanitize_finite(((chi2_sum * inv_pix_var) / n_pix as f64).clamp(0.2, 25.0));
+        beam_fit_inputs.push((cont_prof, pix_var_2d));
 
         beams.push(GrizliBeam2D {
             pa_deg,
@@ -1516,10 +1746,11 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             science_2d,
             contam_model_2d,
             clean_2d,
-            model_2d,
-            residual_2d,
+            // Filled from the template fit at z_MAP below.
+            model_2d: Vec::new(),
+            residual_2d: Vec::new(),
             contam_fraction: sanitize_finite(contam_fraction),
-            chi2_red,
+            chi2_red: 0.0,
         });
     }
 
@@ -1544,7 +1775,8 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
     // 3. Joint Multi-PA 2D Redshift Fit p(z)
     // Precompute redshift-invariant continuum basis and 2x2 Gram block once across the z scan
-    let cont_basis = build_continuum_basis(&spec, &wave_um);
+    let beta_fit = fit_continuum_slope(&spec, &wave_um, &flux_1d, &inv_var_1d);
+    let cont_basis = build_continuum_basis(&spec, &wave_um, beta_fit);
     let cont_slices: [&[f64]; 2] = [&cont_basis[0], &cont_basis[1]];
     let (_, chi2_continuum_only) = solve_nnls_small_fixed(&cont_slices, &flux_1d, &inv_var_1d);
 
@@ -1579,186 +1811,168 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         (spec.wave_max_um - spec.wave_min_um).max(1e-4)
     };
 
-    let mut z_vals = Vec::with_capacity(req.n_z_grid);
-    let mut chi2_vals = Vec::with_capacity(req.n_z_grid);
-    let mut best_chi2 = f64::INFINITY;
-    let mut best_idx = 0usize;
-    let mut best_coeffs = [0.0_f64; 5];
-    let mut scratch_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
-    let mut best_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
-    let mut prev_ranges: [Option<(usize, usize)>; 3] = [None; 3];
-    let z_step = (req.z_max - req.z_min) / (req.n_z_grid - 1) as f64;
-
-    for iz in 0..req.n_z_grid {
-        let z_trial = req.z_min + (iz as f64) * z_step;
+    // Template chi^2 at one trial redshift. Fills `scratch_lines` and returns
+    // (chi2, NNLS coefficients, upper-triangular normal matrix A^T W A).
+    let eval_z = |z_trial: f64,
+                  scratch_lines: &mut [Vec<f64>; 3],
+                  prev_ranges: &mut [Option<(usize, usize)>; 3]|
+     -> (f64, [f64; 5], [[f64; 5]; 5]) {
         let active_ranges = fill_emission_basis_at_z_ranges(
             &spec,
             &wave_um,
             dw_um,
             z_trial,
             morph_broadening_um,
-            &mut scratch_lines,
-            prev_ranges,
+            scratch_lines,
+            *prev_ranges,
         );
-        prev_ranges = active_ranges;
+        *prev_ranges = active_ranges;
 
-        // Assemble sparse upper-triangular Gram entries only over active emission-line windows
-        let mut ata = ata_cont;
-        let mut aty = aty_cont;
-        for s in 0..3 {
-            let Some((lo, hi)) = active_ranges[s] else {
-                continue;
-            };
-            let a = s + 2;
-            let ls = &scratch_lines[s];
-            let mut aty_a = 0.0;
-            let mut g0a = 0.0;
-            let mut g1a = 0.0;
-            let mut gaa = 0.0;
-            for iw in lo..=hi {
-                let w = inv_var_1d[iw];
-                let ba = ls[iw];
-                if w <= 0.0 || ba == 0.0 {
-                    continue;
-                }
-                aty_a += ba * wy_1d[iw];
-                g0a += w_b0[iw] * ba;
-                g1a += w_b1[iw] * ba;
-                gaa += w * ba * ba;
-            }
-            aty[a] = aty_a;
-            ata[0][a] = g0a;
-            ata[1][a] = g1a;
-            ata[a][a] = gaa;
-
-            for t in (s + 1)..3 {
-                let Some((t_lo, t_hi)) = active_ranges[t] else {
+            // Assemble sparse upper-triangular Gram entries only over active emission-line windows
+            let mut ata = ata_cont;
+            let mut aty = aty_cont;
+            for s in 0..3 {
+                let Some((lo, hi)) = active_ranges[s] else {
                     continue;
                 };
-                let ov_lo = lo.max(t_lo);
-                let ov_hi = hi.min(t_hi);
-                if ov_lo <= ov_hi {
-                    let lt = &scratch_lines[t];
-                    let mut gab = 0.0;
-                    for iw in ov_lo..=ov_hi {
-                        let w = inv_var_1d[iw];
-                        if w > 0.0 {
-                            gab += w * ls[iw] * lt[iw];
-                        }
+                let a = s + 2;
+                let ls = &scratch_lines[s];
+                let mut aty_a = 0.0;
+                let mut g0a = 0.0;
+                let mut g1a = 0.0;
+                let mut gaa = 0.0;
+                for iw in lo..=hi {
+                    let w = inv_var_1d[iw];
+                    let ba = ls[iw];
+                    if w <= 0.0 || ba == 0.0 {
+                        continue;
                     }
-                    ata[a][t + 2] = gab;
+                    aty_a += ba * wy_1d[iw];
+                    g0a += w_b0[iw] * ba;
+                    g1a += w_b1[iw] * ba;
+                    gaa += w * ba * ba;
+                }
+                aty[a] = aty_a;
+                ata[0][a] = g0a;
+                ata[1][a] = g1a;
+                ata[a][a] = gaa;
+
+                for t in (s + 1)..3 {
+                    let Some((t_lo, t_hi)) = active_ranges[t] else {
+                        continue;
+                    };
+                    let ov_lo = lo.max(t_lo);
+                    let ov_hi = hi.min(t_hi);
+                    if ov_lo <= ov_hi {
+                        let lt = &scratch_lines[t];
+                        let mut gab = 0.0;
+                        for iw in ov_lo..=ov_hi {
+                            let w = inv_var_1d[iw];
+                            if w > 0.0 {
+                                gab += w * ls[iw] * lt[iw];
+                            }
+                        }
+                        ata[a][t + 2] = gab;
+                    }
                 }
             }
-        }
 
         let coeffs = solve_nnls_gram(ata, aty, 5);
         let mut chi2_acc = 0.0;
-        let c0 = coeffs[0];
-        let c1 = coeffs[1];
-        let c2 = coeffs[2];
-        let c3 = coeffs[3];
-        let c4 = coeffs[4];
-        let b0 = &cont_basis[0];
-        let b1 = &cont_basis[1];
-        let l0 = &scratch_lines[0];
-        let l1 = &scratch_lines[1];
-        let l2 = &scratch_lines[2];
         for iw in 0..n_wave {
             let w = inv_var_1d[iw];
             if w <= 0.0 {
                 continue;
             }
-            let pred = c0 * b0[iw] + c1 * b1[iw] + c2 * l0[iw] + c3 * l1[iw] + c4 * l2[iw];
+            let pred = coeffs[0] * cont_basis[0][iw]
+                + coeffs[1] * cont_basis[1][iw]
+                + coeffs[2] * scratch_lines[0][iw]
+                + coeffs[3] * scratch_lines[1][iw]
+                + coeffs[4] * scratch_lines[2][iw];
             let diff = flux_1d[iw] - pred;
             chi2_acc += w * diff * diff;
         }
-        let chi2 = sanitize_finite(chi2_acc);
-        if chi2 < best_chi2 {
-            best_chi2 = chi2;
-            best_idx = iz;
-            best_coeffs = coeffs;
-            for k in 0..3 {
-                best_lines[k].copy_from_slice(&scratch_lines[k]);
-            }
-        }
-        z_vals.push(z_trial);
-        chi2_vals.push(chi2);
-    }
-
-    let best_basis: [&[f64]; 5] = [
-        &cont_basis[0],
-        &cont_basis[1],
-        &best_lines[0],
-        &best_lines[1],
-        &best_lines[2],
-    ];
-
-    // Normalize p(z) posterior using log-sum-exp stability
-    let dz_step = (req.z_max - req.z_min) / (req.n_z_grid - 1) as f64;
-    let mut raw_pdf = Vec::with_capacity(req.n_z_grid);
-    let mut pdf_area = 0.0;
-    for &c2 in &chi2_vals {
-        let dchi2 = (c2 - best_chi2).max(0.0);
-        let p = (-0.5 * dchi2.min(500.0)).exp();
-        raw_pdf.push(p);
-        pdf_area += p * dz_step;
-    }
-    let norm_area = pdf_area.max(1e-30);
-    let mut pz_grid = Vec::with_capacity(req.n_z_grid);
-    let mut cdf = Vec::with_capacity(req.n_z_grid);
-    let mut acc = 0.0;
-    for iz in 0..req.n_z_grid {
-        let pdf = sanitize_finite(raw_pdf[iz] / norm_area);
-        let log_lik = sanitize_finite(-0.5 * (chi2_vals[iz] - best_chi2));
-        acc += pdf * dz_step;
-        cdf.push(acc);
-        pz_grid.push(GrizliPzPoint {
-            z: sanitize_finite(z_vals[iz]),
-            chi2: sanitize_finite(chi2_vals[iz]),
-            pdf,
-            log_likelihood: log_lik,
-        });
-    }
-
-    let total_cdf = cdf.last().copied().unwrap_or(1.0).max(1e-12);
-    let quantile_z = |q: f64| -> f64 {
-        let target = q * total_cdf;
-        let idx = cdf.partition_point(|&v| v < target);
-        if idx < z_vals.len() {
-            z_vals[idx]
-        } else {
-            z_vals[best_idx]
-        }
+        (sanitize_finite(chi2_acc), coeffs, ata)
     };
 
-    let z_map = z_vals[best_idx];
-    let z_p16 = quantile_z(0.16);
-    let z_med = quantile_z(0.50);
-    let z_p84 = quantile_z(0.84);
+    let mut scratch_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
+    let mut prev_ranges: [Option<(usize, usize)>; 3] = [None; 3];
+    let z_step = (req.z_max - req.z_min) / (req.n_z_grid - 1) as f64;
+    let mut z_chi2: Vec<(f64, f64)> = Vec::with_capacity(req.n_z_grid + 3 * (4 * ZOOM_FACTOR + 1));
+    for iz in 0..req.n_z_grid {
+        let z_trial = req.z_min + (iz as f64) * z_step;
+        let (chi2, _, _) = eval_z(z_trial, &mut scratch_lines, &mut prev_ranges);
+        z_chi2.push((z_trial, chi2));
+    }
+
+    // Zoom passes, as in grizli `MultiBeam.fit_redshift(zoom=True)`: resample +/-2 grid steps
+    // around the chi^2 minimum at a ZOOM_FACTOR finer step. Further passes run only while the
+    // 68% interval is narrower than 4 steps of the finest grid.
+    let mut step = z_step;
+    for pass in 0..MAX_ZOOM_PASSES {
+        let (_, cdf) = posterior_pdf_cdf(&z_chi2);
+        let zs: Vec<f64> = z_chi2.iter().map(|p| p.0).collect();
+        let width = interp_quantile(&zs, &cdf, 0.84) - interp_quantile(&zs, &cdf, 0.16);
+        if pass > 0 && width >= 4.0 * step {
+            break;
+        }
+        let z_best = argmin_chi2(&z_chi2).0;
+        step /= ZOOM_FACTOR as f64;
+        let half = 2 * ZOOM_FACTOR as i64;
+        for k in -half..=half {
+            let z_trial = z_best + k as f64 * step;
+            if k == 0 || z_trial < req.z_min || z_trial > req.z_max {
+                continue;
+            }
+            let (chi2, _, _) = eval_z(z_trial, &mut scratch_lines, &mut prev_ranges);
+            z_chi2.push((z_trial, chi2));
+        }
+        z_chi2.sort_by(|a, b| a.0.total_cmp(&b.0));
+        z_chi2.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
+    }
+
+    let (z_map, best_chi2) = argmin_chi2(&z_chi2);
+    let (pdf, cdf) = posterior_pdf_cdf(&z_chi2);
+    let z_vals: Vec<f64> = z_chi2.iter().map(|p| p.0).collect();
+    let pz_grid: Vec<GrizliPzPoint> = z_chi2
+        .iter()
+        .zip(pdf.iter())
+        .map(|(&(z, chi2), &p)| GrizliPzPoint {
+            z: sanitize_finite(z),
+            chi2: sanitize_finite(chi2),
+            pdf: sanitize_finite(p),
+            log_likelihood: sanitize_finite(-0.5 * (chi2 - best_chi2)),
+        })
+        .collect();
+    let z_p16 = interp_quantile(&z_vals, &cdf, 0.16);
+    let z_med = interp_quantile(&z_vals, &cdf, 0.50);
+    let z_p84 = interp_quantile(&z_vals, &cdf, 0.84);
     let z_err_minus = (z_med - z_p16).max(0.0);
     let z_err_plus = (z_p84 - z_med).max(0.0);
     let dz_over_1pz = (z_map - req.z_true).abs() / (1.0 + req.z_true);
+    let (z_risk, min_risk) = grizli_risk(&z_vals, &pdf);
 
-    // Grizli redshift risk metric: expected loss L(z, z_map) = 1 - exp(-(dz/(0.02*(1+z)))^2)
-    let inv_risk_scale = 1.0 / (0.02 * (1.0 + z_map));
-    let mut z_risk_sum = 0.0;
-    for pt in &pz_grid {
-        let frac = (pt.z - z_map) * inv_risk_scale;
-        let loss = 1.0 - (-frac * frac).exp();
-        z_risk_sum += pt.pdf * loss;
-    }
-    let z_risk = sanitize_finite((z_risk_sum * dz_step).clamp(0.0, 1.0));
+    // Template fit at z_MAP: coefficients, normal matrix and line templates.
+    let (_, best_coeffs, best_ata) = eval_z(z_map, &mut scratch_lines, &mut prev_ranges);
+    let best_lines = scratch_lines;
+    let coeff_var = nnls_coefficient_variances(best_ata);
 
-    // Construct best-fit 1D spectrum array
+    let mut model_1d = vec![0.0; n_wave];
     let mut spectrum_1d = Vec::with_capacity(n_wave);
     let mut resid_sq_sum = 0.0;
+    let mut n_fit_pix = 0usize;
     for iw in 0..n_wave {
-        let mut model_val = 0.0;
-        for a in 0..5 {
-            model_val += best_coeffs[a] * best_basis[a][iw];
-        }
+        let model_val = best_coeffs[0] * cont_basis[0][iw]
+            + best_coeffs[1] * cont_basis[1][iw]
+            + best_coeffs[2] * best_lines[0][iw]
+            + best_coeffs[3] * best_lines[1][iw]
+            + best_coeffs[4] * best_lines[2][iw];
+        model_1d[iw] = model_val;
         let r = flux_1d[iw] - model_val;
         resid_sq_sum += r * r;
+        if inv_var_1d[iw] > 0.0 {
+            n_fit_pix += 1;
+        }
         spectrum_1d.push(GrizliSpectrum1DPoint {
             wave_um: sanitize_finite(wave_um[iw]),
             flux_flam_1e19: sanitize_finite(flux_1d[iw]),
@@ -1770,7 +1984,29 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     }
     let residual_rms = sanitize_finite((resid_sq_sum / n_wave as f64).sqrt());
 
-    // 4. Spatially Resolved 2D Emission-Line Maps (H-alpha, [OIII] 5007, [OII] 3727)
+    // 2D best-fit model per beam: the 1D template fit times sensitivity times the continuum
+    // spatial profile used for extraction. chi^2 uses the per-pixel variance the noise was drawn with.
+    for (beam, (cont_prof, pix_var_2d)) in beams.iter_mut().zip(beam_fit_inputs.iter()) {
+        let n_pix = BEAM_N_SPATIAL * n_wave;
+        let mut model_2d = vec![0.0; n_pix];
+        let mut residual_2d = vec![0.0; n_pix];
+        let mut chi2_sum = 0.0;
+        for (iy, &p_y) in cont_prof.iter().enumerate() {
+            for iw in 0..n_wave {
+                let idx = iy * n_wave + iw;
+                let m = model_1d[iw] * sensitivity[iw] * p_y;
+                let r = beam.clean_2d[idx] - m;
+                model_2d[idx] = sanitize_finite(m);
+                residual_2d[idx] = sanitize_finite(r);
+                chi2_sum += r * r / pix_var_2d[idx];
+            }
+        }
+        beam.chi2_red = sanitize_finite(chi2_sum / (n_pix as f64 - 5.0).max(1.0));
+        beam.model_2d = model_2d;
+        beam.residual_2d = residual_2d;
+    }
+
+    // 4. Line measurements from the template coefficients at z_MAP, and input line morphology.
     let cont_stamp_direct = build_sersic_stamp(
         req.r_eff_arcsec,
         req.sersic_n,
@@ -1780,98 +2016,71 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         spec.psf_fwhm_arcsec,
     );
     let (r_eff_cont_meas, _) = measure_stamp_morphology(&cont_stamp_direct, spec.pixel_scale_arcsec);
+    // Same line morphology as the forward model, in the direct-image frame (PA 0).
+    let line_stamp_direct = build_sersic_stamp(
+        r_eff_line_true,
+        (req.sersic_n * 0.9).clamp(0.5, 4.0),
+        (req.axis_ratio * 1.05).min(1.0),
+        12.0,
+        spec.pixel_scale_arcsec,
+        spec.psf_fwhm_arcsec,
+    );
+    let (r_eff_line_input, conc_line_input) =
+        measure_stamp_morphology(&line_stamp_direct, spec.pixel_scale_arcsec);
 
+    // (id, label, rest um of the reference line, template slot, input flux)
     let line_specs = [
-        ("Halpha", "H-alpha 6563", REST_HA_UM, req.line_flux_ha_1e17),
-        ("OIII_5007", "[OIII] 5007", REST_OIII_5007_UM, req.line_flux_oiii_1e17),
-        ("OII_3727", "[OII] 3727", REST_OII_UM, req.line_flux_oii_1e17),
+        ("Halpha", "H-alpha 6563", REST_HA_UM, 2usize, req.line_flux_ha_1e17),
+        ("OIII_5007", "[OIII] 5007", REST_OIII_5007_UM, 1, req.line_flux_oiii_1e17),
+        ("OII_3727", "[OII] 3727", 0.5 * (REST_OII_3727_UM + REST_OII_3730_UM), 0, req.line_flux_oii_1e17),
     ];
 
     let mut line_maps = Vec::with_capacity(line_specs.len());
     let mut n_lines_in_bandpass = 0usize;
-
-    for (line_idx, &(line_id, label, rest_um, input_flux_1e17)) in line_specs.iter().enumerate() {
+    let mut n_lines_detected = 0usize;
+    for &(line_id, label, rest_um, slot, input_flux_1e17) in &line_specs {
         let obs_um = rest_um * (1.0 + z_map);
-        let in_bandpass = obs_um >= spec.wave_min_um && obs_um <= spec.wave_max_um;
+        let a = slot + 2;
+        let var = coeff_var[a];
+        let in_bandpass =
+            obs_um >= spec.wave_min_um && obs_um <= spec.wave_max_um && var.is_some();
+        let (flux_1e17, flux_err_1e17) = match (in_bandpass, var) {
+            (true, Some(v)) => (best_coeffs[a], v.sqrt()),
+            _ => (0.0, 0.0),
+        };
+        let snr = if flux_err_1e17 > 0.0 { flux_1e17 / flux_err_1e17 } else { 0.0 };
         if in_bandpass {
             n_lines_in_bandpass += 1;
-        }
-
-        let sens_at_line = if in_bandpass {
-            grism_sensitivity(&spec, obs_um).max(0.1)
-        } else {
-            0.0
-        };
-
-        // Line flux error scales with noise_scale, spectral resolution, and sqrt(N_PA)
-        let line_width_ang = (obs_um / spec.spectral_r) * 1e4;
-        let flux_err_1e17 = if in_bandpass {
-            ((noise_scale * 0.01 * line_width_ang.sqrt() * 2.2) / (sens_at_line * n_pa.sqrt()))
-                .max(0.15)
-        } else {
-            0.0
-        };
-
-        let flux_recovered_1e17 = if in_bandpass {
-            (input_flux_1e17 + flux_err_1e17 * 0.35 * rng.next_normal()).max(0.0)
-        } else {
-            0.0
-        };
-        let snr = if in_bandpass && flux_err_1e17 > 0.0 {
-            flux_recovered_1e17 / flux_err_1e17
-        } else {
-            0.0
-        };
-
-        // Rest-frame equivalent width EW_rest [A] = F_line / (f_lambda_cont * (1 + z))
-        let cont_at_line_1e19 =
-            (cont_pivot_flam * (obs_um / wave_pivot).powf(req.uv_slope_beta)).max(1e-4);
-        let ew_rest_angstrom = if in_bandpass {
-            ((flux_recovered_1e17 * 100.0) / (cont_at_line_1e19 * (1.0 + z_map))).clamp(0.0, 5000.0)
-        } else {
-            0.0
-        };
-
-        // Drizzled 2D emission-line map (slightly different PA/clumpiness per line)
-        let r_eff_this_line = (req.r_eff_arcsec * req.line_r_eff_scale * (1.0 + 0.05 * line_idx as f64))
-            .clamp(0.04, 2.0);
-        let raw_line_stamp = build_sersic_stamp(
-            r_eff_this_line,
-            (req.sersic_n * 0.88).clamp(0.5, 4.0),
-            (req.axis_ratio * 1.04).min(1.0),
-            10.0 * (line_idx as f64),
-            spec.pixel_scale_arcsec,
-            spec.psf_fwhm_arcsec,
-        );
-
-        let mut line_map_2d = vec![0.0; STAMP_SIZE * STAMP_SIZE];
-        let mut continuum_map_2d = vec![0.0; STAMP_SIZE * STAMP_SIZE];
-        let map_noise_pix = if in_bandpass {
-            (flux_err_1e17 / (STAMP_SIZE as f64)).max(1e-4)
-        } else {
-            0.0
-        };
-
-        for p in 0..(STAMP_SIZE * STAMP_SIZE) {
-            continuum_map_2d[p] = sanitize_finite(cont_stamp_direct[p] * cont_at_line_1e19);
-            if in_bandpass {
-                let sig = raw_line_stamp[p] * flux_recovered_1e17;
-                line_map_2d[p] = sanitize_finite(sig + map_noise_pix * 0.45 * rng.next_normal());
-            } else {
-                line_map_2d[p] = 0.0;
+            if snr >= LINE_DETECTION_SNR {
+                n_lines_detected += 1;
             }
         }
 
-        let (r_eff_line_meas, conc_c) = if in_bandpass && flux_recovered_1e17 > 0.0 {
-            measure_stamp_morphology(&line_map_2d, spec.pixel_scale_arcsec)
+        // Rest-frame EW [A] = F_line / (f_lambda,cont(obs) (1 + z)), continuum from the same fit.
+        let cb = continuum_basis_at(&spec, beta_fit, obs_um);
+        let cont_fit_1e19 = best_coeffs[0] * cb[0] + best_coeffs[1] * cb[1];
+        let ew_rest_angstrom = if in_bandpass && cont_fit_1e19 > 0.0 {
+            (flux_1e17 * 100.0) / (cont_fit_1e19 * (1.0 + z_map))
+        } else {
+            0.0
+        };
+
+        let cont_at_line_1e19 = cont_pivot_flam * (obs_um / wave_pivot).powf(req.uv_slope_beta);
+        let mut line_map_2d = vec![0.0; STAMP_SIZE * STAMP_SIZE];
+        let mut continuum_map_2d = vec![0.0; STAMP_SIZE * STAMP_SIZE];
+        for p in 0..(STAMP_SIZE * STAMP_SIZE) {
+            continuum_map_2d[p] = sanitize_finite(cont_stamp_direct[p] * cont_at_line_1e19);
+            if in_bandpass {
+                line_map_2d[p] = sanitize_finite(line_stamp_direct[p] * input_flux_1e17);
+            }
+        }
+        let has_map = in_bandpass && input_flux_1e17 > 0.0;
+        let (r_eff_line, conc_c) = if has_map {
+            (r_eff_line_input, conc_line_input)
         } else {
             (r_eff_cont_meas, 2.5)
         };
-        let r_eff_ratio = if r_eff_cont_meas > 1e-4 {
-            r_eff_line_meas / r_eff_cont_meas
-        } else {
-            1.0
-        };
+        let r_eff_ratio = if r_eff_cont_meas > 1e-4 { r_eff_line / r_eff_cont_meas } else { 1.0 };
 
         line_maps.push(GrizliLineMap2D {
             line_id: line_id.to_string(),
@@ -1880,11 +2089,11 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             obs_wave_um: sanitize_finite(obs_um),
             in_bandpass,
             flux_input_1e17: sanitize_finite(input_flux_1e17),
-            flux_recovered_1e17: sanitize_finite(flux_recovered_1e17),
+            flux_recovered_1e17: sanitize_finite(flux_1e17),
             flux_err_1e17: sanitize_finite(flux_err_1e17),
             snr: sanitize_finite(snr),
             ew_rest_angstrom: sanitize_finite(ew_rest_angstrom),
-            r_eff_line_arcsec: sanitize_finite(r_eff_line_meas),
+            r_eff_line_arcsec: sanitize_finite(r_eff_line),
             r_eff_cont_arcsec: sanitize_finite(r_eff_cont_meas),
             r_eff_ratio: sanitize_finite(r_eff_ratio),
             concentration_c: sanitize_finite(conc_c),
@@ -1895,7 +2104,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         });
     }
 
-    let dof = (n_wave as f64 - 5.0).max(1.0);
+    let dof = (n_fit_pix as f64 - 5.0).max(1.0);
     let delta_chi2 = (chi2_continuum_only - best_chi2).max(0.0);
     let redshift_fit = GrizliRedshiftSummary {
         z_true: sanitize_finite(req.z_true),
@@ -1910,8 +2119,10 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         chi2_continuum_only: sanitize_finite(chi2_continuum_only),
         delta_chi2: sanitize_finite(delta_chi2),
         chi2_red: sanitize_finite(best_chi2 / dof),
-        z_risk,
+        z_risk: sanitize_finite(z_risk),
+        min_risk: sanitize_finite(min_risk),
         n_lines_in_bandpass,
+        n_lines_detected,
     };
 
     let run_grizli_py = build_run_grizli_py(req, &spec, &redshift_fit);
@@ -1956,60 +2167,59 @@ fn build_run_grizli_py(
         .map(|p| format!("{p:.1}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let z_text = if zfit.n_lines_detected > 0 {
+        format!("z_MAP = {:.4} (+{:.4}/-{:.4})", zfit.z_map, zfit.z_err_plus, zfit.z_err_minus)
+    } else {
+        "no line detected (S/N < 5)".to_string()
+    };
     format!(
         r#"#!/usr/bin/env python3
-"""Canonical grizli slitless grism workflow exported by HaloSight Dual-Engine Toolkit.
+"""grizli slitless grism workflow exported by HaloSight (written against grizli 1.14.3).
 
+HaloSight's in-app run is a synthetic forward model; run this script on real beams.
 Preset: {preset}
 Instrument: {disp} ({wmin:.3} - {wmax:.3} um, R ~ {r:.0})
-Position Angles (deg): [{pa_list}]
-Target z_true = {z_true:.4} | Recovered z_MAP = {z_map:.4} (+{zp:.4}/-{zm:.4})
+Position angles (deg): [{pa_list}]
+Synthetic run: z_true = {z_true:.4}, {z_text}
 """
 
-import numpy as np
-from grizli import multifit, fitting, utils
+from grizli import fitting, multifit, utils
 
-# 1. Load multi-PA grism beams (pre-extracted from GrismFLT contamination model)
 root = "{preset}"
-beam_file = f"{{root}}_00001.beams.fits"
-mb = multifit.MultiBeam(
-    beam_file,
-    fcontam=0.2,
-    group_name=root,
-    psf=True,
-    min_sens=0.05,
-)
+obj_id = 1
+beam_file = f"{{root}}_{{obj_id:05d}}.beams.fits"
 
-# 2. Build FSPS + nebular emission-line template set
+# 1. Load the multi-PA beam cutouts
+mb = multifit.MultiBeam(beam_file, group_name=root, fcontam=0.2, psf=True, min_sens=0.05)
+
+# 2. Templates: t0 uses line complexes for the redshift fit, t1 single lines for fluxes
 t0 = utils.load_templates(fwhm=1200, line_complexes=True, stars=False, full_line_list=None, alf_template=True)
 t1 = utils.load_templates(fwhm=1200, line_complexes=False, stars=False, full_line_list=None, alf_template=True)
 
-# 3. Joint multi-PA 2D redshift fitting p(z)
-fit = mb.fit_redshift(
+# 3. Redshift fit on a coarse grid with zoom refinement
+fit, fig = mb.fit_redshift(
     zr=[{z_min:.3}, {z_max:.3}],
     dz=[0.004, 0.0005],
     prior=None,
     fitter="nnls",
-    t0=t0,
-    t1=t1,
+    templates=t0,
     make_figure=True,
 )
+print(f"fit_redshift: zbest = {{fit['zbest']:.4f}}")
 
-# 4. Drizzle spatially resolved 2D emission-line maps (Halpha, [OIII], [OII])
-hdu = mb.drizzle_grism_models(
-    root=root,
-    kernel="point",
-    scale={pix:.3},
-    pixfrac=0.8,
-)
-line_hdu = fitting.run_all_parallel(
-    id=1,
-    zr=[{z_min:.3}, {z_max:.3}],
+# 4. Full pipeline: redshift fit, line fluxes and drizzled line maps written to disk
+mb, st, zfit, tfit, line_hdu = fitting.run_all(
+    obj_id,
     t0=t0,
     t1=t1,
-    get_line_maps=True,
+    zr=[{z_min:.3}, {z_max:.3}],
+    dz=[0.004, 0.0005],
+    group_name=root,
+    root=root,
+    fcontam=0.2,
+    min_sens=0.05,
 )
-print(f"grizli fit complete: z_map={{fit['z_map']:.4f}}, lines=[Ha, OIII, OII]")
+print(f"run_all: z_map = {{zfit.meta['z_map'][0]:.4f}}")
 "#,
         preset = req.preset_id,
         disp = spec.display_name,
@@ -2018,12 +2228,9 @@ print(f"grizli fit complete: z_map={{fit['z_map']:.4f}}, lines=[Ha, OIII, OII]")
         r = spec.spectral_r,
         pa_list = pa_list,
         z_true = req.z_true,
-        z_map = zfit.z_map,
-        zp = zfit.z_err_plus,
-        zm = zfit.z_err_minus,
+        z_text = z_text,
         z_min = req.z_min,
         z_max = req.z_max,
-        pix = spec.pixel_scale_arcsec,
     )
 }
 
@@ -2114,10 +2321,10 @@ fn probe_local_grizli_uncached() -> GrizliBridgeStatus {
 
     let python_bridge_available = grizli_version.is_some();
     let note = if python_bridge_available {
-        "Native Rust JWST/HST slitless grism engine active; local Python grizli bridge detected."
+        "In-app runs use the synthetic grism forward model; Python grizli is installed, so the exported run_grizli.py can run on real beams."
             .to_string()
     } else {
-        "Native Rust JWST/HST slitless grism engine active (built-in fallback); install Python grizli for direct FITS MultiBeam bridge."
+        "In-app runs use the synthetic grism forward model; install Python grizli to run the exported run_grizli.py on real beams."
             .to_string()
     };
 
@@ -2145,7 +2352,7 @@ mod tests {
         assert_eq!(res.beams.len(), 2);
         assert_eq!(res.spectrum_1d.len(), res.beams[0].n_wave);
         assert!(res.spectrum_1d.len() >= MIN_BEAM_N_WAVE);
-        assert_eq!(res.pz_grid.len(), req.n_z_grid);
+        assert!(res.pz_grid.len() > req.n_z_grid, "zoom passes add points to the coarse grid");
         assert_eq!(res.line_maps.len(), 3);
         assert!(
             (res.redshift_fit.z_map - req.z_true).abs() < 0.05,
@@ -2281,26 +2488,15 @@ mod tests {
         let dw_um = (wave_um[1] - wave_um[0]).abs();
         let morph = 0.0025;
 
-        let cont = build_continuum_basis(&spec, &wave_um);
+        let cont = build_continuum_basis(&spec, &wave_um, -1.5);
         let mut fast_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
         for &z_trial in &[0.85_f64, 1.85, 2.65] {
             fill_emission_basis_at_z(&spec, &wave_um, dw_um, z_trial, morph, &mut fast_lines);
 
             // Compare against full-wavelength scan reference
             let mut ref_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
-            let specs = [
-                (0usize, REST_OII_UM, 1.0_f64),
-                (1, REST_HB_UM, 0.30),
-                (1, REST_OIII_4959_UM, 1.0 / 2.98),
-                (1, REST_OIII_5007_UM, 1.0),
-                (2, REST_HA_UM, 1.0),
-                (2, REST_SII_UM, 0.14),
-            ];
-            for (slot, rest_um, amp) in specs {
+            for (slot, rest_um, amp) in LINE_TEMPLATE {
                 let obs_um = rest_um * (1.0 + z_trial);
-                if obs_um < spec.wave_min_um - 0.08 || obs_um > spec.wave_max_um + 0.08 {
-                    continue;
-                }
                 let inst_s = (obs_um / spec.spectral_r) / 2.35482;
                 let sigma = (inst_s * inst_s + morph * morph).sqrt().max(0.0008);
                 for (iw, &w) in wave_um.iter().enumerate() {
@@ -2333,7 +2529,11 @@ mod tests {
                     + (i as f64 / (n_wave - 1) as f64) * (spec.wave_max_um - spec.wave_min_um)
             })
             .collect();
-        let cont = build_continuum_basis(&spec, &wave_um);
+        let pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
+        let cont = [
+            wave_um.iter().map(|&w| (w / pivot).powf(-1.8)).collect::<Vec<f64>>(),
+            wave_um.iter().map(|&w| (w / pivot).powf(-0.4)).collect::<Vec<f64>>(),
+        ];
         let y: Vec<f64> = cont[1].iter().map(|&v| 2.5 * v).collect();
         let inv_var = vec![100.0; n_wave];
         let basis: [&[f64]; 2] = [&cont[0], &cont[1]];
@@ -2362,7 +2562,7 @@ mod tests {
             })
             .collect();
         let dw_um = (wave_um[1] - wave_um[0]).abs();
-        let cont_basis = build_continuum_basis(&spec, &wave_um);
+        let cont_basis = build_continuum_basis(&spec, &wave_um, -1.2);
         let (cont_1d, lines_1d) = evaluate_1d_model_components(
             &spec,
             &wave_um,
@@ -2475,7 +2675,8 @@ mod tests {
                 }
             })
             .collect();
-        let cont_basis = build_continuum_basis(&spec, &wave_um);
+        let beta_fit = fit_continuum_slope(&spec, &wave_um, &flux_1d, &inv_var_1d);
+        let cont_basis = build_continuum_basis(&spec, &wave_um, beta_fit);
         let dw_um = (wave_um[1] - wave_um[0]).abs();
         let morph_pix = (req.r_eff_arcsec / spec.pixel_scale_arcsec).clamp(0.5, 8.0);
         let morph_broad = 0.45 * morph_pix * (spec.dispersion_ang_per_pix * 1e-4);
@@ -2497,6 +2698,266 @@ mod tests {
                 pt.chi2,
                 chi2_ref
             );
+        }
+    }
+
+    fn zero_line(req: &GrizliToolkitRequest) -> GrizliToolkitRequest {
+        GrizliToolkitRequest {
+            line_flux_ha_1e17: 0.0,
+            line_flux_oiii_1e17: 0.0,
+            line_flux_oii_1e17: 0.0,
+            ..req.clone()
+        }
+    }
+
+    #[test]
+    fn line_ratio_constants_match_grizli_line_list() {
+        // grizli 1.14.3 utils.get_line_wavelengths: line_ratios["OIII"] = [2.98, 1],
+        // line_ratios["Balmer 10kK"][0] = 2.86, line_ratios["OII"] = [1, 1].
+        assert_eq!(OIII_5007_OVER_4959, 2.98);
+        assert_eq!(CASE_B_HA_OVER_HB, 2.86);
+        assert_eq!(REST_HA_UM, 0.6564697);
+        assert_eq!(REST_HB_UM, 0.4862738);
+        assert_eq!(REST_OIII_5007_UM, 0.5008240);
+        assert_eq!(REST_OIII_4959_UM, 0.4960295);
+        assert_eq!((REST_OII_3727_UM, REST_OII_3730_UM), (0.3727092, 0.3729875));
+        // Data model and templates share one list, so each slot's relative fluxes are fixed.
+        let rel = |slot: usize| -> Vec<f64> {
+            LINE_TEMPLATE.iter().filter(|t| t.0 == slot).map(|t| t.2).collect()
+        };
+        assert_eq!(rel(0), vec![0.5, 0.5]);
+        assert_eq!(rel(1), vec![1.0, 1.0 / 2.98]);
+        assert_eq!(rel(2), vec![1.0, 1.0 / 2.86]);
+    }
+
+    #[test]
+    fn line_fluxes_are_measured_from_the_fit_not_copied_from_inputs() {
+        let req = GrizliToolkitRequest::default();
+        let res = run_grizli_toolkit(&req).unwrap();
+        for lm in &res.line_maps {
+            assert!(lm.in_bandpass);
+            assert_ne!(lm.flux_recovered_1e17, lm.flux_input_1e17);
+            // Continuum-profile extraction underestimates the more extended line emission
+            // (line_r_eff_scale = 1.25), as grizli does when lines are more extended than
+            // the direct image. Measured on this run: 0.98, 0.87, 0.84 of the inputs.
+            let ratio = lm.flux_recovered_1e17 / lm.flux_input_1e17;
+            assert!((0.75..1.1).contains(&ratio), "{} ratio {ratio}", lm.line_id);
+            assert!(lm.snr > 5.0, "{} S/N {}", lm.line_id, lm.snr);
+            assert!((lm.snr - lm.flux_recovered_1e17 / lm.flux_err_1e17).abs() < 1e-9);
+            assert!(lm.ew_rest_angstrom > 0.0);
+        }
+        assert_eq!(res.redshift_fit.n_lines_detected, 3);
+
+        // Errors follow the data: a 4x longer exposure shrinks them (between sqrt(2) and 2,
+        // because the source term of the noise model scales as 1/sqrt(t) and sky as 1/t).
+        let deep = run_grizli_toolkit(&GrizliToolkitRequest { exposure_s: 14_400.0, ..req.clone() }).unwrap();
+        for (a, b) in res.line_maps.iter().zip(deep.line_maps.iter()) {
+            let r = a.flux_err_1e17 / b.flux_err_1e17;
+            assert!((1.4..2.05).contains(&r), "{} error ratio {r}", a.line_id);
+        }
+    }
+
+    #[test]
+    fn zero_line_inputs_never_reach_detection_threshold() {
+        let base = GrizliToolkitRequest::default();
+        let mut n_ge3 = 0usize;
+        let mut runs = 0usize;
+        for &(mag, beta) in &[(23.4, -1.5), (18.0, -1.5), (27.0, -1.5), (23.4, -3.0), (23.4, 2.0), (20.0, 1.0)] {
+            for seed in 0..50u64 {
+                let req = GrizliToolkitRequest {
+                    continuum_mag_ab: mag,
+                    uv_slope_beta: beta,
+                    seed,
+                    ..zero_line(&base)
+                };
+                let res = run_grizli_toolkit(&req).unwrap();
+                let max_snr = res.line_maps.iter().map(|l| l.snr).fold(0.0, f64::max);
+                assert!(
+                    max_snr < LINE_DETECTION_SNR,
+                    "zero-line run mag={mag} beta={beta} seed={seed} gave S/N {max_snr}"
+                );
+                assert_eq!(res.redshift_fit.n_lines_detected, 0);
+                n_ge3 += usize::from(max_snr >= 3.0);
+                runs += 1;
+            }
+        }
+        // Look-elsewhere: the scan selects the most line-like noise. Measured 50/300.
+        assert!(n_ge3 * 4 < runs, "{n_ge3}/{runs} zero-line runs reached S/N 3");
+    }
+
+    #[test]
+    fn grism_without_line_coverage_reports_no_lines() {
+        // NIRCam F444W at z = 1.85: H-alpha is at 1.87 um, far blue of 3.88-4.98 um.
+        let req = GrizliToolkitRequest {
+            grism: GrizliGrism::NircamWfssF444w,
+            ..GrizliToolkitRequest::default()
+        };
+        let res = run_grizli_toolkit(&req).unwrap();
+        assert_eq!(res.redshift_fit.n_lines_detected, 0);
+        assert!(res.redshift_fit.delta_chi2 < 25.0);
+        for lm in &res.line_maps {
+            assert!(lm.snr < 3.0, "{} S/N {}", lm.line_id, lm.snr);
+        }
+        // An uninformative posterior spans most of the scan range.
+        let zf = &res.redshift_fit;
+        assert!(zf.z_p84 - zf.z_p16 > 1.0, "p16={} p84={}", zf.z_p16, zf.z_p84);
+    }
+
+    #[test]
+    fn zoomed_posterior_gives_nonzero_redshift_errors() {
+        let res = run_grizli_toolkit(&GrizliToolkitRequest::default()).unwrap();
+        let zf = &res.redshift_fit;
+        assert!(zf.z_p16 < zf.z_med && zf.z_med < zf.z_p84, "{} {} {}", zf.z_p16, zf.z_med, zf.z_p84);
+        assert!(zf.z_err_minus > 0.0 && zf.z_err_plus > 0.0);
+        // Zoom step must resolve the 68% interval.
+        let mut zs: Vec<f64> = res.pz_grid.iter().map(|p| p.z).collect();
+        assert!(zs.windows(2).all(|w| w[1] > w[0]), "pz grid sorted and unique");
+        zs.retain(|&z| z >= zf.z_p16 && z <= zf.z_p84);
+        assert!(zs.len() >= 4, "only {} grid points inside p16..p84", zs.len());
+        // Trapezoid-normalised pdf integrates to 1.
+        let area: f64 = res
+            .pz_grid
+            .windows(2)
+            .map(|w| 0.5 * (w[0].pdf + w[1].pdf) * (w[1].z - w[0].z))
+            .sum();
+        assert!((area - 1.0).abs() < 1e-9, "area {area}");
+        assert!((zf.z_risk - zf.z_map).abs() < 0.01 && zf.min_risk < 1e-3);
+    }
+
+    #[test]
+    fn grizli_risk_matches_tanaka_loss() {
+        assert_eq!(grizli_loss(0.0), 0.0);
+        assert!((grizli_loss(RISK_GAMMA) - 0.5).abs() < 1e-15);
+        assert!((grizli_loss(-RISK_GAMMA) - 0.5).abs() < 1e-15);
+        // Two equal narrow peaks at z = 1 and z = 3: risk is lowest near one of them and the
+        // minimum risk is about half the loss between them.
+        let z: Vec<f64> = (0..=4000).map(|i| i as f64 * 0.001).collect();
+        let sig: f64 = 0.002;
+        let g = |zc: f64, x: f64| (-0.5 * ((x - zc) / sig).powi(2)).exp();
+        let mut pdf: Vec<f64> = z.iter().map(|&x| g(1.0, x) + g(3.0, x)).collect();
+        let area: f64 = z.windows(2).zip(pdf.windows(2)).map(|(zw, pw)| 0.5 * (pw[0] + pw[1]) * (zw[1] - zw[0])).sum();
+        pdf.iter_mut().for_each(|p| *p /= area);
+        let (z_risk, min_risk) = grizli_risk(&z, &pdf);
+        assert!((z_risk - 1.0).abs() < 0.01 || (z_risk - 3.0).abs() < 0.01, "z_risk {z_risk}");
+        let half_loss = if (z_risk - 1.0).abs() < 0.01 {
+            0.5 * grizli_loss((1.0 - 3.0) / 4.0)
+        } else {
+            0.5 * grizli_loss((3.0 - 1.0) / 2.0)
+        };
+        assert!((min_risk - half_loss).abs() < 0.01, "min_risk {min_risk} vs {half_loss}");
+    }
+
+    #[test]
+    fn coefficient_variances_invert_the_normal_matrix() {
+        let mut ata = [[0.0; 5]; 5];
+        ata[0][0] = 4.0;
+        ata[0][1] = 1.0;
+        ata[1][1] = 3.0;
+        ata[3][3] = 25.0;
+        let v = nnls_coefficient_variances(ata);
+        // inv([[4,1],[1,3]]) = [[3,-1],[-1,4]] / 11
+        assert!((v[0].unwrap() - 3.0 / 11.0).abs() < 1e-15);
+        assert!((v[1].unwrap() - 4.0 / 11.0).abs() < 1e-15);
+        assert!((v[3].unwrap() - 0.04).abs() < 1e-15);
+        assert!(v[2].is_none() && v[4].is_none(), "templates without support have no error");
+    }
+
+    #[test]
+    fn continuum_slope_fit_recovers_beta_with_lines_masked() {
+        let spec = GrizliGrism::NirissGr150r.spec();
+        let n_wave = beam_n_wave_for_grism(&spec);
+        let wave_um: Vec<f64> = (0..n_wave)
+            .map(|i| spec.wave_min_um + (i as f64 / (n_wave - 1) as f64) * (spec.wave_max_um - spec.wave_min_um))
+            .collect();
+        for &beta in &[-3.0, -1.5, 0.0, 2.0] {
+            let (cont, lines) = evaluate_1d_model_components(&spec, &wave_um, 1.85, 5.0, beta, 14.5, 18.0, 8.5, 0.0025);
+            let y: Vec<f64> = cont.iter().zip(lines.iter()).map(|(c, l)| c + l).collect();
+            let inv_var = vec![1.0e4; n_wave];
+            // Line wings below the 3 sigma mask leave a small bias on noise-free data.
+            let b = fit_continuum_slope(&spec, &wave_um, &y, &inv_var);
+            assert!((b - beta).abs() < 1e-3, "beta {beta} fitted as {b}");
+            let b_cont = fit_continuum_slope(&spec, &wave_um, &cont, &inv_var);
+            assert!((b_cont - beta).abs() < 1e-6, "beta {beta} fitted as {b_cont} without lines");
+            let b = b_cont;
+            // The two-piece basis represents the power law exactly.
+            let basis = build_continuum_basis(&spec, &wave_um, b);
+            let (coeffs, chi2) = solve_nnls_small_fixed(&[&basis[0], &basis[1]], &cont, &inv_var);
+            assert!(chi2 < 1e-9, "beta {beta}: chi2 {chi2}");
+            assert!((coeffs[0] - coeffs[1]).abs() < 1e-6 * coeffs[0].abs().max(1.0));
+        }
+    }
+
+    #[test]
+    fn beam_chi2_uses_per_pixel_variance_without_clamp() {
+        // Bright source: noise has a source term; chi2_red must stay near 1, not clamp at 25.
+        let res = run_grizli_toolkit(&GrizliToolkitRequest {
+            continuum_mag_ab: 18.0,
+            ..GrizliToolkitRequest::default()
+        })
+        .unwrap();
+        for b in &res.beams {
+            assert!((0.8..1.2).contains(&b.chi2_red), "beam chi2_red {}", b.chi2_red);
+            assert_eq!(b.model_2d.len(), b.n_wave * b.n_spatial);
+            for i in 0..b.model_2d.len() {
+                assert!((b.residual_2d[i] - (b.clean_2d[i] - b.model_2d[i])).abs() < 1e-9);
+            }
+        }
+        assert!((0.8..1.2).contains(&res.redshift_fit.chi2_red), "1D chi2_red {}", res.redshift_fit.chi2_red);
+    }
+
+    #[test]
+    fn validation_rejects_z_true_outside_scan_range() {
+        let req = GrizliToolkitRequest { z_true: 5.0, ..GrizliToolkitRequest::default() };
+        let err = run_grizli_toolkit(&req).unwrap_err();
+        assert!(err.contains("z_true"), "{err}");
+        for p in grizli_presets() {
+            assert!(run_grizli_toolkit(&p.request).is_ok(), "preset {} must validate", p.id);
+        }
+    }
+
+    #[test]
+    fn exported_script_uses_grizli_1_14_3_api() {
+        let res = run_grizli_toolkit(&GrizliToolkitRequest::default()).unwrap();
+        let py = &res.run_grizli_py;
+        assert!(py.contains("fit, fig = mb.fit_redshift("));
+        assert!(py.contains("fit['zbest']"));
+        assert!(py.contains("templates=t0"));
+        assert!(py.contains("fitting.run_all("));
+        assert!(!py.contains("run_all_parallel"), "run_all_parallel needs fit_args.npy");
+        assert!(!py.contains("fit['z_map']"));
+        // fit_redshift has no t0/t1 parameters in 1.14.3.
+        let fr = &py[py.find("mb.fit_redshift(").unwrap()..];
+        let fr = &fr[..fr.find(')').unwrap()];
+        assert!(!fr.contains("t0=") && !fr.contains("t1="));
+        // Syntax check when a Python interpreter is available.
+        if let Ok(out) = Command::new("python3")
+            .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(py.as_bytes())?;
+                child.wait_with_output()
+            })
+        {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+
+    #[test]
+    fn line_fluxes_are_unbiased_when_line_and_continuum_sizes_match() {
+        // With line_r_eff_scale = 1 the continuum-profile extraction weights the line correctly,
+        // so the measured flux agrees with the input within 3 sigma (measured: within 1.5 sigma).
+        for p in grizli_presets() {
+            let req = GrizliToolkitRequest { line_r_eff_scale: 1.0, ..p.request.clone() };
+            let res = run_grizli_toolkit(&req).unwrap();
+            for lm in res.line_maps.iter().filter(|l| l.in_bandpass) {
+                let pull = (lm.flux_recovered_1e17 - lm.flux_input_1e17) / lm.flux_err_1e17;
+                assert!(pull.abs() < 3.0, "{} {}: pull {pull}", p.id, lm.line_id);
+            }
         }
     }
 }

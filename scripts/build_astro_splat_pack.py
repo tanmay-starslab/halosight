@@ -41,7 +41,6 @@ import io
 import json
 import math
 import struct
-import sys
 import zlib
 from pathlib import Path
 from typing import BinaryIO, Sequence

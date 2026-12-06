@@ -979,7 +979,7 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="23.5" cy="18.5" r="1.4" fill="#ffffff"/>
      <circle cx="29.5" cy="18.5" r="1.25" fill="#c4b5fd"/>`,
   ),
-  // 31. PIANISTpy — Anisotropic Phase-Space-Truncated Halo & N-Body Velocity Ellipsoid
+  // 31. PIANISTpy — Anisotropic Halo & N-Body Velocity Ellipsoid
   pianistpy: buildGlassIcon(
     'pianistpy',
     {

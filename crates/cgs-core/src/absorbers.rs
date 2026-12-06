@@ -3,15 +3,39 @@
 //! Implements the Simple Procedure for Iterative Cloud Extraction from SALSA
 //! (Boyd et al. 2020, JOSS; salsa.readthedocs.io, "Absorber Extraction"): cut the ion
 //! number density at the level that holds `frac` of the remaining column, take the
-//! contiguous runs of cells above the cut as absorbers, mask them and repeat on the
-//! unmasked column until it falls below `log_n_min`. Touching pieces whose
-//! column-weighted velocities differ by less than `velocity_res_kms` are merged, and
-//! absorbers below `log_n_min` are dropped. Pure post-processing of [`RayCellSample`]s.
+//! contiguous runs of cells above the cut, mask them and repeat on the unmasked column
+//! until it falls below `log_n_min`. Absorbers below `log_n_min` are dropped. Pure
+//! post-processing of [`RayCellSample`]s.
+//!
+//! Merging follows SALSA `_sensible_combination` (biboyd/SALSA 5fa2162,
+//! `salsa/absorber_extractor.py`): after every pass, each run of touching segments
+//! (the new pieces plus the earlier absorbers they touch, i.e. SALSA's interval at the
+//! new cut) is walked in ray order, and two neighbouring segments are split only when
+//! their own mean velocities differ by more than `velocity_res_kms`. The catalog
+//! therefore does not depend on which way the ray points.
+//!
+//! Intentional differences from that SALSA code:
+//! - the cut holds `frac` of the remaining column sum(n dl), found exactly from the
+//!   density-sorted cells; `_cloud_method` uses sum(n) without dl, stepped in 0.1% of max(n);
+//! - segment velocities and absorber means are weighted by ion column n dl; SALSA weights
+//!   velocities by gas density times dl;
+//! - an absorber is kept when log N >= `log_n_min`; SALSA requires log N > `absorber_min`;
+//! - a cell whose v_los, T, n_H or Z is not finite is left out of that quantity's mean
+//!   (a segment with no finite v_los never forces a split); SALSA would propagate NaN;
+//! - two touching earlier absorbers stay split when a later cut encloses both. In SALSA
+//!   the empty segment between them has a 0/0 (NaN) mean, which never splits, so they
+//!   are re-joined whatever their velocities;
+//! - cells with zero path length (dl = 0) separate nothing: segments on either side of
+//!   them touch, as the gas they hold is adjacent in space. In SALSA such a cell ends an
+//!   interval whenever its density is below the cut.
+//!
+//! SALSA's own keyword names `velocity_res` and `absorber_min` are accepted as aliases.
 
 use crate::ionization::IonId;
 use crate::raycast::RayCellSample;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
 /// Smallest accepted `frac`. Each pass removes at least `frac` of the remaining
@@ -19,15 +43,28 @@ const KPC_TO_CM: f64 = 3.085677581491367e21;
 const MIN_FRAC: f64 = 0.1;
 
 /// SPICE parameters (SALSA defaults: `frac = 0.8`, `velocity_res = 10 km/s`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Unknown keys are rejected so a misspelt parameter cannot silently fall back to a default.
+#[serde(default, deny_unknown_fields)]
 pub struct SpiceConfig {
     /// Fraction of the remaining column held by the cells above each density cut.
     pub frac: f64,
-    /// Touching pieces closer than this in column-weighted v_los are one absorber [km/s].
+    /// Touching segments whose column-weighted v_los differ by at most this are one
+    /// absorber [km/s] (SALSA `velocity_res`).
+    #[serde(alias = "velocity_res")]
     pub velocity_res_kms: f64,
-    /// Minimum absorber log10 N [cm^-2]; `None` uses [`default_log_n_min`] per ion.
-    pub log_n_min: Option<f64>,
+    /// Minimum absorber log10 N [cm^-2] (SALSA `absorber_min`): one value for every ion,
+    /// or a map from ion name to value. Ions left out, or `None`, use [`default_log_n_min`].
+    #[serde(alias = "absorber_min")]
+    pub log_n_min: Option<LogNMin>,
+}
+
+/// `log_n_min` as sent in a request: `13.0` or `{"SiIII": 12.2, "OVI": 13.5}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LogNMin {
+    All(f64),
+    PerIon(BTreeMap<String, f64>),
 }
 
 impl Default for SpiceConfig {
@@ -55,12 +92,43 @@ impl SpiceConfig {
                 self.velocity_res_kms
             ));
         }
-        if let Some(v) = self.log_n_min {
-            if !(v.is_finite() && (8.0..=23.0).contains(&v)) {
-                return Err(format!("spice.log_n_min must be in [8, 23], got {v}"));
+        let check = |v: f64| {
+            if v.is_finite() && (8.0..=23.0).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("spice.log_n_min must be in [8, 23], got {v}"))
+            }
+        };
+        match &self.log_n_min {
+            None => {}
+            Some(LogNMin::All(v)) => check(*v)?,
+            Some(LogNMin::PerIon(m)) => {
+                let mut seen = Vec::new();
+                for (name, &v) in m {
+                    let ion = IonId::from_name(name)
+                        .ok_or_else(|| format!("spice.log_n_min: unknown ion '{name}'"))?;
+                    if seen.contains(&ion) {
+                        return Err(format!("spice.log_n_min: ion '{name}' given twice"));
+                    }
+                    seen.push(ion);
+                    check(v)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Minimum absorber log10 N for `ion`: the request's value, else [`default_log_n_min`].
+    pub fn log_n_min_for(&self, ion: IonId) -> f64 {
+        match &self.log_n_min {
+            Some(LogNMin::All(v)) => Some(*v),
+            Some(LogNMin::PerIon(m)) => m
+                .iter()
+                .find(|(name, _)| IonId::from_name(name) == Some(ion))
+                .map(|(_, &v)| v),
+            None => None,
+        }
+        .unwrap_or_else(|| default_log_n_min(ion))
     }
 }
 
@@ -118,41 +186,104 @@ fn cell_columns(samples: &[RayCellSample], k: usize) -> Vec<f64> {
         .collect()
 }
 
-#[inline]
-fn finite_or(x: f64, fallback: f64) -> f64 {
-    if x.is_finite() {
-        x
+/// One segment along the ray: (start, end, N, sum of N v over finite-v cells, N of finite-v cells).
+type Segment = (usize, usize, f64, f64, f64);
+
+fn segment(samples: &[RayCellSample], col: &[f64], a: usize, b: usize) -> Segment {
+    let (mut n, mut nv, mut nw) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in a..b {
+        let c = col[i];
+        n += c;
+        let v = samples[i].v_los_kms;
+        if v.is_finite() {
+            nv += c * v;
+            nw += c;
+        }
+    }
+    (a, b, n, nv, nw)
+}
+
+/// Column-weighted mean velocity of a segment; `None` when no cell has a finite v_los.
+fn mean_v(s: &Segment) -> Option<f64> {
+    (s.4 > 0.0).then(|| s.3 / s.4)
+}
+
+/// One SALSA `_sensible_combination` step. `old` (earlier absorbers) and `new` (this
+/// pass's pieces) are disjoint and sorted. Walk them in ray order and join each segment
+/// to the touching one before it unless their own mean velocities differ by more than
+/// `dv`. Earlier absorbers are compared as whole segments, as in SALSA. Two segments
+/// touch when every cell between them has zero path length (`zero_path`).
+fn combine(old: &[Segment], new: &[Segment], dv: f64, zero_path: &[bool]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::with_capacity(old.len() + new.len());
+    let (mut i, mut j) = (0, 0);
+    let mut prev: Option<Segment> = None;
+    while i < old.len() || j < new.len() {
+        let s = if j == new.len() || (i < old.len() && old[i].0 < new[j].0) {
+            i += 1;
+            old[i - 1]
+        } else {
+            j += 1;
+            new[j - 1]
+        };
+        let join = match (out.last(), prev) {
+            (Some(last), Some(p)) if zero_path[last.1..s.0].iter().all(|&z| z) => match (mean_v(&p), mean_v(&s)) {
+                (Some(va), Some(vb)) => (va - vb).abs() <= dv,
+                _ => true,
+            },
+            _ => false,
+        };
+        match out.last_mut() {
+            Some(last) if join => {
+                last.1 = s.1;
+                last.2 += s.2;
+                last.3 += s.3;
+                last.4 += s.4;
+            }
+            _ => out.push(s),
+        }
+        prev = Some(s);
+    }
+    out
+}
+
+/// Column-weighted mean of `f(x(cell))` over cells `a..b` whose raw `x` is finite;
+/// `fallback` when none is.
+fn col_mean(
+    samples: &[RayCellSample],
+    col: &[f64],
+    (a, b): (usize, usize),
+    x: impl Fn(&RayCellSample) -> f64,
+    f: impl Fn(f64) -> f64,
+    fallback: f64,
+) -> f64 {
+    let (mut sum, mut w) = (0.0_f64, 0.0_f64);
+    for i in a..b {
+        let raw = x(&samples[i]);
+        if raw.is_finite() {
+            sum += col[i] * f(raw);
+            w += col[i];
+        }
+    }
+    if w > 0.0 {
+        sum / w
     } else {
         fallback
     }
 }
 
-/// Single-pass absorber summary reusing precomputed total column `n` and column-weighted `nv`.
-fn summarize(
-    samples: &[RayCellSample],
-    col: &[f64],
-    ion: IonId,
-    a: usize,
-    b: usize,
-    n: f64,
-    nv: f64,
-) -> Absorber {
-    let inv_n = 1.0 / n.max(f64::MIN_POSITIVE);
-    let v = nv * inv_n;
-    let mut sum_var = 0.0_f64;
-    let mut sum_log_t = 0.0_f64;
-    let mut sum_log_nh = 0.0_f64;
-    let mut sum_log_z = 0.0_f64;
-    for i in a..b {
-        let c = col[i];
-        let s = &samples[i];
-        let dv = finite_or(s.v_los_kms, 0.0) - v;
-        sum_var += c * dv * dv;
-        sum_log_t += c * finite_or(s.temp_k, 1.0).max(1.0).log10();
-        sum_log_nh += c * finite_or(s.nh_cm3, 1e-30).max(1e-30).log10();
-        sum_log_z += c * finite_or(s.z_zsun, 1e-10).max(1e-10).log10();
-    }
-    let var = sum_var * inv_n;
+/// Absorber summary; a non-finite input drops out of that quantity's mean.
+fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) -> Absorber {
+    let &(a, b, n, _, _) = seg;
+    // No finite v_los at all: report 0 rather than NaN (JSON has no NaN).
+    let v = mean_v(seg).unwrap_or(0.0);
+    let var = col_mean(
+        samples,
+        col,
+        (a, b),
+        |s| s.v_los_kms,
+        |x| (x - v) * (x - v),
+        0.0,
+    );
     Absorber {
         ion: ion.spec().name.to_string(),
         sample_start: a,
@@ -162,9 +293,30 @@ fn summarize(
         log_n: n.log10(),
         v_los_kms: v,
         sigma_v_kms: var.max(0.0).sqrt(),
-        log_t: sum_log_t * inv_n,
-        log_nh: sum_log_nh * inv_n,
-        log_z: sum_log_z * inv_n,
+        log_t: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.temp_k,
+            |x| x.max(1.0).log10(),
+            0.0,
+        ),
+        log_nh: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.nh_cm3,
+            |x| x.max(1e-30).log10(),
+            -30.0,
+        ),
+        log_z: col_mean(
+            samples,
+            col,
+            (a, b),
+            |s| s.z_zsun,
+            |x| x.max(1e-10).log10(),
+            -10.0,
+        ),
     }
 }
 
@@ -174,10 +326,11 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     let k = ion.index();
     let col = cell_columns(samples, k);
     let dens = |i: usize| samples[i].ion_densities[k];
-    let n_min = 10f64.powf(cfg.log_n_min.unwrap_or_else(|| default_log_n_min(ion)));
+    let n_min = 10f64.powf(cfg.log_n_min_for(ion));
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    let zero_path: Vec<bool> = samples.iter().map(|s| s.dl_kpc == 0.0).collect();
+    let mut absorbers: Vec<Segment> = Vec::new();
     // Sort once, densest first; `retain` keeps the order, so each pass is O(n).
     let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
     free.sort_unstable_by(|&a, &b| dens(b).total_cmp(&dens(a)));
@@ -205,7 +358,7 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
                 break;
             }
         }
-        let first_new = pieces.len();
+        let mut new: Vec<Segment> = Vec::new();
         let mut i = 0;
         while i < n {
             if masked[i] || dens(i) < cutoff {
@@ -216,41 +369,18 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
             while i < n && !masked[i] && dens(i) >= cutoff {
                 i += 1;
             }
-            pieces.push((start, i));
+            new.push(segment(samples, &col, start, i));
         }
-        for &(a, b) in &pieces[first_new..] {
+        for &(a, b, ..) in &new {
             masked[a..b].fill(true);
         }
+        absorbers = combine(&absorbers, &new, cfg.velocity_res_kms, &zero_path);
     }
 
-    pieces.sort_unstable();
-    // (start, end, N, sum N v): running sums keep chained merges linear.
-    let mut merged: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(pieces.len());
-    let mean_v = |nn: f64, nv: f64| nv / nn.max(f64::MIN_POSITIVE);
-    for (a, b) in pieces {
-        let mut nn = 0.0_f64;
-        let mut nv = 0.0_f64;
-        for i in a..b {
-            let c = col[i];
-            nn += c;
-            nv += c * finite_or(samples[i].v_los_kms, 0.0);
-        }
-        if let Some(last) = merged.last_mut() {
-            if last.1 == a && (mean_v(last.2, last.3) - mean_v(nn, nv)).abs() < cfg.velocity_res_kms
-            {
-                last.1 = b;
-                last.2 += nn;
-                last.3 += nv;
-                continue;
-            }
-        }
-        merged.push((a, b, nn, nv));
-    }
-
-    merged
-        .into_iter()
+    absorbers
+        .iter()
         .filter(|m| m.2 >= n_min)
-        .map(|(a, b, nn, nv)| summarize(samples, &col, ion, a, b, nn, nv))
+        .map(|m| summarize(samples, &col, ion, m))
         .collect()
 }
 
@@ -428,12 +558,249 @@ mod tests {
                 ..Default::default()
             },
             SpiceConfig {
-                log_n_min: Some(f64::INFINITY),
+                log_n_min: Some(LogNMin::All(f64::INFINITY)),
                 ..Default::default()
             },
         ] {
             assert!(bad.validate().is_err());
         }
+    }
+
+    /// Mirror a ray: sample i takes the values of sample n-1-i, path stays increasing.
+    fn reversed(s: &[RayCellSample]) -> Vec<RayCellSample> {
+        let n = s.len();
+        (0..n)
+            .map(|i| RayCellSample {
+                s_kpc: s[i].s_kpc,
+                dl_kpc: s[n - 1 - i].dl_kpc,
+                cell_index: i,
+                ..s[n - 1 - i].clone()
+            })
+            .collect()
+    }
+
+    fn ranges(abs: &[Absorber]) -> Vec<(usize, usize)> {
+        abs.iter().map(|a| (a.sample_start, a.sample_end)).collect()
+    }
+
+    #[test]
+    fn merge_compares_neighbouring_segments_not_a_running_mean() {
+        // Audit trace: A (N=1e13, v=0), B (5e13, v=9), C (1e15, v=18), one cell each.
+        // C is cut in pass 1, B joins C (|9-18| <= 10), A stays apart (|0-17.6| > 10).
+        let per_cell = |nn: f64| nn / KPC_TO_CM;
+        let s = ray(&[
+            (40, 41, per_cell(1e13), 0.0),
+            (41, 42, per_cell(5e13), 9.0),
+            (42, 43, per_cell(1e15), 18.0),
+        ]);
+        let fwd = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&fwd), vec![(40, 41), (41, 43)]);
+        let rev = spice_extract(&reversed(&s), IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&rev), vec![(57, 59), (59, 60)]);
+        assert!(
+            (fwd[0].log_n - rev[1].log_n).abs() < 1e-12
+                && (fwd[1].log_n - rev[0].log_n).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn earlier_split_survives_a_later_enclosing_cut() {
+        // Passes cut C (1e15, v=18), then B (1e14, v=9, joins C), then A (2e13, v=0,
+        // split from BC at 17.2 km/s), then D (4e12, v=0, joins A). The pass-4 cut
+        // encloses A and BC; they stay split (SALSA's 0/0 segment would re-join them).
+        let per_cell = |nn: f64| nn / KPC_TO_CM;
+        let s = ray(&[
+            (39, 40, per_cell(4e12), 0.0),
+            (40, 41, per_cell(2e13), 0.0),
+            (41, 42, per_cell(1e14), 9.0),
+            (42, 43, per_cell(1e15), 18.0),
+        ]);
+        let abs = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&abs), vec![(39, 41), (41, 43)]);
+    }
+
+    #[test]
+    fn catalog_is_ray_direction_invariant_on_a_many_tier_ray() {
+        // Deterministic LCG: log-uniform densities over 4 dex, ~20% empty cells, v a random
+        // walk with +-12 km/s steps. The walk makes long chains of near-velocity pieces, where
+        // the old running-mean merge broke the symmetry on most seeds (uniform v rarely did).
+        for seed in 0..20u64 {
+            let mut state = 0x2545_f491_4f6c_dd1d_u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut s = ray(&[]);
+            let mut v = 0.0;
+            for c in s.iter_mut() {
+                let empty = rnd() < 0.2;
+                let dens = 10f64.powf(-12.0 + 4.0 * rnd());
+                c.ion_densities[IonId::HI.index()] = if empty { 0.0 } else { dens };
+                v += -12.0 + 24.0 * rnd();
+                c.v_los_kms = v;
+            }
+            assert_direction_invariant(&s, seed);
+        }
+    }
+
+    fn assert_direction_invariant(s: &[RayCellSample], seed: u64) {
+        for frac in [0.8, 0.5, 0.1] {
+            let cfg = SpiceConfig {
+                frac,
+                ..Default::default()
+            };
+            let fwd = spice_extract(s, IonId::HI, &cfg);
+            let rev = spice_extract(&reversed(s), IonId::HI, &cfg);
+            assert!(
+                fwd.len() > 3,
+                "seed {seed} frac {frac}: want a non-trivial catalog, got {}",
+                fwd.len()
+            );
+            let mirrored: Vec<(usize, usize)> = rev
+                .iter()
+                .rev()
+                .map(|a| (100 - a.sample_end, 100 - a.sample_start))
+                .collect();
+            assert_eq!(ranges(&fwd), mirrored, "seed {seed} frac {frac}");
+            for (f, r) in fwd.iter().zip(rev.iter().rev()) {
+                assert!(
+                    (f.log_n - r.log_n).abs() < 1e-12 && (f.v_los_kms - r.v_los_kms).abs() < 1e-9
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn velocity_difference_equal_to_resolution_merges() {
+        // SALSA splits only when |dv| > velocity_res.
+        let at = |v: f64| ray(&[(40, 45, 1e-8, 0.0), (45, 46, 2e-9, v)]);
+        let cfg = SpiceConfig::default();
+        assert_eq!(
+            ranges(&spice_extract(&at(10.0), IonId::HI, &cfg)),
+            vec![(40, 46)]
+        );
+        assert_eq!(
+            ranges(&spice_extract(&at(10.001), IonId::HI, &cfg)),
+            vec![(40, 45), (45, 46)]
+        );
+    }
+
+    #[test]
+    fn zero_path_cell_does_not_split_a_cloud() {
+        // Audit trace: cell 45 of a 40..50 slab has dl = 0, so it holds no column and is
+        // masked. Each half (5 and 4 cells) is below N_min, the 9 cells together are not.
+        let c = 0.5e12;
+        let mut s = ray(&[(40, 50, c / KPC_TO_CM, 25.0)]);
+        s[45].dl_kpc = 0.0;
+        let want = (9.0 * c).log10();
+        assert!(5.0 * c < 10f64.powf(12.5) && want >= 12.5);
+        let fwd = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&fwd), vec![(40, 50)]);
+        assert!((fwd[0].log_n - want).abs() < 1e-12);
+        assert!((fwd[0].v_los_kms - 25.0).abs() < 1e-12);
+        let rev = spice_extract(&reversed(&s), IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&rev), vec![(50, 60)]);
+        assert!((rev[0].log_n - want).abs() < 1e-12);
+
+        // The bridged pieces still go through the velocity test.
+        let mut s = ray(&[(40, 45, 1e-8, 0.0), (45, 46, 1e-9, 0.0), (46, 51, 1e-8, 200.0)]);
+        s[45].dl_kpc = 0.0;
+        let abs = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&abs), vec![(40, 45), (46, 51)]);
+
+        // An empty cell with real path length still separates clouds at one velocity.
+        let s = ray(&[(40, 45, 1e-8, 0.0), (46, 51, 1e-8, 0.0)]);
+        let abs = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&abs), vec![(40, 45), (46, 51)]);
+    }
+
+    #[test]
+    fn log_n_min_map_sets_one_ion_and_keeps_the_others() {
+        // One cell each: Si III at log N 12.5 (default limit 13), O VI at 12.7 (default 12.8).
+        let mut s = ray(&[]);
+        s[20].ion_densities[IonId::SiIII.index()] = 10f64.powf(12.5) / KPC_TO_CM;
+        s[60].ion_densities[IonId::OVI.index()] = 10f64.powf(12.7) / KPC_TO_CM;
+        let ions = [IonId::SiIII, IonId::OVI];
+        let run = |json: &str| {
+            let cfg: SpiceConfig = serde_json::from_str(json).unwrap();
+            assert!(cfg.validate().is_ok(), "{json}");
+            spice_extract_ions(&s, &ions, &cfg)
+                .iter()
+                .map(|a| a.ion.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(run("{}").is_empty());
+        assert_eq!(run(r#"{"log_n_min": {"SiIII": 12.2}}"#), vec!["SiIII"]);
+        assert_eq!(run(r#"{"absorber_min": {"Si III": 12.2}}"#), vec!["SiIII"]);
+        assert_eq!(run(r#"{"log_n_min": 12.2}"#), vec!["SiIII", "OVI"]);
+
+        let cfg: SpiceConfig = serde_json::from_str(r#"{"log_n_min": {"SiIII": 12.2}}"#).unwrap();
+        assert_eq!(cfg.log_n_min_for(IonId::SiIII), 12.2);
+        assert_eq!(cfg.log_n_min_for(IonId::OVI), default_log_n_min(IonId::OVI));
+        // A single number still serialises as a number.
+        let one = SpiceConfig {
+            log_n_min: Some(LogNMin::All(13.5)),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&one).unwrap()["log_n_min"], 13.5);
+
+        for bad in [
+            r#"{"log_n_min": {"SiIIII": 12}}"#,
+            r#"{"log_n_min": {"SiIII": 30}}"#,
+            r#"{"log_n_min": {"SiIII": 12, "Si III": 12.5}}"#,
+        ] {
+            let cfg: SpiceConfig = serde_json::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn non_finite_cell_values_drop_out_of_their_means() {
+        let mut s = ray(&[(40, 46, 1e-8, 25.0)]);
+        s[43].v_los_kms = f64::NAN;
+        s[44].temp_k = f64::NAN;
+        s[42].nh_cm3 = f64::INFINITY;
+        s[41].z_zsun = f64::NAN;
+        let a = &spice_extract(&s, IonId::HI, &SpiceConfig::default())[0];
+        assert!((a.v_los_kms - 25.0).abs() < 1e-12 && a.sigma_v_kms < 1e-9);
+        assert!(
+            (a.log_t - 4.0).abs() < 1e-12
+                && (a.log_nh + 3.0).abs() < 1e-12
+                && (a.log_z + 1.0).abs() < 1e-12
+        );
+        // The column itself is unaffected.
+        assert!((a.log_n - (1e-8 * 6.0 * KPC_TO_CM).log10()).abs() < 1e-12);
+
+        // No finite velocity anywhere: defined, finite output instead of NaN.
+        for c in s.iter_mut() {
+            c.v_los_kms = f64::NAN;
+        }
+        let a = &spice_extract(&s, IonId::HI, &SpiceConfig::default())[0];
+        assert_eq!((a.v_los_kms, a.sigma_v_kms), (0.0, 0.0));
+        assert_eq!((a.sample_start, a.sample_end), (40, 46));
+    }
+
+    #[test]
+    fn config_accepts_salsa_names_and_rejects_unknown_keys() {
+        let cfg: SpiceConfig =
+            serde_json::from_str(r#"{"velocity_res": 20, "absorber_min": 13.5}"#).unwrap();
+        assert_eq!(
+            (cfg.frac, cfg.velocity_res_kms, cfg.log_n_min),
+            (0.8, 20.0, Some(LogNMin::All(13.5)))
+        );
+        let cfg: SpiceConfig = serde_json::from_str(r#"{"velocity_res_kms": 5}"#).unwrap();
+        assert_eq!(cfg.velocity_res_kms, 5.0);
+        for bad in [r#"{"velocity_rez": 20}"#, r#"{"fraction": 0.5}"#] {
+            assert!(
+                serde_json::from_str::<SpiceConfig>(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        // Serialisation keeps the canonical names.
+        let v = serde_json::to_value(SpiceConfig::default()).unwrap();
+        assert!(v.get("velocity_res_kms").is_some() && v.get("velocity_res").is_none());
     }
 
     #[test]

@@ -17,7 +17,7 @@ import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/c
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { GITHUB_REPO_URL } from './TopHeader';
 
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, spaceIonLabel } from '../utils/mathFormat';
 import { noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
 
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
@@ -46,14 +46,28 @@ export interface StatusBarMap2DState {
   fieldLabel: string;
   liveSync: boolean;
   pvSlitActive: boolean;
+  /** Reasons from the 2D Maps rule table (FitsWorkspace), null when the control applies. */
+  pvReason?: string | null;
+  exportReason?: string | null;
 }
 
 export interface StatusBarSpectraState {
   activeIon: string;
   frameMode: SpectraFrameMode;
+  /** LSF actually applied, from the Spectra rule table (SpectraPane). */
+  lsfLabel?: string;
+  /** Why the Rest/Obs toggle does nothing now (z_obs = 0), or null. */
+  frameReason?: string | null;
 }
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
+
+/**
+ * Tooltip title, or disabled with the reason as title when the rule tables say the control does not apply.
+ * The reason takes the title slot because tooltip bodies are opt-in (Settings), so a reason in data-tip stays hidden.
+ */
+const ruleTitle = (title: string, reason: string | null | undefined): string =>
+  reason ? `disabled data-tip-title="${escapeHtml(reason)}"` : `data-tip-title="${title}"`;
 
 const WORKSPACE_STATUS_LABELS: Readonly<Record<WorkspaceId, string>> = {
   cgm: '3D View',
@@ -228,6 +242,12 @@ function ensureStatusBarStyles(): void {
       border-color: var(--accent-border);
       color: var(--accent-text);
     }
+    /* Rule-table gated (ruleTitle): same look as [data-rule-off]:disabled in studio.css. */
+    .status-bar .sb-icon-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      background: transparent;
+    }
     .status-bar .sb-activity-btn:focus-visible,
     .status-bar .sb-icon-btn:focus-visible {
       outline: 2px solid var(--focus-ring);
@@ -342,7 +362,7 @@ export class StatusBar {
   private map2DState: StatusBarMap2DState = {
     axis: 'XY',
     fieldLabel:
-      MAP_2D_FIELD_BY_ID[mapStoreFieldTo2DField(store.get().activeField)]?.label ?? 'O VI',
+      MAP_2D_FIELD_BY_ID[mapStoreFieldTo2DField(store.get().activeField) ?? 'OVI']?.label ?? 'O VI',
     liveSync: true,
     pvSlitActive: false,
   };
@@ -587,6 +607,7 @@ export class StatusBar {
         this.actions.onExportMapPng?.();
         break;
       case 'toggle-spectra-frame': {
+        if (this.spectraState.frameReason) break;
         const nextFrame: SpectraFrameMode = this.spectraState.frameMode === 'rest' ? 'obs' : 'rest';
         tactileSound.playTab();
         if (this.actions.onToggleSpectraFrame) {
@@ -733,7 +754,7 @@ export class StatusBar {
           data-sb-cmd="toggle-pv-slit"
           aria-pressed="${String(this.map2DState.pvSlitActive)}"
           aria-label="Toggle Position-Velocity Slit"
-          data-tip-title="Toggle PV Slit Inspector"
+          ${ruleTitle('Toggle PV Slit Inspector', this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
         >
           ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
           <span class="sb-btn-label">PV Slit</span>
@@ -743,7 +764,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-fits"
           aria-label="Export 2D Map as FITS"
-          data-tip-title="Export FITS"
+          ${ruleTitle('Export FITS', this.map2DState.exportReason)}
         >
           ${renderSbFitsIcon()}
           <span class="sb-btn-label">FITS</span>
@@ -753,7 +774,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-map-png"
           aria-label="Export 2D Map as PNG"
-          data-tip-title="Export PNG"
+          ${ruleTitle('Export PNG', this.map2DState.exportReason)}
         >
           ${renderSbPngIcon()}
           <span class="sb-btn-label">PNG</span>
@@ -764,7 +785,8 @@ export class StatusBar {
 
     if (ws === 'spectra') {
       const sc = state.spectraControls;
-      const lsfLabel = sc.uvLsf ? 'COS LSF' : `R ${Math.round(sc.rUV).toLocaleString()}`;
+      const lsfLabel = this.spectraState.lsfLabel ?? `R ${Math.round(sc.rUV).toLocaleString()}`;
+      const frameReason = this.spectraState.frameReason ?? null;
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
       this.leftCtxEl.innerHTML = `
@@ -772,7 +794,7 @@ export class StatusBar {
         <span class="sb-sep" aria-hidden="true"></span>
         <span class="sb-readout" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
           ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
-          <span>${escapeHtml(this.spectraState.activeIon)}</span>
+          <span>${escapeHtml(spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' ')))}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>z = ${obj.redshift.toFixed(2)}</span>
         </span>
@@ -790,7 +812,7 @@ export class StatusBar {
           data-sb-cmd="toggle-spectra-frame"
           aria-pressed="${String(isObs)}"
           aria-label="Toggle Rest or Observed Wavelength Frame"
-          data-tip-title="Switch Rest / Observed Frame"
+          ${ruleTitle('Switch Rest / Observed Frame', frameReason)}
         >
           ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>

@@ -3,7 +3,7 @@
 //! Pure-Rust, zero-external-C-dependency stellar population synthesis (SPS) and
 //! broadband SED forward-modeling + Laplace/MCMC posterior uncertainty engine paired
 //! with a canonical Python `run_prospector.py` script generator (`prospect.models`,
-//! `prospect.sources.CSPSpecBasis`, `dynesty`).
+//! `prospect.sources.FastStepBasis` / `CSPSpecBasis`, `dynesty`).
 //!
 //! Physics components:
 //! - Planck18 flat LCDM cosmology (`age_of_universe_gyr`, `luminosity_distance_mpc`).
@@ -19,7 +19,10 @@
 //! - Synthetic broadband photometry across GALEX (FUV/NUV), SDSS (u/g/r/i/z),
 //!   2MASS (J/H/Ks), and JWST NIRCam+MIRI (F090W..F1500W).
 //! - Fast Gauss-Newton / Laplace Fisher covariance posterior uncertainty estimator
-//!   with seeded posterior draws (16th / 50th / 84th percentiles).
+//!   with exact MAP +/- 1 sigma percentiles (clipped to the parameter bounds).
+//!   Without `observed_photometry` this is a Fisher forecast on mock data, not a fit.
+//! - The exported script targets the released Prospector 1.x API (`astro-prospector<2`,
+//!   `fit_model(obs_dict, ..., dynesty=True)`); v2 on GitHub main changed that API.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -328,16 +331,64 @@ impl ProspectorRunRequest {
         s.gas_logu = finite_clamp(s.gas_logu, -4.0, -1.0, default_gas_logu());
         s.gas_logz = finite_clamp(s.gas_logz, -2.0, 0.5, default_gas_logz());
         s.mock_snr = finite_clamp(s.mock_snr, 3.0, 200.0, default_mock_snr());
-        s.observed_photometry.truncate(MAX_OBSERVED_PHOTOMETRY_POINTS);
+        // Validate first, then cap, so invalid leading points cannot push valid ones out.
+        // Flux may have any sign: non-detections and forced photometry are real data.
         s.observed_photometry.retain(|pt| {
             pt.flux_ujy.is_finite()
                 && pt.flux_err_ujy.is_finite()
-                && pt.flux_ujy > 0.0
                 && pt.flux_err_ujy > 0.0
                 && !pt.filter_id.trim().is_empty()
                 && pt.filter_id.len() <= 64
         });
+        s.observed_photometry.truncate(MAX_OBSERVED_PHOTOMETRY_POINTS);
         s
+    }
+
+    /// Why the supplied `observed_photometry` cannot be fitted as given, if at all.
+    /// Without this check bad points and unknown filters would be dropped silently and
+    /// the "posterior" would quietly fall back to the prior.
+    pub fn observed_photometry_error(&self) -> Option<String> {
+        let n = self.observed_photometry.len();
+        if n > MAX_OBSERVED_PHOTOMETRY_POINTS {
+            return Some(format!(
+                "observed_photometry has {n} points; at most {MAX_OBSERVED_PHOTOMETRY_POINTS} are accepted"
+            ));
+        }
+        let valid = self.sanitized().observed_photometry;
+        if valid.len() < n {
+            return Some(format!(
+                "{} observed_photometry point(s) invalid: flux_ujy and flux_err_ujy must be finite, flux_err_ujy > 0, filter_id non-empty (max 64 chars)",
+                n - valid.len()
+            ));
+        }
+        let mut seen: Vec<String> = Vec::with_capacity(valid.len());
+        let mut dup: Vec<&str> = Vec::new();
+        for p in &valid {
+            let id = p.filter_id.to_ascii_lowercase();
+            if seen.contains(&id) {
+                dup.push(p.filter_id.as_str());
+            } else {
+                seen.push(id);
+            }
+        }
+        if !dup.is_empty() {
+            // The fit uses one point per band; a repeat would be dropped silently.
+            return Some(format!("duplicate filter_id(s): {}; give one point per band", dup.join(", ")));
+        }
+        let unknown: Vec<&str> = valid
+            .iter()
+            .map(|p| p.filter_id.as_str())
+            .filter(|id| !PROSPECTOR_FILTERS.iter().any(|f| f.id.eq_ignore_ascii_case(id)))
+            .collect();
+        if unknown.is_empty() {
+            return None;
+        }
+        let supported: Vec<&str> = PROSPECTOR_FILTERS.iter().map(|f| f.id).collect();
+        Some(format!(
+            "unsupported filter_id(s): {}; supported: {}",
+            unknown.join(", "),
+            supported.join(", ")
+        ))
     }
 }
 
@@ -522,7 +573,10 @@ _out.flush()\n";
         fsps_available,
         dynesty_available,
         active_mode,
-        install_hint: "pip install astro-prospector python-fsps dynesty sedpy".to_string(),
+        // The exported script uses the 1.x fit_model API; v2 (GitHub main) changed it.
+        // PyPI names: python-fsps ships as `fsps`, and `sedpy` on PyPI is an unrelated tool.
+        // Prospector 1.4.1's run_dynesty_sampler crashes on dynesty 3.x (delta_logz is None).
+        install_hint: "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy".to_string(),
     };
 
     if let Ok(mut guard) = lock.lock() {
@@ -585,6 +639,20 @@ const PROSPECTOR_FILTERS: &[FilterDef] = &[
 // Physics Kernels: SFH, FSPS SSP, Kriek & Conroy Dust, AGN Torus, Nebular
 // ---------------------------------------------------------------------------
 
+/// Lookback-time edges [Gyr] of the 5 continuity SFH bins at the request redshift.
+/// Shared by the native engine and the exported `run_prospector.py` `agebins`.
+fn continuity_edges_gyr(redshift: f64) -> [f64; 6] {
+    let t_univ = prospector_age_of_universe_gyr(redshift);
+    [
+        0.0,
+        (0.03_f64).min(t_univ * 0.08),
+        (0.10_f64).min(t_univ * 0.20),
+        (0.33_f64).min(t_univ * 0.42),
+        (1.10_f64).min(t_univ * 0.70),
+        t_univ,
+    ]
+}
+
 /// Build the 5-bin continuity SFH (Leja+19) or 8-bin quadrature of delayed-tau SFH.
 pub fn compute_sfh_bins(req: &ProspectorRunRequest) -> Vec<ProspectorSfhBin> {
     let t_univ = prospector_age_of_universe_gyr(req.redshift);
@@ -592,12 +660,7 @@ pub fn compute_sfh_bins(req: &ProspectorRunRequest) -> Vec<ProspectorSfhBin> {
 
     match req.sfh_model {
         ProspectorSfhModel::ContinuityLeja19 => {
-            // 5 log-spaced lookback age edges adapted to age of Universe at redshift z
-            let e1 = (0.03_f64).min(t_univ * 0.08);
-            let e2 = (0.10_f64).min(t_univ * 0.20);
-            let e3 = (0.33_f64).min(t_univ * 0.42);
-            let e4 = (1.10_f64).min(t_univ * 0.70);
-            let edges = [0.0, e1, e2, e3, e4, t_univ];
+            let edges = continuity_edges_gyr(req.redshift);
 
             // Relative SFR in each bin from logsfr_ratios[i] = log10(SFR_i / SFR_{i+1})
             let mut rel_sfr = [1.0_f64; 5];
@@ -2116,7 +2179,6 @@ fn estimate_laplace_posterior_with_cache(
     }
 
     let cov = invert_matrix_5x5(&hess);
-    let mut rng = SeededRng::new(req.seed ^ 0xA5A5_5A5A);
 
     specs
         .iter()
@@ -2124,15 +2186,12 @@ fn estimate_laplace_posterior_with_cache(
         .map(|(i, spec)| {
             let map_val = theta[i].clamp(spec.lo, spec.hi);
             let sigma = cov[i][i].abs().sqrt().clamp(1e-4, spec.prior_sigma);
-            // Draw 256 seeded truncated-normal posterior samples around the MAP solution (stack array)
-            let mut draws = [0.0_f64; 256];
-            for slot in &mut draws {
-                *slot = (map_val + sigma * rng.next_gaussian()).clamp(spec.lo, spec.hi);
-            }
-            draws.sort_by(|a, b| a.total_cmp(b));
-            let p16 = draws[41];
-            let p50 = draws[128];
-            let p84 = draws[215];
+            // Exact 15.87/50/84.13 percentiles of the Laplace Gaussian N(MAP, sigma) clipped
+            // to the parameter bounds (clipping is monotone, so quantiles map through it).
+            // Replaces 256 random draws, whose p50 scattered by ~sigma/13 around the MAP.
+            let p16 = (map_val - sigma).clamp(spec.lo, spec.hi);
+            let p50 = map_val;
+            let p84 = (map_val + sigma).clamp(spec.lo, spec.hi);
             ProspectorPosteriorParam {
                 name: spec.name.to_string(),
                 label: spec.label.to_string(),
@@ -2155,23 +2214,65 @@ pub fn generate_run_prospector_py(
     photometry: &[ProspectorPhotometryBand],
 ) -> String {
     let sfh_block = match req.sfh_model {
-        ProspectorSfhModel::ContinuityLeja19 => format!(
-            r#"    model_params = TemplateLibrary["continuity_sfh"]
-    model_params["logsfr_ratios"]["init"] = np.array([{:.3}, {:.3}, {:.3}, {:.3}])"#,
-            req.logsfr_ratios[0], req.logsfr_ratios[1], req.logsfr_ratios[2], req.logsfr_ratios[3]
-        ),
+        ProspectorSfhModel::ContinuityLeja19 => {
+            // Same 5 bins as the native engine, as log10(lookback yr) edges; the youngest
+            // edge is 0 (1 yr), the convention of prospect.models.templates.
+            let edges = continuity_edges_gyr(req.redshift);
+            let log_edge = |i: usize| if i == 0 { 0.0 } else { (edges[i] * 1.0e9).log10() };
+            let agebins: Vec<String> =
+                (0..5).map(|i| format!("[{:.6}, {:.6}]", log_edge(i), log_edge(i + 1))).collect();
+            format!(
+                r#"    model_params = TemplateLibrary["continuity_sfh"]
+    # 5 bins / 4 ratios, matching the native engine (template default is 3 bins)
+    model_params["agebins"]["N"] = 5
+    model_params["agebins"]["init"] = np.array([{agebins}])
+    model_params["mass"]["N"] = 5
+    model_params["logsfr_ratios"]["N"] = 4
+    model_params["logsfr_ratios"]["init"] = np.array([{r0:.3}, {r1:.3}, {r2:.3}, {r3:.3}])
+    model_params["logsfr_ratios"]["prior"] = priors.StudentT(
+        mean=np.zeros(4), scale=np.full(4, 0.3), df=np.full(4, 2)
+    )
+    model_params["logmass"] = {{
+        "N": 1,
+        "isfree": True,
+        "init": {log_mass:.3},
+        "prior": priors.TopHat(mini=6.0, maxi=13.0),
+    }}"#,
+                agebins = agebins.join(", "),
+                r0 = req.logsfr_ratios[0],
+                r1 = req.logsfr_ratios[1],
+                r2 = req.logsfr_ratios[2],
+                r3 = req.logsfr_ratios[3],
+                log_mass = req.log_mass,
+            )
+        }
+        // parametric_sfh is parameterised by linear `mass` (formed), not `logmass`.
         ProspectorSfhModel::DelayedTau => format!(
             r#"    model_params = TemplateLibrary["parametric_sfh"]
-    model_params["tage"]["init"] = {:.3}
-    model_params["tau"]["init"] = {:.3}"#,
-            req.tage_gyr, req.tau_gyr
+    model_params["mass"]["init"] = 10.0**{log_mass:.3}
+    model_params["mass"]["prior"] = priors.LogUniform(mini=1e6, maxi=1e13)
+    model_params["tage"]["init"] = {tage:.3}
+    model_params["tau"]["init"] = {tau:.3}
+    model_params["tau"]["prior"] = priors.LogUniform(mini=0.05, maxi=20.0)"#,
+            log_mass = req.log_mass,
+            tage = req.tage_gyr,
+            tau = req.tau_gyr,
         ),
+    };
+
+    // Binned (agebins/mass) SFHs need FastStepBasis, which feeds FSPS a tabular SFH;
+    // CSPSpecBasis would treat the 5 bin masses as 5 independent tage/sfh components.
+    let (sps_class, sps_doc) = match req.sfh_model {
+        ProspectorSfhModel::ContinuityLeja19 => ("FastStepBasis", "tabular SFH from agebins and mass"),
+        ProspectorSfhModel::DelayedTau => ("CSPSpecBasis", "parametric delayed-tau SFH"),
     };
 
     let neb_block = if req.add_neb_emission {
         format!(
             r#"    model_params.update(TemplateLibrary["nebular"])
     model_params["gas_logu"]["init"] = {:.3}
+    # The template ties gas_logz to logzsol; the native engine treats it as independent
+    model_params["gas_logz"].pop("depends_on", None)
     model_params["gas_logz"]["init"] = {:.3}"#,
             req.gas_logu, req.gas_logz
         )
@@ -2182,11 +2283,14 @@ pub fn generate_run_prospector_py(
     let agn_block = if req.fagn > 0.0 {
         format!(
             r#"    model_params.update(TemplateLibrary["agn"])
-    model_params["fagn"]["init"] = {:.4}
+    model_params["fagn"]["init"] = {fagn:.4e}
     model_params["fagn"]["isfree"] = True
-    model_params["agn_tau"]["init"] = {:.2}
+    model_params["fagn"]["prior"] = priors.LogUniform(mini={fagn_min:.4e}, maxi=3.0)
+    model_params["agn_tau"]["init"] = {agn_tau:.2}
     model_params["agn_tau"]["isfree"] = True"#,
-            req.fagn, req.agn_tau
+            fagn = req.fagn,
+            fagn_min = req.fagn.min(1e-5),
+            agn_tau = req.agn_tau,
         )
     } else {
         "    # AGN dusty torus disabled (fagn = 0)".to_string()
@@ -2213,7 +2317,8 @@ pub fn generate_run_prospector_py(
             }
             let _ = write!(filters, "    \"{}\",", b.filter_id);
             if b.is_observed {
-                let m = (b.obs_flux_ujy * inv_ab_zp).max(0.0);
+                // Keep the sign: negative forced-photometry fluxes are valid Gaussian data.
+                let m = b.obs_flux_ujy * inv_ab_zp;
                 let u = (b.obs_err_ujy * inv_ab_zp).max(1e-18);
                 let _ = write!(maggies, "    {m:.6e},");
                 let _ = write!(maggies_unc, "    {u:.6e},");
@@ -2246,15 +2351,31 @@ pub fn generate_run_prospector_py(
 Reference:
     Johnson, B. D., Leja, J., Conroy, C., & Speagle, J. S. (2021), ApJS, 254, 22
     Bibcode: Johnson2021ApJS..254...22J
+
+Requires the released Prospector 1.x API: pip install 'astro-prospector<2' 'dynesty<3'
 """
 
+import inspect
+
+import dynesty
 import numpy as np
 from sedpy.observate import load_filters
-from prospect.models import SpecModel, priors
+from prospect.models import SpecModel, priors, transforms
 from prospect.models.templates import TemplateLibrary
-from prospect.sources import CSPSpecBasis
+from prospect.sources import CSPSpecBasis, FastStepBasis
 from prospect.fitting import fit_model
 from prospect.io import write_results as writer
+
+if "dynesty" not in inspect.signature(fit_model).parameters:
+    raise SystemExit(
+        "This script uses the Prospector 1.x fit_model API; "
+        "install it with: pip install 'astro-prospector<2'"
+    )
+if int(dynesty.__version__.split(".")[0]) >= 3:
+    raise SystemExit(
+        "Prospector 1.x's dynesty sampler does not run on dynesty 3; "
+        "install it with: pip install 'dynesty<3'"
+    )
 
 
 FILTERS = [
@@ -2294,12 +2415,6 @@ def build_model():
     """Construct FSPS + Kriek & Conroy (2013) dust + optional nebular/AGN SpecModel."""
 {sfh_block}
     model_params["zred"] = {{"N": 1, "isfree": False, "init": {z:.4}}}
-    model_params["logmass"] = {{
-        "N": 1,
-        "isfree": True,
-        "init": {log_mass:.3},
-        "prior": priors.TopHat(mini=6.0, maxi=13.0),
-    }}
     model_params["logzsol"] = {{
         "N": 1,
         "isfree": True,
@@ -2320,15 +2435,22 @@ def build_model():
         "init": {dust_index:.3},
         "prior": priors.TopHat(mini=-1.5, maxi=0.5),
     }}
-    model_params["dust1_fraction"] = {{"N": 1, "isfree": False, "init": {dust1_frac:.3}}}
+    # Birth-cloud dust: dust1 = dust_ratio * dust2 (native engine: tau_bc = dust1_frac * dust2)
+    model_params["dust_ratio"] = {{"N": 1, "isfree": False, "init": {dust1_frac:.3}}}
+    model_params["dust1"] = {{
+        "N": 1,
+        "isfree": False,
+        "init": 0.0,
+        "depends_on": transforms.dustratio_to_dust1,
+    }}
 {neb_block}
 {agn_block}
     return SpecModel(model_params)
 
 
 def build_sps():
-    """Initialize FSPS Composite Stellar Population basis."""
-    return CSPSpecBasis(zcontinuous=1)
+    """Initialize the FSPS basis ({sps_class}: {sps_doc})."""
+    return {sps_class}(zcontinuous=1)
 
 
 def main():
@@ -2338,7 +2460,7 @@ def main():
 
     run_params = {{
         "dynesty": True,
-        "nested_method": "rwalk",
+        "nested_sample": "rwalk",
         "nested_nlive_init": 400,
         "nested_nlive_batch": 200,
         "nested_dlogz_init": 0.05,
@@ -2361,13 +2483,14 @@ if __name__ == "__main__":
         phot_mask = phot_mask,
         sfh_block = sfh_block,
         z = req.redshift,
-        log_mass = req.log_mass,
         logzsol = req.logzsol,
         dust2 = req.dust2,
         dust_index = req.dust_index,
         dust1_frac = req.dust1_fraction,
         neb_block = neb_block,
         agn_block = agn_block,
+        sps_class = sps_class,
+        sps_doc = sps_doc,
     )
 }
 
@@ -2397,8 +2520,9 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
                 .iter()
                 .find(|p| p.filter_id.eq_ignore_ascii_case(fdef.id))
             {
-                let f = user_pt.flux_ujy.max(1e-9);
-                let e = user_pt.flux_err_ujy.max(1e-9);
+                // sanitized() guarantees finite flux (any sign) and err > 0.
+                let f = user_pt.flux_ujy;
+                let e = user_pt.flux_err_ujy;
                 let r = (f - model_flux) / e;
                 chi2 += r * r;
                 n_observed += 1;
@@ -3116,5 +3240,220 @@ mod tests {
         assert_eq!(resp.posterior.len(), 5);
         assert!(resp.derived.l_bol_lsun.is_finite() && resp.derived.l_bol_lsun > 0.0);
         assert!(resp.run_prospector_py.contains("OBS_MAGGIES = np.array(["));
+    }
+
+    // --- Exported run_prospector.py must describe the native model (audit r3) ---
+
+    fn sdss_point(id: &str, flux: f64, err: f64) -> ObservedPhotometryPoint {
+        ObservedPhotometryPoint { filter_id: id.to_string(), flux_ujy: flux, flux_err_ujy: err }
+    }
+
+    #[test]
+    fn r3_continuity_script_uses_native_five_bins_and_four_ratios() {
+        let req = ProspectorRunRequest::from_preset("star_forming_disk");
+        assert_eq!(req.sfh_model, ProspectorSfhModel::ContinuityLeja19);
+        let res = run_prospector_studio(&req);
+        let py = &res.run_prospector_py;
+        assert!(py.contains(r#"model_params["agebins"]["N"] = 5"#));
+        assert!(py.contains(r#"model_params["mass"]["N"] = 5"#));
+        assert!(py.contains(r#"model_params["logsfr_ratios"]["N"] = 4"#));
+        assert!(py.contains("    return FastStepBasis(zcontinuous=1)"), "binned SFH needs FastStepBasis");
+        assert!(py.contains("mean=np.zeros(4), scale=np.full(4, 0.3), df=np.full(4, 2)"));
+        // agebins come from the same edges the native engine evaluated
+        assert_eq!(res.sfh_bins.len(), 5);
+        let log_yr = |gyr: f64| if gyr == 0.0 { 0.0 } else { (gyr * 1.0e9).log10() };
+        for b in &res.sfh_bins {
+            let pair = format!("[{:.6}, {:.6}]", log_yr(b.lookback_start_gyr), log_yr(b.lookback_end_gyr));
+            assert!(py.contains(&pair), "missing agebin {pair}");
+        }
+        assert!(py.contains(r#"model_params["logmass"] = {"#));
+    }
+
+    #[test]
+    fn r3_exported_continuity_ratios_reproduce_native_bin_masses() {
+        // prospect.models.transforms.logsfr_ratios_to_masses on the exported agebins:
+        // coeff_i = prod(dt[1..=i]) / (prod(sratio[..i]) * prod(dt[..i])), M_i = 10**logmass * coeff_i / sum.
+        let mut req = ProspectorRunRequest::from_preset("star_forming_disk");
+        req.logsfr_ratios = [0.4, -0.3, 0.7, -1.1];
+        let bins = run_prospector_studio(&req).sfh_bins;
+        let edges = continuity_edges_gyr(req.redshift);
+        let log_edge = |i: usize| if i == 0 { 0.0 } else { (edges[i] * 1.0e9).log10() };
+        let dt: Vec<f64> =
+            (0..5).map(|i| 10f64.powf(log_edge(i + 1)) - 10f64.powf(log_edge(i))).collect();
+        let coeffs: Vec<f64> = (0..5)
+            .map(|i| {
+                let sr: f64 = req.logsfr_ratios[..i].iter().map(|r| 10f64.powf(*r)).product();
+                let num: f64 = dt[1..=i].iter().product();
+                let den: f64 = dt[..i].iter().product();
+                num / (sr * den)
+            })
+            .collect();
+        let total = 10f64.powf(req.log_mass);
+        let csum: f64 = coeffs.iter().sum();
+        for (b, c) in bins.iter().zip(&coeffs) {
+            let upstream = total * c / csum;
+            // only difference: upstream's youngest bin starts at 1 yr, not 0
+            assert!((b.mass_formed_msun / upstream - 1.0).abs() < 1e-6, "{} vs {upstream}", b.mass_formed_msun);
+        }
+    }
+
+    #[test]
+    fn r3_uppercase_filter_id_is_validated_and_fitted() {
+        let req = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("SDSS_G0", 40.0, 2.0)],
+            ..Default::default()
+        };
+        assert_eq!(req.observed_photometry_error(), None);
+        let res = run_prospector_studio(&req);
+        assert_eq!(res.photometry.iter().filter(|b| b.is_observed).count(), 1);
+    }
+
+    #[test]
+    fn r3_delayed_tau_script_sets_linear_mass_not_dead_logmass() {
+        let mut req = ProspectorRunRequest::from_preset("star_forming_disk");
+        req.sfh_model = ProspectorSfhModel::DelayedTau;
+        req.log_mass = 10.42;
+        req.tau_gyr = 0.05; // native lower bound must sit inside the exported prior
+        let py = run_prospector_studio(&req).run_prospector_py;
+        assert!(py.contains(r#"TemplateLibrary["parametric_sfh"]"#));
+        assert!(py.contains("    return CSPSpecBasis(zcontinuous=1)"));
+        assert!(!py.contains("logmass"), "parametric_sfh has no logmass parameter");
+        assert!(py.contains(r#"model_params["mass"]["init"] = 10.0**10.420"#));
+        assert!(py.contains(r#"model_params["tau"]["init"] = 0.050"#));
+        assert!(py.contains("priors.LogUniform(mini=0.05, maxi=20.0)"));
+    }
+
+    #[test]
+    fn r3_script_ties_dust1_to_dust_ratio_and_frees_gas_logz() {
+        let mut req = ProspectorRunRequest::from_preset("dusty_agn_host");
+        req.dust1_fraction = 1.3;
+        req.add_neb_emission = true;
+        req.fagn = 1e-6; // below the template LogUniform floor
+        let py = run_prospector_studio(&req).run_prospector_py;
+        assert!(py.contains(r#"model_params["dust_ratio"] = {"N": 1, "isfree": False, "init": 1.300}"#));
+        assert!(py.contains("\"depends_on\": transforms.dustratio_to_dust1"));
+        assert!(!py.contains("dust1_fraction"), "prospect ignores a dust1_fraction key");
+        assert!(py.contains(r#"model_params["gas_logz"].pop("depends_on", None)"#));
+        assert!(py.contains(r#"model_params["fagn"]["init"] = 1.0000e-6"#));
+        assert!(py.contains("priors.LogUniform(mini=1.0000e-6, maxi=3.0)"));
+    }
+
+    #[test]
+    fn r3_script_targets_prospector_1x_api_with_working_dynesty_kwargs() {
+        let py = run_prospector_studio(&ProspectorRunRequest::default()).run_prospector_py;
+        // 1.x fit_model(obs, model, sps, ..., dynesty=True); its sampler kwarg is nested_sample
+        assert!(py.contains("\"dynesty\": True"));
+        assert!(py.contains("\"nested_sample\": \"rwalk\""));
+        assert!(!py.contains("nested_method"), "nested_method is not a Prospector kwarg");
+        assert!(py.contains("if \"dynesty\" not in inspect.signature(fit_model).parameters:"));
+        assert!(py.contains("astro-prospector<2"));
+        assert!(py.contains("if int(dynesty.__version__.split(\".\")[0]) >= 3:"));
+        let hint = detect_prospector_bridge().install_hint;
+        assert!(hint.contains("'astro-prospector<2'") && hint.contains("astro-sedpy"), "{hint}");
+        assert!(hint.contains("'dynesty<3'"), "{hint}");
+        assert!(!hint.contains("python-fsps") && !hint.contains(" sedpy"), "{hint}");
+    }
+
+    #[test]
+    fn r3_observed_photometry_validated_before_cap_and_keeps_negative_flux() {
+        let mut pts: Vec<ObservedPhotometryPoint> =
+            (0..66).map(|_| sdss_point("sdss_u0", f64::NAN, 1.0)).collect();
+        pts.push(sdss_point("sdss_g0", 20.0, 1.0));
+        pts.push(sdss_point("sdss_r0", 25.0, 1.0));
+        pts.push(sdss_point("sdss_i0", 30.0, 1.0));
+        pts.push(sdss_point("sdss_z0", -0.5, 1.0));
+        let req = ProspectorRunRequest { observed_photometry: pts, ..Default::default() };
+        let res = run_prospector_studio(&req);
+        assert_eq!(res.photometry.iter().filter(|b| b.is_observed).count(), 4);
+        let z = res.photometry.iter().find(|b| b.filter_id == "sdss_z0").unwrap();
+        assert!(z.is_observed);
+        assert_eq!(z.obs_flux_ujy, -0.5);
+        assert!((z.residual_sigma - (-0.5 - z.model_flux_ujy)).abs() < 1e-12);
+        assert!(res.run_prospector_py.contains("-1.377031e-10,"), "negative maggies kept");
+        assert!(res.derived.chi2.is_finite());
+        for p in &res.posterior {
+            assert!(p.p16.is_finite() && p.p84.is_finite());
+        }
+    }
+
+    #[test]
+    fn r3_observed_photometry_error_reports_bad_or_unknown_points() {
+        let ok = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("SDSS_G0", -1.0, 2.0)],
+            ..Default::default()
+        };
+        assert_eq!(ok.observed_photometry_error(), None);
+        assert_eq!(ProspectorRunRequest::default().observed_photometry_error(), None);
+
+        let bogus = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("sdss_g0", 1.0, 1.0), sdss_point("F444W", 1.0, 1.0)],
+            ..Default::default()
+        };
+        let msg = bogus.observed_photometry_error().unwrap();
+        assert!(msg.contains("F444W") && msg.contains("jwst_f444w"), "{msg}");
+
+        let bad = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("sdss_g0", 1.0, 0.0)],
+            ..Default::default()
+        };
+        assert!(bad.observed_photometry_error().unwrap().contains("1 observed_photometry point"));
+
+        let many = ProspectorRunRequest {
+            observed_photometry: (0..65).map(|_| sdss_point("sdss_g0", 1.0, 1.0)).collect(),
+            ..Default::default()
+        };
+        assert!(many.observed_photometry_error().unwrap().contains("at most 64"));
+        let dup = ProspectorRunRequest {
+            observed_photometry: vec![sdss_point("sdss_g0", 1.0, 1.0), sdss_point("SDSS_G0", 2.0, 1.0)],
+            ..Default::default()
+        };
+        assert!(dup.observed_photometry_error().unwrap().contains("duplicate filter_id(s): SDSS_G0"));
+    }
+
+    #[test]
+    fn r3_posterior_percentiles_are_exact_map_plus_minus_sigma() {
+        let req = ProspectorRunRequest {
+            observed_photometry: vec![
+                sdss_point("galex_NUV", 8.0, 0.8),
+                sdss_point("sdss_g0", 60.0, 2.0),
+                sdss_point("sdss_r0", 90.0, 3.0),
+                sdss_point("twomass_Ks", 150.0, 8.0),
+                sdss_point("jwst_f444w", 120.0, 6.0),
+                sdss_point("jwst_f1500w", 40.0, 6.0),
+            ],
+            ..Default::default()
+        };
+        let a = run_prospector_studio(&req);
+        let b = run_prospector_studio(&ProspectorRunRequest { seed: req.seed + 977, ..req.clone() });
+        let mut interior = 0;
+        for (pa, pb) in a.posterior.iter().zip(&b.posterior) {
+            assert_eq!(pa.p50, pa.best_fit, "{}: p50 must equal the MAP", pa.name);
+            assert_eq!((pa.p16, pa.p50, pa.p84), (pb.p16, pb.p50, pb.p84), "no RNG in the posterior");
+            assert!(pa.p16 <= pa.p50 && pa.p50 <= pa.p84);
+            if (pa.p84 - pa.p16 - 2.0 * pa.sigma).abs() < 1e-12 {
+                interior += 1;
+            }
+        }
+        assert!(interior >= 3, "most parameters sit away from bounds");
+    }
+
+    /// Writes exported scripts for `scripts/tests/test_prospector_export_v1.py` when
+    /// `CGS_PROSPECTOR_SCRIPT_DIR` is set (that test imports them under real prospect 1.x).
+    #[test]
+    fn r3_dump_scripts_for_python_check() {
+        let Ok(dir) = std::env::var("CGS_PROSPECTOR_SCRIPT_DIR") else { return };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tau = ProspectorRunRequest::from_preset("star_forming_disk");
+        tau.sfh_model = ProspectorSfhModel::DelayedTau;
+        tau.add_neb_emission = true;
+        tau.dust1_fraction = 0.8;
+        let mut cont = ProspectorRunRequest::from_preset("dusty_agn_host");
+        cont.add_neb_emission = true;
+        cont.observed_photometry =
+            vec![sdss_point("sdss_g0", 40.0, 2.0), sdss_point("sdss_z0", -0.5, 1.0)];
+        for (name, req) in [("continuity", cont), ("delayed_tau", tau)] {
+            let py = run_prospector_studio(&req).run_prospector_py;
+            std::fs::write(format!("{dir}/run_prospector_{name}.py"), py).unwrap();
+        }
     }
 }

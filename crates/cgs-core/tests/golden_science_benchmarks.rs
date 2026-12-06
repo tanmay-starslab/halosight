@@ -1032,6 +1032,7 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
             mg_frac: vec![4e-4, 5e-4],
             si_frac: vec![4e-4, 5e-4],
             fe_frac: vec![7e-4, 8e-4],
+            h_frac: vec![0.74, 0.70],
         }),
     };
     assert_ne!(snap.cgs1_v3_flags() & CGS1_FLAG_ELEMENT_ABUNDANCES, 0);
@@ -1040,4 +1041,6 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
     let el = dec.element_abundances.as_ref().expect("element_abundances round-tripped");
     assert!((el.o_frac[1] - 6e-3).abs() < 1e-6);
     assert!((el.fe_frac[0] - 7e-4).abs() < 1e-6);
+    assert_ne!(snap.cgs1_v3_flags() & cgs_core::snapshot::CGS1_FLAG_H_MASS_FRACTION, 0);
+    assert_eq!(el.h_frac, vec![0.74, 0.70]);
 }

@@ -69,6 +69,10 @@ pub struct StreamingLoadStats {
     pub cropped_by_radius: bool,
     pub strided_by_budget: bool,
     pub elapsed_ms: f64,
+    /// Bridge `unit_warnings`: every unit fallback and every placeholder value used for a missing
+    /// field, so the load status can show that the data are not all from the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_warnings: Vec<String>,
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -1193,6 +1197,7 @@ impl SubvolumeChunkAccumulator {
             cropped_by_radius: self.cropped_by_radius,
             strided_by_budget: self.strided_by_budget,
             elapsed_ms,
+            unit_warnings: Vec::new(),
         };
         (snap, stats)
     }
@@ -1388,6 +1393,11 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             _ => {}
         }
     }
+    // The flat split above cannot read a string array, so take the warnings from real JSON.
+    stats.unit_warnings = serde_json::from_str::<serde_json::Value>(json_str)
+        .ok()
+        .and_then(|v| serde_json::from_value(v.get("unit_warnings")?.clone()).ok())
+        .unwrap_or_default();
     parsed_any.then_some(stats)
 }
 
@@ -1472,9 +1482,81 @@ fn bridge_cache_get(cache: &DerivedDiskCache, key: &DerivedCacheKey) -> Option<(
     }
 }
 
+const DEFER_STAR_HSML_ARG: &str = "--defer-star-hsml";
+
+/// The `--defer-star-hsml NPY` path in `args`, if the bridge was asked to defer.
+fn deferred_star_coords_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|w| w[0] == DEFER_STAR_HSML_ARG)
+        .map(|w| PathBuf::from(&w[1]))
+}
+
+/// Whether the bridge's `CGS_STREAM_STATS` line reports deferred stellar smoothing lengths.
+fn bridge_deferred_star_hsml(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("CGS_STREAM_STATS:"))
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j.trim()).ok())
+        .and_then(|v| v.get("star_hsml_deferred").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Cache entry for the star coordinates of a deferred run (sits next to the CGS1 entry).
+fn star_coords_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
+    DerivedCacheKey {
+        query_params: format!("{}|star-coords", key.query_params),
+        ..key.clone()
+    }
+}
+
+/// Cache entry for the filled stellar smoothing lengths of a deferred run, written by
+/// [`store_deferred_star_hsml`] after the first fill so later opens skip the kNN.
+fn star_hsml_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
+    DerivedCacheKey {
+        query_params: format!("{}|star-hsml", key.query_params),
+        ..key.clone()
+    }
+}
+
+/// Little-endian f32 smoothing lengths [kpc], sanitised as `GasSnapshot::read_cgs1` sanitises the
+/// star block (`sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)`); `None` on a length mismatch.
+fn decode_star_hsml(bytes: &[u8], num_stars: usize) -> Option<Vec<f32>> {
+    (bytes.len() == num_stars * 4).then(|| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| {
+                let v = f32::from_le_bytes(b);
+                if v.is_finite() && v > 0.0 {
+                    v
+                } else {
+                    1.0e-3
+                }
+            })
+            .collect()
+    })
+}
+
+/// Store filled smoothing lengths under `slot` (from [`load_hdf5_subvolume_deferring_star_hsml`]),
+/// so the next open of the same snapshot comes back filled from the cache.
+pub fn store_deferred_star_hsml(
+    cache: &DerivedDiskCache,
+    slot: &DerivedCacheKey,
+    hsml: &[f32],
+) -> std::io::Result<()> {
+    let bytes: Vec<u8> = hsml.iter().flat_map(|v| v.to_le_bytes()).collect();
+    cache.put(slot, &bytes)
+}
+
 /// Parse bridge CGS1 output, serving it from `cache` when the key matches and storing fresh
 /// output after it parses. `run` launches `cmd` and returns `(stdout, stderr)` of a successful
 /// run; it is not called on a hit. Callers apply the same post-processing on hits and misses.
+///
+/// With `--defer-star-hsml NPY` in `cmd`, the per-open NPY path is left out of the key, the
+/// coordinates file is cached next to the CGS1 entry, and a hit writes it back to NPY. A hit
+/// whose coordinates entry is gone is a miss, so a deferred snapshot always comes with them.
 pub fn bridge_snapshot_via_cache(
     cache: Option<&DerivedDiskCache>,
     cmd: Command,
@@ -1482,22 +1564,59 @@ pub fn bridge_snapshot_via_cache(
     bridge_script: &Path,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, String), SnapshotError> {
+    bridge_snapshot_via_cache_slot(cache, cmd, shard_set, bridge_script, run)
+        .map(|(snap, stderr, _)| (snap, stderr))
+}
+
+/// [`bridge_snapshot_via_cache`] that also returns the cache slot for the filled stellar
+/// smoothing lengths when the snapshot comes back deferred (pass it to
+/// [`store_deferred_star_hsml`]). A hit whose filled values are cached returns the stars filled,
+/// writes no coordinates file and no slot.
+pub fn bridge_snapshot_via_cache_slot(
+    cache: Option<&DerivedDiskCache>,
+    cmd: Command,
+    shard_set: &SnapshotShardSet,
+    bridge_script: &Path,
+    run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
+) -> Result<(GasSnapshot, String, Option<DerivedCacheKey>), SnapshotError> {
     let name = shard_set.display_name.clone();
-    let argv: Vec<std::ffi::OsString> = std::iter::once(cmd.get_program())
+    let mut argv: Vec<std::ffi::OsString> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .map(|a| a.to_os_string())
         .collect();
+    let star_coords = deferred_star_coords_arg(&argv);
+    if let Some(i) = argv.iter().position(|a| a == DEFER_STAR_HSML_ARG) {
+        argv[i + 1] = "<star-coords>".into();
+    }
     let cached = cache.zip(bridge_cache_key(&argv, shard_set, bridge_script));
     if let Some((c, key)) = &cached {
         if let Some((stdout, stderr)) = bridge_cache_get(c, key) {
+            let deferred = star_coords.is_some() && bridge_deferred_star_hsml(&stderr);
             match GasSnapshot::read_cgs1(Cursor::new(stdout), name.clone()) {
-                Ok(snap) => return Ok((snap, stderr)),
+                Ok(mut snap) if deferred => {
+                    let n = snap.stars.as_ref().map_or(0, |s| s.len());
+                    let slot = star_hsml_cache_key(key);
+                    if let Some(h) = c.get(&slot).and_then(|b| decode_star_hsml(&b, n)) {
+                        if let Some(stars) = snap.stars.as_mut() {
+                            stars.hsml_kpc = h;
+                        }
+                        return Ok((snap, stderr, None));
+                    }
+                    let npy = star_coords.as_ref().expect("deferred implies coords path");
+                    let coords = c.get(&star_coords_cache_key(key));
+                    if coords.is_some_and(|bytes| fs::write(npy, bytes).is_ok()) {
+                        return Ok((snap, stderr, Some(slot)));
+                    }
+                    c.remove(key);
+                }
+                Ok(snap) => return Ok((snap, stderr, None)),
                 Err(_) => c.remove(key),
             }
         }
     }
     let (stdout, stderr) = run(cmd)?;
     let snap = GasSnapshot::read_cgs1(Cursor::new(&stdout[..]), name)?;
+    let mut slot = None;
     if let Some((c, key)) = &cached {
         // An entry over the budget would evict everything else and still stay (LRU keeps the
         // newest), so it is not stored. A source or script that changed while the bridge ran may
@@ -1506,12 +1625,24 @@ pub fn bridge_snapshot_via_cache(
         if entry_len <= c.max_bytes()
             && bridge_cache_key(&argv, shard_set, bridge_script).as_ref() == Some(key)
         {
+            let coords_stored = match (&star_coords, bridge_deferred_star_hsml(&stderr)) {
+                (Some(npy), true) => fs::read(npy)
+                    .is_ok_and(|bytes| c.put(&star_coords_cache_key(key), &bytes).is_ok()),
+                _ => true,
+            };
             let lens = [stdout.len() as u64, stderr.len() as u64];
             let trailer = [lens[0].to_le_bytes(), lens[1].to_le_bytes()].concat();
-            let _ = c.put_parts(key, &[&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC]);
+            let parts: [&[u8]; 4] = [&stdout, stderr.as_bytes(), &trailer, SNAP_CACHE_MAGIC];
+            if coords_stored
+                && c.put_parts(key, &parts).is_ok()
+                && star_coords.is_some()
+                && bridge_deferred_star_hsml(&stderr)
+            {
+                slot = Some(star_hsml_cache_key(key));
+            }
         }
     }
-    Ok((snap, stderr))
+    Ok((snap, stderr, slot))
 }
 
 /// Bounded-RAM out-of-core HDF5 subvolume loader (single-file & multi-file `snapdir_*`).
@@ -1535,6 +1666,73 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    load_hdf5_subvolume_impl(path, filter, cache, None).map(|(snap, stats, _)| (snap, stats))
+}
+
+/// Placeholder stellar smoothing length [kpc] the bridge writes while the 16-NN values are deferred.
+pub const DEFERRED_STAR_HSML_PLACEHOLDER_KPC: f32 = 0.35;
+
+/// [`load_hdf5_subvolume`], but stars without an explicit smoothing length keep
+/// [`DEFERRED_STAR_HSML_PLACEHOLDER_KPC`] and their f64 halo-relative coordinates are saved to
+/// `star_coords_npy`. Returns `true` when the bridge deferred them; fill them with
+/// [`compute_deferred_star_hsml`] before anything reads `stars.hsml_kpc`. The last element is
+/// the cache slot for [`store_deferred_star_hsml`] (`None` when not cached or not deferred).
+/// Stars come back filled, not deferred, when an earlier fill of the same snapshot is cached.
+pub fn load_hdf5_subvolume_deferring_star_hsml(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
+    star_coords_npy: &Path,
+) -> Result<(GasSnapshot, StreamingLoadStats, bool, Option<DerivedCacheKey>), SnapshotError> {
+    let _ = fs::remove_file(star_coords_npy);
+    let (snap, stats, slot) =
+        load_hdf5_subvolume_impl(path, filter, cache, Some(star_coords_npy))?;
+    // The bridge writes the coordinates file only when it deferred the stellar kNN.
+    let deferred = star_coords_npy.is_file();
+    Ok((snap, stats, deferred, slot.filter(|_| deferred)))
+}
+
+/// Runs the bridge's stellar 16-NN smoothing-length code (`--star-hsml-from`) on the coordinates
+/// saved by [`load_hdf5_subvolume_deferring_star_hsml`]. The values are sanitised exactly as
+/// `GasSnapshot::read_cgs1` sanitises the star block, so they equal an eager load bit for bit.
+pub fn compute_deferred_star_hsml(
+    star_coords_npy: &Path,
+    num_stars: usize,
+) -> Result<Vec<f32>, SnapshotError> {
+    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(
+            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
+        )
+    })?;
+    let python = resolve_python_executable();
+    let output = Command::new(&python)
+        .arg(&bridge_script)
+        .arg("--star-hsml-from")
+        .arg(star_coords_npy)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
+        })?;
+    if !output.status.success() {
+        return Err(SnapshotError::Hdf5Bridge(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    decode_star_hsml(&output.stdout, num_stars).ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(format!(
+            "deferred star hsml returned {} bytes for {num_stars} stars",
+            output.stdout.len()
+        ))
+    })
+}
+
+fn load_hdf5_subvolume_impl(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
+    defer_star_hsml: Option<&Path>,
+) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
@@ -1569,8 +1767,9 @@ pub fn load_hdf5_subvolume_cached(
                 cropped_by_radius: true,
                 strided_by_budget: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                unit_warnings: Vec::new(),
             };
-            return Ok((snap, stats));
+            return Ok((snap, stats, None));
         }
     }
 
@@ -1588,11 +1787,12 @@ pub fn load_hdf5_subvolume_cached(
         &clean,
         cull_plan.as_ref(),
         shards_total,
+        defer_star_hsml,
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut snap, stderr_text) =
-        bridge_snapshot_via_cache(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
+    let (mut snap, stderr_text, star_hsml_slot) =
+        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
             let output = cmd.output().map_err(|e| {
                 SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
             })?;
@@ -1620,6 +1820,7 @@ pub fn load_hdf5_subvolume_cached(
             cropped_by_radius: clean.radius_kpc.is_some(),
             strided_by_budget: clean.max_cells.is_some_and(|m| snap.len() <= m),
             elapsed_ms,
+            unit_warnings: Vec::new(),
         }
     });
     stats.shards_total = shards_total;
@@ -1627,7 +1828,7 @@ pub fn load_hdf5_subvolume_cached(
     stats.cells_loaded = snap.len();
     stats.elapsed_ms = elapsed_ms;
 
-    Ok((snap, stats))
+    Ok((snap, stats, star_hsml_slot))
 }
 
 /// Applies the eEOS cold-phase clamp to particle (SPH/moving-mesh) snapshots only.
@@ -1667,6 +1868,7 @@ pub fn load_multifile_subvolume(
                         cropped_by_radius: true,
                         strided_by_budget: false,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        unit_warnings: Vec::new(),
                     };
                     return Ok((snap, stats));
                 }
@@ -1678,8 +1880,9 @@ pub fn load_multifile_subvolume(
         }
         FileFormat::Npz => {
             let clean = filter.sanitized();
-            let raw = GasSnapshot::load_npz_file(&shard_set.shards[0])?;
+            let (raw, defaulted) = GasSnapshot::load_npz_file_reporting(&shard_set.shards[0])?;
             let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
+            stats.unit_warnings = defaulted;
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
         }
@@ -1696,6 +1899,7 @@ fn subvolume_bridge_command(
     clean: &SubvolumeFilter,
     cull_plan: Option<&BrickCullPlan>,
     shards_total: usize,
+    defer_star_hsml: Option<&Path>,
 ) -> Command {
     let mut cmd = Command::new(python);
     cmd.arg(bridge_script).arg("--emit-stats");
@@ -1729,6 +1933,9 @@ fn subvolume_bridge_command(
             cmd.arg("--brick-ranges").arg(ranges);
         }
     }
+    if let Some(npy) = defer_star_hsml {
+        cmd.arg("--defer-star-hsml").arg(npy);
+    }
     cmd.arg("--").arg(path);
     cmd
 }
@@ -1741,7 +1948,7 @@ mod tests {
     fn test_bridge_header_cosmology_from_stream_stats() {
         let line = |comoving: bool, om: &str| {
             format!(
-                "note\nCGS_STREAM_STATS:{{\"shards_total\": 1, \"comoving\": {comoving}, \"hubble\": 0.6774, \"omega_m\": {om}, \"omega_lambda\": 0.6911, \"unit_warnings\": [\"a, b\"]}}\n"
+                "note\nCGS_STREAM_STATS:{{\"shards_total\": 1, \"comoving\": {comoving}, \"hubble\": 0.6774, \"omega_m\": {om}, \"omega_lambda\": 0.6911, \"unit_warnings\": [\"a, b\"], \"unit_notes\": [\"UnitLength_in_cm not found, assuming kpc/h\", \"ComovingIntegrationOn not found; assuming comoving units\"]}}\n"
             )
         };
         let c = bridge_header_cosmology(&line(true, "0.3089")).unwrap();
@@ -1749,8 +1956,41 @@ mod tests {
         assert_eq!(bridge_header_cosmology(&line(false, "0.3089")), None);
         assert_eq!(bridge_header_cosmology(&line(true, "null")), None);
         assert_eq!(bridge_header_cosmology("no stats"), None);
-        // The legacy stats parser ignores the new keys.
-        assert_eq!(parse_bridge_streaming_stats(&line(true, "0.3089")).unwrap().shards_total, 1);
+        let stats = parse_bridge_streaming_stats(&line(true, "0.3089")).unwrap();
+        assert_eq!(stats.shards_total, 1);
+        // unit_warnings survive (commas and colons inside the strings included); notes are not warnings.
+        assert_eq!(stats.unit_warnings, vec!["a, b".to_string()]);
+    }
+
+    #[test]
+    fn test_unit_warnings_reach_stats_through_both_parsers() {
+        let w = "ComovingIntegrationOn not found; assuming comoving: see header, Cosmology";
+        let line = format!(
+            "CGS_STREAM_STATS:{{\"shards_total\": 2, \"shards_read\": 2, \"shards_skipped\": 0, \
+             \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
+             \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
+             \"unit_warnings\": [\"{w}\", \"Gas Density not found\"], \"unit_notes\": []}}"
+        );
+        let want = vec![w.to_string(), "Gas Density not found".to_string()];
+        let stderr = format!("progress\n{line}\n");
+        let core = parse_bridge_streaming_stats(&stderr).unwrap();
+        assert_eq!(core.unit_warnings, want);
+        assert_eq!(core.cells_loaded, 10);
+        // The server parses the same line with serde (routes_simulation.rs).
+        let serde: StreamingLoadStats =
+            serde_json::from_str(line.strip_prefix("CGS_STREAM_STATS:").unwrap()).unwrap();
+        assert_eq!(serde.unit_warnings, want);
+        // And the field reaches the JSON load response; empty lists stay out of it.
+        let j = serde_json::to_value(&serde).unwrap();
+        assert_eq!(j["unit_warnings"][1], "Gas Density not found");
+        let none = serde_json::to_value(StreamingLoadStats::default()).unwrap();
+        assert!(none.get("unit_warnings").is_none());
+        let old: StreamingLoadStats = serde_json::from_str(
+            "{\"shards_total\":1,\"shards_read\":1,\"shards_skipped\":0,\"raw_cells_scanned\":1,\
+             \"cells_loaded\":1,\"cropped_by_radius\":false,\"strided_by_budget\":false,\"elapsed_ms\":0}",
+        )
+        .unwrap();
+        assert!(old.unit_warnings.is_empty());
     }
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1769,6 +2009,7 @@ mod tests {
             &filter,
             None,
             1,
+            Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
             .get_args()
@@ -1777,6 +2018,7 @@ mod tests {
         assert_eq!(args[0], "bridge.py");
         assert_eq!(&args[args.len() - 2..], ["--", "--inspect"]);
         assert_eq!(args.iter().filter(|a| *a == "--inspect").count(), 1);
+        assert_eq!(&args[args.len() - 4..args.len() - 2], ["--defer-star-hsml", "stars.npy"]);
     }
 
     #[test]
@@ -1784,7 +2026,7 @@ mod tests {
         for (format, expect_clamp) in [
             (SimFormat::ArepoTng, true),
             (SimFormat::Gadget4, true),
-            (SimFormat::GizmoFire, true),
+            (SimFormat::GizmoFire, false),
             (SimFormat::Simba, true),
             (SimFormat::Eagle, true),
             (SimFormat::Ramses, false),

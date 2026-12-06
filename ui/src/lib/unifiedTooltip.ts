@@ -1,5 +1,6 @@
 import { settingsStore, type StudioSettings } from '../state/settings';
 import { formatMathHtml } from '../utils/mathFormat';
+import { formatShortcutLabel } from './shortcutKeys';
 
 export const TOOLTIP_ANCHOR_SELECTOR =
   '[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]';
@@ -809,7 +810,7 @@ export class UnifiedTooltipController {
     this.titleEl.innerHTML = showTitle ? formatMathHtml(payload.title) : '';
     this.titleEl.hidden = !showTitle;
 
-    this.shortcutEl.textContent = payload.shortcut;
+    this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
     this.shortcutEl.hidden = !showShortcut;
 
     this.headEl.hidden = !showTitle && !showShortcut;

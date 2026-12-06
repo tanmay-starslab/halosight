@@ -544,6 +544,14 @@ function formatAstrophysicsEscaped(escaped: string): string {
   return out;
 }
 
+/**
+ * Spectroscopic ion spelling for display: "HI 1216" -> "H I 1216", "MgII 2796" -> "Mg II 2796".
+ * Idempotent; stored labels keep the compact form because other code parses them.
+ */
+export function spaceIonLabel(label: string): string {
+  return label.replace(/^([A-Z][a-z]?)([IVX]+)(?=[\s_]|$)/, '$1 $2');
+}
+
 function formatIonSpacing(raw: string): string {
   const s = raw.trim();
   const ION_MAP: Record<string, string> = {
@@ -605,9 +613,11 @@ export function formatInlineLatexHtml(text: string): string {
       continue;
     }
 
-    // Handle **bold** while formatting math inside and outside bold
-    const boldRe = /(\*\*[^*]+\*\*)/g;
-    const bParts = seg.split(boldRe);
+    // \( x \) and \[ x \] (common in Claude replies) become $$x$$, which has no currency or spacing rules.
+    const mathSeg = seg.replace(/\\\[\s*([\s\S]+?)\s*\\\]|\\\(\s*([\s\S]+?)\s*\\\)/g, (_m, d?: string, i?: string) => `$$${d ?? i}$$`);
+    // Handle **bold** (a single * inside is allowed, e.g. M*) while formatting math inside and outside bold
+    const boldRe = /(\*\*(?:[^*]|\*(?!\*))+?\*\*)/g;
+    const bParts = mathSeg.split(boldRe);
     for (const bp of bParts) {
       if (!bp) continue;
       if (bp.startsWith('**') && bp.endsWith('**') && bp.length >= 4) {

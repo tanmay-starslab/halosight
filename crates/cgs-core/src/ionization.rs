@@ -1372,37 +1372,70 @@ pub fn all_16_ion_densities_with_elements(
     if nh_pos == 0.0 {
         return out;
     }
-    let x_h = if x_h_mass_frac.is_finite() && x_h_mass_frac > 0.1 && x_h_mass_frac <= 1.0 {
-        x_h_mass_frac
-    } else {
-        0.76
-    };
-    const M_H_AMU: f64 = 1.00794;
     let z_pos = metallicity_zsun.max(0.0);
     for (idx, spec) in ION_SPECS.iter().enumerate() {
-        if !spec.scales_with_z {
+        let Some(n_x_over_n_h) = tracked_number_ratio(spec.id, x_h_mass_frac, el) else {
             continue;
-        }
-        if let Some(x_elem) = el.mass_fraction_for_ion(spec.id) {
-            if x_elem.is_finite() && x_elem > 0.0 {
-                let n_x_over_n_h = (x_elem / x_h) * (M_H_AMU / spec.mass_amu);
-                if z_pos > 0.0 && spec.solar_abundance > 0.0 {
-                    out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
-                } else {
-                    let f_ion = ion_fraction_cloudy_with_model(
-                        spec.id,
-                        nh_pos,
-                        temp_k,
-                        metallicity_zsun,
-                        redshift,
-                        model,
-                    );
-                    out[idx] = nh_pos * n_x_over_n_h * f_ion;
-                }
-            }
+        };
+        if z_pos > 0.0 && spec.solar_abundance > 0.0 {
+            out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
+        } else {
+            let f_ion = ion_fraction_cloudy_with_model(
+                spec.id,
+                nh_pos,
+                temp_k,
+                metallicity_zsun,
+                redshift,
+                model,
+            );
+            out[idx] = nh_pos * n_x_over_n_h * f_ion;
         }
     }
     out
+}
+
+/// Hydrogen mass fraction used when a snapshot does not store it per cell (CGS1 keeps `n_H` but
+/// not `X_H`); same value as `XH_DEFAULT` in `scripts/hdf5_mmap_bridge.py` and SALSA's temet
+/// `n_H = 0.76 rho / m_p` (`docs/VALIDATION_SALSA_SPECTRA.md`).
+pub const X_H_DEFAULT: f64 = 0.76;
+
+/// Cell number ratio `n_X / n_H = (X_elem / X_H) (m_H / m_X)` of the parent element of metal
+/// `ion`, from tracked element mass fractions. `None` for H I, untracked or non-positive fractions.
+#[inline]
+pub fn tracked_number_ratio(ion: IonId, x_h_mass_frac: f64, el: ElementMassFractions) -> Option<f64> {
+    let spec = ion.spec();
+    if !spec.scales_with_z {
+        return None;
+    }
+    let x_elem = el.mass_fraction_for_ion(ion)?;
+    if !(x_elem.is_finite() && x_elem > 0.0) {
+        return None;
+    }
+    let x_h = if x_h_mass_frac.is_finite() && x_h_mass_frac > 0.1 && x_h_mass_frac <= 1.0 {
+        x_h_mass_frac
+    } else {
+        X_H_DEFAULT
+    };
+    const M_H_AMU: f64 = 1.00794;
+    Some((x_elem / x_h) * (M_H_AMU / spec.mass_amu))
+}
+
+/// Factor turning a solar-scaled density of `ion` (`n_H (n_X/n_H)_sun (Z/Z_sun) f_ion`) into the
+/// tracked one (`n_H (n_X/n_H)_cell f_ion`); 1.0 when the ion is untracked.
+/// shortcut: returns 1.0 for `Z <= 0`, where the solar-scaled density is 0 and cannot be rescaled;
+/// use [`all_16_ion_densities_with_elements`] if metal-free cells with tracked metals matter.
+#[inline]
+pub fn tracked_abundance_scale(
+    ion: IonId,
+    metallicity_zsun: f64,
+    x_h_mass_frac: f64,
+    el: ElementMassFractions,
+) -> f64 {
+    let solar = ion.spec().solar_abundance;
+    match tracked_number_ratio(ion, x_h_mass_frac, el) {
+        Some(r) if metallicity_zsun > 0.0 && solar > 0.0 => r / (solar * metallicity_zsun),
+        _ => 1.0,
+    }
 }
 
 /// Compute all 16 ion number densities [cm^-3] under the specified [`IonizationModel`].
@@ -2456,9 +2489,8 @@ impl ExternalCloudyGridTable {
         }
 
         // Format 2: Raw quantized u8 LUT with canonical [16, 5, 56, 6, 61] layout (1,639,680 bytes).
-        // Headerless raw bytes carry no embedded provenance metadata: match the canonical shipped
-        // c17.03/FG11 payload explicitly, and label any other headerless raw LUT as unknown rather
-        // than asserting c23.01/FG20.
+        // Headerless raw bytes carry no embedded provenance metadata: match the two shipped
+        // payloads (c17.03/FG11, c23.01/FG20) byte for byte and label any other raw LUT unknown.
         let raw_len = NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN;
         if bytes.len() == raw_len {
             let redshifts = REDSHIFT_GRID.to_vec();
@@ -2478,6 +2510,14 @@ impl ExternalCloudyGridTable {
                     source_path,
                     cloudy_version: "c17.03".to_string(),
                     uvb_model: "FG11".to_string(),
+                    is_external: true,
+                }
+            } else if bytes == CLOUDY_C23_ION_LUT {
+                CloudyGridProvenance {
+                    table_source: TABLE_SOURCE_EXTERNAL_C23_FG20.to_string(),
+                    source_path,
+                    cloudy_version: "c23.01".to_string(),
+                    uvb_model: "FG20".to_string(),
                     is_external: true,
                 }
             } else {
@@ -3933,8 +3973,11 @@ mod tests {
         // `scripts/cloudy_c23_fg20_grid.py deck --z Z --lognh N --logz M --logt T` at exact grid
         // nodes, independent of the shard/gather/pack pipeline that built the embedded LUT.
         // Tolerance: half a u8 quantization step, 12/255/2 = 0.0235 dex.
+        // The last three cases (self-shielded z = 0 gas, z = 3, z = 0.5) were run with the deck
+        // that adds `set trim -20`; every pinned ion is above 1e-6, where trimming changes nothing
+        // (the first four cases reproduce to 3 decimals with and without it).
         type Case = (f64, f64, f64, f64, &'static [(IonId, f64)]);
-        const CASES: [Case; 4] = [
+        const CASES: [Case; 7] = [
             (
                 1.0,
                 -2.0,
@@ -3988,6 +4031,51 @@ mod tests {
                     (IonId::FeXVII, -0.724),
                 ],
             ),
+            (
+                0.0,
+                -1.0,
+                0.2,
+                4.0,
+                &[
+                    (IonId::HI, -0.012),
+                    (IonId::MgII, -0.057),
+                    (IonId::CII, -0.003),
+                    (IonId::SiIII, -3.332),
+                    (IonId::CIII, -2.819),
+                    (IonId::SiIV, -4.812),
+                ],
+            ),
+            (
+                3.0,
+                -4.0,
+                -1.4,
+                4.6,
+                &[
+                    (IonId::HI, -4.748),
+                    (IonId::SiIV, -2.046),
+                    (IonId::CIV, -0.705),
+                    (IonId::NV, -0.947),
+                    (IonId::OVI, -1.395),
+                    (IonId::NeVIII, -2.832),
+                    (IonId::OVII, -1.514),
+                    (IonId::OVIII, -2.999),
+                ],
+            ),
+            (
+                0.5,
+                -3.0,
+                -0.6,
+                5.2,
+                &[
+                    (IonId::HI, -5.243),
+                    (IonId::SiIV, -2.047),
+                    (IonId::CIV, -1.145),
+                    (IonId::NV, -0.786),
+                    (IonId::OVI, -2.467),
+                    (IonId::OVII, -2.564),
+                    (IonId::OVIII, -4.789),
+                ],
+            ),
         ];
         for (z, lnh, lz, lt, expected) in CASES {
             for &(ion, want) in expected {
@@ -4006,6 +4094,23 @@ mod tests {
             }
         }
 
+        // Off-node: a direct run at log T = 5.55, half-way between the 5.5 and 5.6 nodes of
+        // (z = 0, log nH = -4, [Z] = -0.6). Tolerance 0.07 dex = half a u8 step (0.0235) plus the
+        // largest linear-in-log interpolation error measured from direct runs at the two nodes and
+        // the mid-point (0.043 dex, Ne VIII; 0.037 for O VII).
+        for (ion, want) in [
+            (IonId::HI, -5.933),
+            (IonId::CIV, -2.708),
+            (IonId::NV, -1.711),
+            (IonId::OVI, -0.785),
+            (IonId::NeVIII, -2.426),
+            (IonId::OVII, -0.141),
+            (IonId::OVIII, -1.665),
+        ] {
+            let got = log10_ion_fraction_with_model(ion, -4.0, -0.6, 5.55, 0.0, IonizationModel::Cloudy23Fg20);
+            assert!((got - want).abs() <= 0.07, "{ion:?} off-node log T=5.55: LUT {got:.4} vs CLOUDY c23.01 {want:.3}");
+        }
+
         // Hot dense gas is in collisional ionization equilibrium, where the UVB does not matter:
         // the c23.01 and c17.03 tables built with the same deck must agree there.
         for (ion, lt) in [(IonId::OVI, 5.5), (IonId::OVII, 6.3), (IonId::OVIII, 6.5)] {
@@ -4013,6 +4118,39 @@ mod tests {
                 - log10_ion_fraction_with_model(ion, 1.0, 0.2, lt, 0.0, IonizationModel::Cloudy17Fg11);
             assert!(d.abs() < 0.1, "{ion:?} CIE at log T={lt}: c23 - c17 = {d:.3} dex");
         }
+    }
+
+    #[test]
+    fn test_cloudy23_fg20_shipped_table_keeps_cloudy_default_trim_floor() {
+        // The shipped c23 table was built without `set trim -20`, so CLOUDY dropped O VI at
+        // (z = 0, log nH = -3, [Z] = 0.2, log T = 4.0) and the LUT holds q = 0 there, while a
+        // direct run with the trimmed deck gives log f = -7.095. If this fails, the table was
+        // regenerated: move the point into the golden CASES above with -7.095.
+        let got = log10_ion_fraction_with_model(IonId::OVI, -3.0, 0.2, 4.0, 0.0, IonizationModel::Cloudy23Fg20);
+        assert!(got.is_infinite() || got <= LOGF_MIN, "O VI trim floor changed: {got}");
+    }
+
+    #[test]
+    fn test_cloudy23_fg20_meta_json_matches_decoder_constants() {
+        let meta: serde_json::Value =
+            serde_json::from_str(include_str!("../data/cloudy_ions_c23_fg20_meta.json")).unwrap();
+        let f = |k: &str| meta[k].as_f64().unwrap_or_else(|| panic!("meta {k}"));
+        let n = |k: &str| meta[k].as_u64().unwrap_or_else(|| panic!("meta {k}")) as usize;
+        let shape: Vec<usize> = meta["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        assert_eq!(shape, [NUM_IONS, Z_RED_LEN, NH_LEN, Z_LEN, T_LEN]);
+        assert_eq!(shape.iter().product::<usize>(), CLOUDY_C23_ION_LUT.len());
+        let zs: Vec<f64> = meta["redshifts"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(zs, REDSHIFT_GRID);
+        assert_eq!((f("nH_min"), f("nH_max"), n("nH_len")), (NH_MIN, NH_MAX, NH_LEN));
+        assert_eq!((f("Z_min"), f("Z_max"), n("Z_len")), (Z_MIN, Z_MAX, Z_LEN));
+        assert_eq!((f("T_min"), f("T_max"), n("T_len")), (T_MIN, T_MAX, T_LEN));
+        assert_eq!((f("logf_min"), f("logf_max")), (LOGF_MIN, LOGF_MAX));
+        let ions: Vec<&str> = meta["ions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let rust: Vec<String> = ALL_IONS.iter().map(|i| format!("{i:?}")).collect();
+        assert_eq!(ions, rust);
+        assert!(ALL_IONS.iter().enumerate().all(|(k, i)| i.index() == k));
+        assert_eq!(meta["provenance"]["cloudy_version"], "c23.01");
+        assert!(meta["provenance"]["cloudy_trim"].as_str().unwrap().contains("trim"));
     }
 
     #[test]
@@ -4760,6 +4898,22 @@ mod tests {
         assert_eq!(loaded_custom_raw.table_source(), TABLE_SOURCE_EXTERNAL_RAW_U8);
         assert_eq!(loaded_custom_raw.provenance().cloudy_version, "unknown");
         assert_eq!(loaded_custom_raw.provenance().uvb_model, "unknown");
+
+        // An external copy of the shipped c23.01 / FG20 LUT keeps its provenance.
+        let c23_raw_path = std::env::temp_dir().join(format!(
+            "cgs_wave87a_c23_raw_u8_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&c23_raw_path, CLOUDY_C23_ION_LUT).expect("write c23 raw u8 LUT");
+        let loaded_c23_raw =
+            load_external_cloudy_grid_table(&c23_raw_path).expect("load c23 raw u8 LUT");
+        let _ = std::fs::remove_file(&c23_raw_path);
+        assert_eq!(loaded_c23_raw.table_source(), TABLE_SOURCE_EXTERNAL_C23_FG20);
+        assert_eq!(loaded_c23_raw.provenance().cloudy_version, "c23.01");
+        assert_eq!(loaded_c23_raw.provenance().uvb_model, "FG20");
+        let f23 = log10_ion_fraction_with_model(IonId::OVI, -3.0, 0.0, 5.5, 0.5, IonizationModel::Cloudy23Fg20);
+        let f23_raw = loaded_c23_raw.eval_log10_fraction(IonId::OVI, -3.0, 0.0, 5.5, 0.5);
+        assert!((f23_raw - f23).abs() < 1e-9, "c23 raw copy: {f23_raw} vs {f23}");
 
         // Verify HDF5 canonical root element dataset layout (Hydrogen/Oxygen/Carbon/... with leading state index)
         // AND rejection of incomplete HDF5 files when python3 + h5py is available.

@@ -1,7 +1,7 @@
 import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
-import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
@@ -43,6 +43,7 @@ import {
 } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { gateControl } from '../lib/controlGate';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
 
@@ -478,6 +479,7 @@ export class Observatory2DInspector {
   private drawerRafId: number | null = null;
   private pvRafId: number | null = null;
   private destroyed = false;
+  private ruleReasons: Record<string, string | null> = {};
 
   private stretchSelectEl!: HTMLSelectElement;
   private contrastInputEl!: HTMLInputElement;
@@ -728,6 +730,7 @@ export class Observatory2DInspector {
 
   toggleBlink(): boolean {
     if (!this.blinkCtrl) return false;
+    if (this.ruleReasons.blink && !this.blinkCtrl.isActive()) return false;
     const next = !this.blinkCtrl.isActive();
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
     this.setBlink(next);
@@ -793,8 +796,31 @@ export class Observatory2DInspector {
     if (!silent) this.opts.onRedraw();
   }
 
+  /**
+   * Gate tools from the 2D Maps rule table (lib/mapSpectraRules.ts): region tools, PV slit, contours, Blink and
+   * FITS export need a real map. An active tool that no longer applies falls back to the cursor.
+   */
+  applyControlRules(rules: Record<string, string | null>): void {
+    this.ruleReasons = rules;
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-obs2d-tool]').forEach((btn) => {
+      const tool = btn.dataset.obs2dTool;
+      if (tool !== 'cursor') gateControl(btn, tool === 'slit' ? rules.pvSlit : rules.regionTools);
+    });
+    gateControl(this.contoursBtnEl, rules.regionTools);
+    gateControl(this.freezeBtnEl, rules.regionTools);
+    gateControl(this.blinkBtnEl, rules.blink);
+    gateControl(this.toolbarEl.querySelector<HTMLElement>('[data-obs2d-export-fits]'), rules.export);
+    if (this.toolReason(this.tool)) this.setTool('cursor');
+    if (rules.blink && this.blinkCtrl?.isActive()) this.setBlink(false);
+  }
+
+  private toolReason(tool: InspectorToolMode): string | null {
+    if (tool === 'cursor') return null;
+    return (tool === 'slit' ? this.ruleReasons.pvSlit : this.ruleReasons.regionTools) ?? null;
+  }
+
   setTool(next: InspectorToolMode): void {
-    if (this.tool === next) return;
+    if (this.tool === next || this.toolReason(next)) return;
     this.tool = next;
     this.draftRegion = null;
     this.polyDraftVerts = [];
@@ -891,7 +917,8 @@ export class Observatory2DInspector {
       this.frozenYProfile = null;
       uisfx.play('toggle-off');
     } else {
-      const map = this.opts.getActiveMap();
+      // The F shortcut must refuse what the disabled Freeze button refuses (no real map).
+      const map = this.ruleReasons.regionTools ? null : this.opts.getActiveMap();
       if (map) {
         const target = this.hoverPix ?? {
           ix: Math.floor(map.width * 0.5),
@@ -2575,6 +2602,8 @@ export class Observatory2DInspector {
         elapsed_ms: number;
       };
       if (this.destroyed || seq !== this.pvReqSeq) return;
+      // A snapshot-mode cut must come from the object's own snapshot, never the server's built-in demo.
+      if (isSnapshot && json.cube_name.startsWith('demo-')) throw new Error('PV needs a loaded snapshot or IFU cube');
       this.lastPv = json.pv;
       this.lastPvCubeName = json.cube_name;
       this.lastPvUnit = json.flux_unit;
@@ -2793,15 +2822,15 @@ export class Observatory2DInspector {
 
   async exportActiveMapFits(btn?: HTMLButtonElement | null): Promise<void> {
     const map = this.opts.getActiveMap();
-    if (!map || map.width <= 0 || map.height <= 0) {
+    if (!map || map.width <= 0 || map.height <= 0 || this.ruleReasons.export) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting FITS');
       return;
     }
 
-    const prevLabel = btn?.textContent || 'Export FITS (WCS)';
+    // Busy state through disabled + aria-busy, so the button keeps its icon and label.
     if (btn) {
       btn.disabled = true;
-      btn.textContent = 'Exporting FITS...';
+      btn.setAttribute('aria-busy', 'true');
     }
 
     if (this.destroyed) return;
@@ -2815,8 +2844,6 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
-      const exportCelestial =
-        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2826,17 +2853,23 @@ export class Observatory2DInspector {
           object_label: map.label || `CGS-${this.opts.scopeId}`,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
-          ra_deg: exportCelestial ? map.raDeg : undefined,
-          dec_deg: exportCelestial ? map.decDeg : undefined,
+          ...directFitsSkyFields(map),
           nx: map.width,
           ny: map.height,
-          half_extent_kpc: map.halfExtentKpc,
-          redshift: map.redshift,
+          half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
+          redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
+          distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
           values: payloadVals,
         }),
       });
       if (this.destroyed || exportCtrl.signal.aborted) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const detail = await res
+          .json()
+          .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error : ''))
+          .catch(() => '');
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
 
       const blob = await res.blob();
       if (this.destroyed || exportCtrl.signal.aborted) return;
@@ -2866,8 +2899,8 @@ export class Observatory2DInspector {
         this.exportFitsAbort = null;
       }
       if (btn && !this.destroyed) {
-        btn.disabled = false;
-        btn.textContent = prevLabel;
+        btn.disabled = Boolean(this.ruleReasons.export);
+        btn.removeAttribute('aria-busy');
       }
     }
   }

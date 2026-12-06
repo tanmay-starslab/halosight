@@ -25,9 +25,11 @@ import {
   workspaceRouter,
   type WorkspaceId,
 } from '../state/workspaceRouter';
+import type { CosmicObject } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 interface PaletteItem {
   group: string;
@@ -54,12 +56,12 @@ const cameraVisible = (): boolean =>
  * Context rules for Actions items, keyed by title (one table instead of per-call flags).
  * Objects and Cosmic Scales are Explorer-safe by group; everything else switches to Research first.
  */
-const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
-  'Switch to Guided / Beginner Mode': {
+export const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
+  'Switch to Guided Mode': {
     explorerSafe: true,
     visible: () => store.get().experienceMode !== 'guided',
   },
-  'Switch to Advanced Research Mode': {
+  'Switch to Advanced Mode': {
     explorerSafe: true,
     visible: () => store.get().experienceMode !== 'advanced',
   },
@@ -81,33 +83,85 @@ const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () =
   'Camera: Reset': { explorerSafe: true, visible: cameraVisible },
 };
 
+const isWordChar = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+
 /**
- * Fast fuzzy scorer supporting exact, prefix, word-boundary, substring, and
- * ordered subsequence matching across all 901 objects + scales + fields + lines.
- * Returns -1 when a token does not match.
+ * How a match must end: anywhere, at a word end, or after more roman-numeral letters
+ * (so a half-typed "o v" or "ne vi" still reaches "o vi" / "ne viii").
+ */
+type WordEnd = 'any' | 'word' | 'numeral';
+const NUMERAL_TAIL = /^[ivx]+(?![\p{L}\p{N}])/u;
+
+/** First index where `token` starts a word and ends as `end` requires, else -1. */
+function wordIndex(text: string, token: string, end: WordEnd): number {
+  for (let i = text.indexOf(token); i >= 0; i = text.indexOf(token, i + 1)) {
+    if (isWordChar(text[i - 1])) continue;
+    const j = i + token.length;
+    if (end === 'any' || (end === 'word' ? !isWordChar(text[j]) : NUMERAL_TAIL.test(text.slice(j, j + 6)))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Lower-cases and folds Greek letters so ASCII queries reach them ("lya" finds "Lyα"). */
+const foldForSearch = (s: string): string => s.toLowerCase().replace(/α/g, 'a').replace(/β/g, 'b');
+
+const ROMAN_NUMERAL = /^x{0,3}(ix|iv|v?i{0,3})$/;
+
+/** One search term: any of `alts` may match; `whole` terms must match whole words only. */
+export interface PaletteQueryTerm {
+  alts: string[];
+  whole: boolean;
+}
+
+/**
+ * Splits a query into terms. Element plus roman numeral ("o vi", "Mg II") becomes one
+ * whole-word term matching either the spaced or the compact ion name ("o vi" or "ovi").
+ */
+export function paletteQueryTerms(query: string): PaletteQueryTerm[] {
+  const toks = foldForSearch(query).split(/\s+/).filter(Boolean);
+  const terms: PaletteQueryTerm[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const a = toks[i];
+    const b = toks[i + 1];
+    if (b && /^[a-z]{1,2}$/.test(a) && ROMAN_NUMERAL.test(b)) {
+      terms.push({ alts: [`${a} ${b}`, a + b], whole: true });
+      i += 1;
+    } else {
+      terms.push({ alts: [a], whole: false });
+    }
+  }
+  return terms;
+}
+
+/**
+ * Scores one token: title prefix (102-126) > title word (88-106) > title substring (80) >
+ * subtitle prefix (70) > other word match (64) > substring (50) > ordered subsequence (<= 48).
+ * Title tiers sit more than the largest priority bonus (34 x 0.25) above subtitle tiers.
+ * Returns -1 for no match.
  */
 function fuzzyTokenScore(
   token: string,
   titleLower: string,
   subtitleLower: string,
   haystack: string,
+  end: WordEnd,
 ): number {
-  const titleIdx = titleLower.indexOf(token);
-  const subIdx = subtitleLower.indexOf(token);
-  if (titleIdx === 0) return 118 - Math.min(18, titleLower.length - token.length);
-  if (subIdx === 0) return 116;
-  if (titleIdx > 0) {
-    const prev = titleLower.charCodeAt(titleIdx - 1);
-    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 35;
-    return wordBoundary ? 96 : 82;
-  }
-
-  const hayIdx = haystack.indexOf(token);
-  if (hayIdx >= 0) {
-    const prev = hayIdx > 0 ? haystack.charCodeAt(hayIdx - 1) : 32;
-    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 46;
-    return wordBoundary ? 72 : 54;
-  }
+  const titleWord = wordIndex(titleLower, token, end);
+  const subLead = wordIndex(subtitleLower, token, end) === 0;
+  // A title match whose subtitle also leads with the term is about that term ("Neutral Hydrogen (HI)", "HI ...").
+  const lead = subLead ? 6 : 0;
+  if (titleWord === 0) return 120 - Math.min(18, titleLower.length - token.length) + lead;
+  // Within a title tier, a match covering more of a shorter title ranks higher.
+  if (titleWord > 0) return 100 - Math.min(12, (titleLower.length - token.length) * 0.25) + lead;
+  // One letter, or a whole-word term, never matches inside a word: "o" would hit nearly every item.
+  const partial = end === 'any' && token.length > 1;
+  if (partial && titleLower.includes(token)) return 80;
+  if (subLead) return 70;
+  if (wordIndex(haystack, token, end) >= 0) return 64;
+  if (!partial) return -1;
+  if (haystack.includes(token)) return 50;
 
   // Ordered fuzzy subsequence match on title first, then full haystack
   const subseq = (target: string, bonus: number): number => {
@@ -135,8 +189,18 @@ function fuzzyTokenScore(
   };
 
   const titleSub = subseq(titleLower, 40);
-  if (titleSub >= 0) return titleSub;
-  return subseq(haystack, 22);
+  if (titleSub >= 0) return Math.min(titleSub, 48);
+  return Math.min(subseq(haystack, 22), 40);
+}
+
+/** Benchmark label built from the object that loads, so the ID shown is the ID selected. */
+export function benchmarkSubtitle(obj: CosmicObject): string {
+  const name = obj.name.startsWith(obj.suite) ? obj.name : `${obj.suite} ${obj.name}`;
+  return `${name}, ${obj.scale}, z=${obj.redshift.toFixed(1)}`;
+}
+
+function termScore(term: PaletteQueryTerm, it: PaletteItem, end: WordEnd): number {
+  return Math.max(...term.alts.map((alt) => fuzzyTokenScore(alt, it.titleLower, it.subtitleLower, it.haystack, end)));
 }
 
 export interface CommandPaletteActions {
@@ -240,7 +304,6 @@ export interface CommandPaletteActions {
   onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
-  onSetExperienceMode?: (mode: 'guided' | 'advanced') => void;
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
@@ -329,12 +392,12 @@ export class CommandPalette {
         this.filterAndRender('');
         requestAnimationFrame(() => this.input.focus());
         if (!isFullCatalogLoaded()) {
-          void ensureFullCatalogLoaded().then(() => {
-            this.rebuildCatalogItems();
-            if (store.get().paletteOpen) {
-              this.filterAndRender(this.input.value);
-            }
-          });
+          ensureFullCatalogLoaded()
+            .then(() => this.rebuildCatalogItems())
+            .catch((err: unknown) => {
+              // The seed catalog stays listed; catalog.ts clears the failed promise so the next open retries.
+              console.warn('[palette] full catalog failed to load', err);
+            });
         }
       } else {
         this.focusTrap?.deactivate();
@@ -377,7 +440,7 @@ export class CommandPalette {
             aria-autocomplete="list"
             aria-expanded="false"
             aria-controls="cgs-palette-results"
-            placeholder="Fuzzy search objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
+            placeholder="Search commands, objects, fields and lines"
             autocomplete="off"
             spellcheck="false"
           />
@@ -403,6 +466,11 @@ export class CommandPalette {
 
     const card = this.el.querySelector<HTMLElement>('.palette-card');
     card?.addEventListener('keydown', (e) => {
+      // Escape cancels IME composition; keep it from closing the palette here or in the global handler.
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape') {
         if (!store.get().paletteOpen) return;
         consumeEscapeEvent(e);
@@ -447,6 +515,7 @@ export class CommandPalette {
     });
 
     this.input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (this.filtered.length === 0) return;
@@ -478,9 +547,9 @@ export class CommandPalette {
     priority: number,
     run: () => void,
   ): void {
-    const titleLower = title.toLowerCase();
-    const subtitleLower = subtitle.toLowerCase();
-    const haystack = `${title} ${subtitle} ${keywords}`.toLowerCase();
+    const titleLower = foldForSearch(title);
+    const subtitleLower = foldForSearch(subtitle);
+    const haystack = foldForSearch(`${title} ${subtitle} ${keywords}`);
     const ctx = PALETTE_ITEM_CONTEXT[title];
     const explorerSafe =
       ctx?.explorerSafe ?? (group.startsWith('Objects') || group === 'Cosmic Scales');
@@ -513,33 +582,25 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch to Guided / Beginner Mode',
-      'Show plain-language scientific intuition hints across the workbench (all tools remain available)',
-      'experience mode guided beginner hints explanations callouts learning onboarding toggle',
+      'Switch to Guided Mode',
+      'Physical Intuition cards on by default in Spectra and the Labs Hub',
+      'experience mode guided beginner hints explanations intuition learning onboarding toggle',
       34,
       () => {
         uisfx.play('toggle-on');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('guided');
-        } else {
-          settingsStore.update({ experienceMode: 'guided' });
-        }
+        settingsStore.update({ experienceMode: 'guided' });
       },
     );
     this.pushItem(
       items,
       'Actions',
-      'Switch to Advanced Research Mode',
-      'Quiet scientific workbench with beginner hints hidden and full researcher controls',
-      'experience mode advanced expert research clean workbench hide hints toggle',
+      'Switch to Advanced Mode',
+      'Physical Intuition cards off by default in Spectra and the Labs Hub',
+      'experience mode advanced expert clean hide hints explanations intuition toggle',
       34,
       () => {
         uisfx.play('toggle-off');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('advanced');
-        } else {
-          settingsStore.update({ experienceMode: 'advanced' });
-        }
+        settingsStore.update({ experienceMode: 'advanced' });
       },
     );
     this.pushItem(
@@ -547,7 +608,7 @@ export class CommandPalette {
       'Actions',
       'Switch to Explorer Mode (3D Discovery)',
       'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
-      'explorer mode beginner outreach 3d tour discovery simple clean toggle shift+e',
+      'explorer mode outreach 3d tour discovery simple clean toggle shift+e',
       33,
       () => {
         if (this.extraActions.onSetUiMode) {
@@ -576,7 +637,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Studio Settings & Preferences…',
-      '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
+      `${formatShortcutLabel('Mod+,')} — Tooltips on/off, hover delay, typography, accessibility, audio & API status`,
       'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
       30,
       () => this.extraActions.onOpenSettings?.(),
@@ -1066,7 +1127,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Live Python & Jupyter Console Drawer',
-      '⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      `${formatShortcutLabel('Mod+Shift+J')} — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets`,
       'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
       31,
       () => this.extraActions.onToggleNotebookConsole?.(),
@@ -1120,7 +1181,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Labs & Tools Hub',
-      'Browse all science, spectroscopy, astrophysics, data, and compute labs (⌘⇧L)',
+      `Browse all science, spectroscopy, astrophysics, data, and compute labs (${formatShortcutLabel('Mod+Shift+L')})`,
       'labs hub all labs tools window browser launcher catalog',
       38,
       () => this.extraActions.onOpenLabsHub?.(),
@@ -1720,9 +1781,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Load Native Benchmark Galaxy (TNG50-1 #472)',
-      'CGM — 4.8M cells, < 30 ms L3/L4',
-      'benchmark galaxy tng50 native rust',
+      'Load Native Benchmark Galaxy',
+      benchmarkSubtitle(NATIVE_BENCHMARK_GALAXY),
+      `benchmark galaxy native rust ${NATIVE_BENCHMARK_GALAXY.suite} ${NATIVE_BENCHMARK_GALAXY.rawId ?? ''}`,
       28,
       () => {
         store.patch({ engineMode: 'rust-local' });
@@ -1732,9 +1793,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Load Native Benchmark Cluster (TNG-Cluster #001)',
-      'ICM — 14.2M cells, Cool-Core',
-      'benchmark cluster icm tng-cluster native rust',
+      'Load Native Benchmark Cluster',
+      benchmarkSubtitle(NATIVE_BENCHMARK_CLUSTER),
+      `benchmark cluster native rust ${NATIVE_BENCHMARK_CLUSTER.suite} ${NATIVE_BENCHMARK_CLUSTER.rawId ?? ''}`,
       28,
       () => {
         store.patch({ engineMode: 'rust-local' });
@@ -1745,7 +1806,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Open Smart Sightline Finder',
-      '⌘J / Ctrl+J — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk',
+      `${formatShortcutLabel('Mod+J')} — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk`,
       'smart sightline finder filter query dla lls strong ovi multiphase outflow disk azimuth impact ray step cmd+j ctrl+j',
       29,
       () => this.extraActions.onToggleSightlineFinder?.(),
@@ -1973,7 +2034,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Undo Navigation / View',
-      '⌘Z / Ctrl+Z — Step back across object, sightline, scale, and tab changes',
+      `${formatShortcutLabel('Mod+Z')} — Step back across object, sightline, scale, and tab changes`,
       'undo history back cmd+z ctrl+z revert previous view',
       27,
       () => this.extraActions.onUndo?.(),
@@ -1982,7 +2043,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Redo Navigation / View',
-      '⇧⌘Z / Ctrl+Y — Re-apply undone object, sightline, scale, or tab change',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Re-apply undone object, sightline, scale, or tab change`,
       'redo history forward shift+cmd+z ctrl+y',
       26,
       () => this.extraActions.onRedo?.(),
@@ -2040,7 +2101,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Export Publication Figure / Session',
-      '⌘⇧E / ⌘S — 2×/3× PNG Composite & .cgs-session.json',
+      `${formatShortcutLabel('Mod+Shift+E')} / ${formatShortcutLabel('Mod+S')} — 2×/3× PNG Composite & .cgs-session.json`,
       'export publication figure png journal paper save load session json',
       27,
       () => this.extraActions.onOpenExport?.(),
@@ -2049,8 +2110,8 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Native Voronoi Super-Res',
-      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
-      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      'Switch 3D stage between Native Voronoi raytracer and Nested LOD volume',
+      'voronoi superres super resolution raytrace clipmap nested lod slice salsa rust 3d render mode',
       27,
       () => this.extraActions.onToggleVoronoiSuperres?.(),
     );
@@ -2171,7 +2232,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Atlas Sidebar',
-      '⌘B / \\ — Show or collapse the object sidebar',
+      `${formatShortcutLabel('Mod+B')} / \\ — Show or collapse the object sidebar`,
       'toggle atlas sidebar rail collapse hide show panel',
       22,
       () => {
@@ -2306,6 +2367,8 @@ export class CommandPalette {
     }
 
     this.items = items;
+    // Rows hold closures over the old items; re-run the search so removed entries cannot be selected.
+    if (store.get().paletteOpen) this.filterAndRender(this.input.value);
   }
 
   refreshPresets(): void {
@@ -2322,14 +2385,18 @@ export class CommandPalette {
       this.totalMatches = shown.length;
       this.metaEl.textContent = `${totalCatalog} objects, ${FIELDS.length} fields, ${EMISSION_LINES_12.length} lines`;
     } else {
-      const tokens = q.split(/\s+/).filter(Boolean);
+      const terms = paletteQueryTerms(q).map((t) => ({
+        ...t,
+        // A complete ion that exists lists only that ion; a half-typed one ("o v", "ne vi") lists the ions it starts.
+        end: (!t.whole ? 'any' : shown.some((it) => termScore(t, it, 'word') >= 0) ? 'word' : 'numeral') as WordEnd,
+      }));
       const scored: Array<{ item: PaletteItem; score: number }> = [];
 
       for (const it of shown) {
         let totalScore = it.priority * 0.25;
         let matchedAll = true;
-        for (const tok of tokens) {
-          const s = fuzzyTokenScore(tok, it.titleLower, it.subtitleLower, it.haystack);
+        for (const term of terms) {
+          const s = termScore(term, it, term.end);
           if (s < 0) {
             matchedAll = false;
             break;
@@ -2343,12 +2410,14 @@ export class CommandPalette {
 
       scored.sort((a, b) => b.score - a.score);
       this.totalMatches = scored.length;
-      this.filtered = scored.slice(0, 32).map((s) => s.item);
-      this.metaEl.textContent =
-        this.totalMatches === 0
-          ? `0 of ${totalCatalog} objects`
-          : `${this.totalMatches} match${this.totalMatches === 1 ? '' : 'es'} across ${totalCatalog} objects`;
+      // One header per group: groups ordered by their best hit, so row 0 stays the top match.
+      const top = scored.slice(0, 32).map((s) => s.item);
+      const groupRank = new Map<string, number>();
+      for (const it of top) if (!groupRank.has(it.group)) groupRank.set(it.group, groupRank.size);
+      this.filtered = top.sort((a, b) => groupRank.get(a.group)! - groupRank.get(b.group)!);
+      this.metaEl.textContent = `${this.totalMatches} result${this.totalMatches === 1 ? '' : 's'}`;
     }
+    this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filtered.length - 1));
 
     this.renderRows();
   }
@@ -2376,7 +2445,7 @@ export class CommandPalette {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
       this.input.removeAttribute('aria-activedescendant');
-      this.resultsEl.innerHTML = `<div class="palette-empty">No matching objects, scales, TEMET fields, or emission lines.</div>`;
+      this.resultsEl.innerHTML = `<div class="palette-empty">No results</div>`;
       return;
     }
 

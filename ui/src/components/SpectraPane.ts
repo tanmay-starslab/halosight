@@ -138,6 +138,16 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import { copyTextWithFeedback, downloadTextFile } from '../lib/exportUtils';
+import {
+  fitCacheKey,
+  fitQuality,
+  fitsToCsv,
+  formatFitComponent,
+  requestIonFit,
+  type FitInput,
+  type IonFit,
+} from './spectra/sightlineFit';
 import {
   computeAngularDiameterDistanceMpc,
   computeKpcPerArcsec,
@@ -146,7 +156,7 @@ import {
   settingsStore,
 } from '../state/settingsStore';
 import { modelChangeRecasts } from '../lib/castModel';
-import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, measureMathText, spaceIonLabel } from '../utils/mathFormat';
 import {
   inVelocityWindow,
   signedVelocityLabel,
@@ -167,6 +177,28 @@ import type {
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
+import { gateControl } from '../lib/controlGate';
+import {
+  effectiveUvLsf,
+  rayLabels,
+  scaleHasDisk,
+  spectraControlRules,
+  spectraLsfLabel,
+  type SpectraFacts,
+  type UvLsfId,
+} from '../lib/mapSpectraRules';
+import { dispatchSpectraCast } from './explorerHudModel';
+import {
+  CUSTOM_RAY_SOURCE,
+  customRayEntry,
+  customRayOutcome,
+  customRayProvenanceLabel,
+  customRaySupport,
+  localSurveyOwnsImpact,
+  rememberCustomRay,
+  type CustomRayRequest,
+} from '../lib/customRays';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 const C_KMS = 299792.458;
 
@@ -526,6 +558,8 @@ export interface SpectraPaneOptions {
   onClearSalsaSightlines?: () => void;
   /** Defer initial `/api/ray` / hosted-catalog fetch until the Spectra pane becomes visible. */
   deferInitialCast?: boolean;
+  /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
+  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
 }
 
 interface GridLayout {
@@ -565,6 +599,7 @@ const STACK_ION_ORDER: ReadonlyArray<string> = [
   'SiIII_1206',
   'CIII_977',
   'SiIV_1394',
+  'SiIV_1403',
   'CIV_1548',
   'NV_1239',
   'OVI_1032',
@@ -967,6 +1002,21 @@ function computeThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
 
 function ensureObservatoryStyles(): void {}
 
+/** Sightline-array b range from the menu inputs; blank or non-positive means the server's halo-scale default. */
+export function surveyBRange(
+  minRaw: string | undefined,
+  maxRaw: string | undefined,
+): { b_min_kpc?: number; b_max_kpc?: number } {
+  const num = (raw: string | undefined) => {
+    const v = Number(raw);
+    return raw?.trim() && v > 0 && Number.isFinite(v) ? v : undefined;
+  };
+  const lo = num(minRaw);
+  const hi = num(maxRaw);
+  if (lo !== undefined && hi !== undefined && hi < lo) return { b_min_kpc: hi, b_max_kpc: lo };
+  return { b_min_kpc: lo, b_max_kpc: hi };
+}
+
 export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
@@ -1051,6 +1101,14 @@ export class SpectraPane {
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  /** "Fitted components": Rust fits by cache key, the fits matching the shown spectra, and request state. */
+  private fitCache = new Map<string, IonFit>();
+  private fitShown = new Map<string, IonFit>();
+  private fitPending = new Set<string>();
+  private fitFailed = new Map<string, string>();
+  private fitQueue = new Map<string, FitInput>();
+  private fitAbort: AbortController | null = null;
+  private fitTimer = 0;
   /** Base noise seed the server used for the current spectra. */
   private lastNoiseSeed = 42n;
   /** True when `lastAnomalies` came from `deriveClientAnomalies`, so re-convolution refreshes it. */
@@ -1061,6 +1119,8 @@ export class SpectraPane {
   private sourceBadgeEl!: HTMLElement;
   private provenanceBadgeEl!: HTMLElement;
   private provenanceDetailEl!: HTMLElement;
+  private rayIdBtn!: HTMLButtonElement;
+  private loadingEl!: HTMLElement;
   private sightlineNavEl!: HTMLElement;
   private sightlineIndexEl!: HTMLButtonElement;
   private sightlineBEl!: HTMLElement;
@@ -1133,6 +1193,8 @@ export class SpectraPane {
   private salsaClearBtn!: HTMLButtonElement;
   private externalSalsaPayload: TngSpectrumPayload | null = null;
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
+  private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
+  private onControlStatus?: SpectraPaneOptions['onControlStatus'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
@@ -1230,6 +1292,7 @@ export class SpectraPane {
     this.onIonFocusChange = opts?.onIonFocusChange;
     this.onOpenExplainer = opts?.onOpenExplainer;
     this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
+    this.onControlStatus = opts?.onControlStatus;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
@@ -1294,6 +1357,7 @@ export class SpectraPane {
         this.lastAppliedObsPresetId = obsState.presetId;
         this.applyObservatoryPresetToStore(obsState.preset);
       }
+      this.syncControls(store.get());
       this.syncInspector();
       this.syncDetectabilityIonRail();
       this.syncEmissionSbStrip(store.get());
@@ -1311,9 +1375,9 @@ export class SpectraPane {
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('lsfMode')) {
         const st = store.get();
+        this.syncControls(st);
         this.lastLsfKey = this.buildLsfKey(st);
-        const hasTabulatedUvLsf =
-          Boolean(st.spectraControls.uvLsf) && settings.lsfMode !== 'none';
+        const hasTabulatedUvLsf = Boolean(this.castUvLsf(st));
         if (this.lastSource === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(st);
           this.syncInspector();
@@ -1391,8 +1455,7 @@ export class SpectraPane {
       const nextLsfKey = this.buildLsfKey(state);
       const lsfChanged = nextLsfKey !== this.lastLsfKey;
       this.lastLsfKey = nextLsfKey;
-      const hasTabulatedUvLsf =
-        Boolean(state.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+      const hasTabulatedUvLsf = Boolean(this.castUvLsf(state));
       // Server spectra carry flux_true, so R and S/N changes skip the raycast only when Gaussian/bypass LSF is active.
       // When tabulated COS UV LSF is selected, re-cast on the server so tabulated LSF wings are preserved.
       const reconvolve = lsfChanged && this.lastSource === 'rust-local' && !hasTabulatedUvLsf;
@@ -1589,6 +1652,11 @@ export class SpectraPane {
     } else {
       this.pendingAnalysisIonId = ionId;
     }
+  }
+
+  /** True when `sid` is in the hosted catalog that selectHostedSightline resolves ids against. */
+  hasHostedSightline(sid: string): boolean {
+    return this.activeHosted?.entryIds.includes(sid) ?? false;
   }
 
   getActiveAnalysisCatalogEntries(): HostedSightlineEntry[] {
@@ -2783,7 +2851,7 @@ export class SpectraPane {
   /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true (when Gaussian). */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr, c.uvLsf ?? '', settingsStore.get().lsfMode].join('|');
+    return [c.rUV, c.rEUV, c.rXray, c.snr, this.castUvLsf(st) ?? '', settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
@@ -2904,10 +2972,10 @@ export class SpectraPane {
                 class="mini-pill-btn local-survey-btn"
                 data-action="cast-local-survey"
                 data-slot="local-survey-btn"
-                data-tip-title="Cast Local SALSA Sightline Survey"
-                data-tip="Trace Rayon-parallel exact Voronoi rays across the loaded HDF5 snapshot for radial &amp; azimuthal statistics."
-                data-tip-physics="36 / 64 / 100 exact SALSA Voronoi rays  |  16 ions"
-              ><span data-slot="local-survey-label">Survey 64</span></button>
+                data-tip-title="Sightline Array"
+                data-tip="Cast an array of exact SALSA rays through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
+                data-tip-physics="36 / 64 / 100 rays  |  16 ions"
+              ><span data-slot="local-survey-label">Array 64</span></button>
               <button
                 type="button"
                 class="mini-pill-btn local-survey-caret"
@@ -2915,14 +2983,21 @@ export class SpectraPane {
                 data-slot="local-survey-caret"
                 aria-haspopup="menu"
                 aria-expanded="false"
-                aria-label="Choose local survey ray count"
-                data-tip-title="Survey Ray Count"
-                data-tip="Choose 36 (Fast), 64 (Standard), or 100 (Dense) sightline rays."
+                aria-label="Sightline array settings"
+                data-tip-title="Array Settings"
+                data-tip="Ray count and impact-parameter range."
               >▾</button>
               <div class="local-survey-menu" data-slot="local-survey-menu" role="menu" hidden>
                 <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="36">36 rays <span class="mono">Fast</span></button>
                 <button type="button" class="local-survey-opt active" role="menuitem" data-survey-rays="64">64 rays <span class="mono">Standard</span></button>
                 <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="100">100 rays <span class="mono">Dense</span></button>
+                <div class="local-survey-brange" role="group" aria-label="Impact parameter range in kpc">
+                  <span>b</span>
+                  <input type="number" min="0" step="1" inputmode="decimal" placeholder="auto" data-slot="local-survey-bmin" aria-label="Minimum impact parameter (kpc)" />
+                  <span>to</span>
+                  <input type="number" min="0" step="1" inputmode="decimal" placeholder="auto" data-slot="local-survey-bmax" aria-label="Maximum impact parameter (kpc)" />
+                  <span class="mono">kpc</span>
+                </div>
               </div>
             </div>
             <button
@@ -2961,7 +3036,7 @@ export class SpectraPane {
           <div class="sf-header">
             <div class="sf-title-group">
               <span class="sf-title">Smart Sightline Finder</span>
-              <kbd class="sf-kbd">⌘J</kbd>
+              <kbd class="sf-kbd">${formatShortcutLabel('Mod+J')}</kbd>
             </div>
             <div class="sf-header-actions">
               <button
@@ -3168,6 +3243,10 @@ export class SpectraPane {
                       ${renderControlGlassIcon('spec-voigt', 18)}
                       <span>Voigt</span>
                     </button>
+                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-toggle="fit" data-testid="spectra-fit-toggle" data-tip-title="Fitted components" data-tip="Automatic Voigt fit of the noisy spectrum by the HaloSight engine: Levenberg–Marquardt with the instrument LSF, components added while the BIC improves. Ink: model; colour: components; ticks: centres (dashed = bound or unconstrained, arrow = saturated lower limit).">
+                      <span class="check-box" aria-hidden="true">✓</span>
+                      <span>Fitted components</span>
+                    </button>
                     <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" data-tip-title="Physical Intuition" data-tip="Toggle Physical Intuition explanation cards.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span>Show Explanations</span>
@@ -3242,11 +3321,11 @@ export class SpectraPane {
                       <input type="range" class="studio-range" min="0" max="226" step="1" data-slider="impactB" />
                     </label>
                     <label class="slider-control">
-                      <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
+                      <span class="slider-header"><span data-slot="azimuth-label">Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
                       <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
                     </label>
                     <label class="slider-control">
-                      <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
+                      <span class="slider-header"><span data-slot="inclination-label">Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
                       <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
                     </label>
                   </div>
@@ -3383,11 +3462,6 @@ export class SpectraPane {
         </div>
       </div>
 
-      <div class="beginner-callout spectra-beginner-callout" data-beginner-callout="spectra-intuition" role="note" aria-label="Beginner scientific intuition">
-        <span class="beginner-callout-badge">Intuition</span>
-        <span class="beginner-callout-text">Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.</span>
-      </div>
-
       <section
         class="physical-intuition-strip physical-intuition-strip--compact"
         data-slot="physical-intuition-strip"
@@ -3407,6 +3481,7 @@ export class SpectraPane {
           <span class="physical-intuition-chevron" aria-hidden="true"></span>
         </button>
         <div id="spectra-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
+          <p class="physical-intuition-text physical-intuition-lead" data-slot="intuition-lead">Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.</p>
           <p class="physical-intuition-text" data-slot="intuition-text"></p>
           <div class="physical-intuition-pills" data-slot="intuition-pills" role="group" aria-label="Spectra observables">
             ${intuitionPillsHtml}
@@ -3426,6 +3501,7 @@ export class SpectraPane {
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
         </div>
+        <div class="spectra-loading" data-slot="spectra-loading" role="status">Loading spectra</div>
         <aside
           class="detect-ion-rail"
           data-obs-ion-rail
@@ -3557,9 +3633,10 @@ export class SpectraPane {
 
       <div class="spectra-footer-caption" data-provenance data-slot="provenance-bar">
         <div class="spectra-footer-left">
-          <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
+          <span class="spectra-footer-provenance" data-slot="provenance-badge"></span>
           <span class="v-sep" aria-hidden="true"></span>
-          <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading hosted sightline…</span>
+          <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading spectra</span>
+          <button type="button" class="spectra-footer-ray-id" data-action="copy-ray-id" data-tip-title="Copy ray ID" hidden>Ray ID</button>
           <span class="spectra-anomaly-chip mono" data-spectra-anomaly-chip hidden></span>
         </div>
         <button
@@ -3656,6 +3733,12 @@ export class SpectraPane {
     this.provenanceFooterEl = this.el.querySelector('[data-slot="provenance-bar"]')!;
     this.provenanceBadgeEl = this.el.querySelector('[data-slot="provenance-badge"]')!;
     this.provenanceDetailEl = this.el.querySelector('[data-slot="provenance-detail"]')!;
+    this.rayIdBtn = this.el.querySelector('[data-action="copy-ray-id"]')!;
+    this.loadingEl = this.el.querySelector('[data-slot="spectra-loading"]')!;
+    this.rayIdBtn.addEventListener('click', () => {
+      const id = this.rayIdBtn.dataset.rayId;
+      if (id) void copyTextWithFeedback(id, { button: this.rayIdBtn });
+    });
     this.sightlineNavEl = this.el.querySelector('[data-slot="sightline-nav"]')!;
     this.sightlineIndexEl = this.el.querySelector<HTMLButtonElement>('[data-slot="sightline-index"]')!;
     this.sightlineBEl = this.el.querySelector('[data-slot="sightline-b"]')!;
@@ -3785,7 +3868,7 @@ export class SpectraPane {
         if (activeSpec) {
           const vf = this.getVelocityFrameInfo();
           const vDisp = nextVel * vf.scale;
-          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
+          this.hoverReadout.innerHTML = `<span>${escapeHtml(spaceIonLabel(activeSpec.label))}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
           this.hoverReadout.classList.add('visible');
           window.dispatchEvent(
             new CustomEvent('cgs:highlight-velocity', {
@@ -3934,11 +4017,43 @@ export class SpectraPane {
   }
 
   private applyObservatoryPresetToStore(preset: ObservatoryPreset): void {
+    // The tabulated COS LSFs belong to HST/COS only; another observatory's R replaces them.
+    const uvLsf = preset.id === 'hst-cos' ? store.get().spectraControls.uvLsf : undefined;
     if (preset.studioBand === 'X-ray') {
-      store.updateSpectraControls({ rXray: preset.R, snr: preset.snr });
+      store.updateSpectraControls({ rXray: preset.R, snr: preset.snr, uvLsf });
     } else {
-      store.updateSpectraControls({ rUV: preset.R, snr: preset.snr });
+      store.updateSpectraControls({ rUV: preset.R, snr: preset.snr, uvLsf });
     }
+  }
+
+  /** Last LSF label and frame reason sent to onControlStatus (for surfaces built after the first sync). */
+  getControlStatus(): { lsfLabel: string; frameReason: string | null } | null {
+    return this.lastControlStatus;
+  }
+
+  /** Facts the Spectra control rules depend on (lib/mapSpectraRules.ts). */
+  private spectraFacts(st: StudioState, hosted: boolean): SpectraFacts {
+    const obs = getObservatoryState();
+    const bandObservable: Partial<Record<'UV' | 'EUV' | 'X-ray', boolean>> = {};
+    for (const sp of this.spectra) {
+      const inBand = isInObservatoryBand(observedWavelengthA(sp.wavelengthA, obs.zObs), obs.preset);
+      bandObservable[sp.band] = Boolean(bandObservable[sp.band]) || inBand;
+    }
+    return {
+      presetName: obs.preset.shortName,
+      bandObservable,
+      lsfMode: settingsStore.get().lsfMode,
+      salsaFixed: this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null,
+      hosted,
+      zObs: getObservatoryState().zObs,
+      showNoise: st.spectraControls.showNoise,
+      uvLinesRestA: this.spectra.filter((sp) => sp.band === 'UV').map((sp) => sp.wavelengthA),
+    };
+  }
+
+  /** The tabulated UV LSF a live cast applies (hosted spectra never read it). */
+  private castUvLsf(st: StudioState): UvLsfId | undefined {
+    return effectiveUvLsf(st.spectraControls.uvLsf, getObservatoryState().presetId, this.spectraFacts(st, false));
   }
 
   private syncObservatoryUi(obsState: ObservatoryState): void {
@@ -4788,7 +4903,7 @@ export class SpectraPane {
     ctx.font = `600 12px ${UI_SANS}`;
     let maxLabelW = 0;
     for (const s of ordered) {
-      const lw = ctx.measureText(s.label).width;
+      const lw = ctx.measureText(spaceIonLabel(s.label)).width;
       if (lw > maxLabelW) maxLabelW = lw;
     }
     const leftLabelW = Math.max(84, Math.min(116, Math.ceil(maxLabelW) + 22));
@@ -5032,12 +5147,40 @@ export class SpectraPane {
       `;
     }
 
+    let fitHtml = '';
+    if (st.spectraControls.showFitComponents) {
+      const fit = this.fitShown.get(spec.ionId);
+      // SALSA spectra are noiseless flux_lsf with no stated R or noise: nothing honest to fit against.
+      const failed = this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null
+        ? 'SALSA spectra carry no noise or resolving power to fit against'
+        : this.fitFailed.get(fitCacheKey(this.fitInputFor(spec, st)));
+      const body = fit
+        ? fit.nComp === 0
+          ? '<span>no significant absorption (one component lowers the BIC by less than 6)</span>'
+          : fit.components
+              .map((c) => `<span class="spectra-fit-chip" style="padding:1px 6px;border-radius:4px;background:var(--bg-surface-2);border:1px solid var(--border-hairline);white-space:nowrap;">${escapeHtml(formatFitComponent(c))}</span>`)
+              .join('')
+        : failed
+          ? `<span style="color:var(--text-muted);">fit unavailable: ${escapeHtml(failed)}</span>`
+          : '<span style="color:var(--text-muted);">fitting…</span>';
+      const head = fit
+        ? `Fit: ${fit.nComp} ${fit.nComp === 1 ? 'comp' : 'comps'}, χ²<sub>ν</sub> ${fit.chi2nu.toFixed(2)}`
+        : 'Fit:';
+      fitHtml = `
+        <div class="mono" data-slot="fit-readout" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;font-size:9.5px;color:var(--text-secondary);padding-top:3px;border-top:1px solid var(--border-hairline);">
+          <span style="color:var(--text-primary);font-weight:600;">${head}</span>
+          ${body}
+          ${this.fitShown.size > 0 ? '<button type="button" class="icon-btn-flat" data-action="fit-csv" data-tip-title="Export fits" data-tip="CSV of every fitted component on this sightline (v, log N, b with 1σ errors and flags)." style="height:24px;padding:0 8px;font-size:10px;">CSV</button>' : ''}
+        </div>
+      `;
+    }
+
     this.inspectorEl.hidden = false;
     this.inspectorEl.innerHTML = `
       <div class="inspector-main">
         <span class="inspector-head">
           <span class="inspector-dot" style="background:${bandCol};"></span>
-          <span class="inspector-label">${escapeHtml(spec.label)}</span>
+          <span class="inspector-label">${escapeHtml(spaceIonLabel(spec.label))}</span>
           <span class="mono inspector-band">${escapeHtml(spec.band)}</span>
         </span>
         <span class="inspector-sep" aria-hidden="true"></span>
@@ -5051,6 +5194,7 @@ export class SpectraPane {
           <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
         </span>
         ${compsHtml}
+        ${fitHtml}
       </div>
       <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
         <button
@@ -5080,6 +5224,11 @@ export class SpectraPane {
     this.inspectorEl.querySelector('[data-action="expand-ion"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.openIonZoom(spec);
+    });
+
+    this.inspectorEl.querySelector('[data-action="fit-csv"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.exportFitsCsv();
     });
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
@@ -5129,7 +5278,10 @@ export class SpectraPane {
     });
     this.uvLsfSelect.addEventListener('change', () => {
       const v = this.uvLsfSelect.value;
-      store.updateSpectraControls({ uvLsf: v === 'cos_g130m_lp4' || v === 'cos_g160m_lp4' ? v : undefined });
+      const uvLsf = v === 'cos_g130m_lp4' || v === 'cos_g160m_lp4' ? v : undefined;
+      store.updateSpectraControls({ uvLsf });
+      // A COS kernel implies the HST/COS observatory (its window and R); the preset keeps the chosen kernel.
+      if (uvLsf && getObservatoryState().presetId !== 'hst-cos') setObservatoryPreset('hst-cos');
     });
     this.rEuvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rEUV: logSliderToR(Number(this.rEuvInput.value)) });
@@ -5475,6 +5627,19 @@ export class SpectraPane {
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
       store.updateSpectraControls({ showVoigtFit: next });
     });
+    this.el.querySelector('[data-toggle="fit"]')?.addEventListener('click', () => {
+      const next = !store.get().spectraControls.showFitComponents;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      this.fitAbort?.abort();
+      this.fitAbort = null;
+      window.clearTimeout(this.fitTimer);
+      this.fitTimer = 0;
+      this.fitQueue.clear();
+      this.fitPending.clear();
+      this.fitFailed.clear();
+      store.updateSpectraControls({ showFitComponents: next });
+      this.syncInspector();
+    });
     this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
       uisfx.play('ray');
       void this.castRay();
@@ -5810,7 +5975,7 @@ export class SpectraPane {
           this.canvas.style.cursor = hit ? 'pointer' : 'default';
           if (hit) {
             const m = computeIonMetrics(hit.spec, store.get());
-            this.hoverReadout.textContent = `${hit.spec.label}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
+            this.hoverReadout.textContent = `${spaceIonLabel(hit.spec.label)}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
             this.hoverReadout.classList.add('visible');
           } else {
             this.hoverReadout.classList.remove('visible');
@@ -5908,14 +6073,14 @@ export class SpectraPane {
             const vf = this.getVelocityFrameInfo();
             const vDisp = this.hoverVel * vf.scale;
             const vDispTxt = formatSignedVelocity(vDisp);
-            this.hoverReadout.textContent = `${spec.label}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
             this.canvas.style.cursor = 'pointer';
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
-            this.hoverReadout.textContent = `${spec.label}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
@@ -5957,7 +6122,7 @@ export class SpectraPane {
             : '';
         const vf = this.getVelocityFrameInfo();
         const vDisp = this.hoverVel * vf.scale;
-        this.hoverReadout.textContent = `${spec.label}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw(true);
@@ -6011,10 +6176,22 @@ export class SpectraPane {
     return formatHostedImpactKpc(bKpc, state.activeObject, compact);
   }
 
+  private localSurveyBRange(): { b_min_kpc?: number; b_max_kpc?: number } {
+    const read = (slot: string) =>
+      this.localSurveyMenuEl?.querySelector<HTMLInputElement>(`[data-slot="${slot}"]`)?.value;
+    return surveyBRange(read('local-survey-bmin'), read('local-survey-bmax'));
+  }
+
   private setLocalSurveyMenuOpen(open: boolean): void {
     this.localSurveyMenuOpen = open;
     if (this.localSurveyMenuEl) {
       this.localSurveyMenuEl.hidden = !open;
+      if (open && this.localSurveyWrapEl) {
+        // Fixed, because .spectra-row-primary scrolls (overflow-x: auto) and clipped the absolute menu.
+        const r = this.localSurveyWrapEl.getBoundingClientRect();
+        this.localSurveyMenuEl.style.top = `${Math.round(r.bottom + 5)}px`;
+        this.localSurveyMenuEl.style.right = `${Math.round(window.innerWidth - r.right)}px`;
+      }
     }
     if (this.localSurveyCaretBtn) {
       this.localSurveyCaretBtn.setAttribute('aria-expanded', String(open));
@@ -6048,7 +6225,7 @@ export class SpectraPane {
         this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
       } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
         const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
-        this.localSurveyBtn.dataset.tip = `Re-cast survey (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
+        this.localSurveyBtn.dataset.tip = `Re-cast array (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
       } else {
         this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
       }
@@ -6064,7 +6241,7 @@ export class SpectraPane {
         const timeStr = ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
         this.localSurveyLabelEl.textContent = `${this.localSurveyEntries.length} (${timeStr})`;
       } else {
-        this.localSurveyLabelEl.textContent = `Survey ${this.localSurveySelectedCount}`;
+        this.localSurveyLabelEl.textContent = `Array ${this.localSurveySelectedCount}`;
       }
     }
     if (this.localSurveyMenuEl) {
@@ -6093,10 +6270,79 @@ export class SpectraPane {
       sightlineIndex: Math.max(0, idx),
       entryIds: entries.map((e) => e.id),
       entries,
-      provenanceLabel: `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
+      provenanceLabel:
+        entry.source === CUSTOM_RAY_SOURCE
+          ? customRayProvenanceLabel(entries.filter((e) => e.source === CUSTOM_RAY_SOURCE).length)
+          : `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
       cacheStatus: 'LOCAL-SURVEY',
       componentsByIonId: {},
     };
+  }
+
+  /**
+   * Cast a two-point ray picked in 3D on the active local snapshot's cells. It joins the local sightline list
+   * (so Spectra, 3D and 2D all show it) and resolves once the cast for it finishes; success needs a server
+   * cast whose provenance names real cells.
+   */
+  castCustomRay(
+    ray: CustomRayRequest,
+    onEntries?: (entries: HostedSightlineEntry[], activeId: string) => void,
+  ): Promise<{ ok: boolean; message: string }> {
+    const obj = store.get().activeObject;
+    const support = customRaySupport(obj);
+    if (!support.ok) return Promise.resolve({ ok: false, message: support.text });
+    const entry = customRayEntry(ray);
+    rememberCustomRay(obj.id, entry);
+    const prior = this.localSurveyObjectId === obj.id ? this.localSurveyEntries.filter((e) => e.id !== ray.id) : [];
+    const entries = [...prior, entry];
+    this.localSurveyAbort?.abort();
+    this.localSurveyBusy = false;
+    this.localSurveyObjectId = obj.id;
+    this.localSurveyEntries = entries;
+    this.finderCatalogObjectId = obj.id;
+    this.finderCatalogEntries = entries;
+    this.activeHosted = this.buildLocalSurveyHostedMeta(entry, entries.length - 1);
+    this.pendingCustomRay?.resolve({ ok: false, message: 'superseded by a newer ray' });
+    const done = new Promise<{ ok: boolean; message: string }>((resolve) => {
+      const timer = setTimeout(() => finish({ ok: false, message: 'the cast timed out after 300 s' }), 300_000);
+      const finish = (r: { ok: boolean; message: string }) => {
+        clearTimeout(timer);
+        if (this.pendingCustomRay?.id === ray.id) this.pendingCustomRay = null;
+        resolve(r);
+      };
+      this.pendingCustomRay = { id: ray.id, objectId: obj.id, resolve: finish };
+    });
+    try {
+      onEntries?.(entries, ray.id);
+      this.syncLocalSurveyUi(store.get());
+      this.selectHostedSightline({ sid: ray.id }, { dispatchEvent: true });
+      this.scheduleCast();
+    } catch (err) {
+      console.error('custom ray selection failed', err);
+      this.pendingCustomRay?.resolve({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    }
+    return done;
+  }
+
+  private pendingCustomRay: {
+    id: string;
+    objectId: string;
+    resolve: (r: { ok: boolean; message: string }) => void;
+  } | null = null;
+
+  /** Settle a waiting custom ray once a cast for its sid (and object) has finished. */
+  private settleCustomRay(
+    objectId: string,
+    sid: string | null,
+    res: Parameters<typeof customRayOutcome>[0],
+  ): void {
+    const p = this.pendingCustomRay;
+    if (!p) return;
+    if (p.objectId !== objectId) {
+      p.resolve({ ok: false, message: 'the active object changed before the ray was cast' });
+      return;
+    }
+    if (sid === p.id) p.resolve(customRayOutcome(res));
   }
 
   async castLocalSurvey(nRays?: number): Promise<CastLocalSurveyResponse | null> {
@@ -6127,6 +6373,7 @@ export class SpectraPane {
       const model = this.getSelectedCloudyModel();
       const res = await castLocalSimulationSurvey({
         n_rays: targetRays,
+        ...this.localSurveyBRange(),
         model,
         signal: ctrl.signal,
       });
@@ -6219,7 +6466,7 @@ export class SpectraPane {
       !isExternalSalsaOnly &&
       isLocal &&
       this.localSurveyObjectId === state.activeObject.id &&
-      this.localSurveyEntries.length > 1 &&
+      localSurveyOwnsImpact(this.localSurveyEntries) &&
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
@@ -6230,19 +6477,23 @@ export class SpectraPane {
       isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
         ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
+    // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
+    const awaitingData = !salsaProv && this.spectra.length === 0;
     const badgeText = salsaProv
       ? salsaProv.badgeText
-      : isSynthetic
-        ? 'Offline preview'
-        : isHostedActive
-          ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
-          : 'Live Rust SALSA + CLOUDY';
+      : awaitingData
+        ? ''
+        : isSynthetic
+          ? 'Offline preview'
+          : isHostedActive
+            ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+            : 'Live Rust SALSA + CLOUDY';
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
       const badgeTip = salsaProv
         ? salsaProv.title
-        : isSynthetic
+        : isSynthetic || (isHostedActive && !awaitingData)
           ? cleanProvenance
           : '';
       if (badgeTip) {
@@ -6262,7 +6513,16 @@ export class SpectraPane {
     }
 
     if (this.provenanceDetailEl) {
-      if (salsaProv) {
+      const rayId = (isHostedActive || hasLocalSurvey) && this.activeHosted && !awaitingData ? this.activeHosted.sid : '';
+      this.rayIdBtn.hidden = !rayId;
+      this.rayIdBtn.dataset.rayId = rayId;
+      this.rayIdBtn.setAttribute('data-tip', rayId);
+      this.rayIdBtn.setAttribute('aria-label', rayId ? `Copy ray ID ${rayId}` : 'Copy ray ID');
+      if (awaitingData) {
+        this.provenanceDetailEl.textContent = this.retryBarEl?.hidden === false ? 'No spectra' : 'Loading spectra';
+        this.provenanceDetailEl.removeAttribute('data-tip-title');
+        this.provenanceDetailEl.removeAttribute('data-tip');
+      } else if (salsaProv) {
         this.provenanceDetailEl.innerHTML = salsaProv.segments
           .map((seg) => `<span>${escapeHtml(seg)}</span>`)
           .join('<span class="v-sep" aria-hidden="true"></span>');
@@ -6274,12 +6534,12 @@ export class SpectraPane {
         this.provenanceDetailEl.setAttribute('data-tip-title', 'Offline Preview');
         this.provenanceDetailEl.setAttribute('data-tip', 'No server reached: procedural spectra, not simulation data.');
       } else if (isHostedActive && this.activeHosted) {
-        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         const compTxt =
           this.activeHosted.totalComponents > 0
-            ? `${this.activeHosted.totalComponents} comps`
+            ? `${this.activeHosted.totalComponents} components`
             : `${this.spectra.length} ions`;
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${escapeHtml(compTxt)}</span>`;
+        // The ray ID lives in the copy button; b is already in the spectra header.
+        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(compTxt)}</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',
@@ -6287,7 +6547,7 @@ export class SpectraPane {
         );
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} ray${this.localSurveyEntries.length === 1 ? '' : 's'}</span>`;
         this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
         this.provenanceDetailEl.setAttribute(
           'data-tip',
@@ -6418,7 +6678,35 @@ export class SpectraPane {
     const physB = Math.max(0, Math.min(bounds.maxImpact, r.impactB * bounds.halfBox));
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
-    this.uvLsfSelect.value = c.uvLsf ?? '';
+    const facts = this.spectraFacts(state, this.activeHosted !== null);
+    const rules = spectraControlRules(facts);
+    const shownUvLsf = this.activeHosted
+      ? undefined
+      : effectiveUvLsf(c.uvLsf, getObservatoryState().presetId, facts);
+    this.uvLsfSelect.value = shownUvLsf ?? '';
+    const optionReasons: string[] = [];
+    this.uvLsfSelect.querySelectorAll<HTMLOptionElement>('option[value]').forEach((opt) => {
+      if (!opt.value) return;
+      const reason = rules[`uvLsf:${opt.value}`] ?? null;
+      gateControl(opt, reason);
+      if (reason && !rules.uvLsf) optionReasons.push(`${opt.textContent}: ${reason}`);
+    });
+    // Disabled options never show a tooltip, so the select title carries their reasons (bodies are opt-in).
+    gateControl(this.uvLsfSelect, rules.uvLsf);
+    if (!rules.uvLsf) {
+      this.uvLsfSelect.setAttribute('data-tip-title', optionReasons.length > 0 ? optionReasons.join('. ') : 'UV Line Spread Function');
+    }
+    gateControl(this.rUvInput, rules.rUV);
+    gateControl(this.rEuvInput, rules.rEUV);
+    gateControl(this.rXrayInput, rules.rXray);
+    gateControl(this.snrInput, rules.snr);
+    gateControl(this.obsPresetSelect, rules.preset);
+    gateControl(this.spectraObsPresetSelect, rules.preset);
+    const labels = rayLabels(state.activeObject.scale);
+    const azLabel = this.el.querySelector('[data-slot="azimuth-label"]');
+    if (azLabel) azLabel.textContent = labels.azimuth;
+    const incLabel = this.el.querySelector('[data-slot="inclination-label"]');
+    if (incLabel) incLabel.textContent = labels.inclination;
     // The COS LSF only reaches FUV lines; R (UV) still sets NUV lines and the fits, so it stays visible.
     const lsfRow = this.uvLsfSelect.closest<HTMLElement>('.obs-popover-row');
     if (lsfRow) lsfRow.style.display = c.bandFilter === 'EUV' || c.bandFilter === 'X-ray' ? 'none' : '';
@@ -6443,7 +6731,7 @@ export class SpectraPane {
     this.incInput.value = String(Math.round(r.inclinationDeg));
 
     if (this.impactLabelEl) {
-      this.impactLabelEl.textContent = `Impact b (${bounds.unit})`;
+      this.impactLabelEl.textContent = `${labels.impact} (${bounds.unit})`;
     }
 
     const setVal = (key: string, txt: string) => {
@@ -6461,17 +6749,36 @@ export class SpectraPane {
     setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
     setVal('inclination', `${Math.round(r.inclinationDeg)}°`);
 
+    const salsa = facts.salsaFixed && this.externalSalsaPayload
+      ? { instrument: this.externalSalsaPayload.instrument }
+      : null;
+    const lsfLabel = spectraLsfLabel({
+      lsfMode: facts.lsfMode,
+      uvLsf: shownUvLsf,
+      bandFilter: c.bandFilter,
+      rActive: c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV,
+      salsa,
+    });
     if (this.telemetryPillEl) {
-      const rActive =
-        c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
-      const cosLsf = c.uvLsf && (c.bandFilter === 'ALL' || c.bandFilter === 'UV');
-      const rText = cosLsf ? (c.uvLsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R ${formatCompactR(rActive)}`;
-      this.telemetryPillEl.innerHTML = `<span>${rText}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+      this.telemetryPillEl.innerHTML = `<span>${escapeHtml(lsfLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+    }
+    const status = { lsfLabel, frameReason: rules.frame };
+    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason) {
+      this.lastControlStatus = status;
+      this.onControlStatus?.(status);
     }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
+      // Keep the active filter clickable so the user can always see what it selects.
+      gateControl(btn, btn.dataset.band === c.bandFilter ? null : (rules[`band:${btn.dataset.band}`] ?? null));
     });
+    const frameText = this.el.querySelector('[data-slot="intuition-lead"]');
+    if (frameText) {
+      frameText.textContent = scaleHasDisk(state.activeObject.scale)
+        ? 'Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.'
+        : 'Dips in normalized flux trace intervening gas absorbing background quasar light.';
+    }
 
     this.syncProvenance(state);
 
@@ -6484,6 +6791,135 @@ export class SpectraPane {
     syncToggle('intrinsic', c.showIntrinsic);
     syncToggle('noise', c.showNoise);
     syncToggle('voigt', c.showVoigtFit);
+    syncToggle('fit', Boolean(c.showFitComponents));
+  }
+
+  private fitInputFor(spec: IonSpectrum, st: StudioState): FitInput {
+    const c = st.spectraControls;
+    const bypass = settingsStore.get().lsfMode === 'none';
+    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
+    const cos =
+      !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
+      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? this.castUvLsf(st) ?? null : null;
+    return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
+  }
+
+  /** Match fits to the shown spectra; queue the missing ones and flush the whole queue after 200 ms. */
+  private ensureFits(st: StudioState): void {
+    this.fitShown.clear();
+    if (!st.spectraControls.showFitComponents) return;
+    if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null) return;
+    for (const spec of this.getVisibleSpectra()) {
+      if (spec.noisy.length !== spec.velocity.length || spec.velocity.length < 5) continue;
+      const inp = this.fitInputFor(spec, st);
+      const key = fitCacheKey(inp);
+      const hit = this.fitCache.get(key);
+      if (hit) this.fitShown.set(spec.ionId, hit);
+      else if (!this.fitPending.has(key) && !this.fitFailed.has(key)) {
+        this.fitPending.add(key);
+        this.fitQueue.set(key, inp);
+      }
+    }
+    if (this.fitQueue.size === 0 || this.fitTimer) return;
+    this.fitTimer = window.setTimeout(() => {
+      this.fitTimer = 0;
+      const batch = [...this.fitQueue];
+      this.fitQueue.clear();
+      void this.runFits(batch);
+    }, 200);
+  }
+
+  private async runFits(batch: Array<[string, FitInput]>): Promise<void> {
+    // One controller per switch-on: turning the switch off aborts every batch in flight.
+    const ctl = (this.fitAbort ??= new AbortController());
+    const done = await Promise.allSettled(batch.map(([, inp]) => requestIonFit(inp, ctl.signal)));
+    batch.forEach(([key], i) => {
+      this.fitPending.delete(key);
+      const r = done[i];
+      if (r.status === 'fulfilled') this.fitCache.set(key, r.value);
+      else if (!ctl.signal.aborted) {
+        const msg = String((r.reason as Error)?.message ?? r.reason);
+        this.fitFailed.set(key, `${msg}. Fits run in the HaloSight engine (desktop app or local server).`);
+      }
+    });
+    if (this.fitCache.size > 256) this.fitCache = new Map([...this.fitCache].slice(-128));
+    if (ctl.signal.aborted) return;
+    this.draw();
+    this.syncInspector();
+  }
+
+  /** Model in ink, components in the band colours, centre ticks (dashed: bound/unconstrained; arrow: saturated). */
+  private drawFitOverlay(
+    ctx: CanvasRenderingContext2D,
+    spec: IonSpectrum,
+    fit: IonFit,
+    mapX: (v: number) => number,
+    mapY: (f: number) => number,
+    clip: [number, number, number, number],
+    pal: ThemePalette,
+    isSelected: boolean,
+  ): void {
+    const stroke = (flux: ArrayLike<number>): void => {
+      ctx.beginPath();
+      for (let i = 0; i < spec.velocity.length; i++) {
+        const px = mapX(spec.velocity[i]);
+        const py = mapY(flux[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(...clip);
+    ctx.clip();
+    const cols = pal.curvePalette[spec.band] ?? [pal.gold];
+    ctx.lineWidth = 1;
+    fit.profiles.forEach((p, i) => {
+      if (p.length !== spec.velocity.length) return;
+      ctx.strokeStyle = cols[i % cols.length];
+      stroke(p);
+    });
+    ctx.strokeStyle = pal.textPrimary;
+    ctx.lineWidth = isSelected ? 1.6 : 1.3;
+    stroke(fit.model);
+    const yTop = mapY(1.03);
+    const yBot = mapY(0.9);
+    fit.components.forEach((c, i) => {
+      const x = mapX(c.v);
+      const q = fitQuality(c);
+      ctx.strokeStyle = cols[i % cols.length];
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash(q === 'bound' || q === 'unconstrained' ? [2, 2] : []);
+      ctx.beginPath();
+      ctx.moveTo(x, yTop);
+      ctx.lineTo(x, yBot);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (q === 'sat') {
+        ctx.beginPath();
+        ctx.moveTo(x - 3, yBot - 3);
+        ctx.lineTo(x, yBot + 1);
+        ctx.lineTo(x + 3, yBot - 3);
+        ctx.stroke();
+      }
+    });
+    ctx.restore();
+  }
+
+  private exportFitsCsv(): void {
+    const fits = [...this.fitShown.values()];
+    if (fits.length === 0) return;
+    const st = store.get();
+    const c = st.spectraControls;
+    const meta = [
+      `object: ${st.activeObject.id}`,
+      `ray: ${this.activeHosted?.sid ?? (store.isCustomRayActive() ? 'custom ray' : 'local ray')}`,
+      `source: ${this.lastSource}`,
+      `S/N per resolution element: ${c.snr}`,
+      `velocity window: +-${c.velWindow} km/s`,
+    ];
+    downloadTextFile(fitsToCsv(fits, meta), `halosight_fits_${st.activeObject.id}.csv`, 'text/csv;charset=utf-8');
   }
 
   private scheduleCast(): void {
@@ -6763,7 +7199,7 @@ export class SpectraPane {
         engineMode: st.engineMode,
         object: st.activeObject,
         ray: st.ray,
-        controls: st.spectraControls,
+        controls: { ...st.spectraControls, uvLsf: this.castUvLsf(st) },
         sightlineId: selectedSid,
         customRay: store.isCustomRayActive(),
         matchRayGeometry: store.shouldMatchNearestSightline(),
@@ -6791,8 +7227,7 @@ export class SpectraPane {
       // R or S/N moved while this cast was in flight: catch up without dropping the result.
       const curSt = store.get();
       if (this.buildLsfKey(curSt) !== sentLsfKey) {
-        const hasTabulatedUvLsf =
-          Boolean(curSt.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+        const hasTabulatedUvLsf = Boolean(this.castUvLsf(curSt));
         if (res.source === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(curSt);
         } else {
@@ -6843,8 +7278,29 @@ export class SpectraPane {
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();
+      this.settleCustomRay(st.activeObject.id, selectedSid, res);
+      dispatchSpectraCast({
+        objectId: st.activeObject.id,
+        source: res.source,
+        spectra: res.spectra,
+        losProfile: this.lastLosProfile,
+        hostedImpactKpc: res.hosted && Number.isFinite(res.hosted.bKpc) ? res.hosted.bKpc : null,
+        error: res.error ?? null,
+      });
     } catch (err) {
       if (ctrl.signal.aborted) return;
+      this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
+        source: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      dispatchSpectraCast({
+        objectId: st.activeObject.id,
+        source: null,
+        spectra: [],
+        losProfile: null,
+        hostedImpactKpc: null,
+        error: err instanceof Error ? err.message : 'Sightline synthesis failed',
+      });
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       if (this.retryBarEl && this.retryMsgEl) {
@@ -6852,6 +7308,8 @@ export class SpectraPane {
         this.retryMsgEl.textContent = msg.slice(0, 90);
         this.retryBarEl.hidden = false;
       }
+      if (this.loadingEl) this.loadingEl.hidden = true;
+      if (this.spectra.length === 0 && this.provenanceDetailEl) this.provenanceDetailEl.textContent = 'No spectra';
     }
   }
 
@@ -7113,6 +7571,8 @@ export class SpectraPane {
   }
 
   draw(hoverOnly = false): void {
+    // The retry bar carries the message when a cast failed, so the loading text steps aside.
+    if (this.loadingEl) this.loadingEl.hidden = this.spectra.length > 0 || this.retryBarEl?.hidden === false;
     if (this.viewMode === 'analysis') return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
@@ -7128,6 +7588,7 @@ export class SpectraPane {
 
     const displayCtx = this.ctx;
     const st = store.get();
+    if (!hoverOnly) this.ensureFits(st);
     const pal = readThemePalette(st.theme === 'light');
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -7524,6 +7985,12 @@ export class SpectraPane {
           strokeSeries(spec.velocity, spec.voigtFit);
         }
 
+        // 3b) Fitted components: automatic Rust fit of the noisy spectrum
+        const shownFit = c.showFitComponents ? this.fitShown.get(spec.ionId) : undefined;
+        if (shownFit && shownFit.model.length === spec.velocity.length) {
+          this.drawFitOverlay(ctx, spec, shownFit, mapX, mapY, [plotX, plotY, plotW, plotH], pal, isSelected);
+        }
+
         // 4) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
         const losIsRef =
           !this.lastLosProfile ||
@@ -7590,6 +8057,24 @@ export class SpectraPane {
       const obsState = getObservatoryState();
       const lamObs = observedWavelengthA(spec.wavelengthA, obsState.zObs);
       const outOfBand = !isInObservatoryBand(lamObs, obsState.preset);
+      if (outOfBand) {
+        // Not observable with this instrument at z_obs: dim the profile and say why.
+        ctx.save();
+        ctx.globalAlpha = 0.6;
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fillRect(plotX, plotY, plotW, plotH);
+        ctx.globalAlpha = 1;
+        ctx.font = `500 11px ${UI_FONT}`;
+        ctx.textAlign = 'center';
+        const oobText = `outside ${obsState.preset.shortName} at z = ${obsState.zObs.toFixed(2)}`;
+        const oobW = Math.min(plotW - 8, ctx.measureText(oobText).width) + 8;
+        // Opaque chip so the label never runs into a trough drawn underneath.
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fillRect(plotX + (plotW - oobW) / 2, plotY + plotH - 19, oobW, 16);
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(oobText, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
+        ctx.restore();
+      }
       let isSaturated = false;
       const checkFlux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
       for (let fi = 0; fi < checkFlux.length; fi++) {
@@ -7629,7 +8114,7 @@ export class SpectraPane {
       const leftFontSize = pw >= 165 ? 12.5 : 12;
 
       ctx.font = `600 ${leftFontSize}px ${UI_FONT}`;
-      let leftLabel = spec.label;
+      let leftLabel = spaceIonLabel(spec.label);
       const compactLeftLabel = leftLabel.replace(/\s+\d+(?:\.\d+)?$/, '');
       const compactLeftW = ctx.measureText(compactLeftLabel).width;
 

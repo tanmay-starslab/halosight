@@ -8,7 +8,6 @@ import json
 import sys
 import threading
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1360,7 +1359,6 @@ def test_mcp_bridge_schemas_and_validation_hardening() -> None:
 def test_mcp_nan_json_rejection_and_http_hardening() -> None:
     import io
     import ssl
-    import urllib.error
     from unittest import mock
 
     server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="full_auto")

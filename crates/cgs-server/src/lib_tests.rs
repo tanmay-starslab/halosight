@@ -159,6 +159,36 @@ use std::io::Read;
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.len(), 32 * 32 * 32 * 4);
 
+        // 5b. Exact (pixel-integrated) Wendland C2 deposition is selectable; unknown names are 400.
+        for (dep, status) in [("exact_wendland", StatusCode::OK), ("splash", StatusCode::BAD_REQUEST)] {
+            let body = serde_json::json!({
+                "center_kpc": [0.0, 0.0, 0.0],
+                "half_width_kpc": 150.0,
+                "resolution": 16,
+                "field": "nH",
+                "encoding": "f32",
+                "deposition": dep
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/voxelize")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status, "deposition {dep}");
+            if status == StatusCode::OK {
+                assert_eq!(resp.headers().get("x-cgs-deposition").unwrap(), "exact_wendland");
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(bytes.len(), 16 * 16 * 16 * 4);
+            }
+        }
+
         // 6. GET /api/emission-lines (12 CLOUDY c17.03 lines)
         let resp = app
             .clone()
@@ -210,7 +240,7 @@ use std::io::Read;
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(tel["total_raycasts"].as_u64().unwrap(), 1);
-        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 2);
+        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 3);
     }
 
     #[test]
@@ -2468,6 +2498,55 @@ use std::io::Read;
         assert_eq!(bundle.summary.ion_name, "OVI");
         assert!(!bundle.summary.v_kms.is_empty());
         assert_eq!(bundle.ray_fluxes.len(), 4);
+        // A catalog object_id is served from a synthesized snapshot and must say so.
+        let bundle_json: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle_json["synthetic"], true);
+        assert_eq!(bundle_json["snapshot_source"], "rust-object:cgm-488530");
+        let hist_json: serde_json::Value = serde_json::from_slice(&bytes_h).unwrap();
+        assert_eq!(hist_json["synthetic"], true);
+    }
+
+    #[tokio::test]
+    async fn test_ray_bundle_reports_loaded_snapshot_provenance() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-provenance-{}",
+            std::process::id()
+        ));
+        let body = serde_json::json!({
+            "roi": { "x0_kpc": -30.0, "y0_kpc": -30.0, "x1_kpc": 30.0, "y1_kpc": 30.0,
+                     "depth_start_frac": 0.0, "depth_end_frac": 1.0 },
+            "grid_n": 2, "ion": "OVI"
+        });
+        // (format override, source label, expected synthetic)
+        let cases = [
+            (Some(cgs_core::SimFormat::NumpyNpz), "user-file.npz", false),
+            (None, "demo-cgm", true),
+        ];
+        for (format, source, expect_synth) in cases {
+            let state = AppState::new("ui/dist", &tmp_cache);
+            let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+            if let Some(f) = format {
+                snap.meta.format = f;
+            }
+            state.load_snapshot_blocking(snap, source.to_string());
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ray/bundle")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["snapshot_source"], source);
+            assert_eq!(json["synthetic"], expect_synth, "source {source}");
+            assert_eq!(json["grid_n"], 2);
+        }
     }
 
     #[tokio::test]
@@ -4637,7 +4716,63 @@ use std::io::Read;
 
         // A spice config alone opts in, so a bad one is rejected rather than ignored.
         let resp = app
+            .clone()
             .oneshot(post(serde_json::json!({ "spice": { "frac": 0.05 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // A misspelt key is rejected (axum's JSON data error), not silently defaulted.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_rez": 20 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // SALSA's own keyword names work.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "velocity_res": 20, "absorber_min": 13.5 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
+        assert!(absorbers.iter().all(|a| a["log_n"].as_f64().unwrap() >= 13.5));
+
+        let resp = app.clone().oneshot(post(serde_json::json!({ "include_absorbers": true }))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let default_absorbers = json(resp.into_body().collect().await.unwrap().to_bytes())["absorbers"]
+            .as_array()
+            .expect("absorbers array when requested")
+            .clone();
+
+        // Per-ion map: O VI gets its own limit, every other ion keeps its default.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "log_n_min": { "O VI": 14.0 } } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when spice is sent");
+        assert!(!absorbers.is_empty());
+        for a in absorbers {
+            let ion = cgs_core::IonId::from_name(a["ion"].as_str().unwrap()).unwrap();
+            let min = if ion == cgs_core::IonId::OVI { 14.0 } else { cgs_core::default_log_n_min(ion) };
+            assert!(a["log_n"].as_f64().unwrap() >= min, "{ion:?} below its limit");
+        }
+        // The map must act: the default run has O VI below 14 (gone above), other ions are unchanged.
+        let is_ovi = |a: &&serde_json::Value| a["ion"].as_str().and_then(cgs_core::IonId::from_name) == Some(cgs_core::IonId::OVI);
+        let weak_ovi = default_absorbers.iter().filter(is_ovi).filter(|a| a["log_n"].as_f64().unwrap() < 14.0).count();
+        assert!(weak_ovi > 0, "fixture needs an O VI absorber below 14 for this check");
+        let others = |v: &[serde_json::Value]| v.iter().filter(|a| !is_ovi(a)).cloned().collect::<Vec<_>>();
+        assert_eq!(others(absorbers), others(&default_absorbers));
+
+        // An unknown ion name in the map is a 400, not a silently unused entry.
+        let resp = app
+            .oneshot(post(serde_json::json!({ "spice": { "log_n_min": { "SiIIII": 12.0 } } })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -5438,6 +5573,8 @@ use std::io::Read;
             serde_json::json!({ "num_rays": 16, "spice": { "frac": 1.5 } }),
             serde_json::json!({ "num_rays": 16, "spice": { "velocity_res_kms": -5.0 } }),
             serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": 30.0 } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": { "SiIII": 30.0 } } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": { "NotAnIon": 12.0 } } }),
             serde_json::json!({ "num_rays": 16, "ions": [] }),
             serde_json::json!({ "num_rays": 16, "ions": ["NotAnIon"] }),
             serde_json::json!({ "num_rays": 16, "radial_bins": 0 }),
@@ -6044,6 +6181,29 @@ use std::io::Read;
         assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+        assert!(resolve_portal_fallback_url("ism", "data/gal/../../attacker/p.html").is_none());
+    }
+
+    #[test]
+    fn test_portal_fallback_urls_resolve_per_object_and_https_hosts() {
+        use crate::routes_hosted::resolve_portal_fallback_url;
+        let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/catalog.json").as_deref(),
+            Some(format!("{ism}/RTML_50pc/catalog.json").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("ism", "data/gal/CloudCrush_200pc/s/x.bin").as_deref(),
+            Some(format!("{ism}/CloudCrush_200pc/s/x.bin").as_str())
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("igm", "data/gal/tng50_cosmic_web/catalog.json").as_deref(),
+            Some("https://igm.tanmaysingh.uk/igm/data/gal/tng50_cosmic_web/catalog.json")
+        );
+        assert_eq!(
+            resolve_portal_fallback_url("icm", "data/catalog.json").as_deref(),
+            Some("https://icm.tanmaysingh.uk/tng50/data/catalog.json")
+        );
     }
 
     #[tokio::test]
@@ -6330,6 +6490,47 @@ use std::io::Read;
         assert!(probe_body["eazy_cli"]["name"].is_string());
         assert!(probe_body["sextractor_cli"]["name"].is_string());
         assert!(probe_body["sep_python"]["name"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_bagpipes_run_seeds_from_preset_and_rejects_out_of_range() {
+        let post = |body: serde_json::Value| {
+            let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes-preset"));
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/toolkits/bagpipes/run")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            }
+        };
+
+        // preset_id alone runs that preset, not quiescent_z1 defaults.
+        let (status, json) = post(serde_json::json!({ "preset_id": "jwst_highz_z6" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["request"]["redshift"].as_f64(), Some(6.2));
+        assert_eq!(json["request"]["log10_mass_formed"].as_f64(), Some(9.25));
+        assert_eq!(json["request"]["sfh_kind"], "delayed_tau");
+        assert_eq!(json["engine_used"], "builtin_rust");
+
+        // Supplied keys override the preset.
+        let (_, json) = post(serde_json::json!({ "preset_id": "jwst_highz_z6", "av_mag": 0.5 })).await;
+        assert_eq!(json["request"]["av_mag"].as_f64(), Some(0.5));
+        assert_eq!(json["request"]["redshift"].as_f64(), Some(6.2));
+
+        // Out-of-range values are rejected with the allowed range instead of silently clamped.
+        let (status, json) = post(serde_json::json!({ "redshift": 15.0 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "redshift must be in [0.01, 12], got 15");
     }
 
     #[tokio::test]
@@ -7147,6 +7348,36 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_prospector_run_rejects_unknown_filter_instead_of_prior_only_fit() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-prospector-400"));
+        let post = |payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/prospector/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+        let bad = serde_json::json!({
+            "observed_photometry": [{"filter_id": "F444W", "flux_ujy": 3.0, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.clone().oneshot(post(bad)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("F444W"));
+
+        // Negative (forced-photometry) flux on a known band is accepted and fitted.
+        let ok = serde_json::json!({
+            "observed_photometry": [{"filter_id": "sdss_r0", "flux_ujy": -0.5, "flux_err_ujy": 1.0}]
+        });
+        let resp = app.oneshot(post(ok)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.photometry.iter().filter(|b| b.is_observed).count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
         let app = build_router(state);
@@ -7485,10 +7716,21 @@ use std::io::Read;
                 .unwrap()
         };
 
-        // Periodic 100 kpc box: total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
-        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
-        snap.meta.box_size_kpc = 100.0;
-        snap.meta.periodic = true;
+        // Periodic 100 kpc box: total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request.
+        // The preset is folded into [0, 100)^3 so it is a genuine periodic box (verified_periodic_box).
+        let periodic_demo = |l: f32| {
+            let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+            for v in snap.x_kpc.iter_mut().chain(snap.y_kpc.iter_mut()).chain(snap.z_kpc.iter_mut()) {
+                *v = v.rem_euclid(l).min(l * (1.0 - f32::EPSILON));
+            }
+            for h in snap.hsml_kpc.iter_mut() {
+                *h = h.min(0.01 * l);
+            }
+            snap.meta.box_size_kpc = l as f64;
+            snap.meta.periodic = true;
+            snap
+        };
+        let snap = periodic_demo(100.0);
         state.set_loaded_snapshot_arc(Arc::new(LoadedSnapshot {
             index: SpatialIndex::build(&snap),
             snapshot: snap,
@@ -7505,6 +7747,43 @@ use std::io::Read;
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Inside the wrap limit the ray is tiled and reports it.
+        let resp_ok = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "origin_kpc": [10.0, 20.0, 30.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 1_000.0
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let jok: serde_json::Value =
+            serde_json::from_slice(&resp_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(jok["periodic"], serde_json::json!(true));
+        assert!(jok["n_wraps"].as_u64().unwrap() >= 10);
+        assert_eq!(jok["truncated"], serde_json::json!(false));
+
+        // A periodic ray whose z(s) would pass z = 20 is refused, not run toward the horizon.
+        let resp_hi = app
+            .clone()
+            .oneshot(compound(serde_json::json!({
+                "origin_kpc": [10.0, 20.0, 30.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 25_000.0,
+                "z_start": 19.9
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::BAD_REQUEST);
+        let body_hi = resp_hi.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body_hi).contains("past z = 20"),
+            "z bound must be the reason: {}",
+            String::from_utf8_lossy(&body_hi)
+        );
 
         // Object halos are not periodic: the same request is one bounded chord, never 5000 tiles.
         let resp_obj = app

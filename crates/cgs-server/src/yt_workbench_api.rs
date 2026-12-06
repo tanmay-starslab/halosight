@@ -430,12 +430,7 @@ pub fn locate_yt_worker_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/yt_workbench_worker.py"),
-        PathBuf::from("../scripts/yt_workbench_worker.py"),
-        PathBuf::from("../../scripts/yt_workbench_worker.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/yt_workbench_worker.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("yt_workbench_worker.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 

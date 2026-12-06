@@ -88,6 +88,14 @@ impl CosLsf {
         Self::FUV_RANGE_A.contains(&lambda_a)
     }
 
+    /// Whether `lambda_a` lies inside this grating's tabulated wavelength columns
+    /// (G130M/1291: 1134-1430 A, G160M/1611: 1420-1782 A). Outside, [`Self::kernel`] would
+    /// clamp to the edge column, so callers with observed-frame wavelengths should gate on this.
+    pub fn table_covers(self, lambda_a: f64) -> bool {
+        let wl = &self.table().wavelengths;
+        (wl[0]..=wl[wl.len() - 1]).contains(&lambda_a)
+    }
+
     fn table(self) -> &'static LsfTable {
         static G130M: OnceLock<LsfTable> = OnceLock::new();
         static G160M: OnceLock<LsfTable> = OnceLock::new();
@@ -444,7 +452,7 @@ fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> V
 }
 
 /// Precomputed radix-2 Cooley-Tukey FFT plan with exact per-stage trig twiddles.
-struct Radix2Plan {
+pub(crate) struct Radix2Plan {
     n: usize,
     bit_rev: Vec<usize>,
     tw_re: Vec<f64>,
@@ -452,7 +460,7 @@ struct Radix2Plan {
 }
 
 impl Radix2Plan {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         debug_assert!(n.is_power_of_two() && n >= 2);
         let shift = n.trailing_zeros();
         let mut bit_rev = vec![0usize; n];
@@ -480,7 +488,7 @@ impl Radix2Plan {
         }
     }
 
-    fn fft_inplace<const INVERSE: bool>(&self, re: &mut [f64], im: &mut [f64]) {
+    pub(crate) fn fft_inplace<const INVERSE: bool>(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.n;
         debug_assert_eq!(re.len(), n);
         debug_assert_eq!(im.len(), n);
@@ -798,6 +806,15 @@ mod tests {
         for lam in [770.4, 21.6, 2796.4] {
             assert!(!CosLsf::covers(lam), "{lam} A is outside COS FUV");
         }
+    }
+
+    #[test]
+    fn table_covers_matches_each_grating_table_extent() {
+        let (g130, g160) = (CosLsf::CosG130mLp4, CosLsf::CosG160mLp4);
+        assert!(g130.table_covers(1134.0) && g130.table_covers(1430.0));
+        assert!(!g130.table_covers(1133.9) && !g130.table_covers(1430.1));
+        assert!(g160.table_covers(1420.0) && g160.table_covers(1782.0));
+        assert!(!g160.table_covers(1215.67) && !g160.table_covers(1922.0));
     }
 
     #[test]

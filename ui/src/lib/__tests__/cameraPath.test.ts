@@ -129,7 +129,7 @@ describe('camera path wiring', () => {
     assert.match(viewer, /frameNo = 0;\s*draw\(true\);\s*if \(!isSoftGL\) for \(let k = 1; k < ACC_N; k\+\+\) draw\(true, true\);/);
     // each frame waits for the LOD levels its pose plans at the movie buffer height, and refuses ortho (zoom is not in a pose)
     assert.match(viewer, /const bufH = movieH \|\| /);
-    assert.match(viewer, /await ensure\(\); const keys = plan\.slice\(\);/);
+    assert.match(viewer, /await ensure\(\); const keys = lodQ\.plan\.slice\(\);/);
     assert.match(viewer, /if \(projMode === "ortho"\) throw new Error/);
     const bridge = read('../portals/unified3d/index.html');
     assert.match(bridge, /await viewer\.renderMovieFrame\(/);

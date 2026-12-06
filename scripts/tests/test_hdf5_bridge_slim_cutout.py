@@ -1,0 +1,121 @@
+"""Slimmed cutouts and the radius-crop centre in scripts/hdf5_mmap_bridge.py.
+
+- Slimmed FIRE-2 and SIMBA cutouts carry TNG field names (GFM_*); the code must come from
+  CutoutInfo.Selection["source"] (or Header SimulationName), not from the field names.
+- With a radius and no centre, the crop centres on the densest clump found over every cell with a
+  periodic shrinking sphere, not on a mean of a partial sample that can fall between two clumps.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+h5py = pytest.importorskip("h5py")
+
+BRIDGE = Path(__file__).resolve().parent.parent / "hdf5_mmap_bridge.py"
+TNG_FIELDS = ("GFM_Metallicity", "GFM_Metals", "ElectronAbundance", "NeutralHydrogenAbundance")
+
+
+@pytest.fixture(scope="module")
+def br():
+    spec = importlib.util.spec_from_file_location("hdf5_mmap_bridge", BRIDGE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write(path: Path, coords, box: float, rho=None, source=None, header_extra=None, fields=TNG_FIELDS):
+    """Physical-unit file (z = 0, h = 1, kpc / 1e10 Msun / km/s) in the slim TNG schema."""
+    n = coords.shape[0]
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        for k, v in {
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 1.0,
+            "BoxSize": box,
+            "ComovingIntegrationOn": 0,
+            "UnitLength_in_cm": 3.085678e21,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1e5,
+            "NumPart_ThisFile": np.array([n, 0, 0, 0, 0, 0], dtype=np.int64),
+            "NumPart_Total": np.array([n, 0, 0, 0, 0, 0], dtype=np.int64),
+            "MassTable": np.zeros(6),
+            **(header_extra or {}),
+        }.items():
+            hdr.attrs[k] = v
+        if source is not None:
+            f.create_group("CutoutInfo").attrs["Selection"] = json.dumps({"type": "sphere", "source": source})
+        g = f.create_group("PartType0")
+        g.create_dataset("Coordinates", data=coords)
+        g.create_dataset("Density", data=np.full(n, 1e-6) if rho is None else rho)
+        g.create_dataset("InternalEnergy", data=np.full(n, 100.0))
+        g.create_dataset("Masses", data=np.full(n, 1e-5))
+        for name in fields:
+            shape = (n, 10) if name == "GFM_Metals" else (n,)
+            g.create_dataset(name, data=np.zeros(shape, dtype=np.float32))
+
+
+@pytest.mark.parametrize(
+    ("source", "header_extra", "code"),
+    [
+        ("FIRE-2 m12i_res7100 snapshot 600", None, "GIZMO/FIRE-2"),
+        ("SIMBA m100n1024 snapshot 151 (z=0)", None, "SIMBA"),
+        ("TNG50-1 snapshot 99", None, "AREPO/TNG"),
+        (None, None, "AREPO/TNG"),
+        (None, {"SimulationName": "FIRE-2"}, "GIZMO/FIRE-2"),
+        ("campfire test run", None, "AREPO/TNG"),
+    ],
+)
+def test_slim_cutout_code_comes_from_provenance_not_field_names(br, tmp_path: Path, source, header_extra, code):
+    # The directory name is a FIRE token on purpose: only file attributes may decide the code.
+    d = tmp_path / "FIRE_FINESST"
+    d.mkdir()
+    path = d / "cutout_slim_R400.hdf5"
+    _write(path, np.zeros((10, 3)), 100.0, source=source, header_extra=header_extra)
+    with h5py.File(path, "r") as f:
+        assert br.detect_sim_code(f, str(path))[0] == code
+
+
+def _two_clumps(box: float):
+    """Dense clump of 3000 cells straddling the periodic x edge at (0, 50, 50), and a weaker clump of
+    2000 cells at (50, 50, 50), on top of 20000 diffuse cells. The densest cells sit in the main clump."""
+    rng = np.random.default_rng(7)
+    main = rng.normal(0.0, 1.0, (3000, 3)) + [0.0, 50.0, 50.0]
+    second = rng.normal(0.0, 1.0, (2000, 3)) + [50.0, 50.0, 50.0]
+    bg = rng.uniform(0.0, box, (20000, 3))
+    coords = np.remainder(np.vstack([main, second, bg]), box)
+    rho = np.concatenate([np.full(3000, 1e-2), np.full(2000, 5e-3), np.full(20000, 1e-7)])
+    return coords, rho * rng.uniform(0.9, 1.1, rho.size)
+
+
+def test_shrinking_sphere_picks_the_heavier_clump_across_the_periodic_edge(br) -> None:
+    coords, rho = _two_clumps(100.0)
+    top = np.argsort(rho)[-5000:]
+    c = br._shrinking_sphere_center(coords[top], np.ones(top.size), coords[top[-1]], 100.0)
+    d = br._periodic_diff(c[None, :], np.array([0.0, 50.0, 50.0]), 100.0)[0]
+    assert np.linalg.norm(d) < 1.0, c
+
+
+def test_radius_crop_without_centre_lands_on_the_densest_clump(br, tmp_path: Path) -> None:
+    box = 100.0
+    coords, rho = _two_clumps(box)
+    path = tmp_path / "two_clumps.hdf5"
+    _write(path, coords, box, rho=rho, source="FIRE-2 synthetic")
+    meta, arrays, _s, stats = br.load_parttype0_multifile(str(path), radius_kpc=10.0)
+    d = br._periodic_diff(np.asarray(meta["center_kpc"])[None, :], np.array([0.0, 50.0, 50.0]), box)[0]
+    assert np.linalg.norm(d) < 1.0, meta["center_kpc"]
+    # The crop keeps the main clump (3000 cells, sigma 1 kpc) and none of the second one.
+    assert stats["cropped_by_radius"]
+    assert 3000 <= arrays["x_kpc"].size < 3000 + 200
+
+
+def test_shrinking_sphere_handles_degenerate_input(br) -> None:
+    pts = np.zeros((50, 3)) + 5.0
+    np.testing.assert_allclose(br._shrinking_sphere_center(pts, np.ones(50), pts[0], 10.0), [5.0, 5.0, 5.0])
+    np.testing.assert_allclose(br._shrinking_sphere_center(pts, np.zeros(50), [1.0, 2.0, 3.0], 0.0), [1.0, 2.0, 3.0])

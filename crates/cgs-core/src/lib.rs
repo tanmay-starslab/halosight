@@ -90,6 +90,7 @@ pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod maps;
+pub mod ppv;
 pub(crate) mod math_util;
 pub mod merger_tree;
 pub mod mesa_toolkit;
@@ -141,6 +142,7 @@ pub use subprocess_probe::{
     DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 pub mod snapshot;
+pub mod sph_deposit;
 pub mod starforge_gmc;
 pub mod stellar_evo;
 pub mod stellar_wind;
@@ -169,7 +171,7 @@ pub mod xray_binary;
 pub mod xrism_sz;
 pub mod xspec_toolkit;
 
-pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
+pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, LogNMin, SpiceConfig};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
     GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,
@@ -684,7 +686,8 @@ pub use profiles::{
 };
 pub use project_bundle::{
     build_deeplink_query, build_reproducibility_card, builtin_project_templates,
-    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, parse_deeplink_query,
+    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, halosight_software_bibtex,
+    parse_deeplink_query,
     validate_and_normalize_bundle, CgsProjectBundle, DeepLinkParams, ProjectActiveLabSpec,
     ProjectDatasetSpec, ProjectReproducibilityCard, ProjectSightlineSpec, ProjectTemplateEntry,
     ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,

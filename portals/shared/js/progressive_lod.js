@@ -1,22 +1,15 @@
-// Progressive Multi-Resolution 3D LOD Streaming Controller (Wave 85A)
-// Google Earth / Google Maps style progressive resolution for HaloSight 3D volumes:
-//   Frame 0 (<1 ms): instant coarse analytic/procedural halo prior (gas + stars)
-//   Stage 1 (async): 64^3 preview volume hot-swapped in place
-//   Stage 2 (async): 256^3 full-resolution volume hot-swapped in place
-// Preserves camera orientation, zoom, auto-orbit, transfer function, and overlays.
-// Uses monotonic generation tokens + AbortController to discard stale in-flight fetches.
+// Progressive 3D LOD helpers for the HaloSight volume viewer (Wave 85A, revised).
+//   Frame 0: a procedural placeholder shape (not simulation data), shown only while the first real level loads.
+//   Then each manifest level of the current view is fetched, bound and drawn as it arrives (createLodQueue).
+//   The HUD reports the finest real level that is bound and its real grid size (lodProgressState).
+// The placeholder is never a terminal state: on success it is dropped, on failure it is unbound and the error shown.
 
+// Stage values are the host protocol (Viewport3D.ts CSS keys on data-stage); "preview_64" and "full_256" are
+// historical names: the text shown always comes from the bound manifest level, not from these names.
 export const LOD_STAGE_INSTANT_PRIOR = "instant_prior";
 export const LOD_STAGE_PREVIEW_64 = "preview_64";
 export const LOD_STAGE_FULL_256 = "full_256";
-export const LOD_STAGE_OFFLINE_FALLBACK = "offline_fallback";
-
-export const LOD_STAGE_ORDER = Object.freeze({
-  [LOD_STAGE_INSTANT_PRIOR]: 0,
-  [LOD_STAGE_OFFLINE_FALLBACK]: 0,
-  [LOD_STAGE_PREVIEW_64]: 1,
-  [LOD_STAGE_FULL_256]: 2,
-});
+export const LOD_STAGE_PARTIAL = "partial";
 
 function clampByte(v) {
   if (v <= 0) return 0;
@@ -34,23 +27,16 @@ function hashSeed(str) {
   return h >>> 0;
 }
 
-function isAbortError(err) {
-  if (!err) return false;
-  if (err.cancelled === true || err.aborted === true) return true;
-  const name = typeof err.name === "string" ? err.name : "";
-  return name === "AbortError";
-}
-
 /**
- * Synthesize an instant (<1 ms at n=32) coarse 3D halo prior matching the requested
- * dataset/field so Frame 0 is immediately interactive with visible gas + stars.
+ * Synthesize a coarse procedural halo placeholder (gas + stars) for Frame 0. It contains no simulation data.
+ * Cost: a few milliseconds at n=32 (about 5 ms gas only, 10 ms with stars, measured with node on a cluster CPU).
  *
  * @param {object} [opts]
  * @param {number} [opts.n=32] Grid side length (clamped to [16, 64])
  * @param {string} [opts.field='nH'] Gas field key ('nH', 'T', 'Z', 'OVI', 'HI', etc.)
  * @param {string} [opts.scale='CGM'] Physical scale ('ISM', 'CGM', 'ICM', 'IGM')
  * @param {string|number} [opts.datasetId='default'] Dataset or galaxy identifier for deterministic azimuthal phase
- * @param {boolean} [opts.includeStars=true] Whether to also generate the RGBA stellar prior cube
+ * @param {boolean} [opts.includeStars=true] Whether to also generate the RGBA stellar placeholder cube
  */
 export function generateInstantHaloPrior(opts = {}) {
   const t0 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
@@ -158,329 +144,105 @@ export function generateInstantHaloPrior(opts = {}) {
 }
 
 /**
- * Format a Calm Graphite status descriptor for a given LOD stage.
- * Avoids middle dots, bullets, raw title attributes, and emojis.
+ * HUD descriptor for a progressive-LOD stage. No middle dots, bullets, raw title attributes or emoji.
+ * opts: {level, resolution (the bound level's real n), progress, fieldLabel, pending: [levels], failed: [levels]}
  */
 export function formatLodStatusDescriptor(stage, opts = {}) {
-  const resolution = Number(opts.resolution) || (stage === LOD_STAGE_FULL_256 ? 256 : stage === LOD_STAGE_PREVIEW_64 ? 64 : 32);
-  const progress = Math.max(0, Math.min(1, Number(opts.progress ?? (stage === LOD_STAGE_FULL_256 ? 1 : 0))));
-  const pct = Math.round(progress * 100);
+  const n = Number(opts.resolution) || 0;
+  const size = n ? `${n}³` : "";
+  const level = opts.level ? String(opts.level) : "";
+  const shown = [level, size].filter(Boolean).join(" ");
+  const pct = Math.round(Math.max(0, Math.min(1, Number(opts.progress) || 0)) * 100);
   const fieldLabel = opts.fieldLabel ? `${opts.fieldLabel} ` : "";
+  const list = xs => (Array.isArray(xs) && xs.length ? xs.join(", ") : "");
+  const base = {stage, level, resolution: n, offline: false};
 
   if (stage === LOD_STAGE_FULL_256) {
-    return {
-      stage,
-      label: `Full ${resolution}³`,
-      detail: `${fieldLabel}full ${resolution}³ volume loaded`,
-      tooltip: `Streaming complete: ${fieldLabel}full ${resolution}³ volume active`,
-      progress: 1,
-      resolution,
-      offline: false,
-      settled: true,
-    };
+    return {...base, label: shown || "Loaded", detail: `${fieldLabel}${shown} loaded`.trim(),
+      tooltip: `All levels for this view loaded${shown ? `, finest ${shown}` : ""}`, progress: 1, settled: true};
+  }
+  if (stage === LOD_STAGE_PARTIAL) {
+    const bad = list(opts.failed) || "Some levels";
+    return {...base, label: "Partial", detail: `${fieldLabel}${bad} failed to load, showing ${shown}`.trim(),
+      tooltip: `${bad} failed to load; showing ${shown || "the levels already loaded"}`, progress: 1, settled: true};
   }
   if (stage === LOD_STAGE_PREVIEW_64) {
-    return {
-      stage,
-      label: pct > 0 && pct < 100 ? `Refining ${pct}%` : "Refining",
-      detail: `${fieldLabel}${resolution}³ preview active, streaming full 256³`,
-      tooltip: `Progressive LOD: displaying ${resolution}³ preview while full 256³ streams in background`,
-      progress: Math.max(0.25, progress),
-      resolution,
-      offline: false,
-      settled: false,
-    };
+    const next = list(opts.pending) || "finer levels";
+    return {...base, label: pct > 0 && pct < 100 ? `Refining ${pct}%` : "Refining",
+      detail: `${fieldLabel}${shown} shown, loading ${next}`.trim(), tooltip: `Showing ${shown}, loading ${next}`,
+      progress: Math.max(0.25, pct / 100), settled: false};
   }
-  if (stage === LOD_STAGE_OFFLINE_FALLBACK) {
-    return {
-      stage,
-      label: "Offline Preview",
-      detail: opts.detail || `Remote archive unreachable, showing ${resolution}³ coarse preview`,
-      tooltip: opts.tooltip || `Remote volume archive unreachable; interactive ${resolution}³ coarse preview active`,
-      progress: 1,
-      resolution,
-      offline: true,
-      settled: true,
-    };
-  }
-  return {
-    stage: LOD_STAGE_INSTANT_PRIOR,
-    label: pct > 10 && pct < 100 ? `Preview ${pct}%` : "Preview",
-    detail: `${fieldLabel}coarse preview active, streaming higher resolution`,
-    tooltip: `Progressive LOD: instant ${resolution}³ prior active while higher-resolution volume streams`,
-    progress: Math.max(0.08, progress),
-    resolution,
-    offline: false,
-    settled: false,
-  };
+  return {...base, stage: LOD_STAGE_INSTANT_PRIOR, level: "", resolution: 0,
+    label: pct > 0 && pct < 100 ? `Loading ${pct}%` : "Loading",
+    detail: `${fieldLabel}loading the first level, placeholder shape shown`.trim(),
+    tooltip: "Placeholder shape, not simulation data, until the first level loads",
+    progress: Math.max(0.08, pct / 100), settled: false};
+}
+
+const levelIndex = L => Number(String(L).slice(1)) || 0;
+
+/**
+ * Decide the HUD state from the current plan.
+ * items: one entry per planned cube, {level, n, real, failed, own}; `own` marks the shown field's own cubes
+ * (not stars or weights), whose finest real level is what the HUD reports. Returns null when nothing is bound
+ * and nothing is still loading (the caller reports that error itself).
+ */
+export function lodProgressState(items, progress = 0) {
+  const names = xs => [...new Set(xs.map(x => x.level))];
+  const bound = items.filter(x => x.own && x.real).sort((a, b) => levelIndex(a.level) - levelIndex(b.level));
+  const top = bound[bound.length - 1];
+  const pending = items.filter(x => !x.real && !x.failed), bad = items.filter(x => x.failed);
+  if (!top) return pending.length ? {stage: LOD_STAGE_INSTANT_PRIOR, opts: {progress}} : null;
+  const at = {level: top.level, resolution: Number(top.n) || 0};
+  if (pending.length) return {stage: LOD_STAGE_PREVIEW_64, opts: {...at, progress, pending: names(pending)}};
+  if (bad.length) return {stage: LOD_STAGE_PARTIAL, opts: {...at, failed: names(bad)}};
+  return {stage: LOD_STAGE_FULL_256, opts: at};
 }
 
 /**
- * Create a Progressive Multi-Resolution 3D LOD Controller.
+ * The viewer's staged download queue. `plan` = the keys the current view uses, in priority order; first-frame keys
+ * always start at once (priority 0), at most `par` background keys download at once, keys a newer plan no longer
+ * names are not started, and waiters for them are rejected with {cancelled: true}.
  *
- * Orchestrates:
- *   1. Instant synchronous Frame 0 prior (<1 ms)
- *   2. Optional async 64^3 preview upgrade
- *   3. Async 256^3 full-resolution upgrade
- *   4. Monotonic generation token + AbortController cancellation on switch
- *   5. Graceful offline fallback when remote archive is unreachable
- *
- * @param {object} config
- * @param {function} config.onApplyVolume (volumePayload, meta) => void
- * @param {function} [config.onStatus] (statusDescriptor) => void
- * @param {function} [config.buildPrior] (request) => priorPayload
- * @param {function} [config.fetchPreview64] (request, { signal, onProgress }) => Promise<payload | null>
- * @param {function} config.fetchFull256 (request, { signal, onProgress }) => Promise<payload>
- * @param {number} [config.priorN=32]
+ * cfg: {par, isReady(key), isPending(key), fetch(key, prio) -> Promise, isStopped(), onLoaded(key),
+ *       onFailed(key, err), onSettled(), retryDelayMs = 3000, setTimer = setTimeout}
+ * A failed background key is retried twice (retryDelayMs, then 2x later) while it is still failed;
+ * a cancelled fetch is never counted as a failure.
  */
-export function createProgressiveLodController(config) {
-  if (!config || typeof config.onApplyVolume !== "function") {
-    throw new Error("createProgressiveLodController requires onApplyVolume callback");
+export function createLodQueue(cfg) {
+  const {par, isReady, isPending, fetch, isStopped = () => false} = cfg;
+  const retryDelayMs = cfg.retryDelayMs ?? 3000, setTimer = cfg.setTimer || setTimeout;
+  let plan = [], first = new Set(), active = 0;
+  const failed = new Map(), waiters = new Map(), tries = new Map();
+  function settle(key, err) {
+    const ws = waiters.get(key); if (!ws) return; waiters.delete(key);
+    for (const [res, rej] of ws) (err ? rej(err) : res());
   }
-  if (typeof config.fetchFull256 !== "function") {
-    throw new Error("createProgressiveLodController requires fetchFull256 callback");
+  function wait(key) {
+    if (isReady(key)) return Promise.resolve();
+    if (failed.has(key)) return Promise.reject(failed.get(key));
+    return new Promise((res, rej) => { if (!waiters.has(key)) waiters.set(key, []); waiters.get(key).push([res, rej]); });
   }
-
-  const onApplyVolume = config.onApplyVolume;
-  const onStatus = typeof config.onStatus === "function" ? config.onStatus : () => {};
-  const buildPrior = typeof config.buildPrior === "function"
-    ? config.buildPrior
-    : (req) => generateInstantHaloPrior({
-        n: config.priorN || 32,
-        field: req.field || "nH",
-        scale: req.scale || "CGM",
-        datasetId: req.datasetId || req.snapshotId || "default",
-        includeStars: req.includeStars !== false,
-      });
-  const fetchPreview64 = typeof config.fetchPreview64 === "function" ? config.fetchPreview64 : null;
-  const fetchFull256 = config.fetchFull256;
-
-  let generation = 0;
-  let activeAbort = null;
-  let disposed = false;
-  let state = {
-    generation: 0,
-    request: null,
-    stage: null,
-    resolution: 0,
-    offline: false,
-    settled: false,
-    progress: 0,
-    label: "",
-    detail: "",
-    tooltip: "",
-  };
-
-  function emitStatus(stage, opts = {}) {
-    const desc = formatLodStatusDescriptor(stage, opts);
-    state = {
-      ...state,
-      ...desc,
-      generation: opts.generation ?? generation,
-      request: opts.request !== undefined ? opts.request : state.request,
-      error: opts.error ?? null,
-    };
-    onStatus({ ...state });
-  }
-
-  function cancel() {
-    generation += 1;
-    if (activeAbort) {
-      try {
-        activeAbort.abort();
-      } catch {
-        // ignore abort errors
-      }
-      activeAbort = null;
+  function pump() {
+    if (isStopped()) return;
+    for (const key of plan) {
+      if (isReady(key) || isPending(key) || failed.has(key)) continue;
+      const isFirst = first.has(key); if (!isFirst && active >= par) break;
+      active++;
+      Promise.resolve(fetch(key, isFirst ? 0 : 1)).then(() => { cfg.onLoaded?.(key); settle(key, null); },
+        x => { if (x?.cancelled) { settle(key, x); return; }
+          failed.set(key, x); cfg.onFailed?.(key, x); settle(key, x);
+          const n = (tries.get(key) || 0) + 1; tries.set(key, n);
+          if (!isFirst && n <= 2) setTimer(() => { if (!isStopped() && failed.get(key) === x) { failed.delete(key); pump(); } }, retryDelayMs * n); })
+        .finally(() => { active--; if (!isStopped()) { cfg.onSettled?.(); pump(); } });
     }
   }
-
-  function dispose() {
-    disposed = true;
-    cancel();
-  }
-
-  /**
-   * Begin progressive multi-resolution load for a dataset/snapshot/field.
-   * Synchronously applies Frame 0 instant prior before returning a Promise
-   * that resolves when streaming finishes (or is superseded/aborted).
-   */
-  function load(request = {}) {
-    if (disposed) {
-      return Promise.resolve({ cancelled: true, generation, stage: state.stage });
+  function setPlan(keys, firstKeys = []) {
+    for (const [key, ws] of [...waiters]) if (!keys.includes(key)) {
+      waiters.delete(key);
+      for (const w of ws) w[1](Object.assign(new Error("superseded by a newer view"), {cancelled: true}));
     }
-
-    // Cancel any previous in-flight LOD stream
-    cancel();
-    const gen = generation;
-    const ac = new AbortController();
-    activeAbort = ac;
-    const signal = ac.signal;
-    const req = {
-      datasetId: request.datasetId ?? "default",
-      snapshotId: request.snapshotId ?? "snap0",
-      field: request.field ?? "nH",
-      fieldLabel: request.fieldLabel ?? "",
-      scale: request.scale ?? "CGM",
-      includeStars: request.includeStars !== false,
-      ...request,
-    };
-
-    const isCurrent = () => !disposed && gen === generation && !signal.aborted;
-
-    // ---- Stage 0: Synchronous Instant Prior (<1 ms, Frame 0 never blank) ----
-    const prior = buildPrior(req);
-    const priorN = Number(prior?.n) || config.priorN || 32;
-    let bestStage = LOD_STAGE_INSTANT_PRIOR;
-    let bestResolution = priorN;
-
-    onApplyVolume(prior, {
-      stage: LOD_STAGE_INSTANT_PRIOR,
-      generation: gen,
-      request: req,
-      preserveViewState: true,
-      resolution: priorN,
-    });
-    emitStatus(LOD_STAGE_INSTANT_PRIOR, {
-      generation: gen,
-      request: req,
-      resolution: priorN,
-      progress: 0.08,
-      fieldLabel: req.fieldLabel,
-    });
-
-    // ---- Stage 1 & 2: Asynchronous Progressive Refinement ----
-    const run = (async () => {
-      let previewOk = false;
-      let lastError = null;
-
-      if (fetchPreview64) {
-        try {
-          const preview = await fetchPreview64(req, {
-            signal,
-            onProgress: (frac) => {
-              if (!isCurrent()) return;
-              const p = 0.08 + 0.37 * Math.max(0, Math.min(1, Number(frac) || 0));
-              emitStatus(LOD_STAGE_INSTANT_PRIOR, {
-                generation: gen,
-                request: req,
-                resolution: priorN,
-                progress: p,
-                fieldLabel: req.fieldLabel,
-              });
-            },
-          });
-          if (!isCurrent()) {
-            return { cancelled: true, generation: gen, stage: state.stage };
-          }
-          if (preview) {
-            const pN = Number(preview.n) || 64;
-            bestStage = LOD_STAGE_PREVIEW_64;
-            bestResolution = pN;
-            previewOk = true;
-            onApplyVolume(preview, {
-              stage: LOD_STAGE_PREVIEW_64,
-              generation: gen,
-              request: req,
-              preserveViewState: true,
-              resolution: pN,
-            });
-            emitStatus(LOD_STAGE_PREVIEW_64, {
-              generation: gen,
-              request: req,
-              resolution: pN,
-              progress: 0.48,
-              fieldLabel: req.fieldLabel,
-            });
-          }
-        } catch (err) {
-          if (!isCurrent()) {
-            return { cancelled: true, generation: gen, stage: state.stage };
-          }
-          lastError = err;
-          // Preview failed (including per-stage timeout AbortError), continue attempting full resolution
-        }
-      }
-
-      try {
-        const full = await fetchFull256(req, {
-          signal,
-          onProgress: (frac) => {
-            if (!isCurrent()) return;
-            const base = previewOk ? 0.48 : 0.12;
-            const p = base + (0.98 - base) * Math.max(0, Math.min(1, Number(frac) || 0));
-            emitStatus(previewOk ? LOD_STAGE_PREVIEW_64 : LOD_STAGE_INSTANT_PRIOR, {
-              generation: gen,
-              request: req,
-              resolution: bestResolution,
-              progress: p,
-              fieldLabel: req.fieldLabel,
-            });
-          },
-        });
-        if (!isCurrent()) {
-          return { cancelled: true, generation: gen, stage: state.stage };
-        }
-        if (full) {
-          const fullN = Number(full.n) || 256;
-          bestStage = LOD_STAGE_FULL_256;
-          bestResolution = fullN;
-          onApplyVolume(full, {
-            stage: LOD_STAGE_FULL_256,
-            generation: gen,
-            request: req,
-            preserveViewState: true,
-            resolution: fullN,
-          });
-          emitStatus(LOD_STAGE_FULL_256, {
-            generation: gen,
-            request: req,
-            resolution: fullN,
-            progress: 1,
-            fieldLabel: req.fieldLabel,
-          });
-          if (activeAbort === ac) activeAbort = null;
-          return { cancelled: false, generation: gen, stage: LOD_STAGE_FULL_256, resolution: fullN };
-        }
-      } catch (err) {
-        if (!isCurrent()) {
-          return { cancelled: true, generation: gen, stage: state.stage };
-        }
-        lastError = err;
-      }
-
-      // Graceful offline fallback: keep best rendered coarse/preview volume on screen
-      if (!isCurrent()) {
-        return { cancelled: true, generation: gen, stage: state.stage };
-      }
-      if (activeAbort === ac) activeAbort = null;
-      emitStatus(LOD_STAGE_OFFLINE_FALLBACK, {
-        generation: gen,
-        request: req,
-        resolution: bestResolution,
-        progress: 1,
-        fieldLabel: req.fieldLabel,
-        error: lastError ? String(lastError.message || lastError) : "Remote volume unavailable",
-      });
-      return {
-        cancelled: false,
-        offline: true,
-        generation: gen,
-        stage: LOD_STAGE_OFFLINE_FALLBACK,
-        resolution: bestResolution,
-        previousStage: bestStage,
-        error: lastError,
-      };
-    })();
-
-    return run;
+    plan = keys; first = new Set(firstKeys); failed.clear(); pump();
   }
-
-  return {
-    load,
-    cancel,
-    dispose,
-    getGeneration: () => generation,
-    getState: () => ({ ...state }),
-  };
+  return {setPlan, pump, wait, failed, get plan() { return plan; }, get active() { return active; }};
 }

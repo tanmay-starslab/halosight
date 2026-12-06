@@ -155,8 +155,12 @@ mod tests {
         assert!((z_spec - 2.55).abs() < 0.03, "unexpected z_spec={z_spec}");
         assert!(val["spectrum"].as_array().unwrap().len() >= 100);
         assert!(val["pz_curve"].as_array().unwrap().len() >= 50);
-        assert_eq!(val["lines"].as_array().unwrap().len(), 9);
+        // 10 lines: [SII] is fitted as the 6716/6731 doublet.
+        assert_eq!(val["lines"].as_array().unwrap().len(), 10);
         assert_eq!(val["balmer"]["available"], true);
+        assert!(val["balmer"]["ebv_err_mag"].as_f64().unwrap() > 0.0);
+        assert_eq!(val["z_quality"], "ok");
+        assert!(val["z_err"].as_f64().unwrap() > 0.0);
         assert!(val["run_msaexp_py"]
             .as_str()
             .unwrap()

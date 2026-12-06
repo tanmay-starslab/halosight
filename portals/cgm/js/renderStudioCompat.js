@@ -160,6 +160,9 @@ export function attachRenderStudioParity(ctx) {
   layer.starPointSize = layer.starPointSize ?? 1.0;
   layer.starBloom = layer.starBloom ?? 0.0;
   layer.dustStrength = layer.dustStrength ?? 1.0;
+  /* No analytic dust disk in any fork: uDustObj = 1 makes dustDiskKv draw only deposited dust, as the CGM viewer does.
+     shortcut: the synced ICM viewer3d.js still carries the fixed 22 kpc sheet; drop this once icm-atlas removes it */
+  if (U?.uDustObj) U.uDustObj.value = 1;
 
   function setStarsCompat(o = {}) {
     const dustStr = o.dustStrength ?? o.dustOpacity;

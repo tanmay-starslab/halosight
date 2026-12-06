@@ -240,6 +240,58 @@ fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
     resolved
 }
 
+/// The first candidate holding `marker` (the file or folder the server checks for).
+fn resolve_bundled_dir_from_candidates(candidates: &[PathBuf], marker: &str) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|dir| dir.join(marker).exists())
+        .cloned()
+}
+
+/// Bundled folders the embedded server finds through an env var: (folder, var, marker).
+/// `_runtime` is the marker `cgs_server::labs_api::locate_toolkits_dir` checks; the scripts marker
+/// is one of the upstream workers the server spawns.
+const BUNDLED_DIRS: &[(&str, &str, &str)] = &[
+    ("toolkits", "CGS_TOOLKITS_DIR", "_runtime"),
+    ("scripts", "CGS_SCRIPTS_DIR", "upstream_spec_worker.py"),
+];
+
+/// Points the embedded server at the bundled `toolkits/` (lab framework, env locks, pinned uv
+/// archive) and `scripts/` (upstream workers, bridges) unless the user's env var already names a
+/// valid one; the server's fallbacks are cwd-relative, which a shipped app lacks.
+fn export_bundled_dirs(app: &tauri::App) {
+    for (folder, var, marker) in BUNDLED_DIRS {
+        let user_set =
+            std::env::var_os(var).is_some_and(|p| PathBuf::from(p).join(marker).exists());
+        if user_set {
+            continue;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(res_dir) = app.path().resource_dir() {
+            candidates.push(res_dir.join(folder));
+            candidates.push(res_dir.join("_up_").join(folder));
+            candidates.push(res_dir.join("resources").join(folder));
+        }
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join(folder));
+                candidates.push(exe_dir.join("../Resources").join(folder));
+                candidates.push(exe_dir.join("../Resources/_up_").join(folder));
+                candidates.push(exe_dir.join("../lib/HaloSight").join(folder));
+                candidates.push(exe_dir.join("../lib/halosight").join(folder));
+            }
+        }
+        candidates.push(PathBuf::from("..").join(folder));
+        candidates.push(PathBuf::from(folder));
+        match resolve_bundled_dir_from_candidates(&candidates, marker) {
+            Some(dir) => std::env::set_var(var, dir),
+            None => eprintln!(
+                "HaloSight desktop warning: no bundled {folder}/ folder found; upstream labs are unavailable"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct EmbeddedServerConfig {
     port: u16,
@@ -333,32 +385,8 @@ async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
 
 fn generate_launch_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut urandom = std::fs::File::open("/dev/urandom")
-            .map_err(|e| format!("failed opening /dev/urandom for desktop token: {e}"))?;
-        urandom
-            .read_exact(&mut bytes)
-            .map_err(|e| format!("failed reading desktop token from /dev/urandom: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (chunk_idx, chunk) in bytes.chunks_mut(8).enumerate() {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u32(pid);
-            hasher.write_u128(nanos);
-            hasher.write_usize(chunk_idx);
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-        }
-    }
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("failed reading desktop token from the OS random source: {e}"))?;
     let mut out = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write;
@@ -516,14 +544,28 @@ fn start_embedded_server(
     }
 }
 
-/// The desktop UI (tauri://localhost) and the embedded server or Vite dev server on loopback.
+/// The desktop UI (tauri://localhost), the embedded server on its own loopback port, and in debug
+/// builds the Vite dev server (devUrl). Any other loopback port is another local program.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_app_origin(url: &tauri::Url) -> bool {
-    match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+fn is_app_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http", Some("127.0.0.1")) => server_port.is_some() && url.port() == server_port,
+        ("http", Some("localhost")) => dev && url.port() == Some(5173),
         _ => false,
     }
+}
+
+/// Port of the running embedded server; `None` until setup has started it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn embedded_server_port<R: tauri::Runtime, M: Manager<R>>(manager: &M) -> Option<u16> {
+    manager
+        .try_state::<EmbeddedServerState>()?
+        .config
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|c| c.port)
 }
 
 fn main() {
@@ -536,7 +578,8 @@ fn main() {
         .manage(EmbeddedServerState {
             config: server_config_slot,
         })
-        .plugin(tauri_plugin_updater::Builder::new().build());
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init());
 
     // Grant the camera only, and only while the webview shows the app's own pages (it can still navigate to
     // external sites, e.g. the OpenRouter OAuth page). Linux: WebKitGTK has no prompt and denies unhandled
@@ -548,7 +591,11 @@ fn main() {
         match kind {
             // wry grants an audio+video request if any kind returns Allow, so deny the microphone explicitly.
             PermissionKind::Microphone => PermissionResponse::Deny,
-            PermissionKind::Camera if webview.url().is_ok_and(|u| is_app_origin(&u)) => {
+            PermissionKind::Camera
+                if webview.url().is_ok_and(|u| {
+                    is_app_origin(&u, embedded_server_port(&webview), cfg!(debug_assertions))
+                }) =>
+            {
                 PermissionResponse::Allow
             }
             PermissionKind::Camera => PermissionResponse::Deny,
@@ -590,6 +637,8 @@ fn main() {
 
             let portals_dir = resolve_portals_dir(app);
             let docs_dir = resolve_docs_dir(app);
+            // Before the server thread starts, so no other thread reads the environment meanwhile.
+            export_bundled_dirs(app);
             let handle =
                 start_embedded_server(portals_dir, docs_dir, Some(100_000)).map_err(|err| {
                     std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
@@ -768,10 +817,20 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_camera_grant_only_for_app_origins() {
-        let ok = |u: &str| is_app_origin(&tauri::Url::parse(u).expect("url"));
+        let url = |u: &str| tauri::Url::parse(u).expect("url");
+        let ok = |u: &str| is_app_origin(&url(u), Some(38241), false);
         assert!(ok("tauri://localhost/"));
         assert!(ok("http://127.0.0.1:38241/portals/unified3d/index.html"));
-        assert!(ok("http://localhost:5173/"));
+        // Another local program on a different loopback port is not the app.
+        assert!(!ok("http://127.0.0.1:38242/portals/unified3d/index.html"));
+        assert!(!ok("http://127.0.0.1/"));
+        // Before the embedded server is up, no loopback page counts as the app.
+        assert!(!is_app_origin(&url("http://127.0.0.1:38241/"), None, false));
+        // The Vite dev server counts only in debug builds, and only on its devUrl port.
+        assert!(!ok("http://localhost:5173/"));
+        assert!(is_app_origin(&url("http://localhost:5173/"), Some(38241), true));
+        assert!(!is_app_origin(&url("http://localhost:5174/"), Some(38241), true));
+        assert!(!is_app_origin(&url("http://localhost:38241/"), Some(38241), true));
         assert!(!ok("https://example.com/"));
         assert!(!ok("http://127.0.0.1.example.com/"));
         assert!(!ok("tauri://evil.example/"));
@@ -787,6 +846,55 @@ mod tests {
         assert!(!ok("about:blank"));
     }
 
+    /// Pop-outs (window.open / target=_blank to the app or the embedded server) open as Tauri windows;
+    /// every other URL is denied here and goes to the system browser through the opener plugin.
+    #[test]
+    fn test_new_window_scope_admits_only_app_and_loopback_pages() {
+        use tauri::utils::config::{OnNewWindow, WindowConfig};
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let windows = conf["app"]["windows"].as_array().expect("windows");
+        assert_eq!(windows.len(), 1);
+        let window: WindowConfig = serde_json::from_value(windows[0].clone()).expect("window");
+        assert_eq!(window.label, "main");
+        let urls = match window.on_new_window {
+            OnNewWindow::AllowTauriWindow { urls: Some(urls) } => urls,
+            other => panic!("expected allowTauriWindow with a url scope, got {other:?}"),
+        };
+        let allowed = |u: &str| {
+            let u = tauri::Url::parse(u).expect("url");
+            urls.iter().any(|scope| scope.test(&u))
+        };
+        assert!(allowed("tauri://localhost/?toolkit=phoebe&preset=detached"));
+        assert!(allowed("http://tauri.localhost/?workspace=spectra&popout=1"));
+        assert!(allowed("http://127.0.0.1:49152/docs/?theme=dark&token=abc"));
+        assert!(allowed("http://127.0.0.1:49152/portals/unified3d/index.html?token=abc#scene=2"));
+        assert!(!allowed("https://github.com/tanmay-starslab/halosight/releases"));
+        assert!(!allowed("http://127.0.0.1.evil.example/"));
+        assert!(!allowed("http://127.0.0.1:1@evil.example/"));
+        assert!(!allowed("http://localhost:49152/"));
+        assert!(!allowed("tauri://localhost.evil.example/"));
+        assert!(!allowed("https://127.0.0.1:49152/"));
+        assert!(!allowed("file:///etc/passwd"));
+        assert!(!allowed("javascript:alert(1)"));
+    }
+
+    /// The main window gets native events and https links only; no core:default (menu, tray, window, webview).
+    #[test]
+    fn test_capability_is_least_privilege() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).expect("capability");
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            cap["permissions"],
+            serde_json::json!([
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
+                { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
+            ])
+        );
+    }
+
     #[test]
     fn test_updater_requires_nonempty_pubkey() {
         let parse = |v: &str| {
@@ -799,6 +907,59 @@ mod tests {
         assert!(updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#
         )));
+    }
+
+    #[test]
+    fn test_resolve_bundled_dirs_need_their_marker() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-tauri-toolkits-test-{stamp}"));
+        let empty = root.join("toolkits");
+        let bundled = root.join("_up_").join("toolkits");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(bundled.join("_runtime")).unwrap();
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&empty), "_runtime"),
+            None
+        );
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(&[empty, bundled.clone()], "_runtime"),
+            Some(bundled)
+        );
+
+        let scripts = root.join("_up_").join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let (_, _, marker) = BUNDLED_DIRS.iter().find(|d| d.0 == "scripts").unwrap();
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&scripts), marker),
+            None
+        );
+        std::fs::write(scripts.join(marker), "").unwrap();
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&scripts), marker),
+            Some(scripts)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The desktop bundle ships the lab framework, else the PyNeb window opens on a 503.
+    #[test]
+    fn test_bundle_ships_toolkits() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        assert_eq!(conf["bundle"]["resources"]["../toolkits"], "toolkits");
+        // Upstream workers and bridges; the server finds them through CGS_SCRIPTS_DIR.
+        assert_eq!(conf["bundle"]["resources"]["../scripts"], "scripts");
+        for (_, _, marker) in BUNDLED_DIRS {
+            let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            assert!(
+                repo.join("toolkits").join(marker).exists()
+                    || repo.join("scripts").join(marker).exists(),
+                "{marker} is not in the repo"
+            );
+        }
     }
 
     #[test]

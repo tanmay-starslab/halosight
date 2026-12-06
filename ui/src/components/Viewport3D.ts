@@ -5,6 +5,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -12,11 +13,13 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { CosmicObject, StudioState } from '../types';
+import type { CosmicObject, LayerState, StudioState } from '../types';
+import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
   gateControl,
   publishView3dRules,
+  starLayerBackSync,
   type View3dRules,
   type View3dRulesMessage,
   type View3dView,
@@ -125,7 +128,7 @@ function ensureLodHudStyles(): void {
 .cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
   background: #4ade80;
 }
-.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+.cgs-lod-hud[data-stage="partial"] .cgs-lod-hud-dot {
   background: #94a3b8;
 }
 .cgs-lod-hud-bar {
@@ -726,6 +729,8 @@ export class Viewport3D {
   private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
+  /** store.layers as last sent to the iframe; the layers branch posts only what differs from it. */
+  private lastSentLayers: LayerState | null = null;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
@@ -761,6 +766,7 @@ export class Viewport3D {
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private customRayListeners = new Set<(ray: CustomRayRequest) => void>();
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
@@ -969,9 +975,20 @@ export class Viewport3D {
       }
 
       if (changed.has('uiMode')) {
-        this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        // Sent before ready too: it only flips the iframe's data-ui-mode, which hides the 3D rail under the Explorer picker.
+        this.postRaw({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
+        if (state.uiMode !== 'explorer') {
+          // Leaving explorer: the iframe shows the last explorer layer's quantity (vmag, Bmag, ...); show research's.
+          this.pendingExplorerLayer = null;
+          this.setSpecies(state.activeField);
+          // Explorer layers also force stars and dust on (STAR_MIX in unified3d); put research's choices back.
+          for (const k of ['stars', 'dust'] as const) {
+            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
+          }
+          this.setStarRender({ mix: state.layers.starMix, mu0: state.layers.starMu0, dustStrength: state.layers.dustOpacity });
+        }
       }
 
       if (
@@ -989,19 +1006,15 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
+        const prevLayers = takeLayerResync() ? null : this.lastSentLayers;
+        this.lastSentLayers = state.layers;
         if (this.ignoreNextLayerSync) {
           this.ignoreNextLayerSync = false;
         } else {
-          for (const k of ['gas', 'stars', 'dust', 'dustLaw'] as const) {
-            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
-          }
-          this.setStarRender({
-            mix: state.layers.starMix,
-            mu0: state.layers.starMu0,
-            dustStrength: state.layers.dustOpacity,
-          });
-          this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
-          this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+          // Only the keys that changed: re-posting the rest would undo Explorer, drawer and Render Studio choices.
+          const plan = layerSyncPlan(prevLayers, state.layers);
+          for (const msg of plan.toggles) this.post(msg);
+          if (plan.starRender) this.setStarRender(plan.starRender);
         }
         this.renderStudioPanel?.syncExternalState({
           showVirialSphere: state.layers.virialShell,
@@ -1579,6 +1592,7 @@ export class Viewport3D {
 
   private syncLiveStateAfterReady(): void {
     const state = store.get();
+    this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
@@ -1595,6 +1609,7 @@ export class Viewport3D {
     });
     this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
     this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+    takeLayerResync(); // every layer key was just sent: a resync requested while unmounted must not fire on a later toggle
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -2393,6 +2408,25 @@ export class Viewport3D {
       if (lost.changed) {
         this.post({ type: 'cgs:set-adaptive-quality', ...lost.directive });
       }
+    } else if (msg.type === 'cgs:custom-ray-hello') {
+      this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject) });
+    } else if (msg.type === 'cgs:custom-ray') {
+      const v = validateCustomRay(msg);
+      if (!v.ok) {
+        this.postCustomRayResult(typeof msg.id === 'string' ? msg.id : '', false, v.error);
+      } else if (this.customRayListeners.size === 0) {
+        this.postCustomRayResult(v.ray.id, false, 'custom rays are not available in this view');
+      } else {
+        for (const cb of this.customRayListeners) {
+          try {
+            cb(v.ray);
+          } catch (err) {
+            // never leave the picker waiting on a listener that threw
+            console.error('custom ray failed', err);
+            this.postCustomRayResult(v.ray.id, false, err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
     } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
       const nx = Number(msg.nx);
       const ny = Number(msg.ny);
@@ -2446,7 +2480,17 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:view3d-rules') {
       if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
-        this.applyView3dRules({ rules: msg.rules as View3dRules, view: msg.view as View3dView });
+        const view = msg.view as View3dView;
+        // The viewer is the truth for the star layer (drawer, Render Studio): mirror it so the menu and saved
+        // sessions match, without echoing it back to the iframe. Not before the ready sync: until then the viewer
+        // holds its defaults, and copying them would make the ready sync post them over the user's layers.
+        const st = store.get();
+        const starPatch = this.iframeReady ? starLayerBackSync(view, st.layers, st.uiMode) : null;
+        if (starPatch) {
+          this.ignoreNextLayerSync = true;
+          store.updateLayers(starPatch);
+        }
+        this.applyView3dRules({ rules: msg.rules as View3dRules, view });
       }
     } else if (msg.type === 'cgs:splat-render-mode-state') {
       const nextEngine =
@@ -2540,12 +2584,16 @@ export class Viewport3D {
     settled: boolean;
   }): void {
     if (this.destroyed) return;
+    if (info.stage === 'idle') {
+      // the viewer has no level to report (a failed first load): no HUD
+      if (this.lodHudEl) this.lodHudEl.hidden = true;
+      return;
+    }
     ensureLodHudStyles();
     if (!this.lodHudEl) {
       const hud = document.createElement('div');
       hud.className = 'cgs-lod-hud';
-      hud.setAttribute('role', 'status');
-      hud.setAttribute('aria-live', 'polite');
+      // not a live region: it is rewritten several times a second; the iframe announces stage changes once
       hud.setAttribute('data-tooltip', info.tooltip);
 
       const dot = document.createElement('span');
@@ -2708,6 +2756,19 @@ export class Viewport3D {
     return () => {
       this.rayPickListeners.delete(cb);
     };
+  }
+
+  /** Two-point rays submitted from the 3D picker card (already validated). */
+  onCustomRay(cb: (ray: CustomRayRequest) => void): () => void {
+    this.customRayListeners.add(cb);
+    return () => {
+      this.customRayListeners.delete(cb);
+    };
+  }
+
+  /** Tell the 3D picker card how its ray went (it shows the message and stops waiting). */
+  postCustomRayResult(id: string, ok: boolean, message: string): void {
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message });
   }
 
   onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {
