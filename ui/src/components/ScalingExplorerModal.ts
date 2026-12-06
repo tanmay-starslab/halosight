@@ -1712,9 +1712,10 @@ export class ScalingExplorerModal {
         const rowsHtml = g.fields
           .map((f) => {
             const valText =
-              f.value !== null && Number.isFinite(f.value)
+              f.str_value ??
+              (f.value !== null && Number.isFinite(f.value)
                 ? formatAxisNumber(f.value)
-                : f.str_value ?? 'N/A';
+                : 'N/A');
             const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
             return `
               <div class="se-dossier-row" data-tooltip="${escapeHtml(f.description || f.key)}">

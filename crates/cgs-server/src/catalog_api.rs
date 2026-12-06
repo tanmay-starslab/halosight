@@ -61,6 +61,8 @@ struct BridgeExtractPayload {
     name: String,
     path: String,
     family: String,
+    #[serde(default)]
+    group: Option<String>,
     snapshot_num: Option<i32>,
     id_column: String,
     row_ids: Vec<i64>,
@@ -510,8 +512,18 @@ fn load_single_hdf5_table(
         })
         .collect();
 
+    let id = match parsed
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && *g != "/")
+    {
+        Some(g) => format!("{}:{}:{}", family.short_prefix(), parsed.name, g),
+        None => format!("{}:{}", family.short_prefix(), parsed.name),
+    };
+
     Ok(CatalogTable {
-        id: format!("{}:{}", family.short_prefix(), parsed.name),
+        id,
         name: parsed.name,
         path: parsed.path,
         family,
@@ -632,7 +644,9 @@ pub async fn catalog_load_handler(
     Json(req): Json<CatalogLoadRequest>,
 ) -> Response {
     let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
+    let mutation_guard = state.catalog_mutation_lock.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let _mutation_guard = mutation_guard;
         let new_tables = load_catalog_tables_blocking(&req, &allowed_roots)?;
         let mut combined = if req.append {
             let existing = state
@@ -644,9 +658,14 @@ pub async fn catalog_load_handler(
             Vec::new()
         };
 
-        // Deduplicate by path when appending
+        // Deduplicate by canonical path + snapshot + table id (includes group) + id_column when appending
         for tbl in new_tables {
-            if let Some(pos) = combined.iter().position(|t| t.path == tbl.path && t.snapshot_num == tbl.snapshot_num) {
+            if let Some(pos) = combined.iter().position(|t| {
+                t.path == tbl.path
+                    && t.snapshot_num == tbl.snapshot_num
+                    && t.id == tbl.id
+                    && t.id_column == tbl.id_column
+            }) {
                 combined[pos] = tbl;
             } else {
                 combined.push(tbl);
@@ -753,6 +772,7 @@ pub async fn catalog_subhalo_dossier_handler(
 
 
 pub async fn catalog_clear_handler(State(state): State<AppState>) -> Response {
+    let _mutation_guard = state.catalog_mutation_lock.lock().await;
     // Drop the exclusive write lock immediately after clearing.
     match state.catalog_store.write() {
         Ok(mut guard) => {
@@ -1448,5 +1468,347 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_catalog_concurrent_append_loads_and_load_clear_serialize_cleanly() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r15-catalog-race");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let csv_a = tmp.join("a.csv");
+        let csv_b = tmp.join("b.csv");
+        std::fs::write(&csv_a, "SubfindID,ValA\n1,10.0\n2,20.0\n").unwrap();
+        std::fs::write(&csv_b, "SubfindID,ValB\n1,100.0\n2,200.0\n").unwrap();
+
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        // Two concurrent append:true loads must both survive without clobbering each other
+        for iter in 0..5 {
+            let clr = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/catalog/clear")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(clr.status(), StatusCode::OK);
+
+            let req_a = Request::builder()
+                .method("POST")
+                .uri("/api/catalog/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "paths": [csv_a.to_string_lossy().as_ref()],
+                        "append": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let req_b = Request::builder()
+                .method("POST")
+                .uri("/api/catalog/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "paths": [csv_b.to_string_lossy().as_ref()],
+                        "append": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+
+            let (resp_a, resp_b) = tokio::join!(app.clone().oneshot(req_a), app.clone().oneshot(req_b));
+            assert_eq!(resp_a.unwrap().status(), StatusCode::OK);
+            assert_eq!(resp_b.unwrap().status(), StatusCode::OK);
+
+            let cols_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/catalog/columns")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cols_resp.status(), StatusCode::OK);
+            let cols_json: serde_json::Value = serde_json::from_slice(
+                &cols_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                cols_json["loaded_count"].as_u64().unwrap(),
+                2,
+                "iter {iter}: concurrent append:true load dropped a table: {cols_json}"
+            );
+            let col_keys: Vec<&str> = cols_json["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["key"].as_str())
+                .collect();
+            assert!(col_keys.contains(&"ValA"), "iter {iter}: missing ValA");
+            assert!(col_keys.contains(&"ValB"), "iter {iter}: missing ValB");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_catalog_hdf5_inspect_load_multi_group_and_error_paths() {
+        let python = resolve_python_executable();
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_h5py {
+            if std::env::var_os("CGS_REQUIRE_H5").is_some() || std::env::var_os("CI").is_some() {
+                panic!("CGS_REQUIRE_H5 or CI is set but h5py/numpy not available in {python}");
+            }
+            eprintln!("skipping HDF5 catalog API test (needs {python} with h5py + numpy)");
+            return;
+        }
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-r15-catalog-hdf5");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let asm_h5 = tmp.join("stellar_assembly.hdf5");
+        let fof_h5 = tmp.join("fof_subhalo_tab_099.0.hdf5");
+        let py_script = format!(
+            r#"
+import h5py, numpy as np
+with h5py.File({asm:?}, "w") as f:
+    g = f.create_group("Snapshot_99")
+    g.create_dataset("SubfindID", data=np.array([10, 20, 30], dtype=np.int64))
+    g.create_dataset("StellarMassInSitu", data=np.array([1.2, 2.4, 3.6], dtype=np.float64))
+    g.create_dataset("StellarMassExSitu", data=np.array([0.3, 0.6, 0.9], dtype=np.float64))
+with h5py.File({fof:?}, "w") as f:
+    hdr = f.create_group("Header")
+    hdr.attrs["HubbleParam"] = 0.6774
+    hdr.attrs["Time"] = 1.0
+    sub = f.create_group("Subhalo")
+    sub.create_dataset("SubfindID", data=np.array([10, 20, 30], dtype=np.int64))
+    sub.create_dataset("SubhaloHalfmassRadStars", data=np.array([2.0, 4.0, 6.0], dtype=np.float64))
+    sub.create_dataset("SubhaloBHMdot", data=np.array([0.001, 0.002, 0.003], dtype=np.float64))
+    grp = f.create_group("Group")
+    grp.create_dataset("GroupID", data=np.array([10, 20], dtype=np.int64))
+    grp.create_dataset("Group_R_Mean200", data=np.array([100.0, 200.0], dtype=np.float64))
+"#,
+            asm = asm_h5.to_string_lossy(),
+            fof = fof_h5.to_string_lossy(),
+        );
+        let gen = std::process::Command::new(&python)
+            .args(["-c", &py_script])
+            .output()
+            .expect("generate synthetic HDF5");
+        assert!(
+            gen.status.success(),
+            "python fixture generation failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let state = AppState::new(&tmp, &tmp);
+        let state_for_lock_check = state.clone();
+        let app = build_router(state);
+
+        // 1. POST /api/catalog/inspect on HDF5
+        let insp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": asm_h5.to_string_lossy().as_ref() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(insp_resp.status(), StatusCode::OK);
+        let insp_json: serde_json::Value = serde_json::from_slice(
+            &insp_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(insp_json["family"].as_str().unwrap(), "TngStellarAssembly");
+        assert_eq!(insp_json["row_count"].as_u64().unwrap(), 3);
+
+        // 2. POST /api/catalog/load on Header-less stellar_assembly.hdf5 preserves '1e10 Msun/h' unit
+        let load_asm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [asm_h5.to_string_lossy().as_ref()],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load_asm.status(), StatusCode::OK);
+        let asm_json: serde_json::Value = serde_json::from_slice(
+            &load_asm.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let insitu_col = asm_json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"].as_str() == Some("StellarMassInSitu"))
+            .unwrap();
+        assert_eq!(insitu_col["unit"].as_str().unwrap(), "1e10 Msun/h");
+
+        // 3. Loading two distinct groups from the same HDF5 file keeps both tables
+        let load_sub = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [fof_h5.to_string_lossy().as_ref()],
+                            "group": "Subhalo",
+                            "append": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load_sub.status(), StatusCode::OK);
+        let load_grp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [fof_h5.to_string_lossy().as_ref()],
+                            "group": "Group",
+                            "append": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load_grp.status(), StatusCode::OK);
+        let grp_json: serde_json::Value = serde_json::from_slice(
+            &load_grp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(grp_json["loaded_count"].as_u64().unwrap(), 2);
+
+        // 4. POST /api/catalog/query with unknown filter column -> 400
+        let bad_q = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/query")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "x_col": "SubhaloHalfmassRadStars",
+                            "y_col": "SubhaloBHMdot",
+                            "filters": [{ "column": "DoesNotExist", "min": 0.0 }],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_q.status(), StatusCode::BAD_REQUEST);
+
+        // 5. GET /api/catalog/subhalo/99999999 -> 404
+        let missing_dos = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/catalog/subhalo/99999999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_dos.status(), StatusCode::NOT_FOUND);
+
+        // 6. Concurrent HDF5 load + clear serialize via catalog_mutation_lock so clear wins cleanly
+        let load_req = Request::builder()
+            .method("POST")
+            .uri("/api/catalog/load")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "paths": [fof_h5.to_string_lossy().as_ref()],
+                    "group": "Subhalo",
+                    "append": false,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let app_for_load = app.clone();
+        let load_fut = tokio::spawn(async move { app_for_load.oneshot(load_req).await.unwrap() });
+        // Deterministically wait until load_fut has acquired catalog_mutation_lock before issuing clear
+        let mut load_in_flight = false;
+        for _ in 0..2000 {
+            if state_for_lock_check.catalog_mutation_lock.try_lock().is_err() {
+                load_in_flight = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(load_in_flight, "load_fut did not acquire catalog_mutation_lock in time");
+        let clr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clr_resp.status(), StatusCode::OK);
+        assert_eq!(load_fut.await.unwrap().status(), StatusCode::OK);
+
+        let after_clr = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/catalog/columns")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json: serde_json::Value = serde_json::from_slice(
+            &after_clr.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_json["loaded_count"].as_u64().unwrap(),
+            0,
+            "in-flight load must not resurrect cleared catalog store"
+        );
     }
 }
