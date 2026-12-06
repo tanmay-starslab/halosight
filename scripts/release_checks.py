@@ -3,20 +3,35 @@
 
   release_checks.py ref --event push --ref refs/tags/v0.8.3 --tag v0.8.3 --state none
   release_checks.py glibc --max 2.35 path/to/elf [...]
+  release_checks.py updater-config --pubkey "$KEY" [--has-private-key] [--allow-unsigned] [--out updater.conf.json]
+  release_checks.py release-assets --dir assets [--version 0.8.3] [--allow-unsigned]
 
 `ref` fails unless a tag push matches the manifest version (or a manual run is on main) and the
 release is not already published, so published assets are never replaced.
 `glibc` fails when any ELF file needs a newer GLIBC symbol version than --max (read with objdump -T).
+`updater-config` validates minisign pubkey syntax, rejects partial signing config, and writes JSON-escaped updater.conf.json.
+`release-assets` verifies latest.json, minisign signatures, and all 4 target platform assets before undrafting.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import json
+from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote, urlparse
 
 GLIBC_RE = re.compile(r"\bGLIBC_(\d+(?:\.\d+)+)\b")
+REQUIRED_UPDATER_TARGETS = (
+    "darwin-aarch64",
+    "darwin-x86_64",
+    "windows-x86_64",
+    "linux-x86_64",
+)
 
 
 def check_ref(event: str, ref: str, tag: str, state: str) -> str | None:
@@ -31,6 +46,163 @@ def check_ref(event: str, ref: str, tag: str, state: str) -> str | None:
         return f"release {tag} is already published; bump the version instead of replacing its assets"
     if state not in ("none", "draft"):
         return f"unknown release state {state}"
+    return None
+
+
+def _decode_base64_strict(text: str) -> bytes | None:
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    try:
+        return base64.b64decode(text.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError):
+        return None
+
+
+def validate_minisign_pubkey(pubkey: str) -> str | None:
+    """Validate a Tauri-encoded minisign public key; return an error message or None."""
+    key = pubkey.strip()
+    if not key:
+        return "TAURI_UPDATER_PUBKEY is empty"
+    outer = _decode_base64_strict(key)
+    if outer is None:
+        return "TAURI_UPDATER_PUBKEY is not valid base64"
+    try:
+        decoded = outer.decode("utf-8")
+    except UnicodeDecodeError:
+        return "TAURI_UPDATER_PUBKEY does not decode to UTF-8"
+    lines = decoded.splitlines()
+    if len(lines) < 2 or not lines[0].strip():
+        return "TAURI_UPDATER_PUBKEY must decode to a two-line minisign public key"
+    raw_key = _decode_base64_strict(lines[1].strip())
+    if raw_key is None or len(raw_key) != 42:
+        return "TAURI_UPDATER_PUBKEY second line must decode to a 42-byte minisign key"
+    if raw_key[0] != 0x45 or raw_key[1] not in (0x64, 0x44):
+        return "TAURI_UPDATER_PUBKEY has an unsupported minisign algorithm prefix"
+    return None
+
+
+def validate_minisign_signature(signature: str) -> str | None:
+    """Validate a Tauri-encoded minisign signature payload; return an error message or None."""
+    sig = signature.strip()
+    if not sig:
+        return "signature is empty"
+    outer = _decode_base64_strict(sig)
+    if outer is None:
+        return "signature is not valid base64"
+    try:
+        decoded = outer.decode("utf-8")
+    except UnicodeDecodeError:
+        return "signature does not decode to UTF-8"
+    lines = decoded.splitlines()
+    if len(lines) < 4 or not lines[0].strip():
+        return "signature must decode to a 4-line minisign signature"
+    bin1 = _decode_base64_strict(lines[1].strip())
+    if bin1 is None or len(bin1) != 74 or bin1[0] != 0x45 or bin1[1] not in (0x64, 0x44):
+        return "signature line 2 is not a valid 74-byte minisign signature"
+    if not lines[2].startswith("trusted comment: "):
+        return "signature line 3 is missing 'trusted comment: '"
+    bin2 = _decode_base64_strict(lines[3].strip())
+    if bin2 is None or len(bin2) != 64:
+        return "signature line 4 is not a valid 64-byte global signature"
+    return None
+
+
+def build_updater_config(
+    *,
+    pubkey: str,
+    has_private_key: bool,
+    allow_unsigned: bool = False,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Validate updater signing inputs and return (config_dict_or_none, error_or_none)."""
+    key = pubkey.strip()
+    has_pubkey = bool(key)
+    if has_private_key != has_pubkey:
+        return (
+            None,
+            "partial updater signing configuration: both TAURI_SIGNING_PRIVATE_KEY secret and "
+            "TAURI_UPDATER_PUBKEY variable must be configured together",
+        )
+    if not has_private_key and not has_pubkey:
+        if allow_unsigned:
+            return None, None
+        return (
+            None,
+            "missing updater signing configuration: set both TAURI_SIGNING_PRIVATE_KEY and "
+            "TAURI_UPDATER_PUBKEY (or opt out explicitly with allow_unsigned)",
+        )
+    err = validate_minisign_pubkey(key)
+    if err is not None:
+        return None, err
+    return (
+        {
+            "bundle": {"createUpdaterArtifacts": True},
+            "plugins": {"updater": {"pubkey": key}},
+        },
+        None,
+    )
+
+
+def check_release_assets(
+    assets_dir: Path,
+    *,
+    expected_version: str | None = None,
+    allow_unsigned: bool = False,
+    required_targets: tuple[str, ...] = REQUIRED_UPDATER_TARGETS,
+) -> str | None:
+    """Verify downloaded release assets (including latest.json and .sig files) before publishing."""
+    if not assets_dir.is_dir():
+        return f"release assets directory does not exist: {assets_dir}"
+    files = [p for p in assets_dir.iterdir() if p.is_file()]
+    if not files:
+        return f"release assets directory is empty: {assets_dir}"
+    if allow_unsigned:
+        return None
+
+    latest_path = assets_dir / "latest.json"
+    if not latest_path.is_file():
+        return "missing latest.json updater manifest in release assets"
+    try:
+        manifest = json.loads(latest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"invalid latest.json: {exc}"
+    if not isinstance(manifest, dict):
+        return "latest.json must be a JSON object"
+
+    version = manifest.get("version")
+    if not isinstance(version, str) or not version.strip():
+        return "latest.json is missing a non-empty version field"
+    if expected_version is not None:
+        if version.strip().lstrip("vV") != expected_version.strip().lstrip("vV"):
+            return f"latest.json version {version!r} does not match expected {expected_version!r}"
+
+    platforms = manifest.get("platforms")
+    if not isinstance(platforms, dict) or not platforms:
+        return "latest.json is missing a non-empty platforms map"
+
+    for target in required_targets:
+        if not any(k == target or k.startswith(f"{target}-") for k in platforms):
+            return f"latest.json is missing required updater target {target!r}"
+
+    for plat_key, entry in platforms.items():
+        if not isinstance(entry, dict):
+            return f"latest.json platform {plat_key!r} must be an object"
+        url = entry.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            return f"latest.json platform {plat_key!r} must have an https:// url"
+        sig = entry.get("signature")
+        if not isinstance(sig, str):
+            return f"latest.json platform {plat_key!r} is missing signature"
+        sig_err = validate_minisign_signature(sig)
+        if sig_err is not None:
+            return f"latest.json platform {plat_key!r} invalid signature: {sig_err}"
+        asset_name = unquote(Path(urlparse(url).path).name)
+        if not asset_name:
+            return f"latest.json platform {plat_key!r} url has no filename: {url!r}"
+        if not (assets_dir / asset_name).is_file():
+            return f"latest.json references missing asset {asset_name!r} for {plat_key!r}"
+        if not (assets_dir / f"{asset_name}.sig").is_file():
+            return f"missing signature file {asset_name}.sig for {plat_key!r}"
+
     return None
 
 
@@ -57,6 +229,15 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("glibc")
     g.add_argument("--max", required=True)
     g.add_argument("files", nargs="+")
+    uc = sub.add_parser("updater-config")
+    uc.add_argument("--pubkey", default="")
+    uc.add_argument("--has-private-key", action="store_true")
+    uc.add_argument("--allow-unsigned", action="store_true")
+    uc.add_argument("--out", type=Path, default=None)
+    ra = sub.add_parser("release-assets")
+    ra.add_argument("--dir", type=Path, required=True)
+    ra.add_argument("--version", default=None)
+    ra.add_argument("--allow-unsigned", action="store_true")
     args = ap.parse_args(argv)
 
     if args.cmd == "ref":
@@ -65,6 +246,36 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::error::{err}", file=sys.stderr)
             return 1
         print(f"Release {args.tag}: {args.event} on {args.ref}, release state {args.state}")
+        return 0
+
+    if args.cmd == "updater-config":
+        cfg, err = build_updater_config(
+            pubkey=args.pubkey,
+            has_private_key=args.has_private_key,
+            allow_unsigned=args.allow_unsigned,
+        )
+        if err:
+            print(f"::error::{err}", file=sys.stderr)
+            return 1
+        if cfg is None:
+            print("::notice::Building installers without signed updater artifacts (allow_unsigned enabled).")
+            return 0
+        payload = json.dumps(cfg, separators=(",", ":"))
+        if args.out is not None:
+            args.out.write_text(payload, encoding="utf-8")
+        print(f"Validated updater signing configuration ({len(args.pubkey.strip())} chars).")
+        return 0
+
+    if args.cmd == "release-assets":
+        err = check_release_assets(
+            args.dir,
+            expected_version=args.version,
+            allow_unsigned=args.allow_unsigned,
+        )
+        if err:
+            print(f"::error::{err}", file=sys.stderr)
+            return 1
+        print(f"Verified release assets in {args.dir} (allow_unsigned={args.allow_unsigned}).")
         return 0
 
     limit = tuple(int(p) for p in args.max.split("."))

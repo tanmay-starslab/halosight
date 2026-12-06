@@ -317,8 +317,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     """
     Identify simulation code & CGS1 code_type_id from HDF5 metadata ONLY (zero data read).
     Returns `(sim_code_name, cgs1_code_type_id)`:
-      0 = ArepoTng, 1 = Gadget4/SWIFT/Generic, 2 = GizmoFire, 3 = Simba,
-      4 = Eagle, 5 = AthenaPP, 6 = Ramses, 10 = Enzo
+      0 = ArepoTng, 1 = Gadget4/Generic, 2 = GizmoFire, 3 = Simba,
+      4 = Eagle, 5 = AthenaPP, 6 = Ramses, 10 = Enzo, 13 = Swift
     """
     header = f["Header"].attrs if "Header" in f else {}
     h_keys = set(header.keys())
@@ -329,11 +329,24 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         try:
             code_attrs = f["Code"].attrs
             if "Code" in code_attrs and "swift" in _attr_str(code_attrs["Code"]).lower():
-                return "SWIFT", 1
+                return "SWIFT", 13
         except Exception:
             pass
-    if "Cosmology" in f and "Units" in f and "SmoothingLengths" in pt0_keys:
-        return "SWIFT", 1
+    if (
+        ("Cosmology" in f and "Units" in f and "SmoothingLengths" in pt0_keys)
+        or ("Densities" in pt0_keys and "SmoothingLengths" in pt0_keys)
+        or bool(
+            {
+                "InternalEnergies",
+                "MetalMassFractions",
+                "SmoothedMetalMassFractions",
+                "ElementMassFractions",
+                "SmoothedElementMassFractions",
+            }
+            & pt0_keys
+        )
+    ):
+        return "SWIFT", 13
 
     sim_name = _attr_str(header.get("SimulationName", "")).lower()
     readme = _attr_str(header.get("ReadMe", "")).lower()
@@ -593,19 +606,37 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
 
 
 def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
-    """Honor EAGLE per-dataset `CGSConversionFactor`, `aexp-scale-exponent` and `h-scale-exponent`
-    attributes. SWIFT writes different names ("Conversion factor to CGS (...)", "a-scale exponent"),
-    so this returns None for SWIFT and the SWIFT branch scales from the Units group instead."""
+    """Honor EAGLE (`CGSConversionFactor`, `aexp-scale-exponent`, `h-scale-exponent`) and
+    SWIFT (`Conversion factor to CGS (not including cosmological corrections)`, `a-scale exponent`,
+    `h-scale exponent`) per-dataset unit conversion attributes."""
     if dset is None or not hasattr(dset, "attrs"):
         return None
     attrs = dset.attrs
-    if "CGSConversionFactor" not in attrs:
+    if "CGSConversionFactor" in attrs:
+        cgs = _attr_float(attrs.get("CGSConversionFactor", 0.0), 0.0)
+    elif "Conversion factor to CGS (not including cosmological corrections)" in attrs:
+        cgs = _attr_float(
+            attrs.get("Conversion factor to CGS (not including cosmological corrections)", 0.0),
+            0.0,
+        )
+    else:
         return None
-    cgs = _attr_float(attrs.get("CGSConversionFactor", 0.0), 0.0)
-    if cgs <= 0.0:
+    if cgs is None or cgs <= 0.0:
         return None
-    aexp = _attr_float(attrs.get("aexp-scale-exponent", attrs.get("a_scale_exponent", 0.0)), 0.0)
-    hexp = _attr_float(attrs.get("h-scale-exponent", attrs.get("h_scale_exponent", 0.0)), 0.0)
+    aexp = _attr_float(
+        attrs.get(
+            "aexp-scale-exponent",
+            attrs.get("a_scale_exponent", attrs.get("a-scale exponent", 0.0)),
+        ),
+        0.0,
+    )
+    hexp = _attr_float(
+        attrs.get(
+            "h-scale-exponent",
+            attrs.get("h_scale_exponent", attrs.get("h-scale exponent", 0.0)),
+        ),
+        0.0,
+    )
     return cgs * (a ** aexp) * (h ** hexp)
 
 
@@ -689,12 +720,18 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         and any(k in hydro_attrs for k in ("unit_l", "unit_d", "unit_t"))
     )
 
-    if sim_code == "SWIFT" and "Units" in f:
-        u_attrs = f["Units"].attrs
+    unit_temp_k = 1.0
+    if sim_code == "SWIFT":
+        has_units = "Units" in f
+        u_attrs = f["Units"].attrs if has_units else {}
+        if not has_units:
+            warnings.append(
+                "Units group not found in SWIFT snapshot; assuming Mpc, 1e10 Msun, km/s"
+            )
 
         def swift_unit(key, default, label):
             if key not in u_attrs:
-                if default is not None:
+                if default is not None and has_units:
                     warnings.append(f"{key} not found, assuming {label}")
                 return default
             return _positive_unit(u_attrs[key], key)
@@ -704,9 +741,16 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         unit_time_s = swift_unit("Unit time in cgs (U_t)", None, "") or 0.0
         if unit_time_s > 0.0:
             unit_vel_cms = unit_len_cm / unit_time_s
+        elif "Unit velocity in cgs (U_V)" in u_attrs:
+            unit_vel_cms = _positive_unit(u_attrs["Unit velocity in cgs (U_V)"], "Unit velocity in cgs (U_V)")
+            unit_time_s = unit_len_cm / unit_vel_cms
         else:
             unit_vel_cms = UNIT_VEL_CMS
-            warnings.append("Unit time in cgs (U_t) not found, assuming km/s velocities")
+            unit_time_s = unit_len_cm / unit_vel_cms
+            if has_units:
+                warnings.append("Unit time in cgs (U_t) not found, assuming km/s velocities")
+        if "Unit temperature in cgs (U_T)" in u_attrs:
+            unit_temp_k = _positive_unit(u_attrs["Unit temperature in cgs (U_T)"], "Unit temperature in cgs (U_T)")
     elif units_from_hydro:
         def hydro_unit(key, default, label):
             if key not in hydro_attrs:
@@ -719,10 +763,12 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         unit_t_s = hydro_unit("unit_t", unit_len_cm / UNIT_VEL_CMS, "U_L / (km/s)")
         unit_mass_g = unit_d_cgs * (unit_len_cm ** 3)
         unit_vel_cms = unit_len_cm / unit_t_s
+        unit_time_s = unit_t_s
     else:
         unit_len_cm = unit(("UnitLength_in_cm", "UnitLength_In_CGS"), UNIT_LENGTH_CM, "kpc/h")
         unit_mass_g = unit(("UnitMass_in_g", "UnitMass_In_CGS"), UNIT_MASS_G, "1e10 Msun/h")
         unit_vel_cms = unit(("UnitVelocity_in_cm_per_s", "UnitVelocity_In_CGS"), UNIT_VEL_CMS, "km/s")
+        unit_time_s = unit_len_cm / max(unit_vel_cms, 1.0)
 
     h_raw = lookup("HubbleParam")
     if h_raw is None:
@@ -739,16 +785,40 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     h_from_header = h_raw is not None and h > 0.0
     if h <= 0.0:
         h = 0.6774
-    if units_from_hydro and "Redshift" not in header and "Redshift" not in cosmo and "aexp" in hydro_attrs:
-        a_hydro = _attr_float(hydro_attrs["aexp"], 1.0)
-        if a_hydro <= 0.0:
-            a_hydro = 1.0
-        z = max((1.0 / a_hydro) - 1.0, 0.0)
+    z_raw = None
+    if "Redshift" in header:
+        z_raw = _attr_float(header["Redshift"], None)
+    elif "Redshift" in cosmo:
+        z_raw = _attr_float(cosmo["Redshift"], None)
+
+    a_raw = None
+    a_sources = [
+        (cosmo, "Scale-factor"),
+        (cosmo, "ScaleFactor"),
+        (header, "Scale-factor"),
+        (header, "ScaleFactor"),
+        (header, "ExpansionFactor"),
+    ]
+    if units_from_hydro:
+        a_sources.append((hydro_attrs, "aexp"))
+    for src, k in a_sources:
+        if k in src:
+            cand = _attr_float(src[k], None)
+            if cand is not None and cand > 0.0:
+                a_raw = cand
+                break
+
+    if z_raw is not None:
+        z = 0.0 if abs(z_raw) < 1e-12 else z_raw
+        a = a_raw if a_raw is not None else (1.0 / (1.0 + z) if (1.0 + z) > 0.0 else 1.0)
+    elif a_raw is not None:
+        a = a_raw
+        z = max(1.0 / a - 1.0, 0.0)
+        if abs(z) < 1e-12:
+            z = 0.0
     else:
-        z = _attr_float(header.get("Redshift", cosmo.get("Redshift", 0.0)), 0.0)
-    if abs(z) < 1e-12:
         z = 0.0
-    a = 1.0 / (1.0 + z) if (1.0 + z) > 0.0 else 1.0
+        a = 1.0
 
     flag = lookup("ComovingIntegrationOn")
     if flag is None:
@@ -757,9 +827,13 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         comoving = bool(_attr_float(flag, 1.0))
     else:
         omega0_raw = lookup("Omega0")
+        if omega0_raw is None:
+            omega0_raw = cosmo.get("Omega_m")
         if omega0_raw is None and units_from_hydro:
             omega0_raw = hydro_attrs.get("omega_m")
         omega_l_raw = lookup("OmegaLambda")
+        if omega_l_raw is None:
+            omega_l_raw = cosmo.get("Omega_lambda")
         if omega_l_raw is None and units_from_hydro:
             omega_l_raw = hydro_attrs.get("omega_l")
         has_nonzero_omega = (
@@ -767,7 +841,8 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
             or (omega_l_raw is not None and _attr_float(omega_l_raw, 0.0) > 0.0)
         )
         has_cosmo_group = "Cosmology" in f
-        if has_cosmo_group or has_nonzero_omega or z > 0.0:
+        has_cosmo_scale = a_raw is not None and abs(a_raw - 1.0) > 1e-6
+        if has_nonzero_omega or z > 0.0 or has_cosmo_scale:
             comoving = True
             if not has_cosmo_group and not units_from_hydro:
                 gizmo_default.append(
@@ -777,7 +852,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         else:
             comoving = False
             warnings.append(
-                "ComovingIntegrationOn not found and no positive Omega0/OmegaLambda or Cosmology group; "
+                "ComovingIntegrationOn not found and no positive Omega0/OmegaLambda or Cosmology redshift; "
                 "assuming physical units"
             )
 
@@ -785,6 +860,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         "h": h, "h_from_header": h_from_header, "z": z, "a": a, "comoving": comoving,
         "units_from_hydro": units_from_hydro,
         "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
+        "unit_time_s": unit_time_s, "unit_temp_k": unit_temp_k,
         "time": _attr_float(header.get("Time", hydro_attrs.get("time", 0.0)), 0.0),
         "warnings": warnings,
         "notes": notes,
@@ -830,7 +906,7 @@ def _extract_cosmology_and_box(
         box_raw = 1000.0
     unit_len_cm = units["unit_len_cm"]
     unit_kpc = unit_len_cm / UNIT_LENGTH_CM if unit_len_cm > 0 else 1.0
-    if sim_code == "SWIFT" and "Units" in f:
+    if sim_code == "SWIFT":
         # SWIFT BoxSize is comoving without 1/h
         box_size_kpc = box_raw * unit_kpc * a_s
     else:
@@ -1100,6 +1176,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         header_attrs = sorted(str(k) for k in header.keys())
         cutout_source = _cutout_source(f)
         simulation_name = _attr_str(header, "SimulationName", "")
+        code_name = _attr_str(f["Code"].attrs, "Code", "") if "Code" in f else ""
 
     h5_inspect_ms = (time.perf_counter() - t_h5) * 1000.0
     total_ms = (time.perf_counter() - t0) * 1000.0
@@ -1109,6 +1186,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         "format": "hdf5",
         "sim_code": sim_code,
         "code_type_id": code_type_id,
+        "code_name": code_name,
         "cutout_source": cutout_source,
         "simulation_name": simulation_name,
         "shard_count": len(shards),
@@ -1781,7 +1859,16 @@ def _load_stars_multifile(
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
             mass_key = _first_present(pt4, ("Masses", "Mass"))
             vel_key = _first_present(pt4, ("Velocities", "Velocity"))
-            met_key = _first_present(pt4, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
+            met_key = _first_present(
+                pt4,
+                (
+                    "GFM_Metallicity",
+                    "Metallicity",
+                    "SmoothedMetallicity",
+                    "SmoothedMetalMassFractions",
+                    "MetalMassFractions",
+                ),
+            )
             if vel_key is not None or mass_key is not None or sft_key is not None or met_key is not None:
                 has_star_kinematics = True
             if hsml_key is not None:
@@ -2138,15 +2225,17 @@ def load_parttype0_multifile(
         vel_unit_kms = unit_vel_cms / UNIT_VEL_CMS
         b_unit_ug = np.sqrt(unit_mass_g / (unit_len_cm ** 3)) * unit_vel_cms * 1.0e6
 
-        if sim_code == "SWIFT" and "Units" in f0:
+        unit_temp_k = units_info.get("unit_temp_k", 1.0)
+        if sim_code == "SWIFT":
             # SWIFT u is comoving with a-scale exponent -3(gamma-1) = -2: u_phys = a^-2 u.
             u_scale = (unit_vel_cms ** 2) / (a ** 2)
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * a
             mass_scale_msun = unit_mass_g / MSUN_G
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) / (a ** 3)
+            ne_to_cgs = (1.0 / (unit_len_cm ** 3)) / (a ** 3)
             vel_scale = vel_unit_kms
             b_scale_ug = b_unit_ug / max(a * a, 1e-12)
-            unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
+            unit_time_yr = units_info.get("unit_time_s", unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
             mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
             egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
         elif units_info.get("units_from_hydro"):
@@ -2155,6 +2244,7 @@ def load_parttype0_multifile(
             coord_scale = unit_len_cm / UNIT_LENGTH_CM
             mass_scale_msun = unit_mass_g / MSUN_G
             rho_to_cgs = unit_mass_g / (unit_len_cm ** 3)
+            ne_to_cgs = 1.0 / (unit_len_cm ** 3)
             vel_scale = vel_unit_kms
             b_scale_ug = b_unit_ug
             unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
@@ -2165,6 +2255,7 @@ def load_parttype0_multifile(
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
             mass_scale_msun = (unit_mass_g / MSUN_G) / h
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) * (h ** 2) / (a ** 3)
+            ne_to_cgs = ((h / a) ** 3) / (unit_len_cm ** 3)
             vel_scale = np.sqrt(a) * vel_unit_kms
             # GIZMO/FIRE-2 MHD stores PartType0/MagneticField directly in physical Gauss (1 G = 1e6 uG).
             # AREPO/Gadget stores comoving code units -> physical uG via (h / a^2) * sqrt(U_M / U_L^3) * U_V * 1e6.
@@ -2237,7 +2328,7 @@ def load_parttype0_multifile(
                 if cnt > 0:
                     if _first_present(pt0_meta, ("MagneticField", "MagneticFields", "BField")) is not None:
                         has_bfield = True
-                    if _first_present(pt0_meta, ("ElectronAbundance",)) is not None:
+                    if _first_present(pt0_meta, ("ElectronAbundance", "ElectronNumberDensities")) is not None:
                         has_ne = True
                     if _first_present(pt0_meta, ("StarFormationRate", "StarFormationRates", "SFR")) is not None:
                         has_sfr = True
@@ -2350,11 +2441,21 @@ def load_parttype0_multifile(
             temp_key = _first_present(pt0, ("Temperature", "Temperatures"))
             u_key = _first_present(pt0, ("InternalEnergy", "InternalEnergies"))
             xe_key = _first_present(pt0, ("ElectronAbundance",))
+            ne_dens_key = _first_present(pt0, ("ElectronNumberDensities",))
             # Per-cell H mass fraction: TNG GFM_Metals[:,0]; SWIFT element fractions [:,0].
             xh_key = _first_present(
                 pt0, ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
             )
-            z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
+            z_key = _first_present(
+                pt0,
+                (
+                    "GFM_Metallicity",
+                    "Metallicity",
+                    "SmoothedMetallicity",
+                    "SmoothedMetalMassFractions",
+                    "MetalMassFractions",
+                ),
+            )
             if sim_code == "EAGLE" and "SmoothedMetallicity" in pt0:
                 # Match SmoothedElementAbundance and schema.rs: EAGLE radiative rates use smoothed Z
                 # (EAGLE team 2017, arXiv:1706.09899, Sec. 3.1.2).
@@ -2375,7 +2476,7 @@ def load_parttype0_multifile(
                         _warn_once(f"EAGLE {el_name} read from ElementAbundance (missing in SmoothedElementAbundance)")
                     eagle_elem[el_name] = dset_el
 
-            # Honor per-dataset EAGLE/SWIFT CGSConversionFactor + aexp/h exponents when present
+            # Honor per-dataset EAGLE/SWIFT CGS conversion + a-scale/h-scale exponents when present
             c_cgs_f = _dataset_cgs_factor(pt0["Coordinates"], a, h)
             local_coord_scale = (c_cgs_f / UNIT_LENGTH_CM) if c_cgs_f is not None else coord_scale
             v_cgs_f = _dataset_cgs_factor(pt0[vel_key], a, h) if vel_key is not None else None
@@ -2384,13 +2485,23 @@ def load_parttype0_multifile(
             local_rho_to_cgs = rho_cgs_f if rho_cgs_f is not None else rho_to_cgs
             m_cgs_f = _dataset_cgs_factor(pt0[mass_key], a, h) if mass_key is not None else None
             local_mass_scale_msun = (m_cgs_f / MSUN_G) if m_cgs_f is not None else mass_scale_msun
+            t_cgs_f = _dataset_cgs_factor(pt0[temp_key], a, h) if temp_key is not None else None
+            local_temp_scale = t_cgs_f if t_cgs_f is not None else (unit_temp_k if sim_code == "SWIFT" else 1.0)
             u_cgs_f = _dataset_cgs_factor(pt0[u_key], a, h) if u_key is not None else None
             local_u_scale = u_cgs_f if u_cgs_f is not None else u_scale
+            hsml_cgs_f = _dataset_cgs_factor(pt0[hsml_key], a, h) if hsml_key is not None else None
+            local_hsml_scale = (hsml_cgs_f / UNIT_LENGTH_CM) if hsml_cgs_f is not None else local_coord_scale
             b_cgs_f = _dataset_cgs_factor(pt0[bfield_key], a, h) if bfield_key is not None else None
             local_b_scale_ug = (b_cgs_f * 1.0e6) if b_cgs_f is not None else b_scale_ug
+            dust_cgs_f = _dataset_cgs_factor(pt0[dust_key], a, h) if dust_key is not None else None
+            local_dust_scale_msun = (dust_cgs_f / MSUN_G) if dust_cgs_f is not None else local_mass_scale_msun
+            ne_dens_cgs_f = _dataset_cgs_factor(pt0[ne_dens_key], a, h) if ne_dens_key is not None else None
+            local_ne_scale = ne_dens_cgs_f if ne_dens_cgs_f is not None else ne_to_cgs
             sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
             if sfr_cgs_f is not None:
                 local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
+            elif sim_code == "SWIFT":
+                local_sfr_scale = mdot_scale_msun_yr
             else:
                 # EAGLE stores Msun/yr: yt sample snap_028_z000p000 has VarDescription "Gas star formation rate in
                 # solar masses / yr" with CGSConversionFactor 6.304e25 = MSUN_G / YR_TO_S.
@@ -2525,7 +2636,7 @@ def load_parttype0_multifile(
                 xe_raw = read_field(xe_key)
                 t_raw = read_field(temp_key)
                 if t_raw is not None:
-                    t_sel = t_raw
+                    t_sel = t_raw * local_temp_scale
                 else:
                     u_raw = read_field(u_key)
                     if u_raw is not None:
@@ -2557,7 +2668,7 @@ def load_parttype0_multifile(
 
                 h_raw = read_field(hsml_key)
                 if h_raw is not None:
-                    h_sel = np.maximum(h_raw * local_coord_scale * hsml_to_support, 1e-3)
+                    h_sel = np.maximum(h_raw * local_hsml_scale * hsml_to_support, 1e-3)
                 else:
                     vol_cm3 = (m_sel * MSUN_G) / np.maximum(rho_cgs, 1e-40)
                     r_cm = (3.0 * vol_cm3 / (4.0 * np.pi)) ** (1.0 / 3.0)
@@ -2577,7 +2688,11 @@ def load_parttype0_multifile(
                     if xe_raw is not None:
                         ne_sel = np.maximum(xe_raw * nh_sel, 0.0)
                     else:
-                        ne_sel = nh_sel * np.maximum(1.0 - xhi_sel, 1e-4) * 1.16
+                        ne_dens_raw = read_field(ne_dens_key)
+                        if ne_dens_raw is not None:
+                            ne_sel = np.maximum(ne_dens_raw * local_ne_scale, 0.0)
+                        else:
+                            ne_sel = nh_sel * np.maximum(1.0 - xhi_sel, 1e-4) * 1.16
                     ne_parts.append(ne_sel)
                 if has_sfr:
                     sfr_raw = read_field(sfr_key)
@@ -2591,7 +2706,7 @@ def load_parttype0_multifile(
                 if has_dust:
                     dust_raw = read_field(dust_key)
                     dust_sel = (
-                        np.maximum(dust_raw * local_mass_scale_msun, 0.0)
+                        np.maximum(dust_raw * local_dust_scale_msun, 0.0)
                         if dust_raw is not None
                         else np.zeros(ns, dtype=np.float64)
                     )
@@ -4056,7 +4171,7 @@ def build_cgs_idx(path: str, output_path: str, brick_cells: int = 65536) -> dict
         unit_len_cm = units_info["unit_len_cm"]
         if not units_info["comoving"]:
             a, h = 1.0, 1.0
-        if sim_code == "SWIFT" and "Units" in f0:
+        if sim_code == "SWIFT":
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * a
         else:
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)

@@ -115,7 +115,18 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     let fallback_half = req
         .half_extent_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+        .unwrap_or_else(|| {
+            if snap_rvir.is_finite() && snap_rvir > 0.0 {
+                0.5 * width_rvir * snap_rvir
+            } else if req.width_rvir.is_some()
+                && loaded.snapshot.meta.box_size_kpc.is_finite()
+                && loaded.snapshot.meta.box_size_kpc > 0.0
+            {
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.box_size_kpc).max(1.0)
+            } else {
+                0.0
+            }
+        });
     let half = resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir)
         .map_err(bad_request)?;
     let depth_kpc = depth_fac.map(|f| f * 2.0 * half);
@@ -313,7 +324,18 @@ pub async fn maps_panel_grid_handler(
     let fallback_half = req
         .half_extent_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+        .unwrap_or_else(|| {
+            if snap_rvir.is_finite() && snap_rvir > 0.0 {
+                0.5 * width_rvir * snap_rvir
+            } else if req.width_rvir.is_some()
+                && loaded.snapshot.meta.box_size_kpc.is_finite()
+                && loaded.snapshot.meta.box_size_kpc > 0.0
+            {
+                0.5 * width_rvir * (0.5 * loaded.snapshot.meta.box_size_kpc).max(1.0)
+            } else {
+                0.0
+            }
+        });
     let half = match resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir) {
         Ok(h) => h,
         Err(msg) => return *bad_request(msg),
@@ -749,5 +771,73 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn maps_render_and_panel_grid_fallback_to_half_box_when_rvir_zero() {
+        let mut snap = cgs_core::GasSnapshot::load_preset("cgm", Some(512)).unwrap();
+        snap.meta.rvir_kpc = 0.0;
+        snap.meta.box_size_kpc = 240.0;
+        let idx = cgs_core::raycast::SpatialIndex::build(&snap);
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-maps-rvir0-test"),
+        );
+        state.set_loaded_snapshot_arc(std::sync::Arc::new(crate::LoadedSnapshot {
+            snapshot: snap,
+            index: idx,
+            source: "rvir-zero-test".to_string(),
+            version: 0,
+        }));
+        let app = build_router(state);
+
+        // /api/maps/render without half_extent_kpc or box_rvir should fall back to 0.5 * box_size_kpc = 120 kpc
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/maps/render")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "field": "nH",
+                    "method": "column",
+                    "n_pix": 32,
+                    "demo_scale": "active"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let half_ext = json["half_extent_kpc"].as_f64().unwrap();
+        assert!(
+            (half_ext - 120.0).abs() < 1e-6,
+            "expected half_extent_kpc = 120.0 (0.5 * box_size_kpc) when rvir_kpc == 0, got {half_ext}"
+        );
+
+        // /api/maps/panel-grid without half_extent_kpc or box_rvir should also resolve to 120 kpc
+        let req_grid = Request::builder()
+            .method("POST")
+            .uri("/api/maps/panel-grid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "panels": ["nh"],
+                    "resolution": 32,
+                    "demo_scale": "active"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_grid = app.oneshot(req_grid).await.unwrap();
+        assert_eq!(resp_grid.status(), StatusCode::OK);
+        let bytes_grid = resp_grid.into_body().collect().await.unwrap().to_bytes();
+        let json_grid: serde_json::Value = serde_json::from_slice(&bytes_grid).unwrap();
+        let grid_half = json_grid["half_extent_kpc"].as_f64().unwrap();
+        assert!(
+            (grid_half - 120.0).abs() < 1e-6,
+            "expected panel-grid half_extent_kpc = 120.0 when rvir_kpc == 0, got {grid_half}"
+        );
     }
 }
