@@ -9594,6 +9594,7 @@ with h5py.File(path, "w") as f:
             .with_live_token("separate-live-tok");
         let split_app = build_router(split_state);
         let ws_split_rejected = split_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/ws/live")
@@ -9608,6 +9609,73 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(ws_split_rejected.status(), StatusCode::UNAUTHORIZED);
+
+        // Distinct live_token MUST succeed on /ws/live via ?token= and Authorization: Bearer
+        // without deadlocking against auth_token_middleware.
+        let ws_split_query_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_query_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live?token=separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        let ws_split_bearer_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_bearer_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live with Bearer separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        // Distinct live_token must still NOT authorize regular /api/* routes.
+        let api_with_live_tok = split_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_with_live_tok.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn generate_embed_auth_ticket_returns_unique_64_hex() {
+        let t1 = generate_embed_auth_ticket().expect("embed ticket 1");
+        let t2 = generate_embed_auth_ticket().expect("embed ticket 2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(t2.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
     }
 
     /// Issue #1697 & #1770: `/auth/embed` behind TRUSTED HTTPS proxies (`X-Forwarded-Proto: https` or

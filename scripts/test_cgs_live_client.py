@@ -593,6 +593,114 @@ class TestCgsClientV2(unittest.TestCase):
         sent_headers = fake_conn.request.call_args.kwargs["headers"]
         self.assertTrue(sent_headers["Accept"].startswith(BINARY_MIME))
 
+    def test_url_validation_rejects_userinfo_control_chars_and_bad_ports(self) -> None:
+        from scripts._cgs_http_common import validate_base_url
+
+        for bad in (
+            "http://user:pass@127.0.0.1:8790",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:8790?foo=bar",
+            "http://127.0.0.1:8790#frag",
+            "http://127.0.0.1:8790\x00",
+        ):
+            with self.assertRaises(ValueError, msg=f"validate_base_url should reject {bad!r}"):
+                validate_base_url(bad)
+            with self.assertRaises(ValueError, msg=f"CgsClient should reject {bad!r}"):
+                CgsClient(bad)
+
+        with self.assertRaises(ValueError):
+            CgsClient("ws://user:pass@127.0.0.1:8790/ws/live")
+
+    def test_ws_unknown_opcode_and_control_frame_and_notification_caps(self) -> None:
+        from cgs_live_client import MAX_SKIPPED_NOTIFICATIONS, MAX_WS_CONTROL_FRAMES, _MinimalWebSocket
+
+        def _make_frame(opcode: int, payload: bytes = b"") -> bytes:
+            return bytes([0x80 | (opcode & 0x0F), len(payload)]) + payload
+
+        # Unknown opcode 0x3 must raise ConnectionError instead of being silently skipped.
+        ws = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live", timeout=2.0)
+        fake_sock = mock.MagicMock()
+        ws._sock = fake_sock
+        ws._buf = bytearray(_make_frame(0x3, b"x") + _make_frame(0x1, b"hello"))
+        with self.assertRaises(ConnectionError):
+            ws.recv_text()
+
+        # Exceeding MAX_WS_CONTROL_FRAMES consecutive Pong frames must raise ConnectionError.
+        ws2 = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live", timeout=2.0)
+        ws2._sock = mock.MagicMock()
+        ws2._buf = bytearray(_make_frame(0xA, b"") * (MAX_WS_CONTROL_FRAMES + 2))
+        with self.assertRaises(ConnectionError):
+            ws2.recv_text()
+
+        # Exceeding MAX_SKIPPED_NOTIFICATIONS in rpc() must raise ConnectionError.
+        class _FloodWs:
+            def send_text(self, _text: str) -> None:
+                pass
+
+            def recv_text(self) -> str:
+                return json.dumps({"jsonrpc": "2.0", "method": "state_updated", "params": {}})
+
+            def close(self) -> None:
+                pass
+
+        c = CgsClient("http://127.0.0.1:8790", timeout=2.0)
+        c._ws = _FloodWs()  # type: ignore[assignment]
+        with self.assertRaisesRegex(ConnectionError, "skipped notifications"):
+            c.rpc("ping")
+
+    def test_create_embed_ticket_and_embed_parity(self) -> None:
+        c = CgsClient("http://127.0.0.1:8790", token="secret-auth-tok")
+        with mock.patch.object(
+            c,
+            "create_embed_ticket",
+            return_value={"auth_required": True, "ticket": "ticket-abc123", "redeem_path": "/auth/embed"},
+        ) as mocked:
+            widget = c.embed(workspace="spectra", object_id="cgm-488530", height=500)
+        mocked.assert_called_once()
+        html_out = widget._repr_html_()
+        self.assertIn("/auth/embed?", html_out)
+        self.assertIn("ticket=ticket-abc123", html_out)
+        self.assertNotIn("secret-auth-tok", html_out)
+
+    def test_rpc_reconnects_once_on_idle_closed_socket(self) -> None:
+        class _DeadWs:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def send_text(self, _text: str) -> None:
+                raise ConnectionError("WebSocket closed by server")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FreshWs:
+            def __init__(self) -> None:
+                self.last_id: int | None = None
+
+            def send_text(self, text: str) -> None:
+                self.last_id = json.loads(text)["id"]
+
+            def recv_text(self) -> str:
+                return json.dumps({"jsonrpc": "2.0", "id": self.last_id, "result": {"status": "ok"}})
+
+            def close(self) -> None:
+                pass
+
+        c = CgsClient("http://127.0.0.1:8790", token="auth-tok", live_token="live-tok")
+        dead = _DeadWs()
+        fresh = _FreshWs()
+        c._ws = dead  # type: ignore[assignment]
+
+        def _fake_connect() -> CgsClient:
+            c._ws = fresh  # type: ignore[assignment]
+            return c
+
+        with mock.patch.object(c, "connect", side_effect=_fake_connect) as m_conn:
+            res = c.rpc("ping")
+        self.assertTrue(dead.closed)
+        m_conn.assert_called_once()
+        self.assertEqual(res["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

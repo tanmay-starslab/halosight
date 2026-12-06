@@ -3911,6 +3911,15 @@ async fn auth_token_middleware(
     let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
     let embed_authed =
         !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());
+    // When `/ws/live` has a distinct `CGS_LIVE_TOKEN`, allow requests carrying that live token
+    // through `auth_token_middleware` so `ws_live_handler` can enforce it without deadlocking
+    // against `CGS_AUTH_TOKEN`. When `CGS_LIVE_TOKEN` is unset, `state.auth_token` still gates `/ws/live`.
+    let live_ws_authed = !root_authed
+        && !embed_authed
+        && req_path == "/ws/live"
+        && state.live_rpc.active_token().as_deref().is_some_and(|live_tok| {
+            live_rpc::verify_live_token(Some(live_tok), query.as_deref(), req.headers())
+        });
     if embed_authed && is_embed_session_forbidden_path(&req_path) {
         return (
             axum::http::StatusCode::FORBIDDEN,
@@ -3920,7 +3929,7 @@ async fn auth_token_middleware(
         )
             .into_response();
     }
-    if root_authed || embed_authed {
+    if root_authed || embed_authed || live_ws_authed {
         let mut resp = next.run(req).await;
         if auth_enabled {
             if let Some(new_cc) = resp
@@ -3979,10 +3988,8 @@ struct EmbedRedeemQuery {
 
 fn generate_embed_auth_ticket() -> Result<String, String> {
     let mut buf = [0u8; 32];
-    let mut urandom = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed opening /dev/urandom for embed ticket: {e}"))?;
-    std::io::Read::read_exact(&mut urandom, &mut buf)
-        .map_err(|e| format!("failed reading embed ticket from /dev/urandom: {e}"))?;
+    getrandom::fill(&mut buf)
+        .map_err(|e| format!("failed generating cryptographically random embed ticket: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
