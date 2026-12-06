@@ -625,7 +625,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena",
         mamba_cmd="No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena",
         min_version="0.1.0",
-        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+        supported_extensions=(".athdf", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="enzo-grackle",
