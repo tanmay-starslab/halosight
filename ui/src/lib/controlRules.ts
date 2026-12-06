@@ -112,11 +112,11 @@ export function effectiveFpsCap(fpsCap: number, powerSaveMode: boolean): number 
 
 /**
  * The one setting drives two consumers: SpectraPane picks the embedded table
- * (hm12 -> c17-fg11, fg20 -> c23-fg20, cie -> unchanged) and CloudyToolkitModal picks the
- * SED (hm12 / fg20 / cie). Model names are the registry strings in cgs-core ionization.rs.
+ * (fg11 -> c17-fg11, fg20 -> c23-fg20, cie -> unchanged) and CloudyToolkitModal picks the
+ * SED (fg11 / fg20 / cie). Model names are the registry strings in cgs-core ionization.rs.
  */
 export const IONIZATION_TABLE_OPTIONS = [
-  { value: 'hm12', label: 'HM12', tip: 'Spectra: CLOUDY c17.03 FG11 table. CLOUDY toolkit: HM12 background' },
+  { value: 'fg11', label: 'FG11', tip: 'Spectra: CLOUDY c17.03 FG11 table. CLOUDY toolkit: FG11 background' },
   { value: 'fg20', label: 'FG20', tip: 'Spectra: CLOUDY c23.01 FG20 table. CLOUDY toolkit: FG20 background' },
   { value: 'cie', label: 'CIE', tip: 'CLOUDY toolkit only. Spectra keep the current table' },
 ] as const;

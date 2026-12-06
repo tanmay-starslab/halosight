@@ -6,6 +6,7 @@
 export const CLOUDY_LUT_URL = new URL("../data/cloudy_emissivity_z0.bin?v=20261124c", import.meta.url).href;
 export const CLOUDY_EPS_MIN = -48.0;
 export const CLOUDY_EPS_MAX = -12.0;
+export const CLOUDY_EPS_NEGLIGIBLE = -60.0;
 // Float32 shift reference: encoding log10(eps) - (-25.0) maps [-48, -12] -> [-23, +13] so 10^(eps - ref)
 // stays strictly inside normal IEEE-754 float32 range [1e-23, 1e+13] with zero underflow or overflow.
 export const CLOUDY_EPS_REF = -25.0;
@@ -87,25 +88,95 @@ function axisInterp(val, min, max, len) {
   return [i0, i0 + 1, u - i0];
 }
 
-// Exact trilinear interpolation in (log10 nH, log10 Z/Zsun, log10 T) returning log10(epsilon [erg s^-1 cm^-3]) or -Infinity.
+function decodeCloudyU8(q) {
+  return q === 0 ? CLOUDY_EPS_NEGLIGIBLE : CLOUDY_EPS_MIN + (q / 255.0) * (CLOUDY_EPS_MAX - CLOUDY_EPS_MIN);
+}
+
+function trilinearCloudyCell(lut, base, i0, j0, k0, fn, fz, ft, sN, sZ) {
+  const b0 = base + i0 * sN + j0 * sZ + k0;
+  const b1 = b0 + sN;
+  const q000 = lut[b0], q001 = lut[b0 + 1];
+  const q010 = lut[b0 + sZ], q011 = lut[b0 + sZ + 1];
+  const q100 = lut[b1], q101 = lut[b1 + 1];
+  const q110 = lut[b1 + sZ], q111 = lut[b1 + sZ + 1];
+
+  const c000 = decodeCloudyU8(q000), c001 = decodeCloudyU8(q001);
+  const c010 = decodeCloudyU8(q010), c011 = decodeCloudyU8(q011);
+  const c100 = decodeCloudyU8(q100), c101 = decodeCloudyU8(q101);
+  const c110 = decodeCloudyU8(q110), c111 = decodeCloudyU8(q111);
+
+  const c00 = c000 + (c001 - c000) * ft;
+  const c01 = c010 + (c011 - c010) * ft;
+  const c10 = c100 + (c101 - c100) * ft;
+  const c11 = c110 + (c111 - c110) * ft;
+  const c0 = c00 + (c01 - c00) * fz;
+  const c1 = c10 + (c11 - c10) * fz;
+  const val = c0 + (c1 - c0) * fn;
+
+  let dyNum = 0.0, dyW = 0.0;
+  const pairs = [
+    [q000, q010, c000, c010, (1 - fn) * (1 - ft)],
+    [q001, q011, c001, c011, (1 - fn) * ft],
+    [q100, q110, c100, c110, fn * (1 - ft)],
+    [q101, q111, c101, c111, fn * ft],
+  ];
+  for (let p = 0; p < 4; p++) {
+    const [qLo, qHi, cLo, cHi, w] = pairs[p];
+    if (qLo !== 0 && qHi !== 0) {
+      const ew = w > 1e-6 ? w : 1e-6;
+      dyNum += (cHi - cLo) * ew;
+      dyW += ew;
+    }
+  }
+  return [val, dyW > 0 ? dyNum / dyW : null];
+}
+
+// Exact trilinear interpolation in (log10 nH, log10 Z/Zsun, log10 T) matching emissivity.rs
+// (q/255 decoding, q==0 -> -60 negligible floor, and continuous nH/Z boundary extrapolation).
 export function sampleCloudyLogEps(lut, lineIdOrIdx, logNH, logZ, logT) {
   const li = typeof lineIdOrIdx === "number" ? lineIdOrIdx : cloudyLineIndex(lineIdOrIdx);
   const {nHMin, nHMax, nHLen, ZMin, ZMax, ZLen, TMin, TMax, TLen} = CLOUDY_GRID;
-  const [n0, n1, fn] = axisInterp(logNH, nHMin, nHMax, nHLen);
-  const [z0, z1, fz] = axisInterp(logZ, ZMin, ZMax, ZLen);
-  const [t0, t1, ft] = axisInterp(logT, TMin, TMax, TLen);
-  const sT = 1, sZ = TLen, sN = ZLen * TLen, base = li * nHLen * sN;
-  const at = (inH, iZ, iT) => lut[base + inH * sN + iZ * sZ + iT * sT];
-  const c000 = at(n0, z0, t0), c001 = at(n0, z0, t1);
-  const c010 = at(n0, z1, t0), c011 = at(n0, z1, t1);
-  const c100 = at(n1, z0, t0), c101 = at(n1, z0, t1);
-  const c110 = at(n1, z1, t0), c111 = at(n1, z1, t1);
-  if ((c000 | c001 | c010 | c011 | c100 | c101 | c110 | c111) === 0) return -Infinity;
-  const q =
-    (1 - fn) * ((1 - fz) * ((1 - ft) * c000 + ft * c001) + fz * ((1 - ft) * c010 + ft * c011)) +
-    fn * ((1 - fz) * ((1 - ft) * c100 + ft * c101) + fz * ((1 - ft) * c110 + ft * c111));
-  if (q < 0.5) return -Infinity;
-  return CLOUDY_EPS_MIN + (q - 1.0) * (CLOUDY_EPS_MAX - CLOUDY_EPS_MIN) / 254.0;
+  const safeNH = Number.isFinite(logNH) ? logNH : nHMin;
+  const safeZ = Number.isFinite(logZ) ? logZ : ZMin;
+  const safeT = Number.isFinite(logT) ? logT : TMin;
+
+  const nhEdge = Math.max(nHMin, Math.min(nHMax, safeNH));
+  const zEdge = Math.max(ZMin, Math.min(ZMax, safeZ));
+  const tEdge = Math.max(TMin, Math.min(TMax, safeT));
+
+  const xNH = ((nhEdge - nHMin) / (nHMax - nHMin)) * (nHLen - 1);
+  const xZ = ((zEdge - ZMin) / (ZMax - ZMin)) * (ZLen - 1);
+  const xT = ((tEdge - TMin) / (TMax - TMin)) * (TLen - 1);
+  const i0 = Math.min(nHLen - 2, Math.floor(xNH)), fn = Math.max(0, Math.min(1, xNH - i0));
+  const j0 = Math.min(ZLen - 2, Math.floor(xZ)), fz = Math.max(0, Math.min(1, xZ - j0));
+  const k0 = Math.min(TLen - 2, Math.floor(xT)), ft = Math.max(0, Math.min(1, xT - k0));
+
+  const sZ = TLen, sN = ZLen * TLen, base = li * nHLen * sN;
+  let [logEps, dyValid] = trilinearCloudyCell(lut, base, i0, j0, k0, fn, fz, ft, sN, sZ);
+  if (logEps <= CLOUDY_EPS_NEGLIGIBLE + 0.5) return -Infinity;
+
+  const dNH = safeNH - nhEdge;
+  if (dNH !== 0) {
+    const nhIn = Math.max(nHMin, Math.min(nHMax, nhEdge - Math.sign(dNH)));
+    const xIn = ((nhIn - nHMin) / (nHMax - nHMin)) * (nHLen - 1);
+    const iIn = Math.min(nHLen - 2, Math.floor(xIn)), fnIn = Math.max(0, Math.min(1, xIn - iIn));
+    const [inner] = trilinearCloudyCell(lut, base, iIn, j0, k0, fnIn, fz, ft, sN, sZ);
+    if (inner > CLOUDY_EPS_NEGLIGIBLE + 0.5) {
+      const slope = (logEps - inner) / (nhEdge - nhIn);
+      const clamped = dNH < 0 ? Math.max(0, Math.min(2, slope)) : Math.max(-4, Math.min(2, slope));
+      logEps += clamped * dNH;
+    }
+  }
+  const dZ = safeZ - zEdge;
+  if (dZ !== 0) {
+    if (dyValid !== null) {
+      const slope = dyValid * ((ZLen - 1) / (ZMax - ZMin));
+      logEps += Math.max(0, Math.min(1, slope)) * dZ;
+    } else if (dZ < 0 && li >= 2) {
+      logEps += dZ;
+    }
+  }
+  return logEps <= CLOUDY_EPS_NEGLIGIBLE + 0.5 ? -Infinity : logEps;
 }
 
 // Synthesize a Uint8Array(N^3) 3D volume emissivity cube quantized over [CLOUDY_EPS_MIN, CLOUDY_EPS_MAX].
@@ -156,8 +227,9 @@ export function computeCloudyEmissivityCube(lineId, rawCubes, ranges, lut = _lut
     return {data: out, vmin: CLOUDY_EPS_MIN, vmax: CLOUDY_EPS_MAX, ms: performance.now() - t0};
   }
 
-  // Z cube present: precompute 6 bilinear (nH, T) slices, one per Z grid point
+  // Z cube present: precompute 6 bilinear (nH, T) slices in decoded log10(eps), one per Z grid point
   const sliceZ = new Float32Array(ZLen * 65536);
+  const encScale = 254.0 / (CLOUDY_EPS_MAX - CLOUDY_EPS_MIN);
   for (let iz = 0; iz < ZLen; iz++) {
     const zOff = base + iz * sZ, sOff = iz * 65536;
     for (let iq = 1; iq < 256; iq++) {
@@ -165,9 +237,9 @@ export function computeCloudyEmissivityCube(lineId, rawCubes, ranges, lut = _lut
       const row = sOff + (iq << 8);
       for (let jq = 1; jq < 256; jq++) {
         const b0 = tI0[jq], b1 = tI1[jq], fb = tF[jq], fb1 = 1 - fb;
-        sliceZ[row | jq] =
-          fa1 * (fb1 * lut[a0 + b0] + fb * lut[a0 + b1]) +
-          fa * (fb1 * lut[a1 + b0] + fb * lut[a1 + b1]);
+        const c00 = decodeCloudyU8(lut[a0 + b0]), c01 = decodeCloudyU8(lut[a0 + b1]);
+        const c10 = decodeCloudyU8(lut[a1 + b0]), c11 = decodeCloudyU8(lut[a1 + b1]);
+        sliceZ[row | jq] = fa1 * (fb1 * c00 + fb * c01) + fa * (fb1 * c10 + fb * c11);
       }
     }
   }
@@ -186,8 +258,11 @@ export function computeCloudyEmissivityCube(lineId, rawCubes, ranges, lut = _lut
     const idx = (qn << 8) | qt, qz = qZ[i];
     const v0 = sliceZ[zJ0[qz] + idx];
     const v1 = sliceZ[zJ1[qz] + idx];
-    const q = v0 + zF[qz] * (v1 - v0);
-    if (q >= 0.5) out[i] = q > 255 ? 255 : (q + 0.5) | 0;
+    const logEps = v0 + zF[qz] * (v1 - v0);
+    if (logEps > CLOUDY_EPS_MIN) {
+      const q = Math.round((logEps - CLOUDY_EPS_MIN) * encScale) + 1;
+      out[i] = q > 255 ? 255 : q < 1 ? 1 : q;
+    }
   }
   return {data: out, vmin: CLOUDY_EPS_MIN, vmax: CLOUDY_EPS_MAX, ms: performance.now() - t0};
 }

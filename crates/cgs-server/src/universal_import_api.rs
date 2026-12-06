@@ -95,6 +95,107 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
         && bytes[2..].iter().all(u8::is_ascii_digit)
 }
 
+fn validate_confined_regular_file(
+    path: &Path,
+    label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, UniversalImportError> {
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Cannot access {label} '{}': {e}",
+            sanitized_file_label(path)
+        ))
+    })?;
+    if !crate::security::is_within_allowed_roots(&canon, allowed_roots) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "{label} '{}' is outside allowed data roots",
+            sanitized_file_label(path)
+        )));
+    }
+    let meta = std::fs::metadata(&canon).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Cannot inspect {label} '{}': {e}",
+            sanitized_file_label(path)
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "{label} '{}' must be a regular file",
+            sanitized_file_label(path)
+        )));
+    }
+    Ok(canon)
+}
+
+fn validate_confined_amr_output(
+    amr_file: &Path,
+    dir_scope: Option<&Path>,
+    allowed_roots: &[PathBuf],
+) -> Result<(), UniversalImportError> {
+    validate_confined_regular_file(amr_file, "AMR parameter file", allowed_roots)?;
+    let mut hierarchy_os = amr_file.as_os_str().to_owned();
+    hierarchy_os.push(".hierarchy");
+    let hierarchy_path = PathBuf::from(hierarchy_os);
+    if hierarchy_path.symlink_metadata().is_ok() {
+        validate_confined_regular_file(&hierarchy_path, "Enzo hierarchy file", allowed_roots)?;
+        if let (Some(parent), Some(stem)) = (
+            amr_file.parent(),
+            amr_file.file_name().and_then(|s| s.to_str()),
+        ) {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    let matches_stem = ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n == stem
+                            || (n.len() > stem.len()
+                                && n.starts_with(stem)
+                                && n.as_bytes()[stem.len()] == b'.')
+                    });
+                    if matches_stem {
+                        validate_confined_regular_file(&ep, "Enzo output file", allowed_roots)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dir) = dir_scope {
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            UniversalImportError::InvalidFormat(format!(
+                "Cannot read import directory '{}': {e}",
+                sanitized_file_label(dir)
+            ))
+        })?;
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            let canon_ep = std::fs::canonicalize(&ep).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot access AMR file '{}': {e}",
+                    sanitized_file_label(&ep)
+                ))
+            })?;
+            if !crate::security::is_within_allowed_roots(&canon_ep, allowed_roots) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "AMR file '{}' is outside allowed data roots",
+                    sanitized_file_label(&ep)
+                )));
+            }
+            let ep_meta = std::fs::metadata(&canon_ep).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot inspect AMR file '{}': {e}",
+                    sanitized_file_label(&ep)
+                ))
+            })?;
+            if !ep_meta.is_dir() && !ep_meta.is_file() {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "AMR file '{}' must be a regular file",
+                    sanitized_file_label(&ep)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strictly validate a user-supplied local dataset path before reading:
 /// rejects NUL bytes and `..` traversal components, canonicalizes, confines the canonical
 /// target (including resolved symlinks) to allowed data roots, verifies a regular file,
@@ -180,35 +281,30 @@ pub(crate) fn validate_import_path_with_roots(
         ))
     })?;
     if meta.is_dir() {
-        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) only when every
-        // resolved shard is a regular file confined within `allowed_roots`.
+        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) or native Enzo/RAMSES AMR
+        // directories only when every resolved file is a regular file confined within `allowed_roots`.
         let shard_set = cgs_core::io::resolve_snapshot_shards(&canonical).map_err(|_| {
             UniversalImportError::InvalidFormat(format!(
                 "Import path '{}' must be a regular file or valid multi-file snapshot directory",
                 sanitized_file_label(&canonical)
             ))
         })?;
-        if shard_set.format != cgs_core::io::FileFormat::Hdf5 || shard_set.shards.is_empty() {
-            return Err(UniversalImportError::InvalidFormat(format!(
-                "Import directory '{}' must contain HDF5 snapshot shards",
-                sanitized_file_label(&canonical)
-            )));
+        if shard_set.format == cgs_core::io::FileFormat::Hdf5 && !shard_set.shards.is_empty() {
+            for shard in &shard_set.shards {
+                validate_confined_regular_file(shard, "Snapshot shard", allowed_roots)?;
+            }
+            return Ok(canonical);
         }
-        for shard in &shard_set.shards {
-            let shard_canon = std::fs::canonicalize(shard).map_err(|e| {
-                UniversalImportError::InvalidFormat(format!(
-                    "Cannot access snapshot shard '{}': {e}",
-                    sanitized_file_label(shard)
-                ))
-            })?;
-            if !crate::security::is_within_allowed_roots(&shard_canon, allowed_roots) {
-                return Err(UniversalImportError::InvalidFormat(format!(
-                    "Snapshot shard '{}' is outside allowed data roots",
-                    sanitized_file_label(shard)
-                )));
+        if shard_set.format == cgs_core::io::FileFormat::AmrYt {
+            if let Some(amr_file) = cgs_core::io::detect_amr_output(&canonical) {
+                validate_confined_amr_output(&amr_file, Some(&canonical), allowed_roots)?;
+                return Ok(canonical);
             }
         }
-        return Ok(canonical);
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import directory '{}' must contain HDF5 snapshot shards or a supported AMR output",
+            sanitized_file_label(&canonical)
+        )));
     }
     if !meta.is_file() {
         return Err(UniversalImportError::InvalidFormat(format!(
@@ -217,11 +313,13 @@ pub(crate) fn validate_import_path_with_roots(
         )));
     }
 
+    let native_enzo_param = cgs_core::io::detect_enzo_param_file(&canonical);
     let ext = canonical.extension().and_then(|s| s.to_str()).unwrap_or("");
     if !ALLOWED_IMPORT_EXTS
         .iter()
         .any(|allowed| ext.eq_ignore_ascii_case(allowed))
         && !is_extensionless_enzo_param_name(&canonical)
+        && native_enzo_param.is_none()
     {
         let ext_desc = if ext.is_empty() {
             "(none)".to_string()
@@ -234,8 +332,13 @@ pub(crate) fn validate_import_path_with_roots(
         )));
     }
 
-    // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`)
-    // are read with bounded `max_cells` subvolume filtering rather than `fs::read` into RAM.
+    if let Some(amr_file) = native_enzo_param {
+        validate_confined_amr_output(&amr_file, None, allowed_roots)?;
+    }
+
+    // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`,
+    // and native Enzo parameter / `.hierarchy` files) are read with bounded `max_cells` subvolume
+    // filtering rather than `fs::read` into RAM.
     if !is_native_snapshot_path(&canonical) && meta.len() > MAX_IMPORT_FILE_BYTES {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import file '{}' exceeds maximum allowed size ({MAX_IMPORT_FILE_BYTES} bytes)",
@@ -1783,5 +1886,100 @@ x,y,z,n_H,T_K,sfr_msun_yr
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_validate_import_path_accepts_native_enzo_and_blocks_escapes() {
+        let base = crate::test_temp::unique_test_dir("cgs-r23-enzo-import-path");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let dd_dir = allowed.join("DD0046");
+        std::fs::create_dir_all(&dd_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let param = dd_dir.join("DD0046");
+        let hier = dd_dir.join("DD0046.hierarchy");
+        let cpu = dd_dir.join("DD0046.cpu0000");
+        std::fs::write(&param, "InitialTime = 1.0\n").unwrap();
+        // Make .hierarchy exceed MAX_IMPORT_FILE_BYTES via sparse length to verify native streaming exemption
+        {
+            let f = std::fs::File::create(&hier).unwrap();
+            f.set_len(super::MAX_IMPORT_FILE_BYTES + 4096).unwrap();
+        }
+        std::fs::write(&cpu, b"\x89HDF\r\n\x1a\n").unwrap();
+
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+        assert!(
+            super::validate_import_path_with_roots(&dd_dir.to_string_lossy(), &roots).is_ok(),
+            "native Enzo DD0046/ directory must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&param.to_string_lossy(), &roots).is_ok(),
+            "native Enzo DD0046 parameter file must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&hier.to_string_lossy(), &roots).is_ok(),
+            "native Enzo DD0046.hierarchy (> MAX_IMPORT_FILE_BYTES) must be accepted"
+        );
+
+        // Symlink escape inside DD0046/ must be blocked for directory, param, and .hierarchy
+        let secret = outside.join("secret.cpu");
+        std::fs::write(&secret, b"secret").unwrap();
+        let escape_link = dd_dir.join("DD0046.cpu0001");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+        assert!(
+            super::validate_import_path_with_roots(&dd_dir.to_string_lossy(), &roots).is_err(),
+            "DD0046/ with escaping symlink must be rejected"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&param.to_string_lossy(), &roots).is_err(),
+            "DD0046 with escaping sibling symlink must be rejected"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&hier.to_string_lossy(), &roots).is_err(),
+            "DD0046.hierarchy with escaping sibling symlink must be rejected"
+        );
+
+        // End-to-end /api/import/inspect and /api/import/load on synthetic DD0001 when yt is available
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_yt = std::process::Command::new(&python)
+            .args(["-c", "import yt, h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_yt {
+            let e2e_dir = crate::test_temp::unique_test_dir("cgs-r23-enzo-api-e2e");
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/tests/yt_formats_fixture.py");
+            let out = std::process::Command::new(&python)
+                .args([fixture.to_str().unwrap(), "enzo", e2e_dir.to_str().unwrap()])
+                .output()
+                .expect("run yt_formats_fixture.py enzo");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let dd0001 = e2e_dir.join("DD0001");
+            let dd0001_param = dd0001.join("DD0001");
+            let dd0001_hier = dd0001.join("DD0001.hierarchy");
+
+            let state = AppState::new("nonexistent-ui-dir", crate::test_temp::unique_test_dir("cgs-r23-api-cache"));
+            let app = build_router(state);
+            for target in [&dd0001, &dd0001_param, &dd0001_hier] {
+                let body = serde_json::json!({ "path": target.to_string_lossy() }).to_string();
+                let (st_i, insp) = post_json(&app, "/api/import/inspect", body.clone()).await;
+                assert_eq!(st_i, StatusCode::OK, "inspect failed for {target:?}: {insp}");
+                assert_eq!(insp["detection"]["format_id"].as_str(), Some("enzo_amr"));
+                assert_eq!(insp["diagnostics"]["num_gas_cells"].as_u64(), Some(512));
+
+                let (st_l, loaded) = post_json(&app, "/api/import/load", body).await;
+                assert_eq!(st_l, StatusCode::OK, "load failed for {target:?}: {loaded}");
+                assert_eq!(loaded["diagnostics"]["format_id"].as_str(), Some("enzo_amr"));
+                assert_eq!(loaded["meta"]["num_cells"].as_u64(), Some(512));
+            }
+            let _ = std::fs::remove_dir_all(&e2e_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

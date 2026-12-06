@@ -146,27 +146,32 @@ describe('Wave 59C Zero-Dead-Controls & Interactive Parity UI Hardening', () => 
         `rest frame should show unscaled v, got: ${hudEl.textContent}`,
       );
 
-      // 1d. ionizationTable wires into CloudyToolkitModal (real 'cie' SED, not HM12)
+      // 1d. ionizationTable wires into CloudyToolkitModal (real 'fg11'/'fg20'/'cie' SEDs)
       const cloudy = Object.create(CloudyToolkitModal.prototype) as Record<string, unknown>;
-      cloudy.params = { sed: 'hm12', include_cmb: true, log_t_eval: 5.5, constant_temperature_log: null };
-      const fakeSedEl = { value: 'hm12' };
+      cloudy.params = { sed: 'fg11', include_cmb: true, log_t_eval: 5.5, constant_temperature_log: null };
+      const fakeSedEl = { value: 'fg11' };
       const fakeCmbEl = { checked: true };
       cloudy.el = {
         querySelector: (sel: string) =>
           sel.includes('sed') ? fakeSedEl : sel.includes('include_cmb') ? fakeCmbEl : null,
       };
-      (cloudy.applyIonizationTableDefault as (t: 'hm12' | 'fg20' | 'cie') => void).call(cloudy, 'fg20');
+      (cloudy.applyIonizationTableDefault as (t: 'fg11' | 'fg20' | 'cie') => void).call(cloudy, 'fg20');
       assert.equal((cloudy.params as { sed: string }).sed, 'fg20');
       assert.equal(fakeSedEl.value, 'fg20');
       assert.equal((cloudy.params as { include_cmb: boolean }).include_cmb, true);
       assert.equal((cloudy.params as { constant_temperature_log: number | null }).constant_temperature_log, null);
 
-      (cloudy.applyIonizationTableDefault as (t: 'hm12' | 'fg20' | 'cie') => void).call(cloudy, 'cie');
-      assert.equal((cloudy.params as { sed: string }).sed, 'cie', 'CIE must use dedicated cie SED, not hm12');
+      (cloudy.applyIonizationTableDefault as (t: 'fg11' | 'fg20' | 'cie') => void).call(cloudy, 'cie');
+      assert.equal((cloudy.params as { sed: string }).sed, 'cie', 'CIE must use dedicated cie SED, not fg11');
       assert.equal(fakeSedEl.value, 'cie');
       assert.equal((cloudy.params as { include_cmb: boolean }).include_cmb, false);
       assert.equal(fakeCmbEl.checked, false);
       assert.equal((cloudy.params as { constant_temperature_log: number | null }).constant_temperature_log, 5.5);
+
+      (cloudy.applyIonizationTableDefault as (t: 'fg11' | 'fg20' | 'cie') => void).call(cloudy, 'fg11');
+      assert.equal((cloudy.params as { sed: string }).sed, 'fg11');
+      assert.equal(fakeSedEl.value, 'fg11');
+      assert.equal((cloudy.params as { include_cmb: boolean }).include_cmb, true);
 
       // 1e. cosmologyPreset resolves distinct H0/omegaM specs and produces distinct D_A, kpc/arcsec, and R_vir scales
       assert.equal(getCosmologyPresetSpec('planck18').H0, 67.36);

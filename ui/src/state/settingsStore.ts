@@ -333,7 +333,7 @@ export type InstrumentPreset =
   | 'XRISM_RESOLVE';
 export type LsfMode = 'instrument' | 'gaussian' | 'none';
 export type VelocityFrame = 'rest' | 'observed';
-export type IonizationTableId = 'hm12' | 'fg20' | 'cie';
+export type IonizationTableId = 'fg11' | 'fg20' | 'cie';
 export type ContinuumOrder = 1 | 2 | 3 | 4;
 export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
 
@@ -1340,8 +1340,11 @@ function isValidVelocityFrame(v: unknown): v is VelocityFrame {
   return v === 'rest' || v === 'observed';
 }
 
-function isValidIonizationTable(v: unknown): v is IonizationTableId {
-  return v === 'hm12' || v === 'fg20' || v === 'cie';
+function normalizeIonizationTable(v: unknown): IonizationTableId | null {
+  if (v === 'fg11' || v === 'fg20' || v === 'cie') return v;
+  // Migrate legacy persisted 'hm12' setting (which always backed c17-fg11) to 'fg11'.
+  if (v === 'hm12') return 'fg11';
+  return null;
 }
 
 function normalizeContinuumOrder(v: unknown): ContinuumOrder {
@@ -1629,7 +1632,7 @@ export function getDefaultSettings(): StudioSettings {
     defaultInstrument: 'COS_G130M',
     lsfMode: 'instrument',
     velocityFrame: 'rest',
-    ionizationTable: 'hm12',
+    ionizationTable: 'fg11',
     continuumOrder: 2,
     cosmologyPreset: 'planck18',
 
@@ -1766,7 +1769,8 @@ export function sanitizeSettingsPatch(
   if (isValidInstrument(raw.defaultInstrument)) out.defaultInstrument = raw.defaultInstrument;
   if (isValidLsfMode(raw.lsfMode)) out.lsfMode = raw.lsfMode;
   if (isValidVelocityFrame(raw.velocityFrame)) out.velocityFrame = raw.velocityFrame;
-  if (isValidIonizationTable(raw.ionizationTable)) out.ionizationTable = raw.ionizationTable;
+  const normIonTable = normalizeIonizationTable(raw.ionizationTable);
+  if (normIonTable) out.ionizationTable = normIonTable;
   if (typeof raw.continuumOrder === 'number' && Number.isFinite(raw.continuumOrder)) {
     out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
   }
