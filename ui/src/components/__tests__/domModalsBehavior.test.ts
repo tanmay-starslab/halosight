@@ -1,0 +1,390 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { ModalManager } from '../../state/modalManager';
+import { createLazyModal, type ModalHandle } from '../../lib/lazyModal';
+import { AskChatDrawer, appendMarkdownParagraph } from '../AskChatDrawer';
+import { SettingsModal } from '../SettingsModal';
+import { LabsHubModal } from '../LabsHubModal';
+import { ScaleLadderModal } from '../ScaleLadderModal';
+import { WorkflowWorkbenchModal } from '../WorkflowWorkbenchModal';
+import { GalapyToolkitModal } from '../GalapyToolkitModal';
+import { BlindFinderModal } from '../BlindFinderModal';
+import { ProjectBundleModal } from '../ProjectBundleModal';
+import { sanitizeProjectBundle } from '../../lib/projectBundle';
+
+class FakeManagedModal implements ModalHandle {
+  readonly el: HTMLElement;
+  openCount = 0;
+  closeCount = 0;
+  private openState = false;
+
+  constructor(doc: Document, id: string) {
+    this.el = doc.createElement('div');
+    this.el.dataset.fakeModal = id;
+    this.el.setAttribute('aria-hidden', 'true');
+  }
+
+  open(): void {
+    this.openState = true;
+    this.openCount += 1;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+  }
+
+  close(): void {
+    this.openState = false;
+    this.closeCount += 1;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+}
+
+describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
+  it('ModalManager + createLazyModal enforces lazy DOM mount, mutual exclusion, nonExclusive drawers, and LIFO Escape', async () => {
+    await withDom(async ({ document }) => {
+      const modalManager = new ModalManager();
+      const openerBtn = document.createElement('button');
+      openerBtn.type = 'button';
+      document.body.appendChild(openerBtn);
+      openerBtn.focus();
+
+      let loadCountA = 0;
+      const modalA = createLazyModal(
+        'modalA',
+        async () => {
+          loadCountA += 1;
+          return { Modal: FakeManagedModal };
+        },
+        (mod) => new mod.Modal(document, 'A'),
+        { modalManager, mountRoot: document.body },
+      );
+
+      const modalB = createLazyModal(
+        'modalB',
+        async () => ({ Modal: FakeManagedModal }),
+        (mod) => new mod.Modal(document, 'B'),
+        { modalManager, mountRoot: document.body },
+      );
+
+      const drawer = createLazyModal(
+        'drawer',
+        async () => ({ Modal: FakeManagedModal }),
+        (mod) => new mod.Modal(document, 'drawer'),
+        { modalManager, mountRoot: document.body, nonExclusive: true },
+      );
+
+      assert.equal(modalA.isLoaded(), false);
+      assert.equal(document.querySelector('[data-fake-modal="A"]'), null);
+
+      const instA = await modalA.open();
+      assert.ok(instA);
+      assert.equal(loadCountA, 1);
+      assert.equal(modalA.isLoaded(), true);
+      assert.equal(modalA.isOpen(), true);
+      assert.ok(document.querySelector('[data-fake-modal="A"]')?.isConnected);
+
+      // Opening nonExclusive drawer must keep exclusive modalA open
+      await drawer.open();
+      assert.equal(modalA.isOpen(), true);
+      assert.equal(drawer.isOpen(), true);
+
+      // Opening exclusive modalB must silently close exclusive modalA, leaving drawer open
+      await modalB.open();
+      assert.equal(modalB.isOpen(), true);
+      assert.equal(modalA.isOpen(), false);
+      assert.equal(drawer.isOpen(), true);
+
+      // LIFO Escape dismisses topmost (modalB) first, then drawer, then restores opener focus
+      assert.equal(modalManager.dismissTopOnEscape(), true);
+      assert.equal(modalB.isOpen(), false);
+      assert.equal(drawer.isOpen(), true);
+
+      assert.equal(modalManager.dismissTopOnEscape(), true);
+      assert.equal(drawer.isOpen(), false);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(document.activeElement, openerBtn);
+    });
+  });
+
+  it('AskChatDrawer renders fenced code blocks XSS-safely, opens/closes cleanly, and aborts in-flight fetch on close', async () => {
+    await withDom(async ({ document }) => {
+      // 1. Direct DOM verification of appendMarkdownParagraph XSS safety
+      const container = document.createElement('div');
+      appendMarkdownParagraph(
+        container,
+        '```python\nprint("<script>alert(1)</script>")\n```',
+      );
+      const pre = container.querySelector('pre');
+      const code = container.querySelector('code.ask-msg-code-block');
+      assert.ok(pre && code, 'Fenced block must render <pre><code class="ask-msg-code-block">');
+      assert.equal(container.querySelectorAll('script').length, 0, 'Must never inject executable <script>');
+      assert.equal(code.textContent, 'print("<script>alert(1)</script>")');
+
+      // 2. AskChatDrawer open/close + abort active fetch turn
+      let abortedObserved = false;
+
+      const mockFetch = ((url: string, init?: RequestInit) => {
+        if (String(url).includes('/api/chat/status')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ ok: true, enabled: true, mode: 'direct', provider: 'anthropic' }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortedObserved = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }) as typeof fetch;
+
+      const drawer = new AskChatDrawer({
+        getContext: () => ({
+          scale: 'CGM',
+          galaxyName: 'Subhalo 488530',
+          suite: 'TNG50-1',
+          redshift: 0,
+          bKpc: 69,
+          activeTab: 'spectra',
+          topIons: [{ name: 'OVI', logN: 14.3 }],
+        }),
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: mockFetch,
+      });
+      document.body.appendChild(drawer.el);
+
+      try {
+        drawer.open();
+        assert.equal(drawer.isOpen(), true);
+        assert.equal(drawer.el.getAttribute('aria-hidden'), 'false');
+
+        // Let the initial /api/chat/status probe settle so remoteAvailable = true
+        await new Promise((r) => setTimeout(r, 20));
+
+        const starterBtns = drawer.el.querySelectorAll<HTMLButtonElement>('.ask-chips button');
+        assert.equal(starterBtns.length, 3, 'Expected 3 context-aware starter prompt buttons');
+
+        const input = drawer.el.querySelector<HTMLTextAreaElement>('[data-ask-input]');
+        const form = drawer.el.querySelector<HTMLFormElement>('form');
+        assert.ok(input && form);
+        input.value = 'Explain O VI absorption';
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+        await new Promise((r) => setTimeout(r, 25));
+        drawer.close();
+        assert.equal(drawer.isOpen(), false);
+        assert.equal(abortedObserved, true, 'close() must abort the in-flight remote fetch signal');
+      } finally {
+        drawer.destroy();
+      }
+    });
+  });
+
+  it('SettingsModal switches section tabs and updates ARIA state in DOM', async () => {
+    await withDom(({ document }) => {
+      const modal = new SettingsModal({});
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('appearance');
+        assert.equal(modal.isOpen(), true);
+        assert.equal(modal.el.getAttribute('aria-hidden'), 'false');
+
+        const spectraTab = modal.el.querySelector<HTMLButtonElement>('[data-settings-nav="spectra"]');
+        const appearanceTab = modal.el.querySelector<HTMLButtonElement>('[data-settings-nav="appearance"]');
+        assert.ok(spectraTab && appearanceTab);
+        assert.equal(appearanceTab.getAttribute('aria-selected'), 'true');
+
+        spectraTab.click();
+        assert.equal(spectraTab.getAttribute('aria-selected'), 'true');
+        assert.equal(appearanceTab.getAttribute('aria-selected'), 'false');
+
+        const spectraPanel = modal.el.querySelector<HTMLElement>('#cgs-settings-panel-spectra');
+        assert.ok(spectraPanel);
+        assert.equal(spectraPanel.hidden, false);
+
+        modal.close();
+        assert.equal(modal.isOpen(), false);
+        assert.equal(modal.el.getAttribute('aria-hidden'), 'true');
+      } finally {
+        modal.destroy();
+      }
+    });
+  });
+
+  it('LabsHubModal filters catalog cards by category tab and search query in DOM', async () => {
+    await withDom(({ document }) => {
+      const modal = new LabsHubModal({});
+      document.body.appendChild(modal.el);
+      try {
+        modal.open();
+        assert.equal(modal.isOpen(), true);
+
+        const allCardsCount = modal.el.querySelectorAll('.labs-hub-card').length;
+        assert.ok(allCardsCount > 10, `Expected > 10 lab cards, got ${allCardsCount}`);
+
+        const searchInput = modal.el.querySelector<HTMLInputElement>('[data-slot="search"]');
+        assert.ok(searchInput);
+        searchInput.value = 'Voigt';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+        const filteredCount = modal.el.querySelectorAll('.labs-hub-card').length;
+        assert.ok(filteredCount >= 1 && filteredCount < allCardsCount);
+
+        searchInput.value = 'zzznonexistentxyz123';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        assert.equal(modal.el.querySelectorAll('.labs-hub-card').length, 0);
+
+        searchInput.value = '';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        assert.equal(modal.el.querySelectorAll('.labs-hub-card').length, allCardsCount);
+
+        // Category tab switching
+        const specTab = modal.el.querySelector<HTMLButtonElement>('button[role="tab"][data-category="cgm-spectroscopy"]');
+        assert.ok(specTab);
+        specTab.click();
+        assert.equal(specTab.getAttribute('aria-selected'), 'true');
+        const specCount = modal.el.querySelectorAll('.labs-hub-card').length;
+        assert.ok(specCount >= 1 && specCount < allCardsCount);
+      } finally {
+        modal.destroy();
+      }
+    });
+  });
+
+  it('ScaleLadderModal scrubs scales and launches ExoplanetSpecModal, and WorkflowWorkbenchModal filters 10 workflows', async () => {
+    await withDom(({ document }) => {
+      const launchedLabs: string[] = [];
+      const ladder = new ScaleLadderModal({
+        onLaunchLab: (action) => launchedLabs.push(action),
+      });
+      document.body.appendChild(ladder.el);
+
+      const launchedSteps: string[] = [];
+      const workbench = new WorkflowWorkbenchModal({
+        getContext: () => ({
+          objectId: 'tng50-488530',
+          objectName: 'Subhalo 488530',
+          scale: 'CGM',
+          suite: 'TNG50-1',
+          redshift: 0,
+          bKpc: 69,
+          activeField: 'nH',
+        }),
+        onLaunchWorkflowStep: (wf, stepIdx) => launchedSteps.push(`${wf.id}:${stepIdx}`),
+        onCopyText: async () => true,
+      });
+      document.body.appendChild(workbench.el);
+
+      try {
+        ladder.open();
+        assert.equal(ladder.isOpen(), true);
+        const rungs = ladder.el.querySelectorAll('[data-rung-id]');
+        assert.ok(rungs.length >= 6);
+
+        const primaryBefore = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
+        const scrubber = ladder.el.querySelector<HTMLInputElement>('input[data-slot="scrubber"]');
+        assert.ok(scrubber);
+        scrubber.value = '-3.5';
+        scrubber.dispatchEvent(new Event('input', { bubbles: true }));
+        const primaryAfter = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
+        assert.notEqual(primaryAfter, primaryBefore);
+
+        const exoRung = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="exoplanets"]');
+        assert.ok(exoRung);
+        exoRung.click();
+        const exoLaunchBtn = ladder.el.querySelector<HTMLButtonElement>('button[data-launch-action="exoplanetSpec"]');
+        assert.ok(exoLaunchBtn);
+        exoLaunchBtn.click();
+        assert.deepEqual(launchedLabs, ['exoplanetSpec']);
+        ladder.close();
+
+        workbench.open();
+        assert.equal(workbench.isOpen(), true);
+        assert.equal(workbench.el.querySelectorAll('[data-wf-cat]').length, 5);
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 10);
+
+        const launchBtn = workbench.el.querySelector<HTMLButtonElement>('button[data-wf-action="launch"]');
+        assert.ok(launchBtn);
+        launchBtn.click();
+        assert.equal(launchedSteps.length, 1);
+        workbench.close();
+      } finally {
+        ladder.destroy();
+        workbench.destroy();
+      }
+    });
+  });
+
+  it('GalapyToolkitModal, BlindFinderModal, and ProjectBundleModal switch tabs and manage ARIA states in DOM', async () => {
+    await withDom(async ({ document }) => {
+      const g = globalThis as Record<string, unknown>;
+      const origFetch = g.fetch;
+      g.fetch = (() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ ok: false }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )) as typeof fetch;
+
+      const galapy = new GalapyToolkitModal({});
+      const blindFinder = new BlindFinderModal({});
+      const projectBundle = new ProjectBundleModal({
+        captureCurrentBundle: () => sanitizeProjectBundle({}).bundle,
+        applyProjectBundle: () => {},
+        onCopyText: async () => true,
+      });
+      document.body.appendChild(blindFinder.el);
+      document.body.appendChild(projectBundle.el);
+
+      try {
+        // 1. GalapyToolkitModal opens, injects style tag, switches tabs via aria-selected
+        galapy.open();
+        assert.ok(document.getElementById('galapy-toolkit-modal-styles'));
+        assert.equal(galapy.el.getAttribute('aria-hidden'), 'false');
+        const gpPhotoTab = galapy.el.querySelector<HTMLButtonElement>('[role="tab"][data-tab="photometry"]');
+        const gpSedTab = galapy.el.querySelector<HTMLButtonElement>('[role="tab"][data-tab="sed"]');
+        assert.ok(gpPhotoTab && gpSedTab);
+        gpPhotoTab.click();
+        assert.equal(gpPhotoTab.getAttribute('aria-selected'), 'true');
+        assert.equal(gpSedTab.getAttribute('aria-selected'), 'false');
+        galapy.close();
+        assert.equal(galapy.el.getAttribute('aria-hidden'), 'true');
+
+        // 2. BlindFinderModal opens, switches tabs, closes cleanly
+        blindFinder.open();
+        assert.equal(blindFinder.isOpen(), true);
+        assert.equal(blindFinder.el.getAttribute('aria-hidden'), 'false');
+        const bfRankerTab = blindFinder.el.querySelector<HTMLButtonElement>('[role="tab"][data-tab="ranker"]');
+        assert.ok(bfRankerTab);
+        bfRankerTab.click();
+        assert.equal(bfRankerTab.getAttribute('aria-selected'), 'true');
+        blindFinder.close();
+        assert.equal(blindFinder.isOpen(), false);
+        assert.equal(blindFinder.el.getAttribute('aria-hidden'), 'true');
+
+        // 3. ProjectBundleModal opens, switches tabs, closes cleanly
+        projectBundle.open('save-restore');
+        assert.equal(projectBundle.isOpen(), true);
+        const pbReproTab = projectBundle.el.querySelector<HTMLButtonElement>('[role="tab"][data-pb-tab="reproducibility"]');
+        assert.ok(pbReproTab);
+        pbReproTab.click();
+        assert.equal(pbReproTab.getAttribute('aria-selected'), 'true');
+        projectBundle.close();
+        assert.equal(projectBundle.isOpen(), false);
+      } finally {
+        galapy.destroy();
+        blindFinder.destroy();
+        projectBundle.destroy();
+        g.fetch = origFetch;
+      }
+    });
+  });
+});

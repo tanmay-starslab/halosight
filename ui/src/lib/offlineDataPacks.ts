@@ -4,6 +4,7 @@
  */
 
 import { clearClientDatasetCache, getClientCacheBytes } from '../api/coreClient';
+import { clearHostedVizManifestCache } from './hostedVizCube';
 import { escapeHtml } from '../utils/mathFormat';
 
 export const OFFLINE_PREFER_LOCAL_PACKS_KEY = 'cgs.offline.preferLocalPacks';
@@ -41,10 +42,10 @@ export const OFFLINE_PACK_TIERS: readonly OfflinePackTierDescriptor[] = [
   {
     id: 'tier2',
     tierLabel: 'Tier 2',
-    title: 'Tier 2: Local 256^3 Packfile Cache (microsecond mmap reads)',
+    title: 'Tier 2: Local 256^3 Packfile Cache (indexed SSD reads)',
     summary:
-      'Memory-mapped local .cgs-pack volumes on SSD for sub-millisecond sightlines, slices, and 3D rendering.',
-    footprint: 'Local SSD mmap',
+      'Indexed local .cgs-pack volumes on SSD with CRC32-verified seek-and-read access for fast sightlines, slices, and 3D rendering.',
+    footprint: 'Local SSD pack',
   },
   {
     id: 'tier3',
@@ -87,6 +88,7 @@ export interface OfflinePacksStatusSummary {
   preferLocalPacks: boolean;
   cacheFiles: number | null;
   cacheMb: number | null;
+  packMb: number | null;
   localPackCount: number | null;
   totalEntries: number | null;
   previewPackReady: boolean | null;
@@ -157,6 +159,7 @@ export function clearBrowserDatasetMetadataCache(
   storage: Storage | null = resolveDefaultStorage(),
 ): ClearBrowserMetadataCacheResult {
   const mem = clearClientDatasetCache();
+  clearHostedVizManifestCache();
   let storageKeysRemoved = 0;
 
   if (storage) {
@@ -224,9 +227,9 @@ export function buildOfflinePacksStatusSummary(opts: {
       : null;
 
   const cacheMb =
-    telemetryCacheMb !== null && (telemetryCacheMb > 0 || packMb === null)
-      ? telemetryCacheMb
-      : packMb;
+    telemetryCacheMb !== null || packMb !== null
+      ? (telemetryCacheMb ?? 0) + (packMb ?? 0)
+      : null;
 
   let localPackCount: number | null = null;
   if (typeof opts.packStatus?.pack_count === 'number' && Number.isFinite(opts.packStatus.pack_count)) {
@@ -248,12 +251,31 @@ export function buildOfflinePacksStatusSummary(opts: {
       ? Math.max(0, Math.round(opts.packStatus.total_entries))
       : null;
 
+  const hasNamedPreviewPack = (() => {
+    const list = Array.isArray(opts.packStatus?.files)
+      ? opts.packStatus.files
+      : Array.isArray(opts.packStatus?.packs)
+        ? opts.packStatus.packs
+        : null;
+    if (!list) return null;
+    return list.some((entry) => {
+      if (typeof entry === 'string') return entry.toLowerCase().includes('preview');
+      if (entry && typeof entry === 'object') {
+        const rec = entry as { filename?: unknown; valid?: unknown };
+        return rec.valid !== false && typeof rec.filename === 'string' && rec.filename.toLowerCase().includes('preview');
+      }
+      return false;
+    });
+  })();
+
   const previewPackReady: boolean | null =
     typeof opts.packStatus?.preview_pack_ready === 'boolean'
       ? opts.packStatus.preview_pack_ready
-      : typeof opts.packStatus?.offline_ready === 'boolean'
-        ? opts.packStatus.offline_ready
-        : null;
+      : hasNamedPreviewPack !== null
+        ? hasNamedPreviewPack
+        : typeof opts.packStatus?.offline_ready === 'boolean'
+          ? opts.packStatus.offline_ready
+          : null;
 
   const rawDir = opts.packStatus?.pack_dir ?? opts.packStatus?.cache_dir;
   const cacheDir = typeof rawDir === 'string' && rawDir.trim().length > 0 ? rawDir.trim() : null;
@@ -301,6 +323,7 @@ export function buildOfflinePacksStatusSummary(opts: {
     preferLocalPacks: opts.preferLocalPacks,
     cacheFiles,
     cacheMb,
+    packMb,
     localPackCount,
     totalEntries,
     previewPackReady,
@@ -345,20 +368,11 @@ export async function probeOfflinePacksStatus(
     }
   };
 
-  const probePackStatus = async (): Promise<OptionalPackServerPayload | null> => {
-    const primary = await safeFetchJson<OptionalPackServerPayload>('/api/packfile/status');
-    if (primary !== null) return primary;
-    if (signal?.aborted) {
-      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-    }
-    return safeFetchJson<OptionalPackServerPayload>('/api/offline-packs/status');
-  };
-
   const [telemetry, packStatus] = await Promise.all([
     existingTelemetry !== undefined
       ? Promise.resolve(existingTelemetry)
       : safeFetchJson<TelemetryLikePayload>('/api/telemetry'),
-    probePackStatus(),
+    safeFetchJson<OptionalPackServerPayload>('/api/packfile/status'),
   ]);
 
   return buildOfflinePacksStatusSummary({
@@ -398,7 +412,7 @@ export function renderOfflinePackTiersHtml(status?: OfflinePacksStatusSummary | 
         badgeText = `${status.cacheMb.toFixed(1)} MB cached`;
         badgeState = 'ready';
       } else {
-        badgeText = 'Local SSD mmap';
+        badgeText = 'Local SSD pack';
         badgeState = 'local';
       }
     } else if (tier.id === 'tier3') {

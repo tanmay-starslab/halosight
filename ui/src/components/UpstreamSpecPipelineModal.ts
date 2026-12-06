@@ -550,12 +550,12 @@ function ensureStyles(): void {
   border-color: #38bdf8;
 }
 .usp-btn-primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }
 .usp-btn-primary:hover {
-  background: #0369a1;
+  background: #075985;
 }
 .usp-btn-row {
   display: flex;

@@ -64,6 +64,10 @@ CGS1_FLAG_ELEMENT_ABUNDANCES = 1 << 6
 # Per-cell hydrogen mass fraction X_H (the one n_H was built with), so n_X / n_H = (X_el / X_H)(m_H / m_X)
 # is exact downstream (#1448). Written right after the element block; readers without it use 0.76.
 CGS1_FLAG_H_MASS_FRACTION = 1 << 7
+CGS1_FLAG_PERIODIC = 1 << 8
+CGS1_FLAG_COSMOLOGY = 1 << 9
+CGS1_FLAG_VSYS = 1 << 10
+CGS1_FLAG_FILE_BASIS = 1 << 11
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -2654,6 +2658,14 @@ def load_parttype0_multifile(
         active_shard_indices=active_shard_indices,
     )
 
+    # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
+    # the local disk frame (L along +z), so the current particle-space basis is I_3 while the
+    # pre-rotation simulation-box basis is recorded in `file_to_local_basis` for provenance.
+    file_to_local_basis = (
+        (float(xhat[0]), float(xhat[1]), float(xhat[2])),
+        (float(yhat[0]), float(yhat[1]), float(yhat[2])),
+        (float(lhat[0]), float(lhat[1]), float(lhat[2])),
+    )
     meta = {
         "num_cells": n,
         "redshift": z,
@@ -2661,9 +2673,11 @@ def load_parttype0_multifile(
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
         "rvir_kpc": max(rvir_kpc, 1.0),
         "code_type": code_type,
-        "xhat": (float(xhat[0]), float(xhat[1]), float(xhat[2])),
-        "yhat": (float(yhat[0]), float(yhat[1]), float(yhat[2])),
-        "lhat": (float(lhat[0]), float(lhat[1]), float(lhat[2])),
+        "xhat": (1.0, 0.0, 0.0),
+        "yhat": (0.0, 1.0, 0.0),
+        "lhat": (0.0, 0.0, 1.0),
+        "vsys_kms": (0.0, 0.0, 0.0),
+        "file_to_local_basis": file_to_local_basis,
     }
     arrays = {
         "x_kpc": np.ascontiguousarray(coords[:, 0], dtype="<f4"),
@@ -3337,6 +3351,12 @@ def write_cgs1(
     num_bh = int(black_holes["x_kpc"].shape[0]) if black_holes is not None else 0
     if num_bh > 0:
         flags |= CGS1_FLAG_BLACK_HOLES
+    if meta.get("periodic"):
+        flags |= CGS1_FLAG_PERIODIC
+    if meta.get("vsys_kms") is not None:
+        flags |= CGS1_FLAG_VSYS
+    if meta.get("file_to_local_basis") is not None:
+        flags |= CGS1_FLAG_FILE_BASIS
 
     num_cells = int(meta["num_cells"])
 
@@ -3426,6 +3446,21 @@ def write_cgs1(
                 "cum_egy_therm", "cum_egy_kin", "eddington_ratio",
             ):
                 stream.write(memoryview(black_holes[key]).tobytes())
+
+    # Optional CGS1 v4 metadata trailers
+    if flags & CGS1_FLAG_VSYS:
+        vs = meta["vsys_kms"]
+        stream.write(struct.pack("<3d", float(vs[0]), float(vs[1]), float(vs[2])))
+    if flags & CGS1_FLAG_FILE_BASIS:
+        fb = meta["file_to_local_basis"]
+        stream.write(
+            struct.pack(
+                "<9d",
+                float(fb[0][0]), float(fb[0][1]), float(fb[0][2]),
+                float(fb[1][0]), float(fb[1][1]), float(fb[1][2]),
+                float(fb[2][0]), float(fb[2][1]), float(fb[2][2]),
+            )
+        )
 
 
 def _describe_error(exc: Exception, target: str) -> str:

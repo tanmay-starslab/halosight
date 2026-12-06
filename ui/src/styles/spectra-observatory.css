@@ -112,13 +112,13 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       gap: 4px 5px;
+      row-gap: 4px;
       padding-top: 5px;
       padding-bottom: 2px;
       border-top: 1px solid var(--border-hairline);
-      overflow-x: auto;
-      scrollbar-width: none;
+      overflow-x: visible;
     }
     .spectra-bar-toggle {
       height: 24px;
@@ -144,9 +144,6 @@
       overflow-x: visible;
       row-gap: 4px;
     }
-    .spectra-row-context::-webkit-scrollbar {
-      display: none;
-    }
     .spectra-row-context[hidden] {
       display: none !important;
     }
@@ -154,7 +151,7 @@
     .spectra-context-right {
       display: inline-flex;
       align-items: center;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       gap: 4px;
       min-width: 0;
       flex-shrink: 1;
@@ -1241,6 +1238,22 @@
       .spectra-footer-caption {
         padding: 2px 8px;
         font-size: 11px;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .spectra-row-context,
+      .studio-shell .spectra-row-context {
+        flex-wrap: wrap;
+        overflow-x: visible;
+        justify-content: flex-start;
+        row-gap: 4px;
+      }
+      .spectra-context-left,
+      .spectra-context-right,
+      .studio-shell .spectra-context-left,
+      .studio-shell .spectra-context-right {
+        display: contents;
       }
     }
   

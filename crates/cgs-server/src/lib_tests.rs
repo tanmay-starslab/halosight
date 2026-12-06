@@ -1240,7 +1240,7 @@ use std::io::Read;
         assert_eq!(resp_spec.status(), StatusCode::OK);
         let body = resp_spec.into_body().collect().await.unwrap().to_bytes();
         let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(spec["provenance"], "THOR · CLOUDY c17.03 (HF SSD)");
+        assert_eq!(spec["provenance"], "Hosted Atlas (HF SSD)");
         assert_eq!(spec["sid"], "rand_b045_a120_s99");
         assert_eq!(spec["tngs_version"], 2);
         assert_eq!(spec["lines"]["OVI"]["n"], 3);
@@ -2585,6 +2585,34 @@ use std::io::Read;
         assert_eq!(hist.log_nh.counts.len(), 24);
         assert_eq!(hist.log_t.counts.len(), 24);
         assert_eq!(hist.log_z.counts.len(), 24);
+
+        // 1b. POST /api/roi/histogram rejects degenerate zero-area (x0 == x1) ROI with 400
+        let bad_hist_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": 10.0,
+                "y0_kpc": -60.0,
+                "x1_kpc": 10.0,
+                "y1_kpc": 60.0,
+                "depth_start_frac": 0.0,
+                "depth_end_frac": 1.0
+            },
+            "n_bins": 24,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_bad_hist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/roi/histogram")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_hist_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_hist.status(), StatusCode::BAD_REQUEST);
 
         // 2. POST /api/ray/bundle returns HTTP 200 with n x n ion absorption summary
         let bundle_body = serde_json::json!({
@@ -4520,6 +4548,112 @@ with h5py.File(path, "w") as f:
                 "expected descriptive finite-number error for {uri}, got {err}"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_model_and_log_z() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-model-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=c17-fg11&log_z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c17.status(), StatusCode::OK);
+        let d_c17: CloudyIonFractionsResponse =
+            serde_json::from_slice(&resp_c17.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(d_c17.model, "c17-fg11");
+        assert!((d_c17.log_z - 0.0).abs() < 1e-12);
+
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=c23-fg20&log_z=-1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let d_c23: CloudyIonFractionsResponse =
+            serde_json::from_slice(&resp_c23.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(d_c23.model, "c23-fg20");
+        assert!((d_c23.log_z - (-1.0)).abs() < 1e-12);
+        assert_eq!(d_c23.fractions.len(), 16);
+        assert!(
+            d_c17
+                .fractions
+                .iter()
+                .zip(d_c23.fractions.iter())
+                .any(|(a, b)| (a.f_ion - b.f_ion).abs() > 1e-4),
+            "expected c23-fg20 / log_z=-1.0 to differ from c17-fg11 / log_z=0.0"
+        );
+
+        // Unknown model and non-finite log_z return 400 BAD_REQUEST.
+        for bad_uri in [
+            "/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=bogus",
+            "/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&log_z=NaN",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_honors_model() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-model-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.5&log_z=-0.5&path_kpc=10.0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data: CloudyEmissivitiesResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(data.model, "c23-fg20");
+        assert!(data.provenance.contains("c23.01"));
+        assert_eq!(data.lines.len(), 10);
+
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?model=nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 

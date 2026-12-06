@@ -5,10 +5,12 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
 import {
   AI_PROVIDER_DEFAULTS,
+  AI_PROVIDER_ORDER,
   AI_TOOL_ORDER,
   filterAllowedAiTools,
   findBlockedAiTools,
   getAiModelCapabilities,
+  getAiProviderApiKey,
   getAiSessionApiKey,
   isAiToolAllowed,
   settingsStore,
@@ -212,6 +214,7 @@ export interface AgentPlanAndRunInput {
   reasoningEffort?: AiReasoningEffort;
   temperature?: number;
   maxOutputTokens?: number;
+  tokenBudget?: number;
 }
 
 export interface AgentPlanAndRunPayload {
@@ -230,6 +233,7 @@ export interface AgentPlanAndRunPayload {
   reasoning_effort?: AiReasoningEffort;
   temperature?: number;
   max_tokens?: number;
+  token_budget?: number;
 }
 
 /**
@@ -292,6 +296,9 @@ export function buildAgentPlanAndRunPayload(
       }
       if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
         payload.max_tokens = Math.round(input.maxOutputTokens);
+      }
+      if (typeof input.tokenBudget === 'number' && Number.isFinite(input.tokenBudget)) {
+        payload.token_budget = Math.max(2048, Math.min(200000, Math.round(input.tokenBudget)));
       }
     }
   }
@@ -913,13 +920,42 @@ export class AgentDashboardModal {
       },
     });
 
+    const aiCfg = settingsStore.getAiProviderConfig();
+    this.execPolicy = aiCfg.toolPolicy;
+    this.agentPolicy = aiCfg.toolPolicy;
+    this.agentMaxSteps = Math.max(1, Math.min(5, aiCfg.maxToolSteps));
+
     this.syncProxyConfigFromSettings(settingsStore.get());
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
-      if (changed.has('aiProvider') || changed.has('aiModelId') || changed.has('aiBaseUrl')) {
+      if (changed.has('aiToolPolicy')) {
+        this.execPolicy = settings.aiToolPolicy;
+        this.agentPolicy = settings.aiToolPolicy;
+      }
+      if (changed.has('aiMaxToolSteps')) {
+        this.agentMaxSteps = Math.max(1, Math.min(5, settings.aiMaxToolSteps));
+      }
+      if (changed.has('aiToolAllowlist')) {
+        this.toolAllowlist = { ...this.getToolAllowlist() };
+      }
+      if (
+        changed.has('aiProvider') ||
+        changed.has('aiModelId') ||
+        changed.has('aiBaseUrl') ||
+        changed.has('aiUseServerEnv')
+      ) {
         this.syncProxyConfigFromSettings(settings);
-        if (this.openState && this.activeTab === 'tools') {
-          this.renderBody();
-        }
+      }
+      if (
+        this.openState &&
+        (changed.has('aiProvider') ||
+          changed.has('aiModelId') ||
+          changed.has('aiBaseUrl') ||
+          changed.has('aiUseServerEnv') ||
+          changed.has('aiToolPolicy') ||
+          changed.has('aiMaxToolSteps') ||
+          changed.has('aiToolAllowlist'))
+      ) {
+        this.renderBody();
       }
     });
 
@@ -948,12 +984,63 @@ export class AgentDashboardModal {
     this.syncDefaultUseServerEnv();
   }
 
+  private resolveStoredSessionKey(provider: string = this.provider): {
+    key: string;
+    settingsProvider: string;
+  } {
+    const settings = settingsStore.get();
+    if ((AI_PROVIDER_ORDER as readonly string[]).includes(provider)) {
+      const providerKey = getAiProviderApiKey(provider as AiProviderId);
+      if (providerKey) {
+        return { key: providerKey, settingsProvider: provider };
+      }
+    }
+    return {
+      key: settings.aiProvider === provider ? (getAiSessionApiKey() ?? '') : '',
+      settingsProvider: settings.aiProvider,
+    };
+  }
+
+  private resolveFallbackProviderConfig(primaryProvider: string): {
+    provider: AiProviderId;
+    model: string;
+    baseUrl: string;
+    sessionApiKey: string;
+    useServerEnv: boolean;
+    reasoningEffort?: AiReasoningEffort;
+    temperature?: number;
+    maxOutputTokens?: number;
+  } | null {
+    const settings = settingsStore.get();
+    const fallback = settings.aiFallbackProvider;
+    if (fallback === 'none' || fallback === primaryProvider) return null;
+    const profile = settings.aiProfiles[fallback];
+    const defaults = PROVIDER_DEFAULTS[fallback] ?? PROVIDER_DEFAULTS.ollama;
+    const storedKey = getAiProviderApiKey(fallback) ?? '';
+    const canUseEnv =
+      ENV_KEY_PROVIDERS.has(fallback) &&
+      (hasDetectedEnvKeyForProvider(this.detectedProviders, fallback) ||
+        Boolean(settings.aiUseServerEnv));
+    const isLocal = fallback === 'ollama';
+    if (!storedKey && !canUseEnv && !isLocal) return null;
+    return {
+      provider: fallback,
+      model: profile?.modelId?.trim() || defaults.model,
+      baseUrl: normalizeSettingsBaseUrlForProxy(fallback, profile?.baseUrl ?? ''),
+      sessionApiKey: storedKey,
+      useServerEnv: !storedKey && canUseEnv,
+      reasoningEffort: profile?.reasoningEffort,
+      temperature: profile?.temperature,
+      maxOutputTokens: profile?.maxOutputTokens,
+    };
+  }
+
   private syncDefaultUseServerEnv(): void {
     if (this.useServerEnvTouched) return;
     const settings = settingsStore.get();
+    const resolvedKey = this.resolveStoredSessionKey(this.provider);
     const hasSessionKey =
-      this.sessionApiKey.trim().length > 0 ||
-      (settings.aiProvider === this.provider && Boolean(getAiSessionApiKey()));
+      this.sessionApiKey.trim().length > 0 || resolvedKey.key.length > 0;
     this.useServerEnv =
       !hasSessionKey &&
       (Boolean(settings.aiUseServerEnv && settings.aiProvider === this.provider) ||
@@ -1624,11 +1711,12 @@ export class AgentDashboardModal {
     const res = this.agentResult;
     const modeLabel =
       res?.mode === 'llm' ? 'Live LLM' : res ? 'Offline Planner' : '';
+    const resolvedKey = this.resolveStoredSessionKey(this.provider);
     const readiness = computeGoalRunnerReadiness({
       provider: this.provider,
       formApiKey: this.sessionApiKey,
-      sessionApiKey: getAiSessionApiKey() ?? '',
-      settingsProvider: settingsStore.get().aiProvider,
+      sessionApiKey: resolvedKey.key,
+      settingsProvider: resolvedKey.settingsProvider,
       useServerEnv: this.useServerEnv,
       detectedProviders: this.detectedProviders,
     });
@@ -1849,35 +1937,102 @@ export class AgentDashboardModal {
 
       const settings = settingsStore.get();
       const profile = settings.aiProfiles[this.provider as AiProviderId];
-      const payload = buildAgentPlanAndRunPayload({
-        goal: this.agentGoal,
-        policy: this.agentPolicy,
-        confirmed,
-        taskId: resolvedTaskId,
-        confirmedTool: resume?.confirmedTool,
-        maxSteps: this.agentMaxSteps,
-        allowlist: this.toolAllowlist,
+      const resolvedKey = this.resolveStoredSessionKey(this.provider);
+      const buildGoalPayload = (opts: {
+        provider: string;
+        model: string;
+        baseUrl: string;
+        formApiKey: string;
+        sessionApiKey: string;
+        settingsProvider: string;
+        useServerEnv: boolean;
+        reasoningEffort?: AiReasoningEffort;
+        temperature?: number;
+        maxOutputTokens?: number;
+      }) =>
+        buildAgentPlanAndRunPayload({
+          goal: this.agentGoal,
+          policy: this.agentPolicy,
+          confirmed,
+          taskId: resolvedTaskId,
+          confirmedTool: resume?.confirmedTool,
+          maxSteps: this.agentMaxSteps,
+          allowlist: this.toolAllowlist,
+          provider: opts.provider,
+          model: opts.model,
+          baseUrl: opts.baseUrl,
+          formApiKey: opts.formApiKey,
+          sessionApiKey: opts.sessionApiKey,
+          settingsProvider: opts.settingsProvider,
+          useServerEnv: opts.useServerEnv,
+          reasoningEffort: opts.reasoningEffort,
+          temperature: opts.temperature,
+          maxOutputTokens: opts.maxOutputTokens,
+          tokenBudget: settings.aiTokenBudget,
+        });
+
+      const payload = buildGoalPayload({
         provider: this.provider,
         model: this.model,
         baseUrl: this.endpointUrl,
         formApiKey: this.sessionApiKey,
-        sessionApiKey: getAiSessionApiKey() ?? '',
-        settingsProvider: settings.aiProvider,
+        sessionApiKey: resolvedKey.key,
+        settingsProvider: resolvedKey.settingsProvider,
         useServerEnv: this.useServerEnv,
         reasoningEffort: profile?.reasoningEffort,
         temperature: profile?.temperature,
         maxOutputTokens: profile?.maxOutputTokens,
       });
 
-      const res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal,
-      });
+      let res: Response | null = null;
+      let data: Partial<AgentPlanAndRunResult> = {};
+      try {
+        res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: ctrl.signal,
+        });
+        if (this.destroyed || ctrl.signal.aborted) return;
+        data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+      } catch (err) {
+        if (this.destroyed || ctrl.signal.aborted || timedOut) throw err;
+        res = null;
+      }
       if (this.destroyed || ctrl.signal.aborted) return;
-      const data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
-      if (this.destroyed || ctrl.signal.aborted) return;
+
+      const shouldFallback =
+        (!res || !res.ok) &&
+        data?.status !== 'awaiting_confirmation' &&
+        data?.status !== 'blocked';
+      if (shouldFallback) {
+        const fb = this.resolveFallbackProviderConfig(this.provider);
+        if (fb) {
+          const fbPayload = buildGoalPayload({
+            provider: fb.provider,
+            model: fb.model,
+            baseUrl: fb.baseUrl,
+            formApiKey: '',
+            sessionApiKey: fb.sessionApiKey,
+            settingsProvider: fb.provider,
+            useServerEnv: fb.useServerEnv,
+            reasoningEffort: fb.reasoningEffort,
+            temperature: fb.temperature,
+            maxOutputTokens: fb.maxOutputTokens,
+          });
+          res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(fbPayload),
+            signal: ctrl.signal,
+          });
+          if (this.destroyed || ctrl.signal.aborted) return;
+          data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+          if (this.destroyed || ctrl.signal.aborted) return;
+        } else if (!res) {
+          throw new Error('Failed to reach /api/ai/agent/plan-and-run');
+        }
+      }
 
       if (data && typeof data.status === 'string') {
         this.agentResult = {
@@ -1911,7 +2066,7 @@ export class AgentDashboardModal {
         }
       } else {
         this.agentError =
-          (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res.status})`;
+          (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res?.status ?? 0})`;
       }
 
       if (!this.destroyed && this.openState && this.agentAbortCtrl === ctrl) {
@@ -2433,9 +2588,9 @@ export class AgentDashboardModal {
 
   private renderToolsPane(): void {
     const defaults = PROVIDER_DEFAULTS[this.provider] ?? PROVIDER_DEFAULTS.ollama;
-    const settingsProvider = settingsStore.get().aiProvider;
+    const resolvedKey = this.resolveStoredSessionKey(this.provider);
     const hasMatchingSessionKey =
-      settingsProvider === this.provider && Boolean(getAiSessionApiKey());
+      resolvedKey.settingsProvider === this.provider && Boolean(resolvedKey.key);
     const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
     const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
     const apiKeyPlaceholder =
@@ -3001,32 +3156,70 @@ export class AgentDashboardModal {
     try {
       const settings = settingsStore.get();
       const profile = settings.aiProfiles[this.provider as AiProviderId];
+      const resolvedKey = this.resolveStoredSessionKey(this.provider);
       const payload = buildAiProxyRequestPayload({
         provider: this.provider,
         model: this.model,
         endpointUrl: this.endpointUrl,
         formApiKey: this.sessionApiKey,
-        sessionApiKey: getAiSessionApiKey(),
-        settingsProvider: settings.aiProvider,
+        sessionApiKey: resolvedKey.key,
+        settingsProvider: resolvedKey.settingsProvider,
         useServerEnv: this.useServerEnv,
         prompt: this.proxyPrompt,
         reasoningEffort: profile?.reasoningEffort,
         temperature: profile?.temperature,
         maxOutputTokens: profile?.maxOutputTokens,
       });
-      const res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal,
-      });
-      if (this.destroyed || ctrl.signal.aborted) return;
-      const data = (await res.json().catch(() => ({}))) as {
+      let res: Response | null = null;
+      let data: {
         content?: string;
         latency_ms?: number;
         error?: string;
-      };
+      } = {};
+      try {
+        res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: ctrl.signal,
+        });
+        if (this.destroyed || ctrl.signal.aborted) return;
+        data = (await res.json().catch(() => ({}))) as typeof data;
+      } catch (err) {
+        if (this.destroyed || ctrl.signal.aborted || timedOut) throw err;
+        res = null;
+      }
       if (this.destroyed || ctrl.signal.aborted) return;
+
+      if (!res || !res.ok) {
+        const fb = this.resolveFallbackProviderConfig(this.provider);
+        if (fb) {
+          const fbPayload = buildAiProxyRequestPayload({
+            provider: fb.provider,
+            model: fb.model,
+            endpointUrl: fb.baseUrl,
+            formApiKey: '',
+            sessionApiKey: fb.sessionApiKey,
+            settingsProvider: fb.provider,
+            useServerEnv: fb.useServerEnv,
+            prompt: this.proxyPrompt,
+            reasoningEffort: fb.reasoningEffort,
+            temperature: fb.temperature,
+            maxOutputTokens: fb.maxOutputTokens,
+          });
+          res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(fbPayload),
+            signal: ctrl.signal,
+          });
+          if (this.destroyed || ctrl.signal.aborted) return;
+          data = (await res.json().catch(() => ({}))) as typeof data;
+          if (this.destroyed || ctrl.signal.aborted) return;
+        } else if (!res) {
+          throw new Error('BYO-AI proxy request failed');
+        }
+      }
       if (!res.ok) {
         this.errorBanner = data.error ?? 'BYO-AI proxy request failed';
         this.proxyReply = '';

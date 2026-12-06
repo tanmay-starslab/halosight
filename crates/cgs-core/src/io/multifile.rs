@@ -1055,10 +1055,16 @@ pub struct ElementAbundancesChunk<'a> {
     pub h_frac: Option<&'a [f32]>,
 }
 
+struct BboxGeometry {
+    center: [f64; 3],
+    half: [f64; 3],
+    span: [f64; 3],
+}
+
 fn bbox_center_and_half_extent(
     bbox: [f64; 6],
     box_size_kpc: f64,
-) -> Result<([f64; 3], [f64; 3], [f64; 3]), SnapshotError> {
+) -> Result<BboxGeometry, SnapshotError> {
     if !bbox.iter().all(|v| v.is_finite()) {
         return Err(SnapshotError::InvalidFormat(
             "bbox contains non-finite coordinate".into(),
@@ -1086,7 +1092,7 @@ fn bbox_center_and_half_extent(
         let c = lo + 0.5 * s;
         center[a] = if periodic { c.rem_euclid(box_size_kpc) } else { c };
     }
-    Ok((center, half, span))
+    Ok(BboxGeometry { center, half, span })
 }
 
 #[inline]
@@ -1211,11 +1217,11 @@ impl SubvolumeChunkAccumulator {
     /// Attach an axis-aligned bounding-box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` (kpc),
     /// supporting periodic wrap intervals (`min > max`) when `box_size_kpc > 0`.
     pub fn with_bbox(mut self, bbox: [f64; 6]) -> Result<Self, SnapshotError> {
-        let (center, half, span) = bbox_center_and_half_extent(bbox, self.box_size_kpc)?;
+        let geom = bbox_center_and_half_extent(bbox, self.box_size_kpc)?;
         self.bbox_kpc = Some(bbox);
-        self.bbox_center_kpc = center;
-        self.bbox_half_kpc = half;
-        self.bbox_span_kpc = span;
+        self.bbox_center_kpc = geom.center;
+        self.bbox_half_kpc = geom.half;
+        self.bbox_span_kpc = geom.span;
         Ok(self)
     }
 
@@ -2016,6 +2022,8 @@ fn empty_snapshot_for_skipped_subvolume(
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
             sanitized_counts: Default::default(),
         },
         x_kpc: Vec::new(),
@@ -3716,6 +3724,8 @@ mod tests {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
             sanitized_counts: Default::default(),
         };
 

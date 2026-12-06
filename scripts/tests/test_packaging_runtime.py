@@ -267,7 +267,7 @@ def test_launcher_auto_port_and_0600_url_file(tmp_path):
     assert res.returncode == 0, res.stderr
     bound_port, tok = stub_state.read_text(encoding="utf-8").splitlines()
     assert len(tok) == 48
-    assert f"ssh -N -L {bound_port}:c042:{bound_port} u@login" in res.stdout
+    assert f"ssh -N -L {bound_port}:c042:{bound_port} -- u@login" in res.stdout
     assert tok not in res.stdout and tok not in res.stderr
     assert "?token=" not in res.stdout and "?token=" not in res.stderr
 
@@ -276,6 +276,109 @@ def test_launcher_auto_port_and_0600_url_file(tmp_path):
     assert (url_file.parent.stat().st_mode & 0o777) == 0o700
     assert (url_file.stat().st_mode & 0o777) == 0o600
     assert url_file.read_text(encoding="utf-8").strip() == f"http://127.0.0.1:{bound_port}/?token={tok}"
+
+
+def test_launcher_url_file_atomic_replaces_symlink_and_enforces_0600(tmp_path):
+    stub = tmp_path / "stub_cgs_server.py"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib\n"
+        "pathlib.Path(os.environ['CGS_PORT_FILE']).write_text('18911\\n')\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    decoy = tmp_path / "decoy.txt"
+    decoy.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
+    decoy.chmod(0o644)
+    url_file = tmp_path / "out" / "session.url"
+    url_file.parent.mkdir(parents=True)
+    url_file.symlink_to(decoy)
+
+    env = os.environ.copy()
+    env.pop("CGS_AUTH_TOKEN", None)
+    env["SLURMD_NODENAME"] = "c042"
+    res = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--binary",
+            str(stub),
+            "--bind",
+            "0.0.0.0",
+            "--url-file",
+            str(url_file),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--login-host",
+            "login",
+            "--user",
+            "u",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not url_file.is_symlink(), "write_url_file must atomically replace symlinks, not follow them"
+    assert decoy.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE\n"
+    assert (url_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_launcher_auto_port_signal_forwarding_waits_for_server_exit(tmp_path):
+    import signal
+    import time
+
+    marker = tmp_path / "server_clean_shutdown.txt"
+    ready = tmp_path / "server_ready.txt"
+    stub = tmp_path / "stub_sig_server.py"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, signal, sys, time\n"
+        "def on_term(_sig, _frame):\n"
+        "    time.sleep(0.25)\n"
+        "    pathlib.Path(os.environ['SHUTDOWN_MARKER']).write_text('stopped\\n')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "pathlib.Path(os.environ['CGS_PORT_FILE']).write_text('18912\\n')\n"
+        "pathlib.Path(os.environ['READY_MARKER']).write_text('ready\\n')\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = os.environ.copy()
+    env.pop("CGS_AUTH_TOKEN", None)
+    env["SLURMD_NODENAME"] = "c042"
+    env["SHUTDOWN_MARKER"] = str(marker)
+    env["READY_MARKER"] = str(ready)
+
+    proc = subprocess.Popen(
+        [
+            str(LAUNCHER),
+            "--binary",
+            str(stub),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--login-host",
+            "login",
+            "--user",
+            "u",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.time() + 10.0
+    while not ready.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert ready.exists(), "stub server did not become ready"
+    # Give halosight-hpc a moment to finish reading PORT_FILE and enter `wait "$SERVER_PID"`
+    time.sleep(0.15)
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=10)
+    assert marker.exists(), f"halosight-hpc exited before SERVER_PID finished clean shutdown; stderr={err}"
+    assert " -- u@c042" in out
 
 
 def test_launcher_ipv6_apptainer_args_reach_runscript(tmp_path):

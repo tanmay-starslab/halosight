@@ -188,11 +188,11 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ## 6. Headless CLI (`cgs`) — 28 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **12 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **13 core/workflow commands** (`serve`, `build-index`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core &amp; Workflow Commands (12)
+### Core &amp; Workflow Commands (13)
 
-- `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
+- `cgs serve`, `cgs build-index`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, `.cgs-idx` Morton brick sidecar builder, Voronoi sightline ray-casting, radial statistics, and benchmarks
 - `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, `N^3` volume voxelization, and dynamic `bash`/`zsh`/`fish` shell completions
 - `cgs backends`, `cgs cluster`, `cgs orchestrator` — local Python/native scientific backend probe (`--refresh`, `--json`), host &amp; Slurm HPC cluster status (`--json`), and Agent Orchestrator workflow DAG templates (`--json`)
 

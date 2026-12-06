@@ -71,7 +71,7 @@
   height: 30px;
   border-radius: 8px;
   background: var(--bg-elevated);
-  color: var(--accent-primary);
+  color: var(--accent-text);
 }
 
 .arepo-header-actions {
