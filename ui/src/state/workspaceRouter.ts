@@ -1,3 +1,4 @@
+import { normalizeDeepLinkLabId } from '../lib/deepLinks';
 import { normalizeToolkitId } from '../lib/toolkitIds';
 import type { CosmicObject, LayoutMode, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { isValidScale, isValidTheme } from './store';
@@ -181,6 +182,7 @@ export function buildWorkspaceUrl(
     url.searchParams.delete('tk');
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
+    url.searchParams.delete('window');
     url.searchParams.set('workspace', workspace);
     if (opts?.popout === true) {
       url.searchParams.set('popout', '1');
@@ -198,6 +200,7 @@ export function buildWorkspaceUrl(
     params.delete('tk');
     params.delete('ws');
     params.delete('tab');
+    params.delete('window');
     params.set('workspace', workspace);
     if (opts?.popout === true) {
       params.set('popout', '1');
@@ -221,6 +224,7 @@ export function buildMainWindowUrl(
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
     url.searchParams.delete('popout');
+    url.searchParams.delete('window');
     url.searchParams.delete('toolkit');
     url.searchParams.delete('tk');
     return url.toString();
@@ -234,6 +238,7 @@ export function buildMainWindowUrl(
     params.delete('ws');
     params.delete('tab');
     params.delete('popout');
+    params.delete('window');
     params.delete('toolkit');
     params.delete('tk');
     const qs = params.toString();
@@ -287,6 +292,7 @@ export function buildToolkitUrl(
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
     url.searchParams.delete('popout');
+    url.searchParams.delete('window');
     url.searchParams.delete('tk');
     url.searchParams.set('toolkit', cleanId);
     return url.toString();
@@ -300,6 +306,7 @@ export function buildToolkitUrl(
     params.delete('ws');
     params.delete('tab');
     params.delete('popout');
+    params.delete('window');
     params.delete('tk');
     params.set('toolkit', cleanId);
     const qs = params.toString();
@@ -357,7 +364,51 @@ function sanitizeRay(raw: unknown): RayGeometry | undefined {
 const MAX_SYNC_OBJECT_ID_LEN = 128;
 const MAX_SYNC_FITS_PATH_LEN = 256;
 
-function sanitizeSyncText(raw: string, maxLen: number): string {
+export type PopoutWindowRoute =
+  | { kind: 'toolkit'; toolkitId: string }
+  | { kind: 'docs' }
+  | { kind: 'terminal' }
+  | { kind: 'agent-dashboard' }
+  | { kind: 'labs-hub' }
+  | { kind: 'settings' }
+  | { kind: 'lab'; labId: string }
+  | { kind: 'unknown'; windowId: string };
+
+export function parsePopoutWindowFromSearch(
+  search: string = typeof window !== 'undefined' ? window.location.search : '',
+): string | null {
+  if (!search) return null;
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    const raw = (params.get('window') ?? '').trim();
+    if (!raw) return null;
+    const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
+    return cleaned || null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePopoutWindowRoute(windowId: string): PopoutWindowRoute {
+  const key = windowId.trim().toLowerCase();
+  if (!key) return { kind: 'unknown', windowId: '' };
+  if (key === 'docs-portal' || key === 'docs') return { kind: 'docs' };
+  if (key === 'terminal-workbench' || key === 'terminal') return { kind: 'terminal' };
+  if (key === 'agent-dashboard' || key === 'agents') return { kind: 'agent-dashboard' };
+  if (key === 'labs-hub') return { kind: 'labs-hub' };
+  if (key === 'settings') return { kind: 'settings' };
+  if (key.startsWith('toolkit-')) {
+    const tk = normalizeToolkitId(key.slice('toolkit-'.length));
+    if (tk) return { kind: 'toolkit', toolkitId: tk };
+  }
+  const directTk = normalizeToolkitId(key);
+  if (directTk) return { kind: 'toolkit', toolkitId: directTk };
+  const labId = normalizeDeepLinkLabId(key);
+  if (labId) return { kind: 'lab', labId };
+  return { kind: 'unknown', windowId: key };
+}
+
+export function sanitizeSyncText(raw: string, maxLen: number): string {
   return raw
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .trim()
@@ -366,7 +417,7 @@ function sanitizeSyncText(raw: string, maxLen: number): string {
 
 const VALID_OBJECT_UNITS = new Set<CosmicObject['unit']>(['AU', 'pc', 'kpc', 'Mpc']);
 
-function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
+export function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || typeof r.name !== 'string') return undefined;

@@ -2462,5 +2462,95 @@ pub mod toolkit_upload_api {
             assert!(!d3.exists(), "expired upload must be evicted");
             assert!(!tk_dir.exists(), "empty toolkit dir must be cleaned up");
         }
+
+        #[tokio::test]
+        async fn upload_inspect_handles_non_utf8_fits_cards_and_multibyte_text_preview_without_panicking() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8-bounds");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            // 1. FITS header with multi-byte UTF-8 and invalid UTF-8 bytes straddling byte indices 8 and 10
+            let mut fits_bytes = Vec::new();
+            let mut push_raw_card = |raw: &[u8]| {
+                let mut card = [b' '; 80];
+                let n = raw.len().min(80);
+                card[..n].copy_from_slice(&raw[..n]);
+                fits_bytes.extend_from_slice(&card);
+            };
+            push_raw_card(b"SIMPLE  =                    T / standard FITS");
+            // Multi-byte UTF-8 'é' (0xC3 0xA9) straddling byte index 8
+            push_raw_card(b"AAAAAAA\xc3\xa9=                    1 / straddles 8");
+            // Invalid UTF-8 byte 0xFF at index 7 (expands to 3-byte U+FFFD under lossy decode)
+            push_raw_card(b"BBBBBBB\xff=                    2 / invalid at 7");
+            // Multi-byte UTF-8 'λ' (0xCE 0xBB) straddling byte index 10
+            push_raw_card(b"CCCCCCCC=\xce\xbb                   3 / straddles 10");
+            // Valid cards after malformed cards must still parse cleanly
+            push_raw_card(b"BITPIX  =                  -32 / float32");
+            push_raw_card(b"NAXIS   =                    2 / 2D image");
+            push_raw_card(b"NAXIS1  =                   32");
+            push_raw_card(b"NAXIS2  =                   16");
+            push_raw_card(b"OBJECT  = 'HALO_\xff_TEST'");
+            push_raw_card(b"END");
+            while !fits_bytes.len().is_multiple_of(2880) {
+                fits_bytes.push(b' ');
+            }
+
+            // Direct unit check
+            let hdu = parse_fits_primary_header(&fits_bytes)
+                .expect("FITS header with non-ASCII card bytes must not panic");
+            assert_eq!(hdu.bitpix, Some(-32));
+            assert_eq!(hdu.naxis, Some(2));
+            assert_eq!(hdu.dims, vec![32, 16]);
+
+            // HTTP endpoint check
+            let fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=rascas&filename=non_ascii.fits")
+                .body(Body::from(fits_bytes))
+                .unwrap();
+            let fits_resp = app.clone().oneshot(fits_req).await.unwrap();
+            assert_eq!(fits_resp.status(), StatusCode::OK);
+            let fval: Value =
+                serde_json::from_slice(&fits_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(fval["fits_hdus"][0]["dims"], serde_json::json!([32, 16]));
+
+            // 2. Text upload with multi-byte UTF-8 straddling byte offset 200
+            let line_angstrom = format!("{}Å_rest_of_line", "a".repeat(199));
+            let line_emdash = format!("{}—_rest_of_line", "b".repeat(198));
+            let csv_utf8 = format!("col1,col2\n{line_angstrom},1\n{line_emdash},2\n");
+            let text_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=multibyte_preview.csv")
+                .body(Body::from(csv_utf8))
+                .unwrap();
+            let text_resp = app.clone().oneshot(text_req).await.unwrap();
+            assert_eq!(text_resp.status(), StatusCode::OK);
+            let tval: Value =
+                serde_json::from_slice(&text_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let previews = tval["preview_lines"].as_array().expect("preview_lines array");
+            assert_eq!(previews[1].as_str().unwrap(), format!("{}...", "a".repeat(199)));
+            assert_eq!(previews[2].as_str().unwrap(), format!("{}...", "b".repeat(198)));
+
+            // 3. Non-UTF-8 text upload where lossy U+FFFD straddles byte offset 200
+            let mut raw_non_utf8 = vec![b'x'; 199];
+            raw_non_utf8.push(0xFF);
+            raw_non_utf8.extend_from_slice(b",tail\n");
+            let raw_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=lossy_preview.csv")
+                .body(Body::from(raw_non_utf8))
+                .unwrap();
+            let raw_resp = app.oneshot(raw_req).await.unwrap();
+            assert_eq!(raw_resp.status(), StatusCode::OK);
+            let rval: Value =
+                serde_json::from_slice(&raw_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                rval["preview_lines"][0].as_str().unwrap(),
+                format!("{}...", "x".repeat(199))
+            );
+        }
     }
 }
