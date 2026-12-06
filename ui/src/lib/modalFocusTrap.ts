@@ -155,6 +155,7 @@ export class ModalFocusTrap {
     }
     if (typeof this.container.getAttribute === 'function' && this.container.getAttribute('aria-hidden') === 'true') return;
     if (ev.key === 'Escape' && this.onEscape) {
+      if (ev.defaultPrevented) return;
       consumeEscapeEvent(ev);
       this.onEscape(ev);
       return;
@@ -288,6 +289,17 @@ export class ModalFocusTrap {
       const apply = () => {
         if (activeTrapStack.length > 0) return;
         if (!opener.isConnected || !isElementFocusable(opener)) return;
+        if (typeof document !== 'undefined') {
+          const active = document.activeElement;
+          if (
+            active &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            !(typeof this.container.contains === 'function' && this.container.contains(active))
+          ) {
+            return;
+          }
+        }
         try {
           opener.focus({ preventScroll: true });
         } catch {

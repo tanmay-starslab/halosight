@@ -6,6 +6,8 @@
  * never throws in private browsing, SSR, or unit-test environments.
  */
 
+import { normalizeToolkitId } from '../lib/toolkitIds';
+
 export const LAB_FAVORITES_STORAGE_KEY = 'halosight.starredLabs.v1';
 
 type FavoritesListener = (ids: ReadonlySet<string>) => void;
@@ -22,7 +24,8 @@ function parseFavoritesPayload(raw: string | null): Set<string> {
     if (Array.isArray(parsed)) {
       for (const item of parsed) {
         if (typeof item === 'string' && item.trim().length > 0) {
-          next.add(item.trim());
+          const norm = normalizeFavoriteKey(item);
+          if (norm) next.add(norm);
         }
       }
     }
@@ -41,6 +44,23 @@ function notifyListeners(next: ReadonlySet<string>): void {
       // Never let one subscriber break others.
     }
   }
+}
+
+/**
+ * Resolve any lab ID, toolkit ID, or `toolkit:<id>` key to a single canonical
+ * favorite key so Dual-Engine Toolkits, LABS_HUB_CATALOG cards, and
+ * StudioWorkspace cards share identical starred state without double-counting.
+ */
+export function normalizeFavoriteKey(id: string): string {
+  const clean = id.trim();
+  if (!clean) return '';
+  if (clean.startsWith('toolkit:')) {
+    const rawTk = clean.slice('toolkit:'.length);
+    const canonical = normalizeToolkitId(rawTk);
+    return canonical ? `toolkit:${canonical}` : clean;
+  }
+  const canonical = normalizeToolkitId(clean);
+  return canonical ? `toolkit:${canonical}` : clean;
 }
 
 function handleStorageEvent(ev: StorageEvent): void {
@@ -93,11 +113,11 @@ function writeStorage(next: Set<string>): void {
 }
 
 export function favoriteKeyForLab(labId: string): string {
-  return labId;
+  return normalizeFavoriteKey(labId);
 }
 
 export function favoriteKeyForToolkit(toolkitId: string): string {
-  return `toolkit:${toolkitId}`;
+  return normalizeFavoriteKey(`toolkit:${toolkitId}`);
 }
 
 export function getLabFavorites(): ReadonlySet<string> {
@@ -105,11 +125,12 @@ export function getLabFavorites(): ReadonlySet<string> {
 }
 
 export function isLabFavorite(id: string): boolean {
-  return readStorage().has(id);
+  const clean = normalizeFavoriteKey(id);
+  return clean ? readStorage().has(clean) : false;
 }
 
 export function setLabFavorite(id: string, starred: boolean): boolean {
-  const clean = id.trim();
+  const clean = normalizeFavoriteKey(id);
   if (!clean) return false;
   const current = readStorage();
   if (starred) {
@@ -122,7 +143,7 @@ export function setLabFavorite(id: string, starred: boolean): boolean {
 }
 
 export function toggleLabFavorite(id: string): boolean {
-  const clean = id.trim();
+  const clean = normalizeFavoriteKey(id);
   if (!clean) return false;
   const current = readStorage();
   const nextStarred = !current.has(clean);
