@@ -3771,6 +3771,145 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_simulation_inspect_all_flavors_and_slim_cutout_provenance() {
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            assert!(
+                std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                "CGS_REQUIRE_H5 is set but h5py/numpy unavailable"
+            );
+            return;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-flavors-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-cache-flavors-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let fixture_script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests/hdf5_fixture.py");
+        let app = build_router(AppState::new("ui/dist", &cache_dir));
+
+        for (flavor, want) in [
+            ("tng", SimCodeKind::ArepoTng),
+            ("fire", SimCodeKind::GizmoFire),
+            ("simba", SimCodeKind::Simba),
+            ("eagle", SimCodeKind::Eagle),
+            ("swift", SimCodeKind::Swift),
+            ("ramses", SimCodeKind::RamsesAmr),
+        ] {
+            let h5_path = tmp_dir.join(format!("{flavor}.hdf5"));
+            let status = std::process::Command::new(&python)
+                .args([
+                    fixture_script.to_str().unwrap(),
+                    h5_path.to_str().unwrap(),
+                    flavor,
+                ])
+                .status()
+                .expect("invoke hdf5_fixture.py");
+            assert!(status.success(), "hdf5_fixture.py failed for {flavor}");
+
+            let req = serde_json::json!({ "path": h5_path.to_string_lossy() });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/simulation/inspect")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "inspect status for {flavor}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.manifest.sim_code, want, "flavor {flavor}");
+        }
+
+        // Slimmed cutouts use TNG GFM_* field names; inspect must detect FIRE-2/SIMBA from
+        // CutoutInfo.Selection["source"] and Header SimulationName, without matching "campfire".
+        let slim_script = r#"
+import json, sys, h5py, numpy as np
+path, source, sim_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with h5py.File(path, "w") as f:
+    h = f.create_group("Header")
+    h.attrs["BoxSize"] = 1000.0
+    h.attrs["Redshift"] = 0.0
+    h.attrs["Time"] = 1.0
+    h.attrs["HubbleParam"] = 0.7
+    h.attrs["Git_commit"] = b"deadbeef"
+    h.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int32)
+    h.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.uint32)
+    if sim_name:
+        h.attrs["SimulationName"] = sim_name
+    if source:
+        f.create_group("CutoutInfo").attrs["Selection"] = json.dumps({"type": "sphere", "source": source})
+    g = f.create_group("PartType0")
+    g.create_dataset("Coordinates", data=np.zeros((4, 3), dtype=np.float32))
+    g.create_dataset("Density", data=np.ones(4, dtype=np.float32))
+    g.create_dataset("InternalEnergy", data=np.ones(4, dtype=np.float32))
+    g.create_dataset("Masses", data=np.ones(4, dtype=np.float32))
+    g.create_dataset("ElectronAbundance", data=np.ones(4, dtype=np.float32))
+    g.create_dataset("GFM_Metallicity", data=np.full(4, 0.01, dtype=np.float32))
+    g.create_dataset("GFM_Metals", data=np.zeros((4, 10), dtype=np.float32))
+"#;
+        for (idx, source, sim_name, want) in [
+            (0, "FIRE-2 m12i_res7100 snapshot 600", "", SimCodeKind::GizmoFire),
+            (1, "SIMBA m100n1024 snapshot 151 (z=0)", "", SimCodeKind::Simba),
+            (2, "", "FIRE-2", SimCodeKind::GizmoFire),
+            (3, "campfire test run", "", SimCodeKind::ArepoTng),
+        ] {
+            let h5_path = tmp_dir.join(format!("slim_{idx}.hdf5"));
+            let status = std::process::Command::new(&python)
+                .args(["-c", slim_script, h5_path.to_str().unwrap(), source, sim_name])
+                .status()
+                .expect("write slim cutout");
+            assert!(status.success(), "slim cutout writer failed");
+
+            let req = serde_json::json!({ "path": h5_path.to_string_lossy() });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/simulation/inspect")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                parsed.manifest.sim_code, want,
+                "slim cutout ({source:?}, {sim_name:?})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
     async fn test_simulation_open_with_bbox_refuses_gappy_multifile_snapshot() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "cgs-server-test-sim-open-gappy-{}",

@@ -29,6 +29,7 @@ const UNIT_VEL_CMS: f64 = 2.0e5;
 // The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
 const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
 const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
+const SWIFT_KERNEL_GAMMA_M4: f64 = 1.825_741_858_350_553_8; // sqrt(10 / 3)
 const A: f64 = 0.5; // Redshift = 1
 const H: f64 = 0.7;
 
@@ -94,48 +95,65 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     let cosmo = snap.meta.cosmology.expect("comoving header cosmology lost in the bridge");
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
-    let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
-    let gizmo_metals = flavor == "fire" || flavor == "simba";
-    // GIZMO element fractions carry the per-cell X_H block (CGS1 flag 1 << 7, #1448); the trailer
-    // after it (disk frame, star count) must still decode.
+    let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
+    let has_elem_block = matches!(flavor, "fire" | "simba" | "eagle");
+    let has_per_cell_xh = matches!(flavor, "fire" | "simba" | "eagle" | "swift");
+    // GIZMO/EAGLE element fractions carry the per-cell X_H block (CGS1 flag 1 << 7, #1448); the
+    // trailer after it (disk frame, star count) must still decode.
     let el = snap.element_abundances.as_ref();
-    assert_eq!(el.is_some(), gizmo_metals, "{flavor}: element block");
+    assert_eq!(el.is_some(), has_elem_block, "{flavor}: element block");
     if let Some(el) = el {
         assert_eq!(el.h_frac.len(), 64, "{flavor}: X_H block");
-        assert_eq!(snap.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+        assert_eq!(
+            snap.abundance_source(),
+            cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED
+        );
     }
     let unit = |v: [f64; 3]| (v.iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0).abs() < 1e-6;
-    assert!(unit(snap.meta.xhat) && unit(snap.meta.lhat), "{flavor}: disk frame after X_H block");
-    assert!(snap.stars.as_ref().is_none_or(|s| s.is_empty()), "{flavor}: star trailer");
+    assert!(
+        unit(snap.meta.xhat) && unit(snap.meta.lhat),
+        "{flavor}: disk frame after X_H block"
+    );
+    assert!(
+        snap.stars.as_ref().is_none_or(|s| s.is_empty()),
+        "{flavor}: star trailer"
+    );
+    if flavor == "ramses" {
+        assert_eq!(snap.meta.eeos_reconstructed_cells, 0, "ramses has no eEOS");
+    }
     let (unit_mass_g, unit_vel_cms) = if flavor == "simba" {
         (GIZMO_UNIT_MASS_G, GIZMO_UNIT_VEL_CMS)
     } else {
         (UNIT_MASS_G, UNIT_VEL_CMS)
     };
+    let h_coord = if flavor == "swift" { 1.0 } else { H };
     for i in 0..64 {
         let fi = i as f64;
         let ix = (i % 4) as f64;
         let iy = ((i / 4) % 4) as f64;
         let iz = (i / 16) as f64;
 
-        // Displacement from cell 0 is rotation/recentre invariant: 10 ckpc/h steps * a / h.
+        // Displacement from cell 0 is rotation/recentre invariant: 10 code length steps * a / h_coord.
         let dx = snap.x_kpc[i] - snap.x_kpc[0];
         let dy = snap.y_kpc[i] - snap.y_kpc[0];
         let dz = snap.z_kpc[i] - snap.z_kpc[0];
         let got_d = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
-        let want_d = 10.0 * (ix * ix + iy * iy + iz * iz).sqrt() * A / H;
+        let want_d = 10.0 * (ix * ix + iy * iy + iz * iz).sqrt() * A / h_coord;
         assert!(
             (got_d - want_d).abs() < 1e-4,
             "{flavor} cell {i}: d={got_d} want {want_d}"
         );
 
         let z_frac = 0.0127 * (1.0 + fi) / 64.0;
-        let x_h = if gizmo_metals {
+        let x_h = if has_per_cell_xh {
             1.0 - z_frac - FIRE_HELIUM
         } else {
             X_H_DEFAULT
         };
-        let rho_cgs = 5e-7 * (1.0 + fi) * unit_mass_g / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let rho_scale = if flavor == "swift" { 0.5 } else { 1.0 };
+        let rho_cgs =
+            rho_scale * 5e-7 * (1.0 + fi) * unit_mass_g / UNIT_LENGTH_CM.powi(3) * h_coord * h_coord
+                / A.powi(3);
         let nh = rho_cgs * x_h / M_P;
         assert!(
             rel(snap.nh_cm3[i], nh) < 1e-5,
@@ -143,9 +161,18 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             snap.nh_cm3[i]
         );
 
-        let xe = 1.0 + 0.01 * fi;
+        let xe = if matches!(flavor, "swift" | "ramses") {
+            1.16 // no ElectronAbundance in SWIFT/RAMSES fixtures -> fully ionised fallback
+        } else {
+            1.0 + 0.01 * fi
+        };
+        let u_scale = if flavor == "swift" {
+            unit_vel_cms.powi(2) / A.powi(2)
+        } else {
+            unit_vel_cms.powi(2)
+        };
         let mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * xe);
-        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * unit_vel_cms.powi(2) * mu * M_P / K_B;
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * u_scale * mu * M_P / K_B;
         assert!(
             rel(snap.temp_k[i], temp) < 1e-5,
             "{flavor} cell {i}: T={} want {temp}",
@@ -159,29 +186,55 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             snap.metallicity_zsun[i]
         );
 
-        assert!(
-            rel(snap.ne_cm3[i], nh * xe) < 1e-5,
-            "{flavor} cell {i}: ne={}",
-            snap.ne_cm3[i]
-        );
+        if snap.has_ne() {
+            assert!(
+                rel(snap.ne_cm3[i], nh * xe) < 1e-5,
+                "{flavor} cell {i}: ne={}",
+                snap.ne_cm3[i]
+            );
+        }
 
         if flavor == "simba" {
             // x_HI from NeutralHydrogenAbundance (GrackleHI = 0.5 must not be used); dust from
             // Dust_Masses = 1e-7 code mass, with the bridge's 1 Msun = 1.98847e33 g.
-            assert!(rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6, "simba cell {i}: x_HI");
+            assert!(
+                rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6,
+                "simba cell {i}: x_HI"
+            );
             let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
             assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
         }
 
         if let Some(el) = snap.element_abundances.as_ref() {
-            assert!(rel(el.h_frac[i], x_h) < 1e-6, "{flavor} cell {i}: X_H={}", el.h_frac[i]);
+            assert!(
+                rel(el.h_frac[i], x_h) < 1e-6,
+                "{flavor} cell {i}: X_H={}",
+                el.h_frac[i]
+            );
         }
 
-        if gizmo_metals {
+        if matches!(flavor, "fire" | "simba" | "eagle") {
             // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
                 "{flavor} cell {i}: hsml={}",
+                snap.hsml_kpc[i]
+            );
+        } else if flavor == "swift" {
+            // SWIFT SmoothingLengths = 5 ckpc scaled by M4 kernel_gamma to support radius H.
+            assert!(
+                rel(snap.hsml_kpc[i], 5.0 * A * SWIFT_KERNEL_GAMMA_M4) < 1e-5,
+                "swift cell {i}: hsml={}",
+                snap.hsml_kpc[i]
+            );
+        } else if flavor == "ramses" {
+            let mass_g = 1e-5 * unit_mass_g / H;
+            let vol_cm3 = mass_g / rho_cgs;
+            let r_cm = (3.0 * vol_cm3 / (4.0 * std::f64::consts::PI)).cbrt();
+            let want_hsml = (2.0 * r_cm / UNIT_LENGTH_CM).max(1e-3);
+            assert!(
+                rel(snap.hsml_kpc[i], want_hsml) < 1e-5,
+                "ramses cell {i}: hsml={} want {want_hsml}",
                 snap.hsml_kpc[i]
             );
         }
@@ -201,6 +254,21 @@ fn hdf5_bridge_fire_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_simba_cutout_units_end_to_end() {
     check_flavor("simba", |f| matches!(f, SimFormat::Simba));
+}
+
+#[test]
+fn hdf5_bridge_eagle_cutout_units_end_to_end() {
+    check_flavor("eagle", |f| matches!(f, SimFormat::Eagle));
+}
+
+#[test]
+fn hdf5_bridge_swift_cutout_units_end_to_end() {
+    check_flavor("swift", |f| matches!(f, SimFormat::Gadget4));
+}
+
+#[test]
+fn hdf5_bridge_ramses_cutout_units_end_to_end() {
+    check_flavor("ramses", |f| matches!(f, SimFormat::Ramses));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
