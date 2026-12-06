@@ -963,7 +963,7 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let resp_gf_run = app.oneshot(galfit_run).await.unwrap();
+        let resp_gf_run = app.clone().oneshot(galfit_run).await.unwrap();
         assert_eq!(resp_gf_run.status(), StatusCode::OK);
         let gf_run_body = resp_gf_run.into_body().collect().await.unwrap().to_bytes();
         let gf_run_val: Value = serde_json::from_slice(&gf_run_body).unwrap();
@@ -972,6 +972,60 @@ mod tests {
             Some("upstream") | Some("analytical_preview")
         ));
         assert_eq!(gf_run_val["env_group"], "sed");
+
+        // 6. eazy-sextractor CSV photometry inspect-upload
+        let ez_csv_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "eazy-sextractor",
+                    "filename": "photometry.csv",
+                    "content_base64": "YmFuZCxsYW1iZGFfdW0sZmx1eF91anktLGZsdXhfZXJyX3VqeQpGLDAuOSwyLjUsMC4yCkYxNTBXLDMuMCw1LjAsMC4zCg=="
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ez_csv_resp = app.clone().oneshot(ez_csv_req).await.unwrap();
+        assert_eq!(ez_csv_resp.status(), StatusCode::OK);
+        let ez_csv_body = ez_csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let ez_csv_val: Value = serde_json::from_slice(&ez_csv_body).unwrap();
+        assert_eq!(ez_csv_val["format"], "csv");
+        assert_eq!(ez_csv_val["row_count"], 2);
+
+        // 7. eazy-sextractor upstream-run returns honest engine_mode provenance
+        let ez_run_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "eazy-sextractor",
+                    "params": {
+                        "detect_thresh": 2.5,
+                        "min_area": 5,
+                        "back_size": 24,
+                        "deblend_mincont": 0.005,
+                        "kron_k": 2.5
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ez_run_resp = app.oneshot(ez_run_req).await.unwrap();
+        assert_eq!(ez_run_resp.status(), StatusCode::OK);
+        let ez_run_body = ez_run_resp.into_body().collect().await.unwrap().to_bytes();
+        let ez_run_val: Value = serde_json::from_slice(&ez_run_body).unwrap();
+        assert_eq!(ez_run_val["env_group"], "sed");
+        assert!(
+            matches!(
+                ez_run_val["engine_mode"].as_str(),
+                Some("upstream" | "analytical_preview")
+            ),
+            "Unexpected engine_mode: {:?}",
+            ez_run_val["engine_mode"]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

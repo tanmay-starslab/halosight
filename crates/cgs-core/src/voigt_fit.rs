@@ -1112,6 +1112,8 @@ struct ResolvedTransition {
     lsf_plan: LsfPlan,
     lsf_warning: Option<String>,
     mask: Vec<bool>,
+    /// True if input velocity grid was descending and reversed to ascending for LSF convolution.
+    reversed: bool,
 }
 
 /// Initial guess and tie/fix constraints for a single Voigt absorption component.
@@ -1295,12 +1297,14 @@ fn resolve_transition(
             "Transition flux values exceed maximum supported magnitude (|flux| <= 1e12)".into(),
         );
     }
-    let vel_kms: Vec<f64> = t.vel_kms[..n].to_vec();
-    let flux: Vec<f64> = t.flux[..n]
+    let reversed = n >= 2 && t.vel_kms[0] > t.vel_kms[n - 1];
+    let mut vel_kms: Vec<f64> = t.vel_kms[..n].to_vec();
+    let mut flux_finite: Vec<bool> = t.flux[..n].iter().map(|f| f.is_finite()).collect();
+    let mut flux: Vec<f64> = t.flux[..n]
         .iter()
         .map(|&f| if f.is_finite() { f } else { 1.0 })
         .collect();
-    let flux_err: Vec<f64> = (0..n)
+    let mut flux_err: Vec<f64> = (0..n)
         .map(|i| {
             t.flux_err
                 .get(i)
@@ -1309,6 +1313,12 @@ fn resolve_transition(
                 .unwrap_or(0.03)
         })
         .collect();
+    if reversed {
+        vel_kms.reverse();
+        flux_finite.reverse();
+        flux.reverse();
+        flux_err.reverse();
+    }
 
     let dv_kms = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
     let r = t.resolving_power.or(global_r).filter(|&v| v.is_finite() && v > 10.0);
@@ -1337,7 +1347,8 @@ fn resolve_transition(
         .enumerate()
         .map(|(i, &v)| {
             let in_v = v_fit_min.is_none_or(|lo| v >= lo) && v_fit_max.is_none_or(|hi| v <= hi);
-            in_v && t.flux[i].is_finite()
+            let is_masked = flux_err[i] >= MASKED_FLUX_ERR * 0.5;
+            in_v && flux_finite[i] && !is_masked
         })
         .collect();
     if !mask.iter().any(|&m| m) {
@@ -1357,6 +1368,7 @@ fn resolve_transition(
         lsf_plan,
         lsf_warning,
         mask,
+        reversed,
     })
 }
 
@@ -1422,15 +1434,28 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     if n == 0 {
         return Vec::new();
     }
+    let first_finite = vel_kms.iter().copied().find(|v| v.is_finite());
+    let last_finite = vel_kms.iter().rev().copied().find(|v| v.is_finite());
+    let descending = match (first_finite, last_finite) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    };
+    let vel_asc_owned: Vec<f64>;
+    let vel_eval: &[f64] = if descending {
+        vel_asc_owned = vel_kms.iter().rev().copied().collect();
+        &vel_asc_owned
+    } else {
+        vel_kms
+    };
     let (plan, vel_model) = if n >= 3 {
-        let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
+        let dv = ((vel_eval[n - 1] - vel_eval[0]).abs() / ((n - 1) as f64)).max(1e-3);
         let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
         let lambda_obs_a = lambda_rest_a * (1.0 + z_eff);
         let plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
-        let vel_model = build_padded_vel_grid(vel_kms, dv, plan.pad_radius());
+        let vel_model = build_padded_vel_grid(vel_eval, dv, plan.pad_radius());
         (plan, vel_model)
     } else {
-        (LsfPlan::None, vel_kms.to_vec())
+        (LsfPlan::None, vel_eval.to_vec())
     };
     let n_m = vel_model.len();
     let lambda_cm = lambda_rest_a * 1e-8;
@@ -1455,11 +1480,17 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         }
     }
 
-    let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
+    let mut flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
     if n >= 3 {
         let mut out = vec![0.0_f64; n];
         plan.convolve_padded_into(&flux, &mut out);
+        if descending {
+            out.reverse();
+        }
         return out;
+    }
+    if descending {
+        flux.reverse();
     }
     flux
 }
@@ -1547,14 +1578,28 @@ fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtCompo
     let tau_raw: Vec<f64> = tr
         .flux
         .iter()
-        .map(|&f| -(f.clamp(0.01, 1.0)).ln())
+        .enumerate()
+        .map(|(i, &f)| {
+            if tr.mask[i] {
+                -(f.clamp(0.01, 1.0)).ln()
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut tau_sm = vec![0.0_f64; n];
     for (i, slot) in tau_sm.iter_mut().enumerate() {
         let i0 = i.saturating_sub(2);
         let i1 = (i + 2).min(n - 1);
-        let s: f64 = tau_raw[i0..=i1].iter().sum();
-        *slot = s / ((i1 - i0 + 1) as f64);
+        let mut s = 0.0;
+        let mut cnt = 0usize;
+        for j in i0..=i1 {
+            if tr.mask[j] {
+                s += tau_raw[j];
+                cnt += 1;
+            }
+        }
+        *slot = if cnt > 0 { s / (cnt as f64) } else { 0.0 };
     }
 
     let mut peaks: Vec<(usize, f64)> = Vec::new();
@@ -1637,77 +1682,138 @@ fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtCompo
 /// Solve a linear system $M x = b$ ($n \times n$, row-major flat buffer) in-place via
 use crate::math_util::solve_linear_system_flat;
 
-/// Invert a symmetric positive-(semi)definite $n \times n$ matrix (row-major flat slice)
-/// via Gauss-Jordan with partial pivoting; falls back to tiny ridge regularization only
-/// if strictly rank-deficient.
-fn invert_matrix_flat(n: usize, mat: &[f64]) -> Vec<Vec<f64>> {
+/// Invert a symmetric positive-(semi)definite $n \times n$ Fisher matrix $H = J^T W J$
+/// (row-major flat slice) via diagonally equilibrated Jacobi eigendecomposition.
+///
+/// Returns `(inv, rank_deficient_count)`:
+/// - Parameters with negligible sensitivity ($H_{ii} < 10^{-8}$, e.g. deeply saturated
+///   $\tau \ge 500$ cores or out-of-window components) are excluded from the active subspace
+///   and assigned `0.0` variance rather than a fabricated $\sim 10^{12}$ ridge inverse.
+/// - Collinear/coincident directions ($\lambda_k \le 10^{-10} \lambda_{\max}$ in the
+///   equilibrated correlation matrix) are truncated via Moore-Penrose pseudoinverse so
+///   uncertainties never blow up to $\sim 10^6$ dex or km/s.
+fn invert_fisher_psd(n: usize, mat: &[f64]) -> (Vec<Vec<f64>>, usize) {
     if n == 0 || mat.len() < n * n {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let cols = 2 * n;
-    let mut aug = vec![0.0_f64; n * cols];
-    for &ridge in &[0.0, 1e-12, 1e-9, 1e-6, 1e-3] {
-        aug.fill(0.0);
-        for i in 0..n {
-            let dst = i * cols;
-            let src = i * n;
-            aug[dst..dst + n].copy_from_slice(&mat[src..src + n]);
-            if ridge > 0.0 {
-                aug[dst + i] += ridge * mat[src + i].abs().max(1.0);
-            }
-            aug[dst + n + i] = 1.0;
-        }
+    const MIN_DIAG_SENSITIVITY: f64 = 1.0e-8;
+    const REL_EIG_TOL: f64 = 1.0e-10;
 
-        let mut ok = true;
-        for col in 0..n {
-            let mut pivot_row = col;
-            let mut pivot_abs = aug[col * cols + col].abs();
-            for row in (col + 1)..n {
-                let v = aug[row * cols + col].abs();
-                if v > pivot_abs {
-                    pivot_abs = v;
-                    pivot_row = row;
-                }
-            }
-            if !pivot_abs.is_finite() || pivot_abs < 1e-16 {
-                ok = false;
-                break;
-            }
-            if pivot_row != col {
-                for k in col..cols {
-                    aug.swap(col * cols + k, pivot_row * cols + k);
-                }
-            }
-            let col_off = col * cols;
-            let inv_diag = 1.0 / aug[col_off + col];
-            for k in col..cols {
-                aug[col_off + k] *= inv_diag;
-            }
-            for row in 0..n {
-                if row == col {
-                    continue;
-                }
-                let row_off = row * cols;
-                let factor = aug[row_off + col];
-                if factor == 0.0 {
-                    continue;
-                }
-                for k in col..cols {
-                    let sub = factor * aug[col_off + k];
-                    aug[row_off + k] -= sub;
-                }
-            }
-        }
-        if ok {
-            let mut inv = vec![vec![0.0_f64; n]; n];
-            for (i, row) in inv.iter_mut().enumerate() {
-                let src = i * cols + n;
-                row.copy_from_slice(&aug[src..src + n]);
-            }
-            return inv;
+    let mut active: Vec<usize> = Vec::with_capacity(n);
+    let mut diag_sqrt = vec![0.0_f64; n];
+    for i in 0..n {
+        let d = mat[i * n + i];
+        if d.is_finite() && d >= MIN_DIAG_SENSITIVITY {
+            active.push(i);
+            diag_sqrt[i] = d.sqrt();
         }
     }
-    vec![vec![0.0_f64; n]; n]
+    let mut inv = vec![vec![0.0_f64; n]; n];
+    let m = active.len();
+    let mut rank_deficient = n - m;
+    if m == 0 {
+        return (inv, rank_deficient);
+    }
+
+    // Build diagonally equilibrated symmetric matrix S (m x m, unit diagonal)
+    let mut s = vec![0.0_f64; m * m];
+    for a in 0..m {
+        let ia = active[a];
+        s[a * m + a] = 1.0;
+        for b in (a + 1)..m {
+            let ib = active[b];
+            let v =
+                0.5 * (mat[ia * n + ib] + mat[ib * n + ia]) / (diag_sqrt[ia] * diag_sqrt[ib]);
+            let v = if v.is_finite() { v } else { 0.0 };
+            s[a * m + b] = v;
+            s[b * m + a] = v;
+        }
+    }
+
+    // Symmetric Jacobi eigendecomposition: S = Q * diag(eig) * Q^T
+    let mut q = vec![0.0_f64; m * m];
+    for i in 0..m {
+        q[i * m + i] = 1.0;
+    }
+    for _sweep in 0..64 {
+        let mut max_off = 0.0_f64;
+        for p in 0..m {
+            for r in (p + 1)..m {
+                let a_pr = s[p * m + r];
+                let abs_pr = a_pr.abs();
+                if abs_pr > max_off {
+                    max_off = abs_pr;
+                }
+                if abs_pr <= 1.0e-15 {
+                    continue;
+                }
+                let a_pp = s[p * m + p];
+                let a_rr = s[r * m + r];
+                let tau = (a_rr - a_pp) / (2.0 * a_pr);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let sn = t * c;
+
+                s[p * m + p] = a_pp - t * a_pr;
+                s[r * m + r] = a_rr + t * a_pr;
+                s[p * m + r] = 0.0;
+                s[r * m + p] = 0.0;
+
+                for k in 0..m {
+                    if k == p || k == r {
+                        continue;
+                    }
+                    let a_kp = s[k * m + p];
+                    let a_kr = s[k * m + r];
+                    let new_kp = c * a_kp - sn * a_kr;
+                    let new_kr = sn * a_kp + c * a_kr;
+                    s[k * m + p] = new_kp;
+                    s[p * m + k] = new_kp;
+                    s[k * m + r] = new_kr;
+                    s[r * m + k] = new_kr;
+                }
+                for k in 0..m {
+                    let q_kp = q[k * m + p];
+                    let q_kr = q[k * m + r];
+                    q[k * m + p] = c * q_kp - sn * q_kr;
+                    q[k * m + r] = sn * q_kp + c * q_kr;
+                }
+            }
+        }
+        if max_off <= 1.0e-14 {
+            break;
+        }
+    }
+
+    let eig_max = (0..m).map(|k| s[k * m + k]).fold(0.0_f64, f64::max);
+    let eig_tol = (eig_max * REL_EIG_TOL).max(1.0e-14);
+
+    for k in 0..m {
+        let lam = s[k * m + k];
+        if !lam.is_finite() || lam <= eig_tol {
+            rank_deficient += 1;
+            continue;
+        }
+        let inv_lam = 1.0 / lam;
+        for a in 0..m {
+            let ia = active[a];
+            let qa_w = (q[a * m + k] / diag_sqrt[ia]) * inv_lam;
+            for b in a..m {
+                let ib = active[b];
+                let contrib = qa_w * (q[b * m + k] / diag_sqrt[ib]);
+                inv[ia][ib] += contrib;
+                if a != b {
+                    inv[ib][ia] += contrib;
+                }
+            }
+        }
+    }
+
+    (inv, rank_deficient)
 }
 
 fn resolve_tie_roots(
@@ -1831,6 +1937,18 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         return Err("No Voigt components available to fit".into());
     }
     let n_comp = guesses.len();
+    for (i, g) in guesses.iter().enumerate() {
+        if (g.fixed || g.fix_v) && g.tie_v_to.is_some() {
+            return Err(format!(
+                "Conflicting constraints on Voigt component {i}: cannot both fix v and set tie_v_to"
+            ));
+        }
+        if (g.fixed || g.fix_b) && g.tie_b_to.is_some() {
+            return Err(format!(
+                "Conflicting constraints on Voigt component {i}: cannot both fix b and set tie_b_to"
+            ));
+        }
+    }
     let raw_v_ties: Vec<Option<usize>> = guesses.iter().map(|g| g.tie_v_to).collect();
     let raw_b_ties: Vec<Option<usize>> = guesses.iter().map(|g| g.tie_b_to).collect();
     let resolved_v_ties = resolve_tie_roots(n_comp, &raw_v_ties, "tie_v_to")?;
@@ -2236,6 +2354,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let bic = chi2 + (n_params as f64) * ((n_data.max(1) as f64).ln());
 
     let cov_scale = chi2_red.max(1.0);
+    let mut rank_deficient_params = 0usize;
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
         if !h_valid {
             compute_jacobian_into(
@@ -2266,7 +2385,8 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                 }
             }
         }
-        let mut inv = invert_matrix_flat(n_params, &h_flat);
+        let (mut inv, n_def) = invert_fisher_psd(n_params, &h_flat);
+        rank_deficient_params = n_def;
         for row in &mut inv {
             for val in row.iter_mut() {
                 let scaled = *val * cov_scale;
@@ -2375,11 +2495,14 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     // Build per-transition output including individual component profiles
     let mut transition_outputs = Vec::with_capacity(transitions.len());
     for (ti, tr) in transitions.iter().enumerate() {
-        let model_flux = models[ti].clone();
-        let residuals_sigma: Vec<f64> = (0..tr.vel_kms.len())
+        let mut vel_out = tr.vel_kms.clone();
+        let mut flux_obs_out = tr.flux.clone();
+        let mut flux_err_out = tr.flux_err.clone();
+        let mut model_flux = models[ti].clone();
+        let mut residuals_sigma: Vec<f64> = (0..tr.vel_kms.len())
             .map(|i| (tr.flux[i] - model_flux[i]) / tr.flux_err[i])
             .collect();
-        let component_fluxes: Vec<Vec<f64>> = comps
+        let mut component_fluxes: Vec<Vec<f64>> = comps
             .iter()
             .map(|c| {
                 let mut cf = vec![0.0_f64; tr.vel_kms.len()];
@@ -2395,15 +2518,25 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                 cf
             })
             .collect();
+        if tr.reversed {
+            vel_out.reverse();
+            flux_obs_out.reverse();
+            flux_err_out.reverse();
+            model_flux.reverse();
+            residuals_sigma.reverse();
+            for cf in &mut component_fluxes {
+                cf.reverse();
+            }
+        }
         transition_outputs.push(TransitionFitOutput {
             line_id: tr.line_id.clone(),
             label: tr.label.clone(),
             lambda_rest_a: tr.lambda_rest_a,
             f_osc: tr.f_osc,
             gamma_s: tr.gamma_s,
-            vel_kms: tr.vel_kms.clone(),
-            flux_obs: tr.flux.clone(),
-            flux_err: tr.flux_err.clone(),
+            vel_kms: vel_out,
+            flux_obs: flux_obs_out,
+            flux_err: flux_err_out,
             model_flux,
             residuals_sigma,
             component_fluxes,
@@ -2416,10 +2549,17 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Sightline");
 
-    let warnings: Vec<String> = transitions
+    let mut warnings: Vec<String> = transitions
         .iter()
         .filter_map(|t| t.lsf_warning.clone())
         .collect();
+    if rank_deficient_params > 0 {
+        warnings.push(format!(
+            "Fisher matrix was rank-deficient in {rank_deficient_params} parameter direction(s) \
+             (e.g. saturated core, out-of-window, or coincident components); unconstrained \
+             directions were truncated in the covariance pseudoinverse."
+        ));
+    }
 
     let mut result = VoigtLmResult {
         converged,
@@ -2632,6 +2772,35 @@ fn lerp_series(xs: &[f64], ys: &[f64], xq: f64) -> f64 {
     let n = xs.len().min(ys.len());
     if n == 0 {
         return 0.0;
+    }
+    if n == 1 {
+        return ys[0];
+    }
+    let descending = xs[0] > xs[n - 1];
+    if descending {
+        if xq >= xs[0] {
+            return ys[0];
+        }
+        if xq <= xs[n - 1] {
+            return ys[n - 1];
+        }
+        let mut lo = 0usize;
+        let mut hi = n - 2;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if xs[mid + 1] > xq {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let span = xs[lo + 1] - xs[lo];
+        let t = if span.abs() > 1e-12 {
+            (xq - xs[lo]) / span
+        } else {
+            0.0
+        };
+        return ys[lo] + t * (ys[lo + 1] - ys[lo]);
     }
     if xq <= xs[0] {
         return ys[0];
@@ -2878,7 +3047,11 @@ pub fn normalize_continuum_nodes(
         let c = continuum[i].max(CONTINUUM_FLOOR);
         flux_norm.push(flux[i] / c);
         let e = err.get(i).copied().unwrap_or(0.03 * c);
-        err_norm.push((e / c).max(1e-4));
+        if !e.is_finite() || e >= MASKED_FLUX_ERR * 0.5 {
+            err_norm.push(MASKED_FLUX_ERR);
+        } else {
+            err_norm.push((e / c).max(1e-4));
+        }
     }
 
     ContinuumNormResult {
@@ -2906,6 +3079,9 @@ pub struct ParsedObservedSpectrum {
     pub flux_raw: Vec<f64>,
     pub flux_norm: Vec<f64>,
     pub flux_err: Vec<f64>,
+    /// Unnormalized per-pixel flux uncertainties matching `flux_raw` (for idempotent re-normalization).
+    #[serde(default)]
+    pub flux_err_raw: Vec<f64>,
     pub continuum: Vec<f64>,
     pub default_continuum_nodes: Vec<ContinuumNode>,
     pub doublet_partner: Option<ParsedDoubletPartner>,
@@ -3095,7 +3271,23 @@ pub fn parse_ascii_spectrum(
 }
 
 fn estimate_flux_rms(flux: &[f64]) -> f64 {
-    let mut sorted: Vec<f64> = flux.iter().copied().filter(|x| x.is_finite()).collect();
+    estimate_flux_rms_masked(flux, None)
+}
+
+fn estimate_flux_rms_masked(flux: &[f64], err: Option<&[f64]>) -> f64 {
+    let mut sorted: Vec<f64> = flux
+        .iter()
+        .enumerate()
+        .filter(|&(i, x)| {
+            x.is_finite()
+                && !err.is_some_and(|e| {
+                    e.get(i)
+                        .copied()
+                        .is_some_and(|v| !v.is_finite() || v >= MASKED_FLUX_ERR * 0.5)
+                })
+        })
+        .map(|(_, &x)| x)
+        .collect();
     if sorted.len() < 4 {
         return 0.03;
     }
@@ -3111,7 +3303,11 @@ fn estimate_flux_rms(flux: &[f64]) -> f64 {
     (1.4826 * mad).max(floor)
 }
 
-fn default_continuum_anchors(vel_kms: &[f64], flux_raw: &[f64]) -> Vec<ContinuumNode> {
+fn default_continuum_anchors(
+    vel_kms: &[f64],
+    flux_raw: &[f64],
+    err_raw: &[f64],
+) -> Vec<ContinuumNode> {
     let n = vel_kms.len().min(flux_raw.len());
     if n < 4 {
         return vec![];
@@ -3121,10 +3317,19 @@ fn default_continuum_anchors(vel_kms: &[f64], flux_raw: &[f64]) -> Vec<Continuum
     for b in 0..n_bins {
         let i0 = (b * n) / n_bins;
         let i1 = (((b + 1) * n) / n_bins).max(i0 + 1).min(n);
-        let mut vals: Vec<f64> = flux_raw[i0..i1]
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
+        let mut vals: Vec<f64> = (i0..i1)
+            .filter_map(|i| {
+                let is_masked = err_raw
+                    .get(i)
+                    .copied()
+                    .is_some_and(|e| !e.is_finite() || e >= MASKED_FLUX_ERR * 0.5);
+                let v = flux_raw[i];
+                if !is_masked && v.is_finite() && v > 0.0 {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
             .collect();
         if vals.is_empty() {
             continue;
@@ -3166,7 +3371,7 @@ fn finalize_parsed_spectrum(
         }
     }
 
-    let default_nodes = default_continuum_anchors(&vel_kms, &flux_raw);
+    let default_nodes = default_continuum_anchors(&vel_kms, &flux_raw, &err_raw);
 
     // Determine continuum normalization
     let (continuum, flux_norm, flux_err) = if let Some(nodes) = continuum_nodes.filter(|nd| !nd.is_empty()) {
@@ -3176,7 +3381,13 @@ fn finalize_parsed_spectrum(
         if cont.len() == n && vel_kms.len() == n {
             let fn_v: Vec<f64> = (0..n).map(|i| flux_raw[i] / cont[i].max(1e-30)).collect();
             let en_v: Vec<f64> = (0..n)
-                .map(|i| (err_raw[i] / cont[i].max(1e-30)).max(1e-4))
+                .map(|i| {
+                    if !err_raw[i].is_finite() || err_raw[i] >= MASKED_FLUX_ERR * 0.5 {
+                        MASKED_FLUX_ERR
+                    } else {
+                        (err_raw[i] / cont[i].max(1e-30)).max(1e-4)
+                    }
+                })
                 .collect();
             (cont, fn_v, en_v)
         } else {
@@ -3185,12 +3396,35 @@ fn finalize_parsed_spectrum(
         }
     } else {
         // Check if raw flux already looks continuum-normalized (85th percentile in [0.6, 1.4])
-        let mut sorted: Vec<f64> = flux_raw.iter().copied().filter(|v| v.is_finite()).collect();
+        let mut sorted: Vec<f64> = flux_raw
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                let is_masked = err_raw
+                    .get(i)
+                    .copied()
+                    .is_some_and(|e| !e.is_finite() || e >= MASKED_FLUX_ERR * 0.5);
+                if !is_masked && v.is_finite() {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p85 = sorted.get((sorted.len().saturating_sub(1)) * 85 / 100).copied().unwrap_or(1.0);
         if (0.6..=1.4).contains(&p85) {
             let cont = vec![1.0; n];
-            let err_clean: Vec<f64> = err_raw.iter().map(|&e| e.max(1e-4)).collect();
+            let err_clean: Vec<f64> = err_raw
+                .iter()
+                .map(|&e| {
+                    if !e.is_finite() || e >= MASKED_FLUX_ERR * 0.5 {
+                        MASKED_FLUX_ERR
+                    } else {
+                        e.max(1e-4)
+                    }
+                })
+                .collect();
             (cont, flux_raw.clone(), err_clean)
         } else {
             let normed = normalize_continuum_nodes(&vel_kms, &flux_raw, &err_raw, &default_nodes);
@@ -3213,6 +3447,9 @@ fn finalize_parsed_spectrum(
     let gamma_s = matched_cat.map(|c| c.gamma_s).unwrap_or(4.149e8);
 
     // Auto-seed initial components for convenience
+    let dummy_mask: Vec<bool> = (0..n)
+        .map(|i| flux_norm[i].is_finite() && flux_err[i] < MASKED_FLUX_ERR * 0.5)
+        .collect();
     let dummy_tr = ResolvedTransition {
         line_id: line_id.clone(),
         label: label.clone(),
@@ -3225,7 +3462,8 @@ fn finalize_parsed_spectrum(
         flux_err: flux_err.clone(),
         lsf_plan: LsfPlan::None,
         lsf_warning: None,
-        mask: vec![true; n],
+        mask: dummy_mask,
+        reversed: false,
     };
     let initial_components = auto_seed_components(&dummy_tr, 3);
 
@@ -3245,6 +3483,7 @@ fn finalize_parsed_spectrum(
         flux_raw,
         flux_norm,
         flux_err,
+        flux_err_raw: err_raw,
         continuum,
         default_continuum_nodes: default_nodes,
         doublet_partner: None,
@@ -3880,6 +4119,19 @@ pub fn parse_fits_1d_spectrum(
             let mut flux_raw = read_c(flux_c);
             let n = x_vals.len().min(flux_raw.len());
             if n >= 5 {
+                let sdqflags = ext.sdqflags.or(primary.sdqflags).unwrap_or(0xFFFF);
+                let dq_vals = dq_c.map(read_c).filter(|v| v.len() >= n);
+                let dq_wgt_vals = dq_wgt_c.map(read_c).filter(|v| v.len() >= n);
+                let is_dq_masked = |i: usize| -> bool {
+                    let bad_dq = dq_vals
+                        .as_ref()
+                        .is_some_and(|dq| ((dq[i].max(0.0) as u32) & sdqflags) != 0);
+                    let bad_wgt = dq_wgt_vals
+                        .as_ref()
+                        .is_some_and(|w| !w[i].is_finite() || w[i] <= 0.0);
+                    bad_dq || bad_wgt
+                };
+
                 let is_ivar = err_c
                     .and_then(|ci| ext.ttype.get(ci))
                     .is_some_and(|name| name == "ivar");
@@ -3900,7 +4152,13 @@ pub fn parse_fits_1d_spectrum(
                             })
                             .collect::<Vec<f64>>()
                     })
-                    .unwrap_or_else(|| vec![estimate_flux_rms(&flux_raw[..n]); n]);
+                    .unwrap_or_else(|| {
+                        let dq_mask_err: Vec<f64> = (0..n)
+                            .map(|i| if is_dq_masked(i) { MASKED_FLUX_ERR } else { 0.0 })
+                            .collect();
+                        let est = estimate_flux_rms_masked(&flux_raw[..n], Some(&dq_mask_err));
+                        vec![est; n]
+                    });
                 let mut explicit_cont = cont_c
                     .map(read_c)
                     .filter(|v| v.len() >= n)
@@ -3925,18 +4183,9 @@ pub fn parse_fits_1d_spectrum(
                 }
 
                 // Apply HST/COS & JWST DQ / DQ_WGT masking respecting SDQFLAGS
-                let sdqflags = ext.sdqflags.or(primary.sdqflags).unwrap_or(0xFFFF);
-                let dq_vals = dq_c.map(read_c).filter(|v| v.len() >= n);
-                let dq_wgt_vals = dq_wgt_c.map(read_c).filter(|v| v.len() >= n);
-                for i in 0..n {
-                    let bad_dq = dq_vals
-                        .as_ref()
-                        .is_some_and(|dq| ((dq[i].max(0.0) as u32) & sdqflags) != 0);
-                    let bad_wgt = dq_wgt_vals
-                        .as_ref()
-                        .is_some_and(|w| !w[i].is_finite() || w[i] <= 0.0);
-                    if bad_dq || bad_wgt {
-                        err_raw[i] = MASKED_FLUX_ERR;
+                for (i, err_slot) in err_raw.iter_mut().enumerate().take(n) {
+                    if is_dq_masked(i) {
+                        *err_slot = MASKED_FLUX_ERR;
                     }
                 }
 
@@ -4327,7 +4576,8 @@ fn build_demo_cos_ovi() -> ParsedObservedSpectrum {
         wave_obs_a,
         flux_raw: f_strong_obs.clone(),
         flux_norm: f_strong_obs,
-        flux_err: e_strong,
+        flux_err: e_strong.clone(),
+        flux_err_raw: e_strong,
         continuum: vec![1.0; n],
         default_continuum_nodes: vec![
             ContinuumNode { x: -240.0, y: 1.0 },
@@ -4443,7 +4693,8 @@ fn build_demo_hires_mgii() -> ParsedObservedSpectrum {
         wave_obs_a,
         flux_raw: f_strong_obs.clone(),
         flux_norm: f_strong_obs,
-        flux_err: e_strong,
+        flux_err: e_strong.clone(),
+        flux_err_raw: e_strong,
         continuum: vec![1.0; n],
         default_continuum_nodes: vec![
             ContinuumNode { x: -180.0, y: 1.0 },
@@ -4478,9 +4729,20 @@ pub fn format_voigt_apj_latex(result: &VoigtLmResult, object_name: &str) -> Stri
         .map(|t| t.label.as_str())
         .collect::<Vec<_>>()
         .join(" + ");
-    let r_label = match result.resolving_power {
-        Some(r) if r > 10.0 => format!("R = {:.0}", r),
-        _ => "unconvolved".to_string(),
+    let r_label = match (result.lsf, result.resolving_power) {
+        (Some(lsf), Some(r)) if r > 10.0 => {
+            let lsf_name = match lsf {
+                CosLsf::CosG130mLp4 => "HST/COS G130M LP4 LSF",
+                CosLsf::CosG160mLp4 => "HST/COS G160M LP4 LSF",
+            };
+            format!("{lsf_name} (fallback R = {:.0})", r)
+        }
+        (Some(lsf), _) => match lsf {
+            CosLsf::CosG130mLp4 => "HST/COS G130M LP4 LSF".to_string(),
+            CosLsf::CosG160mLp4 => "HST/COS G160M LP4 LSF".to_string(),
+        },
+        (None, Some(r)) if r > 10.0 => format!("R = {:.0}", r),
+        (None, _) => "unconvolved".to_string(),
     };
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "\\begin{{deluxetable}}{{cccc}}");
@@ -6226,7 +6488,8 @@ mod tests {
                 b_orig[i]
             );
         }
-        let inv = invert_matrix_flat(n, &a_orig);
+        let (inv, n_def) = invert_fisher_psd(n, &a_orig);
+        assert_eq!(n_def, 0);
         for i in 0..n {
             for j in 0..n {
                 let mut prod = 0.0;
@@ -6288,6 +6551,7 @@ mod tests {
             gamma_s: gamma,
             lsf_plan,
             lsf_warning: None,
+            reversed: false,
         };
         let comp_states = [
             CompState { v: -18.0, log_n: 14.1, b: 16.0 },
@@ -6877,5 +7141,640 @@ mod tests {
         assert!((c.v_center_kms - true_v).abs() < 0.2, "v_center: {}", c.v_center_kms);
         assert!((c.log10_n_cm2 - true_log_n).abs() < 0.01, "logN: {}", c.log10_n_cm2);
         assert!((c.b_kms - true_b).abs() < 0.3, "b: {}", c.b_kms);
+    }
+
+    #[test]
+    fn r24_masked_flux_err_excluded_from_fit_and_preserved_across_continuum_norm() {
+        let vel: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let n = vel.len();
+        let lam = 1031.9261;
+        let f_osc = 0.1325;
+        let gamma = 4.149e8;
+        let true_flux = evaluate_voigt_transition_flux(
+            lam,
+            f_osc,
+            gamma,
+            &vel,
+            &[(20.0, 14.1, 18.0)],
+            Some(20_000.0),
+        );
+        let clean_err = vec![0.02; n];
+
+        // Inject a 15-pixel detector gap at v in [-100, -72] with flux = 0.0, err = MASKED_FLUX_ERR
+        let mut gapped_flux = true_flux.clone();
+        let mut gapped_err = clean_err.clone();
+        let mut n_masked = 0usize;
+        for i in 0..n {
+            if vel[i] >= -100.0 && vel[i] <= -72.0 {
+                gapped_flux[i] = 0.0;
+                gapped_err[i] = MASKED_FLUX_ERR;
+                n_masked += 1;
+            }
+        }
+        assert_eq!(n_masked, 15);
+
+        // Fit with auto-seeding (empty initial_components): must NOT seed on the detector gap,
+        // and n_data / dof must exclude the 15 masked pixels.
+        let req_gapped = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux: gapped_flux,
+                flux_err: gapped_err,
+                resolving_power: Some(20_000.0),
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: vec![],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(80),
+            object_name: None,
+        };
+        let res = fit_voigt_lm(&req_gapped).expect("gapped fit must succeed");
+        assert_eq!(res.n_data, n - n_masked, "masked pixels must be excluded from n_data");
+        assert_eq!(
+            res.dof,
+            (n - n_masked).saturating_sub(res.n_free_params).max(1),
+            "dof must exclude masked pixels"
+        );
+        assert!(
+            res.components.iter().all(|c| (c.v_center_kms - (-86.0)).abs() > 25.0),
+            "auto_seed_components must not place a component inside the masked gap: {:?}",
+            res.components
+        );
+        assert!(
+            res.components.iter().any(|c| (c.v_center_kms - 20.0).abs() < 1.0),
+            "must recover the real absorber at +20 km/s: {:?}",
+            res.components
+        );
+
+        // Verify finalize_parsed_spectrum with high continuum (1e4) preserves MASKED_FLUX_ERR
+        // and populates flux_err_raw, so compute_single_aod still skips masked pixels.
+        let cont_level = 1.0e4_f64;
+        let flux_raw: Vec<f64> = true_flux
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| if vel[i] >= -100.0 && vel[i] <= -72.0 { 0.0 } else { f * cont_level })
+            .collect();
+        let err_raw: Vec<f64> = (0..n)
+            .map(|i| {
+                if vel[i] >= -100.0 && vel[i] <= -72.0 {
+                    MASKED_FLUX_ERR
+                } else {
+                    0.02 * cont_level
+                }
+            })
+            .collect();
+        let parsed = finalize_parsed_spectrum(
+            "test".into(),
+            "HighCont".into(),
+            lookup_line("OVI_1032"),
+            lam,
+            0.0,
+            Some(20_000.0),
+            "velocity",
+            vel.clone(),
+            vel.iter().map(|&v| lam * (1.0 + v / C_KMS)).collect(),
+            flux_raw,
+            err_raw.clone(),
+            None,
+            None,
+        )
+        .expect("finalize_parsed_spectrum");
+        assert_eq!(parsed.flux_err_raw.len(), n);
+        for i in 0..n {
+            if vel[i] >= -100.0 && vel[i] <= -72.0 {
+                assert!(
+                    parsed.flux_err[i] >= MASKED_FLUX_ERR * 0.5,
+                    "masked pixel {i} was unmasked by continuum={cont_level}: err={}",
+                    parsed.flux_err[i]
+                );
+            }
+        }
+        // AOD on parsed spectrum must ignore the masked gap (flux=0.0)
+        let aod_gap = compute_single_aod(
+            &AodTransitionInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                vel_kms: parsed.vel_kms.clone(),
+                flux: parsed.flux_norm.clone(),
+                flux_err: parsed.flux_err.clone(),
+            },
+            -120.0,
+            120.0,
+        )
+        .expect("aod on parsed spectrum");
+        assert!(
+            aod_gap.saturated_pixels == 0,
+            "masked gap pixels with flux=0 must not be counted as saturated in AOD: {}",
+            aod_gap.saturated_pixels
+        );
+    }
+
+    #[test]
+    fn r24_singular_saturated_and_bound_pinned_covariance_and_tie_fix_conflict() {
+        let vel: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let lam = 1031.9261;
+        let f_osc = 0.1325;
+        let gamma = 4.149e8;
+        let flux = evaluate_voigt_transition_flux(
+            lam,
+            f_osc,
+            gamma,
+            &vel,
+            &[(0.0, 14.2, 18.0)],
+            Some(20_000.0),
+        );
+        let err = vec![0.02; vel.len()];
+
+        // (a) Two coincident components with identical (v, b) -> singular Fisher matrix
+        let req_coinc = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux: flux.clone(),
+                flux_err: err.clone(),
+                resolving_power: Some(20_000.0),
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: vec![
+                VoigtComponentGuess {
+                    v_center_kms: 0.0,
+                    log10_n_cm2: 13.9,
+                    b_kms: 18.0,
+                    fixed: false,
+                    fix_v: true,
+                    fix_log_n: false,
+                    fix_b: true,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+                VoigtComponentGuess {
+                    v_center_kms: 0.0,
+                    log10_n_cm2: 13.9,
+                    b_kms: 18.0,
+                    fixed: false,
+                    fix_v: true,
+                    fix_log_n: false,
+                    fix_b: true,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+            ],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(30),
+            object_name: None,
+        };
+        let res_coinc = fit_voigt_lm(&req_coinc).expect("coincident fit must not fail");
+        for c in &res_coinc.components {
+            assert!(
+                c.log_n_err_dex < 100.0 && c.log_n_err_dex.is_finite(),
+                "coincident component must not emit ~1e6 ridge blow-up error: {}",
+                c.log_n_err_dex
+            );
+        }
+        assert!(
+            res_coinc.log10_n_total_err < 100.0 && res_coinc.log10_n_total_err.is_finite(),
+            "total logN err must not blow up: {}",
+            res_coinc.log10_n_total_err
+        );
+
+        // (b) Out-of-window component (zero sensitivity) alongside a real component
+        let req_oow = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux: flux.clone(),
+                flux_err: err.clone(),
+                resolving_power: Some(20_000.0),
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: vec![
+                VoigtComponentGuess {
+                    v_center_kms: 0.0,
+                    log10_n_cm2: 14.2,
+                    b_kms: 18.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+                VoigtComponentGuess {
+                    v_center_kms: 260.0,
+                    log10_n_cm2: 12.0,
+                    b_kms: 10.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+            ],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: Some(-100.0),
+            v_fit_max_kms: Some(100.0),
+            max_iterations: Some(30),
+            object_name: None,
+        };
+        let res_oow = fit_voigt_lm(&req_oow).expect("out-of-window fit must succeed");
+        assert!(res_oow.components[1].v_err_kms < 1e3);
+        assert!(res_oow.components[1].log_n_err_dex < 1e3);
+        assert!(res_oow.components[1].b_err_kms < 1e3);
+        assert!(res_oow.components[0].v_err_kms > 0.0 && res_oow.components[0].v_err_kms < 5.0);
+
+        // (c) Deeply saturated core (tau >= 500 across entire window)
+        let vel_narrow: Vec<f64> = (-20..=20).map(|i| i as f64 * 1.0).collect();
+        let flux_sat = evaluate_voigt_transition_flux(
+            1215.6701,
+            0.4164,
+            6.265e8,
+            &vel_narrow,
+            &[(0.0, 20.5, 10.0)],
+            None,
+        );
+        let req_sat = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("HI_1216".into()),
+                label: None,
+                lambda_rest_a: Some(1215.6701),
+                f_osc: Some(0.4164),
+                gamma_s: Some(6.265e8),
+                vel_kms: vel_narrow.clone(),
+                flux: flux_sat,
+                flux_err: vec![0.02; vel_narrow.len()],
+                resolving_power: None,
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 0.0,
+                log10_n_cm2: 20.5,
+                b_kms: 10.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            resolving_power: None,
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(20),
+            object_name: None,
+        };
+        let res_sat = fit_voigt_lm(&req_sat).expect("saturated fit must succeed");
+        let cs = &res_sat.components[0];
+        assert!(cs.v_err_kms < 1e4 && cs.log_n_err_dex < 1e4 && cs.b_err_kms < 1e4);
+        assert!(res_sat.log10_n_total_err < 1e4);
+
+        // (d) Conflicting fixed + tie_v_to must return Err
+        let mut req_conflict = req_coinc.clone();
+        req_conflict.initial_components[0].fixed = true;
+        req_conflict.initial_components[0].tie_v_to = Some(1);
+        assert!(
+            fit_voigt_lm(&req_conflict).is_err(),
+            "fixed + tie_v_to must be rejected"
+        );
+        let mut req_conflict_b = req_coinc;
+        req_conflict_b.initial_components[0].fix_b = true;
+        req_conflict_b.initial_components[0].tie_b_to = Some(1);
+        assert!(
+            fit_voigt_lm(&req_conflict_b).is_err(),
+            "fix_b + tie_b_to must be rejected"
+        );
+
+        // (e) Bound-pinned component at B_KMS_MIN / LOG_N_MIN
+        let req_bound = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux: vec![1.0; vel.len()],
+                flux_err: err,
+                resolving_power: Some(20_000.0),
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 0.0,
+                log10_n_cm2: LOG_N_MIN,
+                b_kms: B_KMS_MIN,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(20),
+            object_name: None,
+        };
+        let res_bound = fit_voigt_lm(&req_bound).expect("bound-pinned fit must succeed");
+        let cb = &res_bound.components[0];
+        assert!(cb.v_err_kms.is_finite() && cb.v_err_kms < 1e5);
+        assert!(cb.log_n_err_dex.is_finite() && cb.log_n_err_dex < 1e5);
+        assert!(cb.b_err_kms.is_finite() && cb.b_err_kms < 1e5);
+    }
+
+    #[test]
+    fn r24_max_components_k8_voigt_fit() {
+        let vel: Vec<f64> = (-280..=280).map(|i| i as f64 * 1.5).collect();
+        let lam = 2796.3543;
+        let f_osc = 0.6155;
+        let gamma = 2.625e8;
+        let truth: Vec<(f64, f64, f64)> = (0..MAX_VOIGT_COMPONENTS)
+            .map(|k| (-210.0 + (k as f64) * 60.0, 12.6 + (k as f64) * 0.08, 10.0 + (k as f64)))
+            .collect();
+        let flux = evaluate_voigt_transition_flux(lam, f_osc, gamma, &vel, &truth, Some(45_000.0));
+        let guesses: Vec<VoigtComponentGuess> = truth
+            .iter()
+            .map(|&(v, logn, b)| VoigtComponentGuess {
+                v_center_kms: v + 2.0,
+                log10_n_cm2: logn - 0.1,
+                b_kms: b + 1.5,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            })
+            .collect();
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("MgII_2796".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux,
+                flux_err: vec![0.01; vel.len()],
+                resolving_power: Some(45_000.0),
+                lsf: None,
+                redshift: None,
+            }],
+            initial_components: guesses,
+            resolving_power: Some(45_000.0),
+            lsf: None,
+            redshift: None,
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(80),
+            object_name: None,
+        };
+        let res = fit_voigt_lm(&req).expect("K=8 fit must converge");
+        assert_eq!(res.components.len(), MAX_VOIGT_COMPONENTS);
+        assert_eq!(res.n_free_params, 3 * MAX_VOIGT_COMPONENTS);
+        assert!(res.chi2_red < 1e-4, "K=8 noiseless chi2_red={}", res.chi2_red);
+        for (c, &(tv, tn, tb)) in res.components.iter().zip(&truth) {
+            assert!((c.v_center_kms - tv).abs() < 0.2, "v: {} vs {tv}", c.v_center_kms);
+            assert!((c.log10_n_cm2 - tn).abs() < 0.02, "logN: {} vs {tn}", c.log10_n_cm2);
+            assert!((c.b_kms - tb).abs() < 0.3, "b: {} vs {tb}", c.b_kms);
+            assert!(c.v_err_kms.is_finite() && c.log_n_err_dex.is_finite() && c.b_err_kms.is_finite());
+        }
+    }
+
+    #[test]
+    fn r24_descending_velocity_grid_parity_cos_lsf_and_aod() {
+        let v_asc: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let v_desc: Vec<f64> = v_asc.iter().rev().copied().collect();
+        let lam_s = 1215.6701;
+        let f_s = 0.4164;
+        let g_s = 6.265e8;
+        let lam_w = 1025.7223;
+        let f_w = 0.07912;
+        let g_w = 1.897e8;
+        let truth = [(15.0, 14.1, 16.0)];
+
+        // 1. evaluate_voigt_transition_flux_with_lsf_at_z parity on ascending vs descending
+        let f_asc = evaluate_voigt_transition_flux_with_lsf_at_z(
+            lam_s,
+            f_s,
+            g_s,
+            &v_asc,
+            &truth,
+            None,
+            Some(CosLsf::CosG130mLp4),
+            0.05,
+        );
+        let f_desc = evaluate_voigt_transition_flux_with_lsf_at_z(
+            lam_s,
+            f_s,
+            g_s,
+            &v_desc,
+            &truth,
+            None,
+            Some(CosLsf::CosG130mLp4),
+            0.05,
+        );
+        for (i, (&a, &d)) in f_asc.iter().zip(f_desc.iter().rev()).enumerate() {
+            assert!(
+                (a - d).abs() < 1e-12,
+                "evaluate_voigt descending mismatch at {i}: {a} vs {d}"
+            );
+        }
+
+        // 2. fit_voigt_lm parity on ascending vs descending with asymmetric COS LSF
+        let err = vec![0.01; v_asc.len()];
+        let make_req = |v: Vec<f64>, f: Vec<f64>| VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("HI_1216".into()),
+                label: None,
+                lambda_rest_a: Some(lam_s),
+                f_osc: Some(f_s),
+                gamma_s: Some(g_s),
+                vel_kms: v,
+                flux: f,
+                flux_err: err.clone(),
+                resolving_power: None,
+                lsf: Some(CosLsf::CosG130mLp4),
+                redshift: Some(0.05),
+            }],
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 12.0,
+                log10_n_cm2: 13.8,
+                b_kms: 20.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            resolving_power: None,
+            lsf: Some(CosLsf::CosG130mLp4),
+            redshift: Some(0.05),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(80),
+            object_name: None,
+        };
+        let fit_asc = fit_voigt_lm(&make_req(v_asc.clone(), f_asc.clone())).expect("asc fit");
+        let fit_desc = fit_voigt_lm(&make_req(v_desc.clone(), f_desc.clone())).expect("desc fit");
+        assert!((fit_asc.components[0].v_center_kms - fit_desc.components[0].v_center_kms).abs() < 1e-9);
+        assert!((fit_asc.components[0].log10_n_cm2 - fit_desc.components[0].log10_n_cm2).abs() < 1e-9);
+        assert!((fit_asc.components[0].b_kms - fit_desc.components[0].b_kms).abs() < 1e-9);
+        assert_eq!(fit_desc.transitions[0].vel_kms, v_desc);
+        for (&a, &d) in fit_asc.transitions[0]
+            .model_flux
+            .iter()
+            .zip(fit_desc.transitions[0].model_flux.iter().rev())
+        {
+            assert!((a - d).abs() < 1e-10);
+        }
+
+        // 3. compute_aod_profile with descending weak transition must match ascending
+        let fw_asc = evaluate_voigt_transition_flux_with_lsf_at_z(
+            lam_w,
+            f_w,
+            g_w,
+            &v_asc,
+            &truth,
+            Some(20_000.0),
+            None,
+            0.05,
+        );
+        let fw_desc: Vec<f64> = fw_asc.iter().rev().copied().collect();
+        let aod_asc = compute_aod_profile(&AodRequest {
+            strong: AodTransitionInput {
+                line_id: Some("HI_1216".into()),
+                label: None,
+                lambda_rest_a: Some(lam_s),
+                f_osc: Some(f_s),
+                vel_kms: v_asc.clone(),
+                flux: f_asc.clone(),
+                flux_err: err.clone(),
+            },
+            weak: Some(AodTransitionInput {
+                line_id: Some("HI_1026".into()),
+                label: None,
+                lambda_rest_a: Some(lam_w),
+                f_osc: Some(f_w),
+                vel_kms: v_asc.clone(),
+                flux: fw_asc,
+                flux_err: err.clone(),
+            }),
+            v_min_kms: Some(-80.0),
+            v_max_kms: Some(80.0),
+        })
+        .expect("aod asc");
+        let aod_desc_weak = compute_aod_profile(&AodRequest {
+            strong: AodTransitionInput {
+                line_id: Some("HI_1216".into()),
+                label: None,
+                lambda_rest_a: Some(lam_s),
+                f_osc: Some(f_s),
+                vel_kms: v_asc,
+                flux: f_asc,
+                flux_err: err.clone(),
+            },
+            weak: Some(AodTransitionInput {
+                line_id: Some("HI_1026".into()),
+                label: None,
+                lambda_rest_a: Some(lam_w),
+                f_osc: Some(f_w),
+                vel_kms: v_desc,
+                flux: fw_desc,
+                flux_err: err,
+            }),
+            v_min_kms: Some(-80.0),
+            v_max_kms: Some(80.0),
+        })
+        .expect("aod desc weak");
+        let d_asc = aod_asc.delta_na_v.as_ref().unwrap();
+        let d_desc = aod_desc_weak.delta_na_v.as_ref().unwrap();
+        for (i, (&a, &d)) in d_asc.iter().zip(d_desc.iter()).enumerate() {
+            assert!((a - d).abs() < 1e-6, "delta_na_v[{i}] mismatch: {a} vs {d}");
+        }
+    }
+
+    #[test]
+    fn r24_format_voigt_apj_latex_reports_cos_lsf_when_resolving_power_is_none() {
+        let vel: Vec<f64> = (-100..=100).map(|i| i as f64 * 2.0).collect();
+        let flux = evaluate_voigt_transition_flux_with_lsf_at_z(
+            1215.6701,
+            0.4164,
+            6.265e8,
+            &vel,
+            &[(0.0, 13.8, 20.0)],
+            None,
+            Some(CosLsf::CosG130mLp4),
+            0.0,
+        );
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("HI_1216".into()),
+                label: None,
+                lambda_rest_a: Some(1215.6701),
+                f_osc: Some(0.4164),
+                gamma_s: Some(6.265e8),
+                vel_kms: vel.clone(),
+                flux,
+                flux_err: vec![0.02; vel.len()],
+                resolving_power: None,
+                lsf: Some(CosLsf::CosG130mLp4),
+                redshift: Some(0.0),
+            }],
+            initial_components: vec![],
+            resolving_power: None,
+            lsf: Some(CosLsf::CosG130mLp4),
+            redshift: Some(0.0),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(40),
+            object_name: Some("COS_Target".into()),
+        };
+        let res = fit_voigt_lm(&req).expect("cos fit");
+        assert!(
+            res.apj_latex.contains("HST/COS G130M LP4 LSF"),
+            "expected COS LSF label in LaTeX: {}",
+            res.apj_latex
+        );
+        assert!(
+            !res.apj_latex.contains("unconvolved"),
+            "must not say unconvolved when CosLsf is active: {}",
+            res.apj_latex
+        );
     }
 }
