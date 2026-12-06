@@ -427,9 +427,13 @@ fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == bytes.len() / 4;
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
         let a = decode_base64_byte(chunk[0])?;
         let b = decode_base64_byte(chunk[1])?;
         let c_pad = chunk[2] == b'=';
@@ -1265,7 +1269,7 @@ mod tests {
 
     #[test]
     fn test_app_manifest_enforces_updater_acl_on_main_window_only() {
-        let mut ctx = tauri::generate_context!();
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
         let authority = ctx.runtime_authority_mut();
 
         assert!(authority
