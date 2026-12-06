@@ -371,7 +371,7 @@ window.TNG_DATA = DATA;
 (function () {
   var BASE = location.pathname.indexOf("/portals/") === 0 ? "../learn/how-a-spectrum-is-made/" : "learn/how-a-spectrum-is-made/";
   function storyQuery() {
-    var tok = (new URLSearchParams(location.search).get("token") || "").trim();
+    var tok = (new URLSearchParams(location.search).get("token") || window.__CGS_PORTAL_TOKEN__ || "").trim();
     return tok ? "?token=" + encodeURIComponent(tok) : "";
   }
   function gal() {

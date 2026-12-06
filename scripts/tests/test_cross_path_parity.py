@@ -166,8 +166,10 @@ def test_swift_smoothed_element_mass_fractions_populated(tmp_path: Path) -> None
         elems = np.tile(np.array([0.74, 0.24, 0.0021, 0.0007, 0.0052, 0.0011, 0.0006, 0.00065, 0.0013]), (3, 1))
         p0.create_dataset("SmoothedElementMassFractions", data=elems)
 
-    _meta, arrays, _stars, _stats = bridge.load_parttype0_multifile(str(p))
+    _meta, arrays, _stars, stats = bridge.load_parttype0_multifile(str(p))
     assert "elem_c_frac" in arrays
+    np.testing.assert_allclose(arrays["z_zsun"], 1.0, rtol=1e-6)
+    assert not any("Metallicity not found" in w for w in stats["unit_warnings"])
     np.testing.assert_allclose(arrays["elem_c_frac"], 0.0021, rtol=1e-6)
     np.testing.assert_allclose(arrays["elem_o_frac"], 0.0052, rtol=1e-6)
     np.testing.assert_allclose(arrays["elem_fe_frac"], 0.0013, rtol=1e-6)

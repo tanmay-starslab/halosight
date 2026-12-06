@@ -1,11 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "HaloSight main window: native events (file drop, menu) and opening https links in the system browser",
+  "description": "HaloSight main window: native events, https links, embedded server config, and signed desktop updater",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
+    { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
+    "allow-get-embedded-server-config",
+    "allow-desktop-update-check",
+    "allow-desktop-update-install"
   ]
 }

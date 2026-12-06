@@ -106,7 +106,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install git+https://github.com/pyigm/pyigm.git",
         upgrade_cmd="pip install --upgrade git+https://github.com/pyigm/pyigm.git",
         mamba_cmd="pip install git+https://github.com/pyigm/pyigm.git",
-        min_version="1.1.0",
+        min_version="0.1.dev0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(

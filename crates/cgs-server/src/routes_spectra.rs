@@ -10,7 +10,10 @@ use axum::{
 };
 use cgs_core::{
     absorbers::{spice_extract_ions, Absorber, SpiceConfig},
-    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
+    diagnostics::{
+        flag_compound_ray_anomalies_with_model, flag_sightline_anomalies_with_model, AnomalyFlag,
+        ProvenanceCapsule,
+    },
     emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
@@ -1684,12 +1687,13 @@ pub(crate) async fn ray_cast_handler(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             req.ray.redshift,
+            model,
         );
         let attribution = req.attribution.as_ref().map(|a| {
             cgs_core::tau_attribution::attribute_tau(
@@ -1998,13 +2002,14 @@ pub(crate) async fn compound_ray_cast_handler(
                 spectra.iter().flatten().map(|s| &s.spectrum).collect();
             let kin_refs: Vec<&SpectrumKinematics> =
                 spectra.iter().flatten().map(|s| &s.kinematics).collect();
-            cgs_core::diagnostics::flag_compound_ray_anomalies(
+            flag_compound_ray_anomalies_with_model(
                 &loaded.snapshot,
                 &compound.ray.samples,
                 &compound.sample_redshifts,
                 &spec_refs,
                 Some(&kin_refs),
                 compound.z_start,
+                model,
             )
         };
 
@@ -2732,12 +2737,13 @@ async fn execute_spectrum_request(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             ray.redshift,
+            model,
         );
         let attribution = attribution_req.map(|a| {
             cgs_core::tau_attribution::attribute_tau(

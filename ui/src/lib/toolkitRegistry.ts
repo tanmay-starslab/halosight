@@ -1378,7 +1378,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     externalCodeName: 'pyigm (IGM / CGM)',
     upstreamPackage: 'pyigm',
     upstreamImportProbe: 'pyigm',
-    minUpstreamVersion: '1.1.0',
+    minUpstreamVersion: '0.1.dev0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
     installCmd: 'pip install git+https://github.com/pyigm/pyigm.git linetools astropy',
     canonicalDeckFilename: 'run_pyigm.py',
@@ -2356,8 +2356,8 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `sampler = emcee.EnsembleSampler(24, 3, log_prob, moves=emcee.moves.StretchMove(a=2.0))`,
         `sampler.run_mcmc(p0, 360, progress=False)`,
-        `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
-        `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+        `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3)`,
+        `dsampler.run_nested(nlive_init=60, dlogz_init=0.10, print_progress=False)`,
       ].join('\n');
 
     case 'halox':

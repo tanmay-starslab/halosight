@@ -305,6 +305,9 @@ export class MultiMessengerModal {
 
     this.unsubStore = store.subscribe((_state, changed) => {
       if (!this.openState) return;
+      if (changed.has('cloudyModel')) {
+        void this.fetchProjectionMaps();
+      }
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.redrawAllMaps();
         this.drawSpectrum();
@@ -329,9 +332,15 @@ export class MultiMessengerModal {
     }
   }
 
+  private getPanelMap(idx: number): ProjectedMapPayload | undefined {
+    const kind = this.panelKinds[idx];
+    if (!this.bundle || !kind) return undefined;
+    return this.bundle.maps.find((m) => m.kind === kind);
+  }
+
   private getActiveMapDescriptor(): Map2DDescriptor | null {
     const b = this.bundle;
-    const m = b?.maps[this.activePanelIdx];
+    const m = this.getPanelMap(this.activePanelIdx);
     if (!b || !m) return null;
     const spec = MAP_CATALOG.find((c) => c.id === m.kind);
     return {
@@ -620,6 +629,10 @@ export class MultiMessengerModal {
     });
 
     this.panelCanvases.forEach((canvas, idx) => {
+      canvas.addEventListener('focus', () => {
+        this.setActivePanel(idx);
+      });
+
       canvas.addEventListener('keydown', (ev: KeyboardEvent) => {
         const half = this.bundle?.half_extent_kpc ?? 200;
         const step = half * (ev.shiftKey ? 0.01 : 0.05);
@@ -821,6 +834,7 @@ export class MultiMessengerModal {
           size: this.gridSize,
           view: this.view,
           demo_scale: this.source,
+          model: store.get().cloudyModel,
         }),
       });
       if (!res.ok) {
@@ -903,6 +917,7 @@ export class MultiMessengerModal {
           size: this.gridSize,
           view: this.view,
           demo_scale: this.source,
+          model: store.get().cloudyModel,
         }),
       });
       if (!res.ok) {
@@ -994,7 +1009,7 @@ export class MultiMessengerModal {
     ctx.fillStyle = isLight ? '#f4f4ef' : '#090b10';
     ctx.fillRect(0, 0, w, h);
 
-    const mapData = this.bundle?.maps[idx];
+    const mapData = this.getPanelMap(idx);
     const { imgX, imgY, imgSize, cbX, cbW } = this.getMapDrawRect(w, h);
 
     if (!mapData || !this.bundle) {
@@ -1224,7 +1239,7 @@ export class MultiMessengerModal {
     const nx = this.hoverNorm ? this.hoverNorm.nx : (this.beamX / Math.max(1e-6, half) + 1) * 0.5;
     const ny = this.hoverNorm ? this.hoverNorm.ny : (1 - this.beamY / Math.max(1e-6, half)) * 0.5;
     for (let i = 0; i < 4; i++) {
-      const m = this.bundle.maps[i];
+      const m = this.getPanelMap(i);
       const el = this.panelReadouts[i];
       if (!m || !el) continue;
       const ix = Math.max(0, Math.min(m.width - 1, Math.floor(nx * m.width)));

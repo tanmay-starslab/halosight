@@ -313,6 +313,13 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
   if (!Array.isArray(bricks) || bricks.length === 0) return null;
 
   const maxTexDim3d = Math.max(32, Math.floor(opts.maxTexDim3d || 256));
+  const rawCenter =
+    Array.isArray(opts.domainCenterKpc) && opts.domainCenterKpc.length === 3
+      ? opts.domainCenterKpc
+      : [0, 0, 0];
+  const dcx = Number.isFinite(Number(rawCenter[0])) ? Number(rawCenter[0]) : 0;
+  const dcy = Number.isFinite(Number(rawCenter[1])) ? Number(rawCenter[1]) : 0;
+  const dcz = Number.isFinite(Number(rawCenter[2])) ? Number(rawCenter[2]) : 0;
   const valid = [];
   let inferredDomainHalf = 0;
   let maxDepth = 0;
@@ -340,9 +347,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const cz = Number(b.center_kpc[2]) || 0;
     inferredDomainHalf = Math.max(
       inferredDomainHalf,
-      Math.abs(cx) + halfSize,
-      Math.abs(cy) + halfSize,
-      Math.abs(cz) + halfSize,
+      Math.abs(cx - dcx) + halfSize,
+      Math.abs(cy - dcy) + halfSize,
+      Math.abs(cz - dcz) + halfSize,
     );
     const depth = Math.max(0, Math.min(5, Math.floor(Number(b.depth) || 0)));
     if (depth > maxDepth) maxDepth = depth;
@@ -363,12 +370,23 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
 
   if (valid.length === 0) return null;
 
+  // Optionally exclude the global depth-0 root brick whenever finer bricks are present so it does not
+  // stamp 100% of pageTable (defeating empty-space skipping in WGSL and stretching valueRange).
+  const hasFinerBricks = valid.some((b) => b.depth > 0);
+  const activeBricks =
+    opts.excludeRootFallback && hasFinerBricks
+      ? valid.filter((b) => b.depth > 0)
+      : valid;
+
   // Sort coarse-to-fine so fine leaf bricks override coarse ancestor fallback bricks in the page table
-  valid.sort((a, b) => a.depth - b.depth);
+  activeBricks.sort((a, b) => a.depth - b.depth);
 
   const maxSlotsPerAxis = Math.max(1, Math.floor(maxTexDim3d / paddedDim));
   const maxAtlasBricks = maxSlotsPerAxis * maxSlotsPerAxis * maxSlotsPerAxis;
-  const selected = valid.length > maxAtlasBricks ? valid.slice(valid.length - maxAtlasBricks) : valid;
+  const selected =
+    activeBricks.length > maxAtlasBricks
+      ? activeBricks.slice(activeBricks.length - maxAtlasBricks)
+      : activeBricks;
   const brickCount = selected.length;
 
   const domainHalfSizeKpc =
@@ -421,9 +439,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const oy = sy * paddedDim;
     const oz = sz * paddedDim;
 
-    const minU = (b.cx - b.halfSize) * invDomainSpan + 0.5;
-    const minV = (b.cy - b.halfSize) * invDomainSpan + 0.5;
-    const minW = (b.cz - b.halfSize) * invDomainSpan + 0.5;
+    const minU = (b.cx - dcx - b.halfSize) * invDomainSpan + 0.5;
+    const minV = (b.cy - dcy - b.halfSize) * invDomainSpan + 0.5;
+    const minW = (b.cz - dcz - b.halfSize) * invDomainSpan + 0.5;
     const extent = b.halfSize / domainHalfSizeKpc;
 
     const mOff = i * 8;
@@ -524,6 +542,7 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     logicalDim,
     paddedDim,
     brickCount,
+    domainCenterKpc: [dcx, dcy, dcz],
     domainHalfSizeKpc,
     occupiedCellCount: occupiedCells,
     emptyCellCount: pageTable.length - occupiedCells,
@@ -1511,15 +1530,48 @@ export function createWebGpuOverlayController(deps = {}) {
   let cachedFullHeight = 0;
   let boundControls = null;
   let resizeObserver = null;
+  let adaptiveQuality = null;
+  let lastRenderTs = 0;
   const clampedDragScale = Math.max(0.25, Math.min(1, Number(dragScale) || 0.6));
   const clampedStepRatio = Math.max(0.25, Math.min(1, Number(dragStepRatio) || 0.55));
   const clampedSettleMs = Math.max(16, Number(settleDelayMs) || 150);
   const renderOptsScratch = { steps: 112 };
 
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+  const resolveEffectiveDpr = () => {
+    const rawDpr = Number(getDevicePixelRatio()) || 1;
+    if (adaptiveQuality && Number.isFinite(adaptiveQuality.dprScale) && adaptiveQuality.dprScale > 0) {
+      return Math.max(0.5, Math.min(rawDpr, adaptiveQuality.dprScale));
+    }
+    return rawDpr;
+  };
+
+  const resolveInteractiveScale = () => {
+    if (
+      adaptiveQuality &&
+      Number.isFinite(adaptiveQuality.interactiveDprScale) &&
+      Number.isFinite(adaptiveQuality.dprScale) &&
+      adaptiveQuality.dprScale > 0
+    ) {
+      return Math.max(0.25, Math.min(clampedDragScale, adaptiveQuality.interactiveDprScale / adaptiveQuality.dprScale));
+    }
+    return clampedDragScale;
+  };
+
+  let paceTimer = 0;
+
   const cancelPendingRender = () => {
     if (renderRaf) {
       cancelFrame(renderRaf);
       renderRaf = 0;
+    }
+    if (paceTimer) {
+      clearTimer(paceTimer);
+      paceTimer = 0;
     }
     if (settleTimer) {
       clearTimer(settleTimer);
@@ -1562,44 +1614,95 @@ export function createWebGpuOverlayController(deps = {}) {
     const host = getStageHost?.();
     if (!host || !targetCanvas) return false;
     const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
-    const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
+    const { width, height } = computeWebGpuCanvasDimensions(host, resolveEffectiveDpr(), maxDim);
     cachedFullWidth = width;
     cachedFullHeight = height;
-    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? clampedDragScale : 1);
+    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? resolveInteractiveScale() : 1);
     return applyRenderDimensions(targetCanvas, targetEngine, scale);
   };
 
   const renderNow = (opts = null) => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return false;
     const isInteractive = opts && opts.interactive !== undefined ? Boolean(opts.interactive) : interactiveDrag;
-    const targetScale = isInteractive ? clampedDragScale : 1;
+    const targetScale = isInteractive ? resolveInteractiveScale() : 1;
     if (cachedFullWidth <= 0 || cachedFullHeight <= 0) {
       syncCanvasSize(canvas, engine, targetScale);
     } else {
       applyRenderDimensions(canvas, engine, targetScale);
     }
     let renderOpts = null;
-    if (isInteractive) {
+    if (adaptiveQuality) {
+      const targetSteps = isInteractive
+        ? adaptiveQuality.interactiveRaymarchSteps
+        : adaptiveQuality.raymarchSteps;
+      if (Number.isFinite(targetSteps) && targetSteps > 0) {
+        renderOptsScratch.steps = Math.max(24, Math.min(160, Math.round(targetSteps)));
+        renderOpts = renderOptsScratch;
+      }
+    } else if (isInteractive) {
       const baseSteps = Number(engine.tfParams?.steps) || 112;
       renderOptsScratch.steps = Math.max(32, Math.round(baseSteps * clampedStepRatio));
       renderOpts = renderOptsScratch;
     }
     const t0 = onRender && typeof performance !== "undefined" ? performance.now() : 0;
     const ok = Boolean(engine.render(getCameraState(), renderOpts));
-    if (ok && onRender) {
-      const elapsed = typeof performance !== "undefined" ? Math.max(0, performance.now() - t0) : 0;
-      onRender(elapsed, { interactive: isInteractive });
+    if (ok) {
+      lastRenderTs = nowMs();
+      if (onRender) {
+        const elapsed = typeof performance !== "undefined" ? Math.max(0, performance.now() - t0) : 0;
+        onRender(elapsed, { interactive: isInteractive });
+      }
     }
     return ok;
   };
 
   const scheduleRender = () => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
-    if (renderRaf) return;
+    if (renderRaf || paceTimer) return;
+    const targetFps = adaptiveQuality?.targetFps;
+    if (targetFps && targetFps < 60 && lastRenderTs > 0) {
+      const minDt = 1000 / targetFps - 2;
+      const elapsed = nowMs() - lastRenderTs;
+      if (elapsed >= 0 && elapsed < minDt) {
+        paceTimer = setTimer(() => {
+          paceTimer = 0;
+          if (!disposed && mode === "webgpu" && engine && !engine.destroyed) {
+            scheduleRender();
+          }
+        }, Math.ceil(minDt - elapsed));
+        return;
+      }
+    }
     renderRaf = requestFrame(() => {
       renderRaf = 0;
       renderNow();
     });
+  };
+
+  const setAdaptiveQuality = (directive) => {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const next = {
+      dprScale: Number.isFinite(Number(directive.dprScale)) && Number(directive.dprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.dprScale)))
+        : (adaptiveQuality?.dprScale ?? null),
+      interactiveDprScale: Number.isFinite(Number(directive.interactiveDprScale)) && Number(directive.interactiveDprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.interactiveDprScale)))
+        : (adaptiveQuality?.interactiveDprScale ?? null),
+      raymarchSteps: Number.isFinite(Number(directive.raymarchSteps)) && Number(directive.raymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.raymarchSteps))))
+        : (adaptiveQuality?.raymarchSteps ?? null),
+      interactiveRaymarchSteps: Number.isFinite(Number(directive.interactiveRaymarchSteps)) && Number(directive.interactiveRaymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.interactiveRaymarchSteps))))
+        : (adaptiveQuality?.interactiveRaymarchSteps ?? null),
+      targetFps: (Number(directive.targetFps) === 24 || Number(directive.targetFps) === 30 || Number(directive.targetFps) === 60)
+        ? Number(directive.targetFps)
+        : (adaptiveQuality?.targetFps ?? 60),
+    };
+    adaptiveQuality = next;
+    if (mode === "webgpu" && engine && !engine.destroyed) {
+      syncCanvasSize();
+      scheduleRender();
+    }
   };
 
   const scheduleSettle = () => {
@@ -1793,6 +1896,8 @@ export function createWebGpuOverlayController(deps = {}) {
     scheduleRender,
     renderNow,
     syncCanvasSize,
+    setAdaptiveQuality,
+    getAdaptiveQuality: () => (adaptiveQuality ? { ...adaptiveQuality } : null),
     getMode: () => mode,
     getEngine: () => engine,
     getCanvas: () => canvas,
