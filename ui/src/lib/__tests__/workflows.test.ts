@@ -283,6 +283,53 @@ for item in payload:
     assert.ok(docsHtml.includes('cgs.embed(height=640)'));
     assert.equal(docsHtml.includes('run_toolkit('), false);
     assert.equal(docsHtml.includes('jupyter_widget('), false);
+
+    // Parse the Python SDK snippet in docs-site/index.html and validate CgsClient + VoigtFit payload
+    const pySnippetMatch = docsHtml.match(
+      /<div class="code-block" data-lang="python">\s*<pre><code>([\s\S]*?)<\/code><\/pre>/,
+    );
+    assert.ok(pySnippetMatch, 'docs-site/index.html must include Python SDK code block');
+    const docsSnippetCheck = `
+import ast, inspect, json, re, sys
+from pathlib import Path
+from cgs_client import CgsClient
+
+snippet = sys.stdin.read()
+tree = ast.parse(snippet, filename="docs-site-sdk.py")
+client_methods = {name for name, _ in inspect.getmembers(CgsClient, predicate=callable)}
+voigtfit_rs = (Path("crates/cgs-core/src/voigtfit_toolkit.rs")).read_text(encoding="utf-8")
+preset_block = re.search(r'VOIGTFIT_PRESET_IDS:\\s*&\\[&str\\]\\s*=\\s*&\\[(.*?)\\];', voigtfit_rs, re.S)
+assert preset_block is not None, "VOIGTFIT_PRESET_IDS not found"
+valid_presets = set(re.findall(r'"([^"]+)"', preset_block.group(1)))
+raw_struct = re.search(r'struct RawVoigtfitToolkitRequest\\s*\\{(.*?)\\}', voigtfit_rs, re.S)
+assert raw_struct is not None, "RawVoigtfitToolkitRequest not found"
+valid_fields = set(re.findall(r'^\\s*([a-z0-9_]+):', raw_struct.group(1), re.M))
+
+found_voigtfit = False
+for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == "cgs":
+            method = node.func.attr
+            assert method in client_methods, f"docs-site missing CgsClient.{method}"
+            if method == "toolkit_run" and len(node.args) >= 2:
+                slug = ast.literal_eval(node.args[0])
+                payload = ast.literal_eval(node.args[1])
+                if slug == "voigtfit":
+                    found_voigtfit = True
+                    assert isinstance(payload, dict)
+                    for k in payload:
+                        assert k in valid_fields, f"invalid Voigtfit field '{k}' (expected {sorted(valid_fields)})"
+                    assert payload.get("preset_id") in valid_presets, (
+                        f"invalid Voigtfit preset_id {payload.get('preset_id')!r}; valid={sorted(valid_presets)}"
+                    )
+assert found_voigtfit, "docs-site Python snippet must call cgs.toolkit_run('voigtfit', ...)"
+`;
+    execFileSync('python3', ['-c', docsSnippetCheck], {
+      cwd: repoRoot,
+      env: { ...process.env, PYTHONPATH: resolve(repoRoot, 'python', 'cgs_client') },
+      input: pySnippetMatch[1],
+      encoding: 'utf8',
+    });
   });
 
   it('resolves deep-link ?workflow=<id> and ?workflow=<id>&step=<n> cleanly for all 10 IDs', () => {

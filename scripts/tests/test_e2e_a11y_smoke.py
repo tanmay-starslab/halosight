@@ -305,6 +305,10 @@ def test_main_rejects_crlf_token_and_audits_3d_iframe(tmp_path: Path, monkeypatc
     assert rc == 0
     assert "iframe3d:desktop:dark" in audited_labels
     assert "iframe3d:desktop:light" in audited_labels
+    assert "docs:desktop:dark" in audited_labels
+    assert "docs:mobile:dark" in audited_labels
+    assert "docs:desktop:light" in audited_labels
+    assert "docs:mobile:light" in audited_labels
 
     # Missing iframe.local3d-iframe must fail rather than silently skip
     audited_labels.clear()
