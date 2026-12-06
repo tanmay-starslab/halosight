@@ -872,6 +872,7 @@ export class StudioStore {
       // Saved is a cross-scale view: picking a saved object of another scale stays in it.
       suiteFilter: scaleChanged && !keepSaved ? 'ALL' : this.state.suiteFilter,
       searchQuery: scaleChanged && !keepSaved ? '' : this.state.searchQuery,
+      sortBy: scaleChanged && !keepSaved ? 'default' : this.state.sortBy,
       ray: nextRay,
       spectraControls: nextSpectraControls,
       zoomCenter: [0, 0, 0],

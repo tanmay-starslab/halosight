@@ -146,7 +146,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'CGM',
     name: 'Circumgalactic Medium',
     rangeLabel: '12 pc – 400 kpc',
-    statsLabel: '507 galaxies, 9 suites',
+    statsLabel: '507 galaxies, 15 suites',
     pluralNoun: 'galaxies',
     singularNoun: 'galaxy',
     unit: 'kpc',

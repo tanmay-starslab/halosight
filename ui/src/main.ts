@@ -798,7 +798,7 @@ function jumpToScale(scale: ScaleId): void {
   const st = store.get();
   const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
   // An explicit scale switch leaves Saved and clears the search (selectObject keeps Saved otherwise).
-  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '' });
+  if (scale !== st.activeScale) store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
   if (first) {
     store.selectObject(first);
   } else {
@@ -997,6 +997,14 @@ function bootstrap(): void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onSelectWorkspace: (ws) => activateWorkspace(ws),
+    onFocusLayers: () => {
+      const nextSightline = !store.get().layers.sightline;
+      store.updateLayers({ sightline: nextSightline });
+      showToast(
+        nextSightline ? '3D Sightline Ray Shown' : '3D Sightline Ray Hidden',
+        'Toggle layers and 3D overlays from the 3D Viewport.',
+      );
+    },
   });
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
