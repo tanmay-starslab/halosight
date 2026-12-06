@@ -848,7 +848,7 @@ export class ReboundToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -1011,10 +1011,10 @@ export class ReboundToolkitModal {
             <div id="rebound-panel-orbits" class="rebound-tk-panel active" role="tabpanel" aria-labelledby="rebound-tab-orbits">
               <div class="rebound-tk-plots">
                 <div class="rebound-tk-plot-box">
-                  <canvas class="rebound-tk-canvas" data-canvas="orbit" aria-label="Orbital Plane Trajectory Plot"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-canvas="orbit" aria-label="Orbital Plane Trajectory Plot"></canvas>
                 </div>
                 <div class="rebound-tk-plot-box">
-                  <canvas class="rebound-tk-canvas" data-canvas="elements" aria-label="Eccentricity and Inclination Time Series"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-canvas="elements" aria-label="Eccentricity and Inclination Time Series"></canvas>
                 </div>
               </div>
               <div class="rebound-tk-table-wrap">
@@ -1039,10 +1039,10 @@ export class ReboundToolkitModal {
             <div id="rebound-panel-conservation" class="rebound-tk-panel" role="tabpanel" aria-labelledby="rebound-tab-conservation">
               <div class="rebound-tk-plots">
                 <div class="rebound-tk-plot-box">
-                  <canvas class="rebound-tk-canvas" data-canvas="energy" aria-label="Relative Energy and Angular Momentum Conservation"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-canvas="energy" aria-label="Relative Energy and Angular Momentum Conservation"></canvas>
                 </div>
                 <div class="rebound-tk-plot-box">
-                  <canvas class="rebound-tk-canvas" data-canvas="megno" aria-label="MEGNO Chaos Indicator Time Series"></canvas>
+                  <canvas role="img" class="rebound-tk-canvas" data-canvas="megno" aria-label="MEGNO Chaos Indicator Time Series"></canvas>
                 </div>
               </div>
             </div>

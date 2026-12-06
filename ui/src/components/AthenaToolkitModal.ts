@@ -8,7 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -370,9 +370,9 @@ export class AthenaToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -654,9 +654,9 @@ export class AthenaToolkitModal {
             <div class="athena-kpi-strip" data-role="kpi-strip" aria-label="Simulation summary metrics"></div>
 
             <div class="athena-tabs" role="tablist" aria-label="Athena++ / PLUTO views">
-              <button type="button" role="tab" id="athena-tab-field" aria-controls="athena-panel-field" aria-selected="true" class="athena-tab-btn is-active" data-tab="field">Profile / 2D Field</button>
-              <button type="button" role="tab" id="athena-tab-diagnostics" aria-controls="athena-panel-diagnostics" aria-selected="false" class="athena-tab-btn" data-tab="diagnostics">Conservation &amp; Energy</button>
-              <button type="button" role="tab" id="athena-tab-decks" aria-controls="athena-panel-decks" aria-selected="false" class="athena-tab-btn" data-tab="decks">athinput / pluto.ini / BibTeX</button>
+              <button type="button" role="tab" tabindex="0" id="athena-tab-field" aria-controls="athena-panel-field" aria-selected="true" class="athena-tab-btn is-active" data-tab="field">Profile / 2D Field</button>
+              <button type="button" role="tab" tabindex="-1" id="athena-tab-diagnostics" aria-controls="athena-panel-diagnostics" aria-selected="false" class="athena-tab-btn" data-tab="diagnostics">Conservation &amp; Energy</button>
+              <button type="button" role="tab" tabindex="-1" id="athena-tab-decks" aria-controls="athena-panel-decks" aria-selected="false" class="athena-tab-btn" data-tab="decks">athinput / pluto.ini / BibTeX</button>
             </div>
 
             <section id="athena-panel-field" role="tabpanel" aria-labelledby="athena-tab-field" class="athena-panel" data-panel="field">
@@ -898,10 +898,9 @@ export class AthenaToolkitModal {
 
   private switchTab(tab: AthenaTabId): void {
     this.activeTab = tab;
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.tab === tab)(btn));
     });
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
