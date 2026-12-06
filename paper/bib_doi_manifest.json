@@ -231,6 +231,14 @@
     "title": "The Disk Substructures at High Angular Resolution Project (DSHARP). I. Motivation, Sample, Calibration, and Overview",
     "first_author": "Andrews"
   },
+  "10.48550/arxiv.1705.10877": {
+    "title": "The 2017 Release of Cloudy",
+    "first_author": "Ferland"
+  },
+  "10.48550/arxiv.1803.01187": {
+    "title": "VoigtFit: A Python package for Voigt profile fitting",
+    "first_author": "Krogager"
+  },
   "10.48550/arxiv.2509.22478": {
     "title": "halox: Dark matter halo properties and large-scale structure calculations using JAX",
     "first_author": "Kéruzoré"

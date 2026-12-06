@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import unittest
@@ -40,6 +41,20 @@ def _server_toolkit_routes() -> list[str]:
     return re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0))
 
 
+def _ui_audit_invariant_count() -> int:
+    audit_src = (ROOT / "scripts" / "audit_ui_invariants.py").read_text(encoding="utf-8")
+    tree = ast.parse(audit_src)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "checks" for t in stmt.targets
+                ):
+                    if isinstance(stmt.value, ast.List):
+                        return len(stmt.value.elts)
+    raise AssertionError("checks list not found in scripts/audit_ui_invariants.py:main")
+
+
 class TestDocsAccuracy(unittest.TestCase):
     def test_paper_module_modal_server_and_test_counts(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
@@ -69,7 +84,8 @@ class TestDocsAccuracy(unittest.TestCase):
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
         self.assertGreaterEqual(ts_tests, 900)
         self.assertIn("`900+` TypeScript unit tests", paper)
-        self.assertIn("6-invariant static UI/README audits", paper)
+        ui_audit_count = _ui_audit_invariant_count()
+        self.assertIn(f"{ui_audit_count}-invariant static UI/README audits", paper)
 
     def test_paper_table1_matches_benchmark_summary(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
@@ -240,10 +256,10 @@ class TestDocsAccuracy(unittest.TestCase):
 
         # 4. All mounted /api/toolkits/* routes and 6 upstream-capable toolkit endpoints
         tk_routes = _server_toolkit_routes()
-        self.assertEqual(len(tk_routes), 106)
+        self.assertEqual(len(tk_routes), 107)
         self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
         extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
-        self.assertEqual(len(extra_routes), 14)
+        self.assertEqual(len(extra_routes), 15)
         for route in extra_routes:
             self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
 
@@ -473,6 +489,97 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("halosight.workspace-session", paper_pkg_block)
         self.assertIn("CgsSessionBundleV1", paper_pkg_block)
         self.assertIn(".cgs.json", paper_pkg_block)
+
+    def test_docs_site_toolkit_routes_sdk_and_benchmark_parity(self) -> None:
+        import ast
+        import html as html_mod
+
+        index_html = (ROOT / "docs-site" / "index.html").read_text(encoding="utf-8")
+
+        # 1. All 46 canonical toolkit slugs in docs-site/index.html
+        sdk_py = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
+        slugs_m = re.search(r"CANONICAL_TOOLKIT_SLUGS.*?=\s*[\(\[](.*?)[\)\]]", sdk_py, re.S)
+        self.assertIsNotNone(slugs_m)
+        slugs = [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', slugs_m.group(1))]
+        self.assertEqual(len(slugs), 46)
+        for slug in slugs:
+            self.assertIn(f"<code>{slug}</code>", index_html, f"Missing toolkit slug '{slug}' in docs-site/index.html")
+
+        # 2. All REST/WS routes in #rest-api table exist in cgs-server
+        rest_block = index_html.split('id="rest-api"', 1)[1].split("</table>", 1)[0]
+        documented_routes = [html_mod.unescape(r) for r in re.findall(r"<code>(/(?:api|ws)/[^<]+)</code>", rest_block)]
+        self.assertGreaterEqual(len(documented_routes), 15)
+        server_src = "\n".join(
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in (ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")
+        )
+        for route in documented_routes:
+            if "<slug>" in route:
+                self.assertTrue("/api/toolkits/" in server_src)
+                continue
+            self.assertTrue(
+                f'"{route}"' in server_src,
+                f"Documented REST/WS route '{route}' in docs-site/index.html not found in cgs-server",
+            )
+
+        # 3. Python SDK snippet parses and uses valid VoigtFit preset_id / schema
+        py_m = re.search(
+            r'<div class="code-block" data-lang="python">\s*<pre><code>([\s\S]*?)</code></pre>',
+            index_html,
+        )
+        self.assertIsNotNone(py_m, "Missing Python SDK snippet in docs-site/index.html")
+        tree = ast.parse(py_m.group(1))
+        voigtfit_rs = (ROOT / "crates" / "cgs-core" / "src" / "voigtfit_toolkit.rs").read_text(encoding="utf-8")
+        preset_m = re.search(r"VOIGTFIT_PRESET_IDS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", voigtfit_rs, re.S)
+        self.assertIsNotNone(preset_m)
+        valid_presets = set(re.findall(r'"([^"]+)"', preset_m.group(1)))
+        raw_struct_m = re.search(r"struct RawVoigtfitToolkitRequest\s*\{(.*?)\}", voigtfit_rs, re.S)
+        self.assertIsNotNone(raw_struct_m)
+        valid_fields = set(re.findall(r"^\s*([a-z0-9_]+):", raw_struct_m.group(1), re.M))
+
+        saw_voigtfit = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "cgs"
+                and node.func.attr == "toolkit_run"
+                and len(node.args) >= 2
+            ):
+                if ast.literal_eval(node.args[0]) == "voigtfit":
+                    saw_voigtfit = True
+                    payload = ast.literal_eval(node.args[1])
+                    self.assertIsInstance(payload, dict)
+                    for key in payload:
+                        self.assertIn(key, valid_fields)
+                    self.assertIn(payload.get("preset_id"), valid_presets)
+        self.assertTrue(saw_voigtfit, "docs-site/index.html must exercise valid voigtfit toolkit_run payload")
+
+        # 4. Benchmark counts match #[test] functions in golden_science_benchmarks.rs & golden_toolkits_benchmarks.rs
+        golden_sci_count = len(
+            re.findall(
+                r"#\[(?:tokio::)?test\]",
+                (ROOT / "crates" / "cgs-core" / "tests" / "golden_science_benchmarks.rs").read_text(encoding="utf-8"),
+            )
+        )
+        golden_tk_count = len(
+            re.findall(
+                r"#\[(?:tokio::)?test\]",
+                (ROOT / "crates" / "cgs-core" / "tests" / "golden_toolkits_benchmarks.rs").read_text(encoding="utf-8"),
+            )
+        )
+        self.assertIn(f"{golden_sci_count} Golden Science Benchmarks", index_html)
+        self.assertIn(f'<div class="stat-value">{golden_sci_count} (&lt;1%)</div>', index_html)
+        self.assertIn(f"{golden_sci_count} Golden Science Validation Benchmarks", index_html)
+        self.assertIn(f"{golden_tk_count} dedicated toolkit golden benchmarks", index_html)
+
+        # 5. External https:// links include target="_blank" and rel="noopener noreferrer"
+        ext_links = re.findall(r'<a\b[^>]*href="https://[^"]*"[^>]*>', index_html)
+        self.assertGreaterEqual(len(ext_links), 2)
+        for tag in ext_links:
+            self.assertIn('target="_blank"', tag, f"External link missing target=_blank: {tag}")
+            self.assertIn('rel="noopener noreferrer"', tag, f"External link missing rel=noopener noreferrer: {tag}")
 
     def test_useofdata_and_license_cloudy_provenance(self) -> None:
         lic = (ROOT / "LICENSE").read_text(encoding="utf-8")

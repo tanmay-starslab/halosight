@@ -28,14 +28,13 @@ describe('Cycle 2 GUI / CLI / MCP parity invariants (#2009)', () => {
     );
   });
 
-  it('sets envGroup: null on modals whose toolkits have no bundled managed env in envs.rs', () => {
-    const cases: Array<{ file: string; forbiddenGroup: string }> = [
+  it('aligns modal envGroup with envs.rs TOOLKIT_GROUPS', () => {
+    const nullEnvCases: Array<{ file: string; forbiddenGroup: string }> = [
       { file: 'components/CloudyToolkitModal.ts', forbiddenGroup: 'cgm' },
       { file: 'components/GizmoFireToolkitModal.ts', forbiddenGroup: 'cgm' },
       { file: 'components/RascasToolkitModal.ts', forbiddenGroup: 'cgm' },
-      { file: 'components/RockstarToolkitModal.ts', forbiddenGroup: 'dyn' },
     ];
-    for (const c of cases) {
+    for (const c of nullEnvCases) {
       const src = readUi(c.file);
       assert.ok(
         src.includes('envGroup: null'),
@@ -48,7 +47,17 @@ describe('Cycle 2 GUI / CLI / MCP parity invariants (#2009)', () => {
       );
     }
 
+    // ROCKSTAR is mapped to 'cgm' in envs.rs (ytree + pynbody) and routes to /api/toolkits/rockstar/upstream
     const rockstarSrc = readUi('components/RockstarToolkitModal.ts');
+    assert.ok(
+      rockstarSrc.includes("envGroup: 'cgm'"),
+      'RockstarToolkitModal must use envGroup: cgm matching envs.rs',
+    );
+    assert.equal(
+      rockstarSrc.includes("envGroup: 'dyn'"),
+      false,
+      'RockstarToolkitModal must not hardcode mismatched envGroup dyn',
+    );
     assert.equal(
       rockstarSrc.includes('/api/toolkits/halotools/upstream'),
       false,

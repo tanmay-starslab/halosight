@@ -265,6 +265,7 @@ pub async fn backends_install_handler(
         *backends.probe_cache.lock().await = None;
         cgs_core::powderday_toolkit::invalidate_powderday_bridge_cache();
         crate::upstream_rt_api::invalidate_status_cache().await;
+        crate::rockstar_toolkit_api::invalidate_status_cache().await;
         let _ = line_tx.send(format!("{done}\n"));
         drop(line_tx);
         let _ = forward.await;
