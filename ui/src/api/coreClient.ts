@@ -1025,6 +1025,10 @@ export interface CastSightlineResult {
   /** Server base noise seed (decimal u64), for client-side re-convolution. */
   noiseSeed?: string;
   absorbers?: SpiceAbsorber[];
+  /** Server-reported snapshot source ('rust-object-local', 'rust-loaded', etc.). */
+  serverSource?: string;
+  /** True when the server synthesized spectra from a procedural/demo snapshot instead of real simulation cells. */
+  serverSynthetic?: boolean;
   /** Why the server was not used, when `source` is 'synthetic'. */
   error?: string;
 }
@@ -2653,17 +2657,27 @@ export async function castSightlineRay(params: {
                   : 0,
               }
             : null;
+        const serverSource = typeof json.source === 'string' ? json.source : undefined;
+        const serverSynthetic =
+          typeof json.synthetic === 'boolean'
+            ? json.synthetic
+            : isProceduralServerSnapshot({
+                serverSource,
+                provenanceCapsule: parsedCapsule,
+              });
         return {
           spectra,
           latencyMs,
           source: 'rust-local',
-          provenance: 'Live Rust SALSA + CLOUDY',
+          provenance: serverSynthetic ? PROCEDURAL_OBJECT_PROVENANCE : LIVE_RUST_PROVENANCE,
           losProfile: parsedLos.length > 0 ? parsedLos : null,
           provenanceCapsule: parsedCapsule,
           anomalies: parsedAnomalies,
           multiMessenger: parsedMultiMessenger,
           ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
           absorbers: parseSpiceAbsorbers(json.absorbers),
+          ...(serverSource ? { serverSource } : {}),
+          serverSynthetic,
         };
       }
       lastError = 'Server returned no spectra';
@@ -2686,8 +2700,28 @@ export async function castSightlineRay(params: {
   };
 }
 
+export const LIVE_RUST_PROVENANCE = 'Live Rust SALSA + CLOUDY';
+/** Label for server-side procedural/demo snapshots: Rust synthesized spectra from synthetic cells, not real simulation data. */
+export const PROCEDURAL_OBJECT_PROVENANCE = 'Procedural object model (not simulation data)';
 /** Label for client-side procedural spectra: no backend was reached, so this is not simulation data. */
 export const OFFLINE_PREVIEW_PROVENANCE = 'Offline procedural preview (not simulation data)';
+
+/**
+ * True when a Rust server spectrum or raycast payload came from a procedural/demo snapshot
+ * (`snapshot_format === "Synthetic"`, `source === "rust-object-local"`, or `synthetic === true`)
+ * rather than loaded simulation particle or grid data.
+ */
+export function isProceduralServerSnapshot(info: {
+  source?: string | null;
+  serverSource?: string | null;
+  synthetic?: boolean | null;
+  provenanceCapsule?: Pick<SightlineProvenanceCapsule, 'snapshot_format'> | null;
+}): boolean {
+  if (info.synthetic === true) return true;
+  if (info.serverSource === 'rust-object-local' || info.source === 'rust-object-local') return true;
+  const fmt = info.provenanceCapsule?.snapshot_format ?? '';
+  return /^synthetic$/i.test(fmt.trim());
+}
 
 /**
  * Offline procedural preview used only when no backend answers: toy cloud columns, exact Voigt

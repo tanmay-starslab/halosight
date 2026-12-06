@@ -4947,8 +4947,9 @@ export class IonZoomModal {
         spec.label.toLowerCase().includes(a.ion.toLowerCase()) ||
         spec.ionId.toLowerCase().includes(a.ion.toLowerCase()),
     );
+    const isSynthCap = Boolean(cap && /^synthetic$/i.test(cap.snapshot_format));
     const provTag = cap
-      ? `<span data-tooltip="CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)} | CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0

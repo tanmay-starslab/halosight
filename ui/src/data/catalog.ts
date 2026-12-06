@@ -49,16 +49,52 @@ export interface DustLawSpec {
   id: DustLawId;
   label: string;
   shortLabel: string;
-  vec: [number, number, number]; // Wavelength-dependent extinction A_i, A_r, A_g
-  scat: number;                  // Henyey-Greenstein forward scattering weight
+  vec: [number, number, number]; // Wavelength-dependent extinction A_i/A_V, A_r/A_V, A_g/A_V at SDSS (0.748, 0.617, 0.469) um
+  scat: number;                  // Henyey-Greenstein forward scattering weight (0 for pure extinction or effective attenuation)
+  source: string;                // Literature provenance for vec and scat
 }
 
 export const DUST_LAWS: DustLawSpec[] = [
-  { id: 'skirt', label: 'SKIRT (THEMIS + HG)', shortLabel: 'SKIRT THEMIS', vec: [0.58, 0.78, 1.15], scat: 0.45 },
-  { id: 'temet', label: 'Temet MW (Cardelli+89)', shortLabel: 'Temet MW', vec: [0.68, 0.89, 1.17], scat: 0.25 },
-  { id: 'calzetti', label: 'Calzetti+00 starburst', shortLabel: 'Calzetti+00', vec: [0.73, 0.89, 1.16], scat: 0.15 },
-  { id: 'cardelli', label: 'Milky Way (CCM89)', shortLabel: 'CCM89 MW', vec: [0.66, 0.88, 1.22], scat: 0.0 },
-  { id: 'pei', label: 'FIRE Studio (Pei+92)', shortLabel: 'Pei+92', vec: [0.65, 0.84, 1.19], scat: 0.0 },
+  {
+    id: 'skirt',
+    label: 'SKIRT (THEMIS + HG)',
+    shortLabel: 'SKIRT THEMIS',
+    vec: [0.58, 0.78, 1.15],
+    scat: 0.45,
+    source: 'Jones et al. (2017) A&A 602, A46 / Camps & Baes (2020) A&C 31, 100381 (THEMIS diffuse-ISM 3-band WebGL effective approximation + HG scattering)',
+  },
+  {
+    id: 'temet',
+    label: 'Temet MW (Cardelli+89)',
+    shortLabel: 'Temet MW',
+    vec: [0.673, 0.887, 1.224],
+    scat: 0.25,
+    source: 'Cardelli, Clayton & Mathis (1989) ApJ 345, 245 (R_V = 3.1) via Schlegel, Finkbeiner & Davis (1998) ApJ 500, 525 Table 6 (A_{i,r,g}/E(B-V) = 2.086, 2.751, 3.793; A_lambda/A_V = A_lambda/3.1) + HG scattering',
+  },
+  {
+    id: 'calzetti',
+    label: 'Calzetti+00 starburst',
+    shortLabel: 'Calzetti+00',
+    vec: [0.694, 0.880, 1.176],
+    scat: 0.0,
+    source: 'Calzetti et al. (2000) ApJ 533, 682 Eq. (4) (R_V = 4.05) at SDSS i,r,g (0.748, 0.617, 0.469 um); effective attenuation curve (scattering already included, scat = 0)',
+  },
+  {
+    id: 'cardelli',
+    label: 'Milky Way (CCM89)',
+    shortLabel: 'CCM89 MW',
+    vec: [0.673, 0.887, 1.224],
+    scat: 0.0,
+    source: 'Cardelli, Clayton & Mathis (1989) ApJ 345, 245 (R_V = 3.1) via Schlegel, Finkbeiner & Davis (1998) ApJ 500, 525 Table 6 (A_{i,r,g}/E(B-V) = 2.086, 2.751, 3.793; A_lambda/A_V = A_lambda/3.1)',
+  },
+  {
+    id: 'pei',
+    label: 'FIRE Studio (Pei+92)',
+    shortLabel: 'Pei+92',
+    vec: [0.658, 0.863, 1.202],
+    scat: 0.0,
+    source: 'Pei (1992) ApJ 395, 130 Eq. (20) & Table 4 Milky Way (R_V = 3.08), xi(lambda)/xi(0.55 um) at SDSS i,r,g (0.748, 0.617, 0.469 um)',
+  },
 ];
 
 export const DUST_LAW_MAP: Record<DustLawId, DustLawSpec> = Object.fromEntries(
