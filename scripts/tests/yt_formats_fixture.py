@@ -573,6 +573,8 @@ def write_ramses_binary(out_dir: str, box_kpc: float = 80.0) -> str:
             f"unit_d      = {unit_d:.12e}\n"
             f"unit_t      = {unit_t:.12e}\n"
             "ordering type= hilbert\n"
+            "   DOMAIN   ind_min                 ind_max\n"
+            "      1   0.000000000000000E+00   1.000000000000000E+00\n"
         )
     with open(os.path.join(out, "amr_00001.out00001"), "wb") as f:
         f.write(frec(struct.pack("<i", 1)))
