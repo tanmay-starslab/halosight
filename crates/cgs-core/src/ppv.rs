@@ -29,8 +29,8 @@ use crate::maps::{gas_bulk_velocity, resolve_half_extent_kpc};
 use crate::projections::{m4_kernel_weight, ProjectionCamera, MAX_KERNEL_RADIUS_PIX};
 use crate::snapshot::GasSnapshot;
 use crate::synthetic_ifu::{effective_resolving_power, SyntheticIfuInstrument, C_KMS};
-use crate::volume::VolumeField;
-use crate::xray::{cell_volume_kpc3, KPC_TO_CM};
+use crate::volume::{cell_volume_and_h_kpc, VolumeField};
+use crate::xray::KPC_TO_CM;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -241,14 +241,18 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
             let dx = snap.x_kpc[i] as f64 - center[0];
             let dy = snap.y_kpc[i] as f64 - center[1];
             let dz = snap.z_kpc[i] as f64 - center[2];
-            let h = snap.hsml_kpc[i] as f64;
+            let (vol, h_kpc) = cell_volume_and_h_kpc(
+                snap.mass_msun[i],
+                snap.nh_cm3[i],
+                snap.hsml_kpc[i],
+            );
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
-            if d_los.abs() - h.max(0.0) > half_depth {
+            if d_los.abs() - h_kpc > half_depth {
                 return g;
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
-            let r_max = (2.0 * h.max(0.5 * pix))
+            let r_max = h_kpc
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
             if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
@@ -296,7 +300,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
             if w_sum <= 1e-18 {
                 return g;
             }
-            let num = eps * cell_volume_kpc3(snap, i) * inv_area;
+            let num = eps * vol * inv_area;
 
             // Line profile in optical velocity.
             let vel = [
@@ -613,7 +617,7 @@ mod tests {
                 let want = 10f64.powf(m as f64);
                 assert!(((sb - want) / want).abs() < 1e-5, "{view} pixel {p}: {sb} vs {want}");
             }
-            assert!(covered > 300, "{view}: {covered} covered pixels");
+            assert!(covered > 200, "{view}: {covered} covered pixels");
         }
     }
 
@@ -627,6 +631,7 @@ mod tests {
             0.0,
         );
         snap.mass_msun[1] *= 1e6;
+        snap.nh_cm3[1] *= 1e6;
         let mut req = request(&snap, "Ha_6563", 16);
         req.half_extent_kpc = 20.0;
         req.dv_kms = Some(15.0);
