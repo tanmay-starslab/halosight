@@ -7,6 +7,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
@@ -1014,10 +1015,10 @@ export class Viewport3D {
     };
     window.addEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
 
+    this.mountCameraPresetPill();
     if (!opts?.deferInitialMount) {
       this.ensureMounted(store.get());
     }
-    this.mountCameraPresetPill();
     this.mountRenderStudioTogglePlaceholder();
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
@@ -1315,8 +1316,13 @@ export class Viewport3D {
     iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
-    if (typeof this.el.insertBefore === 'function' && this.el.firstChild) {
-      this.el.insertBefore(iframe, this.el.firstChild);
+    const renderStudioEl = this.renderStudioPanel?.el ?? this.renderStudioPlaceholderEl;
+    if (
+      renderStudioEl &&
+      renderStudioEl.parentElement === this.el &&
+      typeof this.el.insertBefore === 'function'
+    ) {
+      this.el.insertBefore(iframe, renderStudioEl);
     } else {
       this.el.appendChild(iframe);
     }
@@ -1415,7 +1421,12 @@ export class Viewport3D {
     brightBtn.innerHTML =
       '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.2" x2="12" y2="4.6"/><line x1="12" y1="19.4" x2="12" y2="21.8"/><line x1="4.9" y1="4.9" x2="6.6" y2="6.6"/><line x1="17.4" y1="17.4" x2="19.1" y2="19.1"/><line x1="2.2" y1="12" x2="4.6" y2="12"/><line x1="19.4" y1="12" x2="21.8" y2="12"/><line x1="4.9" y1="19.1" x2="6.6" y2="17.4"/><line x1="17.4" y1="6.6" x2="19.1" y2="4.9"/></svg>';
 
+    const popId = 'cgs-brightness-popover';
+    brightBtn.setAttribute('aria-haspopup', 'dialog');
+    brightBtn.setAttribute('aria-controls', popId);
+
     const pop = document.createElement('div');
+    pop.id = popId;
     pop.className = 'cgs-brightness-popover';
     pop.setAttribute('data-brightness-popover', '');
     pop.setAttribute('role', 'dialog');
@@ -1464,9 +1475,30 @@ export class Viewport3D {
     pop.addEventListener('click', (ev) => ev.stopPropagation());
     pop.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        consumeEscapeEvent(ev);
         ev.stopPropagation();
         this.setBrightnessPopoverOpen(false);
-        brightBtn.focus();
+        brightBtn.focus({ preventScroll: true });
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const focusables = Array.from(
+          pop.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!pop.contains(active)) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus({ preventScroll: true });
+        } else if (ev.shiftKey && active === first) {
+          ev.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!ev.shiftKey && active === last) {
+          ev.preventDefault();
+          first.focus({ preventScroll: true });
+        }
       }
     });
 
@@ -1519,6 +1551,12 @@ export class Viewport3D {
       this.brightnessBtnEl.setAttribute('aria-expanded', String(open));
     }
     this.syncBrightnessPopoverUI();
+    if (open && this.brightnessPopoverEl) {
+      const firstControl = this.brightnessPopoverEl.querySelector<HTMLElement>(
+        'button:not([disabled]), input:not([disabled])',
+      );
+      firstControl?.focus({ preventScroll: true });
+    }
   }
 
   private syncBrightnessPopoverUI(): void {

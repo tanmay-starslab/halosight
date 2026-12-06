@@ -576,7 +576,7 @@ export class DiskIsmModal {
               <span class="diskism-panel-title">1. Stellar Circularity Distribution p(ε)</span>
               <span class="diskism-panel-sub" data-slot="circ-sub">Bulge ε &lt; 0 | Cold Disk ε &gt; 0.7</span>
             </div>
-            <div class="diskism-canvas-wrap"><canvas data-canvas="circ"></canvas></div>
+            <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="circ" aria-label="Disk Ism circ plot"></canvas></div>
             <div class="diskism-pills" data-slot="circ-pills"></div>
           </section>
 
@@ -585,7 +585,7 @@ export class DiskIsmModal {
               <span class="diskism-panel-title">2. Rotation Curve v(R) &amp; Dispersion σ(R)</span>
               <span class="diskism-panel-sub" data-slot="rot-sub">${formatMathHtml('v_circ | Stars | Cold Gas')}</span>
             </div>
-            <div class="diskism-canvas-wrap"><canvas data-canvas="rot"></canvas></div>
+            <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="rot" aria-label="Disk Ism rot plot"></canvas></div>
             <div class="diskism-pills" data-slot="rot-pills"></div>
           </section>
 
@@ -594,7 +594,7 @@ export class DiskIsmModal {
               <span class="diskism-panel-title">3. Radial Surface Density Σ_HI(R) vs Σ_H2(R)</span>
               <span class="diskism-panel-sub" data-slot="rad-sub">BR06 Partitioning</span>
             </div>
-            <div class="diskism-canvas-wrap"><canvas data-canvas="rad"></canvas></div>
+            <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="rad" aria-label="Disk Ism rad plot"></canvas></div>
             <div class="diskism-pills" data-slot="rad-pills"></div>
           </section>
 
@@ -606,7 +606,7 @@ export class DiskIsmModal {
                 <button type="button" data-ks-basis="gas">Σ_gas</button>
               </div>
             </div>
-            <div class="diskism-canvas-wrap"><canvas data-canvas="ks"></canvas></div>
+            <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="ks" aria-label="Disk Ism ks plot"></canvas></div>
             <div class="diskism-pills" data-slot="ks-pills"></div>
           </section>
         </div>

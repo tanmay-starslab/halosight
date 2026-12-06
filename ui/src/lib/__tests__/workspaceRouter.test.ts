@@ -8,9 +8,11 @@ import {
   isPopoutSearch,
   isSplitViewActive,
   normalizeWorkspaceId,
+  parsePopoutWindowFromSearch,
   parseToolkitFromSearch,
   parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
+  resolvePopoutWindowRoute,
   sanitizeSyncPayload,
   syncToolkitToUrl,
   syncWorkspaceToUrl,
@@ -659,4 +661,29 @@ test('R17: syncWorkspaceToUrl, syncToolkitToUrl, and popOutToolkit support pushS
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   }
+});
+
+test('R33: parsePopoutWindowFromSearch, resolvePopoutWindowRoute, and buildMainWindowUrl strip window=', () => {
+  assert.equal(parsePopoutWindowFromSearch('?popout=1&window=docs-portal'), 'docs-portal');
+  assert.equal(parsePopoutWindowFromSearch('?popout=1&window=%20Toolkit-Cloudy%20'), 'toolkit-cloudy');
+  assert.equal(parsePopoutWindowFromSearch('?popout=1'), null);
+
+  assert.deepEqual(resolvePopoutWindowRoute('docs-portal'), { kind: 'docs' });
+  assert.deepEqual(resolvePopoutWindowRoute('terminal-workbench'), { kind: 'terminal' });
+  assert.deepEqual(resolvePopoutWindowRoute('toolkit-cloudy'), { kind: 'toolkit', toolkitId: 'cloudy' });
+  assert.deepEqual(resolvePopoutWindowRoute('pyneb'), { kind: 'toolkit', toolkitId: 'pyneb' });
+  assert.deepEqual(resolvePopoutWindowRoute('voigt-lab'), { kind: 'lab', labId: 'voigt-lab' });
+  assert.deepEqual(resolvePopoutWindowRoute('custom-1'), { kind: 'unknown', windowId: 'custom-1' });
+
+  const mainUrl = buildMainWindowUrl(
+    'http://127.0.0.1:19160/?popout=1&window=docs-portal&toolkit=cloudy&live_token=secret&code=abc&theme=dark#s=1',
+  );
+  const parsed = new URL(mainUrl);
+  assert.equal(parsed.searchParams.get('popout'), null);
+  assert.equal(parsed.searchParams.get('window'), null);
+  assert.equal(parsed.searchParams.get('toolkit'), null);
+  assert.equal(parsed.searchParams.get('live_token'), null);
+  assert.equal(parsed.searchParams.get('code'), null);
+  assert.equal(parsed.searchParams.get('theme'), 'dark');
+  assert.equal(parsed.hash, '#s=1');
 });

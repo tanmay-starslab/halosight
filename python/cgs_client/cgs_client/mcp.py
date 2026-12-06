@@ -1072,7 +1072,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "halosight_envs_status": {
         "name": "halosight_envs_status",
         "description": (
-            "Inspect managed uv Python environments (cgm, sed, dyn, jax), lock hashes, "
+            "Inspect managed uv Python environments (cgm, sed, dyn, jax, ppxf, radex, cigale), lock hashes, "
             "installed package versions, and self-test status via GET /api/envs."
         ),
         "read_only": True,
@@ -1097,7 +1097,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "input_schema": {
             "type": "object",
             "properties": {
-                "group": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Environment group (cgm, sed, dyn, jax)."},
+                "group": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Environment group (cgm, sed, dyn, jax, ppxf, radex, cigale)."},
                 "action": {"type": "string", "enum": ["install", "update", "repair", "remove"], "description": "Lifecycle action."},
             },
             "required": ["group", "action"],
@@ -1339,6 +1339,8 @@ EXECUTABLE_TOOL_NAMES = frozenset(
         "labs_run",
         "labs_job_status",
         "labs_job_cancel",
+        "toolkit_status",
+        "toolkit_run",
     }
 )
 

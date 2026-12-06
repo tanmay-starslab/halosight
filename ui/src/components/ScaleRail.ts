@@ -38,6 +38,7 @@ import {
   hasUnresolvedShortcutIds,
   shortcutsStore,
 } from '../state/shortcutsStore';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
@@ -895,7 +896,15 @@ export class ScaleRail {
           store.patch({ railCollapsed: false });
         }
         if (typeof this.shortcutsSectionEl?.scrollIntoView === 'function') {
-          this.shortcutsSectionEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          const reduceMotion =
+            (typeof window !== 'undefined' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
+            Boolean(settingsStore.get().reducedMotion);
+          this.shortcutsSectionEl.scrollIntoView({
+            behavior: reduceMotion ? 'auto' : 'smooth',
+            block: 'nearest',
+          });
         }
         break;
     }

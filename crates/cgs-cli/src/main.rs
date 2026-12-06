@@ -1219,7 +1219,7 @@ struct EnvsArgs {
 
 #[derive(Subcommand)]
 enum EnvsSubcommand {
-    /// Show status of all bundled managed uv environments (cgm, sed, dyn, jax).
+    /// Show status of all bundled managed uv environments (cgm, sed, dyn, jax, ppxf, radex, cigale).
     Status {
         /// Include disk size computation for python and cache directories.
         #[arg(long, default_value_t = false)]
@@ -8585,7 +8585,7 @@ mod tests {
             "Expected halosight/ branding, got {}",
             manifest.server
         );
-        assert_eq!(manifest.tools.len(), 23);
+        assert_eq!(manifest.tools.len(), 25);
         for tool in &manifest.tools {
             let props = tool
                 .input_schema
@@ -9184,5 +9184,25 @@ mod tests {
         let res = cgs_core::galax_toolkit::run_galax_toolkit(&req).expect("run galax");
         assert!((res.initial.x_kpc - (-12.5)).abs() < 1e-12);
         assert!(res.orbit.len() >= 10);
+    }
+
+    #[test]
+    fn test_envs_status_help_mentions_all_seven_bundled_groups() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let envs_cmd = cmd.find_subcommand("envs").expect("envs subcommand");
+        let status_cmd = envs_cmd
+            .find_subcommand("status")
+            .expect("envs status subcommand");
+        let about = status_cmd
+            .get_about()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+            assert!(
+                about.contains(group),
+                "cgs envs status help must mention bundled group '{group}': {about}"
+            );
+        }
     }
 }

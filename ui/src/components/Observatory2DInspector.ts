@@ -1901,8 +1901,8 @@ export class Observatory2DInspector {
           <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
         </div>
         <div class="obs2d-profiler-body">
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
         </div>
       </div>
 
@@ -1920,7 +1920,7 @@ export class Observatory2DInspector {
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
           </div>
-          <canvas class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
+          <canvas role="img" class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
         </div>
       </div>
     `;
@@ -1947,7 +1947,7 @@ export class Observatory2DInspector {
         </div>
       </div>
       <div class="obs2d-pv-canvas-wrap">
-        <canvas class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
+        <canvas role="img" class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
       </div>
     `;
     this.pvCanvas = panel.querySelector('[data-obs2d-pv-canvas]')!;
@@ -2856,9 +2856,15 @@ export class Observatory2DInspector {
     this.exportFitsAbort = exportCtrl;
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
-      for (let i = 0; i < payloadVals.length; i++) {
-        const v = map.values[i];
-        payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+      for (let iy = 0; iy < map.height; iy++) {
+        const srcRow = map.yUp ? iy : map.height - 1 - iy;
+        const dstBase = iy * map.width;
+        const srcBase = srcRow * map.width;
+        for (let ix = 0; ix < map.width; ix++) {
+          const v = map.values[srcBase + ix];
+          payloadVals[dstBase + ix] =
+            v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+        }
       }
 
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {

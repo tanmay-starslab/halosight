@@ -921,9 +921,9 @@ export class RockstarToolkitModal {
     await this.runSolve(applyPresetId);
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.statusAbortCtrl?.abort();
@@ -1122,7 +1122,7 @@ export class RockstarToolkitModal {
               </div>
             </section>
 
-            <section class="rockstar-tk-upstream-panel" data-slot="upstream-panel" hidden aria-live="polite"></section>
+            <section class="rockstar-tk-upstream-panel" data-slot="upstream-panel" hidden></section>
 
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase">6D Phase-Space Map</button>
@@ -1133,19 +1133,19 @@ export class RockstarToolkitModal {
 
             <section id="rockstar-panel-phase" class="rockstar-tk-panel is-active" role="tabpanel" aria-labelledby="rockstar-tab-phase" data-panel="phase">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-shmf" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-shmf" data-panel="shmf">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-mah" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-mah" data-panel="mah">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
               </div>
             </section>
 
@@ -1578,7 +1578,7 @@ export class RockstarToolkitModal {
 
     panel.hidden = false;
     panel.innerHTML = `
-      <div class="rockstar-tk-upstream-head">
+      <div class="rockstar-tk-upstream-head" role="status" aria-live="polite">
         <span>${escapeHtml(heading)}</span>
         <span style="font-size:11px;opacity:0.85;">${escapeHtml(mode === 'upstream' ? 'Managed cgm env' : 'Built-in Rust fallback')}</span>
       </div>

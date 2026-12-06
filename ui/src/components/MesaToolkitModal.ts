@@ -9,7 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
@@ -586,9 +586,9 @@ export class MesaToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -1108,24 +1108,24 @@ export class MesaToolkitModal {
             <div class="mesa-kpi-strip"></div>
 
             <div class="mesa-tabs" role="tablist" aria-label="MESA Studio views" style="display:flex;gap:6px;border-bottom:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-bottom:8px;">
-              <button type="button" role="tab" id="mesa-tab-hr" aria-controls="mesa-panel-hr" aria-selected="true" data-mesa-tab="hr" class="btn-secondary">HR Diagram</button>
-              <button type="button" role="tab" id="mesa-tab-kippenhahn" aria-controls="mesa-panel-kippenhahn" aria-selected="false" data-mesa-tab="kippenhahn" class="btn-secondary">Kippenhahn Zones</button>
-              <button type="button" role="tab" id="mesa-tab-core" aria-controls="mesa-panel-core" aria-selected="false" data-mesa-tab="core" class="btn-secondary">Core T<sub>c</sub> vs &rho;<sub>c</sub></button>
-              <button type="button" role="tab" id="mesa-tab-export" aria-controls="mesa-panel-export" aria-selected="false" data-mesa-tab="export" class="btn-secondary">inlist &amp; Scripts</button>
+              <button type="button" role="tab" tabindex="0" id="mesa-tab-hr" aria-controls="mesa-panel-hr" aria-selected="true" data-mesa-tab="hr" class="btn-secondary">HR Diagram</button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-kippenhahn" aria-controls="mesa-panel-kippenhahn" aria-selected="false" data-mesa-tab="kippenhahn" class="btn-secondary">Kippenhahn Zones</button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-core" aria-controls="mesa-panel-core" aria-selected="false" data-mesa-tab="core" class="btn-secondary">Core T<sub>c</sub> vs &rho;<sub>c</sub></button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-export" aria-controls="mesa-panel-export" aria-selected="false" data-mesa-tab="export" class="btn-secondary">inlist &amp; Scripts</button>
             </div>
 
             <div style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;">
               <section id="mesa-panel-hr" role="tabpanel" aria-labelledby="mesa-tab-hr" data-mesa-panel="hr" style="display:flex;flex-direction:column;gap:10px;flex:1;min-height:0;">
-                <canvas class="mesa-hr-canvas" width="840" height="400" style="width:100%;height:390px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-hr-canvas" width="840" height="400" style="width:100%;height:390px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
                 <div class="mesa-markers-table" style="overflow-x:auto;"></div>
               </section>
 
               <section id="mesa-panel-kippenhahn" role="tabpanel" aria-labelledby="mesa-tab-kippenhahn" data-mesa-panel="kippenhahn" hidden style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;">
-                <canvas class="mesa-kipp-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-kipp-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
               </section>
 
               <section id="mesa-panel-core" role="tabpanel" aria-labelledby="mesa-tab-core" data-mesa-panel="core" hidden style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;">
-                <canvas class="mesa-core-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-core-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
               </section>
 
               <section id="mesa-panel-export" role="tabpanel" aria-labelledby="mesa-tab-export" data-mesa-panel="export" hidden style="display:flex;flex-direction:column;gap:12px;">
@@ -1439,10 +1439,7 @@ export class MesaToolkitModal {
 
   private setActiveTab(tab: MesaTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-tab]').forEach((btn) => {
-      const selected = btn.dataset.mesaTab === tab;
-      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-tab]')), (btn) => btn.dataset.mesaTab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-mesa-panel]').forEach((panel) => {
       const visible = panel.dataset.mesaPanel === tab;
       panel.hidden = !visible;

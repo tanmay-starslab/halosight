@@ -1,6 +1,6 @@
 import { API_BASE, unitToKpcFactor } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
 import type { IonSpectrum } from '../types';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -772,9 +772,9 @@ export class VoInteropModal {
           </div>
           <div class="vo-header-right">
             <div class="vo-tabs" role="tablist" aria-label="VO Interoperability sections">
-              <button type="button" class="vo-tab-btn active" role="tab" aria-selected="true" data-vo-tab="votable">IVOA VOTable &amp; SAMP Hub</button>
-              <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
-              <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
+              <button type="button" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-vo-tab="votable">IVOA VOTable &amp; SAMP Hub</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
             </div>
             <button type="button" class="icon-btn" data-vo-close aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
@@ -1132,11 +1132,7 @@ export class VoInteropModal {
   private setTab(tab: VoInteropTabId): void {
     const resolved: VoInteropTabId = tab === 'samp' ? 'votable' : tab;
     this.activeTab = resolved;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]').forEach((btn) => {
-      const active = btn.dataset.voTab === resolved;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]')), (btn) => btn.dataset.voTab === resolved);
     this.el.querySelectorAll<HTMLElement>('[data-vo-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.voPanel !== resolved;
     });

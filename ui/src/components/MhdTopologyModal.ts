@@ -392,7 +392,7 @@ export class MhdTopologyModal {
               <span class="mhd-panel-readout" data-mhd-lic-readout>Click map to probe sightline RM</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas></canvas>
+              <canvas role="img" class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas aria-label="Mhd Topology diagnostic plot"></canvas>
             </div>
           </section>
 
@@ -404,7 +404,7 @@ export class MhdTopologyModal {
               <span class="mhd-badge" data-mhd-rm-badge>Faraday-Thin</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-rm-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-rm-canvas aria-label="Mhd Topology diagnostic plot"></canvas>
             </div>
           </section>
 
@@ -416,7 +416,7 @@ export class MhdTopologyModal {
               <span class="mhd-panel-readout" data-mhd-turb-meta>${formatMathHtml('Kolmogorov $k^{-5/3}$ | Burgers $k^{-2}$')}</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-turb-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-turb-canvas aria-label="Mhd Topology diagnostic plot"></canvas>
             </div>
           </section>
 
@@ -431,7 +431,7 @@ export class MhdTopologyModal {
               </div>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas class="mhd-canvas" data-mhd-radial-canvas></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-radial-canvas aria-label="Mhd Topology diagnostic plot"></canvas>
             </div>
           </section>
         </div>

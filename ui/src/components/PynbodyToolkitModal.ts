@@ -11,7 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { formatFinite };
@@ -753,9 +753,9 @@ export class PynbodyToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.pendingPresetId = null;
@@ -957,16 +957,16 @@ export class PynbodyToolkitModal {
             </section>
 
             <div class="pynbody-tk-tablist" role="tablist" aria-label="pynbody and Tangos Analysis Views">
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
+              <button type="button" role="tab" tabindex="0" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
                 Rotation &amp; Toomre Q
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
                 Circularity &amp; Alignment
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
                 Tangos Merger Tree
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
                 Python &amp; BibTeX
               </button>
             </div>
@@ -975,11 +975,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
                 </div>
               </div>
             </div>
@@ -988,7 +988,7 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Angular Momentum &amp; Reduced Inertia Alignment</div>
@@ -1001,11 +1001,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1155,9 +1155,7 @@ export class PynbodyToolkitModal {
   private switchTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });

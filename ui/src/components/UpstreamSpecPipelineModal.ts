@@ -1094,13 +1094,13 @@ export class UpstreamSpecPipelineModal {
     this.envInstallBusy = false;
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.abortPendingRequests();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
   }
 
   public destroy(): void {
@@ -1142,7 +1142,7 @@ export class UpstreamSpecPipelineModal {
             <div class="usp-card">
               <h3 class="usp-card-title" id="usp-plot-title">Spectrum and Live Residual View</h3>
               <div class="usp-canvas-wrap">
-                <canvas class="usp-canvas" id="usp-canvas"></canvas>
+                <canvas role="img" class="usp-canvas" id="usp-canvas" aria-label="Spectrum and Live Residual View plot"></canvas>
               </div>
             </div>
             <div class="usp-metrics-grid" id="usp-metrics"></div>
