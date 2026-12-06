@@ -182,7 +182,7 @@ function ensureStylesInjected(): void {
     .xspec-backdrop.open { display: flex; }
     .xspec-card {
       width: min(1180px, 96vw);
-      max-height: calc(100vh - 32px);
+      max-height: calc(var(--vh, 100vh) - 32px);
       background: var(--bg-panel, #111827);
       color: var(--text-primary, #f3f4f6);
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));

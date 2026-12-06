@@ -224,8 +224,8 @@ function ensureStyles(): void {
     }
     .ts-card {
       width: min(1320px, calc(100vw - 20px));
-      height: min(812px, calc(100vh - 20px));
-      max-height: calc(100vh - 20px);
+      height: min(812px, calc(var(--vh, 100vh) - 20px));
+      max-height: calc(var(--vh, 100vh) - 20px);
       background: rgba(13, 17, 25, 0.985);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
