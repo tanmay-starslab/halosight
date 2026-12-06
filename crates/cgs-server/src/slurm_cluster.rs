@@ -402,7 +402,7 @@ impl SlurmBackend for SystemSlurmBackend {
                     "-n",
                     "-P",
                     "-o",
-                    "JobIDRaw,State,ExitCode",
+                    "JobID,State,ExitCode",
                 ],
                 SLURM_QUERY_TIMEOUT,
             )
@@ -422,7 +422,7 @@ impl SlurmBackend for SystemSlurmBackend {
                     "-n",
                     "-P",
                     "-o",
-                    "JobIDRaw,JobName,Partition,State,ExitCode,Elapsed",
+                    "JobID,JobName,Partition,State,ExitCode,Elapsed",
                     "--starttime=now-24hours",
                 ],
                 SLURM_QUERY_TIMEOUT,
@@ -461,6 +461,92 @@ const SLURM_MUTATION_SEMAPHORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `scancel` across server restarts, preventing stale files from matching reused Slurm IDs.
 const MAX_PERSISTED_TRACKED_JOB_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 const MAX_META_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum directory entries inspected during a `jobs_dir` scan to prevent unbounded I/O.
+const MAX_JOBS_DIR_SCAN_ENTRIES: usize = 4096;
+
+/// Read and validate a persisted `<job_id>.meta.json` file confined within `jobs_dir_canon`.
+fn read_validated_meta_record(
+    jobs_dir_canon: &Path,
+    meta_path: &Path,
+    expected_job_id: &str,
+) -> Option<SubmittedJobRecord> {
+    let meta_canon = std::fs::canonicalize(meta_path).ok()?;
+    if !meta_canon.starts_with(jobs_dir_canon) || !meta_canon.is_file() {
+        return None;
+    }
+    let file_meta = std::fs::metadata(&meta_canon).ok()?;
+    if file_meta.len() > MAX_META_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&meta_canon).ok()?;
+    let record = serde_json::from_slice::<SubmittedJobRecord>(&bytes).ok()?;
+    if record.job_id != expected_job_id {
+        return None;
+    }
+    Some(record)
+}
+
+/// Best-effort hydration of persisted `.meta.json` records on startup so FIFO eviction
+/// also tracks and prunes pre-restart metadata/script files.
+fn load_persisted_submitted_jobs(
+    jobs_dir: &Path,
+) -> (HashMap<String, SubmittedJobRecord>, std::collections::VecDeque<String>) {
+    let mut map = HashMap::new();
+    let mut order = std::collections::VecDeque::new();
+    let Ok(jobs_dir_canon) = std::fs::canonicalize(jobs_dir) else {
+        return (map, order);
+    };
+    let Ok(entries) = std::fs::read_dir(&jobs_dir_canon) else {
+        return (map, order);
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten().take(MAX_JOBS_DIR_SCAN_ENTRIES) {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".meta.json") else {
+            continue;
+        };
+        if validate_job_id(stem).is_err() {
+            continue;
+        }
+        if let Some(rec) = read_validated_meta_record(&jobs_dir_canon, &path, stem) {
+            records.push(rec);
+        }
+    }
+    records.sort_by_key(|r| r.submitted_at_ms);
+    for rec in records {
+        let id = rec.job_id.clone();
+        if map.insert(id.clone(), rec).is_none() {
+            order.push_back(id);
+        }
+    }
+    (map, order)
+}
+
+fn prune_evicted_job_files(jobs_dir: &Path, evicted: Vec<(String, Option<SubmittedJobRecord>)>) {
+    if evicted.is_empty() {
+        return;
+    }
+    if let Ok(jobs_dir_canon) = std::fs::canonicalize(jobs_dir) {
+        for (old_id, old_rec) in evicted {
+            let meta_path = jobs_dir.join(format!("{old_id}.meta.json"));
+            if let Ok(meta_canon) = std::fs::canonicalize(&meta_path) {
+                if meta_canon.starts_with(&jobs_dir_canon) {
+                    let _ = std::fs::remove_file(&meta_canon);
+                }
+            }
+            if let Some(rec) = old_rec {
+                if let Ok(script_canon) = std::fs::canonicalize(&rec.script_path) {
+                    if script_canon.starts_with(&jobs_dir_canon) {
+                        let _ = std::fs::remove_file(&script_canon);
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SlurmClusterState {
@@ -477,10 +563,11 @@ impl SlurmClusterState {
     }
 
     pub fn with_backend(jobs_dir: PathBuf, backend: Arc<dyn SlurmBackend>) -> Self {
+        let (submitted_jobs, submitted_order) = load_persisted_submitted_jobs(&jobs_dir);
         Self {
             jobs_dir,
-            submitted_jobs: Arc::new(RwLock::new(HashMap::new())),
-            submitted_order: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+            submitted_jobs: Arc::new(RwLock::new(submitted_jobs)),
+            submitted_order: Arc::new(RwLock::new(submitted_order)),
             backend,
             mutation_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_SLURM_MUTATIONS,
@@ -507,26 +594,11 @@ impl SlurmClusterState {
             return false;
         };
         let meta_candidate = jobs_dir_canon.join(format!("{job_id}.meta.json"));
-        let Ok(meta_canon) = std::fs::canonicalize(&meta_candidate) else {
+        let Some(record) = read_validated_meta_record(&jobs_dir_canon, &meta_candidate, job_id)
+        else {
             return false;
         };
-        if !meta_canon.starts_with(&jobs_dir_canon) || !meta_canon.is_file() {
-            return false;
-        }
-        let Ok(file_meta) = std::fs::metadata(&meta_canon) else {
-            return false;
-        };
-        if file_meta.len() > MAX_META_FILE_BYTES {
-            return false;
-        }
-        let Ok(bytes) = std::fs::read(&meta_canon) else {
-            return false;
-        };
-        let Ok(record) = serde_json::from_slice::<SubmittedJobRecord>(&bytes) else {
-            return false;
-        };
-        if record.job_id != job_id
-            || record.job_name.trim().is_empty()
+        if record.job_name.trim().is_empty()
             || record.toolkit.trim().is_empty()
             || record.submitted_at_ms == 0
         {
@@ -544,9 +616,13 @@ impl SlurmClusterState {
             && now_ms.saturating_sub(record.submitted_at_ms) <= MAX_PERSISTED_TRACKED_JOB_AGE_MS
     }
 
-    /// Insert a submitted job record with bounded FIFO eviction (`MAX_SUBMITTED_SLURM_JOBS`)
-    /// and best-effort pruning of evicted `.meta.json` and `.sbatch` files inside `jobs_dir`.
-    pub fn record_submitted_job(&self, record: SubmittedJobRecord) {
+    /// Insert a submitted job record into in-memory FIFO state without performing disk I/O.
+    /// Returns any evicted entries so callers on async executors can prune disk files on a
+    /// blocking thread pool.
+    fn record_submitted_job_in_memory(
+        &self,
+        record: SubmittedJobRecord,
+    ) -> Vec<(String, Option<SubmittedJobRecord>)> {
         let job_id = record.job_id.clone();
         let mut evicted: Vec<(String, Option<SubmittedJobRecord>)> = Vec::new();
 
@@ -566,26 +642,14 @@ impl SlurmClusterState {
                 }
             }
         }
+        evicted
+    }
 
-        if !evicted.is_empty() {
-            if let Ok(jobs_dir_canon) = std::fs::canonicalize(&self.jobs_dir) {
-                for (old_id, old_rec) in evicted {
-                    let meta_path = self.jobs_dir.join(format!("{old_id}.meta.json"));
-                    if let Ok(meta_canon) = std::fs::canonicalize(&meta_path) {
-                        if meta_canon.starts_with(&jobs_dir_canon) {
-                            let _ = std::fs::remove_file(&meta_canon);
-                        }
-                    }
-                    if let Some(rec) = old_rec {
-                        if let Ok(script_canon) = std::fs::canonicalize(&rec.script_path) {
-                            if script_canon.starts_with(&jobs_dir_canon) {
-                                let _ = std::fs::remove_file(&script_canon);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /// Insert a submitted job record with bounded FIFO eviction (`MAX_SUBMITTED_SLURM_JOBS`)
+    /// and best-effort pruning of evicted `.meta.json` and `.sbatch` files inside `jobs_dir`.
+    pub fn record_submitted_job(&self, record: SubmittedJobRecord) {
+        let evicted = self.record_submitted_job_in_memory(record);
+        prune_evicted_job_files(&self.jobs_dir, evicted);
     }
 }
 
@@ -755,16 +819,59 @@ fn validate_sbatch_dir_path(path: &Path) -> Result<String, String> {
     validate_sbatch_dir_path_for("output_dir", path)
 }
 
-fn build_allowed_slurm_roots(default_jobs_dir: &Path) -> Vec<PathBuf> {
-    let mut allowed = security::allowed_data_roots(Some(default_jobs_dir), true);
-    if let Ok(canon_default) = std::fs::canonicalize(default_jobs_dir) {
-        if !allowed.contains(&canon_default) {
-            allowed.push(canon_default);
+/// Resolve `dir` to a canonicalized path even if `dir` itself has not been created yet,
+/// by canonicalizing its nearest existing ancestor and appending the remaining path segments.
+/// Rejects `..` components and dangling symlinks.
+fn canonicalize_or_resolve_root(dir: &Path) -> Option<PathBuf> {
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if dir.symlink_metadata().is_ok() {
+        return std::fs::canonicalize(dir).ok();
+    }
+    let mut probe = dir;
+    let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    while probe.symlink_metadata().is_err() {
+        if let Some(name) = probe.file_name() {
+            tail_parts.push(name);
         }
-    } else {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => return None,
+        }
+    }
+    if !probe.exists() {
+        return None;
+    }
+    let mut resolved = std::fs::canonicalize(probe).ok()?;
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn build_allowed_slurm_roots_with_override(
+    raw_data_roots: Option<&std::ffi::OsStr>,
+    default_jobs_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut allowed =
+        security::allowed_data_roots_with_override(raw_data_roots, Some(default_jobs_dir), true);
+    if let Some(resolved_default) = canonicalize_or_resolve_root(default_jobs_dir) {
+        if !allowed.contains(&resolved_default) {
+            allowed.push(resolved_default);
+        }
+    } else if !allowed.contains(&default_jobs_dir.to_path_buf()) {
         allowed.push(default_jobs_dir.to_path_buf());
     }
     allowed
+}
+
+fn build_allowed_slurm_roots(default_jobs_dir: &Path) -> Vec<PathBuf> {
+    let raw_roots = std::env::var_os("CGS_DATA_ROOTS");
+    build_allowed_slurm_roots_with_override(raw_roots.as_deref(), default_jobs_dir)
 }
 
 fn verify_nearest_ancestor_within_roots(
@@ -772,9 +879,17 @@ fn verify_nearest_ancestor_within_roots(
     allowed: &[PathBuf],
     field: &str,
 ) -> Result<PathBuf, String> {
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Invalid {field}: path traversal ('..') is not permitted"
+        ));
+    }
     let mut probe = candidate;
     let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
-    while !probe.exists() {
+    while probe.symlink_metadata().is_err() {
         if let Some(name) = probe.file_name() {
             tail_parts.push(name);
         }
@@ -783,25 +898,32 @@ fn verify_nearest_ancestor_within_roots(
             _ => break,
         }
     }
+    if probe.symlink_metadata().is_ok() && !probe.exists() {
+        return Err(format!(
+            "Invalid {field}: dangling symlink is not permitted"
+        ));
+    }
     let canonical_base = std::fs::canonicalize(probe).map_err(|_| {
         format!("Invalid {field}: parent directory does not exist or is inaccessible")
     })?;
-    if !security::is_within_allowed_roots(&canonical_base, allowed) {
+    let mut resolved = canonical_base;
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !security::is_within_allowed_roots(&resolved, allowed) {
         return Err(format!(
             "Invalid {field}: path is outside allowed workspace roots"
         ));
     }
-    let mut resolved = security::strip_windows_verbatim_prefix(canonical_base);
-    for part in tail_parts.into_iter().rev() {
-        resolved.push(part);
-    }
-    Ok(resolved)
+    Ok(security::strip_windows_verbatim_prefix(resolved))
 }
 
-fn validate_confined_input_path(
+fn validate_confined_input_path_with_roots(
     field: &str,
     raw: &str,
     default_jobs_dir: &Path,
+    working_dir: &Path,
+    allowed: &[PathBuf],
 ) -> Result<String, String> {
     let safe_token = validate_safe_path_token(field, raw)?;
     if safe_token.starts_with('~') {
@@ -809,15 +931,14 @@ fn validate_confined_input_path(
             "Invalid {field}: tilde expansion is not permitted; use a workspace path"
         ));
     }
-    let allowed = build_allowed_slurm_roots(default_jobs_dir);
     let candidate = Path::new(&safe_token);
     if candidate.is_absolute() {
-        let resolved = verify_nearest_ancestor_within_roots(candidate, &allowed, field)?;
-        if candidate.exists() {
+        let resolved = verify_nearest_ancestor_within_roots(candidate, allowed, field)?;
+        if candidate.symlink_metadata().is_ok() {
             let canon = std::fs::canonicalize(candidate).map_err(|_| {
                 format!("Invalid {field}: path cannot be resolved")
             })?;
-            if !security::is_within_allowed_roots(&canon, &allowed) {
+            if !security::is_within_allowed_roots(&canon, allowed) {
                 return Err(format!(
                     "Invalid {field}: path resolves outside allowed workspace roots"
                 ));
@@ -830,30 +951,27 @@ fn validate_confined_input_path(
         return validate_sbatch_dir_path_for(field, &resolved);
     }
 
-    // For relative paths, resolve against default_jobs_dir or cwd and return the
-    // canonical path when the target exists so the rendered sbatch script always
-    // operates on the exact validated file (never shadowed by a different cwd entry
-    // or escaping symlink).
-    let under_jobs = default_jobs_dir.join(candidate);
-    if under_jobs.symlink_metadata().is_ok() {
-        let canon = std::fs::canonicalize(&under_jobs).map_err(|_| {
-            format!("Invalid {field}: path cannot be resolved")
-        })?;
-        if !security::is_within_allowed_roots(&canon, &allowed) {
-            return Err(format!(
-                "Invalid {field}: symlink resolves outside allowed workspace roots"
-            ));
-        }
-        let clean = security::strip_windows_verbatim_prefix(canon);
-        return validate_sbatch_dir_path_for(field, &clean);
+    // For relative paths, check working_dir first (matching `#SBATCH --chdir`), then
+    // default_jobs_dir, then cwd. Return the canonical path when the target exists so the
+    // rendered sbatch script always operates on the exact validated file and never follows
+    // an escaping or dangling symlink.
+    let mut search_bases: Vec<PathBuf> = vec![working_dir.to_path_buf()];
+    if working_dir != default_jobs_dir {
+        search_bases.push(default_jobs_dir.to_path_buf());
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let under_cwd = cwd.join(candidate);
-        if under_cwd.symlink_metadata().is_ok() {
-            let canon = std::fs::canonicalize(&under_cwd).map_err(|_| {
+        if !search_bases.iter().any(|b| b == &cwd) {
+            search_bases.push(cwd);
+        }
+    }
+
+    for base in &search_bases {
+        let joined = base.join(candidate);
+        if joined.symlink_metadata().is_ok() {
+            let canon = std::fs::canonicalize(&joined).map_err(|_| {
                 format!("Invalid {field}: path cannot be resolved")
             })?;
-            if !security::is_within_allowed_roots(&canon, &allowed) {
+            if !security::is_within_allowed_roots(&canon, allowed) {
                 return Err(format!(
                     "Invalid {field}: symlink resolves outside allowed workspace roots"
                 ));
@@ -865,8 +983,126 @@ fn validate_confined_input_path(
     Ok(safe_token)
 }
 
-fn resolve_safe_output_dir(raw: Option<&str>, default_jobs_dir: &Path) -> Result<PathBuf, String> {
+#[cfg(test)]
+fn validate_confined_input_path(
+    field: &str,
+    raw: &str,
+    default_jobs_dir: &Path,
+) -> Result<String, String> {
     let allowed = build_allowed_slurm_roots(default_jobs_dir);
+    validate_confined_input_path_with_roots(
+        field,
+        raw,
+        default_jobs_dir,
+        default_jobs_dir,
+        &allowed,
+    )
+}
+
+fn validate_confined_arg_value_with_roots(
+    field: &str,
+    val: &str,
+    default_jobs_dir: &Path,
+    working_dir: &Path,
+    allowed: &[PathBuf],
+) -> Result<String, String> {
+    if val.starts_with('~') {
+        return Err(format!(
+            "Invalid {field}: tilde expansion is not permitted; use a workspace path"
+        ));
+    }
+    if val.contains(':') {
+        let mut parts = Vec::new();
+        let mut any_path = false;
+        for seg in val.split(':') {
+            if seg.starts_with('~') {
+                return Err(format!(
+                    "Invalid {field}: tilde expansion is not permitted; use a workspace path"
+                ));
+            }
+            if seg.starts_with('/') {
+                any_path = true;
+                parts.push(validate_confined_input_path_with_roots(
+                    field,
+                    seg,
+                    default_jobs_dir,
+                    working_dir,
+                    allowed,
+                )?);
+            } else {
+                parts.push(seg.to_string());
+            }
+        }
+        if any_path {
+            return Ok(parts.join(":"));
+        }
+    }
+    if val.starts_with('/') {
+        return validate_confined_input_path_with_roots(
+            field,
+            val,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        );
+    }
+    if !val.is_empty()
+        && !val.starts_with('-')
+        && !val.contains(',')
+        && (val.contains('/')
+            || working_dir.join(val).symlink_metadata().is_ok()
+            || default_jobs_dir.join(val).symlink_metadata().is_ok())
+    {
+        return validate_confined_input_path_with_roots(
+            field,
+            val,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        );
+    }
+    Ok(val.to_string())
+}
+
+fn validate_confined_arg_token_with_roots(
+    field: &str,
+    tok: &str,
+    default_jobs_dir: &Path,
+    working_dir: &Path,
+    allowed: &[PathBuf],
+) -> Result<String, String> {
+    if tok.starts_with('~') {
+        return Err(format!(
+            "Invalid {field}: tilde expansion is not permitted; use a workspace path"
+        ));
+    }
+    if tok.starts_with('/') {
+        return validate_confined_input_path_with_roots(
+            field,
+            tok,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        );
+    }
+    if let Some((flag, val)) = tok.split_once('=') {
+        let checked_val = validate_confined_arg_value_with_roots(
+            field,
+            val,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        )?;
+        return Ok(format!("{flag}={checked_val}"));
+    }
+    validate_confined_arg_value_with_roots(field, tok, default_jobs_dir, working_dir, allowed)
+}
+
+fn resolve_safe_output_dir_with_roots(
+    raw: Option<&str>,
+    default_jobs_dir: &Path,
+    allowed: &[PathBuf],
+) -> Result<PathBuf, String> {
     let full_candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => default_jobs_dir.to_path_buf(),
         Some(raw_str) => {
@@ -889,12 +1125,23 @@ fn resolve_safe_output_dir(raw: Option<&str>, default_jobs_dir: &Path) -> Result
         }
     };
 
-    let resolved = verify_nearest_ancestor_within_roots(&full_candidate, &allowed, "output_dir")?;
+    let resolved = verify_nearest_ancestor_within_roots(&full_candidate, allowed, "output_dir")?;
     validate_sbatch_dir_path(&resolved)?;
     Ok(resolved)
 }
 
-fn validate_extra_args(raw: Option<&[String]>) -> Result<Vec<String>, String> {
+#[cfg(test)]
+fn resolve_safe_output_dir(raw: Option<&str>, default_jobs_dir: &Path) -> Result<PathBuf, String> {
+    let allowed = build_allowed_slurm_roots(default_jobs_dir);
+    resolve_safe_output_dir_with_roots(raw, default_jobs_dir, &allowed)
+}
+
+fn validate_extra_args_with_roots(
+    raw: Option<&[String]>,
+    default_jobs_dir: &Path,
+    working_dir: &Path,
+    allowed: &[PathBuf],
+) -> Result<Vec<String>, String> {
     let Some(args) = raw else {
         return Ok(Vec::new());
     };
@@ -936,14 +1183,23 @@ fn validate_extra_args(raw: Option<&[String]>) -> Result<Vec<String>, String> {
                 "Invalid extra_args entry: contains unsupported characters".to_string(),
             );
         }
-        out.push(trimmed.to_string());
+        let confined = validate_confined_arg_token_with_roots(
+            "extra_args entry",
+            trimmed,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        )?;
+        out.push(confined);
     }
     Ok(out)
 }
 
-fn validate_custom_python_tokens(
+fn validate_custom_python_tokens_with_roots(
     raw: &str,
     default_jobs_dir: &Path,
+    working_dir: &Path,
+    allowed: &[PathBuf],
 ) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PYTHON_CMD_LEN {
@@ -1005,20 +1261,24 @@ fn validate_custom_python_tokens(
                 "Invalid python_command: direct script target must end with '.py'".to_string(),
             );
         }
-        effective[0] =
-            validate_confined_input_path("python_command script", &effective[0], default_jobs_dir)?;
+        effective[0] = validate_confined_input_path_with_roots(
+            "python_command script",
+            &effective[0],
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        )?;
     }
 
     let arg_start = if effective[0] == "-m" { 2 } else { 1 };
     for tok in &mut effective[arg_start..] {
-        if tok.starts_with('~') {
-            return Err(
-                "Invalid python_command argument: tilde expansion is not permitted".to_string(),
-            );
-        }
-        if tok.starts_with('/') {
-            *tok = validate_confined_input_path("python_command argument", tok, default_jobs_dir)?;
-        }
+        *tok = validate_confined_arg_token_with_roots(
+            "python_command argument",
+            tok,
+            default_jobs_dir,
+            working_dir,
+            allowed,
+        )?;
     }
 
     Ok(effective)
@@ -1097,6 +1357,16 @@ fn validate_sbatch_spec(
     req: &SbatchPreviewRequest,
     default_jobs_dir: &Path,
 ) -> Result<ValidatedSbatchSpec, String> {
+    let raw_roots = std::env::var_os("CGS_DATA_ROOTS");
+    validate_sbatch_spec_with_data_roots(req, default_jobs_dir, raw_roots.as_deref())
+}
+
+fn validate_sbatch_spec_with_data_roots(
+    req: &SbatchPreviewRequest,
+    default_jobs_dir: &Path,
+    raw_data_roots: Option<&std::ffi::OsStr>,
+) -> Result<ValidatedSbatchSpec, String> {
+    let allowed = build_allowed_slurm_roots_with_override(raw_data_roots, default_jobs_dir);
     let toolkit = req.toolkit.trim().to_ascii_lowercase();
     if !SUPPORTED_TOOLKITS.contains(&toolkit.as_str()) {
         return Err(format!(
@@ -1167,18 +1437,21 @@ fn validate_sbatch_spec(
         None => "02:00:00".to_string(),
     };
 
-    let output_dir = resolve_safe_output_dir(req.output_dir.as_deref(), default_jobs_dir)?;
+    let output_dir =
+        resolve_safe_output_dir_with_roots(req.output_dir.as_deref(), default_jobs_dir, &allowed)?;
     let working_dir = match req.working_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(wd) => resolve_safe_output_dir(Some(wd), default_jobs_dir)
+        Some(wd) => resolve_safe_output_dir_with_roots(Some(wd), default_jobs_dir, &allowed)
             .map_err(|e| e.replace("output_dir", "working_dir"))?,
         None => output_dir.clone(),
     };
 
     let input_path = match req.input_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ip) => Some(validate_confined_input_path(
+        Some(ip) => Some(validate_confined_input_path_with_roots(
             "input_path",
             ip,
             default_jobs_dir,
+            &working_dir,
+            &allowed,
         )?),
         None => None,
     };
@@ -1189,11 +1462,16 @@ fn validate_sbatch_spec(
         None => None,
     };
 
-    let extra_args = validate_extra_args(req.extra_args.as_deref())?;
+    let extra_args = validate_extra_args_with_roots(
+        req.extra_args.as_deref(),
+        default_jobs_dir,
+        &working_dir,
+        &allowed,
+    )?;
 
     let custom_python_tokens = if toolkit == "custom_python" {
         let raw_cmd = req.python_command.as_deref().unwrap_or("");
-        validate_custom_python_tokens(raw_cmd, default_jobs_dir)?
+        validate_custom_python_tokens_with_roots(raw_cmd, default_jobs_dir, &working_dir, &allowed)?
     } else if req
         .python_command
         .as_deref()
@@ -1384,10 +1662,13 @@ fn render_sbatch_script(spec: &ValidatedSbatchSpec) -> Result<(String, String, V
 
 fn scan_jobs_dir_log_ids(jobs_dir: &Path, allowed: &[PathBuf]) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+    let Ok(jobs_dir_canon) = std::fs::canonicalize(jobs_dir) else {
         return ids;
     };
-    for entry in entries.flatten() {
+    let Ok(entries) = std::fs::read_dir(&jobs_dir_canon) else {
+        return ids;
+    };
+    for entry in entries.flatten().take(MAX_JOBS_DIR_SCAN_ENTRIES) {
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1397,17 +1678,15 @@ fn scan_jobs_dir_log_ids(jobs_dir: &Path, allowed: &[PathBuf]) -> HashSet<String
         };
         if let Some(stem) = fname.strip_suffix(".meta.json") {
             if validate_job_id(stem).is_ok() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Ok(rec) = serde_json::from_slice::<SubmittedJobRecord>(&bytes) {
-                        let has_log = [rec.log_path, rec.err_path].iter().any(|p| {
-                            p.exists()
-                                && std::fs::canonicalize(p)
-                                    .ok()
-                                    .is_some_and(|c| security::is_within_allowed_roots(&c, allowed))
-                        });
-                        if has_log {
-                            ids.insert(stem.to_string());
-                        }
+                if let Some(rec) = read_validated_meta_record(&jobs_dir_canon, &path, stem) {
+                    let has_log = [rec.log_path, rec.err_path].iter().any(|p| {
+                        p.exists()
+                            && std::fs::canonicalize(p)
+                                .ok()
+                                .is_some_and(|c| security::is_within_allowed_roots(&c, allowed))
+                    });
+                    if has_log {
+                        ids.insert(stem.to_string());
                     }
                 }
             }
@@ -1509,7 +1788,7 @@ pub fn parse_squeue_pipe_output(
     parse_squeue_pipe_output_with_index(raw, &index)
 }
 
-/// Parse `sacct -X -n -P -o JobIDRaw,JobName,Partition,State,ExitCode,Elapsed --starttime=now-24hours`.
+/// Parse `sacct -X -n -P -o JobID,JobName,Partition,State,ExitCode,Elapsed --starttime=now-24hours`.
 pub fn parse_sacct_recent_output(raw: &str, log_index: &JobLogIndex) -> Vec<SlurmRecentJobInfo> {
     let mut jobs = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1518,7 +1797,7 @@ pub fn parse_sacct_recent_output(raw: &str, log_index: &JobLogIndex) -> Vec<Slur
         if trimmed.is_empty() {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('|').collect();
+        let cols: Vec<&str> = trimmed.splitn(6, '|').collect();
         if cols.len() < 6 {
             continue;
         }
@@ -1527,9 +1806,23 @@ pub fn parse_sacct_recent_output(raw: &str, log_index: &JobLogIndex) -> Vec<Slur
             continue;
         }
         let raw_state = cols[3].trim();
-        let upper_state = raw_state.to_ascii_uppercase();
-        // Skip currently active jobs (already shown in squeue)
-        if upper_state.starts_with("RUNNING") || upper_state.starts_with("PENDING") {
+        let primary_upper = raw_state
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('+')
+            .to_ascii_uppercase();
+        // Skip currently active / in-flight jobs (already shown in squeue)
+        if matches!(
+            primary_upper.as_str(),
+            "RUNNING"
+                | "PENDING"
+                | "COMPLETING"
+                | "CONFIGURING"
+                | "SUSPENDED"
+                | "REQUEUED"
+                | "STAGE_OUT"
+        ) {
             continue;
         }
         let log_available = log_index.has_logs(&job_id);
@@ -1551,8 +1844,15 @@ pub fn parse_sacct_recent_output(raw: &str, log_index: &JobLogIndex) -> Vec<Slur
     jobs
 }
 
+fn is_sinfo_unavailable_suffix(state: &str) -> bool {
+    state.ends_with('*') || state.ends_with('~')
+}
+
 fn sinfo_state_rank(state: &str) -> u8 {
     let s = state.trim().to_ascii_lowercase();
+    if is_sinfo_unavailable_suffix(&s) {
+        return 0;
+    }
     if s.starts_with("idle") {
         5
     } else if s.starts_with("mix") {
@@ -1579,6 +1879,15 @@ fn parse_numeric_prefix(raw: &str) -> Option<u64> {
     } else {
         digits.parse::<u64>().ok()
     }
+}
+
+/// Parse a Slurm `sinfo` numeric field that may be a single value (`128`, `64+`)
+/// or a `min-max` range (`32-128`, `128000-515558+`), returning the upper bound.
+fn parse_sinfo_max_numeric(raw: &str) -> Option<u64> {
+    raw.trim()
+        .split('-')
+        .filter_map(parse_numeric_prefix)
+        .max()
 }
 
 /// Parse and aggregate `sinfo -h -o "%P|%a|%l|%D|%t|%c|%m|%G"` output lines by partition name.
@@ -1627,11 +1936,12 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
         let row_nodes = cols[3].trim().parse::<u32>().unwrap_or(0);
         let state = cols[4].trim();
         let state_lower = state.to_ascii_lowercase();
-        let row_idle = if state_lower.starts_with("idle") {
-            row_nodes
-        } else {
-            0
-        };
+        let row_idle =
+            if state_lower.starts_with("idle") && !is_sinfo_unavailable_suffix(&state_lower) {
+                row_nodes
+            } else {
+                0
+            };
         let cpus_raw = cols[5].trim();
         let mem_raw = cols[6].trim();
         let gres_raw = cols[7].trim();
@@ -1652,9 +1962,9 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
                     idle_nodes: 0,
                     best_state: state.to_string(),
                     best_state_rank: sinfo_state_rank(state),
-                    max_cpus_num: parse_numeric_prefix(cpus_raw),
+                    max_cpus_num: parse_sinfo_max_numeric(cpus_raw),
                     cpus_str: cpus_raw.to_string(),
-                    max_mem_num: parse_numeric_prefix(mem_raw),
+                    max_mem_num: parse_sinfo_max_numeric(mem_raw),
                     mem_str: mem_raw.to_string(),
                     gres_list: Vec::new(),
                 })
@@ -1674,13 +1984,13 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
             entry.best_state = state.to_string();
         }
 
-        if let Some(c_num) = parse_numeric_prefix(cpus_raw) {
+        if let Some(c_num) = parse_sinfo_max_numeric(cpus_raw) {
             if entry.max_cpus_num.is_none_or(|prev| c_num > prev) {
                 entry.max_cpus_num = Some(c_num);
                 entry.cpus_str = c_num.to_string();
             }
         }
-        if let Some(m_num) = parse_numeric_prefix(mem_raw) {
+        if let Some(m_num) = parse_sinfo_max_numeric(mem_raw) {
             if entry.max_mem_num.is_none_or(|prev| m_num > prev) {
                 entry.max_mem_num = Some(m_num);
                 entry.mem_str = m_num.to_string();
@@ -1769,12 +2079,7 @@ fn find_job_log_files_for_record(
     known_record: Option<&SubmittedJobRecord>,
     jobs_dir: &Path,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
-    let mut allowed = security::allowed_data_roots(Some(jobs_dir), true);
-    if let Ok(canon_jobs) = std::fs::canonicalize(jobs_dir) {
-        if !allowed.contains(&canon_jobs) {
-            allowed.push(canon_jobs);
-        }
-    }
+    let allowed = build_allowed_slurm_roots(jobs_dir);
 
     if let Some(rec) = known_record {
         let out = rec
@@ -1792,25 +2097,24 @@ fn find_job_log_files_for_record(
         return Ok((out, err));
     }
 
-    // Check persisted metadata file `<jobs_dir>/<job_id>.meta.json`
-    let meta_path = jobs_dir.join(format!("{job_id}.meta.json"));
-    if meta_path.is_file() {
-        if let Ok(bytes) = std::fs::read(&meta_path) {
-            if let Ok(rec) = serde_json::from_slice::<SubmittedJobRecord>(&bytes) {
-                let out = rec
-                    .log_path
-                    .exists()
-                    .then(|| std::fs::canonicalize(&rec.log_path).ok())
-                    .flatten()
-                    .filter(|p| security::is_within_allowed_roots(p, &allowed));
-                let err = rec
-                    .err_path
-                    .exists()
-                    .then(|| std::fs::canonicalize(&rec.err_path).ok())
-                    .flatten()
-                    .filter(|p| security::is_within_allowed_roots(p, &allowed));
-                return Ok((out, err));
-            }
+    // Check persisted metadata file `<jobs_dir>/<job_id>.meta.json` with canonical confinement,
+    // size cap, and job_id verification.
+    if let Ok(jobs_dir_canon) = std::fs::canonicalize(jobs_dir) {
+        let meta_path = jobs_dir_canon.join(format!("{job_id}.meta.json"));
+        if let Some(rec) = read_validated_meta_record(&jobs_dir_canon, &meta_path, job_id) {
+            let out = rec
+                .log_path
+                .exists()
+                .then(|| std::fs::canonicalize(&rec.log_path).ok())
+                .flatten()
+                .filter(|p| security::is_within_allowed_roots(p, &allowed));
+            let err = rec
+                .err_path
+                .exists()
+                .then(|| std::fs::canonicalize(&rec.err_path).ok())
+                .flatten()
+                .filter(|p| security::is_within_allowed_roots(p, &allowed));
+            return Ok((out, err));
         }
     }
 
@@ -1820,7 +2124,7 @@ fn find_job_log_files_for_record(
     let suffix_out = format!("-{job_id}.out");
     let suffix_err = format!("-{job_id}.err");
     if let Ok(entries) = std::fs::read_dir(jobs_dir) {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(MAX_JOBS_DIR_SCAN_ENTRIES) {
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -2397,34 +2701,42 @@ async fn dispatch_sbatch_spec_with_options(
         submitted_at_ms: now_ms,
     };
 
-    cluster.record_submitted_job(record.clone());
-    if let Ok(meta_json) = serde_json::to_vec_pretty(&record) {
+    let evicted = cluster.record_submitted_job_in_memory(record.clone());
+    let meta_json_opt = serde_json::to_vec_pretty(&record).ok();
+    if meta_json_opt.is_some() || !evicted.is_empty() {
         let meta_jobs_dir = cluster.jobs_dir.clone();
         let meta_job_id = job_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let meta_path = meta_jobs_dir.join(format!("{meta_job_id}.meta.json"));
-            let seq = SCRIPT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = meta_jobs_dir.join(format!(
-                "{meta_job_id}.meta.json.tmp.{}.{seq}",
-                std::process::id()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
-                Ok(mut f) => {
-                    if f.write_all(&meta_json).is_ok() && f.flush().is_ok() {
-                        if let Err(e) = std::fs::rename(&tmp_path, &meta_path) {
+            prune_evicted_job_files(&meta_jobs_dir, evicted);
+            if let Some(meta_json) = meta_json_opt {
+                let meta_path = meta_jobs_dir.join(format!("{meta_job_id}.meta.json"));
+                let seq = SCRIPT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = meta_jobs_dir.join(format!(
+                    "{meta_job_id}.meta.json.tmp.{}.{seq}",
+                    std::process::id()
+                ));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                {
+                    Ok(mut f) => {
+                        if f.write_all(&meta_json).is_ok() && f.flush().is_ok() {
+                            if let Err(e) = std::fs::rename(&tmp_path, &meta_path) {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                tracing::warn!(
+                                    "Failed to persist Slurm job metadata {meta_job_id}: {e}"
+                                );
+                            }
+                        } else {
                             let _ = std::fs::remove_file(&tmp_path);
-                            tracing::warn!("Failed to persist Slurm job metadata {meta_job_id}: {e}");
                         }
-                    } else {
-                        let _ = std::fs::remove_file(&tmp_path);
                     }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to create Slurm job metadata temp file {meta_job_id}: {e}");
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to create Slurm job metadata temp file {meta_job_id}: {e}"
+                        );
+                    }
                 }
             }
         })
@@ -2442,8 +2754,9 @@ async fn dispatch_sbatch_spec_with_options(
     })
 }
 
-/// Parse `sacct -j <id> -X -n -P -o JobIDRaw,State,ExitCode` output for a specific `job_id`.
+/// Parse `sacct -j <id> -X -n -P -o JobID,State,ExitCode` output for a specific `job_id`.
 ///
+/// Supports both regular job IDs (`12345`) and Slurm array task IDs (`12345_7`).
 /// Returns `(normalized_state, exit_code)` where `completed` is only returned when
 /// Slurm reports `COMPLETED` and `ExitCode` is `0:0` (or absent).
 pub fn parse_sacct_job_state(output: &str, job_id: &str) -> Option<(String, Option<String>)> {
@@ -3298,5 +3611,321 @@ mod tests {
             err.contains("bounded memory cap"),
             "expected bounded memory cap error, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_argv_command_enforces_timeout() {
+        let err = run_argv_command(
+            PathBuf::from("/bin/sh"),
+            &["-c", "sleep 5"],
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("command exceeding timeout must fail");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_sacct_job_state_handles_array_ids_exit_codes_and_states() {
+        // Array task ID matching and step rows ignored
+        let raw = "12345_7.batch|FAILED|1:0\n\
+                   12345_7|COMPLETED|0:0\n";
+        assert_eq!(
+            parse_sacct_job_state(raw, "12345_7"),
+            Some(("completed".to_string(), Some("0:0".to_string())))
+        );
+
+        // COMPLETED with non-zero exit code -> failed
+        assert_eq!(
+            parse_sacct_job_state("12345|COMPLETED|1:0\n", "12345"),
+            Some(("failed".to_string(), Some("1:0".to_string())))
+        );
+
+        // CANCELLED by <uid>
+        assert_eq!(
+            parse_sacct_job_state("12345|CANCELLED by 1000|0:15\n", "12345"),
+            Some(("cancelled".to_string(), Some("0:15".to_string())))
+        );
+
+        // PREEMPTED, NODE_FAIL, OUT_OF_MEMORY, and '+' suffix normalization
+        assert_eq!(
+            parse_sacct_job_state("12345|PREEMPTED|0:0\n", "12345"),
+            Some(("preempted".to_string(), Some("0:0".to_string())))
+        );
+        assert_eq!(
+            parse_sacct_job_state("12345|NODE_FAIL|0:0\n", "12345"),
+            Some(("node_fail".to_string(), Some("0:0".to_string())))
+        );
+        assert_eq!(
+            parse_sacct_job_state("12345|OUT_OF_MEMORY|0:125\n", "12345"),
+            Some(("out_of_memory".to_string(), Some("0:125".to_string())))
+        );
+        assert_eq!(
+            parse_sacct_job_state("12345|TIMEOUT+|0:0\n", "12345"),
+            Some(("timeout".to_string(), Some("0:0".to_string())))
+        );
+        assert_eq!(
+            parse_sacct_job_state("12345|COMPLETED+|0:0\n", "12345"),
+            Some(("completed".to_string(), Some("0:0".to_string())))
+        );
+
+        // Non-matching job ID returns None
+        assert_eq!(parse_sacct_job_state("99999|COMPLETED|0:0\n", "12345"), None);
+    }
+
+    #[test]
+    fn parse_sacct_recent_skips_in_flight_states_and_matches_array_logs() {
+        let dir = crate::test_temp::unique_test_dir("cgs-slurm-array-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("halosight-yt-12345_7.out"), "ok\n").unwrap();
+        let idx = JobLogIndex::build(&HashMap::new(), &dir);
+
+        let raw = "12345_7|arr_done|htc|COMPLETED|0:0|00:05:00\n\
+                   12346|in_comp|htc|COMPLETING|0:0|00:02:00\n\
+                   12347|in_cfg|htc|CONFIGURING|0:0|00:00:05\n\
+                   12348|in_susp|htc|SUSPENDED|0:0|00:01:00\n\
+                   12349|in_req|htc|REQUEUED|0:0|00:00:00\n\
+                   12350|in_stg|htc|STAGE_OUT|0:0|00:03:00\n\
+                   12351|in_run|htc|RUNNING+|0:0|00:01:00\n\
+                   12352|done_fail|public|FAILED|1:0|00:04:00\n";
+        let recent = parse_sacct_recent_output(raw, &idx);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].job_id, "12352");
+        assert!(!recent[0].log_available);
+        assert_eq!(recent[1].job_id, "12345_7");
+        assert!(recent[1].log_available);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_sinfo_excludes_unresponsive_idle_and_parses_cpu_mem_ranges() {
+        let raw = "htc|up|4:00:00|10|idle*|32-128|128000-515558|(null)\n\
+                   htc|up|4:00:00|5|idle~|64|256000|(null)\n\
+                   htc|up|4:00:00|8|mix|64|256000|(null)\n\
+                   htc|up|4:00:00|3|idle|32|128000|(null)\n\
+                   downonly|up|4:00:00|4|idle*|32-64|64000-128000|(null)\n\
+                   downonly|up|4:00:00|2|mix|32|64000|(null)\n";
+        let parts = parse_sinfo_pipe_output(raw);
+        let htc = parts.iter().find(|p| p.name == "htc").unwrap();
+        assert_eq!(htc.nodes, 26);
+        assert_eq!(htc.idle_nodes, 3, "idle* and idle~ must not be counted as idle_nodes");
+        assert_eq!(htc.state, "idle");
+        assert_eq!(htc.cpus_per_node, "32-128");
+        assert_eq!(htc.memory_mb, "128000-515558");
+
+        let downonly = parts.iter().find(|p| p.name == "downonly").unwrap();
+        assert_eq!(downonly.idle_nodes, 0);
+        assert_eq!(
+            downonly.state, "mix",
+            "mix must rank above unresponsive idle*"
+        );
+    }
+
+    #[test]
+    fn confinement_blocks_flag_values_extra_args_working_dir_and_dangling_symlinks() {
+        let base_dir = crate::test_temp::unique_test_dir("cgs-slurm-r30-confine");
+        let jobs_dir = base_dir.join("slurm_jobs");
+        let work_dir = jobs_dir.join("work_sub");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let base = SbatchPreviewRequest {
+            toolkit: "yt".to_string(),
+            job_name: Some("confine_r30".to_string()),
+            partition: Some("public".to_string()),
+            walltime: Some("01:00:00".to_string()),
+            ..Default::default()
+        };
+
+        if Path::new("/etc/passwd").exists() {
+            // 1. custom_python flag=path bypass
+            let mut py_eq = base.clone();
+            py_eq.toolkit = "custom_python".to_string();
+            py_eq.python_command = Some("scripts/run.py --config=/etc/passwd".to_string());
+            assert!(
+                validate_sbatch_spec(&py_eq, &jobs_dir).is_err(),
+                "custom_python --config=/etc/passwd must be rejected"
+            );
+
+            // 2. extra_args bare absolute path and flag=path and colon-separated path
+            for bad_arg in [
+                "/etc/passwd",
+                "--config=/etc/passwd",
+                "--bind=/tmp:/etc/passwd",
+                "foo:/etc/passwd",
+            ] {
+                let mut req = base.clone();
+                req.extra_args = Some(vec![bad_arg.to_string()]);
+                assert!(
+                    validate_sbatch_spec(&req, &jobs_dir).is_err(),
+                    "extra_args {bad_arg:?} must be rejected"
+                );
+            }
+        }
+
+        // Tilde in flag=value
+        let mut py_tilde = base.clone();
+        py_tilde.toolkit = "custom_python".to_string();
+        py_tilde.python_command = Some("scripts/run.py --input=~/secret.h5".to_string());
+        assert!(
+            validate_sbatch_spec(&py_tilde, &jobs_dir).is_err(),
+            "custom_python --input=~/secret.h5 must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            // 3. Relative symlink inside working_dir (distinct from default_jobs_dir) escaping roots
+            if Path::new("/etc/passwd").exists() {
+                let wd_link = work_dir.join("escape_in_wd.h5");
+                std::os::unix::fs::symlink("/etc/passwd", &wd_link).unwrap();
+                let mut req = base.clone();
+                req.working_dir = Some("work_sub".to_string());
+                req.input_path = Some("escape_in_wd.h5".to_string());
+                assert!(
+                    validate_sbatch_spec(&req, &jobs_dir).is_err(),
+                    "relative symlink inside working_dir pointing outside roots must be rejected"
+                );
+            }
+
+            // 4. Dangling external symlink in output_dir and input_path
+            let dangling = jobs_dir.join("dangling_out");
+            std::os::unix::fs::symlink("/etc/nonexistent_halosight_r30_target", &dangling).unwrap();
+
+            let mut req_out = base.clone();
+            req_out.output_dir = Some("dangling_out".to_string());
+            assert!(
+                validate_sbatch_spec(&req_out, &jobs_dir).is_err(),
+                "dangling symlink output_dir must be rejected"
+            );
+
+            let mut req_in = base.clone();
+            req_in.input_path = Some(dangling.to_string_lossy().to_string());
+            assert!(
+                validate_sbatch_spec(&req_in, &jobs_dir).is_err(),
+                "dangling symlink input_path must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn uncreated_default_jobs_dir_succeeds_under_strict_cgs_data_roots() {
+        let base_dir = crate::test_temp::unique_test_dir("cgs-slurm-uncreated-jobs");
+        let allowed_other = base_dir.join("allowed_data");
+        std::fs::create_dir_all(&allowed_other).unwrap();
+        // Deliberately do NOT create `slurm_jobs` yet (fresh server startup state)
+        let uncreated_jobs_dir = base_dir.join("cache").join("slurm_jobs");
+        std::fs::create_dir_all(uncreated_jobs_dir.parent().unwrap()).unwrap();
+
+        let req = SbatchPreviewRequest {
+            toolkit: "yt".to_string(),
+            job_name: Some("fresh_start".to_string()),
+            partition: Some("public".to_string()),
+            walltime: Some("01:00:00".to_string()),
+            ..Default::default()
+        };
+
+        // With CGS_DATA_ROOTS set to an unrelated directory, default output_dir (None) must succeed
+        let spec = validate_sbatch_spec_with_data_roots(
+            &req,
+            &uncreated_jobs_dir,
+            Some(allowed_other.as_os_str()),
+        )
+        .expect("fresh uncreated jobs_dir must be allowed when CGS_DATA_ROOTS is set");
+        assert_eq!(
+            spec.output_dir.file_name().and_then(|s| s.to_str()),
+            Some("slurm_jobs")
+        );
+
+        // Sibling directory inside cache (outside slurm_jobs and allowed_other) must still be rejected
+        let mut sibling_req = req.clone();
+        sibling_req.output_dir = Some(
+            base_dir
+                .join("cache")
+                .join("other_secret")
+                .to_string_lossy()
+                .to_string(),
+        );
+        assert!(
+            validate_sbatch_spec_with_data_roots(
+                &sibling_req,
+                &uncreated_jobs_dir,
+                Some(allowed_other.as_os_str()),
+            )
+            .is_err(),
+            "sibling path outside uncreated jobs_dir must be rejected under strict CGS_DATA_ROOTS"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn meta_json_helpers_reject_oversized_mismatched_and_symlink_escaped_records() {
+        let base_dir = crate::test_temp::unique_test_dir("cgs-slurm-meta-bounds");
+        let jobs_dir = base_dir.join("jobs");
+        let outside_dir = base_dir.join("outside");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let real_log = jobs_dir.join("halosight-test-1001.out");
+        std::fs::write(&real_log, "hello\n").unwrap();
+
+        // 1. Oversized .meta.json (> MAX_META_FILE_BYTES)
+        let big_meta = jobs_dir.join("2001.meta.json");
+        let big_payload = " ".repeat((MAX_META_FILE_BYTES as usize) + 128);
+        std::fs::write(&big_meta, big_payload).unwrap();
+
+        // 2. Mismatched job_id inside .meta.json
+        let mismatch_rec = SubmittedJobRecord {
+            job_id: "9999".to_string(),
+            job_name: "spoof".to_string(),
+            toolkit: "yt".to_string(),
+            script_path: jobs_dir.join("spoof.sbatch"),
+            log_path: real_log.clone(),
+            err_path: jobs_dir.join("spoof.err"),
+            submitted_at_ms: 1_700_000_000_000,
+        };
+        std::fs::write(
+            jobs_dir.join("2002.meta.json"),
+            serde_json::to_vec(&mismatch_rec).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Symlink-escaped .meta.json pointing outside jobs_dir
+        #[cfg(unix)]
+        {
+            let ext_meta = outside_dir.join("ext.meta.json");
+            let ext_rec = SubmittedJobRecord {
+                job_id: "2003".to_string(),
+                job_name: "ext".to_string(),
+                toolkit: "yt".to_string(),
+                script_path: jobs_dir.join("ext.sbatch"),
+                log_path: real_log.clone(),
+                err_path: jobs_dir.join("ext.err"),
+                submitted_at_ms: 1_700_000_000_000,
+            };
+            std::fs::write(&ext_meta, serde_json::to_vec(&ext_rec).unwrap()).unwrap();
+            std::os::unix::fs::symlink(&ext_meta, jobs_dir.join("2003.meta.json")).unwrap();
+        }
+
+        let allowed = build_allowed_slurm_roots(&jobs_dir);
+        let scanned = scan_jobs_dir_log_ids(&jobs_dir, &allowed);
+        assert!(scanned.contains("1001"), "legitimate .out file must be indexed");
+        assert!(!scanned.contains("2001"), "oversized .meta.json must be ignored");
+        assert!(!scanned.contains("2002"), "mismatched job_id .meta.json must be ignored");
+        #[cfg(unix)]
+        assert!(!scanned.contains("2003"), "symlink-escaped .meta.json must be ignored");
+
+        for bad_id in ["2001", "2002", "2003"] {
+            let (out, err) = find_job_log_files_for_record(bad_id, None, &jobs_dir).unwrap();
+            assert!(out.is_none() && err.is_none(), "bad meta {bad_id} must be ignored");
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
