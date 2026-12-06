@@ -2245,30 +2245,87 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     });
 
     let primary_tr = &best.transitions[0];
-    let dv_primary = if primary_tr.vel_kms.len() >= 2 {
-        (primary_tr.vel_kms[primary_tr.vel_kms.len() - 1] - primary_tr.vel_kms[0]).abs()
-            / ((primary_tr.vel_kms.len() - 1) as f64)
+    let n_pv = primary_tr.vel_kms.len();
+    let dv_local: Vec<f64> = if n_pv >= 2 {
+        let steps: Vec<f64> = primary_tr
+            .vel_kms
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .collect();
+        let dv_med = if steps.is_empty() {
+            2.0
+        } else {
+            median_f64(&steps).max(0.05)
+        };
+        let max_half = 2.0 * dv_med;
+        (0..n_pv)
+            .map(|i| {
+                let left = if i > 0 {
+                    (primary_tr.vel_kms[i] - primary_tr.vel_kms[i - 1]).abs()
+                } else {
+                    (primary_tr.vel_kms[1] - primary_tr.vel_kms[0]).abs()
+                };
+                let right = if i + 1 < n_pv {
+                    (primary_tr.vel_kms[i + 1] - primary_tr.vel_kms[i]).abs()
+                } else {
+                    (primary_tr.vel_kms[n_pv - 1] - primary_tr.vel_kms[n_pv - 2]).abs()
+                };
+                let l_clamped = if left.is_finite() && left > 0.0 {
+                    left.min(max_half)
+                } else {
+                    dv_med
+                };
+                let r_clamped = if right.is_finite() && right > 0.0 {
+                    right.min(max_half)
+                } else {
+                    dv_med
+                };
+                0.5 * (l_clamped + r_clamped)
+            })
+            .collect()
     } else {
-        2.0
+        vec![2.0; n_pv]
     };
+    let ew_scale_ma = (primary_tr.lambda_rest_a / C_KMS) * 1000.0;
+    let chi2_err_scale = best.chi2_red.max(1.0).sqrt();
 
     let mut deblended_comps: Vec<DeblendedComponent> = Vec::with_capacity(comp_order.len());
     for (out_idx, &src_idx) in comp_order.iter().enumerate() {
         let c = &best.components[src_idx];
         let z_comp = req.redshift + (1.0 + req.redshift) * c.v_center_kms / C_KMS;
-        let ew_rest_ma = if let Some(c_flux) = primary_tr.component_fluxes.get(src_idx) {
-            let w_a: f64 = c_flux
-                .iter()
-                .map(|&f| (1.0 - f).max(0.0) * dv_primary)
-                .sum::<f64>()
-                * (primary_tr.lambda_rest_a / C_KMS);
-            w_a * 1000.0
+        let (ew_rest_ma, ew_rest_err_ma) = if let Some(c_flux) =
+            primary_tr.component_fluxes.get(src_idx)
+        {
+            let mut w_ma = 0.0_f64;
+            let mut ew_var_ma2 = 0.0_f64;
+            let mut n_win = 0usize;
+            let win_half_v = (2.5 * c.b_kms).max(10.0);
+            for (i, &f) in c_flux.iter().enumerate().take(n_pv) {
+                let depth = (1.0 - f).max(0.0);
+                let dv_i = dv_local[i];
+                w_ma += depth * dv_i * ew_scale_ma;
+                if depth > 0.01 || (primary_tr.vel_kms[i] - c.v_center_kms).abs() <= win_half_v {
+                    let e_i = primary_tr
+                        .flux_err
+                        .get(i)
+                        .copied()
+                        .filter(|e| e.is_finite() && *e > 0.0)
+                        .unwrap_or(0.03);
+                    let sig_pix_ma = e_i * dv_i * ew_scale_ma;
+                    ew_var_ma2 += sig_pix_ma * sig_pix_ma;
+                    n_win += 1;
+                }
+            }
+            let err_ma = if n_win > 0 {
+                (ew_var_ma2.sqrt() * chi2_err_scale).max(0.1)
+            } else {
+                0.5
+            };
+            (w_ma, err_ma)
         } else {
-            0.0
+            (0.0, 0.5)
         };
-        // Propagate column uncertainty linearly to rest EW uncertainty (exact in optically thin limit)
-        let frac_err = (c.log_n_err_dex * std::f64::consts::LN_10).clamp(0.01, 0.85);
-        let ew_rest_err_ma = (ew_rest_ma * frac_err).max(0.5);
 
         // Flag component as saturated lower limit when all fitted transitions are optically
         // thick (line-centre tau0 >= 5 or core flux < 0.05) and not in the damped wing regime.
