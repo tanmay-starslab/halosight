@@ -2209,6 +2209,7 @@ pub fn detect_xray_cavities_from_snapshot(
             size,
             half_extent_kpc: half_ext,
             camera: cam,
+            ionization_model: crate::ionization::IonizationModel::Cloudy17Fg11,
         },
     );
     let sb_map = bundle
