@@ -297,7 +297,7 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
 
     def test_published_counts_match_code(self) -> None:
         """Every MCP tool, SDK method and icon style count in the citation-facing docs matches the code."""
-        mcp_src = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
+        mcp_src = (ROOT / "python" / "cgs_client" / "cgs_client" / "mcp.py").read_text(encoding="utf-8")
         mcp_count = len(set(re.findall(r'^\s{8}"name": "(halosight_[^"]+)"', mcp_src, re.MULTILINE)))
 
         client_src = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
