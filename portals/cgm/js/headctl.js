@@ -23,6 +23,7 @@ import {tier} from "./tier.js";
 export const isTilt = () => matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches;
 const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 const VENDOR = new URL("../vendor/mediapipe/", import.meta.url).href;
+const portalToken = () => (typeof window !== "undefined" && typeof window.__CGS_PORTAL_TOKEN__ === "string" ? window.__CGS_PORTAL_TOKEN__.trim() : "");
 const NO_FACE_MS = 60000, CAL_MS = 600, FACE_W = 256, HAND_W = 192;
 export const PRIVACY = "Your camera video stays on your device.";
 const GUIDE_MS = 6000;
@@ -154,9 +155,9 @@ const quick = viewer => (navigator.mediaDevices?.enumerateDevices ? navigator.me
 async function go(viewer, btn) {
   const touch = isTilt();
   if (touch && preferTilt) { start(viewer, btn, true); return; }
-  btn.setAttribute("aria-pressed", "true");
   const gen = ++pendingGen;
   pending = true; pendingBtn = btn;
+  btn.setAttribute("aria-pressed", "true");
   emitState({ active: false, starting: true, status: "Starting camera..." });
   const q = await quick(viewer).finally(() => { if (pendingGen === gen) { pending = false; pendingBtn = null; } });
   if (S || pendingGen !== gen) return;
@@ -191,9 +192,25 @@ async function start(viewer, btn, tilt, slow = false, handsOn = !tilt) {
 /* ---- sources ---- */
 /* the tracker on the page itself, for browsers whose workers cannot run it (no OffscreenCanvas: older iOS), at a lower rate */
 async function mainTracker() {
-  const add = src => new Promise((res, rej) => { const e = document.createElement("script"); e.src = src; e.onload = res; e.onerror = () => rej({hc: MSG.load}); document.head.appendChild(e); });
-  if (!window.Vision) await add(VENDOR + "vision_bundle.js");
-  if (!window.HeadTrack) await add(new URL("./headworker.js", import.meta.url).href);
+  const token = portalToken();
+  const add = async (src, auth) => {
+    let scriptSrc = src, revoke = null;
+    if (auth && token && typeof fetch === "function" && typeof Blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const resp = await fetch(src, {headers: {Authorization: "Bearer " + token}});
+      if (!resp.ok) throw {hc: MSG.load};
+      const code = await resp.text();
+      scriptSrc = revoke = URL.createObjectURL(new Blob([code], {type: "text/javascript"}));
+    }
+    return new Promise((res, rej) => {
+      const e = document.createElement("script");
+      e.src = scriptSrc;
+      e.onload = () => { if (revoke) URL.revokeObjectURL(revoke); res(); };
+      e.onerror = () => { if (revoke) URL.revokeObjectURL(revoke); rej({hc: MSG.load}); };
+      document.head.appendChild(e);
+    });
+  };
+  if (!window.Vision) await add(VENDOR + "vision_bundle.js", true);
+  if (!window.HeadTrack) await add(new URL("./headworker.js", import.meta.url).href, false);
   const w = {onmessage: null, onerror: null, dead: false, main: true,
     postMessage(d) { window.HeadTrack(d).then(r => { if (r && !w.dead) w.onmessage?.({data: r}); }); }, terminate() { w.dead = true; }};
   return w;
@@ -213,7 +230,7 @@ async function startCam(s) {
     const to = setTimeout(() => rej({hc: MSG.load}), 120000);
     w.onmessage = ({data: d}) => { if (d.type === "ready") { clearTimeout(to); s.delegate = d.delegate; s.handsReady = !!s.T.hands; res(); } else if (d.type === "error") { clearTimeout(to); console.warn("head control:", d.message); rej({hc: MSG.load}); } };
     w.onerror = e => { clearTimeout(to); console.warn("head control worker:", e.message); rej({hc: MSG.load}); };
-    w.postMessage({type: "init", base: VENDOR, face: s.T.face, hands: s.T.hands});
+    w.postMessage({type: "init", base: VENDOR, face: s.T.face, hands: s.T.hands, token: portalToken()});
   });
   w.onmessage = ({data: d}) => { s.busy = false; if (S !== s) return;
     if (d.type === "hands-ready") { s.handsLoading = false; s.handsReady = true; return; }
@@ -241,7 +258,7 @@ function setHands(s, on) {
   on = !!on && !s.tilt; if (s.T.hands === on) return;
   s.T.hands = on; s.track = s.tilt ? "tilt" : on ? "both" : "head"; s.gov?.setBoth(on);
   const cb = s.opts?.querySelector('[data-c="hands"]'); if (cb && cb.checked !== on) cb.checked = on;
-  if (on && s.worker && !s.handsReady && !s.handsLoading) { s.handsLoading = true; s.worker.postMessage({type: "hands", base: VENDOR}); }
+  if (on && s.worker && !s.handsReady && !s.handsLoading) { s.handsLoading = true; s.worker.postMessage({type: "hands", base: VENDOR, token: portalToken()}); }
   if (!on) { s.hc.reset(); s.arb.reset(); if (s.ctrl === "hand") { s.ctrl = "head"; if (s.mode === "orbit" && s.base && s.ref) rebase(s); } s.hand = "none"; s.sign = null; pill(s); }
 }
 
@@ -338,7 +355,14 @@ function act(s, a) {
   if (a === "recentre") { V.setPreset?.("reset"); recentre(s); toast(s, "Recentered"); }
   else if (a === "mode") { const m = V.mode === "volume" ? "integral" : "volume"; toast(s, V.setMode?.(m) ? (m === "volume" ? "Volume" : "Integral") : "No volume view"); }
   else if (a === "orbit") { orb?.click(); toast(s, `Orbit ${orb?.getAttribute("aria-pressed") === "true" ? "on" : "off"}`); }
-  else { document.getElementById(a)?.click(); toast(s, a === "next" ? "Next sightline" : "Previous sightline"); }
+  else {
+    const el = document.getElementById(a);
+    if (el) { el.click(); toast(s, a === "next" ? "Next sightline" : "Previous sightline"); }
+    else {
+      const ev = new CustomEvent("cgs:headctl-action", {detail: {action: a}, cancelable: true});
+      if (!document.dispatchEvent(ev) || ev.defaultPrevented) toast(s, a === "next" ? "Next sightline" : "Previous sightline");
+    }
+  }
 }
 function recentre(s) { restoreProj(s); s.ref = null; s.cal = []; s.calT = 0; s.base = null; s.set = null; s.pose = null; s.smooth = null; s.handRem = null; }
 const pillText = s => (s.tilt ? "Tilt" : s.ctrl !== "hand" ? "Head" : s.hand === "hold" && HOLD[s.sign] ? `${HOLD[s.sign]} hold` : PILL[s.hand] || "Hand");
@@ -371,10 +395,21 @@ function drawPose(s, v) {
   } else {
     if (s.last && Math.abs(v.ex - s.last.ex) < 0.0015 && Math.abs(v.ey - s.last.ey) < 0.0015 && Math.abs(v.ez - s.last.ez) < 0.0015) return;
     s.last = v;
-    const d = B.pos.distanceTo(B.target), h = d * Math.tan(c.fov * D2R / 2);
-    const r = offAxis({...v, h, d, aspect: c.aspect, near: c.near, far: c.far});
-    c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(new T.Vector3(...r.eye).applyQuaternion(B.q));
-    setProj(s, r.m);
+    const isPersp = Number.isFinite(c.fov) && Number.isFinite(c.aspect) && c.aspect > 0;
+    if (!isPersp) {
+      restoreProj(s, false);
+      const d = Math.max(1e-3, B.pos.distanceTo(B.target));
+      const zoom = Number.isFinite(c.zoom) && c.zoom > 0 ? c.zoom : 1;
+      const h = Number.isFinite(c.top) && Number.isFinite(c.bottom) && Math.abs(c.top - c.bottom) > 0
+        ? Math.abs(c.top - c.bottom) / (2 * zoom) : d * 0.5;
+      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(new T.Vector3(v.ex * h, v.ey * h, 0).applyQuaternion(B.q));
+      c.updateProjectionMatrix();
+    } else {
+      const d = Math.max(1e-4, B.pos.distanceTo(B.target)), h = d * Math.tan(c.fov * D2R / 2);
+      const r = offAxis({...v, h, d, aspect: c.aspect, near: c.near, far: c.far});
+      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(new T.Vector3(...r.eye).applyQuaternion(B.q));
+      setProj(s, r.m);
+    }
   }
   c.updateMatrixWorld(); s.set = camState(c);
   controls.dispatchEvent({type: "change"});   // the viewer's on-demand render: fast frames while it moves, then refine
@@ -382,6 +417,7 @@ function drawPose(s, v) {
 function apply(s) {
   const V = s.viewer, c = V.camera;
   if (!c.parent && !V.canvas.isConnected) { stop(); return; }
+  if (s.projCam && s.projCam !== c) { rebase(s); return; }
   if (s.set && camState(c).some((v, i) => Math.abs(v - s.set[i]) > 1e-6)) { rebase(s); return; }   // something else moved the camera
   if (!s.base) rebase(s);
   const now = performance.now(), rawDt = s.smoothT ? (now - s.smoothT) / 1000 : 0; s.smoothT = now;
@@ -400,13 +436,14 @@ function apply(s) {
 /* window mode: the off-axis matrix replaces the symmetric one, and survives the viewer's resize (updateProjectionMatrix) */
 function setProj(s, m) {
   const c = s.viewer.camera;
-  if (!s.origUPM) { s.origUPM = c.updateProjectionMatrix; c.updateProjectionMatrix = function () { s.origUPM.call(this); if (s.proj) { this.projectionMatrix.fromArray(s.proj); this.projectionMatrixInverse.copy(this.projectionMatrix).invert(); } }; }
+  if (s.projCam && s.projCam !== c) restoreProj(s, false);
+  if (!s.origUPM) { s.projCam = c; s.origUPM = c.updateProjectionMatrix; c.updateProjectionMatrix = function () { s.origUPM.call(this); if (s.proj) { this.projectionMatrix.fromArray(s.proj); this.projectionMatrixInverse.copy(this.projectionMatrix).invert(); } }; }
   s.proj = m; c.updateProjectionMatrix();
 }
 function restoreProj(s, back = true) {   // back: return the camera to the window's centre (not after a drag)
-  const c = s.viewer.camera; if (!s.origUPM) return;
-  if (back && s.base && s.mode === "window") { c.position.copy(s.base.pos); c.quaternion.copy(s.base.q); c.up.copy(s.base.up); }
-  s.proj = null; c.updateProjectionMatrix = s.origUPM; s.origUPM = null; c.updateProjectionMatrix();
+  const c = s.projCam || s.viewer.camera; if (!s.origUPM || !c) return;
+  if (back && s.base && s.mode === "window" && c === s.viewer.camera) { c.position.copy(s.base.pos); c.quaternion.copy(s.base.q); c.up.copy(s.base.up); }
+  s.proj = null; c.updateProjectionMatrix = s.origUPM; s.origUPM = null; s.projCam = null; c.updateProjectionMatrix();
 }
 
 /* ---- the stage pill, the options and the guide card (built on the click, before the camera answers) ---- */
@@ -529,7 +566,7 @@ export function recenter() {
 export const state = () => (S ? {on: !S.starting, starting: !!S.starting, tilt: S.tilt, track: S.track, mode: S.mode, calibrated: !!S.ref || !S.T.face,
   tracks: S.stream ? S.stream.getTracks().filter(t => t.readyState === "live").length : 0, delegate: S.delegate || null, main: !!S.main,
   lastSeenAgoMs: Math.round(performance.now() - S.lastSeen), pose: S.pose ? pick(S.pose) : null, proj: !!S.proj,
-  ctrl: S.ctrl, hand: S.hand, pill: S.pillT?.textContent || null, guide: S.guide ? !S.guide.hidden : null, toast: S.lastToast || null, fps: S.fps, bench: S.bench} : {on: false});
+  ctrl: S.ctrl, hand: S.hand, pill: S.pillT?.textContent || null, guide: S.guide ? !S.guide.hidden : null, toast: S.lastToast || null, fps: S.fps, bench: S.bench} : {on: false, starting: pending});
 
 if (typeof window !== "undefined") {
   window.__cgsHeadCtl = { toggle, stop, configure, recenter, state };
@@ -539,3 +576,4 @@ if (typeof window !== "undefined") {
 export function _hand(h, t = performance.now()) { if (S && !S.starting && !S.tilt) { S.fed = true; onHand(S, h, t); } }
 /** Test hook: feed one tracker frame time (ms) to the governor, as the worker's timing does. */
 export function _rate(ms) { if (S && !S.starting && !S.tilt) rate(S, ms); }
+export const _test = {drawPose, setProj, restoreProj, act};
