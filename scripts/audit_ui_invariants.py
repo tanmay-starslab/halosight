@@ -326,13 +326,30 @@ def check_no_count_badges(root: Path) -> Tuple[int, List[str]]:
 
 
 CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
-# Embedded CSS in .ts templates: anchor on a button-like class so JS braces never match.
-TS_BTN_RULE_RE = re.compile(r"(\.[\w-]*(?:btn|button)[\w-]*(?:[:\[][^{};]*)?)\s*\{([^{}]*)\}")
-# <button style="height:22px"> or class="...btn..." style="height:22px"
-INLINE_BTN_HEIGHT_RE = re.compile(
-    r"""(?:<button\b|class=["'][^"']*(?:btn|button)[^"']*["'])[^>]*style=["'][^"']*(?<![\w-])height\s*:\s*([\d.]+)px"""
+# Embedded CSS in .ts templates: anchor on a control-like class/element so JS braces never match.
+TS_CONTROL_RULE_RE = re.compile(
+    r"((?:\.[\w-]*(?:btn|button|toggle|trigger|close|select|input)[\w-]*|button|select|input)"
+    r"(?:\s+button|\s+select|\s+input)?(?:[:\[][^{};]*)?)\s*\{([^{}]*)\}"
 )
-BTN_SELECTOR_RE = re.compile(r"(?:btn|button|-toggle)\b(?![\w-])|\[role=.?button|toggle\]")
+# Style blocks assigned in .ts files (`style.textContent = \`...\`` or `<style>...</style>`).
+TS_STYLE_BLOCK_RE = re.compile(
+    r"(?:style\.textContent\s*=\s*`|<style\b[^>]*>)([\s\S]*?)(?:`;|</style>)",
+    re.MULTILINE,
+)
+# <button|select|input style="height:22px"> or class="...btn..." style="height:22px"
+INLINE_BTN_HEIGHT_RE = re.compile(
+    r"""(?:<(?:button|select|input)\b(?![^>]*\btype=["']?(?:hidden|checkbox|radio|range)\b)|class=["'][^"']*(?:btn|button)[^"']*["'])[^>]*style=["'][^"']*(?<![\w-])(?:max-)?height\s*:\s*([\d.]+)px"""
+)
+BTN_SELECTOR_RE = re.compile(
+    r"(?:btn|button|-toggle|-trigger|-close|\.close|select|input|#more-below)\b(?![\w-])"
+    r"|\[role=.?(?:button|tab|menuitem|switch)\]"
+)
+NON_TARGET_SELECTOR_RE = re.compile(
+    r"::(?:before|after|-webkit-slider-|-moz-range-)"
+    r"|(?:\s|>|^)(?:svg|img|span|i|path)\b\s*$"
+    r"|input\[type=['\"]?(?:range|checkbox|radio|hidden)['\"]?\]"
+    r"|\.tg\s+input\b"
+)
 MIN_TARGET_PX = 24.0  # WCAG 2.2 SC 2.5.8 Target Size (Minimum)
 
 
@@ -342,76 +359,310 @@ def _px(decl: str, prop: str) -> float | None:
 
 
 def _undersized(decl: str) -> str | None:
-    h, mh = _px(decl, "height"), _px(decl, "min-height")
-    if h is not None and h < MIN_TARGET_PX and not (mh and mh >= MIN_TARGET_PX):
-        return f"height {h:g}px"
+    mh = _px(decl, "min-height")
+    if mh and mh >= MIN_TARGET_PX:
+        return None
+    for prop in ("height", "max-height"):
+        val = _px(decl, prop)
+        if val is not None and val < MIN_TARGET_PX:
+            return f"{prop} {val:g}px"
     return None
 
 
+def _is_interactive_control_selector(selector_group: str) -> bool:
+    for part in selector_group.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if NON_TARGET_SELECTOR_RE.search(part):
+            continue
+        last = part.split()[-1]
+        if BTN_SELECTOR_RE.search(last) or BTN_SELECTOR_RE.search(part.split(":", 1)[0].split(">")[-1]):
+            return True
+    return False
+
+
+def _strip_css_comments_keep_lines(text: str) -> str:
+    return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+
+
 def check_target_size(root: Path) -> Tuple[int, List[str]]:
-    """Button-like selectors must not declare a fixed height under 24 px (CSS and embedded TS CSS)."""
+    """Interactive controls must not declare a fixed height/max-height under 24 px (ui/src and portals/)."""
+    files: List[Path] = []
     ui_src = root / "ui" / "src"
-    files = _walk(ui_src, (".css", ".ts")) if ui_src.is_dir() else []
+    if ui_src.is_dir():
+        files.extend(_walk(ui_src, (".css", ".ts")))
+    portals_dir = root / "portals"
+    if portals_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(portals_dir):
+            dirnames[:] = [d for d in dirnames if d not in ("__tests__", "node_modules", "vendor", "data")]
+            files.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(".css"))
+
     violations: List[str] = []
+    seen: set[str] = set()
     for path in files:
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
-        text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        text = _strip_css_comments_keep_lines(raw_text)
         if path.suffix == ".css":
             for m in CSS_RULE_RE.finditer(text):
-                last = [s.split()[-1] for s in m.group(1).split(",") if s.split()]
-                bad = _undersized(m.group(2)) if any(BTN_SELECTOR_RE.search(s) for s in last) else None
+                sel = m.group(1)
+                if not _is_interactive_control_selector(sel):
+                    continue
+                bad = _undersized(m.group(2))
                 if bad:
-                    line = text.count("\n", 0, m.end(1) - len(m.group(1).lstrip())) + 1
-                    violations.append(f"{rel}:{line}: {m.group(1).strip()[:70]} {bad} < 24px")
+                    line = text.count("\n", 0, m.end(1) - len(sel.lstrip())) + 1
+                    msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
+                    if msg not in seen:
+                        seen.add(msg)
+                        violations.append(msg)
         else:
             for m in INLINE_BTN_HEIGHT_RE.finditer(text):
                 if float(m.group(1)) < MIN_TARGET_PX:
                     line = text.count("\n", 0, m.start()) + 1
-                    violations.append(f"{rel}:{line}: inline button height {m.group(1)}px < 24px")
-            for m in TS_BTN_RULE_RE.finditer(text):
+                    msg = f"{rel}:{line}: inline control height {m.group(1)}px < 24px"
+                    if msg not in seen:
+                        seen.add(msg)
+                        violations.append(msg)
+            style_spans: List[Tuple[int, int]] = []
+            for block_m in TS_STYLE_BLOCK_RE.finditer(text):
+                style_spans.append((block_m.start(1), block_m.end(1)))
+                base_line = text.count("\n", 0, block_m.start(1))
+                for rule_m in CSS_RULE_RE.finditer(block_m.group(1)):
+                    sel = rule_m.group(1)
+                    if not _is_interactive_control_selector(sel):
+                        continue
+                    bad = _undersized(rule_m.group(2))
+                    if bad:
+                        line = base_line + block_m.group(1).count("\n", 0, rule_m.end(1) - len(sel.lstrip())) + 1
+                        msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
+                        if msg not in seen:
+                            seen.add(msg)
+                            violations.append(msg)
+            for m in TS_CONTROL_RULE_RE.finditer(text):
+                if any(s <= m.start() < e for s, e in style_spans):
+                    continue
+                sel = m.group(1)
+                if NON_TARGET_SELECTOR_RE.search(sel):
+                    continue
                 bad = _undersized(m.group(2))
                 if bad:
-                    violations.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}: {m.group(1)[:70]} {bad} < 24px")
+                    line = text.count("\n", 0, m.start()) + 1
+                    msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
+                    if msg not in seen:
+                        seen.add(msg)
+                        violations.append(msg)
     return len(files), violations
 
 
 HEX_COLOR = r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b"
+RGB_COLOR_RE = re.compile(
+    r"^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$",
+    re.IGNORECASE,
+)
+VAR_EXPR_RE = re.compile(r"^var\(\s*(--[\w-]+)(?:\s*,\s*(.+))?\s*\)$")
+CSS_VAR_DECL_RE = re.compile(r"(--[\w-]+)\s*:\s*([^;{}]+);")
 
 
-def _rel_luminance(hex_color: str) -> float:
-    h = hex_color.lstrip("#")
-    if len(h) == 3:
-        h = "".join(c * 2 for c in h)
-    chans = [int(h[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+def _parse_rgb_color(
+    raw: str,
+    vars_map: dict[str, str] | None = None,
+    depth: int = 0,
+) -> Tuple[float, float, float] | None:
+    if depth > 6:
+        return None
+    val = re.sub(r"\s*!important\s*$", "", raw.strip(), flags=re.IGNORECASE).strip()
+    if not val:
+        return None
+    var_m = VAR_EXPR_RE.match(val)
+    if var_m:
+        name, fallback = var_m.group(1), var_m.group(2)
+        if vars_map and name in vars_map:
+            resolved = _parse_rgb_color(vars_map[name], vars_map, depth + 1)
+            if resolved is not None:
+                return resolved
+        if fallback:
+            return _parse_rgb_color(fallback, vars_map, depth + 1)
+        return None
+    if re.fullmatch(HEX_COLOR, val):
+        h = val.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        return (float(int(h[0:2], 16)), float(int(h[2:4], 16)), float(int(h[4:6], 16)))
+    rgb_m = RGB_COLOR_RE.match(val)
+    if rgb_m:
+        alpha = float(rgb_m.group(4)) if rgb_m.group(4) is not None else 1.0
+        if alpha < 0.99:
+            return None
+        return (float(rgb_m.group(1)), float(rgb_m.group(2)), float(rgb_m.group(3)))
+    lower = val.lower()
+    if lower == "white":
+        return (255.0, 255.0, 255.0)
+    if lower == "black":
+        return (0.0, 0.0, 0.0)
+    return None
+
+
+def _rel_luminance(color: str | Tuple[float, float, float]) -> float:
+    if isinstance(color, tuple):
+        chans = [c / 255.0 for c in color]
+    else:
+        h = color.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        chans = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
     lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in chans]
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
 
 
-def contrast_ratio(a: str, b: str) -> float:
+def contrast_ratio(a: str | Tuple[float, float, float], b: str | Tuple[float, float, float]) -> float:
     la, lb = _rel_luminance(a), _rel_luminance(b)
     return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
 
 
-def check_hex_text_contrast(root: Path) -> Tuple[int, List[str]]:
-    """A CSS rule with literal hex color and background must reach 4.5:1 (WCAG 2.2 SC 1.4.3)."""
-    styles = root / "ui" / "src" / "styles"
-    files = _walk(styles, (".css",)) if styles.is_dir() else []
-    fg_re = re.compile(rf"(?<![\w-])color\s*:\s*({HEX_COLOR})\s*(?:!important)?\s*;")
-    bg_re = re.compile(rf"(?<![\w-])background(?:-color)?\s*:\s*({HEX_COLOR})\s*(?:!important)?\s*;")
+def _extract_theme_vars(css_text: str) -> Tuple[dict[str, str], dict[str, str]]:
+    dark_vars: dict[str, str] = {}
+    light_vars: dict[str, str] = {}
+    for m in CSS_RULE_RE.finditer(css_text):
+        sel = " ".join(m.group(1).split())
+        decls = {vm.group(1): vm.group(2).strip() for vm in CSS_VAR_DECL_RE.finditer(m.group(2))}
+        if not decls:
+            continue
+        if ":root" in sel and "data-theme" not in sel:
+            dark_vars.update(decls)
+            light_vars.update(decls)
+        if "data-theme='dark'" in sel or 'data-theme="dark"' in sel:
+            dark_vars.update(decls)
+        if "data-theme='light'" in sel or 'data-theme="light"' in sel:
+            light_vars.update(decls)
+    return dark_vars, light_vars
+
+
+def _strip_theme_prefix(sel: str) -> str:
+    return re.sub(r"(?::root)?\[data-theme=['\"](?:light|dark)['\"]\]\s*", "", sel).strip()
+
+
+def _check_css_contrast_blob(
+    rel: str,
+    css_text: str,
+    base_dark_vars: dict[str, str],
+    base_light_vars: dict[str, str],
+    base_line: int = 0,
+) -> List[str]:
+    fg_re = re.compile(r"(?<![\w-])color\s*:\s*([^;{}]+);")
+    bg_re = re.compile(r"(?<![\w-])background(?:-color)?\s*:\s*([^;{}]+);")
+    local_dark, local_light = _extract_theme_vars(css_text)
+    dark_vars = {**base_dark_vars, **local_dark}
+    light_vars = {**base_light_vars, **local_light}
+
+    rules: List[Tuple[int, str, str | None, str | None]] = []
+    for m in CSS_RULE_RE.finditer(css_text):
+        sel = " ".join(m.group(1).split())
+        body = m.group(2)
+        fg_m, bg_m = fg_re.search(body), bg_re.search(body)
+        fg_val = fg_m.group(1).strip() if fg_m else None
+        bg_val = bg_m.group(1).strip() if bg_m else None
+        if fg_val or bg_val:
+            line = base_line + css_text.count("\n", 0, m.start()) + 1
+            rules.append((line, sel, fg_val, bg_val))
+
+    light_overrides: dict[str, Tuple[str | None, str | None]] = {}
+    for _, sel, fg_val, bg_val in rules:
+        if "data-theme='light'" in sel or 'data-theme="light"' in sel:
+            for part in sel.split(","):
+                norm = _strip_theme_prefix(part)
+                if norm:
+                    prev_fg, prev_bg = light_overrides.get(norm, (None, None))
+                    light_overrides[norm] = (fg_val or prev_fg, bg_val or prev_bg)
+
     violations: List[str] = []
-    for path in files:
+    for line, sel, fg_raw, bg_raw in rules:
+        if not (fg_raw and bg_raw):
+            continue
+        is_light = "data-theme='light'" in sel or 'data-theme="light"' in sel
+        is_dark = "data-theme='dark'" in sel or 'data-theme="dark"' in sel
+        themes = (
+            [("light", light_vars)]
+            if is_light
+            else ([("dark", dark_vars)] if is_dark else [("dark", dark_vars), ("light", light_vars)])
+        )
+        for theme_name, vmap in themes:
+            eff_fg_raw, eff_bg_raw = fg_raw, bg_raw
+            if theme_name == "light" and not is_light:
+                # Merge any [data-theme='light'] override for the same selector in this file
+                base_parts = [p.strip() for p in sel.split(",") if p.strip()]
+                matched = next((light_overrides[p] for p in base_parts if p in light_overrides), None)
+                if matched:
+                    eff_fg_raw = matched[0] or fg_raw
+                    eff_bg_raw = matched[1] or bg_raw
+            fg_rgb = _parse_rgb_color(eff_fg_raw, vmap)
+            bg_rgb = _parse_rgb_color(eff_bg_raw, vmap)
+            if fg_rgb is not None and bg_rgb is not None:
+                ratio = contrast_ratio(fg_rgb, bg_rgb)
+                if ratio < 4.5:
+                    violations.append(
+                        f"{rel}:{line}: [{theme_name}] {sel[:60]} {eff_fg_raw} on {eff_bg_raw} is {ratio:.2f}:1 < 4.5:1"
+                    )
+    return violations
+
+
+def check_hex_text_contrast(root: Path) -> Tuple[int, List[str]]:
+    """CSS rules with color + background (hex, rgb/rgba, or var(--...)) must reach 4.5:1 in dark & light themes."""
+    studio_css = root / "ui" / "src" / "styles" / "studio.css"
+    base_dark_vars: dict[str, str] = {}
+    base_light_vars: dict[str, str] = {}
+    if studio_css.is_file():
+        base_dark_vars, base_light_vars = _extract_theme_vars(
+            _strip_css_comments_keep_lines(studio_css.read_text(encoding="utf-8", errors="replace"))
+        )
+
+    files: List[Path] = []
+    styles = root / "ui" / "src" / "styles"
+    if styles.is_dir():
+        files.extend(_walk(styles, (".css",)))
+    ui_src = root / "ui" / "src"
+    if ui_src.is_dir():
+        files.extend(_walk(ui_src, (".ts",)))
+    portals_dir = root / "portals"
+    if portals_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(portals_dir):
+            dirnames[:] = [d for d in dirnames if d not in ("__tests__", "node_modules", "vendor", "data")]
+            files.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(".css"))
+
+    inline_style_re = re.compile(r"""style=["']([^"']+)["']""")
+    inline_fg_re = re.compile(r"(?<![\w-])color\s*:\s*([^;\"']+)")
+    inline_bg_re = re.compile(r"(?<![\w-])background(?:-color)?\s*:\s*([^;\"']+)")
+
+    violations: List[str] = []
+    for path in sorted(set(files)):
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
-        text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
-        for m in CSS_RULE_RE.finditer(text):
-            fg, bg = fg_re.search(m.group(2)), bg_re.search(m.group(2))
-            if fg and bg and contrast_ratio(fg.group(1), bg.group(1)) < 4.5:
-                ratio = contrast_ratio(fg.group(1), bg.group(1))
-                violations.append(
-                    f"{rel}: {m.group(1).strip()[:60]} {fg.group(1)} on {bg.group(1)} is {ratio:.2f}:1 < 4.5:1"
+        text = _strip_css_comments_keep_lines(path.read_text(encoding="utf-8", errors="replace"))
+        if path.suffix == ".css":
+            violations.extend(_check_css_contrast_blob(rel, text, base_dark_vars, base_light_vars))
+        else:
+            for block_m in TS_STYLE_BLOCK_RE.finditer(text):
+                base_line = text.count("\n", 0, block_m.start(1))
+                violations.extend(
+                    _check_css_contrast_blob(
+                        rel, block_m.group(1), base_dark_vars, base_light_vars, base_line=base_line
+                    )
                 )
-    return len(files), violations
+            for st_m in inline_style_re.finditer(text):
+                decl = st_m.group(1)
+                fg_m, bg_m = inline_fg_re.search(decl), inline_bg_re.search(decl)
+                if not (fg_m and bg_m):
+                    continue
+                line = text.count("\n", 0, st_m.start()) + 1
+                for theme_name, vmap in (("dark", base_dark_vars), ("light", base_light_vars)):
+                    fg_rgb = _parse_rgb_color(fg_m.group(1), vmap)
+                    bg_rgb = _parse_rgb_color(bg_m.group(1), vmap)
+                    if fg_rgb is not None and bg_rgb is not None:
+                        ratio = contrast_ratio(fg_rgb, bg_rgb)
+                        if ratio < 4.5:
+                            violations.append(
+                                f"{rel}:{line}: [{theme_name}] inline style {fg_m.group(1).strip()} on {bg_m.group(1).strip()} is {ratio:.2f}:1 < 4.5:1"
+                            )
+    return len(set(files)), violations
 
 
 def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
@@ -497,6 +748,11 @@ def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
             if mod_path not in lazy_call_paths:
                 violations.append(
                     f"ui/src/main.ts: dynamic import('{mod_path}') is not registered via createLazyModal("
+                )
+            resolved_ts = (root / "ui" / "src" / mod_path).with_suffix(".ts")
+            if not resolved_ts.is_file():
+                violations.append(
+                    f"ui/src/main.ts: dynamic import('{mod_path}') target {resolved_ts.relative_to(root).as_posix()} does not exist"
                 )
 
     total_checked = len(imported_modals) + len(dynamic_modal_paths)
