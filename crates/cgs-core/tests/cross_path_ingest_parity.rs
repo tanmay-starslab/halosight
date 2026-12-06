@@ -447,3 +447,135 @@ with h5py.File(eagle_path, "w") as f:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_rust_vs_python_ramses_ingest_parity() {
+    use cgs_core::universal_import::{
+        inspect_parsed_dataset, parse_ramses_dataset, DEFAULT_GAMMA, DEFAULT_MU_IONIZED,
+        DEFAULT_SOLAR_Z, DEFAULT_XH, KPC_CM, K_BOLTZMANN_CGS, M_PROTON_G,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cgs_cross_path_ramses_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let ramses_h5 = tmp_dir.join("ramses_parity.hdf5");
+
+    let unit_l = 50.0 * KPC_CM;
+    let unit_d = 2.0e-24;
+    let unit_v = 2.0e7; // 200 km/s
+    let unit_t = unit_l / unit_v;
+    let aexp = 0.5_f64;
+    let dx_code = 0.05_f64;
+
+    let writer = r#"
+import sys, h5py, numpy as np
+out_path, unit_l, unit_d, unit_t, aexp, dx = (
+    sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6])
+)
+coords = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.5, 0.5, 0.5]], dtype=np.float64)
+vels = np.zeros((4, 3), dtype=np.float64)
+rho = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+# Specific internal energy u = (P / rho) / (gamma - 1) where P_code = rho_code * [0.5, 1.0, 1.5, 2.0]
+p_code = rho * np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float64)
+u_code = (p_code / rho) / (5.0 / 3.0 - 1.0)
+masses = rho * (dx ** 3)
+met = np.full(4, 0.5 * 0.0127, dtype=np.float64)
+
+with h5py.File(out_path, "w") as f:
+    hydro = f.create_group("hydro")
+    hydro.attrs["ncpu"] = 1
+    hydro.attrs["ndim"] = 3
+    hydro.attrs["levelmin"] = 6
+    hydro.attrs["levelmax"] = 10
+    hydro.attrs["boxlen"] = 1.0
+    hydro.attrs["aexp"] = aexp
+    hydro.attrs["H0"] = 67.74
+    hydro.attrs["omega_m"] = 0.3089
+    hydro.attrs["omega_l"] = 0.6911
+    hydro.attrs["unit_l"] = unit_l
+    hydro.attrs["unit_d"] = unit_d
+    hydro.attrs["unit_t"] = unit_t
+    p0 = f.create_group("PartType0")
+    p0.create_dataset("Coordinates", data=coords)
+    p0.create_dataset("Velocities", data=vels)
+    p0.create_dataset("Density", data=rho)
+    p0.create_dataset("InternalEnergy", data=u_code)
+    p0.create_dataset("Masses", data=masses)
+    p0.create_dataset("Metallicity", data=met)
+"#;
+
+    if run_python_script(
+        writer,
+        &[
+            ramses_h5.to_str().unwrap(),
+            &format!("{unit_l:.16e}"),
+            &format!("{unit_d:.16e}"),
+            &format!("{unit_t:.16e}"),
+            &format!("{aexp:.16e}"),
+            &format!("{dx_code:.16e}"),
+        ],
+    )
+    .is_none()
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    }
+
+    let (py_ramses, _) =
+        load_hdf5_subvolume(&ramses_h5, &SubvolumeFilter::default()).expect("load RAMSES via bridge");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut text = format!(
+        "ncpu = 1\nndim = 3\nlevelmin = 6\nlevelmax = 10\n\
+         boxlen = 1.0\naexp = {aexp:.12e}\nH0 = 67.74\n\
+         omega_m = 0.3089\nomega_l = 0.6911\n\
+         unit_l = {unit_l:.12e}\nunit_d = {unit_d:.12e}\nunit_t = {unit_t:.12e}\n\
+         # HYDRO_TABLE\nx,y,z,vx,vy,vz,rho,P,Z,dx\n"
+    );
+    let coords = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.5, 0.5, 0.5]];
+    let rhos = [1.0, 2.0, 3.0, 4.0];
+    let ps = [0.5, 2.0, 4.5, 8.0];
+    for i in 0..4 {
+        text.push_str(&format!(
+            "{},{},{},0,0,0,{},{},{},{}\n",
+            coords[i][0],
+            coords[i][1],
+            coords[i][2],
+            rhos[i],
+            ps[i],
+            0.5 * DEFAULT_SOLAR_Z,
+            dx_code
+        ));
+    }
+    let raw_rust = parse_ramses_dataset(&text, "ramses_parity").expect("parse RAMSES text");
+    let rep_rust = inspect_parsed_dataset(&raw_rust, None, None).unwrap();
+    let (rust_ramses, _) = convert_to_gas_snapshot(
+        &raw_rust,
+        &rep_rust.suggested_mapping,
+        &rep_rust.suggested_units,
+        Some("ramses_parity"),
+    )
+    .expect("convert RAMSES");
+
+    assert_eq!(rust_ramses.len(), py_ramses.len());
+    assert!((rust_ramses.meta.box_size_kpc - py_ramses.meta.box_size_kpc).abs() < 1e-3);
+    assert!((rust_ramses.meta.redshift - py_ramses.meta.redshift).abs() < 1e-6);
+    assert_eq!(rust_ramses.meta.cosmology, py_ramses.meta.cosmology);
+    let _ = (DEFAULT_GAMMA, DEFAULT_MU_IONIZED, DEFAULT_XH, K_BOLTZMANN_CGS, M_PROTON_G);
+
+    for i in 0..py_ramses.len() {
+        let rel_m = ((rust_ramses.mass_msun[i] - py_ramses.mass_msun[i]) / py_ramses.mass_msun[i]).abs();
+        assert!(rel_m < 1e-4, "RAMSES mass mismatch at {i}: rust={} py={}", rust_ramses.mass_msun[i], py_ramses.mass_msun[i]);
+        let rel_h = ((rust_ramses.hsml_kpc[i] - py_ramses.hsml_kpc[i]) / py_ramses.hsml_kpc[i]).abs();
+        assert!(rel_h < 1e-4, "RAMSES hsml mismatch at {i}: rust={} py={}", rust_ramses.hsml_kpc[i], py_ramses.hsml_kpc[i]);
+        let rel_nh = ((rust_ramses.nh_cm3[i] - py_ramses.nh_cm3[i]) / py_ramses.nh_cm3[i]).abs();
+        assert!(rel_nh < 1e-4, "RAMSES n_H mismatch at {i}: rust={} py={}", rust_ramses.nh_cm3[i], py_ramses.nh_cm3[i]);
+        let rel_t = ((rust_ramses.temp_k[i] - py_ramses.temp_k[i]) / py_ramses.temp_k[i]).abs();
+        assert!(rel_t < 2e-3, "RAMSES temp mismatch at {i}: rust={} py={}", rust_ramses.temp_k[i], py_ramses.temp_k[i]);
+        let rel_z = ((rust_ramses.metallicity_zsun[i] - py_ramses.metallicity_zsun[i]) / py_ramses.metallicity_zsun[i]).abs();
+        assert!(rel_z < 1e-4, "RAMSES Z mismatch at {i}: rust={} py={}", rust_ramses.metallicity_zsun[i], py_ramses.metallicity_zsun[i]);
+    }
+}

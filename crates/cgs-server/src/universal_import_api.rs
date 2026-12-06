@@ -180,35 +180,43 @@ pub(crate) fn validate_import_path_with_roots(
         ))
     })?;
     if meta.is_dir() {
-        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) only when every
-        // resolved shard is a regular file confined within `allowed_roots`.
+        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) or native AMR output
+        // directories (e.g. RAMSES `output_00080/`, Enzo `DD0046/`) only when every resolved file
+        // inside is confined within `allowed_roots`.
         let shard_set = cgs_core::io::resolve_snapshot_shards(&canonical).map_err(|_| {
             UniversalImportError::InvalidFormat(format!(
                 "Import path '{}' must be a regular file or valid multi-file snapshot directory",
                 sanitized_file_label(&canonical)
             ))
         })?;
-        if shard_set.format != cgs_core::io::FileFormat::Hdf5 || shard_set.shards.is_empty() {
-            return Err(UniversalImportError::InvalidFormat(format!(
-                "Import directory '{}' must contain HDF5 snapshot shards",
-                sanitized_file_label(&canonical)
-            )));
-        }
-        for shard in &shard_set.shards {
-            let shard_canon = std::fs::canonicalize(shard).map_err(|e| {
-                UniversalImportError::InvalidFormat(format!(
-                    "Cannot access snapshot shard '{}': {e}",
-                    sanitized_file_label(shard)
-                ))
-            })?;
-            if !crate::security::is_within_allowed_roots(&shard_canon, allowed_roots) {
-                return Err(UniversalImportError::InvalidFormat(format!(
-                    "Snapshot shard '{}' is outside allowed data roots",
-                    sanitized_file_label(shard)
-                )));
+        if shard_set.format == cgs_core::io::FileFormat::Hdf5 && !shard_set.shards.is_empty() {
+            for shard in &shard_set.shards {
+                let shard_canon = std::fs::canonicalize(shard).map_err(|e| {
+                    UniversalImportError::InvalidFormat(format!(
+                        "Cannot access snapshot shard '{}': {e}",
+                        sanitized_file_label(shard)
+                    ))
+                })?;
+                if !crate::security::is_within_allowed_roots(&shard_canon, allowed_roots) {
+                    return Err(UniversalImportError::InvalidFormat(format!(
+                        "Snapshot shard '{}' is outside allowed data roots",
+                        sanitized_file_label(shard)
+                    )));
+                }
             }
+            return Ok(canonical);
         }
-        return Ok(canonical);
+        if shard_set.format == cgs_core::io::FileFormat::AmrYt
+            && cgs_core::io::multifile::detect_amr_output(&canonical).is_some()
+        {
+            crate::security::confine_amr_targets(&canonical, allowed_roots)
+                .map_err(UniversalImportError::InvalidFormat)?;
+            return Ok(canonical);
+        }
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import directory '{}' must contain HDF5 snapshot shards or a native AMR output",
+            sanitized_file_label(&canonical)
+        )));
     }
     if !meta.is_file() {
         return Err(UniversalImportError::InvalidFormat(format!(
@@ -234,9 +242,20 @@ pub(crate) fn validate_import_path_with_roots(
         )));
     }
 
-    // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`)
-    // are read with bounded `max_cells` subvolume filtering rather than `fs::read` into RAM.
-    if !is_native_snapshot_path(&canonical) && meta.len() > MAX_IMPORT_FILE_BYTES {
+    // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`,
+    // or native RAMSES `info_<digits>.txt`) are read with bounded `max_cells` subvolume filtering
+    // rather than `fs::read` into RAM.
+    let is_native = is_native_snapshot_path(&canonical);
+    if is_native
+        && canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    {
+        crate::security::confine_amr_targets(&canonical, allowed_roots)
+            .map_err(UniversalImportError::InvalidFormat)?;
+    }
+    if !is_native && meta.len() > MAX_IMPORT_FILE_BYTES {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import file '{}' exceeds maximum allowed size ({MAX_IMPORT_FILE_BYTES} bytes)",
             sanitized_file_label(&canonical)
@@ -1607,5 +1626,48 @@ mod tests {
         assert_eq!(resp_demo.status(), StatusCode::OK);
         let bytes = resp_demo.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.starts_with(b"CGSARROW"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_import_path_accepts_confined_amr_dir_and_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("cgs-uimp-amr-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let out_dir = allowed.join("output_00080");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let allowed_c = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![allowed_c];
+
+        let info_path = out_dir.join("info_00080.txt");
+        std::fs::write(
+            &info_path,
+            "ncpu = 1\nndim = 3\nlevelmin = 3\nlevelmax = 3\nboxlen = 1.0\n\
+             unit_l = 1e21\nunit_d = 1e-24\nunit_t = 1e14\n",
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("amr_00080.out00001"), b"amr").unwrap();
+        std::fs::write(out_dir.join("hydro_00080.out00001"), b"hydro").unwrap();
+
+        assert!(super::validate_import_path_with_roots(&out_dir.to_string_lossy(), &roots).is_ok());
+        assert!(super::validate_import_path_with_roots(&info_path.to_string_lossy(), &roots).is_ok());
+
+        // Symlink inside output_00080/ pointing outside allowed_roots must be rejected.
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"),
+            out_dir.join("hydro_file_descriptor.txt"),
+        )
+        .unwrap();
+        let err_dir =
+            super::validate_import_path_with_roots(&out_dir.to_string_lossy(), &roots).unwrap_err();
+        assert!(err_dir.to_string().contains("outside allowed data roots"), "{err_dir}");
+        let err_info =
+            super::validate_import_path_with_roots(&info_path.to_string_lossy(), &roots).unwrap_err();
+        assert!(err_info.to_string().contains("outside allowed data roots"), "{err_info}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

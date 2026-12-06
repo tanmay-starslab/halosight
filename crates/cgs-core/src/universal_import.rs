@@ -44,6 +44,9 @@ pub const DEFAULT_SOLAR_Z: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 
 const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 const RAMSES_BIN_MAGIC: &[u8; 8] = b"CGSRAM01";
+/// Volume-equivalent sphere diameter factor `(6 / pi)^(1/3)` converting RAMSES cell width
+/// `dx` to `hsml_kpc` so `deposit_gas_level_cartesian_grid` recovers `V_cell = dx^3`.
+const RAMSES_VOLUME_EQ_DIAMETER_GAMMA: f64 = 1.240_700_981_798_800_2;
 
 #[derive(Debug, Error)]
 pub enum UniversalImportError {
@@ -496,7 +499,7 @@ impl UnitConversionSpec {
                 hydrogen_mass_fraction: DEFAULT_XH,
                 solar_metallicity: DEFAULT_SOLAR_Z,
                 cosmology: None,
-                hsml_kernel_gamma: 1.0,
+                hsml_kernel_gamma: RAMSES_VOLUME_EQ_DIAMETER_GAMMA,
             },
             UnitPreset::Enzo => Self {
                 preset,
@@ -1241,14 +1244,16 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
         };
     }
 
-    // 2. RAMSES custom binary hydro header
+    // 2. RAMSES custom binary hydro header (unsupported legacy magic; reject explicitly instead of failing UTF-8)
     if head_bytes.len() >= 8 && &head_bytes[..8] == RAMSES_BIN_MAGIC {
-        evidence.push("RAMSES binary hydro container signature detected".into());
+        evidence.push(
+            "CGSRAM01 binary RAMSES container signature detected, but binary CGSRAM01 decoding is not supported; use native RAMSES output_XXXXX/ directories or text info_XXXXX.txt + # HYDRO_TABLE".into(),
+        );
         return FormatDetectionResult {
-            format: DatasetFormat::RamsesAmr,
-            format_id: DatasetFormat::RamsesAmr.id().into(),
-            display_name: DatasetFormat::RamsesAmr.display_name().into(),
-            confidence: 0.99,
+            format: DatasetFormat::Unknown,
+            format_id: DatasetFormat::Unknown.id().into(),
+            display_name: DatasetFormat::Unknown.display_name().into(),
+            confidence: 0.0,
             evidence,
             byte_order: Some("little_endian".into()),
             delimiter: None,
@@ -1337,22 +1342,32 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
             };
         }
 
-        // 3c. RAMSES info_XXXXX.txt
+        // 3c. RAMSES info_XXXXX.txt / .ramses / .hydro
         let has_ramses_units =
             trimmed.contains("unit_l") && trimmed.contains("unit_d") && trimmed.contains("unit_t");
         let has_ramses_grid = trimmed.contains("levelmin") && trimmed.contains("boxlen");
-        if has_ramses_units || has_ramses_grid || fname_lower.contains("info_") {
+        let has_hydro_table = trimmed.contains("# HYDRO_TABLE");
+        let is_ramses_ext = fname_lower.ends_with(".ramses") || fname_lower.ends_with(".hydro");
+        let is_ramses_info_name = fname_lower
+            .strip_prefix("info_")
+            .and_then(|r| r.strip_suffix(".txt"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            && !matches!(detect_text_delimiter(trimmed), Some(',' | '\t' | ';' | '|'));
+        if has_ramses_units || has_ramses_grid || has_hydro_table || is_ramses_ext || is_ramses_info_name {
             if has_ramses_units {
                 evidence.push("RAMSES unit_l / unit_d / unit_t header keys found".into());
             }
             if has_ramses_grid {
                 evidence.push("RAMSES boxlen / levelmin AMR metadata found".into());
             }
+            if is_ramses_ext {
+                evidence.push("Filename extension matches RAMSES hydro dataset".into());
+            }
             return FormatDetectionResult {
                 format: DatasetFormat::RamsesAmr,
                 format_id: DatasetFormat::RamsesAmr.id().into(),
                 display_name: DatasetFormat::RamsesAmr.display_name().into(),
-                confidence: 0.98,
+                confidence: if has_ramses_units || has_ramses_grid || has_hydro_table { 0.98 } else { 0.85 },
                 evidence,
                 byte_order: None,
                 delimiter: None,
@@ -1455,6 +1470,18 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
             evidence,
             byte_order: None,
             delimiter: Some(",".into()),
+        };
+    }
+    if fname_lower.ends_with(".ramses") || fname_lower.ends_with(".hydro") {
+        evidence.push("Filename extension matches RAMSES hydro dataset".into());
+        return FormatDetectionResult {
+            format: DatasetFormat::RamsesAmr,
+            format_id: DatasetFormat::RamsesAmr.id().into(),
+            display_name: DatasetFormat::RamsesAmr.display_name().into(),
+            confidence: 0.70,
+            evidence,
+            byte_order: None,
+            delimiter: None,
         };
     }
 
@@ -1984,9 +2011,38 @@ impl Default for RamsesInfoHeader {
     }
 }
 
-/// Parse RAMSES `info_XXXXX.txt` key = value header fields.
-pub fn parse_ramses_info(text: &str) -> RamsesInfoHeader {
+#[derive(Debug, Default, Clone, Copy)]
+struct RamsesHeaderPresence {
+    has_info_keys: bool,
+    has_h0: bool,
+    has_omega_m: bool,
+    has_omega_l: bool,
+}
+
+fn parse_ramses_info_inner(
+    text: &str,
+    strict: bool,
+) -> Result<(RamsesInfoHeader, RamsesHeaderPresence), UniversalImportError> {
     let mut hdr = RamsesInfoHeader::default();
+    let mut pres = RamsesHeaderPresence::default();
+    let parse_pos = |key: &str, val_str: &str| -> Result<Option<f64>, UniversalImportError> {
+        match val_str.parse::<f64>() {
+            Ok(x) if x.is_finite() && x > 0.0 => Ok(Some(x)),
+            _ if strict => Err(UniversalImportError::InvalidFormat(format!(
+                "RAMSES info field '{key}' must be a positive finite number, got '{val_str}'"
+            ))),
+            _ => Ok(None),
+        }
+    };
+    let parse_nonneg = |key: &str, val_str: &str| -> Result<Option<f64>, UniversalImportError> {
+        match val_str.parse::<f64>() {
+            Ok(x) if x.is_finite() && x >= 0.0 => Ok(Some(x)),
+            _ if strict => Err(UniversalImportError::InvalidFormat(format!(
+                "RAMSES info field '{key}' must be a finite non-negative number, got '{val_str}'"
+            ))),
+            _ => Ok(None),
+        }
+    };
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1999,65 +2055,78 @@ pub fn parse_ramses_info(text: &str) -> RamsesInfoHeader {
                 "ncpu" => {
                     if let Ok(n) = val_str.parse::<usize>() {
                         hdr.ncpu = n;
+                        pres.has_info_keys = true;
                     }
                 }
                 "ndim" => {
                     if let Ok(n) = val_str.parse::<usize>() {
                         hdr.ndim = n;
+                        pres.has_info_keys = true;
                     }
                 }
                 "levelmin" => {
                     if let Ok(n) = val_str.parse::<usize>() {
                         hdr.levelmin = n;
+                        pres.has_info_keys = true;
                     }
                 }
                 "levelmax" => {
                     if let Ok(n) = val_str.parse::<usize>() {
                         hdr.levelmax = n;
+                        pres.has_info_keys = true;
                     }
                 }
                 "boxlen" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    pres.has_info_keys = true;
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.boxlen = x;
                     }
                 }
                 "time" => {
                     if let Ok(x) = val_str.parse::<f64>() {
-                        hdr.time = x;
+                        if x.is_finite() {
+                            hdr.time = x;
+                        }
                     }
                 }
                 "aexp" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.aexp = x;
                     }
                 }
                 "h0" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.h0 = x;
+                        pres.has_h0 = true;
                     }
                 }
                 "omega_m" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    if let Some(x) = parse_nonneg(&key, &val_str)? {
                         hdr.omega_m = x;
+                        pres.has_omega_m = true;
                     }
                 }
                 "omega_l" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    if let Some(x) = parse_nonneg(&key, &val_str)? {
                         hdr.omega_l = x;
+                        pres.has_omega_l = true;
                     }
                 }
                 "unit_l" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    pres.has_info_keys = true;
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.unit_l = x;
                     }
                 }
                 "unit_d" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    pres.has_info_keys = true;
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.unit_d = x;
                     }
                 }
                 "unit_t" => {
-                    if let Ok(x) = val_str.parse::<f64>() {
+                    pres.has_info_keys = true;
+                    if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.unit_t = x;
                     }
                 }
@@ -2065,7 +2134,14 @@ pub fn parse_ramses_info(text: &str) -> RamsesInfoHeader {
             }
         }
     }
-    hdr
+    Ok((hdr, pres))
+}
+
+/// Parse RAMSES `info_XXXXX.txt` key = value header fields.
+pub fn parse_ramses_info(text: &str) -> RamsesInfoHeader {
+    parse_ramses_info_inner(text, false)
+        .map(|(hdr, _)| hdr)
+        .unwrap_or_default()
 }
 
 /// Parse a RAMSES `info_XXXXX.txt` + hydro cell table (inline after `# HYDRO_TABLE` or separate text/binary).
@@ -2078,15 +2154,17 @@ pub fn parse_ramses_dataset(
         let table_start = after.find('\n').map_or(after.len(), |n| n + 1);
         (&text[..idx], &after[table_start..])
     } else {
-        (text, "")
+        let (_, pres) = parse_ramses_info_inner(text, false)?;
+        if pres.has_info_keys {
+            (text, "")
+        } else {
+            // Standalone ASCII hydro table (e.g., `.ramses` / `.hydro`) without embedded info header.
+            ("", text)
+        }
     };
 
-    let hdr = parse_ramses_info(header_part);
-    let unit_v = if hdr.unit_t > 0.0 {
-        hdr.unit_l / hdr.unit_t
-    } else {
-        1.0e5
-    };
+    let (hdr, pres) = parse_ramses_info_inner(header_part, true)?;
+    let unit_v = hdr.unit_l / hdr.unit_t;
     let unit_m = hdr.unit_d * hdr.unit_l.powi(3);
     let redshift = if hdr.aexp > 0.0 && hdr.aexp <= 1.0 {
         (1.0 / hdr.aexp - 1.0).max(0.0)
@@ -2104,6 +2182,10 @@ pub fn parse_ramses_dataset(
     units.hubble_h = if hdr.h0 > 1.0 { hdr.h0 / 100.0 } else { hdr.h0 };
     units.comoving_a_scaling = false; // RAMSES unit_l, unit_d, unit_t are already physical CGS at aexp!
     units.little_h_scaling = false;
+    if pres.has_h0 && pres.has_omega_m && pres.has_omega_l && (hdr.aexp < 1.0 || hdr.omega_m > 0.0) {
+        units.cosmology =
+            crate::cosmology::FlatLcdmCosmology::from_header(units.hubble_h, hdr.omega_m, hdr.omega_l);
+    }
 
     let (mut columns, mut column_units, column_dtypes) = if !table_part.trim().is_empty() {
         parse_raw_delimited_columns(table_part, None)?
@@ -2113,7 +2195,18 @@ pub fn parse_ramses_dataset(
         ));
     };
 
-    // If RAMSES pressure P_code is supplied without direct T_K, derive exact T_K from P / rho * (unit_v^2) * mu * m_p / k_B
+    let has_dx = columns.contains_key("dx") || columns.contains_key("dx_code");
+    let has_explicit_hsml = columns.contains_key("hsml")
+        || columns.contains_key("hsml_kpc")
+        || columns.contains_key("SmoothingLength");
+    units.hsml_kernel_gamma = if has_dx && !has_explicit_hsml {
+        RAMSES_VOLUME_EQ_DIAMETER_GAMMA
+    } else {
+        1.0
+    };
+
+    // If RAMSES pressure P_code is supplied without direct T_K, derive exact T_K from P / rho * (unit_v^2) * mu * m_p / k_B.
+    // Non-positive or non-finite P or rho yield NaN so convert_to_gas_snapshot counts `t_invalid` instead of fabricating T.
     if !columns.contains_key("T_K")
         && !columns.contains_key("temp_k")
         && !columns.contains_key("temperature")
@@ -2131,9 +2224,13 @@ pub fn parse_ramses_dataset(
             let n = p_col.len().min(rho_col.len());
             let mut temp_k = Vec::with_capacity(n);
             for i in 0..n {
-                let rho_i = rho_col[i].max(1e-30);
-                let p_over_rho_cgs = (p_col[i].max(1e-30) / rho_i) * (unit_v * unit_v);
-                let t = p_over_rho_cgs * units.mu * M_PROTON_G / K_BOLTZMANN_CGS;
+                let p_i = p_col[i];
+                let rho_i = rho_col[i];
+                let t = if p_i.is_finite() && p_i > 0.0 && rho_i.is_finite() && rho_i > 0.0 {
+                    (p_i / rho_i) * (unit_v * unit_v) * units.mu * M_PROTON_G / K_BOLTZMANN_CGS
+                } else {
+                    f64::NAN
+                };
                 temp_k.push(t);
             }
             columns.insert("T_K".into(), temp_k);
@@ -2149,7 +2246,15 @@ pub fn parse_ramses_dataset(
         ) {
             let n = rho_col.len().min(dx_col.len());
             let mass_code: Vec<f64> = (0..n)
-                .map(|i| rho_col[i].max(0.0) * dx_col[i].max(1e-6).powi(3))
+                .map(|i| {
+                    let r = rho_col[i];
+                    let d = dx_col[i];
+                    if r.is_finite() && r > 0.0 && d.is_finite() && d > 0.0 {
+                        r * d.powi(3)
+                    } else {
+                        f64::NAN
+                    }
+                })
                 .collect();
             columns.insert("mass_code".into(), mass_code);
             column_units.insert("mass_code".into(), "code_mass".into());
@@ -3974,6 +4079,16 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
 /// temperature: a `Temperature(s)` dataset is Kelvin, an `InternalEnergy` dataset is code-unit u.
 /// Files that carry both used to be converted as u even when `Temperatures` was mapped (T ~47x high).
 pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &SchemaMapping) {
+    if units.preset == UnitPreset::Ramses {
+        if let Some(col) = mapping.hsml.as_deref() {
+            let leaf = col.rsplit('/').next().unwrap_or(col).to_ascii_lowercase();
+            if leaf == "dx" || leaf == "dx_code" {
+                units.hsml_kernel_gamma = RAMSES_VOLUME_EQ_DIAMETER_GAMMA;
+            } else if leaf.contains("hsml") || leaf.contains("smoothinglength") {
+                units.hsml_kernel_gamma = 1.0;
+            }
+        }
+    }
     if !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift) {
         return;
     }
@@ -4018,8 +4133,10 @@ pub fn resolve_units_for_mapping(
             u.cosmology = u.cosmology.or(raw.inferred_units.cosmology);
             let col_names: Vec<String> = raw.columns.keys().cloned().collect();
             let default_mapping = suggest_schema_mapping(&col_names);
-            if mapping.temperature != default_mapping.temperature
-                && u.thermal_unit == raw.inferred_units.thermal_unit
+            if (mapping.temperature != default_mapping.temperature
+                && u.thermal_unit == raw.inferred_units.thermal_unit)
+                || (mapping.hsml != default_mapping.hsml
+                    && u.hsml_kernel_gamma == raw.inferred_units.hsml_kernel_gamma)
             {
                 align_thermal_unit_to_mapping(&mut u, mapping);
             }
@@ -4736,7 +4853,12 @@ pub fn convert_to_gas_snapshot(
         }
         if !mass_msun[i].is_finite() || mass_msun[i] <= 0.0 {
             let h = hsml_kpc[i] as f64;
-            let est_m = ((nh_cm3[i] as f64) * (h * h * h) * mass_est_factor).max(1.0);
+            let vol_kpc3 = if raw.detection.format == DatasetFormat::RamsesAmr {
+                (std::f64::consts::PI / 6.0) * h * h * h
+            } else {
+                h * h * h
+            };
+            let est_m = ((nh_cm3[i] as f64) * vol_kpc3 * mass_est_factor).max(1.0);
             mass_msun[i] = positive_finite_f32(est_m).unwrap_or(1.0e30);
         }
         total_gas_mass_msun += mass_msun[i] as f64;
@@ -4820,7 +4942,9 @@ pub fn convert_to_gas_snapshot(
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
-            cosmology: units.cosmology.filter(|_| units.comoving_a_scaling),
+            cosmology: units
+                .cosmology
+                .filter(|_| units.comoving_a_scaling || units.preset == UnitPreset::Ramses),
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
@@ -4988,9 +5112,16 @@ pub fn parse_dataset_bytes(
             })?;
             parse_delimited_table(text, label)
         }
-        DatasetFormat::Unknown => Err(UniversalImportError::InvalidFormat(
-            "Unable to recognize dataset format from header bytes or filename".into(),
-        )),
+        DatasetFormat::Unknown => {
+            if bytes.len() >= 8 && &bytes[..8] == RAMSES_BIN_MAGIC {
+                return Err(UniversalImportError::InvalidFormat(
+                    "CGSRAM01 binary RAMSES container is not supported; open native RAMSES output_XXXXX/ directories or text info_XXXXX.txt + # HYDRO_TABLE / hydro_cells.csv".into(),
+                ));
+            }
+            Err(UniversalImportError::InvalidFormat(
+                "Unable to recognize dataset format from header bytes or filename".into(),
+            ))
+        }
     }
 }
 
@@ -5010,12 +5141,71 @@ fn is_cgs1_bin_file(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"CGS1"
 }
 
+fn is_ramses_info_filename(path: &Path) -> bool {
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower
+            .strip_prefix("info_")
+            .and_then(|r| r.strip_suffix(".txt"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn has_native_ramses_binary_siblings(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let ep = entry.path();
+        if !ep.is_file() {
+            return false;
+        }
+        ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            (l.starts_with("amr_") || l.starts_with("hydro_")) && l.contains(".out")
+        })
+    })
+}
+
+fn has_ramses_text_table(info_path: &Path) -> bool {
+    if let Some(parent) = info_path.parent() {
+        if RAMSES_SIBLING_TABLES
+            .iter()
+            .any(|cand| parent.join(cand).symlink_metadata().is_ok())
+        {
+            return true;
+        }
+    }
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(info_path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = f.read(&mut buf).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).contains("# HYDRO_TABLE")
+}
+
 /// Returns `true` when `path` refers to a native snapshot format handled by the streaming
 /// multi-file/native loader (`.cgs-snap`, `.npz`, `.hdf5`, `.h5`, `.athdf`, CGS1 `.bin`,
-/// or a multi-file `snapdir_*` HDF5 shard directory).
+/// multi-file `snapdir_*` HDF5 shard directory, or native AMR `output_XXXXX/` / `info_XXXXX.txt`).
 pub fn is_native_snapshot_path(path: &Path) -> bool {
     if path.is_dir() {
-        return crate::io::resolve_snapshot_shards(path).is_ok();
+        let Ok(shards) = crate::io::resolve_snapshot_shards(path) else {
+            return false;
+        };
+        if shards.format == crate::io::FileFormat::Hdf5 {
+            return true;
+        }
+        if shards.format == crate::io::FileFormat::AmrYt {
+            if let Some(amr_file) = crate::io::multifile::detect_amr_output(path) {
+                if is_ramses_info_filename(&amr_file) {
+                    return has_native_ramses_binary_siblings(path)
+                        && !has_ramses_text_table(&amr_file);
+                }
+                return true;
+            }
+        }
+        return false;
     }
     let ext = path
         .extension()
@@ -5025,6 +5215,11 @@ pub fn is_native_snapshot_path(path: &Path) -> bool {
     match ext.as_str() {
         "cgs-snap" | "npz" | "hdf5" | "h5" | "athdf" => true,
         "bin" => is_cgs1_bin_file(path),
+        "txt" => {
+            is_ramses_info_filename(path)
+                && path.parent().is_some_and(has_native_ramses_binary_siblings)
+                && !has_ramses_text_table(path)
+        }
         _ => false,
     }
 }
@@ -7842,5 +8037,175 @@ label,x,y,z,n_H,T_K
         assert_eq!(raw_csv.columns["z"], vec![7.0]);
         assert_eq!(raw_csv.columns["n_H"], vec![0.03]);
         assert_eq!(raw_csv.columns["T_K"], vec![25000.0]);
+    }
+
+    #[test]
+    fn test_cgsram01_binary_rejected_and_ramses_hydro_extensions_supported() {
+        assert!((RAMSES_VOLUME_EQ_DIAMETER_GAMMA.powi(3) - 6.0 / std::f64::consts::PI).abs() < 1e-12);
+
+        let mut bin_payload = b"CGSRAM01".to_vec();
+        bin_payload.extend_from_slice(&[0u8; 32]);
+        let det_bin = detect_dataset_format(Some("snapshot.ramses"), &bin_payload);
+        assert_eq!(det_bin.format, DatasetFormat::Unknown);
+        assert_eq!(det_bin.confidence, 0.0);
+        let err_bin = parse_dataset_bytes(&bin_payload, Some("snapshot.ramses")).unwrap_err();
+        let msg = err_bin.to_string();
+        assert!(msg.contains("CGSRAM01") && !msg.contains("not valid UTF-8"), "{msg}");
+
+        let table = "x,y,z,vx,vy,vz,rho,T_K,Z,dx\n0.1,0.2,0.3,1.0,2.0,3.0,1.0,1.5e4,0.0127,0.05\n";
+        for fname in ["cells.ramses", "cells.hydro"] {
+            let det = detect_dataset_format(Some(fname), table.as_bytes());
+            assert_eq!(det.format, DatasetFormat::RamsesAmr, "{fname}");
+            let raw = parse_dataset_bytes(table.as_bytes(), Some(fname)).unwrap();
+            assert_eq!(raw.detection.format, DatasetFormat::RamsesAmr);
+            assert_eq!(raw.columns["rho"], vec![1.0]);
+            let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+            let (snap, _) =
+                convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                    .unwrap();
+            assert_eq!(snap.meta.format, SimFormat::Ramses);
+            let want_hsml = 0.05 * 100.0 * RAMSES_VOLUME_EQ_DIAMETER_GAMMA;
+            assert_rel_close(snap.hsml_kpc[0] as f64, want_hsml, 1e-5, fname);
+        }
+    }
+
+    #[test]
+    fn test_ramses_detect_no_info_hijack_and_native_info_path_routing() {
+        let csv = "halo_id,x,y,z,n_H,T_K\n1,10,20,30,0.01,1e4\n2,15,25,35,0.02,2e4\n";
+        let det = detect_dataset_format(Some("halo_info_summary.csv"), csv.as_bytes());
+        assert_eq!(det.format, DatasetFormat::TabularCsvTsv);
+
+        let dir = unique_tmp_dir("native-info-route");
+        let out_dir = dir.join("output_00080");
+        fs::create_dir_all(&out_dir).unwrap();
+        let info_path = out_dir.join("info_00080.txt");
+        fs::write(
+            &info_path,
+            "ncpu = 1\nndim = 3\nlevelmin = 3\nlevelmax = 3\nboxlen = 1.0\n\
+             unit_l = 3.085677581491367e22\nunit_d = 1e-24\nunit_t = 3.085677581491367e15\n",
+        )
+        .unwrap();
+        fs::write(out_dir.join("amr_00080.out00001"), b"amr").unwrap();
+        fs::write(out_dir.join("hydro_00080.out00001"), b"hydro").unwrap();
+
+        assert!(is_native_snapshot_path(&out_dir));
+        assert!(is_native_snapshot_path(&info_path));
+
+        // Sibling CSV table or inline # HYDRO_TABLE keeps text-table mode (`false`).
+        fs::write(out_dir.join("hydro_cells.csv"), "x,y,z,rho,P,dx\n").unwrap();
+        assert!(!is_native_snapshot_path(&info_path));
+        fs::remove_file(out_dir.join("hydro_cells.csv")).unwrap();
+        fs::write(
+            &info_path,
+            "ncpu = 1\nunit_l = 1e21\nunit_d = 1e-24\nunit_t = 1e14\n# HYDRO_TABLE\nx,y,z,rho,P,dx\n",
+        )
+        .unwrap();
+        assert!(!is_native_snapshot_path(&info_path));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ramses_cosmology_hsml_validation_and_nan_pressure() {
+        // 1. ramses_disk demo preserves header cosmology and converts dx -> volume-eq hsml_kpc
+        let raw_demo = load_demo_raw_dataset("ramses_disk").unwrap();
+        let rep_demo = inspect_parsed_dataset(&raw_demo, None, None).unwrap();
+        let (snap_demo, _) = convert_to_gas_snapshot(
+            &raw_demo,
+            &rep_demo.suggested_mapping,
+            &rep_demo.suggested_units,
+            None,
+        )
+        .unwrap();
+        let cosmo = snap_demo.meta.cosmology.expect("ramses_disk header cosmology must reach SnapshotMeta");
+        assert!((cosmo.h0_kms_mpc - 67.74).abs() < 1e-6);
+        assert!((cosmo.omega_m - 0.3089).abs() < 1e-6);
+        let dx0_kpc = raw_demo.columns["dx"][0] * 32.0;
+        assert_rel_close(
+            snap_demo.hsml_kpc[0] as f64,
+            dx0_kpc * RAMSES_VOLUME_EQ_DIAMETER_GAMMA,
+            1e-5,
+            "ramses_disk volume-equivalent hsml_kpc",
+        );
+
+        // 2. Non-cosmological RAMSES with Fortran D/d exponents keeps cosmology = None
+        let non_cosmo = "\
+ncpu = 1
+ndim = 3
+levelmin = 3
+levelmax = 3
+boxlen = 1.000000D+00
+time = 2.500000d+00
+aexp = 1.000000D+00
+H0 = 1.000000D+00
+omega_m = 0.000000D+00
+omega_l = 0.000000D+00
+unit_l = 3.085677581491367D+22
+unit_d = 1.000000d-24
+unit_t = 3.085677581491367D+15
+# HYDRO_TABLE
+x,y,z,rho,P,dx
+0.25,0.25,0.25,1.0,1.0,0.5
+";
+        let raw_nc = parse_dataset_bytes(non_cosmo.as_bytes(), Some("info_00001.txt")).unwrap();
+        let rep_nc = inspect_parsed_dataset(&raw_nc, None, None).unwrap();
+        let (snap_nc, _) =
+            convert_to_gas_snapshot(&raw_nc, &rep_nc.suggested_mapping, &rep_nc.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap_nc.meta.cosmology, None);
+        assert_rel_close(snap_nc.meta.box_size_kpc, 10.0, 1e-5, "Fortran D+22 unit_l");
+
+        // 3. Reject non-positive / NaN unit_* / boxlen / aexp
+        for bad_line in [
+            "unit_l = 0.0",
+            "unit_l = -1e21",
+            "unit_d = nan",
+            "unit_t = -5.0",
+            "boxlen = 0.0",
+            "aexp = -0.5",
+        ] {
+            let bad = format!(
+                "unit_l = 1e21\nunit_d = 1e-24\nunit_t = 1e14\n{bad_line}\n# HYDRO_TABLE\nx,y,z,rho,P,dx\n0,0,0,1,1,0.1\n"
+            );
+            assert!(
+                parse_ramses_dataset(&bad, "bad_units").is_err(),
+                "expected error for '{bad_line}'"
+            );
+        }
+
+        // 4. NaN or <= 0 P/rho produces NaN T_K and triggers t_invalid warning instead of fabricating 1e5-1e6 K
+        let bad_thermo = "\
+unit_l = 3.085677581491367e21
+unit_d = 1.67262192369e-24
+unit_t = 3.085677581491367e14
+# HYDRO_TABLE
+x,y,z,rho,P,dx
+0.0,0.0,0.0,1.0,1.0,0.2
+0.2,0.0,0.0,1.0,nan,0.2
+0.4,0.0,0.0,1.0,0.0,0.2
+0.6,0.0,0.0,-1.0,1.0,0.2
+";
+        let raw_bad = parse_ramses_dataset(bad_thermo, "bad_p_rho").unwrap();
+        assert!(raw_bad.columns["T_K"][0].is_finite());
+        assert!(raw_bad.columns["T_K"][1].is_nan());
+        assert!(raw_bad.columns["T_K"][2].is_nan());
+        assert!(raw_bad.columns["T_K"][3].is_nan());
+        let rep_bad = inspect_parsed_dataset(&raw_bad, None, None).unwrap();
+        let (snap_bad, diag_bad) = convert_to_gas_snapshot(
+            &raw_bad,
+            &rep_bad.suggested_mapping,
+            &rep_bad.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert!(
+            diag_bad
+                .warnings
+                .iter()
+                .any(|w| w.contains("3 of 4 non-positive or non-finite temperatures")),
+            "expected 3 t_invalid cells, got {:?}",
+            diag_bad.warnings
+        );
+        assert_eq!(snap_bad.temp_k[1], 1.0e4);
+        assert_eq!(snap_bad.temp_k[2], 1.0e4);
     }
 }

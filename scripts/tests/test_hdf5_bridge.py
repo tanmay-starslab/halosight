@@ -244,3 +244,79 @@ def test_hdf5_bridge_strict_json_sanitizes_nan_and_inf() -> None:
     assert parsed["np_nan"] is None
     assert parsed["np_arr"] == [1.5, None, None, -2.0]
     assert parsed["nested"] == {"ok": 42, "bad": [None, "keep"]}
+
+
+def test_bridge_ramses_hydro_only_hdf5_physical_units(tmp_path: Path) -> None:
+    """Converted RAMSES HDF5 with only /hydro attrs (no Gadget Header/Unit*) must use
+    physical CGS /hydro units without Gadget a/h rescaling and still emit cosmology."""
+    import json
+    import h5py
+
+    bridge = _load_bridge()
+    path = tmp_path / "ramses_hydro_only.hdf5"
+    unit_l = 50.0 * bridge.UNIT_LENGTH_CM  # 50 kpc physical
+    unit_d = 2.0e-24
+    unit_v = 2.0e7  # 200 km/s
+    unit_t = unit_l / unit_v
+    aexp = 0.5
+    rho_code = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    u_code = np.array([1.5, 3.0, 4.5, 6.0], dtype=np.float32)
+    mass_code = np.array([0.01, 0.02, 0.03, 0.04], dtype=np.float32)
+    coords = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.5, 0.5, 0.5]], dtype=np.float32)
+    vels = np.array([[0.5, 0.0, 0.0], [-0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+    met = np.full(4, 0.5 * Z_SUN, dtype=np.float32)
+
+    with h5py.File(path, "w") as f:
+        hydro = f.create_group("hydro")
+        hydro.attrs["boxlen"] = 1.0
+        hydro.attrs["aexp"] = aexp
+        hydro.attrs["H0"] = 67.74
+        hydro.attrs["omega_m"] = 0.3089
+        hydro.attrs["omega_l"] = 0.6911
+        hydro.attrs["unit_l"] = unit_l
+        hydro.attrs["unit_d"] = unit_d
+        hydro.attrs["unit_t"] = unit_t
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=coords)
+        pt0.create_dataset("Velocities", data=vels)
+        pt0.create_dataset("Density", data=rho_code)
+        pt0.create_dataset("InternalEnergy", data=u_code)
+        pt0.create_dataset("Masses", data=mass_code)
+        pt0.create_dataset("Metallicity", data=met)
+
+    meta, arrays, _stars, stats = bridge.load_parttype0_multifile(str(path))
+    assert meta["code_type"] == 6
+    assert meta["redshift"] == pytest.approx(1.0)
+    assert meta["box_size_kpc"] == pytest.approx(50.0)
+    assert stats["comoving"] is True
+    assert stats["hubble"] == pytest.approx(0.6774)
+    assert stats["omega_m"] == pytest.approx(0.3089)
+    assert stats["omega_lambda"] == pytest.approx(0.6911)
+
+    # Physical displacements: 0.5 * 50 kpc = 25 kpc (no a/h scaling!).
+    pos = np.stack([arrays["x_kpc"], arrays["y_kpc"], arrays["z_kpc"]], axis=1).astype(np.float64)
+    assert np.linalg.norm(pos[1] - pos[0]) == pytest.approx(25.0, rel=1e-5)
+
+    # Physical densities: rho_code * unit_d * X_H / m_p (no h^2/a^3 scaling!).
+    want_nh = rho_code.astype(np.float64) * unit_d * bridge.XH_DEFAULT / M_P
+    np.testing.assert_allclose(arrays["nh_cm3"], want_nh, rtol=1e-5)
+
+    # Physical masses: mass_code * (unit_d * unit_l^3) / Msun (no 1/h scaling!).
+    unit_m_g = unit_d * (unit_l ** 3)
+    want_m = mass_code.astype(np.float64) * unit_m_g / bridge.MSUN_G
+    np.testing.assert_allclose(arrays["mass_msun"], want_m, rtol=1e-5)
+
+    # Velocities: 200 km/s difference (no sqrt(a) scaling!).
+    vel = np.stack([arrays["vx_kms"], arrays["vy_kms"], arrays["vz_kms"]], axis=1).astype(np.float64)
+    assert np.linalg.norm(vel[1] - vel[0]) == pytest.approx(200.0, rel=1e-5)
+
+    # CLI stats propagation
+    proc = subprocess.run(
+        [sys.executable, str(BRIDGE), "--emit-stats", "--", str(path)],
+        capture_output=True,
+        check=True,
+    )
+    line = next(ln for ln in proc.stderr.decode().splitlines() if ln.startswith("CGS_STREAM_STATS:"))
+    cli_stats = json.loads(line.split(":", 1)[1])
+    assert cli_stats["comoving"] is True
+    assert cli_stats["hubble"] == pytest.approx(0.6774)

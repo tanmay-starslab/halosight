@@ -95,7 +95,7 @@ fn cast_fixed_ray(snap: &cgs_core::GasSnapshot, info: &FixtureInfo) -> f64 {
     rc.column_densities_cm2[IonId::HI.index()]
 }
 
-fn check_format_ray_parity(kind: &str, max_rel_err: f64) {
+fn check_format_ray_parity(kind: &str, expected_format: SimFormat, max_rel_err: f64) {
     let Some((tmp, info)) = make_fixture(kind) else {
         return;
     };
@@ -103,7 +103,7 @@ fn check_format_ray_parity(kind: &str, max_rel_err: f64) {
     let _ = std::fs::remove_dir_all(&tmp);
     let (mut snap, stats) = loaded.unwrap_or_else(|e| panic!("{kind}: bridge load failed: {e}"));
 
-    assert_eq!(snap.meta.format, SimFormat::YtGeneric, "{kind}: SimFormat");
+    assert_eq!(snap.meta.format, expected_format, "{kind}: SimFormat");
     let reader = stats
         .reader
         .as_deref()
@@ -140,27 +140,32 @@ fn check_format_ray_parity(kind: &str, max_rel_err: f64) {
 
 #[test]
 fn flash_astrophysical_ray_matches_yt_within_1_percent() {
-    check_format_ray_parity("flash", 0.01);
+    check_format_ray_parity("flash", SimFormat::YtGeneric, 0.01);
 }
 
 #[test]
 fn amrex_plotfile_ray_matches_yt_within_1_percent() {
-    check_format_ray_parity("amrex", 0.01);
+    check_format_ray_parity("amrex", SimFormat::YtGeneric, 0.01);
 }
 
 #[test]
 fn cholla_hdf5_ray_matches_yt_within_1_percent() {
-    check_format_ray_parity("cholla", 0.01);
+    check_format_ray_parity("cholla", SimFormat::YtGeneric, 0.01);
 }
 
 #[test]
 fn gadget_multifile_binary_ray_matches_yt() {
     // SPH kernel deposition in yt vs nearest-cell Voronoi ray sampling in cgs-core on a 10^3
     // uniform lattice agrees well within 1% for a constant-density periodic box.
-    check_format_ray_parity("gadget_multi", 0.01);
+    check_format_ray_parity("gadget_multi", SimFormat::YtGeneric, 0.01);
 }
 
 #[test]
 fn ytdata_native_hi_ray_matches_yt_within_1_percent() {
-    check_format_ray_parity("ytdata_hi", 0.01);
+    check_format_ray_parity("ytdata_hi", SimFormat::YtGeneric, 0.01);
+}
+
+#[test]
+fn ramses_native_amr_ray_matches_yt_within_1_percent() {
+    check_format_ray_parity("ramses", SimFormat::Ramses, 0.01);
 }
