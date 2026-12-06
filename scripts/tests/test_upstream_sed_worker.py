@@ -216,6 +216,10 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert len(data["corner_marginals"]["pairs_2d"]) == 6
     assert data["reproducible_script"].strip()
     assert "@" in data["bibtex"]
+    if engine == "dsps":
+        assert "10.1093/mnras/stad456" in data["bibtex"]
+        assert "volume  = {521}" in data["bibtex"]
+        assert "pages   = {1741-1756}" in data["bibtex"]
 
 
 @pytest.mark.parametrize("sampler", ["emcee", "dynesty"])

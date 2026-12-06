@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import os
 import re
 import subprocess
@@ -626,6 +627,16 @@ def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
     return 0, []
 
 
+def check_portal_exports_invariant(root: Path) -> Tuple[int, List[str]]:
+    checker_path = Path(__file__).resolve().parent / "portal_assets" / "check_portal_exports.py"
+    spec = importlib.util.spec_from_file_location("check_portal_exports", checker_path)
+    if spec is None or spec.loader is None:
+        return 0, [f"unable to load {checker_path}"]
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.check_portal_exports(root)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit HaloSight UI & README invariants.")
     parser.add_argument(
@@ -652,6 +663,7 @@ def main() -> int:
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
         ("One tooltip system: no CSS attr() pseudo-tooltips or SVG <title>", check_single_tooltip_system),
         ("No raw native title= / .title (data-tooltip only)", check_no_raw_title),
+        ("Vendored portal ES module imports & exports resolve", check_portal_exports_invariant),
     ]
 
     all_violations: List[str] = []

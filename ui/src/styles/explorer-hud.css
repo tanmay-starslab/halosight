@@ -134,9 +134,15 @@
   gap: 2px;
 }
 
-.exp-picker-item:hover {
+.exp-picker-item:hover,
+.exp-picker-item:focus-visible {
   background: var(--bg-hover);
   border-color: var(--border-hairline);
+}
+
+.exp-picker-item:focus-visible {
+  outline: 2px solid var(--accent-border, var(--gold));
+  outline-offset: -2px;
 }
 
 .exp-picker-item.active {
@@ -170,6 +176,87 @@
 .exp-picker-item-sub {
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+/* Background Jobs Progress Chip (docked just left of Story Card) */
+.exp-activity-chip {
+  position: absolute;
+  top: 14px;
+  right: 344px;
+  z-index: 27;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+  cursor: pointer;
+  max-width: 240px;
+}
+
+.exp-activity-chip[hidden] {
+  display: none;
+}
+
+.exp-activity-chip:hover,
+.exp-activity-chip:focus-visible {
+  border-color: var(--accent-border);
+}
+
+.exp-activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.exp-activity-chip.is-busy .exp-activity-dot {
+  background: var(--gold);
+  box-shadow: 0 0 8px rgba(220, 168, 67, 0.55);
+}
+
+.exp-activity-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.exp-activity-track {
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-hairline);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.exp-activity-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--gold);
+  transition: width 220ms ease;
+}
+
+.exp-activity-fill.is-indeterminate {
+  animation: expActivityPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes expActivityPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .exp-activity-fill.is-indeterminate {
+    animation: none;
+    opacity: 0.85;
+  }
 }
 
 /* Top-Right Collapsible Story Card & 60s Guided Tour */
@@ -815,10 +902,22 @@
   font-weight: 550;
   color: var(--text-secondary);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .exp-legend-label-hi {
   text-align: right;
+}
+
+.exp-legend-unit {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.exp-legend-unit[hidden] {
+  display: none;
 }
 
 .exp-legend-bar {
@@ -829,11 +928,19 @@
   border: 1px solid var(--border-hairline);
 }
 
+.exp-legend-bar.is-empty {
+  background: var(--bg-hover);
+}
+
 /* Responsive 1024x700 Explorer HUD polish — zero overlap, zero clipping */
 @media (max-width: 1180px) {
   .exp-story-card {
     width: 280px;
     padding: 10px 12px;
+  }
+  .exp-activity-chip {
+    right: 304px;
+    max-width: 196px;
   }
   .exp-picker-trigger {
     min-width: 210px;
@@ -858,12 +965,92 @@
     font-size: 11px;
     height: 25px;
   }
-  .exp-legend-label {
+  .exp-legend-label,
+  .exp-legend-unit {
     font-size: 10px;
   }
   .exp-beam-card {
     width: 306px;
     bottom: 94px;
     left: 12px;
+  }
+}
+
+/* Tablet layout (<= 900px) */
+@media (max-width: 900px) {
+  .exp-bottom-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .exp-camera-dock {
+    align-items: center;
+  }
+  .exp-activity-chip {
+    top: 70px;
+    left: 12px;
+    right: auto;
+  }
+  .exp-beam-card {
+    bottom: 162px;
+    max-height: calc(100% - 162px - 108px);
+  }
+}
+
+/* Phone layout (<= 640px) */
+@media (max-width: 640px) {
+  .exp-picker-wrap {
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    max-width: calc(100% - 20px);
+  }
+  .exp-picker-trigger {
+    width: 100%;
+    min-width: 0;
+  }
+  .exp-picker-popover {
+    width: 100%;
+  }
+  .exp-story-card {
+    top: 66px;
+    right: 10px;
+    width: calc(100% - 20px);
+    max-height: 36vh;
+  }
+  .exp-activity-chip {
+    top: auto;
+    bottom: 164px;
+    left: 10px;
+    right: auto;
+  }
+  .exp-camera-row,
+  .exp-cta-row,
+  .exp-layer-pills {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .exp-bottom-bar {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+  }
+  .exp-beam-card {
+    left: 10px;
+    width: calc(100% - 20px);
+    bottom: 196px;
+    max-height: 36vh;
+  }
+}
+
+/* Touch targets (pointer: coarse) */
+@media (pointer: coarse) {
+  .exp-cam-btn,
+  .exp-layer-pill,
+  .exp-icon-btn,
+  .exp-activity-chip {
+    min-height: 36px;
+  }
+  .exp-picker-item {
+    min-height: 44px;
   }
 }

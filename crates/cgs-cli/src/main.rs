@@ -155,6 +155,16 @@ enum Commands {
         /// Optional fixed step size in kpc (omit for exact SALSA Voronoi bisector ray-tracing).
         #[arg(long, allow_negative_numbers = true)]
         step_kpc: Option<f64>,
+        /// Number of parallel sample points along the ray (default 512).
+        #[arg(
+            long,
+            default_value_t = 512,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=1_000_000)
+        )]
+        num_samples: usize,
+        /// Add cosmological Hubble flow H(z) (s - s_ref) to line-of-sight velocities.
+        #[arg(long, default_value_t = false)]
+        hubble_flow: bool,
         /// Resolving power R (e.g. 20000 for COS/FUV, 45000 for HIRES).
         #[arg(short = 'r', long, default_value_t = 20_000.0, allow_negative_numbers = true)]
         resolving_power: f64,
@@ -416,6 +426,9 @@ enum Commands {
         /// Optional compact-source MSA shutter LSF scale factor override (0.5..=2.5).
         #[arg(long, allow_negative_numbers = true)]
         lsf_scale: Option<f64>,
+        /// Optional 1D JWST FITS (*.fits, *.fits.gz) or CSV/TSV/ASCII spectrum file to fit.
+        #[arg(long)]
+        input: Option<std::path::PathBuf>,
         /// Print local Python msaexp bridge status instead of running template fitting.
         #[arg(long, default_value_t = false)]
         status: bool,
@@ -917,8 +930,9 @@ struct ToolkitArgs {
 #[derive(clap::Args)]
 struct MapsArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
-    snapshot: String,
+    /// Defaults to demo-cgm, or demo-<scale> when --scale is given without --snapshot.
+    #[arg(short, long)]
+    snapshot: Option<String>,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
         long,
@@ -948,6 +962,30 @@ struct MapsArgs {
     /// Full box width in units of R_200c.
     #[arg(long, allow_negative_numbers = true)]
     box_rvir: Option<f64>,
+    /// Explicit half-width in kpc (overrides default width when --box-rvir is unset).
+    #[arg(long, allow_negative_numbers = true)]
+    half_extent_kpc: Option<f64>,
+    /// Line-of-sight depth or slice thickness in units of the image width.
+    #[arg(long, allow_negative_numbers = true)]
+    depth_fac: Option<f64>,
+    /// CLOUDY ionization model grid for ion fields (e.g., c17-fg11, c23-fg20).
+    #[arg(long)]
+    model: Option<String>,
+    /// Object scale preset (ISM, CGM, ICM, IGM).
+    #[arg(long)]
+    scale: Option<String>,
+    /// Custom camera right basis vector x,y,z (must be paired with --up and --los).
+    #[arg(long, allow_hyphen_values = true)]
+    right: Option<String>,
+    /// Custom camera up basis vector x,y,z (must be paired with --right and --los).
+    #[arg(long, allow_hyphen_values = true)]
+    up: Option<String>,
+    /// Custom camera line-of-sight basis vector x,y,z (must be paired with --right and --up).
+    #[arg(long, allow_hyphen_values = true)]
+    los: Option<String>,
+    /// Write rendered map output to a file (.fits/.fit, .csv, or .json).
+    #[arg(long)]
+    out: Option<PathBuf>,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -1187,6 +1225,291 @@ pub fn format_kinematics_latex(
     lines.join("\n")
 }
 
+fn parse_nonzero_vec3(flag: &str, raw: &str) -> Result<[f64; 3], CliError> {
+    let v = parse_vec3(raw).map_err(|e| CliError::Usage(format!("Invalid {flag}: {e}")))?;
+    let norm2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if !norm2.is_finite() || norm2 <= 0.0 {
+        return Err(CliError::Usage(format!(
+            "{flag} must be a finite non-zero vector, got '{raw}'"
+        )));
+    }
+    Ok(v)
+}
+
+fn build_maps_request_body(args: &MapsArgs) -> Result<serde_json::Value, CliError> {
+    let mut req_body = serde_json::json!({
+        "field": args.field,
+        "weight": args.weight,
+        "method": args.method,
+        "view": args.view,
+        "n_pix": args.n_pix,
+    });
+    if let Some(br) = args.box_rvir {
+        if !br.is_finite() || br <= 0.0 {
+            return Err(CliError::Usage(format!(
+                "--box-rvir must be finite and > 0, got {br}"
+            )));
+        }
+        req_body["box_rvir"] = serde_json::json!(br);
+    }
+    if let Some(he) = args.half_extent_kpc {
+        if !he.is_finite() || he <= 0.0 {
+            return Err(CliError::Usage(format!(
+                "--half-extent-kpc must be finite and > 0, got {he}"
+            )));
+        }
+        req_body["half_extent_kpc"] = serde_json::json!(he);
+    }
+    if let Some(df) = args.depth_fac {
+        if !df.is_finite() || df <= 0.0 {
+            return Err(CliError::Usage(format!(
+                "--depth-fac must be finite and > 0, got {df}"
+            )));
+        }
+        req_body["depth_fac"] = serde_json::json!(df);
+    }
+    if let Some(model) = args.model.as_deref() {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage("--model must not be empty".to_string()));
+        }
+        req_body["model"] = serde_json::json!(trimmed);
+    }
+    if let Some(scale) = args.scale.as_deref() {
+        let trimmed = scale.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage("--scale must not be empty".to_string()));
+        }
+        req_body["scale"] = serde_json::json!(trimmed);
+    }
+    match (&args.right, &args.up, &args.los) {
+        (None, None, None) => {}
+        (Some(r), Some(u), Some(l)) => {
+            req_body["right"] = serde_json::json!(parse_nonzero_vec3("--right", r)?);
+            req_body["up"] = serde_json::json!(parse_nonzero_vec3("--up", u)?);
+            req_body["los"] = serde_json::json!(parse_nonzero_vec3("--los", l)?);
+        }
+        _ => {
+            return Err(CliError::Usage(
+                "--right, --up, and --los must all be specified together".to_string(),
+            ));
+        }
+    }
+    Ok(req_body)
+}
+
+fn fmt_opt_sci(val: Option<f64>) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("{v:.4e}"),
+        _ => "---".to_string(),
+    }
+}
+
+fn resolve_maps_snapshot(args: &MapsArgs) -> String {
+    if let Some(s) = args.snapshot.as_deref() {
+        return s.to_string();
+    }
+    if let Some(scale) = args.scale.as_deref() {
+        let lower = scale.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "cgm" | "icm" | "ism" | "igm") {
+            return format!("demo-{lower}");
+        }
+    }
+    "demo-cgm".to_string()
+}
+
+fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_target: &str) -> String {
+    let snap_name = body
+        .get("snapshot_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(snapshot_target);
+    let field = body
+        .get("field")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&args.field);
+    let weight = body
+        .get("weight")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&args.weight);
+    let method = body
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&args.method);
+    let view = body
+        .get("view")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&args.view);
+    let width = body
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(args.n_pix as u64);
+    let height = body
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(args.n_pix as u64);
+    let cells_used = body.get("cells_used").and_then(|v| v.as_u64()).unwrap_or(0);
+    let elapsed_ms = body
+        .get("elapsed_ms")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let half_extent = body
+        .get("half_extent_kpc")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let pixel_scale = body
+        .get("pixel_scale_kpc")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("c17-fg11");
+    let min_str = fmt_opt_sci(body.get("min").and_then(|v| v.as_f64()));
+    let max_str = fmt_opt_sci(body.get("max").and_then(|v| v.as_f64()));
+    let p5_str = fmt_opt_sci(body.get("p5").and_then(|v| v.as_f64()));
+    let p99_str = fmt_opt_sci(body.get("p99").and_then(|v| v.as_f64()));
+    let unit = body.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+    let is_log = body.get("log").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    format!(
+        "2D Map | snapshot={snap_name} | field={field} | weight={weight} | method={method} | view={view} | size={width}x{height} ({cells_used} cells, {elapsed_ms:.2} ms)\n\
+         Extent:  half_extent={half_extent:.2} kpc | pixel_scale={pixel_scale:.3} kpc/px | model={model}\n\
+         Range:   min={min_str} | max={max_str} | p5={p5_str} | p99={p99_str} [{unit}] (log={is_log})"
+    )
+}
+
+fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'static str), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "fits" || ext == "fit" {
+        let width = body
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| CliError::Runtime("Map response missing 'width'".to_string()))?
+            as usize;
+        let height = body
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| CliError::Runtime("Map response missing 'height'".to_string()))?
+            as usize;
+        let values_arr = body
+            .get("values")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CliError::Runtime("Map response missing 'values'".to_string()))?;
+        let values: Vec<f32> = values_arr
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .filter(|x| x.is_finite())
+                    .map(|x| x as f32)
+                    .unwrap_or(f32::NAN)
+            })
+            .collect();
+        let field_map = cgs_core::maps::FieldMap {
+            snapshot_name: body
+                .get("snapshot_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("snapshot")
+                .to_string(),
+            field: body
+                .get("field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("nH")
+                .to_string(),
+            weight: body
+                .get("weight")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mass")
+                .to_string(),
+            method: body
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("column")
+                .to_string(),
+            deposition: body
+                .get("deposition")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fast")
+                .to_string(),
+            unit: body
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            log: body.get("log").and_then(|v| v.as_bool()).unwrap_or(false),
+            view: body
+                .get("view")
+                .and_then(|v| v.as_str())
+                .unwrap_or("xy")
+                .to_string(),
+            width,
+            height,
+            half_extent_kpc: body
+                .get("half_extent_kpc")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            pixel_scale_kpc: body
+                .get("pixel_scale_kpc")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0),
+            depth_kpc: body.get("depth_kpc").and_then(|v| v.as_f64()),
+            redshift: body.get("redshift").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rvir_kpc: body.get("rvir_kpc").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            cells_used: body.get("cells_used").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            min: body.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
+            max: body.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
+            p5: body.get("p5").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
+            p99: body.get("p99").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
+            values,
+            elapsed_ms: body.get("elapsed_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            model: "",
+            model_label: "",
+            hi_source: "",
+        };
+        let bytes = cgs_core::maps::export_field_map_fits(&field_map);
+        std::fs::write(path, &bytes).map_err(|e| {
+            CliError::Runtime(format!("Failed to write FITS map '{}': {e}", path.display()))
+        })?;
+        Ok((bytes.len(), "FITS"))
+    } else if ext == "csv" {
+        let width = body
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| CliError::Runtime("Map response missing 'width'".to_string()))?
+            as usize;
+        let values_arr = body
+            .get("values")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CliError::Runtime("Map response missing 'values'".to_string()))?;
+        let mut out = String::new();
+        for row in values_arr.chunks(width.max(1)) {
+            for (idx, v) in row.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Some(x) = v.as_f64().filter(|x| x.is_finite()) {
+                    out.push_str(&format!("{x}"));
+                }
+            }
+            out.push('\n');
+        }
+        std::fs::write(path, out.as_bytes()).map_err(|e| {
+            CliError::Runtime(format!("Failed to write CSV map '{}': {e}", path.display()))
+        })?;
+        Ok((out.len(), "CSV"))
+    } else {
+        let json_str = serde_json::to_string_pretty(body)?;
+        let bytes = format!("{json_str}\n");
+        std::fs::write(path, bytes.as_bytes()).map_err(|e| {
+            CliError::Runtime(format!("Failed to write JSON map '{}': {e}", path.display()))
+        })?;
+        Ok((bytes.len(), "JSON"))
+    }
+}
+
 fn parse_vec3(s: &str) -> Result<[f64; 3], String> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 3 {
@@ -1232,6 +1555,81 @@ fn validate_raycast_params(
         return Err(format!("--snr must be between {s_lo} and {s_hi}, got {snr}"));
     }
     Ok(())
+}
+
+fn resolve_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit
+        .or_else(|| {
+            std::env::var("CGS_CACHE_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(default_cache_dir)
+}
+
+fn local_app_state() -> AppState {
+    AppState::new("ui/dist".to_string(), resolve_cache_dir(None))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn serve_startup_warnings(ui_dir: &str, host: &str, bind: &str, has_auth_token: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !Path::new(ui_dir).is_dir() {
+        warnings.push(format!(
+            "--ui-dir '{ui_dir}' not found; static UI assets will not be served"
+        ));
+    }
+    if !is_loopback_host(host) && !has_auth_token {
+        warnings.push(format!(
+            "binding to non-loopback address '{bind}' without CGS_AUTH_TOKEN; API routes are unauthenticated"
+        ));
+    }
+    warnings
+}
+
+fn classify_toolkit_error(prefix: Option<&str>, err: String) -> CliError {
+    let lower = err.to_ascii_lowercase();
+    let is_runtime = [
+        "failed to spawn",
+        "failed to write",
+        "failed to read",
+        "stdin",
+        "stdout",
+        "i/o error",
+        "io error",
+        "timed out",
+        "timeout",
+        "did not converge",
+        "failed to converge",
+        "internal error",
+        "panicked",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let formatted = match prefix {
+        Some(p) => format!("{p}: {err}"),
+        None => err,
+    };
+    if is_runtime {
+        CliError::Runtime(formatted)
+    } else {
+        CliError::Usage(formatted)
+    }
 }
 
 fn format_bind_addr(host: &str, port: u16) -> String {
@@ -1496,6 +1894,48 @@ fn fmt_log_n(sp: &cgs_core::IonSpectrum, none: &str, prec: usize) -> String {
     }
 }
 
+fn format_raycast_json(
+    rc: &cgs_core::RayCastResult,
+    num_cells: usize,
+    kdtree_build_ms: f64,
+    total_dl_kpc: f64,
+    spectra: &[cgs_core::IonSpectrum],
+    kinematics: &[SpectrumKinematics],
+) -> Result<serde_json::Value, CliError> {
+    let mut spectra_json = Vec::with_capacity(spectra.len());
+    for sp in spectra {
+        let mut val = serde_json::to_value(sp)?;
+        let col = rc.column_densities_cm2[sp.ion.index()];
+        if col <= 0.0 || !sp.log10_n_cm2.is_finite() || sp.log10_n_cm2 <= 0.0 {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("log10_n_cm2".to_string(), serde_json::Value::Null);
+            }
+        }
+        spectra_json.push(val);
+    }
+    let mut kinematics_json = Vec::with_capacity(kinematics.len());
+    for kin in kinematics {
+        let mut val = serde_json::to_value(kin)?;
+        if !kin.log_n_aod.is_finite() || kin.log_n_aod <= 0.0 {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("log_n_aod".to_string(), serde_json::Value::Null);
+            }
+        }
+        kinematics_json.push(val);
+    }
+    Ok(serde_json::json!({
+        "raycast_ms": rc.elapsed_ms,
+        "kdtree_build_ms": kdtree_build_ms,
+        "num_cells": num_cells,
+        "num_segments": rc.samples.len(),
+        "total_dl_kpc": total_dl_kpc,
+        "total_nh_cm2": rc.total_nh_cm2,
+        "column_densities_cm2": rc.column_densities_cm2,
+        "spectra": spectra_json,
+        "kinematics": kinematics_json,
+    }))
+}
+
 fn format_raycast_csv(
     spectra: &[cgs_core::IonSpectrum],
     kinematics: &[SpectrumKinematics],
@@ -1527,6 +1967,847 @@ fn format_raycast_csv(
         ));
     }
     lines.join("\n")
+}
+
+fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
+    match slug {
+        "agama" => Some(&[
+            "preset_id",
+            "df_kind",
+            "bulge_mass_msun",
+            "bulge_scale_kpc",
+            "disk_mass_msun",
+            "disk_scale_r_kpc",
+            "disk_scale_z_kpc",
+            "halo_mass_msun",
+            "halo_scale_kpc",
+            "sigma_r0_kms",
+            "sigma_z0_kms",
+            "r_sigma_kpc",
+            "dpl_slope_in",
+            "dpl_slope_out",
+            "dpl_j0_kpc_kms",
+            "r_min_kpc",
+            "r_max_kpc",
+            "n_iterations",
+            "n_radial",
+            "n_particles",
+            "seed",
+        ]),
+        "arepo-sublink" => Some(&[
+            "preset",
+            "run_name",
+            "z_final",
+            "z_start",
+            "log10_m200_msun",
+            "log10_mstar_msun",
+            "log10_mbh_msun",
+            "target_gas_mass_msun",
+            "courant_fac",
+            "mesh_regularization",
+            "chi_0",
+            "chi_beta",
+            "eps_kin_max",
+            "f_edd_now",
+            "major_merger_count",
+            "minor_merger_count",
+            "num_snapshots",
+            "num_density_bins",
+        ]),
+        "athena" => Some(&[
+            "preset",
+            "run_name",
+            "riemann_solver",
+            "slope_limiter",
+            "nx",
+            "ny",
+            "gamma",
+            "cfl",
+            "t_end",
+            "b0",
+            "perturbation",
+            "max_steps",
+        ]),
+        "bagpipes" => Some(&[
+            "preset_id",
+            "redshift",
+            "sfh_kind",
+            "log10_mass_formed",
+            "metallicity_zsun",
+            "tau_gyr",
+            "alpha",
+            "beta",
+            "age_gyr",
+            "include_nebular",
+            "log_u",
+            "dust_law",
+            "av_mag",
+            "salim_delta",
+            "salim_bump",
+            "dust_eta",
+            "velocity_dispersion_kms",
+            "spec_snr",
+            "phot_snr",
+            "seed",
+        ]),
+        "camb-class" => Some(&[
+            "preset",
+            "code_target",
+            "nonlinear_model",
+            "h0",
+            "omega_b_h2",
+            "omega_c_h2",
+            "tau_reio",
+            "ln10_10_as",
+            "n_s",
+            "sum_mnu_ev",
+            "n_eff",
+            "w0",
+            "wa",
+            "r_tensor",
+            "redshift_pk",
+            "l_max",
+            "num_k",
+            "run_label",
+        ]),
+        "cigale" => Some(&[
+            "preset",
+            "redshift",
+            "log10_mstar_msun",
+            "sfr_msun_yr",
+            "age_gyr",
+            "tau_main_gyr",
+            "metallicity",
+            "av_mag",
+            "uv_bump_amplitude",
+            "powerlaw_slope",
+            "dust_model",
+            "q_pah",
+            "u_min",
+            "gamma_dust",
+            "alpha_dale",
+            "agn_model",
+            "frac_agn",
+            "viewing_angle_deg",
+            "tau_97",
+            "q_ir",
+            "alpha_sync",
+            "r_agn_radio",
+            "num_points",
+        ]),
+        "cloudy" => Some(&[
+            "title",
+            "sed",
+            "redshift",
+            "log_nh",
+            "log_z_sun",
+            "log_t_eval",
+            "log_u",
+            "stop_column_density",
+            "stop_temperature_k",
+            "include_cmb",
+            "cosmic_rays",
+            "grains",
+            "blackbody_temp_k",
+            "agn_alpha_ox",
+            "constant_temperature_log",
+            "t_grid_points",
+        ]),
+        "colossus" => Some(&[
+            "cosmology_name",
+            "omega_m",
+            "omega_b",
+            "h",
+            "sigma8",
+            "n_s",
+            "redshift",
+            "log10_halo_mass",
+            "gamma_accretion",
+            "mdef",
+            "hmf_model",
+            "conc_model",
+            "include_bao",
+            "grid_points",
+        ]),
+        "dsps" => Some(&[
+            "preset_id",
+            "redshift",
+            "lgm_halo",
+            "lgm_crit",
+            "lg_eps_ms",
+            "t_quench_gyr",
+            "dt_quench_gyr",
+            "lg_q_drop",
+            "lg_z_solar",
+            "a_v",
+            "dust_law",
+            "filter_suite",
+            "n_time",
+            "n_wave",
+        ]),
+        "eazy-sextractor" => Some(&["eazy", "sextractor", "engine_mode"]),
+        "emcee-dynesty" => Some(&[
+            "preset",
+            "model",
+            "n_walkers",
+            "n_steps",
+            "burn_in_frac",
+            "stretch_a",
+            "n_live",
+            "dlogz_tol",
+            "dynamic_nested",
+            "noise_scale",
+            "n_data",
+            "seed",
+        ]),
+        "enzo-grackle" => Some(&[
+            "preset",
+            "run_name",
+            "redshift",
+            "log10_z_solar",
+            "log10_nh_cm3",
+            "temperature_k",
+            "j21_lw",
+            "uv_background",
+            "primordial_chemistry",
+            "metal_cooling",
+            "box_size_mpc_h",
+            "root_grid_dim",
+            "max_amr_level",
+            "jeans_refinement_cells",
+            "overdensity_refine_factor",
+            "hubble_h",
+            "omega_m",
+            "omega_b",
+        ]),
+        "galapy" => Some(&[
+            "preset_id",
+            "sfh_kind",
+            "age_gyr",
+            "tau_star_gyr",
+            "psi_max_msun_yr",
+            "sigma_lognormal",
+            "metallicity_z",
+            "redshift",
+            "t_esc_myr",
+            "tau_v_bc",
+            "tau_v_ism",
+            "slope_bc",
+            "slope_ism",
+            "uv_bump_amp",
+            "t_dust_bc_k",
+            "t_dust_ism_k",
+            "beta_bc",
+            "beta_ism",
+            "f_pah",
+            "include_radio",
+            "alpha_sync",
+            "q_ir_offset",
+            "include_igm",
+        ]),
+        "galax" => Some(&[
+            "preset_id",
+            "potential",
+            "initial",
+            "integrator",
+            "t_total_gyr",
+            "n_steps",
+            "stream",
+            "compute_gradients",
+        ]),
+        "galfit" => Some(&[
+            "preset",
+            "image",
+            "width",
+            "height",
+            "psf_fwhm_px",
+            "mag_zeropoint",
+            "plate_scale_arcsec",
+            "snr",
+            "seed",
+            "include_exp_disk",
+            "initial_sersic",
+            "initial_exp_disk",
+            "max_iter",
+            "object_name",
+        ]),
+        "galpy-gala" => Some(&[
+            "preset_id",
+            "potential",
+            "initial",
+            "integrator",
+            "t_total_gyr",
+            "n_steps",
+            "stream",
+        ]),
+        "gizmo-fire" => Some(&[
+            "preset",
+            "halo_id",
+            "log_mvir_msun",
+            "log_mstar_msun",
+            "redshift",
+            "gas_fraction",
+            "metallicity_zsun",
+            "burstiness_dex",
+            "sigma_gas_msun_pc2",
+            "feedback_boost",
+            "cr_feedback",
+            "sfh_window_gyr",
+            "n_sfh_bins",
+            "n_radial_bins",
+            "seed",
+        ]),
+        "grizli" => Some(&[
+            "preset_id",
+            "grism",
+            "z_true",
+            "z_min",
+            "z_max",
+            "n_z_grid",
+            "position_angles_deg",
+            "continuum_mag_ab",
+            "uv_slope_beta",
+            "r_eff_arcsec",
+            "sersic_n",
+            "axis_ratio",
+            "line_flux_ha_1e17",
+            "line_flux_oiii_1e17",
+            "line_flux_oii_1e17",
+            "line_r_eff_scale",
+            "contam_strength",
+            "contam_offset_pix",
+            "exposure_s",
+            "snr_scale",
+            "seed",
+        ]),
+        "halotools" => Some(&[
+            "preset",
+            "log_m_min",
+            "sigma_log_m",
+            "log_m0",
+            "log_m1",
+            "alpha",
+            "modulate_with_cen",
+            "redshift",
+            "pi_max_mpc_h",
+            "sat_conc_ratio",
+            "halo_model",
+            "omega_m",
+            "omega_b",
+            "h",
+            "sigma_8",
+            "n_s",
+        ]),
+        "halox" => Some(&[
+            "preset_id",
+            "omega_m",
+            "omega_b",
+            "h",
+            "sigma8",
+            "n_s",
+            "redshift",
+            "log10_m_min",
+            "log10_m_max",
+            "mdef",
+            "hmf_model",
+            "conc_model",
+            "include_bao",
+            "n_mass_bins",
+        ]),
+        "lenstronomy" => Some(&[
+            "preset",
+            "z_lens",
+            "z_source",
+            "h0_kms_mpc",
+            "omega_m",
+            "theta_e_arcsec",
+            "axis_ratio_q",
+            "lens_pa_deg",
+            "gamma_ext",
+            "gamma_ext_pa_deg",
+            "subhalo_enabled",
+            "subhalo_log10_m200",
+            "subhalo_c200",
+            "subhalo_x_arcsec",
+            "subhalo_y_arcsec",
+            "source_x_arcsec",
+            "source_y_arcsec",
+            "source_r_eff_arcsec",
+            "source_sersic_n",
+            "source_axis_ratio",
+            "source_pa_deg",
+            "fov_half_arcsec",
+            "grid_size",
+        ]),
+        "linetools" => Some(&[
+            "preset_id",
+            "z_abs",
+            "transitions",
+            "v_window_kms",
+            "v_int_min_kms",
+            "v_int_max_kms",
+            "resolving_power",
+            "snr",
+            "seed",
+            "catalog_query",
+            "catalog_lambda_min_a",
+            "catalog_lambda_max_a",
+            "spectrum",
+            "synthetic_components",
+        ]),
+        "mesa" => Some(&[
+            "preset",
+            "initial_mass_msun",
+            "metallicity_z",
+            "overshoot_f_ov",
+            "wind_scheme",
+            "wind_eta",
+            "mixing_length_alpha",
+            "n_steps",
+            "project_name",
+        ]),
+        "msaexp" => Some(&[
+            "preset_id",
+            "grating",
+            "true_redshift",
+            "z_min",
+            "z_max",
+            "snr_continuum",
+            "continuum_ujy",
+            "line_strength",
+            "dust_ebv",
+            "velocity_disp_kms",
+            "lsf_scale",
+            "n_spline",
+            "seed",
+            "custom_wave_um",
+            "custom_flux_ujy",
+            "custom_err_ujy",
+        ]),
+        "phoebe" => Some(&[
+            "preset",
+            "target_name",
+            "morphology",
+            "passband",
+            "period_days",
+            "m1_msun",
+            "mass_ratio_q",
+            "r1_rsun",
+            "r2_rsun",
+            "fillout_factor",
+            "teff1_k",
+            "teff2_k",
+            "inclination_deg",
+            "eccentricity",
+            "omega_deg",
+            "gamma_kms",
+            "ld1_u1",
+            "ld1_u2",
+            "ld2_u1",
+            "ld2_u2",
+            "albedo1",
+            "albedo2",
+            "third_light",
+            "include_ellipsoidal",
+            "include_reflection",
+            "include_beaming",
+            "n_phases",
+            "lc_noise_ppm",
+            "rv_noise_kms",
+            "seed",
+        ]),
+        "pianistpy" => Some(&[
+            "preset_id",
+            "profile",
+            "mass_msun",
+            "r_s_kpc",
+            "dehnen_gamma",
+            "anisotropy",
+            "r_a_kpc",
+            "beta_0",
+            "r_t_kpc",
+            "smooth_truncation",
+            "n_radial",
+            "n_particles",
+            "seed",
+        ]),
+        "powderday" => Some(&[
+            "preset_id",
+            "snapshot_suite",
+            "log10_mstar_msun",
+            "sfr_msun_yr",
+            "metallicity_z_solar",
+            "dust_to_metals_ratio",
+            "gas_fraction",
+            "r_eff_kpc",
+            "inclination_deg",
+            "redshift",
+            "dust_law",
+            "include_nebular",
+            "include_pah",
+            "firefly_snr",
+            "n_sed_bins",
+            "image_size",
+            "seed",
+        ]),
+        "ppxf" => Some(&[
+            "preset",
+            "true_v_kms",
+            "true_sigma_kms",
+            "true_h3",
+            "true_h4",
+            "true_gas_v_kms",
+            "true_gas_sigma_kms",
+            "gas_scale",
+            "snr",
+            "seed",
+            "degree",
+            "mdegree",
+            "fit_gas",
+            "tie_gas_kinematics",
+            "fit_moments_4",
+            "velscale_kms",
+            "wavelength_a",
+            "flux",
+            "flux_err",
+        ]),
+        "prospector" => Some(&[
+            "preset",
+            "redshift",
+            "log_mass",
+            "logzsol",
+            "sfh_model",
+            "logsfr_ratios",
+            "tage_gyr",
+            "tau_gyr",
+            "dust2",
+            "dust_index",
+            "dust1_fraction",
+            "fagn",
+            "agn_tau",
+            "add_neb_emission",
+            "gas_logu",
+            "gas_logz",
+            "mock_snr",
+            "seed",
+            "observed_photometry",
+        ]),
+        "pyigm" => Some(&[
+            "preset_id",
+            "cddf_model",
+            "redshift",
+            "log_nhi_min",
+            "log_nhi_max",
+            "n_cddf_bins",
+            "gamma_z",
+            "dpl_log_n_star",
+            "dpl_beta_1",
+            "dpl_beta_2",
+            "z_min",
+            "z_max",
+            "n_z_bins",
+            "r_vir_kpc",
+            "log_mstar",
+            "log_nhi_threshold",
+            "galaxy_population",
+            "n_cgm_bins",
+        ]),
+        "pynbody-tangos" => Some(&[
+            "target_name",
+            "sim_format",
+            "snapshot_path",
+            "halo_id",
+            "alignment",
+            "align_radius_kpc",
+            "log_m200_msun",
+            "concentration",
+            "log_mstar_msun",
+            "bulge_fraction",
+            "disk_scale_kpc",
+            "bulge_scale_kpc",
+            "gas_fraction",
+            "sigma_gas_kms",
+            "spin_lambda",
+            "redshift",
+            "n_radial_bins",
+            "r_max_kpc",
+            "tangos_db_name",
+            "n_tree_steps",
+            "major_merger_z",
+        ]),
+        "pyneb" => Some(&[
+            "preset",
+            "engine_mode",
+            "primary_temp_diag",
+            "primary_density_diag",
+            "ratio_o3_4363_5007",
+            "ratio_n2_5755_6584",
+            "ratio_s2_6716_6731",
+            "ratio_o2_3729_3726",
+            "ratio_ar4_4711_4740",
+            "flux_o3_5007_hb",
+            "flux_o2_3727_hb",
+            "flux_n2_6584_hb",
+            "flux_s2_6724_hb",
+            "flux_he2_4686_hb",
+            "grid_points",
+        ]),
+        "radex" => Some(&[
+            "preset",
+            "target_name",
+            "molecule",
+            "geometry",
+            "t_kin_k",
+            "log_n_h2",
+            "log_col_density",
+            "line_width_kms",
+            "t_bg_k",
+        ]),
+        "ramses" => Some(&[
+            "preset",
+            "run_name",
+            "cosmo_enabled",
+            "box_len_mpc_h",
+            "redshift",
+            "levelmin",
+            "levelmax",
+            "m_refine",
+            "jeans_ncells",
+            "t_floor_k",
+            "gamma_poly",
+            "n_star_cm3",
+            "mach_number",
+            "virial_alpha",
+            "b_turb",
+            "plasma_beta",
+            "eps_star_base",
+            "rt_enabled",
+            "mhd_enabled",
+        ]),
+        "rascas" => Some(&[
+            "preset_id",
+            "line",
+            "instrument",
+            "redshift",
+            "log_nhi_cm2",
+            "v_exp_kms",
+            "v_turb_kms",
+            "temperature_k",
+            "tau_dust",
+            "halo_scale_kpc",
+            "inclination_deg",
+            "v_rot_kms",
+            "luminosity_erg_s",
+            "n_spatial",
+            "n_vel",
+            "fov_arcsec",
+            "v_half_window_kms",
+            "n_photons",
+            "seed",
+        ]),
+        "rbcodes" => Some(&[
+            "preset_id",
+            "instrument",
+            "transition_name",
+            "rest_wavelength_a",
+            "f_osc",
+            "gamma_s_inv",
+            "z_abs",
+            "continuum_basis",
+            "poly_order",
+            "sigma_clip_low",
+            "sigma_clip_high",
+            "max_clip_iters",
+            "v_min_kms",
+            "v_max_kms",
+            "slice_half_width_kms",
+            "snr",
+            "seed",
+            "components",
+            "custom_spectrum",
+            "prefer_python_bridge",
+        ]),
+        "rebound" => Some(&[
+            "preset",
+            "integrator",
+            "t_end",
+            "dt",
+            "n_samples",
+            "softening",
+            "perturber_inclination_deg",
+            "perturber_eccentricity",
+            "mass_ratio_scale",
+            "enable_megno",
+        ]),
+        "rockstar" => Some(&[
+            "title",
+            "preset_id",
+            "log_host_mass",
+            "redshift",
+            "concentration",
+            "target_spin",
+            "n_subhalos",
+            "n_particles",
+            "fof_linking_length",
+            "fof_fraction",
+            "min_halo_particles",
+            "unbound_threshold",
+            "mass_definition",
+            "include_major_merger",
+            "h0",
+            "omega_m",
+            "omega_l",
+            "mah_snapshots",
+            "seed",
+        ]),
+        "skirt" => Some(&[
+            "preset",
+            "inclination_deg",
+            "log10_mstar_msun",
+            "sfr_msun_yr",
+            "dust_to_metal_ratio",
+            "log10_mdust_msun",
+            "scale_radius_kpc",
+            "dust_scale_height_kpc",
+            "stellar_scale_height_kpc",
+            "dust_mix",
+            "dust_beta",
+            "redshift",
+            "optical_band_um",
+            "alma_band_um",
+            "map_size",
+            "num_photons",
+        ]),
+        "smart" => Some(&[
+            "preset_id",
+            "redshift",
+            "initial_params",
+            "photometry",
+            "snr_synth",
+            "n_walkers",
+            "n_steps",
+            "burn_in_frac",
+            "seed",
+        ]),
+        "swift" => Some(&[
+            "preset",
+            "redshift",
+            "log_m500c_msun",
+            "box_size_cmpc",
+            "log_mgas_msun",
+            "agn_mode",
+            "agn_delta_t_log10",
+            "agn_feedback_scale",
+            "sn_feedback_scale",
+            "snapshot_id",
+            "catalog_id",
+        ]),
+        "thor" => Some(&[
+            "preset_id",
+            "line",
+            "log10_column_density_cm2",
+            "temperature_k",
+            "v_turb_kms",
+            "v_exp_kms",
+            "velocity_profile",
+            "tau_dust",
+            "dust_albedo",
+            "r_inner_kpc",
+            "r_outer_kpc",
+            "density_slope",
+            "intrinsic_fwhm_kms",
+            "redshift",
+            "log10_luminosity_erg_s",
+            "n_voronoi_cells",
+            "n_photons",
+            "core_skipping",
+            "x_crit_override",
+            "seed",
+        ]),
+        "trident-yt" => Some(&[
+            "sim_code",
+            "snapshot_path",
+            "ray_start",
+            "ray_end",
+            "impact_param_kpc",
+            "r200_kpc",
+            "log_m200_msun",
+            "redshift",
+            "instrument",
+            "snr",
+            "ions",
+            "plot",
+            "salsa",
+        ]),
+        "voigtfit" => Some(&[
+            "preset_id",
+            "z_sys",
+            "resolving_power",
+            "lsf_mode",
+            "snr",
+            "v_half_kms",
+            "n_pixels",
+            "line_tags",
+            "components",
+            "run_lm_fit",
+            "fit_temperature",
+            "max_iter",
+            "seed",
+            "observed_lines",
+        ]),
+        "vpfit" => Some(&[
+            "preset",
+            "z_sys",
+            "resolving_power",
+            "snr",
+            "vel_min_kms",
+            "vel_max_kms",
+            "dv_kms",
+            "seed",
+            "ions",
+            "tie_groups",
+            "components",
+            "allow_empty_components",
+            "observed_spectra",
+        ]),
+        "xspec" => Some(&[
+            "preset",
+            "instrument",
+            "statistic",
+            "exposure_ks",
+            "num_bins",
+            "noise_seed",
+            "run_fit",
+            "params",
+            "observed_counts_per_s_kev",
+        ]),
+        _ => None,
+    }
+}
+
+fn validate_toolkit_payload_keys(slug: &str, payload: &serde_json::Value) -> Result<(), CliError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(CliError::Usage(
+            "--payload must decode to a JSON object".to_string(),
+        ));
+    };
+    let Some(allowed) = allowed_toolkit_payload_keys(slug) else {
+        return Err(CliError::Usage(format!("Unknown toolkit slug '{slug}'")));
+    };
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(CliError::Usage(format!(
+            "Unknown payload key(s) for toolkit '{slug}': {}. Allowed keys: {}",
+            unknown.join(", "),
+            allowed.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn parse_toolkit_payload(raw: Option<&str>) -> Result<serde_json::Value, CliError> {
@@ -1708,14 +2989,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
             tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-            let resolved_cache_dir = cache_dir
-                .or_else(|| {
-                    std::env::var("CGS_CACHE_DIR")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(default_cache_dir);
+            let resolved_cache_dir = resolve_cache_dir(cache_dir);
             let resolved_portals_dir = portals_dir
                 .or_else(|| {
                     std::env::var("CGS_PORTALS_DIR")
@@ -1725,8 +2999,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 })
                 .unwrap_or_else(|| PathBuf::from("portals"));
 
+            let bind = format_bind_addr(&host, port);
             let state =
-                AppState::new(ui_dir, resolved_cache_dir).with_portals_dir(resolved_portals_dir);
+                AppState::new(&ui_dir, resolved_cache_dir).with_portals_dir(resolved_portals_dir);
+            for warning in serve_startup_warnings(&ui_dir, &host, &bind, state.auth_token.is_some())
+            {
+                tracing::warn!("{warning}");
+                eprintln!("warning: {warning}");
+            }
             if let Some(snap_target) = snapshot {
                 let snap = load_snap(&snap_target, demo_cells)?;
                 let resp = state.load_snapshot_blocking(snap, snap_target);
@@ -1738,8 +3018,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     resp.kdtree_build_ms
                 );
             }
-            let bind = format_bind_addr(&host, port);
-            serve(&bind, state).await?;
+            serve(&bind, state)
+                .await
+                .map_err(|e| CliError::Runtime(format!("Failed to bind/serve on '{bind}': {e}")))?;
         }
 
         Commands::Bench {
@@ -1919,6 +3200,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             direction,
             length,
             step_kpc,
+            num_samples,
+            hubble_flow,
             resolving_power,
             snr,
             fit,
@@ -1937,9 +3220,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 direction: dir,
                 length_kpc: length,
                 step_kpc,
-                num_samples: Some(512),
+                num_samples: Some(num_samples),
                 redshift: Some(snap.meta.redshift),
-                hubble_flow: false,
+                hubble_flow,
             };
             let rc = idx.cast_ray(&snap, &ray);
             if rc.samples.is_empty() {
@@ -1975,20 +3258,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else if csv {
                 print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics));
             } else if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "raycast_ms": rc.elapsed_ms,
-                        "kdtree_build_ms": idx.build_ms,
-                        "num_cells": snap.len(),
-                        "num_segments": rc.samples.len(),
-                        "total_dl_kpc": total_dl_kpc,
-                        "total_nh_cm2": rc.total_nh_cm2,
-                        "column_densities_cm2": rc.column_densities_cm2,
-                        "spectra": spectra,
-                        "kinematics": kinematics
-                    }))?
-                );
+                let payload = format_raycast_json(
+                    &rc,
+                    snap.len(),
+                    idx.build_ms,
+                    total_dl_kpc,
+                    &spectra,
+                    &kinematics,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 let log_nh = if rc.total_nh_cm2 > 0.0 {
                     format!("{:.2}", rc.total_nh_cm2.log10())
@@ -2209,7 +3487,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.line_flux_oii_1e17 = v;
             }
 
-            let res = run_grizli_toolkit(&req).map_err(CliError::Usage)?;
+            let res = run_grizli_toolkit(&req)
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2340,7 +3619,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::galapy_toolkit::run_galapy_toolkit(&req)
-                    .map_err(CliError::Usage)?;
+                    .map_err(|e| classify_toolkit_error(None, e))?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -2455,7 +3734,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
 
             let res = run_galax_toolkit(&req)
-                .map_err(|e| CliError::Usage(format!("galax run failed: {e}")))?;
+                .map_err(|e| classify_toolkit_error(Some("galax run failed"), e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if python {
@@ -2597,7 +3876,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.n_mass_bins = n;
             }
 
-            let res = run_halox_toolkit(&req).map_err(CliError::Usage)?;
+            let res = run_halox_toolkit(&req)
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2729,7 +4009,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
             }
 
-            let res = run_dsps_toolkit(&req).map_err(CliError::Usage)?;
+            let res = run_dsps_toolkit(&req)
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2859,7 +4140,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.firefly_snr = v;
             }
 
-            let res = run_powderday_toolkit(&req).map_err(CliError::Usage)?;
+            let res = run_powderday_toolkit(&req)
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2895,6 +4177,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             dust_ebv,
             line_strength,
             lsf_scale,
+            input,
             status,
             json,
         } => {
@@ -2942,8 +4225,38 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(v) = lsf_scale {
                 req.lsf_scale = v;
             }
+            if let Some(ref path) = input {
+                let raw = std::fs::read(path).map_err(|e| {
+                    CliError::Usage(format!(
+                        "Failed to read msaexp input '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_fits = raw.starts_with(b"SIMPLE  =")
+                    || raw.starts_with(&[0x1f, 0x8b])
+                    || matches!(ext.as_str(), "fits" | "fit" | "fts" | "gz");
+                let (w, f, e) = if is_fits {
+                    cgs_core::msaexp_toolkit::parse_jwst_fits_spectrum(&raw)
+                        .map_err(|err| CliError::Usage(format!("FITS parse error: {err}")))?
+                } else {
+                    let text = std::str::from_utf8(&raw).map_err(|err| {
+                        CliError::Usage(format!("Invalid UTF-8 in CSV spectrum: {err}"))
+                    })?;
+                    cgs_core::msaexp_toolkit::parse_jwst_csv_spectrum(text)
+                        .map_err(|err| CliError::Usage(format!("CSV parse error: {err}")))?
+                };
+                req.preset_id = "custom".to_string();
+                req.custom_wave_um = Some(w);
+                req.custom_flux_ujy = Some(f);
+                req.custom_err_ujy = Some(e);
+            }
             let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
-                .map_err(|e| CliError::Usage(format!("msaexp error: {e}")))?;
+                .map_err(|e| classify_toolkit_error(Some("msaexp error"), e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -3058,7 +4371,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
             }
             let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)
-                .map_err(CliError::Usage)?;
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if python {
                 print_with_single_trailing_newline(&res.run_pyigm_py);
             } else if json {
@@ -3134,7 +4447,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )?;
 
             let result = run_pianistpy_toolkit(&req)
-                .map_err(|e| CliError::Usage(format!("pianistpy: {e}")))?;
+                .map_err(|e| classify_toolkit_error(Some("pianistpy"), e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -3261,7 +4574,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 };
 
                 let result = run_agama_toolkit(&req)
-                    .map_err(|e| CliError::Usage(format!("agama: {e}")))?;
+                    .map_err(|e| classify_toolkit_error(Some("agama"), e))?;
                 if python {
                     print_with_single_trailing_newline(&result.run_agama_py);
                 } else if json {
@@ -3368,7 +4681,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.catalog_query = catalog_query;
 
                 let res = cgs_core::linetools_toolkit::run_linetools_toolkit(&req)
-                    .map_err(CliError::Usage)?;
+                    .map_err(|e| classify_toolkit_error(None, e))?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -3495,7 +4808,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::rascas_toolkit::run_rascas_toolkit(&req)
-                    .map_err(CliError::Usage)?;
+                    .map_err(|e| classify_toolkit_error(None, e))?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -3584,7 +4897,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     req.seed = sd;
                 }
                 let res = cgs_core::smart_toolkit::run_smart_toolkit(&req)
-                    .map_err(|e| CliError::Usage(format!("SMART toolkit error: {e}")))?;
+                    .map_err(|e| classify_toolkit_error(Some("SMART toolkit error"), e))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
@@ -3660,7 +4973,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 req.run_lm_fit = false;
             }
             let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)
-                .map_err(CliError::Usage)?;
+                .map_err(|e| classify_toolkit_error(None, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else if latex {
@@ -3779,7 +5092,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
 
                 let res = cgs_core::thor_toolkit::run_thor_toolkit(&req)
-                    .map_err(|e| CliError::Usage(format!("THOR MCRT error: {e}")))?;
+                    .map_err(|e| classify_toolkit_error(Some("THOR MCRT error"), e))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
@@ -3904,7 +5217,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
 
             let res = cgs_core::rbcodes_toolkit::run_rbcodes_toolkit(&req)
-                .map_err(|e| CliError::Usage(format!("rbcodes analysis failed: {e}")))?;
+                .map_err(|e| classify_toolkit_error(Some("rbcodes analysis failed"), e))?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -3983,19 +5296,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     CANONICAL_TOOLKIT_SLUGS.join(", ")
                 )));
             }
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let req_body = if status {
+                None
+            } else {
+                let parsed = parse_toolkit_payload(payload.as_deref())?;
+                validate_toolkit_payload_keys(&norm, &parsed)?;
+                Some(parsed)
+            };
+            let state = local_app_state();
             let (code, body) = if status {
                 let subpath = toolkit_status_subpath(&norm);
                 invoke_local_api_json(state, "GET", &format!("/api/toolkits/{norm}/{subpath}"), None)
                     .await
                     .map_err(CliError::Runtime)?
             } else {
-                let req_body = parse_toolkit_payload(payload.as_deref())?;
                 invoke_local_api_json(
                     state,
                     "POST",
                     &format!("/api/toolkits/{norm}/run"),
-                    Some(req_body),
+                    req_body,
                 )
                 .await
                 .map_err(CliError::Runtime)?
@@ -4020,35 +5339,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         }
         Commands::Maps(args) => {
-            let MapsArgs {
-                snapshot,
-                demo_cells,
-                field,
-                weight,
-                method,
-                view,
-                n_pix,
-                box_rvir,
-                json,
-            } = *args;
-            let snap = load_snap(&snapshot, demo_cells)?;
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
-            let _ = state.load_snapshot_blocking(snap, snapshot);
-            let mut req_body = serde_json::json!({
-                "field": field,
-                "weight": weight,
-                "method": method,
-                "view": view,
-                "n_pix": n_pix,
-            });
-            if let Some(br) = box_rvir {
-                if !br.is_finite() || br <= 0.0 {
-                    return Err(CliError::Usage(format!(
-                        "--box-rvir must be finite and > 0, got {br}"
-                    )));
-                }
-                req_body["box_rvir"] = serde_json::json!(br);
-            }
+            let req_body = build_maps_request_body(&args)?;
+            let snapshot_target = resolve_maps_snapshot(&args);
+            let snap = load_snap(&snapshot_target, args.demo_cells)?;
+            let state = local_app_state();
+            let _ = state.load_snapshot_blocking(snap, snapshot_target.clone());
             let (code, body) =
                 invoke_local_api_json(state, "POST", "/api/maps/render", Some(req_body))
                     .await
@@ -4065,17 +5360,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     CliError::Runtime(msg)
                 });
             }
-            if json {
+            let written = if let Some(out_path) = args.out.as_deref() {
+                Some((out_path, write_maps_output(out_path, &body)?))
+            } else {
+                None
+            };
+            if args.json {
                 println!("{}", serde_json::to_string_pretty(&body)?);
             } else {
-                println!(
-                    "2D Map | field={} | weight={} | method={} | view={} | n_pix={}",
-                    body.get("field").and_then(|v| v.as_str()).unwrap_or(&field),
-                    body.get("weight").and_then(|v| v.as_str()).unwrap_or(&weight),
-                    body.get("method").and_then(|v| v.as_str()).unwrap_or(&method),
-                    body.get("view").and_then(|v| v.as_str()).unwrap_or(&view),
-                    body.get("n_pix").and_then(|v| v.as_u64()).unwrap_or(n_pix as u64),
-                );
+                println!("{}", format_maps_summary(&body, &args, &snapshot_target));
+                if let Some((path, (bytes, fmt))) = written {
+                    println!("Wrote:   {} ({bytes} bytes, {fmt})", path.display());
+                }
             }
         }
         Commands::Camels(args) => {
@@ -4116,7 +5412,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if let Some(v) = z {
                 req_body["z"] = serde_json::json!(v);
             }
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let state = local_app_state();
             let (code, body) =
                 invoke_local_api_json(state, "POST", "/api/camels/analyze", Some(req_body))
                     .await
@@ -4220,7 +5516,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Backends(args) => {
             let BackendsArgs { refresh, json } = *args;
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let state = local_app_state();
             let uri = if refresh {
                 "/api/backends/status?refresh=true"
             } else {
@@ -4280,7 +5576,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Cluster(args) => {
             let ClusterArgs { json } = *args;
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let state = local_app_state();
             let (code, body) = invoke_local_api_json(state, "GET", "/api/cluster/status", None)
                 .await
                 .map_err(CliError::Runtime)?;
@@ -4334,7 +5630,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Orchestrator(args) => {
             let OrchestratorArgs { json } = *args;
-            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let state = local_app_state();
             let (code, body) =
                 invoke_local_api_json(state, "GET", "/api/orchestrator/templates", None)
                     .await
@@ -5924,5 +7220,235 @@ mod tests {
                 .await
                 .expect("authenticated backends status invoke");
         assert_eq!(backends_code, 200);
+    }
+
+    #[test]
+    fn test_allowed_toolkit_payload_keys_covers_all_canonical_slugs_and_rejects_unknown() {
+        for &slug in CANONICAL_TOOLKIT_SLUGS {
+            let keys = allowed_toolkit_payload_keys(slug)
+                .unwrap_or_else(|| panic!("missing allowed keys entry for canonical toolkit '{slug}'"));
+            assert!(!keys.is_empty(), "empty allowed keys for '{slug}'");
+            assert!(
+                validate_toolkit_payload_keys(slug, &serde_json::json!({})).is_ok(),
+                "empty object must pass for '{slug}'"
+            );
+        }
+
+        assert!(validate_toolkit_payload_keys("grizli", &serde_json::json!({ "z_min": 0.5 })).is_ok());
+        let err = validate_toolkit_payload_keys("grizli", &serde_json::json!({ "zmin": 0.5, "bogus": 1 }))
+            .unwrap_err();
+        match err {
+            CliError::Usage(msg) => {
+                assert!(msg.contains("grizli"), "{msg}");
+                assert!(msg.contains("bogus"), "{msg}");
+                assert!(msg.contains("zmin"), "{msg}");
+            }
+            CliError::Runtime(msg) => panic!("expected Usage error, got Runtime: {msg}"),
+        }
+    }
+
+    #[test]
+    fn test_maps_args_new_flags_validation_and_snapshot_scale() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "maps",
+            "--field",
+            "OVI",
+            "--model",
+            "c23-fg20",
+            "--half-extent-kpc",
+            "150",
+            "--depth-fac",
+            "1.5",
+            "--scale",
+            "ICM",
+            "--right",
+            "1,0,0",
+            "--up",
+            "0,1,0",
+            "--los",
+            "0,0,1",
+            "--out",
+            "map.fits",
+        ])
+        .expect("parse maps with extended flags");
+        let Commands::Maps(args) = cli.command else {
+            panic!("expected Maps");
+        };
+        assert_eq!(resolve_maps_snapshot(&args), "demo-icm");
+        let body = build_maps_request_body(&args).expect("build maps request body");
+        assert_eq!(body["model"], "c23-fg20");
+        assert_eq!(body["half_extent_kpc"], 150.0);
+        assert_eq!(body["depth_fac"], 1.5);
+        assert_eq!(body["scale"], "ICM");
+        assert_eq!(body["right"], serde_json::json!([1.0, 0.0, 0.0]));
+        assert_eq!(body["up"], serde_json::json!([0.0, 1.0, 0.0]));
+        assert_eq!(body["los"], serde_json::json!([0.0, 0.0, 1.0]));
+
+        // Explicit --snapshot overrides --scale demo selection
+        let mut with_snap = args;
+        with_snap.snapshot = Some("custom.hdf5".to_string());
+        assert_eq!(resolve_maps_snapshot(&with_snap), "custom.hdf5");
+
+        // Partial basis vectors, zero basis vectors, and invalid scalars must fail with Usage
+        for bad in [
+            ["cgs", "maps", "--right", "1,0,0"].as_slice(),
+            ["cgs", "maps", "--right", "0,0,0", "--up", "0,1,0", "--los", "0,0,1"].as_slice(),
+            ["cgs", "maps", "--half-extent-kpc", "0"].as_slice(),
+            ["cgs", "maps", "--depth-fac", "-1"].as_slice(),
+            ["cgs", "maps", "--model", " "].as_slice(),
+            ["cgs", "maps", "--scale", ""].as_slice(),
+        ] {
+            let parsed = Cli::try_parse_from(bad).expect("clap parse");
+            let Commands::Maps(bad_args) = parsed.command else {
+                panic!("expected Maps");
+            };
+            assert!(
+                matches!(build_maps_request_body(&bad_args), Err(CliError::Usage(_))),
+                "expected Usage error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_maps_summary_and_write_outputs() {
+        let parsed = Cli::try_parse_from(["cgs", "maps"]).expect("parse default maps");
+        let Commands::Maps(args) = parsed.command else {
+            panic!("expected Maps");
+        };
+        let body = serde_json::json!({
+            "snapshot_name": "Synthetic CGM Halo",
+            "field": "nH",
+            "weight": "mass",
+            "method": "column",
+            "deposition": "fast",
+            "unit": "cm^-2",
+            "log": true,
+            "view": "xy",
+            "width": 2,
+            "height": 2,
+            "half_extent_kpc": 100.0,
+            "pixel_scale_kpc": 100.0,
+            "redshift": 0.0,
+            "rvir_kpc": 200.0,
+            "cells_used": 42,
+            "min": 18.5,
+            "max": 20.2,
+            "p5": 18.7,
+            "p99": 20.1,
+            "values": [18.5, 19.0, null, 20.2],
+            "elapsed_ms": 1.25,
+            "model": "c23-fg20",
+        });
+        let summary = format_maps_summary(&body, &args, "demo-cgm");
+        assert!(summary.contains("size=2x2"), "{summary}");
+        assert!(summary.contains("model=c23-fg20"), "{summary}");
+        assert!(summary.contains("min=1.8500e1"), "{summary}");
+        assert!(summary.contains("max=2.0200e1"), "{summary}");
+
+        let tmp = PrivateTempDir::new("cgs-maps-out-").expect("temp dir");
+        let fits_path = tmp.path().join("out.fits");
+        let (fits_bytes, fits_fmt) = write_maps_output(&fits_path, &body).expect("write fits");
+        assert_eq!(fits_fmt, "FITS");
+        assert!(fits_bytes >= 2880);
+        let raw_fits = std::fs::read(&fits_path).expect("read fits");
+        assert!(raw_fits.starts_with(b"SIMPLE  =                    T"));
+
+        let csv_path = tmp.path().join("out.csv");
+        let (_, csv_fmt) = write_maps_output(&csv_path, &body).expect("write csv");
+        assert_eq!(csv_fmt, "CSV");
+        assert_eq!(std::fs::read_to_string(&csv_path).expect("read csv"), "18.5,19\n,20.2\n");
+
+        let json_path = tmp.path().join("out.json");
+        let (_, json_fmt) = write_maps_output(&json_path, &body).expect("write json");
+        assert_eq!(json_fmt, "JSON");
+        let parsed_out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
+                .expect("valid json");
+        assert_eq!(parsed_out["width"], 2);
+    }
+
+    #[test]
+    fn test_raycast_new_flags_and_json_nulls_zero_column_sentinels() {
+        let cli = Cli::try_parse_from(["cgs", "raycast", "--num-samples", "256", "--hubble-flow"])
+            .expect("parse raycast with num-samples and hubble-flow");
+        match cli.command {
+            Commands::Raycast {
+                num_samples,
+                hubble_flow,
+                ..
+            } => {
+                assert_eq!(num_samples, 256);
+                assert!(hubble_flow);
+            }
+            _ => panic!("expected Raycast"),
+        }
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--num-samples", "0"]).is_err());
+
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 42);
+        let idx = SpatialIndex::build(&snap);
+        let ray = RaySpec {
+            origin_kpc: [5000.0, 5000.0, 5000.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 200.0,
+            step_kpc: None,
+            num_samples: Some(64),
+            redshift: Some(snap.meta.redshift),
+            hubble_flow: false,
+        };
+        let rc = idx.cast_ray(&snap, &ray);
+        assert!(rc.samples.is_empty());
+        let cfg = SynthesisConfig::default();
+        let spectra = synthesize_all_16_ions(&rc.samples, &cfg);
+        let kinematics: Vec<SpectrumKinematics> = spectra
+            .iter()
+            .map(|sp| {
+                let spec = sp.ion.spec();
+                compute_kinematics(&sp.velocity_kms, &sp.flux_lsf, spec.lambda_a, spec.f_osc, 30.0)
+            })
+            .collect();
+        let payload = format_raycast_json(&rc, snap.len(), idx.build_ms, 0.0, &spectra, &kinematics)
+            .expect("format raycast json");
+        for sp in payload["spectra"].as_array().expect("spectra array") {
+            assert!(sp["log10_n_cm2"].is_null(), "expected null log10_n_cm2: {sp}");
+        }
+        for kin in payload["kinematics"].as_array().expect("kinematics array") {
+            assert!(kin["log_n_aod"].is_null(), "expected null log_n_aod: {kin}");
+        }
+    }
+
+    #[test]
+    fn test_is_loopback_host_and_serve_startup_warnings_and_error_classification() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("192.168.1.25"));
+
+        let missing_dir = "/nonexistent-cgs-ui-dir-1550";
+        let warns = serve_startup_warnings(missing_dir, "0.0.0.0", "0.0.0.0:8790", false);
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert!(warns[0].contains("--ui-dir"));
+        assert!(warns[1].contains("CGS_AUTH_TOKEN"));
+
+        let tmp = PrivateTempDir::new("cgs-ui-dir-").expect("temp ui dir");
+        let no_warns = serve_startup_warnings(
+            tmp.path().to_str().unwrap(),
+            "0.0.0.0",
+            "0.0.0.0:8790",
+            true,
+        );
+        assert!(no_warns.is_empty(), "{no_warns:?}");
+
+        assert!(matches!(
+            classify_toolkit_error(None, "z_max must be > z_min".to_string()),
+            CliError::Usage(_)
+        ));
+        assert!(matches!(
+            classify_toolkit_error(Some("grizli"), "failed to spawn child process".to_string()),
+            CliError::Runtime(_)
+        ));
     }
 }

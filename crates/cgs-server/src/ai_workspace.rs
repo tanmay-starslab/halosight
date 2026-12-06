@@ -1164,6 +1164,49 @@ pub enum AiProvider {
     OpenaiCompatible,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    #[serde(alias = "med")]
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn as_gemini_level(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+
+    pub fn anthropic_budget_tokens(self) -> u32 {
+        match self {
+            Self::Low => 1024,
+            Self::Medium => 2048,
+            Self::High => 4096,
+        }
+    }
+
+    pub fn gemini_budget_tokens(self) -> u32 {
+        match self {
+            Self::Low => 1024,
+            Self::Medium => 4096,
+            Self::High => 8192,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ProxyMessage {
     pub role: String,
@@ -1195,9 +1238,11 @@ pub struct AiProxyRequest {
     pub system: Option<String>,
     pub messages: Vec<ProxyMessage>,
     #[serde(default)]
-    pub temperature: Option<f32>,
-    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default, alias = "maxOutputTokens")]
     pub max_tokens: Option<u32>,
+    #[serde(default, alias = "reasoningEffort")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Privacy invariant: NEVER expose `api_key` or prompt text in Debug logs.
@@ -1212,6 +1257,7 @@ impl fmt::Debug for AiProxyRequest {
             .field("message_count", &self.messages.len())
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -3139,7 +3185,7 @@ pub async fn proxy_post_handler(
         );
     }
 
-    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(1, 8192);
+    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(1, 32768);
     let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
     let started = Instant::now();
 
@@ -3150,74 +3196,17 @@ pub async fn proxy_post_handler(
         .post(url)
         .timeout(state.ai_workspace.inner.proxy_timeout);
 
-    let payload = match req.provider {
-        AiProvider::Anthropic => {
-            if let Some(key) = api_key {
-                builder = builder.header("x-api-key", key);
-            }
-            builder = builder.header("anthropic-version", "2023-06-01");
-            let msgs: Vec<Value> = req
-                .messages
-                .iter()
-                .map(|m| json!({ "role": m.role, "content": m.content }))
-                .collect();
-            let mut body = json!({
-                "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "messages": msgs,
-            });
-            if let Some(sys) = req.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                body["system"] = json!(sys);
-            }
-            body
-        }
-        AiProvider::Openai
-        | AiProvider::Openrouter
-        | AiProvider::Ollama
-        | AiProvider::OpenaiCompatible => {
-            if let Some(key) = api_key {
-                builder = builder.bearer_auth(key);
-            }
-            let mut msgs: Vec<Value> = Vec::with_capacity(req.messages.len() + 1);
-            if let Some(sys) = req.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                msgs.push(json!({ "role": "system", "content": sys }));
-            }
-            for m in &req.messages {
-                msgs.push(json!({ "role": m.role, "content": m.content }));
-            }
-            json!({
-                "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "messages": msgs,
-            })
-        }
-        AiProvider::Gemini => {
-            if let Some(key) = api_key {
-                builder = builder.header("x-goog-api-key", key);
-            }
-            let contents: Vec<Value> = req
-                .messages
-                .iter()
-                .map(|m| {
-                    let role = if m.role == "assistant" { "model" } else { "user" };
-                    json!({ "role": role, "parts": [{ "text": m.content }] })
-                })
-                .collect();
-            let mut body = json!({
-                "contents": contents,
-                "generationConfig": {
-                    "temperature": temperature,
-                    "maxOutputTokens": max_tokens,
-                }
-            });
-            if let Some(sys) = req.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                body["systemInstruction"] = json!({ "parts": [{ "text": sys }] });
-            }
-            body
-        }
-    };
+    builder = apply_provider_auth_headers(builder, req.provider, api_key);
+
+    let payload = build_provider_request_body(
+        req.provider,
+        model,
+        req.system.as_deref(),
+        &req.messages,
+        temperature,
+        max_tokens,
+        req.reasoning_effort,
+    );
 
     let mut upstream = match builder
         .header("content-type", "application/json")
@@ -5142,8 +5131,10 @@ pub struct AgentPlanAndRunRequest {
     pub use_server_env: bool,
     #[serde(default)]
     pub temperature: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "maxOutputTokens")]
     pub max_tokens: Option<u32>,
+    #[serde(default, alias = "reasoningEffort")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Privacy invariant: NEVER expose BYO-LLM `api_key` in Debug logs.
@@ -5166,6 +5157,7 @@ impl fmt::Debug for AgentPlanAndRunRequest {
             .field("use_server_env", &self.use_server_env)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -5801,6 +5793,331 @@ fn compact_observation_for_llm(step: usize, tool: &str, status: StatusCode, outp
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenParam {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortProtocol {
+    None,
+    OpenAiReasoningEffort,
+    AnthropicThinking,
+    OpenRouterReasoning,
+    GeminiThinkingBudget,
+    GeminiThinkingLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerModelCaps {
+    effort: EffortProtocol,
+    omit_temperature: bool,
+    token_param: TokenParam,
+}
+
+fn is_prefixed_model(model: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| {
+        model == *p
+            || model
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('-'))
+    })
+}
+
+fn is_tagged_or_prefixed_model(model: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| {
+        model == *p
+            || model
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with(':'))
+    })
+}
+
+fn resolve_server_model_caps(
+    provider: AiProvider,
+    model: &str,
+    has_effort: bool,
+) -> ServerModelCaps {
+    let norm = model.trim().to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+
+    let is_o1_no_effort = is_prefixed_model(base, &["o1-mini", "o1-preview"]);
+    let is_o_series_or_gpt5 =
+        is_o1_no_effort || is_prefixed_model(base, &["o1", "o3", "o4", "gpt-5"]);
+    let is_anthropic_thinking = is_prefixed_model(
+        base,
+        &[
+            "claude-3-7-sonnet",
+            "claude-3.7-sonnet",
+            "claude-sonnet-4",
+            "claude-opus-4",
+            "claude-haiku-4",
+        ],
+    );
+    let is_gemini_2_5 = is_prefixed_model(base, &["gemini-2.5"]);
+    let is_gemini_3 = base == "gemini-3"
+        || base.starts_with("gemini-3-")
+        || base.starts_with("gemini-3.");
+    let is_open_reasoning = is_tagged_or_prefixed_model(
+        base,
+        &[
+            "deepseek-r1",
+            "deepseek_r1",
+            "deepseek-reasoner",
+            "qwq",
+            "qwen3",
+        ],
+    );
+
+    match provider {
+        AiProvider::Anthropic => {
+            let effort = if is_anthropic_thinking {
+                EffortProtocol::AnthropicThinking
+            } else {
+                EffortProtocol::None
+            };
+            ServerModelCaps {
+                effort,
+                // Anthropic rejects non-1 temperature when extended thinking is enabled.
+                omit_temperature: is_anthropic_thinking && has_effort,
+                token_param: TokenParam::MaxTokens,
+            }
+        }
+        AiProvider::Openai => {
+            if is_o1_no_effort {
+                ServerModelCaps {
+                    effort: EffortProtocol::None,
+                    omit_temperature: true,
+                    token_param: TokenParam::MaxCompletionTokens,
+                }
+            } else if is_o_series_or_gpt5 {
+                ServerModelCaps {
+                    effort: EffortProtocol::OpenAiReasoningEffort,
+                    omit_temperature: true,
+                    token_param: TokenParam::MaxCompletionTokens,
+                }
+            } else {
+                ServerModelCaps {
+                    effort: EffortProtocol::None,
+                    omit_temperature: false,
+                    token_param: TokenParam::MaxTokens,
+                }
+            }
+        }
+        AiProvider::Gemini => {
+            let effort = if is_gemini_2_5 {
+                EffortProtocol::GeminiThinkingBudget
+            } else if is_gemini_3 {
+                EffortProtocol::GeminiThinkingLevel
+            } else {
+                EffortProtocol::None
+            };
+            ServerModelCaps {
+                effort,
+                omit_temperature: false,
+                token_param: TokenParam::MaxTokens,
+            }
+        }
+        AiProvider::Openrouter => {
+            let supports_effort = (is_o_series_or_gpt5 && !is_o1_no_effort)
+                || is_anthropic_thinking
+                || is_gemini_2_5
+                || is_gemini_3
+                || is_open_reasoning;
+            ServerModelCaps {
+                effort: if supports_effort {
+                    EffortProtocol::OpenRouterReasoning
+                } else {
+                    EffortProtocol::None
+                },
+                omit_temperature: is_o_series_or_gpt5 || (is_anthropic_thinking && has_effort),
+                token_param: TokenParam::MaxTokens,
+            }
+        }
+        AiProvider::Ollama | AiProvider::OpenaiCompatible => {
+            if is_o1_no_effort {
+                ServerModelCaps {
+                    effort: EffortProtocol::None,
+                    omit_temperature: true,
+                    token_param: TokenParam::MaxCompletionTokens,
+                }
+            } else if is_o_series_or_gpt5 {
+                ServerModelCaps {
+                    effort: EffortProtocol::OpenAiReasoningEffort,
+                    omit_temperature: true,
+                    token_param: TokenParam::MaxCompletionTokens,
+                }
+            } else if is_open_reasoning {
+                ServerModelCaps {
+                    effort: EffortProtocol::OpenAiReasoningEffort,
+                    omit_temperature: false,
+                    token_param: TokenParam::MaxTokens,
+                }
+            } else {
+                ServerModelCaps {
+                    effort: EffortProtocol::None,
+                    omit_temperature: false,
+                    token_param: TokenParam::MaxTokens,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_provider_request_body(
+    provider: AiProvider,
+    model: &str,
+    system_prompt: Option<&str>,
+    messages: &[ProxyMessage],
+    temperature: f64,
+    max_tokens: u32,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Value {
+    let caps = resolve_server_model_caps(provider, model, reasoning_effort.is_some());
+    let sys = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+
+    match provider {
+        AiProvider::Anthropic => {
+            let msgs: Vec<Value> = messages
+                .iter()
+                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .collect();
+            let mut body = json!({
+                "model": model,
+                "messages": msgs,
+            });
+            if caps.effort == EffortProtocol::AnthropicThinking {
+                if let Some(effort) = reasoning_effort {
+                    let budget = effort.anthropic_budget_tokens();
+                    // Anthropic requires max_tokens > thinking.budget_tokens (>= 1024).
+                    let effective_max_tokens = max_tokens.max(budget.saturating_add(1024)).min(32768);
+                    body["max_tokens"] = json!(effective_max_tokens);
+                    body["thinking"] = json!({
+                        "type": "enabled",
+                        "budget_tokens": budget,
+                    });
+                } else {
+                    body["max_tokens"] = json!(max_tokens);
+                }
+            } else {
+                body["max_tokens"] = json!(max_tokens);
+            }
+            if !caps.omit_temperature {
+                body["temperature"] = json!(temperature);
+            }
+            if let Some(sys) = sys {
+                body["system"] = json!(sys);
+            }
+            body
+        }
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
+            let mut msgs: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+            if let Some(sys) = sys {
+                msgs.push(json!({ "role": "system", "content": sys }));
+            }
+            for m in messages {
+                msgs.push(json!({ "role": m.role, "content": m.content }));
+            }
+            let mut body = json!({
+                "model": model,
+                "messages": msgs,
+            });
+            match caps.token_param {
+                TokenParam::MaxTokens => {
+                    body["max_tokens"] = json!(max_tokens);
+                }
+                TokenParam::MaxCompletionTokens => {
+                    body["max_completion_tokens"] = json!(max_tokens);
+                }
+            }
+            if !caps.omit_temperature {
+                body["temperature"] = json!(temperature);
+            }
+            if let Some(effort) = reasoning_effort {
+                match caps.effort {
+                    EffortProtocol::OpenAiReasoningEffort => {
+                        body["reasoning_effort"] = json!(effort.as_str());
+                    }
+                    EffortProtocol::OpenRouterReasoning => {
+                        body["reasoning"] = json!({ "effort": effort.as_str() });
+                    }
+                    _ => {}
+                }
+            }
+            body
+        }
+        AiProvider::Gemini => {
+            let contents: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let role = if m.role == "assistant" { "model" } else { "user" };
+                    json!({ "role": role, "parts": [{ "text": m.content }] })
+                })
+                .collect();
+            let mut gen_cfg = json!({
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            });
+            if let Some(effort) = reasoning_effort {
+                match caps.effort {
+                    EffortProtocol::GeminiThinkingBudget => {
+                        gen_cfg["thinkingConfig"] = json!({
+                            "thinkingBudget": effort.gemini_budget_tokens(),
+                        });
+                    }
+                    EffortProtocol::GeminiThinkingLevel => {
+                        gen_cfg["thinkingConfig"] = json!({
+                            "thinkingLevel": effort.as_gemini_level(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let mut body = json!({
+                "contents": contents,
+                "generationConfig": gen_cfg,
+            });
+            if let Some(sys) = sys {
+                body["systemInstruction"] = json!({ "parts": [{ "text": sys }] });
+            }
+            body
+        }
+    }
+}
+
+fn apply_provider_auth_headers(
+    mut builder: reqwest::RequestBuilder,
+    provider: AiProvider,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match provider {
+        AiProvider::Anthropic => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-api-key", key);
+            }
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+        }
+        AiProvider::Gemini => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-goog-api-key", key);
+            }
+        }
+    }
+    builder
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn invoke_llm_completion(
     state: &AppState,
@@ -5812,6 +6129,7 @@ async fn invoke_llm_completion(
     messages: &[ProxyMessage],
     temperature: f64,
     max_tokens: u32,
+    reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<String, (StatusCode, String)> {
     let url = resolve_and_validate_proxy_url(
         provider,
@@ -5828,64 +6146,17 @@ async fn invoke_llm_completion(
         .post(url)
         .timeout(state.ai_workspace.inner.proxy_timeout);
 
-    let payload = match provider {
-        AiProvider::Anthropic => {
-            if let Some(key) = api_key {
-                builder = builder.header("x-api-key", key);
-            }
-            builder = builder.header("anthropic-version", "2023-06-01");
-            let msgs: Vec<Value> = messages
-                .iter()
-                .map(|m| json!({ "role": m.role, "content": m.content }))
-                .collect();
-            json!({
-                "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "system": system_prompt,
-                "messages": msgs,
-            })
-        }
-        AiProvider::Openai
-        | AiProvider::Openrouter
-        | AiProvider::Ollama
-        | AiProvider::OpenaiCompatible => {
-            if let Some(key) = api_key {
-                builder = builder.bearer_auth(key);
-            }
-            let mut msgs: Vec<Value> = Vec::with_capacity(messages.len() + 1);
-            msgs.push(json!({ "role": "system", "content": system_prompt }));
-            for m in messages {
-                msgs.push(json!({ "role": m.role, "content": m.content }));
-            }
-            json!({
-                "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "messages": msgs,
-            })
-        }
-        AiProvider::Gemini => {
-            if let Some(key) = api_key {
-                builder = builder.header("x-goog-api-key", key);
-            }
-            let contents: Vec<Value> = messages
-                .iter()
-                .map(|m| {
-                    let role = if m.role == "assistant" { "model" } else { "user" };
-                    json!({ "role": role, "parts": [{ "text": m.content }] })
-                })
-                .collect();
-            json!({
-                "contents": contents,
-                "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                "generationConfig": {
-                    "temperature": temperature,
-                    "maxOutputTokens": max_tokens,
-                }
-            })
-        }
-    };
+    builder = apply_provider_auth_headers(builder, provider, api_key);
+
+    let payload = build_provider_request_body(
+        provider,
+        model,
+        Some(system_prompt),
+        messages,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+    );
 
     let mut upstream = builder
         .header("content-type", "application/json")
@@ -6343,7 +6614,8 @@ pub async fn agent_plan_and_run_handler(
         };
         let system_prompt = build_agent_system_prompt(req.tool_allowlist.as_ref());
         let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
-        let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 4096);
+        let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 32768);
+        let reasoning_effort = req.reasoning_effort;
 
         let (mut messages, mut pending_to_execute, mut llm_turns) = match resumed_continuation {
             Some(PausedAgentContinuation::Llm {
@@ -6444,6 +6716,7 @@ pub async fn agent_plan_and_run_handler(
                     &messages,
                     temperature,
                     max_tokens,
+                    reasoning_effort,
                 )
                 .await
                 {
@@ -6822,6 +7095,7 @@ pub async fn agent_plan_and_run_handler(
                 &messages,
                 temperature,
                 max_tokens,
+                reasoning_effort,
             )
             .await;
             drop(_synth_permit);
@@ -7782,6 +8056,7 @@ mod tests {
             }],
             temperature: Some(0.1),
             max_tokens: Some(256),
+            reasoning_effort: Some(ReasoningEffort::Medium),
         };
         let formatted = format!("{req:?}");
         assert!(!formatted.contains("sk-ant-super-secret-value"));
@@ -11623,5 +11898,258 @@ mod tests {
                 "bound_agent_messages must preserve user/assistant role alternation"
             );
         }
+    }
+
+    #[test]
+    fn build_provider_request_body_o3_and_o4_mini_use_effort_and_max_completion_tokens_without_temperature() {
+        let msgs = vec![ProxyMessage {
+            role: "user".into(),
+            content: "Estimate virial temperature for 1e12 Msun halo".into(),
+        }];
+
+        for model in ["o3", "o4-mini"] {
+            let body = build_provider_request_body(
+                AiProvider::Openai,
+                model,
+                Some("Be concise."),
+                &msgs,
+                0.2,
+                4096,
+                Some(ReasoningEffort::High),
+            );
+            assert_eq!(body["model"], json!(model));
+            assert_eq!(body["reasoning_effort"], json!("high"));
+            assert_eq!(body["max_completion_tokens"], json!(4096));
+            assert!(
+                body.get("max_tokens").is_none(),
+                "{model} must not receive legacy max_tokens"
+            );
+            assert!(
+                body.get("temperature").is_none(),
+                "{model} must omit temperature"
+            );
+            assert_eq!(body["messages"][0]["role"], json!("system"));
+            assert_eq!(body["messages"][1]["role"], json!("user"));
+        }
+
+        // Standard OpenAI chat model keeps temperature and max_tokens, and omits reasoning_effort
+        let gpt = build_provider_request_body(
+            AiProvider::Openai,
+            "gpt-4.1",
+            None,
+            &msgs,
+            0.35,
+            2048,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(gpt["max_tokens"], json!(2048));
+        assert_eq!(gpt["temperature"], json!(0.35));
+        assert!(gpt.get("max_completion_tokens").is_none());
+        assert!(gpt.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn build_provider_request_body_anthropic_thinking_only_on_supported_models() {
+        let msgs = vec![ProxyMessage {
+            role: "user".into(),
+            content: "Compare O VI and Ne VIII cooling peaks".into(),
+        }];
+
+        // Supported model with medium effort -> thinking.budget_tokens=2048, omits temperature
+        let sonnet = build_provider_request_body(
+            AiProvider::Anthropic,
+            "claude-sonnet-4-20250514",
+            Some("Astrophysics assistant"),
+            &msgs,
+            0.2,
+            4096,
+            Some(ReasoningEffort::Medium),
+        );
+        assert_eq!(
+            sonnet["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 2048 })
+        );
+        assert_eq!(sonnet["max_tokens"], json!(4096));
+        assert!(
+            sonnet.get("temperature").is_none(),
+            "Anthropic extended thinking must omit non-1 temperature"
+        );
+
+        // When max_tokens <= budget_tokens, server ensures max_tokens > budget_tokens
+        let high_bumped = build_provider_request_body(
+            AiProvider::Anthropic,
+            "claude-opus-4-20250514",
+            None,
+            &msgs,
+            0.2,
+            1024,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(
+            high_bumped["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 4096 })
+        );
+        assert_eq!(high_bumped["max_tokens"], json!(5120));
+
+        // Unsupported model (claude-3-5-haiku) must NOT get thinking block and keeps temperature
+        let haiku = build_provider_request_body(
+            AiProvider::Anthropic,
+            "claude-3-5-haiku-20241022",
+            None,
+            &msgs,
+            0.2,
+            1024,
+            Some(ReasoningEffort::High),
+        );
+        assert!(haiku.get("thinking").is_none());
+        assert_eq!(haiku["temperature"], json!(0.2));
+        assert_eq!(haiku["max_tokens"], json!(1024));
+    }
+
+    #[test]
+    fn build_provider_request_body_gemini_openrouter_and_ollama() {
+        let msgs = vec![ProxyMessage {
+            role: "user".into(),
+            content: "Check CGM metallicity".into(),
+        }];
+
+        let gem_pro = build_provider_request_body(
+            AiProvider::Gemini,
+            "gemini-2.5-pro",
+            None,
+            &msgs,
+            0.3,
+            4096,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(gem_pro["generationConfig"]["temperature"], json!(0.3));
+        assert_eq!(gem_pro["generationConfig"]["maxOutputTokens"], json!(4096));
+        assert_eq!(
+            gem_pro["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(8192)
+        );
+
+        let gem_20 = build_provider_request_body(
+            AiProvider::Gemini,
+            "gemini-2.0-flash",
+            None,
+            &msgs,
+            0.3,
+            4096,
+            Some(ReasoningEffort::High),
+        );
+        assert!(gem_20["generationConfig"].get("thinkingConfig").is_none());
+
+        let or_r1 = build_provider_request_body(
+            AiProvider::Openrouter,
+            "deepseek/deepseek-r1",
+            None,
+            &msgs,
+            0.4,
+            4096,
+            Some(ReasoningEffort::Low),
+        );
+        assert_eq!(or_r1["reasoning"], json!({ "effort": "low" }));
+        assert_eq!(or_r1["temperature"], json!(0.4));
+        assert_eq!(or_r1["max_tokens"], json!(4096));
+
+        let or_claude = build_provider_request_body(
+            AiProvider::Openrouter,
+            "anthropic/claude-sonnet-4",
+            None,
+            &msgs,
+            0.2,
+            4096,
+            Some(ReasoningEffort::Medium),
+        );
+        assert_eq!(or_claude["reasoning"], json!({ "effort": "medium" }));
+        assert!(or_claude.get("temperature").is_none());
+
+        let ollama_r1 = build_provider_request_body(
+            AiProvider::Ollama,
+            "deepseek-r1:14b",
+            None,
+            &msgs,
+            0.2,
+            4096,
+            Some(ReasoningEffort::Medium),
+        );
+        assert_eq!(ollama_r1["reasoning_effort"], json!("medium"));
+        assert_eq!(ollama_r1["max_tokens"], json!(4096));
+
+        let ollama_llama = build_provider_request_body(
+            AiProvider::Ollama,
+            "llama3.1:8b",
+            None,
+            &msgs,
+            0.2,
+            4096,
+            Some(ReasoningEffort::Medium),
+        );
+        assert!(ollama_llama.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_endpoint_forwards_o3_reasoning_effort_and_omits_temperature() {
+        let captured = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+        let captured_clone = Arc::clone(&captured);
+        let mock_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    *captured.lock().await = Some(body);
+                    Json(json!({
+                        "choices": [{ "message": { "content": "o3 reasoning ok" } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("proxy-o3"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "openai",
+                            "model": "o3",
+                            "endpoint_url": format!("http://{addr}/v1/chat/completions"),
+                            "temperature": 0.2,
+                            "max_tokens": 4096,
+                            "reasoning_effort": "high",
+                            "messages": [{ "role": "user", "content": "Check Jeans scale" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sent = captured.lock().await.clone().expect("upstream body");
+        assert_eq!(sent["model"], json!("o3"));
+        assert_eq!(sent["reasoning_effort"], json!("high"));
+        assert_eq!(sent["max_completion_tokens"], json!(4096));
+        assert!(sent.get("max_tokens").is_none());
+        assert!(sent.get("temperature").is_none());
+        handle.abort();
     }
 }

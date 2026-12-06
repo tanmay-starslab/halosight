@@ -293,7 +293,7 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 const UPLOAD_TOO_LARGE_MSG = `File is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB. Enter its path instead.`;
 /** Native snapshots are read on the server from a local path, never uploaded. */
-const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.npz', '.cgs-snap'];
+const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.npz', '.npy', '.cgs-snap'];
 const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.arrow', '.ipc', '.cgsarrow'];
 const TEXT_UPLOAD_EXTS = ['.txt', '.enzo', '.ecsv', '.csv', '.tsv', '.tab', '.ipac', '.tbl', '.dat', '.json'];
 
@@ -399,15 +399,36 @@ export class UniversalImporterModal {
     return this.openState;
   }
 
-  open(initialDemoId?: string): void {
+  private openModalShell(): void {
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
+  }
+
+  open(initialDemoId?: string): void {
+    this.openModalShell();
     if (initialDemoId) {
       this.activeSource = { kind: 'demo', demo_id: initialDemoId };
     }
+    void this.ensureCatalogAndInspect();
+  }
+
+  openWithFile(file: File): void {
+    this.openModalShell();
+    void this.ensureCatalog();
+    void this.handleUploadedFile(file);
+  }
+
+  openWithPath(path: string): void {
+    this.openModalShell();
+    const trimmed = path.trim();
+    if (this.pathInputEl) {
+      this.pathInputEl.value = trimmed;
+    }
+    this.activeSource = { kind: 'path', path: trimmed };
+    this.syncActiveDemoPills();
     void this.ensureCatalogAndInspect();
   }
 
@@ -659,6 +680,7 @@ export class UniversalImporterModal {
     });
     this.dropZoneEl.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropZoneEl.classList.add('is-dragover');
     });
     this.dropZoneEl.addEventListener('dragleave', () => {
@@ -666,6 +688,7 @@ export class UniversalImporterModal {
     });
     this.dropZoneEl.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropZoneEl.classList.remove('is-dragover');
       const file = e.dataTransfer?.files?.[0];
       if (file) void this.handleUploadedFile(file);
@@ -762,7 +785,7 @@ export class UniversalImporterModal {
     });
   }
 
-  private async ensureCatalogAndInspect(): Promise<void> {
+  private async ensureCatalog(): Promise<void> {
     if (!this.catalog) {
       try {
         const res = await fetch(`${API_BASE}/api/import/formats`);
@@ -781,13 +804,20 @@ export class UniversalImporterModal {
         // Fallback demo list already rendered
       }
     }
+  }
+
+  private async ensureCatalogAndInspect(): Promise<void> {
+    await this.ensureCatalog();
     await this.runInspect(false);
   }
 
   private async handleUploadedFile(file: File): Promise<void> {
     const lower = file.name.toLowerCase();
     if (NATIVE_PATH_EXTS.some((ext) => lower.endsWith(ext))) {
-      this.setStatus(`${file.name} is a native snapshot. Enter its path to inspect it.`, true);
+      this.setStatus(
+        `${file.name} is a native binary snapshot (local path required). Enter its path to inspect it.`,
+        true,
+      );
       this.pathInputEl?.focus();
       return;
     }

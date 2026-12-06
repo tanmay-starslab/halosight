@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   ACCENT_THEME_OPTIONS,
+  AI_MODEL_CAPABILITIES,
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
   AI_TOOL_ORDER,
@@ -20,6 +21,7 @@ import {
   findBlockedAiTools,
   getAccentThemeOption,
   getAiKeyStorageMode,
+  getAiModelCapabilities,
   getAiProviderApiKey,
   getAiSessionApiKey,
   getBrandLogoOption,
@@ -991,5 +993,63 @@ describe('settingsStore', () => {
     assert.ok(termCssSrc.includes('var(--cgs-terminal-height'));
     assert.ok(termCssSrc.includes('var(--cgs-terminal-font-size'));
     assert.ok(!cssSrc.includes('[data-beginner-callout]'));
+  });
+
+  it('defines AI_MODEL_CAPABILITIES for every preset and wires effort/temperature gating in SettingsModal', () => {
+    for (const provider of AI_PROVIDER_ORDER) {
+      for (const preset of AI_PROVIDER_DEFAULTS[provider].modelPresets) {
+        assert.ok(
+          preset in AI_MODEL_CAPABILITIES,
+          `AI_MODEL_CAPABILITIES must include preset ${provider}:${preset}`,
+        );
+      }
+    }
+
+    assert.deepEqual(getAiModelCapabilities('openai', 'o3'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_completion_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openai', 'o4-mini'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_completion_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openai', 'gpt-4.1'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('anthropic', 'claude-sonnet-4-20250514'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('anthropic', 'claude-3-5-haiku-20241022'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'max_tokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('gemini', 'gemini-2.5-pro'), {
+      supportsEffort: true,
+      fixedTemperature: null,
+      tokenParam: 'maxOutputTokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('gemini', 'gemini-2.0-flash'), {
+      supportsEffort: false,
+      fixedTemperature: null,
+      tokenParam: 'maxOutputTokens',
+    });
+    assert.deepEqual(getAiModelCapabilities('openrouter', 'openai/o3-mini'), {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: 'max_tokens',
+    });
+
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    assert.ok(modalSrc.includes('getAiModelCapabilities('));
+    assert.ok(modalSrc.includes("btn.setAttribute('aria-disabled', 'true')"));
+    assert.ok(modalSrc.includes("tempInput.setAttribute('aria-disabled', 'true')"));
+    assert.ok(modalSrc.includes('tempInput.dataset.tooltip ='));
   });
 });

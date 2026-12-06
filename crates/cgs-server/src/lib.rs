@@ -103,6 +103,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
+pub mod bridge_worker;
 pub mod star_hsml;
 pub mod starforge_api;
 pub mod stellar_evo_api;
@@ -1604,6 +1605,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/ions", get(routes_system::ions_handler))
         .route("/api/emission-lines", get(routes_system::emission_lines_handler))
         .route("/api/fs/list", get(routes_system::fs_list_handler))
+        .route("/api/fs/read", get(routes_system::fs_read_handler))
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
@@ -3606,13 +3608,83 @@ pub fn build_router(state: AppState) -> Router {
     build_router_with_cors_origins(state, extra_origins)
 }
 
+/// Return a startup warning when `cgs-server` listens off loopback with no `CGS_AUTH_TOKEN`.
+pub(crate) fn non_loopback_unauthenticated_warning(
+    bind_addr: &str,
+    auth_token: Option<&str>,
+) -> Option<String> {
+    let has_token = auth_token.map(str::trim).is_some_and(|t| !t.is_empty());
+    if has_token || jupyter_bridge::is_loopback_bind_addr(bind_addr) {
+        return None;
+    }
+    Some(format!(
+        "HaloSight is listening on non-loopback address {bind_addr} with no CGS_AUTH_TOKEN set; anyone who can reach this port has unauthenticated access. Set CGS_AUTH_TOKEN before exposing beyond 127.0.0.1."
+    ))
+}
+
+/// Atomically write the bound TCP port to `path` (`0600` on Unix) so launchers using `:0` can
+/// discover the kernel-assigned port without a probe-release-rebind race.
+pub(crate) fn write_bound_port_file(path: &std::path::Path, port: u16) -> Result<(), std::io::Error> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".cgs-port-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        writeln!(file, "{port}")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
-    state.notebook.set_bind_addr(bind_addr);
     routes_simulation::prewarm_bridge_inspect_daemon();
-    let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    tracing::info!("HaloSight server listening on http://{bind_addr}");
+    let local_addr = listener.local_addr()?;
+    let actual_bind = local_addr.to_string();
+    state.notebook.set_bind_addr(&actual_bind);
+    if let Some(warning) =
+        non_loopback_unauthenticated_warning(&actual_bind, state.auth_token.as_deref())
+    {
+        tracing::warn!("{warning}");
+        eprintln!("WARNING: {warning}");
+    }
+    let router = build_router(state);
+    if let Some(port_file) = std::env::var_os("CGS_PORT_FILE").filter(|v| !v.is_empty()) {
+        write_bound_port_file(std::path::Path::new(&port_file), local_addr.port())?;
+    }
+    tracing::info!("HaloSight server listening on http://{actual_bind}");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),

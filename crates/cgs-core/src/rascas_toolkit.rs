@@ -1790,12 +1790,12 @@ pub fn rascas_colt_bibtex() -> &'static str {
 
 @article{Smith2015COLT,
   author  = {Smith, Aaron and Safranek-Shrader, Chalence and Bromm, Volker and Milosavljevi{\'c}, Milo{\v s}},
-  title   = {Lyman-alpha radiation hydrodynamics of galactic winds before reionization},
+  title   = {The Lyman $\alpha$ signature of the first galaxies},
   journal = {Monthly Notices of the Royal Astronomical Society},
   year    = {2015},
   volume  = {449},
   number  = {4},
-  pages   = {4336--4356},
+  pages   = {4336--4362},
   doi     = {10.1093/mnras/stv565}
 }"#
 }
