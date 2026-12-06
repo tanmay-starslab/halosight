@@ -41,6 +41,7 @@ HALOSIGHT_KEEP=(
   "shared/js/tf.js"
   "shared/js/export3d.js"
   "shared/js/decode_worker.js"
+  "shared/js/studioHostBridge.js"
   # HaloSight-only exports / URL resolution required by kept viewers, unified3d, and ui tests (#1567)
   "cgm/js/vizdata.js"
   "cgm/js/cloudy_emissivity.js"
