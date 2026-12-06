@@ -494,6 +494,7 @@ use std::io::Read;
             "length_kpc": 480.0
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -512,6 +513,35 @@ use std::io::Read;
         assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
+
+        // /api/ray/cast must reject zero-width attribution windows just like /api/spectrum.
+        let mut zero_win = cast.clone();
+        zero_win["attribution"] = serde_json::json!({
+            "ion": "HI",
+            "v_lo_kms": 0.0,
+            "v_hi_kms": 0.0
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(zero_win.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("non-empty window"),
+            "unexpected error payload: {err}"
+        );
     }
 
     #[tokio::test]
