@@ -1689,7 +1689,9 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
 
 def run_swift(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("swift")
-    has_swift = any(p["name"] == "swiftsimio" and p["installed"] for p in probe["packages"])
+    swift_pkg = next((p for p in probe["packages"] if p["name"] == "swiftsimio"), None)
+    has_swift = bool(swift_pkg and swift_pkg["installed"])
+    upstream_version = swift_pkg.get("version") if swift_pkg else None
     if not has_swift:
         return {
             "engine_mode": "analytical_preview",
@@ -1705,29 +1707,212 @@ def run_swift(file_path: Path | None, filename: str | None, params: dict[str, An
             "upstream_available": True,
             "env_group": "cgm",
             "packages": probe["packages"],
-            "warnings": ["Upload a SWIFT HDF5 snapshot to inspect metadata via upstream swiftsimio."],
+            "warnings": [
+                "Upload a SWIFT HDF5 snapshot (.hdf5/.h5) to inspect particles and metadata via upstream swiftsimio."
+            ],
             "result": None,
         }
 
+    ext = Path(filename).suffix.lower()
+    try:
+        head = file_path.read_bytes()[:8]
+    except OSError as exc:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [f"Could not read uploaded file '{filename}': {exc}"],
+            "result": None,
+        }
+    if ext not in (".hdf5", ".h5") or head != b"\x89HDF\r\n\x1a\n":
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"'{filename}' is not a SWIFT HDF5 snapshot (.hdf5/.h5); swiftsimio.load() requires HDF5 input. Using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import numpy as np  # type: ignore
     import swiftsimio as sw  # type: ignore
 
     data = sw.load(str(file_path))
     meta = data.metadata
+    warnings: list[str] = []
+
+    raw_box = getattr(meta, "boxsize", None)
+    boxsize_mpc: list[float] = []
+    if raw_box is not None:
+        if hasattr(raw_box, "to"):
+            try:
+                raw_box = raw_box.to("Mpc")
+            except Exception:
+                pass
+        box_vals = getattr(raw_box, "value", raw_box)
+        try:
+            for v in box_vals:
+                fv = _safe_float(v)
+                if fv is not None:
+                    boxsize_mpc.append(fv)
+        except TypeError:
+            fv = _safe_float(box_vals)
+            if fv is not None:
+                boxsize_mpc.append(fv)
+
+    n_gas = int(getattr(meta, "n_gas", 0) or 0)
+    n_dm = int(getattr(meta, "n_dark_matter", 0) or 0)
+    n_stars = int(getattr(meta, "n_stars", 0) or 0)
+    n_bh = int(getattr(meta, "n_black_holes", 0) or 0)
+
+    def _sum_mass_msun(part_attr: str) -> float | None:
+        part = getattr(data, part_attr, None)
+        if part is None:
+            return None
+        masses = getattr(part, "masses", None)
+        if masses is None:
+            return None
+        try:
+            m_msun = masses.to("Msun") if hasattr(masses, "to") else masses
+            arr = np.asarray(getattr(m_msun, "value", m_msun), dtype=np.float64)
+            if arr.size == 0:
+                return None
+            total = float(np.nansum(arr))
+            return total if math.isfinite(total) and total >= 0.0 else None
+        except Exception:
+            return None
+
+    gas_mass_total = _sum_mass_msun("gas") if n_gas > 0 or hasattr(data, "gas") else None
+    dm_mass_total = _sum_mass_msun("dark_matter") if n_dm > 0 or hasattr(data, "dark_matter") else None
+    star_mass_total = _sum_mass_msun("stars") if n_stars > 0 or hasattr(data, "stars") else None
+
+    f_gas_global = None
+    f_star_global = None
+    f_baryon_global = None
+    if gas_mass_total is not None or star_mass_total is not None:
+        m_g = gas_mass_total or 0.0
+        m_s = star_mass_total or 0.0
+        m_d = dm_mass_total or 0.0
+        m_tot = m_g + m_s + m_d
+        if m_tot > 0.0:
+            f_gas_global = m_g / m_tot
+            f_star_global = m_s / m_tot
+            f_baryon_global = (m_g + m_s) / m_tot
+
+    # Bounded gas-phase diagnostics & 36x32 phase histogram when PartType0 densities/temperatures exist
+    median_log_nh_cm3 = None
+    median_log_t_k = None
+    hot_gas_fraction = None
+    cool_gas_fraction = None
+    phase_histogram: list[float] | None = None
+
+    gas_part = getattr(data, "gas", None)
+    if gas_part is not None and hasattr(gas_part, "densities") and hasattr(gas_part, "temperatures"):
+        try:
+            dens = gas_part.densities.to("g/cm**3") if hasattr(gas_part.densities, "to") else gas_part.densities
+            temps = gas_part.temperatures.to("K") if hasattr(gas_part.temperatures, "to") else gas_part.temperatures
+            mh_g = 1.6735575e-24
+            try:
+                import unyt  # type: ignore
+
+                mh_g = float(unyt.mh.to("g").value)
+            except Exception:
+                pass
+            nh_arr = np.asarray(getattr(dens, "value", dens), dtype=np.float64) / mh_g
+            t_arr = np.asarray(getattr(temps, "value", temps), dtype=np.float64)
+            if hasattr(gas_part, "masses"):
+                m_obj = gas_part.masses.to("Msun") if hasattr(gas_part.masses, "to") else gas_part.masses
+                w_arr = np.asarray(getattr(m_obj, "value", m_obj), dtype=np.float64)
+            else:
+                w_arr = np.ones_like(nh_arr, dtype=np.float64)
+
+            valid = np.isfinite(nh_arr) & (nh_arr > 0.0) & np.isfinite(t_arr) & (t_arr > 0.0) & np.isfinite(w_arr) & (w_arr > 0.0)
+            if np.any(valid):
+                log_nh = np.log10(nh_arr[valid])
+                log_t = np.log10(t_arr[valid])
+                weights = w_arr[valid]
+                w_sum = float(np.sum(weights))
+                median_log_nh_cm3 = _safe_float(np.median(log_nh))
+                median_log_t_k = _safe_float(np.median(log_t))
+                if w_sum > 0.0:
+                    hot_gas_fraction = float(np.sum(weights[t_arr[valid] >= 1.0e5]) / w_sum)
+                    cool_gas_fraction = float(np.sum(weights[t_arr[valid] < 1.0e5]) / w_sum)
+                # 36x32 row-major (iy * 36 + ix) matching SwiftToolkitModal.drawPhaseCanvas
+                hist2d, _, _ = np.histogram2d(
+                    np.clip(log_t, 1.5, 9.0),
+                    np.clip(log_nh, -7.0, 3.0),
+                    bins=(32, 36),
+                    range=[[1.5, 9.0], [-7.0, 3.0]],
+                    weights=weights,
+                )
+                h_sum = float(np.sum(hist2d))
+                if h_sum > 0.0:
+                    hist2d = hist2d / h_sum
+                    phase_histogram = [round(float(v), 6) for v in hist2d.ravel()]
+        except Exception as exc:
+            warnings.append(f"Gas phase-space particle summary skipped: {exc}")
+
+    # Optional SOAP spherical overdensity diagnostics if a SOAP catalog is uploaded
+    n_halos = 0
+    median_f_gas_500c = None
+    median_f_star_500c = None
+    median_f_baryon_500c = None
+    so500 = getattr(data, "spherical_overdensity_500_crit", None)
+    if so500 is not None and hasattr(so500, "total_mass"):
+        try:
+            m500 = so500.total_mass.to("Msun") if hasattr(so500.total_mass, "to") else so500.total_mass
+            m500_arr = np.asarray(getattr(m500, "value", m500), dtype=np.float64)
+            pos = np.isfinite(m500_arr) & (m500_arr > 0.0)
+            n_halos = int(np.sum(pos))
+            if n_halos > 0 and hasattr(so500, "gas_mass") and hasattr(so500, "stellar_mass"):
+                mg = so500.gas_mass.to("Msun") if hasattr(so500.gas_mass, "to") else so500.gas_mass
+                ms = so500.stellar_mass.to("Msun") if hasattr(so500.stellar_mass, "to") else so500.stellar_mass
+                mg_arr = np.asarray(getattr(mg, "value", mg), dtype=np.float64)[pos]
+                ms_arr = np.asarray(getattr(ms, "value", ms), dtype=np.float64)[pos]
+                mt_arr = m500_arr[pos]
+                median_f_gas_500c = _safe_float(np.median(mg_arr / mt_arr))
+                median_f_star_500c = _safe_float(np.median(ms_arr / mt_arr))
+                median_f_baryon_500c = _safe_float(np.median((mg_arr + ms_arr) / mt_arr))
+        except Exception as exc:
+            warnings.append(f"SOAP SO/500_crit summary skipped: {exc}")
+
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
+        "upstream_version": upstream_version,
         "env_group": "cgm",
         "packages": probe["packages"],
-        "warnings": [],
+        "warnings": warnings,
         "result": {
+            "engine": "swiftsimio",
+            "upstream_version": upstream_version,
+            "input_source": "uploaded_hdf5",
             "filename": filename,
             "redshift": _safe_float(getattr(meta, "redshift", None)),
             "scale_factor": _safe_float(getattr(meta, "scale_factor", None)),
-            "boxsize_mpc": [float(v) for v in getattr(meta, "boxsize", [])] if hasattr(meta, "boxsize") else [],
-            "n_gas": int(getattr(meta, "n_gas", 0)),
-            "n_dark_matter": int(getattr(meta, "n_dark_matter", 0)),
-            "n_stars": int(getattr(meta, "n_stars", 0)),
-            "n_black_holes": int(getattr(meta, "n_black_holes", 0)),
+            "boxsize_mpc": boxsize_mpc,
+            "n_gas": n_gas,
+            "n_dark_matter": n_dm,
+            "n_stars": n_stars,
+            "n_black_holes": n_bh,
+            "gas_mass_total_msun": gas_mass_total,
+            "dm_mass_total_msun": dm_mass_total,
+            "stellar_mass_total_msun": star_mass_total,
+            "f_gas_global": f_gas_global,
+            "f_star_global": f_star_global,
+            "f_baryon_global": f_baryon_global,
+            "median_log_nh_cm3": median_log_nh_cm3,
+            "median_log_t_k": median_log_t_k,
+            "hot_gas_fraction": hot_gas_fraction,
+            "cool_gas_fraction": cool_gas_fraction,
+            "phase_histogram": phase_histogram,
+            "n_halos": n_halos,
+            "median_f_gas_500c": median_f_gas_500c,
+            "median_f_star_500c": median_f_star_500c,
+            "median_f_baryon_500c": median_f_baryon_500c,
         },
     }
 

@@ -718,6 +718,98 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
         self.assertGreater(res["eta_m_025rvir"], 0.0)
         self.assertGreater(res["v_out_95_025rvir_kms"], 200.0)
 
+    def test_run_swift_executes_swiftsimio_with_unit_conversion_and_phase_histogram(self) -> None:
+        """Verify run_swift converts boxsize to Mpc, computes gas-phase stats, and rejects non-HDF5 safely."""
+        import unyt
+
+        worker = _load_worker_module()
+        fake_probe = {
+            "toolkit": "swift",
+            "env_group": "cgm",
+            "packages": [
+                {"name": "swiftsimio", "installed": True, "version": "12.4.0"},
+                {"name": "unyt", "installed": True, "version": "3.2.0"},
+            ],
+            "upstream_available": True,
+        }
+
+        class _FakeMeta:
+            redshift = 0.25
+            scale_factor = 0.8
+            boxsize = unyt.unyt_array([50000.0, 50000.0, 50000.0], "kpc")
+            n_gas = 4
+            n_dark_matter = 4
+            n_stars = 2
+            n_black_holes = 1
+
+        class _FakeGas:
+            masses = unyt.unyt_array([1e9, 1e9, 2e9, 2e9], "Msun")
+            densities = unyt.unyt_array([1e-28, 1e-26, 1e-25, 1e-24], "g/cm**3")
+            temperatures = unyt.unyt_array([1e4, 5e4, 2e6, 5e7], "K")
+
+        class _FakeDm:
+            masses = unyt.unyt_array([1e10, 1e10, 1e10, 1e10], "Msun")
+
+        class _FakeStars:
+            masses = unyt.unyt_array([5e8, 5e8], "Msun")
+
+        class _FakeDataset:
+            metadata = _FakeMeta()
+            gas = _FakeGas()
+            dark_matter = _FakeDm()
+            stars = _FakeStars()
+
+        fake_sw = types.ModuleType("swiftsimio")
+        loaded_paths: list[str] = []
+
+        def _fake_load(path: str):
+            loaded_paths.append(path)
+            return _FakeDataset()
+
+        fake_sw.load = _fake_load  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            h5_p = td_path / "flamingo_snap.hdf5"
+            h5_p.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 64)
+            csv_p = td_path / "catalog.csv"
+            csv_p.write_text("log_m500c_msun,f_gas\n14.5,0.12\n", encoding="utf-8")
+
+            with mock.patch.object(worker, "probe_toolkit", return_value=fake_probe):
+                with mock.patch.dict(sys.modules, {"swiftsimio": fake_sw}):
+                    out_h5 = worker.run_swift(h5_p, "flamingo_snap.hdf5", {"preset": "flamingo_l1_m8"})
+                    out_csv = worker.run_swift(csv_p, "catalog.csv", {"preset": "flamingo_l1_m8"})
+
+        self.assertEqual(loaded_paths, [str(h5_p)])
+        self.assertEqual(out_h5["engine_mode"], "upstream")
+        self.assertTrue(out_h5["upstream_available"])
+        self.assertEqual(out_h5["upstream_version"], "12.4.0")
+        res = out_h5["result"]
+        self.assertAlmostEqual(res["redshift"], 0.25)
+        self.assertAlmostEqual(res["scale_factor"], 0.8)
+        # 50000 kpc must convert to 50.0 Mpc (never raw 50000.0)
+        self.assertEqual(len(res["boxsize_mpc"]), 3)
+        for v in res["boxsize_mpc"]:
+            self.assertAlmostEqual(v, 50.0, places=5)
+        self.assertEqual(res["n_gas"], 4)
+        self.assertEqual(res["n_dark_matter"], 4)
+        self.assertEqual(res["n_stars"], 2)
+        self.assertEqual(res["n_black_holes"], 1)
+        self.assertAlmostEqual(res["gas_mass_total_msun"], 6e9)
+        self.assertAlmostEqual(res["f_gas_global"], 6e9 / 4.7e10, places=5)
+        self.assertAlmostEqual(res["f_baryon_global"], 7e9 / 4.7e10, places=5)
+        self.assertAlmostEqual(res["hot_gas_fraction"], 4e9 / 6e9, places=5)
+        self.assertAlmostEqual(res["cool_gas_fraction"], 2e9 / 6e9, places=5)
+        self.assertIsInstance(res["phase_histogram"], list)
+        self.assertEqual(len(res["phase_histogram"]), 36 * 32)
+        self.assertAlmostEqual(sum(res["phase_histogram"]), 1.0, places=4)
+
+        # Non-HDF5 upload must NOT crash into sw.load() or claim upstream_available=False
+        self.assertEqual(out_csv["engine_mode"], "analytical_preview")
+        self.assertTrue(out_csv["upstream_available"])
+        self.assertIsNone(out_csv["result"])
+        self.assertTrue(any("HDF5" in w for w in out_csv["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

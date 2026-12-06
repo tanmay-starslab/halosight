@@ -473,3 +473,137 @@ with h5py.File(eagle_path, "w") as f:
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_rust_vs_python_gadget4_u_to_t_and_bfield_parity() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cgs_gadget4_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let g4_h5 = tmp_dir.join("gadget4_parity.hdf5");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/tests/hdf5_fixture.py");
+
+    if run_python_script(
+        &format!(
+            "import sys; sys.path.insert(0, r'{}'); import hdf5_fixture as fx; fx.write_fixture(sys.argv[1], 'gadget4')",
+            script.parent().unwrap().display()
+        ),
+        &[g4_h5.to_str().unwrap()],
+    )
+    .is_none()
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    }
+
+    let (py_g4, _) =
+        load_hdf5_subvolume(&g4_h5, &SubvolumeFilter::default()).expect("load Gadget-4 via bridge");
+    assert_eq!(py_g4.meta.format, cgs_core::SimFormat::Gadget4);
+
+    // Build identical Gadget-4 JSON payload matching scripts/tests/hdf5_fixture.py ("gadget4")
+    let n = 64usize;
+    let a = 0.5_f64;
+    let h = 0.7_f64;
+    let u_l = 3.085_677_581_491_367e21_f64;
+    let u_m = 2.0 * 1.988_409_870_698_051e43_f64;
+    let u_v = 2.0e5_f64;
+    let mut coords = Vec::with_capacity(n);
+    let mut vels = Vec::with_capacity(n);
+    let mut dens = Vec::with_capacity(n);
+    let mut u_int = Vec::with_capacity(n);
+    let mut xe = Vec::with_capacity(n);
+    let mut metals = Vec::with_capacity(n);
+    let mut masses = Vec::with_capacity(n);
+    let mut hsml = Vec::with_capacity(n);
+    let mut bfield = Vec::with_capacity(n);
+    for i in 0..n {
+        let fi = i as f64;
+        coords.push([
+            500.0 + 10.0 * ((i % 4) as f64),
+            500.0 + 10.0 * (((i / 4) % 4) as f64),
+            500.0 + 10.0 * ((i / 16) as f64),
+        ]);
+        vels.push([0.0, 0.0, 0.0]);
+        dens.push(5.0e-7 * (1.0 + fi));
+        u_int.push(100.0 * (1.0 + fi));
+        xe.push(1.0 + 0.01 * fi);
+        metals.push(0.0127 * (1.0 + fi) / (n as f64));
+        masses.push(1.0e-5);
+        hsml.push(5.0);
+        bfield.push([3.0e-6, 4.0e-6, 0.0]);
+    }
+    let g4_json = serde_json::json!({
+        "sim_code": "Gadget-4",
+        "Header": {
+            "Redshift": 1.0,
+            "Time": a,
+            "BoxSize": 1000.0,
+            "HubbleParam": h,
+            "Omega0": 0.3089,
+            "OmegaLambda": 0.6911,
+            "Flag_Sfr": 1,
+            "Git_commit": "deadbeef-gadget4"
+        },
+        "Parameters": {
+            "ComovingIntegrationOn": 1,
+            "UnitLength_in_cm": u_l,
+            "UnitMass_in_g": u_m,
+            "UnitVelocity_in_cm_per_s": u_v
+        },
+        "PartType0": {
+            "Coordinates": coords,
+            "Velocities": vels,
+            "Density": dens,
+            "InternalEnergy": u_int,
+            "ElectronAbundance": xe,
+            "Metallicity": metals,
+            "Masses": masses,
+            "SmoothingLength": hsml,
+            "MagneticField": bfield
+        }
+    });
+    let raw_g4 = parse_gadget_swift_json(&g4_json.to_string(), "gadget4_parity.json")
+        .expect("parse Gadget-4 JSON");
+    let g4_map = SchemaMapping {
+        x: Some("PartType0/Coordinates[x]".into()),
+        y: Some("PartType0/Coordinates[y]".into()),
+        z: Some("PartType0/Coordinates[z]".into()),
+        vx: Some("PartType0/Velocities[x]".into()),
+        vy: Some("PartType0/Velocities[y]".into()),
+        vz: Some("PartType0/Velocities[z]".into()),
+        density: Some("PartType0/Density".into()),
+        temperature: Some("PartType0/InternalEnergy".into()),
+        electron_abundance: Some("PartType0/ElectronAbundance".into()),
+        mass: Some("PartType0/Masses".into()),
+        metallicity: Some("PartType0/Metallicity".into()),
+        hsml: Some("PartType0/SmoothingLength".into()),
+        bx: Some("PartType0/MagneticField[x]".into()),
+        by: Some("PartType0/MagneticField[y]".into()),
+        bz: Some("PartType0/MagneticField[z]".into()),
+        ..Default::default()
+    };
+    let (rust_g4, _) =
+        convert_to_gas_snapshot(&raw_g4, &g4_map, &raw_g4.inferred_units, Some("gadget4_parity"))
+            .expect("convert Gadget-4");
+
+    assert_eq!(rust_g4.len(), py_g4.len());
+    for i in 0..py_g4.len() {
+        let rel_t = ((rust_g4.temp_k[i] - py_g4.temp_k[i]) / py_g4.temp_k[i]).abs();
+        assert!(rel_t < 1e-5, "Gadget-4 u->T mismatch at {i}: rust={} py={}", rust_g4.temp_k[i], py_g4.temp_k[i]);
+        let rel_nh = ((rust_g4.nh_cm3[i] - py_g4.nh_cm3[i]) / py_g4.nh_cm3[i]).abs();
+        assert!(rel_nh < 1e-5, "Gadget-4 n_H mismatch at {i}: rust={} py={}", rust_g4.nh_cm3[i], py_g4.nh_cm3[i]);
+        let rel_m = ((rust_g4.mass_msun[i] - py_g4.mass_msun[i]) / py_g4.mass_msun[i]).abs();
+        assert!(rel_m < 1e-5, "Gadget-4 mass mismatch at {i}: rust={} py={}", rust_g4.mass_msun[i], py_g4.mass_msun[i]);
+        let rel_h = ((rust_g4.hsml_kpc[i] - py_g4.hsml_kpc[i]) / py_g4.hsml_kpc[i]).abs();
+        assert!(rel_h < 1e-5, "Gadget-4 hsml mismatch at {i}: rust={} py={}", rust_g4.hsml_kpc[i], py_g4.hsml_kpc[i]);
+        assert!((rust_g4.vx_kms[i] - py_g4.vx_kms[i]).abs() < 1e-5, "Gadget-4 vx mismatch at {i}");
+        let rel_bx = ((rust_g4.bx_ug[i] - py_g4.bx_ug[i]) / py_g4.bx_ug[i]).abs();
+        assert!(rel_bx < 1e-5, "Gadget-4 bx_ug mismatch at {i}: rust={} py={}", rust_g4.bx_ug[i], py_g4.bx_ug[i]);
+        let rel_by = ((rust_g4.by_ug[i] - py_g4.by_ug[i]) / py_g4.by_ug[i]).abs();
+        assert!(rel_by < 1e-5, "Gadget-4 by_ug mismatch at {i}: rust={} py={}", rust_g4.by_ug[i], py_g4.by_ug[i]);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
