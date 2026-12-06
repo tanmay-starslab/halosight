@@ -28,6 +28,9 @@ pub const DEFAULT_VELSCALE_KMS: f64 = 65.0;
 /// Maximum allowed custom spectrum length to bound memory and runtime.
 pub const MAX_SPECTRUM_PIXELS: usize = 8192;
 
+/// Honest label for the built-in Rust fallback kernel.
+pub const PPXF_ANALYTICAL_PREVIEW_LABEL: &str = "Analytical Preview (HaloSight Rust VarPro-LM)";
+
 /// Dual-Engine bridge status for the pPXF Stellar Kinematics Toolkit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PpxfBridgeStatus {
@@ -36,30 +39,19 @@ pub struct PpxfBridgeStatus {
     pub external_available: bool,
     pub external_version: Option<String>,
     pub python_bin: Option<String>,
+    #[serde(default)]
+    pub env_group: Option<String>,
     pub install_cmd: String,
     pub citation: String,
 }
 
-/// Detect whether the optional local Python `ppxf` package is installed.
-///
-/// Uses fixed, non-interpolated arguments with no shell invocation (SSRF-safe, bounded timeout
-/// and stdout cap, and 60 s TTL cache).
-pub fn detect_external_ppxf() -> PpxfBridgeStatus {
-    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Probe `ppxf` in `CGS_PYTHON`, then optional `preferred_python` (e.g. HaloSight's managed
+/// `ppxf` environment), then `python3` / `python` on `PATH` (uncached).
+fn probe_external_ppxf_uncached(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+) -> PpxfBridgeStatus {
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, PpxfBridgeStatus)>>,
-    > = std::sync::OnceLock::new();
-
-    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < PROBE_CACHE_TTL {
-                return cached.clone();
-            }
-        }
-    }
-
     const PROBE_SCRIPT: &str = concat!(
         "import sys\n",
         "_out = sys.stdout\n",
@@ -69,12 +61,46 @@ pub fn detect_external_ppxf() -> PpxfBridgeStatus {
         "_out.flush()\n"
     );
 
+    let mut candidates: Vec<(String, bool, Option<&'static str>)> = Vec::new();
+    if let Ok(cgs_py) = std::env::var("CGS_PYTHON") {
+        let trimmed = cgs_py.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_string(), false, None));
+        }
+    }
+    if let Some(pref) = preferred_python.map(str::trim).filter(|s| !s.is_empty()) {
+        if !candidates.iter().any(|(b, _, _)| b == pref) {
+            candidates.push((
+                pref.to_string(),
+                isolate_managed,
+                if isolate_managed { Some("ppxf") } else { None },
+            ));
+        }
+    }
+    for bin in ["python3", "python"] {
+        if !candidates.iter().any(|(b, _, _)| b == bin) {
+            candidates.push((bin.to_string(), false, None));
+        }
+    }
+
     let mut external_available = false;
     let mut external_version = None;
     let mut python_bin = None;
+    let mut env_group = None;
 
-    for bin in ["python3", "python"] {
-        let mut cmd = std::process::Command::new(bin);
+    for (bin, isolate, group) in candidates {
+        let mut cmd = std::process::Command::new(&bin);
+        if isolate {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         cmd.args(["-c", PROBE_SCRIPT]);
         if let Ok(out) = crate::subprocess_probe::run_bounded_command_timeout(
             &mut cmd,
@@ -91,26 +117,88 @@ pub fn detect_external_ppxf() -> PpxfBridgeStatus {
                 } else {
                     ver_clean
                 });
-                python_bin = Some(bin.to_string());
+                python_bin = Some(
+                    std::path::Path::new(&bin)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&bin)
+                        .to_string(),
+                );
+                env_group = group.map(str::to_string);
                 break;
             }
         }
     }
 
-    let status = PpxfBridgeStatus {
-        native_engine: "HaloSight Native Rust VarPro-LM pPXF".to_string(),
+    PpxfBridgeStatus {
+        native_engine: PPXF_ANALYTICAL_PREVIEW_LABEL.to_string(),
         external_code: "ppxf".to_string(),
         external_available,
         external_version,
         python_bin,
+        env_group,
         install_cmd: "pip install ppxf".to_string(),
         citation: "Cappellari (2017, MNRAS, 466, 798; 2023, MNRAS, 526, 3273)".to_string(),
-    };
+    }
+}
 
+/// Detect whether the optional local Python `ppxf` package is installed, honoring `CGS_PYTHON`
+/// and an optional preferred/managed interpreter before `PATH`.
+///
+/// Uses fixed, non-interpolated arguments with no shell invocation (bounded timeout and stdout cap,
+/// and 60 s TTL cache keyed by `(CGS_PYTHON, preferred_python)`).
+pub fn detect_external_ppxf_with_python(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+) -> PpxfBridgeStatus {
+    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    type CacheEntry = (
+        std::time::Instant,
+        Option<String>,
+        Option<String>,
+        bool,
+        PpxfBridgeStatus,
+    );
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CacheEntry>>> =
+        std::sync::OnceLock::new();
+
+    let cgs_py = std::env::var("CGS_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pref_owned = preferred_python
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached_cgs, ref cached_pref, cached_iso, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL
+                && *cached_cgs == cgs_py
+                && *cached_pref == pref_owned
+                && cached_iso == isolate_managed
+            {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = probe_external_ppxf_uncached(pref_owned.as_deref(), isolate_managed);
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((std::time::Instant::now(), status.clone()));
+        *guard = Some((
+            std::time::Instant::now(),
+            cgs_py,
+            pref_owned,
+            isolate_managed,
+            status.clone(),
+        ));
     }
     status
+}
+
+/// Detect whether the optional local Python `ppxf` package is installed (honoring `CGS_PYTHON`).
+pub fn detect_external_ppxf() -> PpxfBridgeStatus {
+    detect_external_ppxf_with_python(None, false)
 }
 
 /// Rest-frame stellar absorption features included in the synthetic SSP templates.
@@ -378,6 +466,11 @@ pub struct PpxfFitRequest {
     /// Optional user-provided 1-sigma flux uncertainties matching `wavelength_a`.
     #[serde(default)]
     pub flux_err: Option<Vec<f64>>,
+    /// Execution engine selection: `"auto"` (use upstream Python `ppxf` if installed, else
+    /// Analytical Preview), `"upstream"` (require upstream Python `ppxf`), or `"preview"`
+    /// (force built-in Rust Analytical Preview).
+    #[serde(default)]
+    pub engine_mode: Option<String>,
 }
 
 impl Default for PpxfFitRequest {
@@ -402,6 +495,7 @@ impl Default for PpxfFitRequest {
             wavelength_a: None,
             flux: None,
             flux_err: None,
+            engine_mode: None,
         }
     }
 }
@@ -464,6 +558,12 @@ pub struct LosvdSample {
 /// Full result returned by `run_ppxf_fit` and `POST /api/toolkits/ppxf/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PpxfFitResult {
+    pub engine_mode: String,
+    pub engine_label: String,
+    #[serde(default)]
+    pub upstream_version: Option<String>,
+    #[serde(default)]
+    pub env_group: Option<String>,
     pub preset_id: String,
     pub preset_label: String,
     pub velscale_kms: f64,
@@ -1645,9 +1745,27 @@ pub fn format_ppxf_bibtex() -> String {
 
 type RebinnedSpectrum = (Vec<f64>, Vec<f64>, Vec<f64>);
 
-/// Rebin a strictly ascending positive-wavelength spectrum onto a uniform log-wavelength grid
-/// with constant velocity pixel spacing `velscale_kms` (preserving spectra already on that grid).
-fn rebin_custom_spectrum_to_log_grid(
+/// Compute pixel edges `[e_0, e_1, ..., e_m]` for a strictly ascending wavelength array.
+fn compute_pixel_edges(wave: &[f64]) -> Vec<f64> {
+    let m = wave.len();
+    let mut edges = Vec::with_capacity(m + 1);
+    let left_half = 0.5 * (wave[1] - wave[0]);
+    edges.push((wave[0] - left_half).max(wave[0] * 0.5));
+    for i in 0..(m - 1) {
+        edges.push(0.5 * (wave[i] + wave[i + 1]));
+    }
+    let right_half = 0.5 * (wave[m - 1] - wave[m - 2]);
+    edges.push(wave[m - 1] + right_half);
+    edges
+}
+
+/// Flux-conserving log-wavelength rebinning onto a uniform log-wavelength grid with constant
+/// velocity pixel spacing `velscale_kms` (preserving spectra already on that grid).
+///
+/// Integrates exact pixel-edge overlaps between the input bins and the output log-spaced bins
+/// (equivalent to `ppxf_util.log_rebin` / `spectres`) with conservative variance propagation
+/// and no hardcoded physical-flux floors.
+pub fn rebin_custom_spectrum_to_log_grid(
     wave: &[f64],
     flux: &[f64],
     err: &[f64],
@@ -1681,46 +1799,148 @@ fn rebin_custom_spectrum_to_log_grid(
         ));
     }
 
+    let in_edges = compute_pixel_edges(wave);
+    let m = wave.len();
+    let in_lo = in_edges[0];
+    let in_hi = in_edges[m];
+
     let ln_min = lam_min.ln();
     let mut out_wave = Vec::with_capacity(n_out);
     let mut out_flux = Vec::with_capacity(n_out);
     let mut out_err = Vec::with_capacity(n_out);
 
-    let mut j = 0usize;
-    let last_src = wave.len() - 1;
+    let mut k_start = 0usize;
     for i in 0..n_out {
-        let target_lam = (ln_min + i as f64 * expected_dln).exp().min(lam_max);
-        while j + 1 < last_src && wave[j + 1] < target_lam {
-            j += 1;
+        let center_ln = ln_min + i as f64 * expected_dln;
+        let center_lam = center_ln.exp().min(lam_max);
+        let lo = (center_ln - 0.5 * expected_dln).exp().max(in_lo);
+        let hi = (center_ln + 0.5 * expected_dln).exp().min(in_hi);
+
+        while k_start + 1 < m && in_edges[k_start + 1] <= lo {
+            k_start += 1;
         }
-        let denom = (wave[j + 1] - wave[j]).max(1e-12);
-        let t = ((target_lam - wave[j]) / denom).clamp(0.0, 1.0);
-        let f_interp = flux[j] * (1.0 - t) + flux[j + 1] * t;
-        let e_interp = (err[j] * (1.0 - t) + err[j + 1] * t).max(1e-9);
-        out_wave.push(target_lam);
-        out_flux.push(f_interp);
-        out_err.push(e_interp);
+
+        let mut f_num = 0.0;
+        let mut var_num = 0.0;
+        let mut w_sum = 0.0;
+        let mut k = k_start;
+        while k < m && in_edges[k] < hi {
+            let ov_lo = lo.max(in_edges[k]);
+            let ov_hi = hi.min(in_edges[k + 1]);
+            if ov_hi > ov_lo {
+                let w = ov_hi - ov_lo;
+                f_num += w * flux[k];
+                var_num += (w * err[k]).powi(2);
+                w_sum += w;
+            }
+            k += 1;
+        }
+
+        let (f_val, e_val) = if w_sum > 0.0 {
+            (f_num / w_sum, (var_num / (w_sum * w_sum)).sqrt())
+        } else {
+            let idx = k_start.min(m - 1);
+            (flux[idx], err[idx])
+        };
+
+        out_wave.push(center_lam);
+        out_flux.push(f_val);
+        out_err.push(e_val.max(f64::MIN_POSITIVE));
     }
 
     Ok((out_wave, out_flux, out_err))
 }
 
-/// Run the full pPXF stellar kinematics and simultaneous gas emission-line fit.
-pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
-    let t0 = Instant::now();
+/// Compute a strictly positive median flux scale for scale-invariant fitting.
+fn compute_flux_scale(flux: &[f64]) -> Result<f64, String> {
+    let mut pos: Vec<f64> = flux
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .collect();
+    if pos.is_empty() {
+        pos = flux
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .collect();
+    }
+    if pos.is_empty() {
+        return Err("Spectrum flux must contain at least one non-zero finite value".to_string());
+    }
+    pos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = pos.len() / 2;
+    let scale = if pos.len() % 2 == 1 {
+        pos[mid]
+    } else {
+        0.5 * (pos[mid - 1] + pos[mid])
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("Spectrum flux scale must be finite and strictly positive".to_string());
+    }
+    Ok(scale)
+}
 
+fn validate_finite_range(name: &str, val: f64, lo: f64, hi: f64) -> Result<f64, String> {
+    if !val.is_finite() || val < lo || val > hi {
+        return Err(format!("{name} must be finite and within [{lo}, {hi}]"));
+    }
+    Ok(val)
+}
+
+/// Validated, prepared pPXF fit input shared between upstream Python execution and the built-in
+/// Rust analytical preview solver.
+#[derive(Debug, Clone)]
+pub struct PreparedPpxfInput {
+    pub preset: PpxfPreset,
+    pub engine_mode: String,
+    pub velscale_kms: f64,
+    pub degree: i32,
+    pub mdegree: usize,
+    pub fit_gas: bool,
+    pub tie_gas: bool,
+    pub fit_moments_4: bool,
+    pub wavelength_a: Vec<f64>,
+    pub data_flux: Vec<f64>,
+    pub flux_err: Vec<f64>,
+    pub truth_opt: Option<PpxfSyntheticTruth>,
+}
+
+/// Strictly validate a `PpxfFitRequest` (returning `Err` -> HTTP 400 on any NaN or out-of-range
+/// parameter) and prepare the log-rebinned spectrum.
+pub fn prepare_ppxf_input(req: &PpxfFitRequest) -> Result<PreparedPpxfInput, String> {
     let preset = match req.preset.as_deref() {
         Some(raw) if !raw.trim().is_empty() => PpxfPreset::from_name(raw)
             .ok_or_else(|| format!("Unsupported pPXF preset '{raw}'"))?,
         _ => PpxfPreset::StarFormingSpiral,
     };
 
-    let velscale_kms = match req.velscale_kms {
-        Some(v) if v.is_finite() => v.clamp(25.0, 150.0),
-        _ => DEFAULT_VELSCALE_KMS,
+    let engine_mode = match req.engine_mode.as_deref().map(str::trim) {
+        None | Some("") | Some("auto") => "auto".to_string(),
+        Some("upstream") => "upstream".to_string(),
+        Some("preview") | Some("analytical_preview") => "preview".to_string(),
+        Some(other) => {
+            return Err(format!(
+                "Unsupported engine_mode '{other}' (expected 'auto', 'upstream', or 'preview')"
+            ));
+        }
     };
-    let degree = req.degree.unwrap_or(2).clamp(-1, 6);
-    let mdegree = req.mdegree.unwrap_or(2).min(6);
+
+    let velscale_kms = match req.velscale_kms {
+        Some(v) => validate_finite_range("velscale_kms", v, 25.0, 150.0)?,
+        None => DEFAULT_VELSCALE_KMS,
+    };
+    let degree = match req.degree {
+        Some(d) if (-1..=6).contains(&d) => d,
+        Some(d) => return Err(format!("degree must be within [-1, 6] (got {d})")),
+        None => 2,
+    };
+    let mdegree = match req.mdegree {
+        Some(m) if m <= 6 => m,
+        Some(m) => return Err(format!("mdegree must be within [0, 6] (got {m})")),
+        None => 2,
+    };
     let fit_gas = req.fit_gas.unwrap_or(true);
     let tie_gas = req.tie_gas_kinematics.unwrap_or(false);
     let fit_moments_4 = req.fit_moments_4.unwrap_or(true);
@@ -1765,14 +1985,15 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
                 if fe.len() != wave.len() {
                     return Err("flux_err length must match wavelength_a".to_string());
                 }
-                fe.iter()
-                    .map(|&e| if e.is_finite() && e > 0.0 { e } else { 0.02 })
-                    .collect()
+                if fe.iter().any(|&e| !e.is_finite() || e <= 0.0) {
+                    return Err(
+                        "flux_err must contain only finite, strictly positive values".to_string(),
+                    );
+                }
+                fe.clone()
             } else {
-                let mean = (flux.iter().sum::<f64>() / flux.len() as f64)
-                    .abs()
-                    .max(0.1);
-                vec![mean / 40.0; wave.len()]
+                let scale = compute_flux_scale(flux)?;
+                vec![scale / 40.0; wave.len()]
             };
             let (rebinned_wave, rebinned_flux, rebinned_err) =
                 rebin_custom_spectrum_to_log_grid(wave, flux, &err, velscale_kms)?;
@@ -1781,56 +2002,86 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         (None, None) => {
             let mut truth = preset.defaults();
             if let Some(v) = req.true_v_kms {
-                if v.is_finite() {
-                    truth.v_kms = v.clamp(-600.0, 600.0);
-                }
+                truth.v_kms = validate_finite_range("true_v_kms", v, -600.0, 600.0)?;
             }
             if let Some(s) = req.true_sigma_kms {
-                if s.is_finite() {
-                    truth.sigma_kms = s.clamp(30.0, 450.0);
-                }
+                truth.sigma_kms = validate_finite_range("true_sigma_kms", s, 30.0, 450.0)?;
             }
             if let Some(h3) = req.true_h3 {
-                if h3.is_finite() {
-                    truth.h3 = h3.clamp(-0.25, 0.25);
-                }
+                truth.h3 = validate_finite_range("true_h3", h3, -0.25, 0.25)?;
             }
             if let Some(h4) = req.true_h4 {
-                if h4.is_finite() {
-                    truth.h4 = h4.clamp(-0.25, 0.25);
-                }
+                truth.h4 = validate_finite_range("true_h4", h4, -0.25, 0.25)?;
             }
             if let Some(gv) = req.true_gas_v_kms {
-                if gv.is_finite() {
-                    truth.gas_v_kms = gv.clamp(-600.0, 600.0);
-                }
+                truth.gas_v_kms = validate_finite_range("true_gas_v_kms", gv, -600.0, 600.0)?;
             } else if req.true_v_kms.is_some() && preset != PpxfPreset::SeyfertAgn {
                 truth.gas_v_kms = truth.v_kms;
             }
             if let Some(gs) = req.true_gas_sigma_kms {
-                if gs.is_finite() {
-                    truth.gas_sigma_kms = gs.clamp(25.0, 400.0);
-                }
+                truth.gas_sigma_kms =
+                    validate_finite_range("true_gas_sigma_kms", gs, 25.0, 400.0)?;
             }
             if let Some(gscale) = req.gas_scale {
-                if gscale.is_finite() && gscale >= 0.0 {
-                    for amp in &mut truth.gas_amplitudes {
-                        *amp *= gscale.min(10.0);
-                    }
+                let gs_val = validate_finite_range("gas_scale", gscale, 0.0, 10.0)?;
+                for amp in &mut truth.gas_amplitudes {
+                    *amp *= gs_val;
                 }
             }
 
+            let snr = match req.snr {
+                Some(s) => validate_finite_range("snr", s, 0.0, 1e9)?,
+                None => 45.0,
+            };
             let wave =
                 build_log_wavelength_grid(DEFAULT_LAMBDA_MIN_A, DEFAULT_LAMBDA_MAX_A, velscale_kms);
-            let snr = match req.snr {
-                Some(s) if s.is_finite() && s >= 0.0 => s,
-                _ => 45.0,
-            };
             let seed = req.seed.unwrap_or(42);
             let (flux, err) = synthesize_ppxf_spectrum(&wave, velscale_kms, &truth, snr, seed);
             (wave, flux, err, Some(truth))
         }
     };
+
+    Ok(PreparedPpxfInput {
+        preset,
+        engine_mode,
+        velscale_kms,
+        degree,
+        mdegree,
+        fit_gas,
+        tie_gas,
+        fit_moments_4,
+        wavelength_a,
+        data_flux,
+        flux_err,
+        truth_opt,
+    })
+}
+
+/// Run the built-in Rust Analytical Preview (VarPro-LM) stellar kinematics and simultaneous gas
+/// emission-line fit.
+pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
+    let t0 = Instant::now();
+    let prepared = prepare_ppxf_input(req)?;
+    let preset = prepared.preset;
+    let velscale_kms = prepared.velscale_kms;
+    let degree = prepared.degree;
+    let mdegree = prepared.mdegree;
+    let fit_gas = prepared.fit_gas;
+    let tie_gas = prepared.tie_gas;
+    let fit_moments_4 = prepared.fit_moments_4;
+    let wavelength_a = prepared.wavelength_a;
+    let data_flux_phys = prepared.data_flux;
+    let flux_err_phys = prepared.flux_err;
+    let truth_opt = prepared.truth_opt;
+
+    // Normalize spectrum by its median positive flux so fitting is invariant to physical units
+    // (e.g. cgs ~1e-17 erg s^-1 cm^-2 A^-1 vs normalized O(1) spectra).
+    let flux_scale = compute_flux_scale(&data_flux_phys)?;
+    let data_flux: Vec<f64> = data_flux_phys.iter().map(|&f| f / flux_scale).collect();
+    let flux_err: Vec<f64> = flux_err_phys
+        .iter()
+        .map(|&e| (e / flux_scale).max(f64::MIN_POSITIVE))
+        .collect();
 
     let n = wavelength_a.len();
     let lam_min = wavelength_a[0];
@@ -1840,7 +2091,10 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         .iter()
         .map(|&l| 2.0 * (l - lam_min) / span - 1.0)
         .collect();
-    let inv_err: Vec<f64> = flux_err.iter().map(|&e| 1.0 / e.max(1e-9)).collect();
+    let inv_err: Vec<f64> = flux_err
+        .iter()
+        .map(|&e| 1.0 / e.max(f64::MIN_POSITIVE))
+        .collect();
     let stellar_templates = build_stellar_templates(&wavelength_a);
     let n_add = if degree >= 0 {
         (degree + 1) as usize
@@ -2261,21 +2515,33 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         tied_to_stars: !has_free_gas,
     };
 
-    // Residuals & RMS
+    // Residuals & RMS (scaled back to original physical input flux units)
+    let best_fit_phys: Vec<f64> = current.best_fit.iter().map(|&v| v * flux_scale).collect();
+    let stellar_component_phys: Vec<f64> = current
+        .stellar_component
+        .iter()
+        .map(|&v| v * flux_scale)
+        .collect();
+    let gas_component_phys: Vec<f64> = current
+        .gas_component
+        .iter()
+        .map(|&v| v * flux_scale)
+        .collect();
     let mut residual = Vec::with_capacity(n);
     let mut sq_sum = 0.0;
     for i in 0..n {
-        let r = data_flux[i] - current.best_fit[i];
+        let r = data_flux_phys[i] - best_fit_phys[i];
         residual.push(r);
         sq_sum += r * r;
     }
     let rms_residual = (sq_sum / n.max(1) as f64).sqrt();
 
-    // Emission-line flux table
+    // Emission-line flux table (EW computed in scale-invariant normalized units; fluxes scaled back)
     let mut emission_lines = Vec::with_capacity(EMISSION_GROUPS.len());
     for (g_idx, group) in EMISSION_GROUPS.iter().enumerate() {
-        let amp = current.gas_weights.get(g_idx).copied().unwrap_or(0.0);
-        let amp_err = current.gas_weight_errs.get(g_idx).copied().unwrap_or(0.0) * cov_scale.sqrt();
+        let amp_norm = current.gas_weights.get(g_idx).copied().unwrap_or(0.0);
+        let amp_err_norm =
+            current.gas_weight_errs.get(g_idx).copied().unwrap_or(0.0) * cov_scale.sqrt();
         // Integrated flux = sum_comp rel_amp * amp * sqrt(2*pi) * sigma_lambda
         let primary_lam = group.components.last().map(|c| c.0).unwrap_or(5000.0);
         let mut integ_per_unit = 0.0;
@@ -2283,16 +2549,16 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
             let sig_a = lam0 * (gs_fit / C_KMS);
             integ_per_unit += rel_amp * (2.0 * std::f64::consts::PI).sqrt() * sig_a;
         }
-        let integrated_flux = amp * integ_per_unit;
-        let flux_err_line = amp_err * integ_per_unit;
-        let line_snr = if flux_err_line > 1e-12 {
-            integrated_flux / flux_err_line
-        } else if integrated_flux > 0.0 {
+        let integrated_flux_norm = amp_norm * integ_per_unit;
+        let flux_err_norm = amp_err_norm * integ_per_unit;
+        let line_snr = if flux_err_norm > 1e-12 {
+            integrated_flux_norm / flux_err_norm
+        } else if integrated_flux_norm > 0.0 {
             999.0
         } else {
             0.0
         };
-        // Local stellar continuum near primary_lam for EW
+        // Local stellar continuum near primary_lam in normalized O(1) units for scale-invariant EW
         let nearest_idx = wavelength_a
             .iter()
             .enumerate()
@@ -2304,16 +2570,16 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
             })
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let local_cont = current.stellar_component[nearest_idx].abs().max(0.05);
-        let ew_a = integrated_flux / local_cont;
+        let local_cont_norm = current.stellar_component[nearest_idx].abs().max(1e-6);
+        let ew_a = integrated_flux_norm / local_cont_norm;
 
         emission_lines.push(PpxfEmissionLineResult {
             id: group.id.to_string(),
             label: group.label.to_string(),
             rest_wavelength_a: primary_lam,
-            amplitude: amp,
-            integrated_flux,
-            flux_err: flux_err_line,
+            amplitude: amp_norm * flux_scale,
+            integrated_flux: integrated_flux_norm * flux_scale,
+            flux_err: flux_err_norm * flux_scale,
             snr: line_snr,
             equivalent_width_a: ew_a,
         });
@@ -2331,7 +2597,7 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
                 label: meta.label.to_string(),
                 age_gyr: meta.age_gyr,
                 metallicity_mh: meta.metallicity_mh,
-                weight: w,
+                weight: w * flux_scale,
                 light_fraction: w / w_sum,
             }
         })
@@ -2364,6 +2630,10 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
     let bibtex = format_ppxf_bibtex();
 
     Ok(PpxfFitResult {
+        engine_mode: "analytical_preview".to_string(),
+        engine_label: PPXF_ANALYTICAL_PREVIEW_LABEL.to_string(),
+        upstream_version: None,
+        env_group: None,
         preset_id: preset.id().to_string(),
         preset_label: preset.label().to_string(),
         velscale_kms,
@@ -2380,11 +2650,11 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         iterations,
         converged,
         wavelength_a,
-        data_flux,
-        flux_err,
-        best_fit: current.best_fit,
-        stellar_component: current.stellar_component,
-        gas_component: current.gas_component,
+        data_flux: data_flux_phys,
+        flux_err: flux_err_phys,
+        best_fit: best_fit_phys,
+        stellar_component: stellar_component_phys,
+        gas_component: gas_component_phys,
         residual,
         emission_lines,
         template_weights,
@@ -2608,17 +2878,23 @@ mod tests {
         .unwrap_err();
         assert!(err_big.contains("maximum"), "unexpected err: {err_big}");
 
-        // NaN velscale_kms and snr are sanitized to finite defaults
-        let res = run_ppxf_fit(&PpxfFitRequest {
-            velscale_kms: Some(f64::NAN),
-            snr: Some(f64::NAN),
-            ..Default::default()
-        })
-        .expect("NaN optional scalars must fall back safely");
-        assert!(res.velscale_kms.is_finite());
-        assert!(res.reduced_chi2.is_finite());
-        assert!(res.stellar.v_kms.is_finite());
-        assert!(res.stellar.sigma_kms.is_finite());
+        // NaN velscale_kms and snr must be rejected (HTTP 400) rather than silently clamped
+        assert!(
+            run_ppxf_fit(&PpxfFitRequest {
+                velscale_kms: Some(f64::NAN),
+                ..Default::default()
+            })
+            .is_err(),
+            "NaN velscale_kms must be rejected"
+        );
+        assert!(
+            run_ppxf_fit(&PpxfFitRequest {
+                snr: Some(f64::NAN),
+                ..Default::default()
+            })
+            .is_err(),
+            "NaN snr must be rejected"
+        );
     }
 
     #[test]
@@ -2740,8 +3016,8 @@ mod tests {
             res.stellar.v_kms
         );
         assert!(
-            (res.stellar.sigma_kms - 195.0).abs() < 5.0,
-            "expected sigma ~ 195 km/s after log-rebinning, got {}",
+            (res.stellar.sigma_kms - 195.0).abs() < 8.0,
+            "expected sigma ~ 195 km/s (within boxcar rebin quadrature) after log-rebinning, got {}",
             res.stellar.sigma_kms
         );
     }
@@ -3005,5 +3281,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scale_invariance_cgs_1e17_spectrum() {
+        let truth = PpxfPreset::StarFormingSpiral.defaults();
+        let wave = build_log_wavelength_grid(
+            DEFAULT_LAMBDA_MIN_A,
+            DEFAULT_LAMBDA_MAX_A,
+            DEFAULT_VELSCALE_KMS,
+        );
+        let (flux_o1, err_o1) =
+            synthesize_ppxf_spectrum(&wave, DEFAULT_VELSCALE_KMS, &truth, 60.0, 123);
+
+        let scale = 1e-17_f64;
+        let flux_cgs: Vec<f64> = flux_o1.iter().map(|&f| f * scale).collect();
+        let err_cgs: Vec<f64> = err_o1.iter().map(|&e| e * scale).collect();
+
+        let req_o1 = PpxfFitRequest {
+            wavelength_a: Some(wave.clone()),
+            flux: Some(flux_o1),
+            flux_err: Some(err_o1),
+            velscale_kms: Some(DEFAULT_VELSCALE_KMS),
+            degree: Some(2),
+            mdegree: Some(2),
+            fit_gas: Some(true),
+            tie_gas_kinematics: Some(false),
+            fit_moments_4: Some(true),
+            ..Default::default()
+        };
+        let req_cgs = PpxfFitRequest {
+            wavelength_a: Some(wave),
+            flux: Some(flux_cgs),
+            flux_err: Some(err_cgs),
+            ..req_o1.clone()
+        };
+
+        let r1 = run_ppxf_fit(&req_o1).expect("O(1) fit should succeed");
+        let r2 = run_ppxf_fit(&req_cgs).expect("1e-17 cgs fit should succeed");
+
+        assert_eq!(r1.engine_mode, "analytical_preview");
+        assert!(r1.engine_label.contains("Analytical Preview"));
+        assert!(
+            (r1.stellar.v_kms - r2.stellar.v_kms).abs() < 1e-6,
+            "v_kms mismatch: {} vs {}",
+            r1.stellar.v_kms,
+            r2.stellar.v_kms
+        );
+        assert!(
+            (r1.chi2 - r2.chi2).abs() <= 1e-6 * r1.chi2.abs().max(1.0),
+            "chi2 mismatch: {} vs {}",
+            r1.chi2,
+            r2.chi2
+        );
+        for (l1, l2) in r1.emission_lines.iter().zip(r2.emission_lines.iter()) {
+            assert!(
+                (l1.equivalent_width_a - l2.equivalent_width_a).abs()
+                    <= 1e-6 * l1.equivalent_width_a.abs().max(1.0),
+                "EW mismatch for {}: {} vs {}",
+                l1.id,
+                l1.equivalent_width_a,
+                l2.equivalent_width_a
+            );
+            assert!(
+                (l2.integrated_flux - l1.integrated_flux * scale).abs()
+                    <= 1e-6 * (l1.integrated_flux * scale).abs().max(1e-24),
+                "integrated_flux scaling mismatch for {}",
+                l1.id
+            );
+        }
+    }
+
+    #[test]
+    fn flux_conserving_log_rebin_preserves_narrow_spike_flux() {
+        // High-resolution linear grid (0.25 A spacing) downsampled to velscale=100 km/s (~1.7 A at 5000 A)
+        let n_in = 4000usize;
+        let lam0 = 4500.0;
+        let dlam = 0.25;
+        let wave: Vec<f64> = (0..n_in).map(|i| lam0 + i as f64 * dlam).collect();
+        let mut flux = vec![1e-17_f64; n_in];
+        // Unresolved 1-pixel emission spike at 5000.0 A (index 2000)
+        flux[2000] += 50.0e-17;
+        let err = vec![1e-19_f64; n_in];
+
+        let in_edges = compute_pixel_edges(&wave);
+        let total_in: f64 = (0..n_in)
+            .map(|k| flux[k] * (in_edges[k + 1] - in_edges[k]))
+            .sum();
+
+        let (out_wave, out_flux, out_err) =
+            rebin_custom_spectrum_to_log_grid(&wave, &flux, &err, 100.0)
+                .expect("flux-conserving log rebin should succeed");
+
+        let dln = 100.0 / C_KMS;
+        let ln_min = wave[0].ln();
+        let in_lo = in_edges[0];
+        let in_hi = in_edges[n_in];
+        let mut total_out = 0.0;
+        for (i, &f) in out_flux.iter().enumerate() {
+            let c_ln = ln_min + i as f64 * dln;
+            let lo = (c_ln - 0.5 * dln).exp().max(in_lo);
+            let hi = (c_ln + 0.5 * dln).exp().min(in_hi);
+            total_out += f * (hi - lo);
+        }
+
+        // Total integrated flux (including the narrow unresolved spike) must be conserved
+        // (up to the small rightmost tail beyond the last floor(ln_span/dln) bin).
+        let last_hi = (ln_min + (out_wave.len() as f64 - 0.5) * dln).exp().min(in_hi);
+        let tail_in: f64 = (0..n_in)
+            .map(|k| {
+                let ov = (in_edges[k + 1] - in_edges[k].max(last_hi)).max(0.0);
+                flux[k] * ov
+            })
+            .sum();
+        let covered_in = total_in - tail_in;
+        assert!(
+            ((total_out - covered_in) / covered_in).abs() < 1e-6,
+            "flux not conserved: out={total_out:.12e} vs in={covered_in:.12e}"
+        );
+        // Verify no hardcoded 1e-9 error floor corrupted 1e-19 cgs errors
+        assert!(
+            out_err.iter().all(|&e| e > 0.0 && e < 1e-17),
+            "rebinned cgs errors were corrupted by a hardcoded floor: min={:?}, max={:?}",
+            out_err.iter().copied().reduce(f64::min),
+            out_err.iter().copied().reduce(f64::max)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_parameters_and_nonpositive_flux_err() {
+        let base = PpxfFitRequest::default();
+
+        for (label, mut bad) in [
+            ("negative snr", PpxfFitRequest { snr: Some(-5.0), ..base.clone() }),
+            ("nan snr", PpxfFitRequest { snr: Some(f64::NAN), ..base.clone() }),
+            ("low velscale", PpxfFitRequest { velscale_kms: Some(5.0), ..base.clone() }),
+            ("high velscale", PpxfFitRequest { velscale_kms: Some(500.0), ..base.clone() }),
+            ("bad degree", PpxfFitRequest { degree: Some(12), ..base.clone() }),
+            ("bad mdegree", PpxfFitRequest { mdegree: Some(12), ..base.clone() }),
+            ("bad gas_scale", PpxfFitRequest { gas_scale: Some(-1.0), ..base.clone() }),
+            ("bad true_v", PpxfFitRequest { true_v_kms: Some(1500.0), ..base.clone() }),
+            ("bad true_sigma", PpxfFitRequest { true_sigma_kms: Some(5.0), ..base.clone() }),
+            ("bad engine_mode", PpxfFitRequest { engine_mode: Some("bogus".into()), ..base.clone() }),
+        ] {
+            assert!(
+                run_ppxf_fit(&bad).is_err(),
+                "expected Err for {label}"
+            );
+            bad.wavelength_a = None;
+        }
+
+        // Non-positive flux_err must be rejected rather than silently substituted with 0.02
+        let wave: Vec<f64> = (0..64).map(|i| 4000.0 + i as f64 * 10.0).collect();
+        let flux = vec![1.0; 64];
+        let mut bad_err = vec![0.02; 64];
+        bad_err[10] = 0.0;
+        let req_bad_err = PpxfFitRequest {
+            wavelength_a: Some(wave),
+            flux: Some(flux),
+            flux_err: Some(bad_err),
+            ..base
+        };
+        let err_msg = run_ppxf_fit(&req_bad_err).unwrap_err();
+        assert!(err_msg.contains("flux_err"), "unexpected error: {err_msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_external_ppxf_honors_cgs_python() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-ppxf-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_ppxf_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho 9.9.9-test\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = detect_external_ppxf_with_python(Some(fake_py.to_str().unwrap()), false);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(status.external_available);
+        assert_eq!(status.external_version.as_deref(), Some("9.9.9-test"));
+        assert_eq!(status.python_bin.as_deref(), Some("fake_ppxf_python.sh"));
+        assert!(status.native_engine.contains("Analytical Preview"));
     }
 }

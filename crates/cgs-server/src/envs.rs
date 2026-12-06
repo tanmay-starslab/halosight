@@ -62,7 +62,7 @@ macro_rules! bundled {
             include_str!(concat!("../../../toolkits/envs/", $id, "/uv.lock")))),*]
     };
 }
-const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax");
+const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppxf");
 
 /// Self-test run inside the new env with `python -I`: import every module listed under
 /// `[tool.halosight] selftest-imports` and record the interpreter version.
@@ -197,6 +197,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("dsps", "jax"),
     ("diffstar", "jax"),
     ("pianistpy", "jax"),
+    ("ppxf", "ppxf"),
 ];
 
 /// Env group of a toolkit id, engine name or (dotted) module path.
