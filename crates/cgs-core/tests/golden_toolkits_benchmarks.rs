@@ -25,6 +25,9 @@
 use std::collections::BTreeMap;
 
 use cgs_core::agama_toolkit::{agama_presets, run_agama_toolkit};
+use cgs_core::cigale_toolkit::{
+    run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
+};
 use cgs_core::dsps_toolkit::{
     calzetti_k_over_rv, cosmic_age_gyr as dsps_cosmic_age_gyr, curated_dsps_presets,
     luminosity_distance_mpc as dsps_dl_mpc, run_dsps_toolkit,
@@ -1047,4 +1050,94 @@ fn toolkit_16_dsps_presets_conservation_dust_and_quenching() {
     assert!(r_q.summary.mass_weighted_age_gyr > r_sf.summary.mass_weighted_age_gyr);
     assert!(r_q.summary.dn4000 > r_sf.summary.dn4000);
     assert!(r_q.summary.sfr_now_msun_yr < r_sf.summary.sfr_now_msun_yr);
+}
+
+// ============================================================================
+// 17. CIGALE — UV-to-Radio Energy Balance, Dust/AGN Models & Physical Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_17_cigale_presets_energy_balance_and_scaling() {
+    let all_presets = [
+        CigalePreset::StarFormingSpiral,
+        CigalePreset::UlirgStarburst,
+        CigalePreset::Type1QuasarHost,
+        CigalePreset::Type2ObscuredAgn,
+        CigalePreset::HighzSmg,
+    ];
+
+    for preset in all_presets {
+        let req = preset.default_request();
+        let res = run_cigale_sed(&req);
+        let s = &res.summary;
+
+        assert_finite("l_stellar_int_lsun", s.l_stellar_int_lsun);
+        assert_finite("l_stellar_att_lsun", s.l_stellar_att_lsun);
+        assert_finite("l_abs_lsun", s.l_abs_lsun);
+        assert_finite("l_dust_lsun", s.l_dust_lsun);
+        assert_finite("energy_balance_rel_err", s.energy_balance_rel_err);
+        assert_finite("l_radio_1p4ghz_w_hz", s.l_radio_1p4ghz_w_hz);
+        assert_finite("luminosity_distance_mpc", s.luminosity_distance_mpc);
+
+        assert!(s.l_stellar_int_lsun > 0.0);
+        assert!(s.l_abs_lsun > 0.0);
+        assert!(s.l_dust_lsun > 0.0);
+        assert!(
+            s.energy_balance_rel_err < 1e-3,
+            "cigale preset {:?} violated energy balance: rel_err={}",
+            preset,
+            s.energy_balance_rel_err
+        );
+        assert_rel_close("cigale L_dust == L_abs", s.l_dust_lsun, s.l_abs_lsun, 1e-3);
+
+        // Monotonic wavelength grid spanning 0.1 um to 1 m
+        assert_eq!(res.sed.len(), req.num_points);
+        assert_rel_close("lambda_min_um", res.sed.first().unwrap().lambda_rest_um, 0.1, 1e-6);
+        assert_rel_close("lambda_max_um", res.sed.last().unwrap().lambda_rest_um, 1.0e6, 1e-3);
+        for pair in res.sed.windows(2) {
+            assert!(pair[1].lambda_rest_um > pair[0].lambda_rest_um);
+            assert!(pair[0].nu_l_nu_total_lsun.is_finite() && pair[0].nu_l_nu_total_lsun >= 0.0);
+        }
+
+        // Dust mass populated iff Draine & Li 2014
+        match req.dust_model {
+            CigaleDustModel::DraineLi2014 => {
+                let md = s.m_dust_msun.expect("dl2014 must report m_dust_msun");
+                assert!(md > 0.0 && md.is_finite());
+            }
+            CigaleDustModel::Dale2014 => assert!(s.m_dust_msun.is_none()),
+        }
+        assert!(res.pcigale_ini.contains("sed_modules ="));
+    }
+
+    // Attenuation scaling: higher A_V -> larger L_abs and L_dust
+    let mut low_av = CigalePreset::StarFormingSpiral.default_request();
+    low_av.av_mag = 0.2;
+    let mut high_av = low_av.clone();
+    high_av.av_mag = 3.0;
+    let r_low = run_cigale_sed(&low_av);
+    let r_high = run_cigale_sed(&high_av);
+    assert!(r_high.summary.l_abs_lsun > r_low.summary.l_abs_lsun);
+    assert!(r_high.summary.l_dust_lsun > r_low.summary.l_dust_lsun);
+
+    // AGN fraction scaling & Fritz2006 vs Skirtor2016
+    let mut low_agn = CigalePreset::Type1QuasarHost.default_request();
+    low_agn.frac_agn = 0.05;
+    let mut high_agn = low_agn.clone();
+    high_agn.frac_agn = 0.65;
+    high_agn.agn_model = CigaleAgnModel::Fritz2006;
+    let r_agn_lo = run_cigale_sed(&low_agn);
+    let r_agn_hi = run_cigale_sed(&high_agn);
+    assert!(r_agn_hi.summary.l_agn_bol_lsun > r_agn_lo.summary.l_agn_bol_lsun);
+    assert!(r_agn_hi.pcigale_ini.contains("[[fritz2006]]"));
+
+    // Cosmology scaling: higher redshift -> larger luminosity distance
+    let mut z_lo = CigalePreset::StarFormingSpiral.default_request();
+    z_lo.redshift = 0.1;
+    let mut z_hi = z_lo.clone();
+    z_hi.redshift = 2.0;
+    assert!(
+        run_cigale_sed(&z_hi).summary.luminosity_distance_mpc
+            > run_cigale_sed(&z_lo).summary.luminosity_distance_mpc
+    );
 }

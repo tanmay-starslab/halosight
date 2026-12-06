@@ -1,0 +1,14 @@
+# Managed environment "cigale": CIGALE UV-to-Radio energy-balance SED fitting (Boquien+19, Yang+22).
+# Kept isolated because pcigale builds its stellar/dust template database on install and carries a CeCILL-2.0 licence.
+# Relock with `scripts/lock_envs.sh cigale` (never edit uv.lock by hand).
+[project]
+name = "halosight-env-cigale"
+version = "0"
+description = "CIGALE UV-to-Radio energy-balance SED modeling and fitting (pcigale)"
+requires-python = "==3.12.*"
+dependencies = [
+    "pcigale @ git+https://gitlab.lam.fr/cigale/cigale.git@ebf96134ae89a3ca16b7a7cce50969fed01270cb",
+]
+
+[tool.halosight]
+selftest-imports = ["pcigale"]

@@ -1141,7 +1141,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "halosight_upstream_sed_status",
         "description": (
             "Query Phase B5 upstream panchromatic SED fitting wrapper status "
-            "(prospector, bagpipes, cigale, galapy, dsps) via GET /api/upstream-sed/status."
+            "(prospector, bagpipes, galapy, dsps, msaexp, grizli, ppxf) via GET /api/upstream-sed/status."
         ),
         "read_only": True,
         "requires_confirmation": False,

@@ -120,7 +120,7 @@ fn lock_changes_lists_only_moved_packages() {
 fn bundled_groups_are_complete_pinned_and_self_testable() {
     let groups = bundled_groups();
     let ids: Vec<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, ["cgm", "sed", "dyn", "jax", "ppxf", "radex"]);
+    assert_eq!(ids, ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"]);
     for g in &groups {
         assert!(
             g.pyproject.contains("requires-python = \"==3.12.*\""),
@@ -143,7 +143,11 @@ fn bundled_groups_are_complete_pinned_and_self_testable() {
             .map(|p| normalize_name(&p.name))
             .collect();
         let deps = g.direct_deps();
-        let min_deps = if g.id == "ppxf" { 1 } else { 5 };
+        let min_deps = if matches!(g.id.as_str(), "ppxf" | "cigale") {
+            1
+        } else {
+            5
+        };
         assert!(deps.len() >= min_deps, "{}: {deps:?}", g.id);
         for d in &deps {
             assert!(
@@ -203,6 +207,8 @@ fn every_self_test_import_maps_to_its_own_group() {
     assert_eq!(group_for_toolkit("linetools.lists.linelist"), Some("cgm"));
     assert_eq!(group_for_toolkit(" VoigtFit "), Some("cgm"));
     assert_eq!(group_for_toolkit("prospector"), Some("sed"));
+    assert_eq!(group_for_toolkit("cigale"), Some("cigale"));
+    assert_eq!(group_for_toolkit("pcigale"), Some("cigale"));
     for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
         assert_eq!(group_for_toolkit(none), None, "{none}");
     }
