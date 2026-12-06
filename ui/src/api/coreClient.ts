@@ -745,44 +745,71 @@ function findPackfileMatch(
   return fallback;
 }
 
-function decodePackfileVolumeBytes(
+export function decodePackfileVolumeBytes(
   buf: ArrayBuffer,
   dimsHeader: string | null,
   dtypeHeader: string | null,
-): { dim: number; data: Float32Array<ArrayBuffer> } | null {
-  const parts = (dimsHeader ?? '').split('x').map((p) => Number.parseInt(p, 10));
+): {
+  dim: number;
+  dims: [number, number, number];
+  data: Float32Array<ArrayBuffer>;
+  minVal?: number;
+  maxVal?: number;
+} | null {
+  const trimmedDims = (dimsHeader ?? '').trim();
+  if (!/^\d+x\d+x\d+$/.test(trimmedDims)) return null;
+  const parts = trimmedDims.split('x').map((p) => Number.parseInt(p, 10));
   if (parts.length !== 3 || parts.some((d) => !Number.isInteger(d) || d <= 0)) return null;
-  if (parts[0] !== parts[1] || parts[1] !== parts[2]) return null;
-  const dim = parts[0];
-  const count = dim * dim * dim;
+  const dims: [number, number, number] = [parts[0], parts[1], parts[2]];
+  const count = dims[0] * dims[1] * dims[2];
+  if (!Number.isSafeInteger(count) || count <= 0 || count > 512 * 512 * 512) return null;
+  const dim = dims[0];
   const dtype = (dtypeHeader ?? 'f32').trim().toLowerCase();
-  if (dtype === 'f32') {
-    if (buf.byteLength < count * 4) return null;
-    const out = new Float32Array(count);
+  if (dtype === 'f32' || dtype === 'f64') {
+    const elemSize = dtype === 'f64' ? 8 : 4;
+    if (buf.byteLength < count * elemSize) return null;
     const dv = new DataView(buf);
-    for (let i = 0; i < count; i++) out[i] = dv.getFloat32(i * 4, true);
-    return { dim, data: out };
+    const raw = new Float64Array(count);
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    let finiteCount = 0;
+    for (let i = 0; i < count; i++) {
+      const v = dtype === 'f64' ? dv.getFloat64(i * 8, true) : dv.getFloat32(i * 4, true);
+      raw[i] = v;
+      if (Number.isFinite(v)) {
+        finiteCount++;
+        if (v < minVal) minVal = v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    if (finiteCount === 0) {
+      minVal = 0;
+      maxVal = 1;
+    } else if (minVal === maxVal) {
+      maxVal = minVal + 1;
+    }
+    const span = maxVal - minVal || 1;
+    const invSpan = 1 / span;
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const v = raw[i];
+      out[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : Number.NaN;
+    }
+    return { dim, dims, data: out, minVal, maxVal };
   }
   if (dtype === 'u8') {
     if (buf.byteLength < count) return null;
     const src = new Uint8Array(buf, 0, count);
     const out = new Float32Array(count);
     for (let i = 0; i < count; i++) out[i] = src[i] / 255;
-    return { dim, data: out };
+    return { dim, dims, data: out };
   }
   if (dtype === 'u16') {
     if (buf.byteLength < count * 2) return null;
     const dv = new DataView(buf);
     const out = new Float32Array(count);
     for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true) / 65535;
-    return { dim, data: out };
-  }
-  if (dtype === 'f64') {
-    if (buf.byteLength < count * 8) return null;
-    const dv = new DataView(buf);
-    const out = new Float32Array(count);
-    for (let i = 0; i < count; i++) out[i] = dv.getFloat64(i * 8, true);
-    return { dim, data: out };
+    return { dim, dims, data: out };
   }
   return null;
 }
@@ -859,17 +886,18 @@ export async function fetchVolumeCube(params: {
             res.headers.get('x-cgs-pack-dims'),
             res.headers.get('x-cgs-pack-dtype'),
           );
-          if (decoded && decoded.dim >= 4) {
+          if (decoded && decoded.dims[0] >= 1 && decoded.dims[1] >= 1 && decoded.dims[2] >= 1) {
             const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
             const latencyMs = Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
             const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
             const ionizationModel = headerModel ?? 'c17-fg11';
             const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
             if (isEmission) {
-              const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-              const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+              const sbMin = decoded.minVal ?? Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+              const sbMax = decoded.maxVal ?? Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
               return {
                 dim: decoded.dim,
+                dims: decoded.dims,
                 data: decoded.data,
                 field: rustField,
                 center,
@@ -890,14 +918,15 @@ export async function fetchVolumeCube(params: {
             const meta = FIELD_MAP[field];
             return {
               dim: decoded.dim,
+              dims: decoded.dims,
               data: decoded.data,
               field,
               center,
               halfExtent,
               unit: object.unit,
               lodLevel: match.lod,
-              minVal: meta?.logMin ?? -6,
-              maxVal: meta?.logMax ?? 0,
+              minVal: decoded.minVal ?? meta?.logMin ?? -6,
+              maxVal: decoded.maxVal ?? meta?.logMax ?? 0,
               latencyMs,
               source: engineMode,
               isPhysicalEmission: false,
@@ -1542,6 +1571,11 @@ export async function decodeTngsBinary(
         throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
       }
       if (o + 2 * n > len) throw new Error('truncated TNGS binary');
+      const u0 = C_KMS * (lam0 / rest - 1);
+      const du = (C_KMS * dlg) / rest;
+      if (!(Number.isFinite(u0) && Number.isFinite(du) && du > 0)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} produced invalid grid (u0=${u0}, du=${du})`);
+      }
       if (k === 'HILyb' || !reg.has(k)) {
         skipped.push(k);
       } else {
@@ -1549,8 +1583,8 @@ export async function decodeTngsBinary(
         for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
         lines[k] = {
           n,
-          u0: C_KMS * (lam0 / rest - 1),
-          du: (C_KMS * dlg) / rest,
+          u0,
+          du,
           rest,
           flux,
         };
@@ -1595,6 +1629,9 @@ export async function decodeTngsBinary(
     }
     if (!(du > 0)) {
       throw new Error(`TNGS v2: line ${JSON.stringify(k)} has du ${du} <= 0`);
+    }
+    if (!(rest > 0)) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has non-positive rest ${rest}`);
     }
     if (o + 2 * n > len) throw new Error('truncated TNGS binary');
     if (!reg.has(k)) {
@@ -2569,6 +2606,45 @@ export function buildHostedIonSpectra(
   return { spectra, componentsByIonId, totalComponents };
 }
 
+export function deriveHostedProvenance(catalog: HostedCatalog, baseUrl: string): string {
+  const sourceKind = baseUrl.startsWith('/portals/') ? 'Bundled Portal' : 'HF SSD';
+  const pickStr = (val: unknown, keys: readonly string[]): string | null => {
+    if (typeof val === 'string') {
+      const s = val.trim();
+      return s.length > 0 ? s : null;
+    }
+    if (!val || typeof val !== 'object') return null;
+    const obj = val as Record<string, unknown>;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim().length > 0) {
+        return v.trim();
+      }
+    }
+    return null;
+  };
+
+  const explicit =
+    pickStr(catalog.spectra_source, ['provenance', 'label', 'description']) ??
+    pickStr(catalog.generation, ['provenance', 'label']);
+  if (explicit) {
+    return `${explicit} (${sourceKind})`;
+  }
+
+  const sim =
+    pickStr(catalog.galaxy, ['simulation', 'suite', 'sim', 'name']) ??
+    pickStr(catalog.generation, ['simulation', 'code']) ??
+    pickStr(catalog.spectra_source, ['simulation', 'source', 'code']);
+  const cloudy =
+    pickStr(catalog.generation, ['cloudy_version', 'ionization_model', 'cloudy', 'ion_table']) ??
+    pickStr(catalog.spectra_source, ['cloudy_version', 'ionization_model']);
+
+  if (sim && cloudy) return `${sim} / ${cloudy} (${sourceKind})`;
+  if (sim) return `${sim} (${sourceKind})`;
+  if (cloudy) return `Hosted Atlas / ${cloudy} (${sourceKind})`;
+  return `Hosted Atlas (${sourceKind})`;
+}
+
 async function fetchRealHostedSightlineSpectrum(params: {
   object: CosmicObject;
   ray: RayGeometry;
@@ -2617,7 +2693,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
       ? binRes.decoded.vSys
       : (Number(entry.v_sys) || 0);
   const incDeg = hostedEntryInclinationDeg(entry);
-  const provenance = 'THOR / CLOUDY c17.03 (HF SSD)';
+  const provenance = deriveHostedProvenance(catRes.catalog, baseUrl);
 
   return {
     spectra: built.spectra,
