@@ -98,6 +98,7 @@ pub mod mhd_topology;
 pub mod ml_phase_space;
 pub mod mock_sps;
 pub mod morphology;
+mod msaexp_disp_data;
 pub mod msaexp_toolkit;
 pub mod multisim_compare;
 pub mod nebular_sed;

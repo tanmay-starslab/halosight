@@ -9538,5 +9538,35 @@ with h5py.File(path, "w") as f:
         }
     }
 
+    #[test]
+    fn non_loopback_unauthenticated_warning_matches_bind_and_token() {
+        assert!(non_loopback_unauthenticated_warning("127.0.0.1:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("[::1]:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("localhost:8790", Some("")).is_none());
+
+        let warn = non_loopback_unauthenticated_warning("0.0.0.0:8790", None)
+            .expect("0.0.0.0 without CGS_AUTH_TOKEN must warn");
+        assert!(warn.contains("0.0.0.0:8790"));
+        assert!(warn.contains("CGS_AUTH_TOKEN"));
+
+        assert!(non_loopback_unauthenticated_warning("[::]:8790", Some("   ")).is_some());
+        assert!(non_loopback_unauthenticated_warning("0.0.0.0:8790", Some("secret")).is_none());
+    }
+
+    #[test]
+    fn write_bound_port_file_writes_atomic_0600_port() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs_port_file_test");
+        let port_file = tmp_dir.join("nested").join("server.port");
+        write_bound_port_file(&port_file, 41234).expect("write_bound_port_file succeeds");
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41234\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&port_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+
 
 
