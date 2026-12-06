@@ -290,11 +290,11 @@ exec(compile(tree, "upstream_spec_pipeline.py", "exec"), {})
     assert.equal(hubEntry.category, 'cgm-spectroscopy');
     assert.equal(hubEntry.actionKey, 'onOpenUpstreamSpecPipeline');
 
-    // Main, CommandPalette, and TopHeader wiring
+    // Main, CommandPalette, and TopHeader (Labs Hub) wiring
     assert.match(mainSrc, /createLazyModal\(\s*'upstreamSpecPipeline'/);
     assert.match(mainSrc, /onOpenUpstreamSpecPipeline/);
     assert.match(paletteSrc, /onOpenUpstreamSpecPipeline/);
-    assert.match(headerSrc, /onOpenUpstreamSpecPipeline/);
+    assert.match(headerSrc, /onOpenLabsHub/);
   });
 
   it('Wave-74D hardening: escapes LaTeX, avoids falsy-zero bugs, caps canvas loops, and aborts requests', () => {
