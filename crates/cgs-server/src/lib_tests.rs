@@ -1604,8 +1604,8 @@ use std::io::Read;
                 "application/octet-stream",
             ),
             (
-                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
-                "audio/mp4",
+                "/portals/learn/how-a-spectrum-is-made/media/music.json",
+                "application/json",
             ),
         ] {
             let resp = app
