@@ -15,15 +15,15 @@ make setup
 # Run the full workstation locally (http://127.0.0.1:8790)
 make dev
 
-# Run the CI checks before pushing (workspace + src-tauri clippy/test, tsc + vite build + UI tests,
-# UI invariant audit, pytest, Astro-3DGS gate; src-tauri needs the Linux WebKitGTK dev packages)
+# Run the core local CI checks before pushing (workspace + src-tauri clippy/test, tsc + vite build + UI tests,
+# UI invariant audit, pytest, release readiness, Astro-3DGS gate; src-tauri needs Linux WebKitGTK dev packages)
 make check
 ```
 
 For iterative frontend work with hot module reload:
 ```bash
-# Terminal 1: Rust backend on :8790
-cargo run --bin cgs-server -- --port 8790
+# Terminal 1: Rust backend on :8790 (reads CGS_BIND, or use: cargo run --bin cgs -- serve --port 8790)
+CGS_BIND=127.0.0.1:8790 cargo run --bin cgs-server
 
 # Terminal 2: Vite dev server on :5173
 cd ui && npm run dev
@@ -36,7 +36,7 @@ cd ui && npm run dev
 Every pull request must preserve these six repository invariants:
 
 1. **Pure-Rust `cgs-core` (Zero `libhdf5-dev` Compile Dependency):** Never add `hdf5-sys` or system C library build dependencies to `crates/cgs-core`. Keep native FITS/NPZ/CGS1/`.cgs-idx` loaders in pure Rust and route HDF5 through `scripts/hdf5_mmap_bridge.py`.
-2. **`portals/` Sync Discipline:** Files under `portals/{cgm,icm,igm,ism,shared}/` are synced from upstream portals via `scripts/sync_portals.sh` and marked `linguist-vendored` in `.gitattributes`. Avoid editing synced portal copies by hand unless updating `portals/unified3d/` directly or running `scripts/sync_portals.sh --dedup-only`. A full sync refuses to run while any synced file differs from what it would produce and from `portals/SYNC_MANIFEST.json` (it lists them and leaves `portals/` untouched): upstream such edits to the sister repos, add HaloSight-owned files to `HALOSIGHT_KEEP`, or pass `--force` to discard them. The HaloSight `<head>` block for the portal `index.html` files lives in `scripts/portal_assets/head_snippet.html`.
+2. **`portals/` Sync Discipline:** Files under `portals/{cgm,icm,igm,ism,shared}/` are synced from upstream portals via `scripts/sync_portals.sh` (all files under `portals/**`, including `unified3d/`, `local3d/`, and `learn/`, are marked `linguist-vendored` in `.gitattributes`). Avoid editing synced portal copies by hand unless updating `portals/unified3d/` directly or running `scripts/sync_portals.sh --dedup-only`. A full sync generates `portals/SYNC_MANIFEST.json` locally (not committed in the repository) and refuses to run while any synced file differs from what it would produce and from `portals/SYNC_MANIFEST.json` (it lists them and leaves `portals/` untouched): upstream such edits to the sister repos, add HaloSight-owned files to `HALOSIGHT_KEEP`, or pass `--force` to discard them. The HaloSight `<head>` block for the portal `index.html` files lives in `scripts/portal_assets/head_snippet.html`.
 3. **Zero Middle Dots (`·` / `•`):** Both UI chrome (`ui/`, `portals/unified3d/`) and documentation (`README.md`, `assets/`) enforce **0 middle dots**. Use 1 px hairline `.v-sep` / `.sb-sep` dividers in UI and `|` separators in text.
 4. **Native OS Typography & Apple HIG Restraint:** Never import external web fonts (`Inter`, `JetBrains Mono`, Google Fonts). Use `-apple-system / SF Pro Text / system-ui` and `ui-monospace` with tabular numerals at `>= 13px` readable scale. Keep Calm Graphite dark and Warm-Neutral light contrast `>= 4.5:1` (WCAG AA).
 5. **Scientific Honesty & Reproducibility:** Never fabricate physical detections, never silently swallow numerical errors, and keep all synthetic presets explicitly tagged as `demo-*`. Update `USEOFDATA.md` whenever introducing a new simulation schema, CLOUDY table, or physical approximation.
@@ -49,7 +49,7 @@ Every pull request must preserve these six repository invariants:
 | Check | Command | What It Verifies |
 | :--- | :--- | :--- |
 | Rust lint & unit tests | `make test` | `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` |
-| CI parity | `make check` | Workspace and `src-tauri` clippy + tests, `tsc --noEmit` + `vite build` + UI unit tests, UI/README invariant audit, pytest, Astro-3DGS gate. Not included: the inline docs-site zero-CDN check in `.github/workflows/ci.yml` |
+| Core local checks | `make check` | Workspace and `src-tauri` clippy + tests, `tsc --noEmit` + `vite build` + UI unit tests, UI/README invariant audit, pytest, `verify_release_readiness.py`, Astro-3DGS gate. Not included (run in `.github/workflows/ci.yml`): `CGS_REQUIRE_H5=1` on `cargo test`, `build-flag-parity`, `python-sdk` (`mypy --strict` + wheel smoke tests across Python 3.9/3.12/3.13), `grizli-signatures`, the inline `docs-site` zero-CDN check, and `ui-e2e` headless Playwright checks |
 | 69-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Native Voronoi Super-Res, Ask Chat & 5-Case Explainer |
 | Core engine benchmark | `make bench` | Release-mode KD-tree, SALSA raycast, 16-ion Voigt, and $N^3$ voxelization throughput |
 
