@@ -30,7 +30,10 @@ import json
 import math
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows stdlib omits `resource`
+    resource = None
 import sys
 import time
 import traceback
@@ -138,6 +141,8 @@ def _get_rss_mb() -> float:
                         return round(float(parts[1]) / 1024.0, 2)
     except OSError:
         pass
+    if resource is None:
+        return 0.0
     try:
         usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # On Linux ru_maxrss is in KiB; on macOS it is in bytes.

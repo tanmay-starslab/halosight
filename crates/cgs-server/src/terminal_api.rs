@@ -903,6 +903,37 @@ fn resolve_posix_shell_from(shell_env: Option<&str>) -> String {
     }
 }
 
+/// Format a stateless `cmd.exe /C` command line passed via `CommandExt::raw_arg`.
+///
+/// Wraps the command in an outer quote pair without MSVC `\"` backslash escaping so
+/// embedded quotes (such as `cd /d "C:\..."` or `python -c "..."`) reach `cmd.exe` intact.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_exec_raw_arg(command: &str) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!("\"{single_line}\"")
+}
+
+/// Format a stateful `cmd.exe /V:ON /C` wrapper passed via `CommandExt::raw_arg` that captures
+/// exit code and emits the post-execution `!CD!` sentinel without wrapping `command` in
+/// parentheses (avoiding `%PATH%` `(x86)` premature block termination) or MSVC `\"` escaping.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_cmd_session_raw_arg(
+    command: &str,
+    marker_prefix: &str,
+    marker_suffix: &str,
+) -> String {
+    let single_line = command
+        .replace('\0', "")
+        .replace("\r\n", " & ")
+        .replace('\n', " & ");
+    format!(
+        "\"{single_line} & set __cgs_rc=!ERRORLEVEL! & echo. & echo {marker_prefix}!CD!{marker_suffix} & exit /B !__cgs_rc!\""
+    )
+}
+
 /// Returns true if an environment variable name looks like a secret/credential and should
 /// be scrubbed from child terminal processes.
 pub fn should_redact_env_key(key: &str) -> bool {
@@ -1431,6 +1462,13 @@ pub async fn terminal_exec_handler(
         )
             .into_response();
     }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
     if command.len() > MAX_COMMAND_BYTES {
         return (
             StatusCode::BAD_REQUEST,
@@ -1474,7 +1512,10 @@ pub async fn terminal_exec_handler(
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        cmd.arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/C");
+        cmd.as_std_mut()
+            .raw_arg(build_windows_cmd_exec_raw_arg(command));
     }
     #[cfg(not(windows))]
     {
@@ -2512,6 +2553,13 @@ pub async fn session_exec_handler(
         )
             .into_response();
     }
+    if command.contains('\0') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
     if command.len() > MAX_COMMAND_BYTES {
         return (
             StatusCode::BAD_REQUEST,
@@ -2680,10 +2728,13 @@ pub async fn session_exec_handler(
     let mut cmd = Command::new(&shell);
     #[cfg(windows)]
     {
-        let wrapped = format!(
-            "({command}) & set \"__cgs_rc=!ERRORLEVEL!\" & echo. & echo {marker_prefix}!CD!{marker_suffix} & exit /B !__cgs_rc!"
-        );
-        cmd.arg("/V:ON").arg("/C").arg(wrapped);
+        use std::os::windows::process::CommandExt;
+        cmd.arg("/V:ON").arg("/C");
+        cmd.as_std_mut().raw_arg(build_windows_cmd_session_raw_arg(
+            command,
+            &marker_prefix,
+            marker_suffix,
+        ));
     }
     #[cfg(not(windows))]
     {
@@ -3150,7 +3201,7 @@ mod tests {
         let app = build_router(state);
 
         let cmd = if cfg!(windows) {
-            r#"{"command":"(<nul set /p=hello-stdout)&(<nul set /p=hello-stderr>&2)"}"#
+            r#"{"command":"(<nul set /p=hello-stdout)&(<nul set /p=hello-stderr>&2)&ver>nul"}"#
         } else {
             r#"{"command":"printf 'hello-stdout'; printf 'hello-stderr' >&2"}"#
         };
@@ -3572,7 +3623,9 @@ mod tests {
             .contains("outside allowed"));
         assert_eq!(
             PathBuf::from(compound_body["cwd"].as_str().unwrap()),
-            std::fs::canonicalize(&nested_sub).unwrap()
+            crate::security::strip_windows_verbatim_prefix(
+                std::fs::canonicalize(&nested_sub).unwrap()
+            )
         );
 
         // 7. Fetch buffered output via GET /output and clear via POST /clear
@@ -3670,7 +3723,7 @@ mod tests {
         assert_eq!(created["active_env"], "mamba-astro");
 
         let py_cmd = if cfg!(windows) {
-            r#"{"command":"echo %CONDA_DEFAULT_ENV%^|%PATH%"}"#
+            r#"{"command":"echo %CONDA_DEFAULT_ENV%___%PATH%"}"#
         } else {
             r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#
         };
@@ -3688,7 +3741,12 @@ mod tests {
         assert_eq!(exec_resp.status(), StatusCode::OK);
         let body = read_json(exec_resp).await;
         let out = body["stdout"].as_str().unwrap();
-        assert!(out.starts_with("mamba-astro|"), "unexpected stdout: {out}");
+        let expected_prefix = if cfg!(windows) {
+            "mamba-astro___"
+        } else {
+            "mamba-astro|"
+        };
+        assert!(out.starts_with(expected_prefix), "unexpected stdout: {out}");
         let expected_bin = crate::security::strip_windows_verbatim_prefix(
             std::fs::canonicalize(&env_bin).unwrap(),
         );
@@ -5263,5 +5321,21 @@ mod tests {
         assert_eq!(body["timed_out"].as_bool(), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_helpers_preserve_quotes_without_parentheses() {
+        let exec_raw = build_windows_cmd_exec_raw_arg("python3 -c \"print(1)\"\necho ok");
+        assert_eq!(exec_raw, "\"python3 -c \"print(1)\" & echo ok\"");
+        assert!(!exec_raw.contains("\\\""));
+
+        let session_raw = build_windows_cmd_session_raw_arg(
+            "cd /d \"C:\\tmp\\outside\" && echo ran",
+            "__CGS_CWD_1_1__",
+            "__END__",
+        );
+        assert!(session_raw.starts_with("\"cd /d \"C:\\tmp\\outside\" && echo ran & "));
+        assert!(!session_raw.starts_with("\"("));
+        assert!(!session_raw.contains("\\\""));
     }
 }

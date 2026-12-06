@@ -314,9 +314,20 @@ pub fn allowed_data_roots_with_override(
 
 /// Returns `true` iff `canonical_path` is equal to or nested inside one of `allowed_roots`.
 pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf]) -> bool {
-    allowed_roots
-        .iter()
-        .any(|root| canonical_path.starts_with(root))
+    #[cfg(windows)]
+    {
+        let norm_path = strip_windows_verbatim_prefix(canonical_path.to_path_buf());
+        return allowed_roots.iter().any(|root| {
+            let norm_root = strip_windows_verbatim_prefix(root.clone());
+            norm_path.starts_with(&norm_root)
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        allowed_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(root))
+    }
 }
 
 /// Returns `true` if `canon` points into a sensitive hidden directory or credential file
@@ -1525,6 +1536,14 @@ mod tests {
                 strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\file.h5")),
                 PathBuf::from(r"\\?\UNC\server\share\file.h5")
             );
+            assert!(is_within_allowed_roots(
+                Path::new(r"C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"\\?\C:\Users\alice\data")]
+            ));
+            assert!(is_within_allowed_roots(
+                Path::new(r"\\?\C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"C:\Users\alice\data")]
+            ));
         }
     }
 

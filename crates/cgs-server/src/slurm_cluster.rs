@@ -830,7 +830,9 @@ fn canonicalize_or_resolve_root(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     if dir.symlink_metadata().is_ok() {
-        return std::fs::canonicalize(dir).ok();
+        return std::fs::canonicalize(dir)
+            .ok()
+            .map(security::strip_windows_verbatim_prefix);
     }
     let mut probe = dir;
     let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
@@ -846,7 +848,8 @@ fn canonicalize_or_resolve_root(dir: &Path) -> Option<PathBuf> {
     if !probe.exists() {
         return None;
     }
-    let mut resolved = std::fs::canonicalize(probe).ok()?;
+    let mut resolved =
+        security::strip_windows_verbatim_prefix(std::fs::canonicalize(probe).ok()?);
     for part in tail_parts.into_iter().rev() {
         resolved.push(part);
     }
@@ -2452,8 +2455,9 @@ async fn dispatch_sbatch_spec_with_options(
                         && std::fs::create_dir_all(&spec.output_dir).is_ok()
                     {
                         if let Ok(canon_out) = std::fs::canonicalize(&spec.output_dir) {
-                            if security::is_within_allowed_roots(&canon_out, &allowed_after_jobs)
-                                && validate_sbatch_dir_path(&canon_out).is_ok()
+                            let clean_out = security::strip_windows_verbatim_prefix(canon_out);
+                            if security::is_within_allowed_roots(&clean_out, &allowed_after_jobs)
+                                && validate_sbatch_dir_path(&clean_out).is_ok()
                             {
                                 let now_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -2461,7 +2465,7 @@ async fn dispatch_sbatch_spec_with_options(
                                     .as_millis() as u64;
                                 let pid = std::process::id();
                                 if let Ok(p) = write_unique_sbatch_script(
-                                    &canon_out,
+                                    &clean_out,
                                     &spec.job_name,
                                     now_ms,
                                     pid,
@@ -2538,13 +2542,17 @@ async fn dispatch_sbatch_spec_with_options(
 
         // Re-verify canonicalized output_dir and working_dir stay inside allowed workspace roots and have no unsafe chars.
         let canon_out_dir = match std::fs::canonicalize(&spec.output_dir) {
-            Ok(p) if security::is_within_allowed_roots(&p, &allowed_after_jobs) => p,
-            Ok(_) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Invalid output_dir: resolved path is outside allowed workspace roots"
-                        .to_string(),
-                ));
+            Ok(p) => {
+                let clean = security::strip_windows_verbatim_prefix(p);
+                if security::is_within_allowed_roots(&clean, &allowed_after_jobs) {
+                    clean
+                } else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "Invalid output_dir: resolved path is outside allowed workspace roots"
+                            .to_string(),
+                    ));
+                }
             }
             Err(e) => {
                 return Err((
@@ -2559,13 +2567,17 @@ async fn dispatch_sbatch_spec_with_options(
             canon_out_dir.clone()
         } else {
             let p = match std::fs::canonicalize(&spec.working_dir) {
-                Ok(p) if security::is_within_allowed_roots(&p, &allowed_after_jobs) => p,
-                Ok(_) => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Invalid working_dir: resolved path is outside allowed workspace roots"
-                            .to_string(),
-                    ));
+                Ok(p) => {
+                    let clean = security::strip_windows_verbatim_prefix(p);
+                    if security::is_within_allowed_roots(&clean, &allowed_after_jobs) {
+                        clean
+                    } else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "Invalid working_dir: resolved path is outside allowed workspace roots"
+                                .to_string(),
+                        ));
+                    }
                 }
                 Err(e) => {
                     return Err((
