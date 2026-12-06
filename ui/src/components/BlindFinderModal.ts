@@ -1521,7 +1521,7 @@ export class BlindFinderModal {
 
   private formatComponentLogN(c: DeblendedComponent, deb: AutoDeblendResult): string {
     if (this.isComponentSaturated(c, deb)) {
-      return `&gt; ${c.log10_n_cm2.toFixed(2)} <span style="font-size:10px;opacity:0.8;" title="Saturated component — column density is a lower limit">(sat)</span>`;
+      return `&gt; ${c.log10_n_cm2.toFixed(2)} <span style="font-size:10px;opacity:0.8;" data-tooltip="Saturated component — column density is a lower limit">(sat)</span>`;
     }
     return `${c.log10_n_cm2.toFixed(2)} &plusmn; ${c.log_n_err_dex.toFixed(2)}`;
   }
