@@ -60,6 +60,17 @@ pub fn uvb_redshift_warning(redshift: f64) -> Option<String> {
     }
 }
 
+pub const CLOUDY_C23_EMISSIVITY_PROVENANCE: &str =
+    "CLOUDY c23.01 (FG20 UVB ionization LUT + CHIANTI v10 collisional excitation & Case B recombination)";
+
+fn default_emissivity_model_id() -> String {
+    crate::ionization::IonizationModel::Cloudy17Fg11.id().to_string()
+}
+
+fn default_emissivity_model_label() -> String {
+    crate::ionization::IonizationModel::Cloudy17Fg11.label().to_string()
+}
+
 /// Specification of one of the 12 embedded CLOUDY c17.03 emission lines.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct EmissionLineSpec {
@@ -479,7 +490,7 @@ pub struct EmissionLinePrediction {
     pub detectable: bool,
 }
 
-/// Complete 12-line CLOUDY c17.03 volume emissivity & projected surface brightness evaluation.
+/// Complete emission-line volume emissivity & projected surface brightness evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudyEmissivitiesResponse {
     pub log_nh: f64,
@@ -488,6 +499,10 @@ pub struct CloudyEmissivitiesResponse {
     pub path_kpc: f64,
     #[serde(default)]
     pub redshift: f64,
+    #[serde(default = "default_emissivity_model_id")]
+    pub model: String,
+    #[serde(default = "default_emissivity_model_label")]
+    pub model_label: String,
     pub provenance: String,
     /// True when `redshift > 0` and the embedded `z = 0` FG11 UVB emissivity table was used
     /// without redshift-dependent UVB evolution (only `(1 + z)^-4` Tolman dimming applied).
@@ -618,10 +633,131 @@ pub fn evaluate_all_emissivities_at_z(
         log_z_sun: log_z_eff,
         path_kpc: path_kpc_eff,
         redshift: redshift_eff,
+        model: crate::ionization::IonizationModel::Cloudy17Fg11.id().to_string(),
+        model_label: crate::ionization::IonizationModel::Cloudy17Fg11.label().to_string(),
         provenance: CLOUDY_PROVENANCE.to_string(),
         uvb_redshift_clamped_to_z0,
         uvb_warning,
         lines,
+    }
+}
+
+/// Evaluate emission-line volume emissivities and projected surface brightnesses at
+/// `(log10 nH, log10 T, log10 Z/Zsun, path_kpc, redshift)` under the specified
+/// [`crate::ionization::IonizationModel`].
+///
+/// - [`crate::ionization::IonizationModel::Cloudy17Fg11`] evaluates the exact 12-line embedded
+///   `cloudy_emissivity_z0.bin` LUT (`CLOUDY c17.03 / FG11`).
+/// - [`crate::ionization::IonizationModel::Cloudy23Fg20`] evaluates the 10-line atomic emission
+///   engine backed by the embedded `CLOUDY c23.01 / FG20` ionization LUT, CHIANTI v10 collision
+///   strengths, Case B hydrogen recombination, and exact `(1 + z)^-4` Tolman dimming.
+pub fn evaluate_all_emissivities_at_z_with_model(
+    log_nh: f64,
+    log_t: f64,
+    log_z_sun: f64,
+    path_kpc: f64,
+    redshift: f64,
+    model: crate::ionization::IonizationModel,
+) -> CloudyEmissivitiesResponse {
+    use crate::ionization::{
+        evaluate_line_emissivity, AtomicEmissionLine, IonizationModel, ALL_ATOMIC_EMISSION_LINES,
+    };
+
+    match model {
+        IonizationModel::Cloudy17Fg11 => {
+            evaluate_all_emissivities_at_z(log_nh, log_t, log_z_sun, path_kpc, redshift)
+        }
+        IonizationModel::Cloudy23Fg20 => {
+            let log_nh_eff = if log_nh.is_finite() {
+                log_nh.clamp(-12.0, 8.0)
+            } else {
+                NH_MIN
+            };
+            let log_t_eff = if log_t.is_finite() {
+                log_t.clamp(T_MIN, T_MAX)
+            } else {
+                T_MIN
+            };
+            let log_z_eff = if log_z_sun.is_finite() {
+                log_z_sun.clamp(-10.0, 2.0)
+            } else {
+                0.0
+            };
+            let path_kpc_eff = if path_kpc.is_finite() && path_kpc > 0.0 {
+                path_kpc
+            } else {
+                1.0
+            };
+            let redshift_eff = if redshift.is_finite() {
+                redshift.max(0.0)
+            } else {
+                0.0
+            };
+
+            let n_h = 10.0_f64.powf(log_nh_eff);
+            let temp_k = 10.0_f64.powf(log_t_eff);
+            let z_sun = 10.0_f64.powf(log_z_eff);
+
+            let mut lines = Vec::with_capacity(ALL_ATOMIC_EMISSION_LINES.len());
+            for line in ALL_ATOMIC_EMISSION_LINES {
+                let eval = evaluate_line_emissivity(
+                    line,
+                    n_h,
+                    temp_k,
+                    z_sun,
+                    redshift_eff,
+                    path_kpc_eff,
+                    None,
+                    IonizationModel::Cloudy23Fg20,
+                );
+                let (band, facility, limit_log_sb) = match line {
+                    AtomicEmissionLine::Lya1216 => ("FUV", "KCWI / MUSE", -19.0),
+                    AtomicEmissionLine::Ha6563
+                    | AtomicEmissionLine::Oii3727
+                    | AtomicEmissionLine::Oiii5007 => ("Optical", "MUSE / KCWI", -19.0),
+                    AtomicEmissionLine::Mgii2796_2803 => ("NUV", "KCWI", -19.2),
+                    AtomicEmissionLine::Civ1548_1551 | AtomicEmissionLine::Ovi1032_1038 => {
+                        ("FUV", "Aspera / HWO", -18.5)
+                    }
+                    AtomicEmissionLine::Ovii21_6
+                    | AtomicEmissionLine::Oviii18_97
+                    | AtomicEmissionLine::FeXvii15_01 => ("X-ray", "Athena X-IFU", -20.0),
+                };
+                let log_emissivity = if eval.emissivity_erg_s_cm3 > 0.0
+                    && eval.emissivity_erg_s_cm3.is_finite()
+                {
+                    eval.emissivity_erg_s_cm3.log10().max(EPS_NEGLIGIBLE)
+                } else {
+                    EPS_NEGLIGIBLE
+                };
+                let log_sb = eval.log10_surface_brightness;
+                lines.push(EmissionLinePrediction {
+                    id: eval.line_id,
+                    label: eval.label,
+                    wavelength_a: eval.lambda_a,
+                    band: band.to_string(),
+                    log_emissivity,
+                    log_sb,
+                    reference_facility: facility.to_string(),
+                    facility_limit_log_sb: limit_log_sb,
+                    detectable: log_sb >= limit_log_sb,
+                });
+            }
+
+            CloudyEmissivitiesResponse {
+                log_nh: log_nh_eff,
+                log_t: log_t_eff,
+                log_z_sun: log_z_eff,
+                path_kpc: path_kpc_eff,
+                redshift: redshift_eff,
+                model: model.id().to_string(),
+                model_label: model.label().to_string(),
+                provenance: CLOUDY_C23_EMISSIVITY_PROVENANCE.to_string(),
+                uvb_redshift_clamped_to_z0: false,
+                uvb_warning: None,
+                lines,
+            }
+        }
     }
 }
 
@@ -1122,5 +1258,51 @@ mod tests {
                 assert_eq!(line.detectable, log_sb_ref >= lim_ref);
             }
         }
+    }
+
+    #[test]
+    fn test_issue1761_evaluate_all_emissivities_with_model() {
+        let c17 = evaluate_all_emissivities_at_z_with_model(
+            -2.0,
+            4.5,
+            -0.5,
+            10.0,
+            0.0,
+            crate::ionization::IonizationModel::Cloudy17Fg11,
+        );
+        let c23 = evaluate_all_emissivities_at_z_with_model(
+            -2.0,
+            4.5,
+            -0.5,
+            10.0,
+            0.0,
+            crate::ionization::IonizationModel::Cloudy23Fg20,
+        );
+        assert_eq!(c17.model, "c17-fg11");
+        assert_eq!(c17.provenance, CLOUDY_PROVENANCE);
+        assert_eq!(c17.lines.len(), NUM_LINES);
+
+        assert_eq!(c23.model, "c23-fg20");
+        assert_eq!(c23.provenance, CLOUDY_C23_EMISSIVITY_PROVENANCE);
+        assert_eq!(c23.lines.len(), crate::ionization::ALL_ATOMIC_EMISSION_LINES.len());
+        for line in &c23.lines {
+            assert!(line.log_emissivity.is_finite());
+            assert!(line.log_sb.is_finite());
+            assert_eq!(line.detectable, line.log_sb >= line.facility_limit_log_sb);
+        }
+
+        // Verify Tolman (1 + z)^-4 dimming on c23-fg20 model at z = 1.0 vs z = 0.0
+        let c23_z1 = evaluate_all_emissivities_at_z_with_model(
+            -2.0,
+            4.5,
+            -0.5,
+            10.0,
+            1.0,
+            crate::ionization::IonizationModel::Cloudy23Fg20,
+        );
+        assert!((c23_z1.redshift - 1.0).abs() < 1e-12);
+        let lya0 = c23.lines.iter().find(|l| l.id == "Lya_1216").unwrap();
+        let lya1 = c23_z1.lines.iter().find(|l| l.id == "Lya_1216").unwrap();
+        assert!(lya1.log_sb < lya0.log_sb);
     }
 }
