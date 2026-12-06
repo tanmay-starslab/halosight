@@ -146,7 +146,7 @@
         <ul class="toc-list">
           <li><a class="toc-link" href="#reproducible-science">Reproducible Science &amp; Benchmarks</a></li>
           <li><a class="toc-link toc-sub" href="#paper-packages">Paper Packages &amp; .halosight.json</a></li>
-          <li><a class="toc-link toc-sub" href="#golden-benchmarks">28 Golden Science Benchmarks</a></li>
+          <li><a class="toc-link toc-sub" href="#golden-benchmarks">32 Golden Science Benchmarks</a></li>
           <li><a class="toc-link toc-sub" href="#thor-salsa-validation">THOR and SALSA Validation</a></li>
         </ul>
       </div>
@@ -178,7 +178,7 @@
               <div class="stat-label">MCP Agent Tools</div>
             </div>
             <div class="stat-card">
-              <div class="stat-value">28 (&lt;1%)</div>
+              <div class="stat-value">32 (&lt;1%)</div>
               <div class="stat-label">Golden Science Benchmarks</div>
             </div>
           </div>
@@ -676,7 +676,7 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
 
           <h3 id="dual-engine-toolkits">46 Dual-Engine Toolkits</h3>
           <p>
-            Every toolkit implements a uniform HTTP contract across <strong>106 <code>/api/toolkits/*</code> routes</strong>
+            Every toolkit implements a uniform HTTP contract across <strong>107 <code>/api/toolkits/*</code> routes</strong>
             (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias, upstream, and upload routes). Run computes with the pure-Rust kernel in <code>cgs-core</code>
             and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
             a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
@@ -858,7 +858,7 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     # Cast an exact 3D SALSA Voronoi sightline
     ray = cgs.cast_ray(object_id="cgm-488530", scale="CGM")
     # Invoke any of the 46 Dual-Engine Astronomy Toolkits
-    voigt = cgs.toolkit_run("voigtfit", {"preset": "civ_doublet"})
+    voigt = cgs.toolkit_run("voigtfit", {"preset_id": "cgm_civ_siiv"})
     # Embed live synchronized HaloSight viewport inside JupyterLab
     widget = cgs.embed(height=640)</code></pre>
           </div>
@@ -1009,7 +1009,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
         </section>
 
         <!-- SECTION 7: REPRODUCIBLE SCIENCE & GOLDEN BENCHMARKS -->
-        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 28 golden science validation benchmarks cloudy trident voigtfit astropy colossus gala">
+        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks cloudy trident voigtfit astropy colossus gala">
           <h2>7. Reproducible Science &amp; Validation Benchmarks</h2>
 
           <h3 id="paper-packages">Export Paper Package (<code>.zip</code>) &amp; Shareable <code>.halosight.json</code></h3>
@@ -1024,12 +1024,12 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             </div>
           </div>
 
-          <h3 id="golden-benchmarks">28 <code>&lt;1%</code> Golden Science Validation Benchmarks</h3>
+          <h3 id="golden-benchmarks">32 <code>&lt;1%</code> Golden Science Validation Benchmarks</h3>
           <p>
-            HaloSight's numerical accuracy is continuously verified in CI by <strong>28 Golden Science Validation Benchmarks</strong>
-            in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (25 core astrophysics benchmarks held to
+            HaloSight's numerical accuracy is continuously verified in CI by <strong>32 Golden Science Validation Benchmarks</strong>
+            in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (29 core astrophysics benchmarks held to
             <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
-            alongside 16 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+            alongside 25 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -1081,7 +1081,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
           <div class="code-block" data-lang="bash">
-            <pre><code># Run all 28 Golden Science Validation Benchmarks locally
+            <pre><code># Run all 32 Golden Science Validation Benchmarks and 23 toolkit benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           </div>
@@ -1090,8 +1090,8 @@ cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           <p>
             <code>crates/cgs-core/tests/thor_salsa_validation.rs</code> checks Voronoi column densities, Voigt optical depths
             and the curve of growth against closed-form solutions of the equations used by SALSA
-            (Nelson et al. 2025, <a href="https://arxiv.org/abs/2510.19904">arXiv:2510.19904</a>) and THOR
-            (Byrohl &amp; Nelson 2025, <a href="https://arxiv.org/abs/2507.11603">arXiv:2507.11603</a>).
+            (Nelson et al. 2025, <a href="https://arxiv.org/abs/2510.19904" target="_blank" rel="noopener noreferrer">arXiv:2510.19904</a>) and THOR
+            (Byrohl &amp; Nelson 2025, <a href="https://arxiv.org/abs/2507.11603" target="_blank" rel="noopener noreferrer">arXiv:2507.11603</a>).
             It does not run either code or compare with SALSA's published spectra yet.
           </p>
           <ul>

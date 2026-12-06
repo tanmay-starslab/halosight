@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import ast
+import datetime
 import json
 import math
 import re
 import unittest
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ZENODO_PATH = ROOT / ".zenodo.json"
@@ -56,45 +59,19 @@ VALID_ZENODO_RELATIONS = {
 }
 
 
-def _parse_cff_scalars(text: str) -> dict[str, str]:
-    scalars: dict[str, str] = {}
-    for line in text.splitlines():
-        if not line or line.startswith((" ", "#", "-")):
-            continue
-        if ":" in line:
-            key, val = line.split(":", 1)
-            scalars[key.strip()] = val.strip().strip('"').strip("'")
-    return scalars
+def _load_yaml_dict(path: Path) -> dict:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), f"{path.name} must parse to a YAML mapping"
+    return data
 
 
-def _parse_cff_authors(text: str) -> list[dict[str, str]]:
-    m = re.search(r"^authors:\n((?:[ \t]+.*\n)+)", text, re.MULTILINE)
-    if not m:
-        return []
-    authors: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    for raw in m.group(1).splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("- "):
-            if current:
-                authors.append(current)
-            current = {}
-            stripped = stripped[2:].strip()
-        if current is not None and ":" in stripped:
-            k, v = stripped.split(":", 1)
-            current[k.strip()] = v.strip().strip('"').strip("'")
-    if current:
-        authors.append(current)
-    return authors
-
-
-def _parse_cff_keywords(text: str) -> list[str]:
-    m = re.search(r"^keywords:\n((?:[ \t]+- .*\n)+)", text, re.MULTILINE)
-    if not m:
-        return []
-    return [line.strip()[2:].strip().strip('"').strip("'") for line in m.group(1).splitlines() if line.strip().startswith("- ")]
+def _load_paper_frontmatter(path: Path) -> dict:
+    paper_text = path.read_text(encoding="utf-8")
+    fm_m = re.match(r"^---\n(.*?)\n---\n", paper_text, re.DOTALL)
+    assert fm_m is not None, f"{path.name} missing YAML frontmatter"
+    data = yaml.safe_load(fm_m.group(1))
+    assert isinstance(data, dict), f"{path.name} frontmatter must parse to a YAML mapping"
+    return data
 
 
 def _split_bibtex_entries(bib_text: str) -> list[tuple[str, str, str]]:
@@ -167,10 +144,12 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
 
     def test_zenodo_citation_cff_and_cargo_consistency(self) -> None:
         zenodo = json.loads(ZENODO_PATH.read_text(encoding="utf-8"))
-        cff_text = CITATION_PATH.read_text(encoding="utf-8")
-        cff = _parse_cff_scalars(cff_text)
-        cff_authors = _parse_cff_authors(cff_text)
-        cff_keywords = _parse_cff_keywords(cff_text)
+        cff = _load_yaml_dict(CITATION_PATH)
+        cff_authors = cff.get("authors")
+        cff_keywords = cff.get("keywords")
+        self.assertIsInstance(cff_authors, list)
+        self.assertIsInstance(cff_keywords, list)
+        self.assertEqual(len(cff_keywords), len(set(cff_keywords)), "Duplicate keywords in CITATION.cff")
 
         cargo_text = CARGO_TOML_PATH.read_text(encoding="utf-8")
         cargo_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
@@ -213,6 +192,7 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertIsNotNone(cmd_m)
         cli_count = len(re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M))
 
+        cff_text = CITATION_PATH.read_text(encoding="utf-8")
         cff_norm = re.sub(r"\s+", " ", cff_text)
         self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
         self.assertIn(f"{cli_count}-subcommand headless CLI (cgs-cli)", zenodo["description"])
@@ -221,15 +201,42 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertIn(f"{tk_route_count} /api/toolkits/* dual-engine routes", cff_norm)
         self.assertIn(f"{cli_count}-subcommand headless CLI (cgs-cli)", cff_norm)
 
-        # Title & author parity with paper/paper.md frontmatter
+        # Title, author, tags, affiliations & date parity with paper/paper.md YAML frontmatter
         paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
-        fm_m = re.match(r"^---\n(.*?)\n---\n", paper_text, re.DOTALL)
-        self.assertIsNotNone(fm_m, "paper/paper.md missing YAML frontmatter")
-        fm_scalars = _parse_cff_scalars(fm_m.group(1))
-        self.assertEqual(fm_scalars.get("title"), cff["title"])
-        for c_author in cff_authors:
+        fm = _load_paper_frontmatter(PAPER_MD_PATH)
+        self.assertEqual(fm.get("title"), cff["title"])
+        self.assertEqual(fm.get("bibliography"), "paper.bib")
+
+        tags = fm.get("tags")
+        self.assertIsInstance(tags, list)
+        self.assertGreater(len(tags), 0)
+        self.assertEqual(len(tags), len(set(tags)), "Duplicate tags in paper/paper.md frontmatter")
+
+        affiliations = fm.get("affiliations")
+        self.assertIsInstance(affiliations, list)
+        self.assertGreater(len(affiliations), 0)
+        aff_indices = {aff["index"] for aff in affiliations if isinstance(aff, dict) and "index" in aff and aff.get("name")}
+        self.assertEqual(len(aff_indices), len(affiliations), "Each JOSS affiliation must define a unique index and name")
+
+        fm_authors = fm.get("authors")
+        self.assertIsInstance(fm_authors, list)
+        self.assertEqual(len(fm_authors), len(cff_authors))
+        for fm_author, c_author in zip(fm_authors, cff_authors):
             full_name = f"{c_author['given-names']} {c_author['family-names']}"
-            self.assertIn(full_name, fm_m.group(1))
+            self.assertEqual(fm_author.get("name"), full_name)
+            self.assertIn(fm_author.get("affiliation"), aff_indices)
+
+        cff_date = cff.get("date-released")
+        if isinstance(cff_date, datetime.date):
+            cff_parsed_date = cff_date
+        else:
+            cff_parsed_date = datetime.date.fromisoformat(str(cff_date))
+        paper_date = fm.get("date")
+        if isinstance(paper_date, datetime.date):
+            paper_parsed_date = paper_date
+        else:
+            paper_parsed_date = datetime.datetime.strptime(str(paper_date), "%d %B %Y").date()
+        self.assertEqual(paper_parsed_date, cff_parsed_date, "paper/paper.md date must match CITATION.cff date-released")
 
         # Software version named in the paper Summary must match the release
         summary_ver_m = re.search(r"\*\*HaloSight\*\* \(v([0-9][^,]*), ", paper_text)
@@ -343,6 +350,17 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertIsNotNone(cmd_m)
         cli_count = len(re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M))
 
+        audit_src = (ROOT / "scripts" / "audit_ui_invariants.py").read_text(encoding="utf-8")
+        audit_tree = ast.parse(audit_src)
+        audit_main = next(n for n in audit_tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        checks_assign = next(
+            s
+            for s in audit_main.body
+            if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "checks" for t in s.targets)
+        )
+        assert isinstance(checks_assign.value, ast.List)
+        ui_audit_count = len(checks_assign.value.elts)
+
         claims = {
             r"(\d+)-tool (?:MCP|Model Context Protocol)": mcp_count,
             r"(\d+) (?:HaloSight )?MCP tools": mcp_count,
@@ -352,9 +370,11 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
             r"(\d+) public(?: scientific)? modules": pub_mod_count,
             r"(\d+)-file Tokio/Axum": server_rs_count,
             r"(\d+) (?:<code>|`)?/api/toolkits/(?:<slug>/)?\*(?:</code>|`)? (?:dual-engine |REST )?routes": tk_route_count,
+            r"\*\*(\d+) HTTP routes\*\*\s+covering all": tk_route_count,
             r"(\d+)-subcommand headless CLI": cli_count,
             r"(\d+) scriptable subcommands": cli_count,
             r"cgs-cli(?:\s*\(`cgs`\)\s*—|\))?\s*\(?(\d+) Subcommands": cli_count,
+            r"(\d+)-invariant static UI/README audits": ui_audit_count,
         }
         seen = set()
         for path in (README_PATH, API_MD_PATH, PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH, DOCS_SITE_PATH):
@@ -364,6 +384,12 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
                     seen.add(pattern)
                     self.assertEqual(int(found), expected, f"{path.name}: '{pattern}' says {found}, code has {expected}")
         self.assertEqual(seen, set(claims), f"missing count patterns: {sorted(set(claims) - seen)}")
+
+        paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            f"{cli_count} scriptable subcommands ({cli_count - 16} core/workflow commands plus 16 dedicated Dual-Engine toolkit subcommands)",
+            paper_text,
+        )
 
     def test_orders_of_magnitude_claims_match_ranges(self) -> None:
         """'N orders of magnitude' must equal round(log10(Y/X)) for the 'from X ... to Y' range it states."""
@@ -393,7 +419,7 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertGreaterEqual(checked, 4, "expected the paper, CFF, Zenodo, DEMO and GUIDE range claims")
 
     def test_readme_bibtex_title_matches_citation_cff(self) -> None:
-        cff = _parse_cff_scalars(CITATION_PATH.read_text(encoding="utf-8"))
+        cff = _load_yaml_dict(CITATION_PATH)
         readme = README_PATH.read_text(encoding="utf-8")
         m = re.search(r"@software\{[^,]+,.*?title\s*=\s*\{\{(.*?)\}\}", readme, re.S)
         self.assertIsNotNone(m, "README must carry a @software BibTeX entry")
@@ -412,6 +438,56 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertEqual(summary["software_version"], cargo_version)
         self.assertEqual(summary["citation_cff"]["version"], cargo_version)
         self.assertEqual(m.group(1), cargo_version)
+
+    def test_joss_paper_workflow_hygiene_and_sha_pins(self) -> None:
+        wf_path = ROOT / ".github" / "workflows" / "joss-paper.yml"
+        wf = _load_yaml_dict(wf_path)
+        triggers = wf.get(True) or wf.get("on")
+        self.assertIsInstance(triggers, dict)
+
+        for event_name in ("push", "pull_request"):
+            paths = triggers[event_name].get("paths", [])
+            self.assertIn(".github/workflows/joss-paper.yml", paths)
+            self.assertIn("paper/**", paths)
+            self.assertIn("scripts/check_bib_dois.py", paths)
+
+        self.assertEqual(wf.get("permissions"), {"contents": "read"})
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertTrue(concurrency.get("group"))
+        self.assertIs(concurrency.get("cancel-in-progress"), True)
+
+        jobs = wf.get("jobs")
+        self.assertIsInstance(jobs, dict)
+        self.assertIn("bib-dois", jobs)
+        self.assertIn("paper", jobs)
+
+        sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+        for job_name, job in jobs.items():
+            timeout = job.get("timeout-minutes")
+            self.assertIsInstance(timeout, int, f"job '{job_name}' must set integer timeout-minutes")
+            self.assertGreater(timeout, 0)
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    self.assertRegex(
+                        uses,
+                        sha_pin_re,
+                        f"job '{job_name}' uses unpinned action reference {uses!r}; pin a 40-hex commit SHA",
+                    )
+                    if uses.startswith("actions/upload-artifact@"):
+                        with_cfg = step.get("with", {})
+                        if with_cfg.get("archive") is False:
+                            self.assertNotIn(
+                                "name",
+                                with_cfg,
+                                "upload-artifact ignores 'name' when 'archive: false' is set",
+                            )
+
+        paper_uses = [s.get("uses", "") for s in jobs["paper"]["steps"] if s.get("uses")]
+        self.assertTrue(any(u.startswith("openjournals/openjournals-draft-action@") for u in paper_uses))
+        bib_runs = " ".join(s.get("run", "") for s in jobs["bib-dois"]["steps"])
+        self.assertIn("scripts/check_bib_dois.py", bib_runs)
 
 
 if __name__ == "__main__":

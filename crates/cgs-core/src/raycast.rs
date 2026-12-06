@@ -877,6 +877,21 @@ impl SpatialIndex {
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
+        self.cast_ray_impl(snapshot, spec, false)
+    }
+
+    /// Trace a single 3D sightline, wrapping across periodic box faces when [`verified_periodic_box`]
+    /// succeeds (otherwise behaving identically to [`Self::cast_ray`]).
+    pub fn cast_ray_periodic(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
+        self.cast_ray_impl(snapshot, spec, true)
+    }
+
+    fn cast_ray_impl(
+        &self,
+        snapshot: &GasSnapshot,
+        spec: &RaySpec,
+        periodic: bool,
+    ) -> RayCastResult {
         let t0 = Instant::now();
         let has_bfield = snapshot.has_bfield();
         let d = spec.direction;
@@ -943,6 +958,14 @@ impl SpatialIndex {
                 ));
             }
             segs
+        } else if periodic {
+            self.trace_voronoi_bisector_periodic(
+                snapshot,
+                spec.origin_kpc,
+                dir,
+                spec.length_kpc,
+                verified_periodic_box(snapshot, self),
+            )
         } else {
             self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
         };

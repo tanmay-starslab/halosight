@@ -67,7 +67,7 @@ impl ProjectionMapKind {
     pub fn from_name(raw: &str) -> Option<Self> {
         let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         match key.as_str() {
-            "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
+            "xray_sb" | "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
             "xray_hard" | "xray_hard_sb" | "sx_hard" => Some(Self::XrayHardSb),
             "t_sl" | "tsl" | "mazzotta_tsl" => Some(Self::Tsl),
             "compton_y" | "tsz" | "y" => Some(Self::ComptonY),
