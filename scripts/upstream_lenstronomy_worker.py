@@ -43,6 +43,27 @@ def _time_delay_days_per_mpc_arcsec2() -> float:
     return (MPC_M / C_M_S) * (ARCSEC_TO_RAD ** 2) / SEC_PER_DAY
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def _extract_zero_contour(field: np.ndarray, fov: float) -> List[Dict[str, float]]:
     """Extract zero-crossing contour points of a 2D scalar field on an N x N grid."""
     n = field.shape[0]
@@ -107,8 +128,16 @@ def _compute_radial_cut_and_caustic(
     bx = rx - np.asarray(ax, dtype=float)
     by = ry - np.asarray(ay, dtype=float)
 
-    radial_critical = [{"x": float(x), "y": float(y)} for x, y in zip(rx, ry)]
-    radial_caustic = [{"x": float(x), "y": float(y)} for x, y in zip(bx, by)]
+    radial_critical = [
+        {"x": float(x), "y": float(y)}
+        for x, y in zip(rx, ry)
+        if math.isfinite(float(x)) and math.isfinite(float(y))
+    ]
+    radial_caustic = [
+        {"x": float(x), "y": float(y)}
+        for x, y in zip(bx, by)
+        if math.isfinite(float(x)) and math.isfinite(float(y))
+    ]
 
     # Append any smooth radial critical curve away from the SIE core
     smooth_crit = _extract_zero_contour(lambda_r_grid, fov)
@@ -120,9 +149,11 @@ def _compute_radial_cut_and_caustic(
             sx_m, sy_m = sx[mask], sy[mask]
             sbx, sby = lens_model.ray_shooting(sx_m, sy_m, kwargs_lens)
             for x, y in zip(sx_m, sy_m):
-                radial_critical.append({"x": float(x), "y": float(y)})
+                if math.isfinite(float(x)) and math.isfinite(float(y)):
+                    radial_critical.append({"x": float(x), "y": float(y)})
             for x, y in zip(np.asarray(sbx, dtype=float), np.asarray(sby, dtype=float)):
-                radial_caustic.append({"x": float(x), "y": float(y)})
+                if math.isfinite(float(x)) and math.isfinite(float(y)):
+                    radial_caustic.append({"x": float(x), "y": float(y)})
 
     return radial_critical, radial_caustic
 
@@ -237,68 +268,69 @@ def _compare_observed_data(
 def run_upstream_lenstronomy(payload: Dict[str, Any]) -> Dict[str, Any]:
     t0 = time.perf_counter()
 
-    try:
-        import lenstronomy as ls_pkg
-        from astropy.cosmology import FlatLambdaCDM
-        from lenstronomy.Cosmo.lens_cosmo import LensCosmo
-        from lenstronomy.LensModel.lens_model import LensModel
-        from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver
-        from lenstronomy.LightModel.light_model import LightModel
-        import lenstronomy.Util.param_util as param_util
-    except Exception as exc:
-        raise RuntimeError(f"lenstronomy package is not importable: {exc}") from exc
-
-    ls_version = str(getattr(ls_pkg, "__version__", "unknown"))
-
-    z_lens = float(payload["z_lens"])
-    z_source = float(payload["z_source"])
-    h0 = float(payload["h0_kms_mpc"])
-    omega_m = float(payload["omega_m"])
-    theta_e = float(payload["theta_e_arcsec"])
-    q = float(payload["axis_ratio_q"])
-    lens_pa_deg = float(payload["lens_pa_deg"])
-    gamma_ext = float(payload["gamma_ext"])
-    gamma_ext_pa_deg = float(payload["gamma_ext_pa_deg"])
-    subhalo_enabled = bool(payload.get("subhalo_enabled", False))
-    subhalo_log10_m200 = float(payload.get("subhalo_log10_m200", 9.2))
-    subhalo_c200 = float(payload.get("subhalo_c200", 18.0))
-    subhalo_x = float(payload.get("subhalo_x_arcsec", 1.15))
-    subhalo_y = float(payload.get("subhalo_y_arcsec", 0.75))
-    source_x = float(payload["source_x_arcsec"])
-    source_y = float(payload["source_y_arcsec"])
-    source_r_eff = float(payload["source_r_eff_arcsec"])
-    source_sersic_n = float(payload["source_sersic_n"])
-    source_q = float(payload["source_axis_ratio"])
-    source_pa_deg = float(payload["source_pa_deg"])
-    fov = float(payload["fov_half_arcsec"])
-    grid_size = int(payload["grid_size"])
-
     with contextlib.redirect_stdout(sys.stderr):
+        try:
+            import lenstronomy as ls_pkg
+            from astropy.cosmology import FlatLambdaCDM
+            from lenstronomy.Cosmo.lens_cosmo import LensCosmo
+            from lenstronomy.LensModel.lens_model import LensModel
+            from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver
+            from lenstronomy.LightModel.light_model import LightModel
+            import lenstronomy.Util.param_util as param_util
+        except Exception as exc:
+            raise RuntimeError(f"lenstronomy package is not importable: {exc}") from exc
+
+        ls_version = str(getattr(ls_pkg, "__version__", "unknown"))
+
+        z_lens = float(payload["z_lens"])
+        z_source = float(payload["z_source"])
+        h0 = float(payload["h0_kms_mpc"])
+        omega_m = float(payload["omega_m"])
+        theta_e = float(payload["theta_e_arcsec"])
+        q = float(payload["axis_ratio_q"])
+        lens_pa_deg = float(payload["lens_pa_deg"])
+        gamma_ext = float(payload["gamma_ext"])
+        gamma_ext_pa_deg = float(payload["gamma_ext_pa_deg"])
+        subhalo_enabled = bool(payload.get("subhalo_enabled", False))
+        subhalo_log10_m200 = float(payload.get("subhalo_log10_m200", 9.2))
+        subhalo_c200 = float(payload.get("subhalo_c200", 18.0))
+        subhalo_x = float(payload.get("subhalo_x_arcsec", 1.15))
+        subhalo_y = float(payload.get("subhalo_y_arcsec", 0.75))
+        source_x = float(payload["source_x_arcsec"])
+        source_y = float(payload["source_y_arcsec"])
+        source_r_eff = float(payload["source_r_eff_arcsec"])
+        source_sersic_n = float(payload["source_sersic_n"])
+        source_q = float(payload["source_axis_ratio"])
+        source_pa_deg = float(payload["source_pa_deg"])
+        fov = float(payload["fov_half_arcsec"])
+        grid_size = int(payload["grid_size"])
+
         cosmo = FlatLambdaCDM(H0=h0, Om0=omega_m)
         lens_cosmo = LensCosmo(z_lens=z_lens, z_source=z_source, cosmo=cosmo)
 
-        d_l_mpc = float(cosmo.angular_diameter_distance(z_lens).value)
-        d_s_mpc = float(cosmo.angular_diameter_distance(z_source).value)
-        d_ls_mpc = float(cosmo.angular_diameter_distance_z1z2(z_lens, z_source).value)
-        d_dt_mpc = float(lens_cosmo.ddt)
+        d_l_mpc = _finite_float(cosmo.angular_diameter_distance(z_lens).value, 0.0)
+        d_s_mpc = _finite_float(cosmo.angular_diameter_distance(z_source).value, 0.0)
+        d_ls_mpc = _finite_float(cosmo.angular_diameter_distance_z1z2(z_lens, z_source).value, 0.0)
+        d_dt_mpc = _finite_float(lens_cosmo.ddt, 0.0)
         # lens_cosmo.sigma_crit is in M_sun / Mpc^2 -> convert to M_sun / kpc^2
-        sigma_crit_msun_kpc2 = float(lens_cosmo.sigma_crit) / 1.0e6
-        r_einstein_kpc = d_l_mpc * 1.0e3 * (theta_e * ARCSEC_TO_RAD)
-        m_einstein_msun = math.pi * (r_einstein_kpc ** 2) * sigma_crit_msun_kpc2
-        sigma_v_kms = (
+        sigma_crit_msun_kpc2 = _finite_float(float(lens_cosmo.sigma_crit) / 1.0e6, 0.0)
+        r_einstein_kpc = _finite_float(d_l_mpc * 1.0e3 * (theta_e * ARCSEC_TO_RAD), 0.0)
+        m_einstein_msun = _finite_float(math.pi * (r_einstein_kpc ** 2) * sigma_crit_msun_kpc2, 0.0)
+        sigma_v_kms = _finite_float(
             math.sqrt(
                 max(0.0, theta_e * ARCSEC_TO_RAD * (C_M_S ** 2) * d_s_mpc / (4.0 * math.pi * max(d_ls_mpc, 1e-12)))
             )
-            / 1.0e3
+            / 1.0e3,
+            0.0,
         )
 
         # NFW subhalo parameters via upstream LensCosmo
-        m200_msun = 10.0 ** subhalo_log10_m200
-        subhalo_rs_arcsec, subhalo_alpha_rs = lens_cosmo.nfw_physical2angle(M=m200_msun, c=subhalo_c200)
-        subhalo_rs_arcsec = float(subhalo_rs_arcsec)
-        subhalo_alpha_rs = float(subhalo_alpha_rs)
+        m200_msun = 10.0 ** max(-30.0, min(30.0, subhalo_log10_m200))
+        subhalo_rs_arcsec_raw, subhalo_alpha_rs_raw = lens_cosmo.nfw_physical2angle(M=m200_msun, c=subhalo_c200)
+        subhalo_rs_arcsec = _finite_float(subhalo_rs_arcsec_raw, 0.0)
+        subhalo_alpha_rs = _finite_float(subhalo_alpha_rs_raw, 0.0)
         denom_ks = 4.0 * max(subhalo_rs_arcsec, 1e-12) * (1.0 - math.log(2.0))
-        subhalo_kappa_s = subhalo_alpha_rs / denom_ks if abs(denom_ks) > 1e-15 else 0.0
+        subhalo_kappa_s = _finite_float(subhalo_alpha_rs / denom_ks if abs(denom_ks) > 1e-15 else 0.0, 0.0)
 
         e1, e2 = param_util.phi_q2_ellipticity(phi=math.radians(lens_pa_deg), q=q)
         g1, g2 = param_util.shear_polar2cartesian(phi=math.radians(gamma_ext_pa_deg), gamma=gamma_ext)
@@ -394,6 +426,7 @@ def run_upstream_lenstronomy(payload: Dict[str, Any]) -> Dict[str, Any]:
             tangential_caustic = [
                 {"x": float(x), "y": float(y)}
                 for x, y in zip(np.asarray(tbx, dtype=float), np.asarray(tby, dtype=float))
+                if math.isfinite(float(x)) and math.isfinite(float(y))
             ]
         else:
             tangential_caustic = []
@@ -645,72 +678,74 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     target_grid = max(32, min(96, int(payload.get("grid_size", 64))))
 
     if ext in (".fits", ".fit"):
-        from astropy.io import fits  # type: ignore
+        with contextlib.redirect_stdout(sys.stderr):
+            from astropy.io import fits  # type: ignore
 
-        with fits.open(io.BytesIO(raw_bytes)) as hdul:
-            # Prefer first 2D image HDU; otherwise check binary table for x_arcsec/y_arcsec
-            for hdu in hdul:
-                if hdu.data is not None and getattr(hdu.data, "ndim", 0) >= 2:
-                    pixels = _downsample_2d_to_grid(np.asarray(hdu.data, dtype=float), target_grid)
-                    pixscale = None
-                    hdr = hdu.header
-                    for key in ("PIXSCALE", "CDELT2", "CD2_2"):
-                        if key in hdr:
-                            val = abs(float(hdr[key]))
-                            if key in ("CDELT2", "CD2_2"):
-                                val *= 3600.0
-                            if math.isfinite(val) and val > 0:
-                                pixscale = val
-                                break
-                    fov_half = (
-                        0.5 * pixscale * min(hdu.data.shape[-2], hdu.data.shape[-1])
-                        if pixscale
-                        else None
-                    )
+            with fits.open(io.BytesIO(raw_bytes)) as hdul:
+                # Prefer first 2D image HDU; otherwise check binary table for x_arcsec/y_arcsec
+                for hdu in hdul:
+                    if hdu.data is not None and getattr(hdu.data, "ndim", 0) >= 2:
+                        pixels = _downsample_2d_to_grid(np.asarray(hdu.data, dtype=float), target_grid)
+                        pixscale = None
+                        hdr = hdu.header
+                        for key in ("PIXSCALE", "CDELT2", "CD2_2"):
+                            if key in hdr:
+                                val = abs(float(hdr[key]))
+                                if key in ("CDELT2", "CD2_2"):
+                                    val *= 3600.0
+                                if math.isfinite(val) and val > 0:
+                                    pixscale = val
+                                    break
+                        fov_half = (
+                            0.5 * pixscale * min(hdu.data.shape[-2], hdu.data.shape[-1])
+                            if pixscale
+                            else None
+                        )
+                        return {
+                            "kind": "cutout",
+                            "filename": filename,
+                            "format": "fits",
+                            "observed_cutout": {
+                                "name": filename,
+                                "grid_size": target_grid,
+                                "fov_half_arcsec": fov_half,
+                                "pixels": pixels,
+                            },
+                            "observed_images": [],
+                        }
+                raise ValueError("FITS file contains no 2D image HDU")
+
+    if ext in (".hdf5", ".h5"):
+        with contextlib.redirect_stdout(sys.stderr):
+            import h5py  # type: ignore
+
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
+                tmp.write(raw_bytes)
+                tmp.flush()
+                with h5py.File(tmp.name, "r") as hf:
+                    found_arr: Optional[np.ndarray] = None
+
+                    def _visit(_name: str, obj: Any) -> None:
+                        nonlocal found_arr
+                        if found_arr is None and isinstance(obj, h5py.Dataset) and obj.ndim >= 2:
+                            found_arr = np.asarray(obj[()], dtype=float)
+
+                    hf.visititems(_visit)
+                    if found_arr is None:
+                        raise ValueError("HDF5 file contains no 2D image dataset")
+                    pixels = _downsample_2d_to_grid(found_arr, target_grid)
                     return {
                         "kind": "cutout",
                         "filename": filename,
-                        "format": "fits",
+                        "format": "hdf5",
                         "observed_cutout": {
                             "name": filename,
                             "grid_size": target_grid,
-                            "fov_half_arcsec": fov_half,
+                            "fov_half_arcsec": None,
                             "pixels": pixels,
                         },
                         "observed_images": [],
                     }
-            raise ValueError("FITS file contains no 2D image HDU")
-
-    if ext in (".hdf5", ".h5"):
-        import h5py  # type: ignore
-
-        with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
-            tmp.write(raw_bytes)
-            tmp.flush()
-            with h5py.File(tmp.name, "r") as hf:
-                found_arr: Optional[np.ndarray] = None
-
-                def _visit(_name: str, obj: Any) -> None:
-                    nonlocal found_arr
-                    if found_arr is None and isinstance(obj, h5py.Dataset) and obj.ndim >= 2:
-                        found_arr = np.asarray(obj[()], dtype=float)
-
-                hf.visititems(_visit)
-                if found_arr is None:
-                    raise ValueError("HDF5 file contains no 2D image dataset")
-                pixels = _downsample_2d_to_grid(found_arr, target_grid)
-                return {
-                    "kind": "cutout",
-                    "filename": filename,
-                    "format": "hdf5",
-                    "observed_cutout": {
-                        "name": filename,
-                        "grid_size": target_grid,
-                        "fov_half_arcsec": None,
-                        "pixels": pixels,
-                    },
-                    "observed_images": [],
-                }
 
     if ext == ".json":
         obj = json.loads(raw_bytes.decode("utf-8"))
@@ -724,15 +759,21 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
         for idx, row in enumerate(imgs):
             x = float(row.get("x_arcsec", row.get("x", row.get("ra"))))
             y = float(row.get("y_arcsec", row.get("y", row.get("dec"))))
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError("Observed image coordinates must be finite")
             item: Dict[str, Any] = {
                 "label": str(row.get("label", chr(65 + (idx % 26)))),
                 "x_arcsec": x,
                 "y_arcsec": y,
             }
             if row.get("flux_ratio") is not None:
-                item["flux_ratio"] = float(row["flux_ratio"])
+                fr = float(row["flux_ratio"])
+                if math.isfinite(fr):
+                    item["flux_ratio"] = fr
             if row.get("time_delay_days") is not None:
-                item["time_delay_days"] = float(row["time_delay_days"])
+                td = float(row["time_delay_days"])
+                if math.isfinite(td):
+                    item["time_delay_days"] = td
             parsed_imgs.append(item)
         if not parsed_imgs:
             raise ValueError("No observed image entries found in JSON")
@@ -776,15 +817,21 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if idx == 0:
                     continue
                 continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
         item = {"label": label, "x_arcsec": x, "y_arcsec": y}
         if len(rest) >= 1:
             try:
-                item["flux_ratio"] = float(rest[0])
+                fr = float(rest[0])
+                if math.isfinite(fr):
+                    item["flux_ratio"] = fr
             except ValueError:
                 pass
         if len(rest) >= 2:
             try:
-                item["time_delay_days"] = float(rest[1])
+                td = float(rest[1])
+                if math.isfinite(td):
+                    item["time_delay_days"] = td
             except ValueError:
                 pass
         parsed_imgs.append(item)
@@ -814,17 +861,20 @@ def main() -> int:
     parser.add_argument("--mode", choices=["run", "status", "load-data"], default="run")
     args = parser.parse_args()
 
+    real_stdout = sys.stdout
     try:
-        if args.mode == "status":
-            sys.stdout.write(json.dumps(probe_status()) + "\n")
-            return 0
-        raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
-        if args.mode == "load-data":
-            res = load_observed_data(payload)
-        else:
-            res = run_upstream_lenstronomy(payload)
-        sys.stdout.write(json.dumps(res) + "\n")
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.mode == "status":
+                res = probe_status()
+            else:
+                raw = sys.stdin.read()
+                payload = json.loads(raw) if raw.strip() else {}
+                if args.mode == "load-data":
+                    res = load_observed_data(payload)
+                else:
+                    res = run_upstream_lenstronomy(payload)
+        real_stdout.write(json.dumps(_sanitize_json(res), allow_nan=False) + "\n")
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"upstream_lenstronomy_worker error: {exc}\n")

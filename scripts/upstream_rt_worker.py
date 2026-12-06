@@ -87,7 +87,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "radmc3d.inp",
         "format": "radmc3d_inp",
-        "install_hint": "Install radmc3dPy (`pip install radmc3dPy`) and optionally build `radmc3d` (PATH or RADMC3D_EXE).",
+        "install_hint": "Install radmc3d + radmc3dPy via conda-forge (`mamba install -c conda-forge radmc3d`) or build from source (PATH or RADMC3D_EXE).",
         "bibtex": (
             "@misc{Dullemond2012radmc3d,\n"
             "  author = {Dullemond, C. P. and Juhasz, A. and Pohl, A. and Sereshti, F. and Shetty, R. and Peters, T. and Commercon, B. and Flock, M.},\n"
@@ -244,15 +244,9 @@ def probe_status() -> Dict[str, Any]:
     )
 
     t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
-    thor_py_ok, thor_py_ver = _pkg_version("thor", ("thor",))
-    thor_ok = bool(t_bin_ok or thor_py_ok)
-    if t_bin_ok:
-        thor_ver = f"binary:{t_bin_base}"
-    elif thor_py_ok:
-        thor_ver = thor_py_ver
-    else:
-        thor_ver = None
-    smart_ok, smart_ver = _pkg_version("smart", ("smart",))
+    thor_ok = bool(t_bin_ok)
+    thor_ver = f"binary:{t_bin_base}" if t_bin_ok else None
+    smart_ok, smart_ver = _pkg_version("smart", ("smart", "SMART"))
 
     astropy_ok, astropy_ver = _pkg_version("astropy", ("astropy",))
     scipy_ok, scipy_ver = _pkg_version("scipy", ("scipy",))
@@ -327,7 +321,7 @@ def probe_status() -> Dict[str, Any]:
             "kind": "binary",
             "available": thor_ok,
             "version": thor_ver,
-            "executable": t_bin_base if t_bin_ok else (Path(sys.executable).name if thor_py_ok else None),
+            "executable": t_bin_base if t_bin_ok else None,
             "default_mode": "builtin_preview",  # run() has no THOR execution path yet
             "install_hint": ENGINE_METADATA["thor"]["install_hint"],
             "deck_filename": ENGINE_METADATA["thor"]["deck_filename"],
@@ -1834,7 +1828,7 @@ def _run_upstream_smart(
     smart_mod = None
     smart_ver = "installed"
     for mod_name in ("SMART", "smart"):
-        ok, ver = _pkg_version(mod_name, ("smart-astro", "smart", "SMART"))
+        ok, ver = _pkg_version(mod_name, ("smart", "SMART"))
         if ok:
             try:
                 smart_mod = importlib.import_module(mod_name)

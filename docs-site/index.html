@@ -683,7 +683,7 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
 
           <h3 id="dual-engine-toolkits">46 Dual-Engine Toolkits</h3>
           <p>
-            Every toolkit implements a uniform HTTP contract across <strong>107 <code>/api/toolkits/*</code> routes</strong>
+            Every toolkit implements a uniform HTTP contract across <strong>108 <code>/api/toolkits/*</code> routes</strong>
             (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias,
             upstream, and upload routes). Run computes with the deterministic pure-Rust kernel in <code>cgs-core</code>
             (<code>Analytical Preview</code> fallback when optional Python packages are absent) and reports it in
@@ -1046,7 +1046,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             HaloSight's numerical accuracy is continuously verified in CI by <strong>32 Golden Science Validation Benchmarks</strong>
             in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (29 core astrophysics benchmarks held to
             <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
-            alongside 26 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+            alongside 27 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -1103,7 +1103,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
           <div class="code-block" data-lang="bash">
-            <pre><code># Run all 32 Golden Science and 25 Toolkit Golden Validation Benchmarks locally
+            <pre><code># Run all 32 Golden Science and 27 Toolkit Golden Validation Benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           </div>

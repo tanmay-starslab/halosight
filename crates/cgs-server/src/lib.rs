@@ -2522,6 +2522,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/athena/status",
             get(athena_toolkit_api::athena_status_handler),
         )
+        .route(
+            "/api/toolkits/athena/upstream",
+            post(athena_toolkit_api::athena_upstream_handler),
+        )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))
         .route(
