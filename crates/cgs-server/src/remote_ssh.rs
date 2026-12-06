@@ -3512,7 +3512,11 @@ fn large_proxy_body_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
     if matches!(
         path,
-        "/api/export/fits-2d" | "/api/export/paper-package" | "/api/ifu/load" | "/api/upload"
+        "/api/export/fits-2d"
+            | "/api/export/paper-package"
+            | "/api/ifu/load"
+            | "/api/upload"
+            | "/api/movie/frame"
     ) || path.starts_with("/api/import/")
         || (path.starts_with("/api/upstream-") && path.contains("/upload-"))
     {
@@ -3524,7 +3528,7 @@ pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
 
 /// Returns `true` when an `/api/*` request should be forwarded through the active remote SSH
 /// tunnel. Control-plane, local workstation telemetry/filesystem, external-internet archive
-/// proxies, and non-API routes always stay on the local server.
+/// proxies, local movie assembly, and non-API routes always stay on the local server.
 pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     if !path.starts_with("/api/") {
         return false;
@@ -3568,6 +3572,7 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
         "/api/vo/",
         "/api/ai/",
         "/api/terminal/",
+        "/api/movie/",
     ];
     !LOCAL_ONLY_PREFIXES.iter().any(|p| path.starts_with(p))
 }
@@ -4922,6 +4927,10 @@ Host raven
             "/api/ai/tasks",
             "/api/terminal/status",
             "/api/terminal/exec",
+            "/api/movie/frame",
+            "/api/movie/finish",
+            "/api/movie/mp4",
+            "/api/movie/job",
             // Path-traversal / non-canonical bypass attempts must never proxy
             "/api/x/../remote/status",
             "/api/x/../ai/proxy",
@@ -5734,6 +5743,10 @@ Host raven
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/export/paper-package"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/movie/frame"),
             MAX_PROXY_BODY_BYTES
         );
         assert_eq!(

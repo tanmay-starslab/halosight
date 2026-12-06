@@ -367,17 +367,29 @@ export function createStudioHostBridge(opts = {}) {
         throw new Error("Frame size must be within 3840x2160");
       }
       const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
-      const blob = await new Promise((resolve, reject) => {
-        out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
-      });
-      postToParent({
-        type: "cgs:movie-frame-result",
-        requestId,
-        png: await blob.arrayBuffer(),
-        width: w,
-        height: h,
-        dropped,
-      });
+      let buf;
+      try {
+        const blob = await new Promise((resolve, reject) => {
+          out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+        });
+        buf = await blob.arrayBuffer();
+      } finally {
+        if (out && out !== viewer?.canvas) {
+          out.width = 0;
+          out.height = 0;
+        }
+      }
+      postToParent(
+        {
+          type: "cgs:movie-frame-result",
+          requestId,
+          png: buf,
+          width: w,
+          height: h,
+          dropped,
+        },
+        [buf],
+      );
     } catch (err) {
       postToParent({
         type: "cgs:movie-frame-result",

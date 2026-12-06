@@ -3106,7 +3106,7 @@ async fn reject_unmatched_api_ws_fallback_middleware(
     next.run(req).await
 }
 
-/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades).
+/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades and long movie encode/download routes).
 async fn request_timeout_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -3116,14 +3116,17 @@ async fn request_timeout_middleware(
     let Some(timeout) = state.http_request_timeout else {
         return next.run(req).await;
     };
+    let path = req.uri().path();
     let is_ws = req
         .headers()
         .get(axum::http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || path_matches_segment(req.uri().path(), "/ws")
-        || req.uri().path() == "/api/terminal/pty";
-    if is_ws {
+        || path_matches_segment(path, "/ws")
+        || path == "/api/terminal/pty";
+    // Movie encode runs up to FFMPEG_TIMEOUT (1800s) and multi-GB 4K MP4 downloads stream via ReaderStream.
+    let is_movie_long_op = path == "/api/movie/finish" || path == "/api/movie/mp4";
+    if is_ws || is_movie_long_op {
         return next.run(req).await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {
