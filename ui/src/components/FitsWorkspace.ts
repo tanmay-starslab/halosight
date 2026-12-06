@@ -1701,6 +1701,17 @@ export class FitsWorkspace {
     }
   }
 
+  loadDs9RegionsText(text: string, label: string): boolean {
+    if (this.destroyed) return false;
+    const imported = this.inspector.importDs9Text(text, { notify: false });
+    if (!imported) {
+      this.opts.onNotify?.('No valid DS9 regions found', label);
+      return false;
+    }
+    this.opts.onNotify?.('Imported DS9 Regions', label);
+    return true;
+  }
+
   async loadDs9RegionsFile(file: File): Promise<boolean> {
     if (this.destroyed) return false;
     const loadGen = (this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1);
@@ -1712,13 +1723,7 @@ export class FitsWorkspace {
       }
       const text = await file.text();
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
-      const imported = this.inspector.importDs9Text(text, { notify: false });
-      if (!imported) {
-        this.opts.onNotify?.('No valid DS9 regions found', file.name);
-        return false;
-      }
-      this.opts.onNotify?.('Imported DS9 Regions', file.name);
-      return true;
+      return this.loadDs9RegionsText(text, file.name);
     } catch (err) {
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
       const msg = err instanceof Error ? err.message : String(err);

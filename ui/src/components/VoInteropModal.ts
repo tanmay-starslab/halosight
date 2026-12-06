@@ -1068,6 +1068,7 @@ export class VoInteropModal {
     const dropzone = this.el.querySelector<HTMLElement>('[data-session-dropzone]')!;
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.add('dragover');
     });
     dropzone.addEventListener('dragleave', () => {
@@ -1075,6 +1076,7 @@ export class VoInteropModal {
     });
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.remove('dragover');
       const f = e.dataTransfer?.files?.[0];
       if (f) void this.restoreFromFile(f);
