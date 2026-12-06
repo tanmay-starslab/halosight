@@ -481,6 +481,9 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     s2_ratio = _safe_float(params.get("s2_6731_6716"), 0.85)
     n2_ratio = _safe_float(params.get("ratio_n2_5755_6584"), 0.015)
     o2_ratio = _safe_float(params.get("ratio_o2_3729_3726"), 1.0)
+    ar4_ratio = _safe_float(
+        params.get("ratio_ar4_4711_4740", params.get("ar4_4711_4740")), 1.15
+    )
     temp_diag_id = str(params.get("primary_temp_diag") or "oiii4363_5007")
     dens_diag_id = str(params.get("primary_density_diag") or "sii6716_6731")
     source = "parameters"
@@ -496,6 +499,9 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             c_s2_inv = _find_col(cols, ["s2_6716_6731", "sii_6716_6731"])
             c_n2 = _find_col(cols, ["n2_5755_6584", "nii_5755_6584", "ratio_n2_5755_6584"])
             c_o2 = _find_col(cols, ["o2_3729_3726", "oii_3729_3726", "ratio_o2_3729_3726"])
+            c_o2_inv = _find_col(cols, ["o2_3726_3729", "oii_3726_3729"])
+            c_ar4 = _find_col(cols, ["ar4_4711_4740", "ariv_4711_4740", "ratio_ar4_4711_4740"])
+            c_ar4_inv = _find_col(cols, ["ar4_4740_4711", "ariv_4740_4711"])
             if c_o3:
                 o3_ratio = max(1e-5, _safe_float(rows[0].get(c_o3), o3_ratio))
             if c_s2:
@@ -506,12 +512,38 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             if c_n2:
                 n2_ratio = max(1e-5, _safe_float(rows[0].get(c_n2), n2_ratio))
             if c_o2:
-                o2_ratio = max(0.2, _safe_float(rows[0].get(c_o2), o2_ratio))
+                o2_ratio = max(0.1, _safe_float(rows[0].get(c_o2), o2_ratio))
+            elif c_o2_inv:
+                inv_o2 = max(0.1, _safe_float(rows[0].get(c_o2_inv), 1.0))
+                o2_ratio = 1.0 / inv_o2
+            if c_ar4:
+                ar4_ratio = max(0.05, _safe_float(rows[0].get(c_ar4), ar4_ratio))
+            elif c_ar4_inv:
+                inv_ar4 = max(0.05, _safe_float(rows[0].get(c_ar4_inv), 1.0 / max(ar4_ratio, 0.05)))
+                ar4_ratio = 1.0 / inv_ar4
 
-    t_diag_name = "[NII] 5755/6584" if temp_diag_id == "nii5755_6584" else "[OIII] 4363/5007"
-    t_val = n2_ratio if temp_diag_id == "nii5755_6584" else o3_ratio
-    d_diag_name = "[OII] 3729/3726" if dens_diag_id == "oii3729_3726" else "[SII] 6731/6716"
-    d_val = o2_ratio if dens_diag_id == "oii3729_3726" else s2_ratio
+    if temp_diag_id == "nii5755_6584":
+        t_diag_name = "[NII] 5755/6584"
+        t_val = max(1e-5, n2_ratio)
+        t_in_key = "n2_5755_6584_in"
+    else:
+        t_diag_name = "[OIII] 4363/5007"
+        t_val = max(1e-5, o3_ratio)
+        t_in_key = "o3_4363_5007_in"
+
+    # PyNeb's canonical density keys in pn.diags_dict are 6731/6716, 3726/3729, and 4740/4711.
+    if dens_diag_id == "oii3729_3726":
+        d_diag_name = "[OII] 3726/3729"
+        d_val = 1.0 / max(o2_ratio, 1e-6)
+        d_in_key = "o2_3726_3729_in"
+    elif dens_diag_id == "ariv4711_4740":
+        d_diag_name = "[ArIV] 4740/4711"
+        d_val = 1.0 / max(ar4_ratio, 1e-6)
+        d_in_key = "ar4_4740_4711_in"
+    else:
+        d_diag_name = "[SII] 6731/6716"
+        d_val = max(1e-6, s2_ratio)
+        d_in_key = "s2_6731_6716_in"
 
     diags = pn.Diagnostics()
     tem, den = diags.getCrossTemDen(t_diag_name, d_diag_name, t_val, d_val)
@@ -525,14 +557,16 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     em_6716 = float(s2.getEmissivity(tem=tem_f, den=den_f, wave=6716))
     em_6731 = float(s2.getEmissivity(tem=tem_f, den=den_f, wave=6731))
 
-    return {
+    result: dict[str, Any] = {
         "engine": "pyneb",
         "input_source": source,
         "uploaded_rows": uploaded_rows,
         "temp_diagnostic": t_diag_name,
         "dens_diagnostic": d_diag_name,
-        "o3_4363_5007_in": round(o3_ratio, 6),
-        "s2_6731_6716_in": round(s2_ratio, 6),
+        "temp_ratio_in": round(t_val, 6),
+        "dens_ratio_in": round(d_val, 6),
+        t_in_key: round(t_val, 6),
+        d_in_key: round(d_val, 6),
         "te_k": round(tem_f, 2),
         "ne_cm3": round(den_f, 3),
         "emissivity_oiii_5007": em_5007,
@@ -540,6 +574,19 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         "emissivity_sii_6716": em_6716,
         "emissivity_sii_6731": em_6731,
     }
+    if temp_diag_id == "nii5755_6584":
+        n2 = pn.Atom("N", 2)
+        result["emissivity_nii_5755"] = float(n2.getEmissivity(tem=tem_f, den=den_f, wave=5755))
+        result["emissivity_nii_6584"] = float(n2.getEmissivity(tem=tem_f, den=den_f, wave=6584))
+    if dens_diag_id == "oii3729_3726":
+        o2 = pn.Atom("O", 2)
+        result["emissivity_oii_3726"] = float(o2.getEmissivity(tem=tem_f, den=den_f, wave=3726))
+        result["emissivity_oii_3729"] = float(o2.getEmissivity(tem=tem_f, den=den_f, wave=3729))
+    elif dens_diag_id == "ariv4711_4740":
+        ar4 = pn.Atom("Ar", 4)
+        result["emissivity_ariv_4711"] = float(ar4.getEmissivity(tem=tem_f, den=den_f, wave=4711))
+        result["emissivity_ariv_4740"] = float(ar4.getEmissivity(tem=tem_f, den=den_f, wave=4740))
+    return result
 
 
 _LINETOOLS_WAVE_COLS = [
