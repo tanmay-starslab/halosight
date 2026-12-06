@@ -21,18 +21,19 @@ Stage: ui-builder
 
 # ---------------------------------------------------------------------------
 Bootstrap: docker
-From: rust:1-bookworm
+From: rust:1.100.1-bookworm
 Stage: rust-builder
 
 %files
     Cargo.toml /build/Cargo.toml
+    Cargo.lock /build/Cargo.lock
     .cargo /build/.cargo
     crates /build/crates
     scripts/cgs_backends_probe.py /build/scripts/cgs_backends_probe.py
 
 %post
     cd /build
-    cargo build --release --bin cgs-server --bin cgs
+    cargo build --locked --release --bin cgs-server --bin cgs
 
 # ---------------------------------------------------------------------------
 Bootstrap: docker
@@ -65,7 +66,8 @@ Stage: final
       CGS_BIND                Full bind address (used only when neither --bind nor --port is given)
       CGS_SNAPSHOT            Optional preset or snapshot path
       CGS_CACHE_DIR           Writable cache directory
-      CGS_AUTH_TOKEN          Bearer token; generated and printed when binding off loopback without one
+      CGS_AUTH_TOKEN          Bearer token; generated and written to a 0600 URL file when binding off loopback without one
+      CGS_URL_FILE            Optional 0600 file path for the off-loopback access URL (with token)
       RUST_LOG                Tracing filter (default: info)
 
 %files from ui-builder
@@ -90,7 +92,7 @@ Stage: final
         && rm -rf /var/lib/apt/lists/*
     # scipy gives the exact stellar 16-NN smoothing lengths; yt opens RAMSES, Enzo, Athena++ and other non-HDF5 formats.
     python3 -m venv /opt/halosight/venv
-    /opt/halosight/venv/bin/pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"
+    /opt/halosight/venv/bin/pip install --no-cache-dir numpy==2.4.6 h5py==3.16.0 scipy==1.17.1 yt==4.4.4
     # Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
     /opt/halosight/scripts/fetch_uv.sh --install /usr/local/bin
     chmod 755 /usr/local/bin/cgs-server /usr/local/bin/cgs
@@ -172,19 +174,35 @@ EOF
     case "$BIND_PORT" in
         ''|*[!0-9]*) echo "Error: port must be a number from 1 to 65535 (got '${BIND_PORT}')" >&2; exit 2 ;;
     esac
-    if [ "${#BIND_PORT}" -gt 5 ] || [ "$BIND_PORT" -lt 1 ] || [ "$BIND_PORT" -gt 65535 ]; then
+    if [ "$BIND_PORT" = "0" ] && [ -n "${CGS_PORT_FILE:-}" ]; then
+        :
+    elif [ "${#BIND_PORT}" -gt 5 ] || [ "$BIND_PORT" -lt 1 ] || [ "$BIND_PORT" -gt 65535 ]; then
         echo "Error: port must be a number from 1 to 65535 (got '${BIND_PORT}')" >&2
         exit 2
     fi
     CGS_BIND="${BIND_HOST}:${BIND_PORT}"
 
     # Off loopback, other users on the node can reach the server, so it needs a bearer token.
+    # Write the tokenized URL to a 0600 file instead of stdout/stderr so Slurm logs stay clean.
     case "$BIND_HOST" in
         127.*|localhost|\[::1\]) ;;
         *)
             if [ -z "${CGS_AUTH_TOKEN:-}" ]; then
                 CGS_AUTH_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
-                echo "HaloSight listens on ${CGS_BIND}; open http://127.0.0.1:${BIND_PORT}/?token=${CGS_AUTH_TOKEN} through your tunnel" >&2
+                URL_FILE="${CGS_URL_FILE:-}"
+                if [ -z "$URL_FILE" ]; then
+                    if [ -n "${HOME:-}" ] && (umask 077 && mkdir -p "${HOME}/.halosight" 2>/dev/null) && [ -w "${HOME}/.halosight" ]; then
+                        URL_FILE="${HOME}/.halosight/session-${SLURM_JOB_ID:-$$}.url"
+                    else
+                        (umask 077 && mkdir -p "$CACHE_DIR")
+                        URL_FILE="${CACHE_DIR}/session-${SLURM_JOB_ID:-$$}.url"
+                    fi
+                else
+                    (umask 077 && mkdir -p "$(dirname "$URL_FILE")")
+                fi
+                (umask 077 && printf 'http://127.0.0.1:%s/?token=%s\n' "$BIND_PORT" "$CGS_AUTH_TOKEN" > "$URL_FILE")
+                chmod 600 "$URL_FILE"
+                echo "HaloSight listens on ${CGS_BIND}; access URL (mode 0600) written to ${URL_FILE}" >&2
             fi
             export CGS_AUTH_TOKEN
             ;;

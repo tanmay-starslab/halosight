@@ -26,8 +26,9 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: 1.100.1
           components: clippy
 
       - name: Cache Cargo registry & build artifacts
@@ -44,12 +45,12 @@ jobs:
         run: python -m pip install numpy h5py scipy
 
       - name: Run cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run cargo test
         env:
           CGS_REQUIRE_H5: "1"
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   build-flag-parity:
     name: Build-Flag Output Parity
@@ -59,7 +60,9 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
@@ -70,12 +73,12 @@ jobs:
         env:
           RUSTFLAGS: "-C target-cpu=x86-64"
           CGS_PARITY_OUT: ${{ runner.temp }}/parity-x86-64.json
-        run: cargo test --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
+        run: cargo test --locked --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
 
       - name: Compare with the x86-64-v2 build
         env:
           CGS_PARITY_EXPECT: ${{ runner.temp }}/parity-x86-64.json
-        run: cargo test --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
+        run: cargo test --locked --release -p cgs-core --test build_flag_parity -- --ignored --nocapture
 
   python:
     name: Python Bridge & Client Tests
@@ -178,8 +181,9 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: 1.100.1
           components: clippy
 
       - name: Install Linux Tauri dependencies
@@ -200,7 +204,7 @@ jobs:
           test -f ui/dist/index.html || printf '<!doctype html><html><body></body></html>\n' > ui/dist/index.html
 
       - name: Run cargo clippy on src-tauri
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run cargo test on src-tauri
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml

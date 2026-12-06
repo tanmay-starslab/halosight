@@ -110,6 +110,7 @@ TAURI_ARGS=(build --bundles dmg --config '{"build":{"beforeBuildCommand":null}}'
 if [[ -n "${TARGET_TRIPLE}" ]]; then
   TAURI_ARGS+=(--target "${TARGET_TRIPLE}")
 fi
+TAURI_ARGS+=(-- --locked)
 
 # Distributed DMGs keep each target's default CPU: a set RUSTFLAGS (even empty) overrides the
 # x86-64-v2 default in .cargo/config.toml, which would drop pre-Nehalem Intel Macs.
