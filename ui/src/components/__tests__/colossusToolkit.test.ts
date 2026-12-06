@@ -120,4 +120,20 @@ describe('ColossusToolkitModal helpers and registration invariants', () => {
     assert.ok(deck.includes('R=R200m'));
     assert.ok(!deck.includes('R_sp, M_sp, _'));
   });
+
+  it('supports user CSV/FITS/JSON upload, honest provenance with 1-click install, and script/JSON/CSV export', () => {
+    const modalSrc = src('components/ColossusToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /\/api\/toolkits\/colossus\/upstream/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+  });
 });

@@ -15,7 +15,8 @@ use crate::ionization::{
 };
 use crate::kinematics::wilson_ci68;
 use crate::raycast::{
-    absorption_path_length_dx, advance_redshift_proper, RayCellSample, SpatialIndex,
+    absorption_path_length_dx, advance_redshift_proper, verified_periodic_box, RayCellSample,
+    SpatialIndex,
 };
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
@@ -28,7 +29,7 @@ const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
 const GOLDEN_ANGLE_DEG: f64 = 137.507_764_050_037_85;
 const MIN_LOG_N_FLOOR_CM2: f64 = 1.0e6;
 
-pub const MIN_SURVEY_RAYS: usize = 8;
+pub const MIN_SURVEY_RAYS: usize = 1;
 pub const MAX_SURVEY_RAYS: usize = 256;
 pub const DEFAULT_SURVEY_RAYS: usize = 48;
 pub const DEFAULT_SURVEY_SEED: u64 = 2026_0427;
@@ -93,6 +94,13 @@ pub struct SurveyRayEntry {
     /// Part of the sightline inside the loaded data region [kpc]; only this path is integrated.
     #[serde(default)]
     pub covered_path_kpc: f64,
+    /// True when the sightline intersected the loaded gas domain (`covered_path_kpc > 0`).
+    #[serde(default)]
+    pub has_gas_coverage: bool,
+    /// Ion names whose integrated column was at or below the floor (`10^6 cm^-2`) or had no gas
+    /// coverage, so `log_n[ion]` represents a censored upper limit rather than a detected column.
+    #[serde(default)]
+    pub censored_ions: Vec<String>,
 }
 
 /// Complete result of a parallel stratified sightline survey.
@@ -207,9 +215,17 @@ fn symmetric_eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     (evals, evecs)
 }
 
+#[inline]
+fn periodic_delta(d: f64, l_box: f64) -> f64 {
+    (d + 0.5 * l_box).rem_euclid(l_box) - 0.5 * l_box
+}
+
 /// Resolve the true halo center, radial extent, and orthonormal disk frame `(xhat, yhat, lhat)`
 /// in the snapshot's actual `(x_kpc, y_kpc, z_kpc)` coordinate space.
-fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[f64; 3]; 3]) {
+fn resolve_center_extent_and_frame(
+    snapshot: &GasSnapshot,
+    periodic_box: Option<([f64; 3], f64)>,
+) -> ([f64; 3], f64, [[f64; 3]; 3]) {
     if snapshot.is_empty() {
         return (
             [0.0, 0.0, 0.0],
@@ -221,13 +237,21 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
     let n = snapshot.len();
     let stride = (n / 65_536).max(1);
     let center = snapshot.effective_center_kpc();
+    let l_periodic = periodic_box.map(|(_, l)| l);
+    let delta = |coord: f64, c: f64| -> f64 {
+        let d = coord - c;
+        match l_periodic {
+            Some(l) if l > 0.0 => periodic_delta(d, l),
+            _ => d,
+        }
+    };
 
     let mut r_max = 0.0_f64;
     let mut i = 0;
     while i < n {
-        let dx = snapshot.x_kpc[i] as f64 - center[0];
-        let dy = snapshot.y_kpc[i] as f64 - center[1];
-        let dz = snapshot.z_kpc[i] as f64 - center[2];
+        let dx = delta(snapshot.x_kpc[i] as f64, center[0]);
+        let dy = delta(snapshot.y_kpc[i] as f64, center[1]);
+        let dz = delta(snapshot.z_kpc[i] as f64, center[2]);
         let r2 = dx * dx + dy * dy + dz * dz;
         if r2.is_finite() && r2 > r_max {
             r_max = r2;
@@ -252,9 +276,9 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
 
     i = 0;
     while i < n {
-        let dx = snapshot.x_kpc[i] as f64 - center[0];
-        let dy = snapshot.y_kpc[i] as f64 - center[1];
-        let dz = snapshot.z_kpc[i] as f64 - center[2];
+        let dx = delta(snapshot.x_kpc[i] as f64, center[0]);
+        let dy = delta(snapshot.y_kpc[i] as f64, center[1]);
+        let dz = delta(snapshot.z_kpc[i] as f64, center[2]);
         let r2 = dx * dx + dy * dy + dz * dz;
         if r2.is_finite() && r2 <= r_inner2 {
             let m = (snapshot.mass_msun[i] as f64).max(1.0e-6);
@@ -406,6 +430,10 @@ pub struct SurveyRayAbsorbers {
     pub peak_temp_k: f64,
     pub num_cells: usize,
     pub covered_path_kpc: f64,
+    #[serde(default)]
+    pub has_gas_coverage: bool,
+    #[serde(default)]
+    pub censored_ions: Vec<String>,
     pub absorbers: Vec<Absorber>,
 }
 
@@ -795,6 +823,24 @@ pub fn compute_cddf(
     bins
 }
 
+/// Escape a string field per RFC 4180 and neutralize leading spreadsheet formula triggers.
+fn escape_csv_field(raw: &str) -> String {
+    let needs_formula_guard = raw
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+    let guarded: std::borrow::Cow<'_, str> = if needs_formula_guard {
+        std::borrow::Cow::Owned(format!("'{raw}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    if guarded.contains([',', '"', '\n', '\r']) || needs_formula_guard {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded.into_owned()
+    }
+}
+
 /// Format all per-ion CDDF tables from a survey result as RFC-4180 CSV.
 pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary]) -> String {
     let total_rows: usize = ion_summaries.iter().map(|s| s.cddf.len()).sum();
@@ -803,11 +849,12 @@ pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary]) -> String {
         "ion,log10_n_mid,delta_log10_n,count,delta_n_cm2,delta_x,f_nx,f_nx_lo,f_nx_hi,log10_f_nx,err_lo,err_hi,is_upper_limit\n",
     );
     for s in ion_summaries {
+        let ion_csv = escape_csv_field(&s.ion);
         for b in &s.cddf {
             let _ = write!(
                 out,
                 "{},{:.4},{:.4},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},",
-                s.ion,
+                ion_csv,
                 b.log10_n_mid,
                 b.delta_log10_n,
                 b.count,
@@ -973,10 +1020,10 @@ pub fn format_absorber_catalog_csv(catalog: &[AbsorberCatalogRow]) -> String {
         let _ = writeln!(
             out,
             "{},{:.4},{:.4},{},{:.4},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{},{:.4},{:.4}",
-            row.ray_id,
+            escape_csv_field(&row.ray_id),
             row.b_kpc,
             row.azimuth_deg,
-            row.ion,
+            escape_csv_field(&row.ion),
             row.log10_n_cm2,
             row.v_los_kms,
             row.sigma_v_kms,
@@ -1025,12 +1072,19 @@ struct SurveyPlan {
     b_min_kpc: f64,
     b_max_kpc: f64,
     length_kpc: f64,
+    periodic_box: Option<([f64; 3], f64)>,
     ray_plans: Vec<RayPlan>,
 }
 
-fn plan_survey_rays(snapshot: &GasSnapshot, cfg: &SurveyConfig, min_rays: usize) -> SurveyPlan {
+fn plan_survey_rays(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    cfg: &SurveyConfig,
+    min_rays: usize,
+) -> SurveyPlan {
     let n_rays = cfg.n_rays.clamp(min_rays, MAX_SURVEY_RAYS);
-    let (center_kpc, r_extent, disk_frame) = resolve_center_extent_and_frame(snapshot);
+    let periodic_box = verified_periodic_box(snapshot, index);
+    let (center_kpc, r_extent, disk_frame) = resolve_center_extent_and_frame(snapshot, periodic_box);
     let [xhat, yhat, lhat] = disk_frame;
 
     let r_scale = if snapshot.meta.rvir_kpc.is_finite() && snapshot.meta.rvir_kpc > 0.0 {
@@ -1041,13 +1095,15 @@ fn plan_survey_rays(snapshot: &GasSnapshot, cfg: &SurveyConfig, min_rays: usize)
         r_extent.max(10.0)
     };
 
+    let explicit_b_min = (cfg.b_min_kpc.is_finite() && cfg.b_min_kpc > 0.0).then_some(cfg.b_min_kpc);
     let b_max_kpc = if cfg.b_max_kpc.is_finite() && cfg.b_max_kpc > 0.0 {
         cfg.b_max_kpc
     } else {
-        (0.90 * r_scale).max(2.0)
+        let auto_b_max = (0.90 * r_scale).max(2.0);
+        explicit_b_min.map_or(auto_b_max, |lo| auto_b_max.max(lo))
     };
-    let b_min_kpc = if cfg.b_min_kpc.is_finite() && cfg.b_min_kpc > 0.0 {
-        cfg.b_min_kpc.min(b_max_kpc * 0.95)
+    let b_min_kpc = if let Some(lo) = explicit_b_min {
+        lo.min(b_max_kpc)
     } else {
         (0.05 * b_max_kpc).max(1.0).min(b_max_kpc * 0.25)
     };
@@ -1059,33 +1115,45 @@ fn plan_survey_rays(snapshot: &GasSnapshot, cfg: &SurveyConfig, min_rays: usize)
             b_min_kpc,
             b_max_kpc,
             length_kpc: 0.0,
+            periodic_box,
             ray_plans: Vec::new(),
         };
     }
 
     // Span the full halo depth along the edge-on line of sight `yhat` without wasting steps
-    // far outside the loaded cell extent.
+    // far outside the loaded cell extent. For verified periodic boxes, cap at one box length
+    // (`half_len <= 0.5 * L_box`) so sightlines wrap seamlessly without double-counting the halo.
     let box_half = if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
         0.5 * snapshot.meta.box_size_kpc
     } else {
         r_extent
     };
-    let half_len_kpc = box_half
+    let mut half_len_kpc = box_half
         .max(1.15 * r_scale)
         .max(1.25 * b_max_kpc)
         .min((r_extent * 1.15).max(1.25 * b_max_kpc));
+    if let Some((_, l_box)) = periodic_box {
+        half_len_kpc = half_len_kpc.min(0.5 * l_box);
+    }
     let length_kpc = 2.0 * half_len_kpc;
 
-    // Pre-generate deterministic stratified impact parameters & golden-angle azimuths
+    // Pre-generate deterministic area-uniform (dP ∝ 2π b db) stratified impact parameters
+    // & golden-angle azimuths so global f_cov, CDDF, and medians are geometrically unbiased.
     let mut rng = SplitMix64::new(cfg.seed ^ 0x5A41_5256_4559_0001);
     let az_offset = rng.next_f64() * 360.0;
     let mut ray_plans: Vec<RayPlan> = Vec::with_capacity(n_rays);
-    let b_span = (b_max_kpc - b_min_kpc).max(0.0);
+    let b_min2 = b_min_kpc * b_min_kpc;
+    let b_max2 = b_max_kpc * b_max_kpc;
+    let b2_span = (b_max2 - b_min2).max(0.0);
 
     for i in 0..n_rays {
         let jitter_r = (rng.next_f64() - 0.5) * 0.6;
         let u_b = ((i as f64) + 0.5 + jitter_r) / (n_rays as f64);
-        let b_kpc = b_min_kpc + u_b.clamp(0.0, 1.0) * b_span;
+        let b_kpc = if b_max_kpc <= b_min_kpc {
+            b_min_kpc
+        } else {
+            (b_min2 + u_b.clamp(0.0, 1.0) * b2_span).sqrt()
+        };
         let az_deg = (az_offset + (i as f64) * GOLDEN_ANGLE_DEG).rem_euclid(360.0);
         let az_rad = az_deg.to_radians();
         let (sa, ca) = az_rad.sin_cos();
@@ -1120,6 +1188,7 @@ fn plan_survey_rays(snapshot: &GasSnapshot, cfg: &SurveyConfig, min_rays: usize)
         b_min_kpc,
         b_max_kpc,
         length_kpc,
+        periodic_box,
         ray_plans,
     }
 }
@@ -1130,19 +1199,25 @@ fn format_ray_id(idx: usize, b_kpc: f64, az_deg: f64) -> String {
     format!("local_b{b_tag:03}_a{az_tag:03}_r{:03}", idx + 1)
 }
 
-fn build_log_n_map(col_cm2: &[f64; NUM_IONS]) -> BTreeMap<String, f64> {
+fn build_log_n_map(
+    col_cm2: &[f64; NUM_IONS],
+    has_gas_coverage: bool,
+) -> (BTreeMap<String, f64>, Vec<String>) {
     let mut log_n = BTreeMap::new();
+    let mut censored_ions = Vec::new();
+    let floor_log_n = MIN_LOG_N_FLOOR_CM2.log10();
     for &ion in &ALL_IONS {
         let spec = ion.spec();
         let val = col_cm2[ion.index()];
-        let log_val = if val.is_finite() && val > MIN_LOG_N_FLOOR_CM2 {
+        let log_val = if has_gas_coverage && val.is_finite() && val > MIN_LOG_N_FLOOR_CM2 {
             val.log10()
         } else {
-            MIN_LOG_N_FLOOR_CM2.log10()
+            censored_ions.push(spec.name.to_string());
+            floor_log_n
         };
         log_n.insert(spec.name.to_string(), log_val);
     }
-    log_n
+    (log_n, censored_ions)
 }
 
 /// Cast a deterministic, stratified quasi-random sightline survey across any loaded
@@ -1154,7 +1229,7 @@ pub fn cast_sightline_survey(
     cfg: &SurveyConfig,
 ) -> SurveyResult {
     let t0 = Instant::now();
-    let plan = plan_survey_rays(snapshot, cfg, MIN_SURVEY_RAYS);
+    let plan = plan_survey_rays(snapshot, index, cfg, MIN_SURVEY_RAYS);
 
     if snapshot.is_empty() {
         return SurveyResult {
@@ -1176,6 +1251,7 @@ pub fn cast_sightline_survey(
     let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
+    let periodic_box = plan.periodic_box;
 
     // Parallelize across sightlines via Rayon with zero nested thread contention
     let entries: Vec<SurveyRayEntry> = plan
@@ -1189,7 +1265,13 @@ pub fn cast_sightline_survey(
                 p0_kpc,
                 p1_kpc,
             } = rp;
-            let segments = index.trace_voronoi_bisector(snapshot, p0_kpc, dir, length_kpc);
+            let segments = index.trace_voronoi_bisector_periodic(
+                snapshot,
+                p0_kpc,
+                dir,
+                length_kpc,
+                periodic_box,
+            );
             let mut col_cm2 = [0.0_f64; NUM_IONS];
             let mut total_nh_cm2 = 0.0_f64;
             let mut peak_nh_cm3 = 0.0_f64;
@@ -1214,7 +1296,8 @@ pub fn cast_sightline_survey(
                 }
             }
 
-            let log_n = build_log_n_map(&col_cm2);
+            let has_gas_coverage = covered_path_kpc > 0.0;
+            let (log_n, censored_ions) = build_log_n_map(&col_cm2, has_gas_coverage);
             let id = format_ray_id(idx, b_kpc, az_deg);
 
             SurveyRayEntry {
@@ -1231,6 +1314,8 @@ pub fn cast_sightline_survey(
                 peak_temp_k,
                 num_cells: segments.len(),
                 covered_path_kpc,
+                has_gas_coverage,
+                censored_ions,
             }
         })
         .collect();
@@ -1275,7 +1360,7 @@ pub fn cast_survey_absorber_catalog(
         .map(|ion| ion.spec().name.to_string())
         .collect();
     let n_radial_bins = cfg.radial_bins.clamp(1, MAX_ABSORBER_RADIAL_BINS);
-    let plan = plan_survey_rays(snapshot, &cfg.survey, 1);
+    let plan = plan_survey_rays(snapshot, index, &cfg.survey, 1);
     let model = cfg.survey.ionization_model;
     let spice = cfg.spice.clone();
 
@@ -1326,6 +1411,7 @@ pub fn cast_survey_absorber_catalog(
     let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
+    let periodic_box = plan.periodic_box;
 
     // Parallelize across sightlines via Rayon; extract SPICE absorbers per ion inside each ray
     // to preserve deterministic ordering with zero nested thread contention.
@@ -1340,7 +1426,13 @@ pub fn cast_survey_absorber_catalog(
                 p0_kpc,
                 p1_kpc,
             } = rp;
-            let segments = index.trace_voronoi_bisector(snapshot, p0_kpc, dir, length_kpc);
+            let segments = index.trace_voronoi_bisector_periodic(
+                snapshot,
+                p0_kpc,
+                dir,
+                length_kpc,
+                periodic_box,
+            );
             let mut samples = Vec::with_capacity(segments.len());
             let mut col_cm2 = [0.0_f64; NUM_IONS];
             let mut total_nh_cm2 = 0.0_f64;
@@ -1386,7 +1478,8 @@ pub fn cast_survey_absorber_catalog(
                 absorbers.extend(spice_extract(&samples, ion, &spice));
             }
 
-            let log_n = build_log_n_map(&col_cm2);
+            let has_gas_coverage = covered_path_kpc > 0.0;
+            let (log_n, censored_ions) = build_log_n_map(&col_cm2, has_gas_coverage);
             let ray_id = format_ray_id(idx, b_kpc, az_deg);
 
             SurveyRayAbsorbers {
@@ -1403,6 +1496,8 @@ pub fn cast_survey_absorber_catalog(
                 peak_temp_k,
                 num_cells: samples.len(),
                 covered_path_kpc,
+                has_gas_coverage,
+                censored_ions,
                 absorbers,
             }
         })
@@ -1662,16 +1757,25 @@ mod tests {
             }
         }
 
-        // Clamping lower bound (below MIN_SURVEY_RAYS -> 8)
+        // Small n_rays is preserved without silent upsizing to 8; 0 clamps to MIN_SURVEY_RAYS (1).
         let small = cast_sightline_survey(
             &snap,
             &index,
             &SurveyConfig {
-                n_rays: 2,
+                n_rays: 4,
                 ..cfg
             },
         );
-        assert_eq!(small.n_rays, MIN_SURVEY_RAYS);
+        assert_eq!(small.n_rays, 4);
+        let zero = cast_sightline_survey(
+            &snap,
+            &index,
+            &SurveyConfig {
+                n_rays: 0,
+                ..cfg
+            },
+        );
+        assert_eq!(zero.n_rays, MIN_SURVEY_RAYS);
     }
 
     #[test]
@@ -1701,7 +1805,8 @@ mod tests {
             .iter()
             .map(|e| e.b_kpc)
             .fold(f64::NEG_INFINITY, f64::max);
-        assert!((8.0..20.0).contains(&b_min_obs), "b_min_obs={b_min_obs}");
+        // Area-uniform sampling on [8, 195] with 64 rays places the innermost stratum around ~19-24 kpc.
+        assert!((8.0..30.0).contains(&b_min_obs), "b_min_obs={b_min_obs}");
         assert!((180.0..=195.0).contains(&b_max_obs), "b_max_obs={b_max_obs}");
 
         // Verify uniform azimuthal coverage across all 4 quadrants AND both Major (0-30) & Minor (60-90) cones
@@ -2184,6 +2289,8 @@ mod tests {
             peak_temp_k: 1e6,
             num_cells: 10,
             covered_path_kpc: 200.0,
+            has_gas_coverage: true,
+            censored_ions: Vec::new(),
             absorbers: vec![
                 // Co-spatial pair 1: s_mid = 50 vs 55 (ds = 5 <= 20), dv = +10 km/s
                 mk_abs("HI", 110.0, 45.0, 55.0),
@@ -2473,6 +2580,8 @@ mod tests {
             peak_temp_k: 0.0,
             num_cells: 0,
             covered_path_kpc: 100.0,
+            has_gas_coverage: true,
+            censored_ions: Vec::new(),
             absorbers,
         };
         let rays = vec![
@@ -2617,5 +2726,338 @@ mod tests {
             let f_err = (b.f_nx - ref_f).abs() / ref_f.abs().max(1.0);
             assert!(f_err <= 1e-12, "bin[{bi}] f_nx rel err {f_err}");
         }
+    }
+
+    fn build_step_profile_halo_snapshot(rvir_kpc: f64, r_step_kpc: f64) -> GasSnapshot {
+        // 3D lattice spanning [-rvir, +rvir]^3 with dense cool gas inside cylindrical radius r_step
+        // and ultra-diffuse hot gas outside so f_c(b) = 1 for b < r_step and 0 for b > r_step.
+        let n_axis = 21usize;
+        let n_cells = n_axis * n_axis * n_axis;
+        let step = (2.0 * rvir_kpc) / (n_axis as f64);
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut y_kpc = Vec::with_capacity(n_cells);
+        let mut z_kpc = Vec::with_capacity(n_cells);
+        let mut nh_cm3 = Vec::with_capacity(n_cells);
+        let mut temp_k = Vec::with_capacity(n_cells);
+        let mut metallicity_zsun = Vec::with_capacity(n_cells);
+        let mut neutral_fraction = Vec::with_capacity(n_cells);
+
+        for ix in 0..n_axis {
+            let x = -rvir_kpc + (ix as f64 + 0.5) * step;
+            for iy in 0..n_axis {
+                let y = -rvir_kpc + (iy as f64 + 0.5) * step;
+                for iz in 0..n_axis {
+                    let z = -rvir_kpc + (iz as f64 + 0.5) * step;
+                    x_kpc.push(x as f32);
+                    y_kpc.push(y as f32);
+                    z_kpc.push(z as f32);
+                    // Edge-on sightlines travel along yhat = [0,1,0], so impact parameter is hypot(x, z).
+                    let b = x.hypot(z);
+                    if b < r_step_kpc && y.abs() < 0.5 * rvir_kpc {
+                        nh_cm3.push(1.0e-2_f32);
+                        temp_k.push(1.0e4_f32);
+                        metallicity_zsun.push(0.5_f32);
+                        neutral_fraction.push(0.5_f32);
+                    } else {
+                        nh_cm3.push(1.0e-12_f32);
+                        temp_k.push(1.0e7_f32);
+                        metallicity_zsun.push(1.0e-4_f32);
+                        neutral_fraction.push(1.0e-8_f32);
+                    }
+                }
+            }
+        }
+
+        let mut snap = GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "step-profile-halo".to_string(),
+                format: crate::snapshot::SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 2.0 * rvir_kpc,
+                rvir_kpc,
+                center_kpc: [0.0, 0.0, 0.0],
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                periodic: false,
+                cosmology: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n_cells],
+            vy_kms: vec![0.0; n_cells],
+            vz_kms: vec![0.0; n_cells],
+            nh_cm3,
+            temp_k,
+            metallicity_zsun,
+            hsml_kpc: vec![step as f32; n_cells],
+            mass_msun: vec![1.0e5; n_cells],
+            x_hi: neutral_fraction,
+            bx_ug: vec![0.0; n_cells],
+            by_ug: vec![0.0; n_cells],
+            bz_ug: vec![0.0; n_cells],
+            ne_cm3: vec![1.0e-4; n_cells],
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+        snap.meta.num_cells = snap.len();
+        snap
+    }
+
+    #[test]
+    fn test_area_uniform_sampling_recovers_step_profile_geometric_fcov() {
+        let rvir = 100.0;
+        let snap = build_step_profile_halo_snapshot(rvir, 0.5 * rvir);
+        let index = SpatialIndex::build(&snap);
+        let cfg = SurveyAbsorberCatalogConfig {
+            survey: SurveyConfig {
+                n_rays: 256,
+                b_min_kpc: 0.01,
+                b_max_kpc: rvir,
+                seed: 2026,
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+            spice: SpiceConfig::default(),
+            ions: vec![IonId::HI],
+            radial_bins: 4,
+        };
+        let cat = cast_survey_absorber_catalog(&snap, &index, &cfg);
+        assert_eq!(cat.n_rays, 256);
+        let hi = &cat.ion_summaries[0];
+        // Geometric area fraction for b < 0.5 R_vir over [0, R_vir] is (0.5)^2 = 0.25 (NOT 0.50).
+        assert!(
+            (hi.f_cov - 0.25).abs() < 0.04,
+            "Expected area-weighted f_cov ~ 0.25, got {:.4} ({}/{})",
+            hi.f_cov,
+            hi.n_covered_rays,
+            hi.n_rays
+        );
+    }
+
+    #[test]
+    fn test_fixed_b_survey_and_small_n_rays_no_silent_clamping() {
+        let snap = build_step_profile_halo_snapshot(100.0, 50.0);
+        let index = SpatialIndex::build(&snap);
+
+        let survey_cfg = SurveyConfig {
+            n_rays: 4,
+            b_min_kpc: 25.0,
+            b_max_kpc: 25.0,
+            seed: 42,
+            ionization_model: IonizationModel::Cloudy17Fg11,
+        };
+        let res = cast_sightline_survey(&snap, &index, &survey_cfg);
+        assert_eq!(res.n_rays, 4);
+        assert_eq!(res.b_min_kpc, 25.0);
+        assert_eq!(res.b_max_kpc, 25.0);
+        for e in &res.entries {
+            assert!((e.b_kpc - 25.0).abs() < 1e-12, "b_kpc={} != 25.0", e.b_kpc);
+        }
+
+        let cat = cast_survey_absorber_catalog(
+            &snap,
+            &index,
+            &SurveyAbsorberCatalogConfig {
+                survey: survey_cfg,
+                spice: SpiceConfig::default(),
+                ions: vec![IonId::HI],
+                radial_bins: 2,
+            },
+        );
+        assert_eq!(cat.n_rays, 4);
+        assert_eq!(cat.b_min_kpc, 25.0);
+        assert_eq!(cat.b_max_kpc, 25.0);
+        for r in &cat.rays {
+            assert!((r.b_kpc - 25.0).abs() < 1e-12, "b_kpc={} != 25.0", r.b_kpc);
+        }
+    }
+
+    fn build_periodic_halo_snapshot(center: [f64; 3], l_box: f64) -> GasSnapshot {
+        // 16^3 lattice on [0, l_box)^3 passing verified_periodic_box with a spherical halo
+        // placed at `center` using minimum-image distances.
+        let n_axis = 16usize;
+        let n_cells = n_axis * n_axis * n_axis;
+        let step = l_box / (n_axis as f64);
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut y_kpc = Vec::with_capacity(n_cells);
+        let mut z_kpc = Vec::with_capacity(n_cells);
+        let mut nh_cm3 = Vec::with_capacity(n_cells);
+        let mut temp_k = Vec::with_capacity(n_cells);
+        let mut metallicity_zsun = Vec::with_capacity(n_cells);
+        let mut neutral_fraction = Vec::with_capacity(n_cells);
+
+        for ix in 0..n_axis {
+            let x = (ix as f64 + 0.5) * step;
+            for iy in 0..n_axis {
+                let y = (iy as f64 + 0.5) * step;
+                for iz in 0..n_axis {
+                    let z = (iz as f64 + 0.5) * step;
+                    // Shift grid points by (center - [50,50,50]) mod l_box so the exact same
+                    // Voronoi tessellation is sampled around both centers!
+                    let sx = (x + center[0] - 0.5 * l_box).rem_euclid(l_box);
+                    let sy = (y + center[1] - 0.5 * l_box).rem_euclid(l_box);
+                    let sz = (z + center[2] - 0.5 * l_box).rem_euclid(l_box);
+                    x_kpc.push(sx as f32);
+                    y_kpc.push(sy as f32);
+                    z_kpc.push(sz as f32);
+
+                    let dx = periodic_delta(sx - center[0], l_box);
+                    let dy = periodic_delta(sy - center[1], l_box);
+                    let dz = periodic_delta(sz - center[2], l_box);
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let nh = 1.0e-3 * (-r / 18.0).exp() + 1.0e-5;
+                    let t = 2.0e4 + 5.0e5 * (r / 40.0).min(1.0);
+                    nh_cm3.push(nh as f32);
+                    temp_k.push(t as f32);
+                    metallicity_zsun.push(0.3_f32);
+                    neutral_fraction.push(0.2_f32);
+                }
+            }
+        }
+
+        GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "periodic-halo".to_string(),
+                format: crate::snapshot::SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: l_box,
+                rvir_kpc: 40.0,
+                center_kpc: center,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                periodic: true,
+                cosmology: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n_cells],
+            vy_kms: vec![0.0; n_cells],
+            vz_kms: vec![0.0; n_cells],
+            nh_cm3,
+            temp_k,
+            metallicity_zsun,
+            hsml_kpc: vec![step as f32; n_cells],
+            mass_msun: vec![1.0e5; n_cells],
+            x_hi: neutral_fraction,
+            bx_ug: vec![0.0; n_cells],
+            by_ug: vec![0.0; n_cells],
+            bz_ug: vec![0.0; n_cells],
+            ne_cm3: vec![1.0e-4; n_cells],
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        }
+    }
+
+    #[test]
+    fn test_periodic_survey_translation_invariance() {
+        let l_box = 100.0;
+        let snap_center = build_periodic_halo_snapshot([50.0, 50.0, 50.0], l_box);
+        let snap_edge = build_periodic_halo_snapshot([5.0, 50.0, 50.0], l_box);
+        let idx_center = SpatialIndex::build(&snap_center);
+        let idx_edge = SpatialIndex::build(&snap_edge);
+        assert!(verified_periodic_box(&snap_center, &idx_center).is_some());
+        assert!(verified_periodic_box(&snap_edge, &idx_edge).is_some());
+
+        let cfg = SurveyConfig {
+            n_rays: 16,
+            b_min_kpc: 5.0,
+            b_max_kpc: 30.0,
+            seed: 777,
+            ionization_model: IonizationModel::Cloudy17Fg11,
+        };
+        let res_center = cast_sightline_survey(&snap_center, &idx_center, &cfg);
+        let res_edge = cast_sightline_survey(&snap_edge, &idx_edge, &cfg);
+
+        assert_eq!(res_center.n_rays, res_edge.n_rays);
+        for (a, b) in res_center.entries.iter().zip(res_edge.entries.iter()) {
+            assert!(
+                (a.covered_path_kpc - b.covered_path_kpc).abs() < 1e-4,
+                "covered_path mismatch: {} vs {}",
+                a.covered_path_kpc,
+                b.covered_path_kpc
+            );
+            let rel_nh = (a.total_nh_cm2 - b.total_nh_cm2).abs() / a.total_nh_cm2.max(1.0);
+            assert!(
+                rel_nh < 1e-3,
+                "total_nh_cm2 mismatch at b={:.1}: {:.4e} vs {:.4e}",
+                a.b_kpc,
+                a.total_nh_cm2,
+                b.total_nh_cm2
+            );
+            let d_hi = (a.log_n["HI"] - b.log_n["HI"]).abs();
+            assert!(
+                d_hi < 1e-2,
+                "HI logN mismatch at b={:.1}: {:.4} vs {:.4}",
+                a.b_kpc,
+                a.log_n["HI"],
+                b.log_n["HI"]
+            );
+        }
+    }
+
+    #[test]
+    fn test_survey_censoring_and_csv_escaping() {
+        let snap = build_step_profile_halo_snapshot(100.0, 50.0);
+        let index = SpatialIndex::build(&snap);
+        // Cast a ray far outside the loaded gas domain so covered_path_kpc == 0.0.
+        let missed = cast_sightline_survey(
+            &snap,
+            &index,
+            &SurveyConfig {
+                n_rays: 1,
+                b_min_kpc: 500.0,
+                b_max_kpc: 500.0,
+                seed: 1,
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+        );
+        assert_eq!(missed.entries.len(), 1);
+        assert_eq!(missed.entries[0].covered_path_kpc, 0.0);
+        assert!(!missed.entries[0].has_gas_coverage);
+        assert_eq!(missed.entries[0].censored_ions.len(), NUM_IONS);
+
+        // RFC-4180 CSV escaping + formula neutralization.
+        let rows = vec![AbsorberCatalogRow {
+            ray_id: "=cmd,\"bad,id\"".to_string(),
+            b_kpc: 12.5,
+            azimuth_deg: 45.0,
+            ion: "O, \"VI\"".to_string(),
+            log10_n_cm2: 14.2,
+            v_los_kms: 10.0,
+            sigma_v_kms: 15.0,
+            temp_k: 3.0e5,
+            nh_cm3: 1.0e-4,
+            metallicity_zsun: 0.3,
+            n_cells: 5,
+            s_start_kpc: 10.0,
+            s_end_kpc: 20.0,
+        }];
+        let csv = format_absorber_catalog_csv(&rows);
+        let data_line = csv.lines().nth(1).unwrap();
+        assert!(
+            data_line.starts_with("\"'=cmd,\"\"bad,id\"\"\","),
+            "Unexpected escaped ray_id: {data_line}"
+        );
+        assert!(
+            data_line.contains(",\"O, \"\"VI\"\"\","),
+            "Unexpected escaped ion: {data_line}"
+        );
     }
 }

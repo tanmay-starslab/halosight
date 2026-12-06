@@ -1050,15 +1050,7 @@ export class FitsWorkspace {
     const selectAxis = (nextAxis: string | undefined): void => {
       if (!nextAxis || !isMap2DAxisId(nextAxis)) return;
       uisfx.play('select');
-      const res = this.syncCtrl.setAxis(nextAxis);
-      if (res.returnedFromFits) {
-        this.loadedFits = null;
-        this.opts.onFitsChange?.(null);
-      }
-      this.syncToolbarUi();
-      if (res.shouldFetch) {
-        this.refreshFromActiveObject();
-      }
+      this.setAxis(nextAxis);
     };
 
     this.axisGroupEl.addEventListener('click', (e) => {
@@ -1230,6 +1222,20 @@ export class FitsWorkspace {
       pvReason: rules.pvSlit,
       exportReason: rules.export,
     };
+  }
+
+  setAxis(axis: Map2DAxisId | 'XY' | 'XZ' | 'YZ'): void {
+    const normalized = axis.toLowerCase();
+    if (!isMap2DAxisId(normalized)) return;
+    const res = this.syncCtrl.setAxis(normalized);
+    if (res.returnedFromFits) {
+      this.loadedFits = null;
+      this.opts.onFitsChange?.(null);
+    }
+    this.syncToolbarUi();
+    if (res.shouldFetch) {
+      this.refreshFromActiveObject();
+    }
   }
 
   togglePvSlit(): void {
