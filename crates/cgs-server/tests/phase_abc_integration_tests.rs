@@ -160,13 +160,15 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
         StatusCode::OK,
         "/api/upstream-spec/status failed: {spec}"
     );
-    assert_eq!(spec["total_packages_count"], 6);
+    assert_eq!(spec["total_packages_count"], 8);
     for pkg in [
         "trident",
         "linetools",
         "VoigtFit",
         "rbcodes",
         "pyigm",
+        "specutils",
+        "salsa",
         "astropy",
     ] {
         assert!(
@@ -220,11 +222,11 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
     // 7. Phase B5: GET /api/upstream-sed/status
     let (status, sed) = get_json(&app, "/api/upstream-sed/status").await;
     assert_eq!(status, StatusCode::OK, "/api/upstream-sed/status failed: {sed}");
-    assert_eq!(sed["total_count"], 11);
+    assert_eq!(sed["total_count"], 12);
     let sed_pkgs = sed["packages"]
         .as_array()
         .expect("expected packages array in /api/upstream-sed/status");
-    assert_eq!(sed_pkgs.len(), 11);
+    assert_eq!(sed_pkgs.len(), 12);
     for expected in [
         "msaexp",
         "grizli",
@@ -236,6 +238,7 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
         "lenstronomy",
         "emcee",
         "dynesty",
+        "nautilus",
         "astropy",
     ] {
         assert!(

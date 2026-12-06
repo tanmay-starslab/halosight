@@ -325,6 +325,11 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "minimum": 64,
                             "maximum": 1024,
                             "description": "Output square map resolution in pixels per side (64..=1024)."
+                        },
+                        "deposition": {
+                            "type": "string",
+                            "enum": ["fast", "exact_cubic", "exact_wendland"],
+                            "description": "SPH kernel deposition method ('fast' default, 'exact_cubic', or 'exact_wendland')."
                         }
                     },
                     "required": ["field"]

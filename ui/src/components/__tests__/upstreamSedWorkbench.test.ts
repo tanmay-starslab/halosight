@@ -4,10 +4,12 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
+  broadcastUpstreamSedHandOff,
   buildUpstreamSedPresetPoints,
   defaultUpstreamSedRequest,
   serializeUpstreamSedCsv,
   serializeUpstreamSedLatex,
+  serializeUpstreamSedProvenanceJson,
   UPSTREAM_SED_ENGINES,
   UPSTREAM_SED_SAMPLERS,
   type UpstreamSedRunResponse,
@@ -15,11 +17,13 @@ import {
 
 const SAMPLE_RESPONSE: UpstreamSedRunResponse = {
   engine: 'prospector',
-  engine_mode: 'builtin_preview',
+  engine_mode: 'analytical_preview',
   engine_version: null,
   sampler_used: 'builtin_affine_mcmc',
   sampler_version: null,
-  provenance_note: 'Built-in physical preview with reproducible prospector script.',
+  provenance_note: 'Analytical Preview fallback with reproducible prospector script.',
+  fallback_reason: "Upstream package 'prospector' is not installed in this Python environment.",
+  env_group: null,
   data_kind: 'photometry',
   n_points: 10,
   n_samples: 800,
@@ -87,7 +91,8 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
       'ppxf',
       'lenstronomy',
     ]);
-    assert.equal(UPSTREAM_SED_SAMPLERS.length, 4);
+    assert.equal(UPSTREAM_SED_SAMPLERS.length, 5);
+    assert.ok(UPSTREAM_SED_SAMPLERS.some((s) => s.id === 'nautilus'));
   });
 
   it('builds valid default requests and all three built-in data presets', () => {
@@ -125,12 +130,23 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
     assert.ok(src.includes('consumeEscapeEvent'), 'must wire Escape handling via consumeEscapeEvent');
   });
 
-  it('escapes LaTeX underscores, RFC-4180 quotes CSV labels, preserves file path, and guards runFit (B5-UX-01, B5-UX-02)', () => {
+  it('escapes LaTeX underscores, RFC-4180 quotes CSV labels, exports provenance JSON, and supports hand-off', () => {
     const tex = serializeUpstreamSedLatex(SAMPLE_RESPONSE);
-    assert.ok(tex.includes('builtin\\_preview'), 'must escape underscore in engine_mode');
+    assert.ok(tex.includes('analytical\\_preview'), 'must escape underscore in engine_mode');
     assert.ok(tex.includes('builtin\\_affine\\_mcmc'), 'must escape underscores in sampler_used');
-    assert.equal(tex.includes('builtin_preview'), false);
+    assert.equal(tex.includes('analytical_preview'), false);
     assert.equal(tex.includes('builtin_affine_mcmc'), false);
+
+    const provJson = JSON.parse(serializeUpstreamSedProvenanceJson(SAMPLE_RESPONSE));
+    assert.equal(provJson.schema, 'halosight.upstream_sed.provenance.v1');
+    assert.equal(provJson.engine, 'prospector');
+    assert.equal(provJson.engine_mode, 'analytical_preview');
+    assert.ok(provJson.fallback_reason);
+
+    const handoff = broadcastUpstreamSedHandOff(SAMPLE_RESPONSE, buildUpstreamSedPresetPoints('jades_z7'));
+    assert.equal(handoff.source, 'upstream_sed_workbench');
+    assert.equal(handoff.engine, 'prospector');
+    assert.equal(handoff.points.length, 10);
 
     const trickyRes: UpstreamSedRunResponse = {
       ...SAMPLE_RESPONSE,
@@ -154,5 +170,7 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
     assert.ok(src.includes("this.runningFit ? 'disabled' : ''"));
     assert.ok(src.includes('nXTicks'));
     assert.ok(src.includes('nYTicks'));
+    assert.ok(src.includes('public openWithEngine('));
+    assert.ok(src.includes('Analytical Preview Fallback'));
   });
 });
