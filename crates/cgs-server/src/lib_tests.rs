@@ -4527,6 +4527,111 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_issue_1612_procedural_provenance_on_spectrum_and_ray_cast() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-1612-prov-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+
+        // 1. /api/spectrum for catalog / unknown object -> synthetic: true, rust-object-local, snapshot_format=Synthetic
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/spectrum?object_id=cgm-doesnotexist&scale=NOPE&suite=NOPE&box_size=300&remote_hf=true&include_samples=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let spec_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spec_json["source"], "rust-object-local");
+        assert_eq!(spec_json["snapshot_source"], "rust-object:cgm-doesnotexist");
+        assert_eq!(spec_json["synthetic"], true);
+        assert_eq!(spec_json["remote_hf_fallback"], true);
+        assert_eq!(spec_json["provenance"]["snapshot_format"], "Synthetic");
+
+        // 2. /api/ray/cast with object_id -> also synthetic: true and rust-object-local
+        let ray_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 64
+            }
+        });
+        let resp_ray = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ray.status(), StatusCode::OK);
+        let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
+        let rjson: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert_eq!(rjson["source"], "rust-object-local");
+        assert_eq!(rjson["snapshot_source"], "rust-object:cgm-488530");
+        assert_eq!(rjson["synthetic"], true);
+        assert_eq!(rjson["provenance"]["snapshot_format"], "Synthetic");
+
+        // 3. /api/ray/cast on loaded demo-cgm vs loaded real simulation format
+        let local_ray_body = serde_json::json!({
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-150.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 300.0,
+                "num_samples": 64
+            }
+        });
+        let cases = [
+            (None, "demo-cgm", true, "Synthetic"),
+            (Some(cgs_core::SimFormat::ArepoTng), "/data/cutout.hdf5", false, "ArepoTng"),
+        ];
+        for (fmt, source_label, expect_synth, expect_fmt) in cases {
+            let state = AppState::new("ui/dist", &tmp_cache);
+            let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+            if let Some(f) = fmt {
+                snap.meta.format = f;
+            }
+            state.load_snapshot_blocking(snap, source_label.to_string());
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ray/cast")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(local_ray_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            let j: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(j["source"], "rust-loaded");
+            assert_eq!(j["snapshot_source"], source_label);
+            assert_eq!(j["synthetic"], expect_synth);
+            assert_eq!(j["provenance"]["snapshot_format"], expect_fmt);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
     async fn test_ray_cast_stops_when_client_aborts() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-raycast-abort");
         let app = build_router(state.clone());
