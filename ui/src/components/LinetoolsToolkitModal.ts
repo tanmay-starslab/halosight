@@ -11,6 +11,7 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { fmtSci };
 export interface AtomicTransition {
   id: string;
@@ -634,6 +635,7 @@ export class LinetoolsToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
 
   constructor(opts: LinetoolsToolkitModalOptions = {}) {
     this.opts = opts;
@@ -670,6 +672,7 @@ export class LinetoolsToolkitModal {
     uisfx.play('popover-open');
     this.render();
     void this.fetchStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runAnalysis();
       this._bindRovingTablists();
   }
@@ -700,6 +703,8 @@ export class LinetoolsToolkitModal {
       window.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.isOpen = false;
   }
@@ -812,9 +817,12 @@ export class LinetoolsToolkitModal {
 
     const res = this.result;
     const bridgeReady = Boolean(this.bridgeStatus?.python_bridge_available);
-    const bridgeLabel = bridgeReady
-      ? `Python linetools ${escapeHtml(this.bridgeStatus?.linetools_version ?? 'ready')}`
-      : 'Native Rust AODM Engine';
+    const upstreamActive = this.realToolsBar?.getEngineMode() === 'upstream';
+    const bridgeLabel = upstreamActive
+      ? 'Upstream (linetools + specutils)'
+      : bridgeReady
+        ? `Analytical Preview (linetools ${escapeHtml(this.bridgeStatus?.linetools_version ?? 'detected')})`
+        : 'Analytical Preview';
 
     const presets = res?.presets ?? [
       { id: 'cos_halos_lstar', name: 'COS-Halos L* Multi-Phase CGM', summary: '', request: defaultLinetoolsRequest() },
@@ -837,7 +845,7 @@ export class LinetoolsToolkitModal {
             </div>
           </div>
           <div class="lt-tk-header-actions">
-            <span class="lt-tk-badge ${bridgeReady ? 'bridge-ready' : ''}" data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Instant Rust linetools engine active')}">${bridgeLabel}</span>
+            <span class="lt-tk-badge ${bridgeReady || upstreamActive ? 'bridge-ready' : ''}" data-lt-engine-badge data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution')}">${bridgeLabel}</span>
             ${
               !this.popoutMode && this.opts.onPopOut
                 ? '<button type="button" class="lt-tk-btn" data-act="popout" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
@@ -850,6 +858,7 @@ export class LinetoolsToolkitModal {
             }
           </div>
         </header>
+        <div data-lt-realtools-slot></div>
 
         <div class="lt-tk-body">
           <aside class="lt-tk-sidebar">
@@ -1147,8 +1156,104 @@ export class LinetoolsToolkitModal {
     `;
   }
 
+  private ensureRealToolsBar(): Wave3dRealToolsBar {
+    if (!this.realToolsBar) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'linetools',
+        envGroup: 'cgm',
+        upstreamLabel: 'linetools + specutils',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv', '.json'],
+        uploadHint: '1D Spectrum FITS / CSV',
+        getParams: () => ({
+          preset_id: this.request.preset_id,
+          z_abs: this.request.z_abs,
+          v_min_kms: this.request.v_int_min_kms,
+          v_max_kms: this.request.v_int_max_kms,
+          wrest_angstrom: this.result?.analyses[0]?.transition.lambda_rest_a ?? 1215.6701,
+        }),
+        getScriptExport: () =>
+          this.result
+            ? { filename: 'run_linetools.py', content: this.result.run_linetools_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.result || upstreamResult?.result
+            ? { filename: `linetools_${this.request.preset_id}.json`, data: this.result }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const r = upstreamResult.result;
+            return {
+              filename: `linetools_upstream_${this.request.preset_id}.csv`,
+              headers: [
+                'transition',
+                'wrest_angstrom',
+                'z_abs',
+                'rest_ew_angstrom',
+                'rest_ew_err_angstrom',
+                'log_n_aodm',
+                'log_n_err',
+                'n_pixels',
+                'input_source',
+              ],
+              rows: [[
+                String(r.transition ?? ''),
+                Number(r.wrest_angstrom ?? 0),
+                Number(r.z_abs ?? 0),
+                Number(r.rest_ew_angstrom ?? 0),
+                Number(r.rest_ew_err_angstrom ?? 0),
+                r.log_n_aodm === null || r.log_n_aodm === undefined ? null : Number(r.log_n_aodm),
+                r.log_n_err === null || r.log_n_err === undefined ? null : Number(r.log_n_err),
+                Number(r.n_pixels ?? 0),
+                String(r.input_source ?? ''),
+              ]],
+            };
+          }
+          if (!this.result) return null;
+          return {
+            filename: `linetools_aodm_${this.request.preset_id}.csv`,
+            headers: [
+              'ion',
+              'lambda_rest_a',
+              'ew_rest_ma',
+              'sigma_ew_rest_ma',
+              'log_n_a',
+              'sigma_log_n_a',
+              'v_centroid_kms',
+              'dv90_kms',
+              'flag',
+            ],
+            rows: this.result.analyses.map((a) => [
+              a.transition.ion,
+              a.transition.lambda_rest_a,
+              a.ew_rest_ma,
+              a.sigma_ew_rest_ma,
+              a.log_n_a,
+              a.sigma_log_n_a,
+              a.v_centroid_kms,
+              a.dv90_kms,
+              a.flag,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.el.querySelector<HTMLElement>('[data-lt-engine-badge]');
+          if (badge && mode === 'upstream') {
+            badge.textContent = label;
+            badge.classList.add('bridge-ready');
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+    }
+    return this.realToolsBar;
+  }
+
   private bindEvents(): void {
     const root = this.el;
+    const rtSlot = root.querySelector<HTMLElement>('[data-lt-realtools-slot]');
+    if (rtSlot) {
+      rtSlot.appendChild(this.ensureRealToolsBar().el);
+    }
 
     root.querySelector('[data-act="close"]')?.addEventListener('click', () => this.close());
     root.querySelector('[data-act="popout"]')?.addEventListener('click', () => {

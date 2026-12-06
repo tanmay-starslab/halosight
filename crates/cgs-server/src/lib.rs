@@ -31,6 +31,7 @@ pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
+pub mod wave3d_realtools_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
@@ -2859,6 +2860,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/mcmc-sim/upstream-run",
             post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
+        )
+        .route(
+            "/api/wave3d/inspect-upload",
+            post(wave3d_realtools_api::wave3d_inspect_upload_handler),
+        )
+        .route(
+            "/api/wave3d/upstream-run",
+            post(wave3d_realtools_api::wave3d_upstream_run_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
