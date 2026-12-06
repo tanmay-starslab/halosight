@@ -30,6 +30,22 @@ import numpy as np
 
 
 CATALOG_EXTENSIONS = {".hdf5", ".h5"}
+# Wiersma et al. (2009) / IllustrisTNG solar metal mass fraction Z_sun = 0.0127
+_Z_SUN_MASS_FRAC = 0.0127
+_TNG_METALLICITY_MASS_FRAC_COLS = frozenset(
+    {
+        "subhalogasmetallicity",
+        "subhalogasmetallicityhalfrad",
+        "subhalogasmetallicitymaxrad",
+        "subhalogasmetallicitysfr",
+        "subhalogasmetallicitysfrweighted",
+        "subhalostarmetallicity",
+        "subhalostarmetallicityhalfrad",
+        "subhalostarmetallicitymaxrad",
+        "groupgasmetallicity",
+        "groupstarmetallicity",
+    }
+)
 ID_DATASET_CANDIDATES = (
     "SubfindID",
     "subfind_id",
@@ -165,6 +181,7 @@ def _detect_family(filename: str, dataset_paths: list[str]) -> str:
         or has_col("subhalomasstype")
         or has_col("group_m_crit200")
         or has_col("subhalosfr")
+        or has_col("subhalogasmetallicity")
     ):
         return "TngGroupCatalog"
     return "GenericTabular"
@@ -389,6 +406,12 @@ def _flatten_and_normalize_dataset(
         elif len_scale is not None and lower in ("group_r_crit200", "group_r_crit500", "subhalohalfmassrad"):
             arr = arr * len_scale
             unit = "kpc"
+        elif family == "TngGroupCatalog" and lower in _TNG_METALLICITY_MASS_FRAC_COLS:
+            # IllustrisTNG fof_subhalo_tab metallicity datasets are dimensionless metal mass
+            # fractions (Z_sun = 0.0127, Wiersma+09); normalize to solar units to match
+            # cgs-core catalog metadata and demo bundle conventions.
+            arr = arr / _Z_SUN_MASS_FRAC
+            unit = "Z_sun"
         # Clean CAESAR nested keys like dicts/masses.stellar -> masses_stellar
         clean_key = rel_name.replace("dicts/", "").replace("/", "_").replace(".", "_")
         return [(clean_key, arr, unit)]
@@ -959,7 +982,7 @@ def extract_merger_tree(
         sfr_arr = read_1d_f64(("SubhaloSFR", "SubhaloSFRinRad", "sfr", "sfr_msun_yr"), total_n)[sel]
         zgas_raw = read_1d_f64(("SubhaloGasMetallicity", "SubhaloGasMetallicityHalfRad", "z_gas"), total_n)[sel]
         # Convert mass fraction (Z_sun = 0.0127) if values are small mass fractions (< 0.2)
-        zgas_zsun = np.where(zgas_raw < 0.2, zgas_raw / 0.0127, zgas_raw)
+        zgas_zsun = np.where(zgas_raw < 0.2, zgas_raw / _Z_SUN_MASS_FRAC, zgas_raw)
 
         rhalf_arr = np.zeros(n_sel, dtype=np.float64)
         rht_key = ds_map.get("subhalohalfmassradtype")
@@ -1028,7 +1051,6 @@ _KPC_TO_CM = 3.085677581491367e21
 _MPC_TO_KPC = 1000.0
 _MP_G = 1.67262192369e-24
 _X_H_COSMIC = 0.76
-_Z_SUN_MASS_FRAC = 0.0127
 
 
 def _read_units_attr(ds: Any) -> str:
