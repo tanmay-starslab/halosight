@@ -18,7 +18,8 @@ import math
 import numbers
 import re
 import urllib.parse
-from collections.abc import Iterable, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 _SAFE_WIDTH_RE = re.compile(r"^[1-9][0-9]{0,3}(%|px)$")
@@ -72,6 +73,12 @@ def _validate_widget_base_url(raw_url: str) -> str:
         raise ValueError(
             "Invalid HaloSight URL: pass workspace/object_id/extra_params instead of query strings or fragments"
         )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid HaloSight URL '{raw_url}': invalid port ({exc})") from exc
+    if port is not None and port < 1:
+        raise ValueError(f"Invalid HaloSight URL '{raw_url}': port must be between 1 and 65535")
     return cleaned.rstrip("/")
 
 
@@ -195,6 +202,7 @@ class HaloSightWidget:
         extra_params: Mapping[str, Any] | None = None,
         auth_ticket: str | None = None,
         auth_redeem_path: str = "/auth/embed",
+        _ticket_refresher: Callable[[], str | None] | None = None,
     ) -> None:
         self.base_url = _validate_widget_base_url(url)
         self.workspace = self._clean_optional_str(workspace, "workspace")
@@ -206,8 +214,16 @@ class HaloSightWidget:
         self.theme = self._clean_optional_str(theme, "theme")
         self.toolkit = self._clean_optional_str(toolkit, "toolkit")
         self._auth_ticket = self._clean_optional_str(auth_ticket, "auth_ticket")
+        self._ticket_refresher = _ticket_refresher
+        self._ticket_rendered = False
         cleaned_redeem = _validate_no_control_chars(auth_redeem_path, "auth_redeem_path").strip()
-        if not cleaned_redeem.startswith("/") or cleaned_redeem.startswith("//") or "\\" in cleaned_redeem:
+        if (
+            not cleaned_redeem.startswith("/")
+            or cleaned_redeem.startswith("//")
+            or "\\" in cleaned_redeem
+            or "?" in cleaned_redeem
+            or "#" in cleaned_redeem
+        ):
             raise ValueError(
                 f"Invalid auth_redeem_path {auth_redeem_path!r}: must be a relative path starting with '/'"
             )
@@ -272,7 +288,37 @@ class HaloSightWidget:
     def _repr_html_(self) -> str:
         """Render a safe, self-contained HTML widget card + sandboxed iframe."""
         target_url = self.iframe_url
-        src_url = self.embed_src_url
+        if self._auth_ticket is None:
+            src_url = target_url
+        elif not self._ticket_rendered:
+            src_url = self.embed_src_url
+            self._ticket_rendered = True
+        else:
+            refreshed: str | None = None
+            if self._ticket_refresher is not None:
+                try:
+                    raw_refreshed = self._ticket_refresher()
+                    refreshed = self._clean_optional_str(raw_refreshed, "auth_ticket")
+                except Exception as exc:  # noqa: BLE001
+                    warnings.warn(
+                        f"Failed to refresh single-use embed auth_ticket ({exc}); "
+                        "falling back to unauthenticated iframe URL.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    refreshed = None
+            if refreshed is not None:
+                self._auth_ticket = refreshed
+                src_url = self.embed_src_url
+            else:
+                if self._ticket_refresher is None:
+                    warnings.warn(
+                        "Single-use auth_ticket was already rendered; falling back to "
+                        "unauthenticated iframe URL on repeated _repr_html_() render.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                src_url = target_url
         esc_url = _esc(target_url)
         esc_src = _esc(src_url)
         esc_title = _esc(self.title)
@@ -353,6 +399,7 @@ def embed_workbench(
     extra_params: Mapping[str, Any] | None = None,
     auth_ticket: str | None = None,
     auth_redeem_path: str = "/auth/embed",
+    _ticket_refresher: Callable[[], str | None] | None = None,
 ) -> HaloSightWidget:
     """Create a JupyterLab / IPython `HaloSightWidget` embedding the HaloSight Workbench."""
     return HaloSightWidget(
@@ -368,6 +415,7 @@ def embed_workbench(
         extra_params=extra_params,
         auth_ticket=auth_ticket,
         auth_redeem_path=auth_redeem_path,
+        _ticket_refresher=_ticket_refresher,
     )
 
 
@@ -451,6 +499,16 @@ def _extract_spectra_table(spectra: Sequence[Any]) -> str | None:
         log_n = item.get("log10_n_cm2", item.get("log_n", "—"))
         ew = item.get("ew_angstrom", item.get("ew", "—"))
         tau = item.get("tau_max", item.get("max_tau", "—"))
+        if tau == "—":
+            raw_tau = item.get("tau")
+            if isinstance(raw_tau, Sequence) and not isinstance(raw_tau, (str, bytes)):
+                finite_taus = [
+                    float(t)
+                    for t in raw_tau
+                    if isinstance(t, numbers.Real) and not isinstance(t, bool) and math.isfinite(float(t))
+                ]
+                if finite_taus:
+                    tau = max(finite_taus)
         rows.append([
             _format_scalar(name),
             _format_scalar(log_n) if log_n != "—" else "—",
@@ -556,7 +614,7 @@ def render_response_html(
     )
 
 
-class CgsResponse(dict):
+class CgsResponse(dict[str, Any]):
     """Structured `dict` response with rich JupyterLab / IPython `_repr_html_()` summary cards.
 
     Fully backwards-compatible with plain `dict` (`isinstance(r, dict)` is `True`,

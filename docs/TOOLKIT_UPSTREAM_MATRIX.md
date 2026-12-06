@@ -55,7 +55,7 @@ installed and are not verified.
 | pyigm | not installed | native Rust | none | - |
 | pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
-| radex | not installed | native Rust | none | - |
+| radex | pythonradex 3.0.2 | upstream (3.0.2) / analytical_preview | none | - |
 | ramses | not installed | native Rust | none | - |
 | rascas | not installed | native Rust | rt rascas | builtin_preview |
 | rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |

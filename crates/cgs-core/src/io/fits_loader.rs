@@ -132,7 +132,9 @@ impl FitsCube3D {
     }
     /// Transform 0-indexed pixel coordinates `(x, y, z)` to world coordinates
     /// `(world0_deg_or_x, world1_deg_or_y, world2_spec)` using the full 3x3 `cd_matrix`
-    /// and standard FITS WCS Paper II gnomonic (`-TAN`) or orthographic (`-SIN`) sky projection.
+    /// and standard FITS WCS Paper II spherical sky projections (`-TAN`, `-TAN-SIP`, `-SIN`,
+    /// `-ARC`, `-ZEA`, `-STG`, `-CAR`, `-AIT`), supporting swapped Dec/RA axes, non-degree
+    /// `CUNIT1`/`CUNIT2`, and linearly interpolated `WCS-TAB` spectral lookup tables.
     pub fn pixel_to_world(&self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
         // FITS CRPIX is 1-indexed
         let dx = (x + 1.0) - self.crpix[0];
@@ -142,9 +144,13 @@ impl FitsCube3D {
         let xi = self.cd_matrix[0][0] * dx + self.cd_matrix[0][1] * dy + self.cd_matrix[0][2] * dz;
         let eta = self.cd_matrix[1][0] * dx + self.cd_matrix[1][1] * dy + self.cd_matrix[1][2] * dz;
         let spec = if let Some(ref tab) = self.wcs_tab_wave {
-            if !tab.is_empty() {
-                let idx = z.round().clamp(0.0, (tab.len() - 1) as f64) as usize;
-                tab[idx]
+            if tab.len() == 1 {
+                tab[0]
+            } else if tab.len() > 1 {
+                let zc = z.clamp(0.0, (tab.len() - 1) as f64);
+                let i0 = (zc.floor() as usize).min(tab.len() - 2);
+                let frac = zc - (i0 as f64);
+                tab[i0] + frac * (tab[i0 + 1] - tab[i0])
             } else {
                 self.crval[2]
                     + self.cd_matrix[2][0] * dx
@@ -158,38 +164,131 @@ impl FitsCube3D {
                 + self.cd_matrix[2][2] * dz
         };
 
-        let c0 = self.ctype[0].to_ascii_uppercase();
-        let c1 = self.ctype[1].to_ascii_uppercase();
-        let is_tan = c0.ends_with("-TAN") || c1.ends_with("-TAN");
-        let is_sin = c0.ends_with("-SIN") || c1.ends_with("-SIN");
+        let c0 = self.ctype[0].trim().to_ascii_uppercase();
+        let c1 = self.ctype[1].trim().to_ascii_uppercase();
+        let proj = parse_sky_projection(&c0).or_else(|| parse_sky_projection(&c1));
 
-        if is_tan || is_sin {
-            let alpha0 = self.crval[0].to_radians();
-            let delta0 = self.crval[1].to_radians();
-            let xi_r = xi.to_radians();
-            let eta_r = eta.to_radians();
-            let rho = (xi_r * xi_r + eta_r * eta_r).sqrt();
-            if rho < 1e-15 {
-                return (self.crval[0], self.crval[1], spec);
-            }
-            let c_ang = if is_tan {
-                rho.atan()
+        if let Some(proj_code) = proj {
+            let u0 = angular_unit_to_deg(&self.cunit[0]);
+            let u1 = angular_unit_to_deg(&self.cunit[1]);
+            let crval0_deg = self.crval[0] * u0;
+            let crval1_deg = self.crval[1] * u1;
+            let xi0_deg = xi * u0;
+            let eta0_deg = eta * u1;
+
+            let swapped = is_lat_axis(&c0) && is_lon_axis(&c1);
+            let (lon0_deg, lat0_deg, xi_deg, eta_deg) = if swapped {
+                (crval1_deg, crval0_deg, eta0_deg, xi0_deg)
             } else {
-                rho.min(1.0).asin()
+                (crval0_deg, crval1_deg, xi0_deg, eta0_deg)
             };
-            let (sin_c, cos_c) = c_ang.sin_cos();
+
+            let alpha0 = lon0_deg.to_radians();
+            let delta0 = lat0_deg.to_radians();
+            let xi_r = xi_deg.to_radians();
+            let eta_r = eta_deg.to_radians();
             let (sin_d0, cos_d0) = delta0.sin_cos();
-            let sin_d = (cos_c * sin_d0 + (eta_r * sin_c * cos_d0) / rho).clamp(-1.0, 1.0);
-            let delta = sin_d.asin();
-            let alpha = alpha0
-                + (xi_r * sin_c).atan2(rho * cos_d0 * cos_c - eta_r * sin_d0 * sin_c);
-            let ra_deg = alpha.to_degrees().rem_euclid(360.0);
-            let dec_deg = delta.to_degrees();
-            (ra_deg, dec_deg, spec)
+
+            let (lon_deg, lat_deg) = match proj_code {
+                "CAR" => {
+                    let (sin_th, cos_th) = eta_r.sin_cos();
+                    let (sin_ph, cos_ph) = xi_r.sin_cos();
+                    let sin_d = (sin_th * cos_d0 + cos_th * sin_d0 * cos_ph).clamp(-1.0, 1.0);
+                    let delta = sin_d.asin();
+                    let alpha = alpha0
+                        + (cos_th * sin_ph).atan2(cos_th * cos_d0 * cos_ph - sin_th * sin_d0);
+                    (alpha.to_degrees().rem_euclid(360.0), delta.to_degrees())
+                }
+                "AIT" => {
+                    let z2 = 1.0 - (0.25 * xi_r).powi(2) - (0.5 * eta_r).powi(2);
+                    if z2 <= 0.0 {
+                        (lon0_deg.rem_euclid(360.0), lat0_deg)
+                    } else {
+                        let z_val = z2.sqrt();
+                        let theta = (eta_r * z_val).clamp(-1.0, 1.0).asin();
+                        let phi = 2.0 * (z_val * xi_r).atan2(2.0 * (2.0 * z2 - 1.0));
+                        let (sin_th, cos_th) = theta.sin_cos();
+                        let (sin_ph, cos_ph) = phi.sin_cos();
+                        let sin_d = (sin_th * cos_d0 + cos_th * sin_d0 * cos_ph).clamp(-1.0, 1.0);
+                        let delta = sin_d.asin();
+                        let alpha = alpha0
+                            + (cos_th * sin_ph).atan2(cos_th * cos_d0 * cos_ph - sin_th * sin_d0);
+                        (alpha.to_degrees().rem_euclid(360.0), delta.to_degrees())
+                    }
+                }
+                _ => {
+                    // Zenithal projections: TAN (including TAN-SIP), SIN, ARC, ZEA, STG
+                    let rho = (xi_r * xi_r + eta_r * eta_r).sqrt();
+                    if rho < 1e-15 {
+                        (lon0_deg.rem_euclid(360.0), lat0_deg)
+                    } else {
+                        let c_ang = match proj_code {
+                            "TAN" => rho.atan(),
+                            "SIN" => rho.min(1.0).asin(),
+                            "ARC" => rho,
+                            "ZEA" => 2.0 * (0.5 * rho).min(1.0).asin(),
+                            "STG" => 2.0 * (0.5 * rho).atan(),
+                            _ => rho.atan(),
+                        };
+                        let (sin_c, cos_c) = c_ang.sin_cos();
+                        let sin_d =
+                            (cos_c * sin_d0 + (eta_r * sin_c * cos_d0) / rho).clamp(-1.0, 1.0);
+                        let delta = sin_d.asin();
+                        let alpha = alpha0
+                            + (xi_r * sin_c).atan2(rho * cos_d0 * cos_c - eta_r * sin_d0 * sin_c);
+                        (alpha.to_degrees().rem_euclid(360.0), delta.to_degrees())
+                    }
+                }
+            };
+
+            if swapped {
+                (lat_deg, lon_deg, spec)
+            } else {
+                (lon_deg, lat_deg, spec)
+            }
         } else {
             (self.crval[0] + xi, self.crval[1] + eta, spec)
         }
     }
+}
+
+fn angular_unit_to_deg(unit: &str) -> f64 {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "deg" | "degree" | "degrees" => 1.0,
+        "arcmin" | "arcminute" | "arcminutes" | "'" => 1.0 / 60.0,
+        "arcsec" | "arcsecond" | "arcseconds" | "\"" => 1.0 / 3600.0,
+        "mas" => 1.0 / 3_600_000.0,
+        "rad" | "radian" | "radians" => 180.0 / std::f64::consts::PI,
+        _ => 1.0,
+    }
+}
+
+fn parse_sky_projection(ctype_upper: &str) -> Option<&'static str> {
+    let base = ctype_upper.strip_suffix("-SIP").unwrap_or(ctype_upper);
+    for code in ["TAN", "SIN", "ARC", "ZEA", "STG", "CAR", "AIT"] {
+        if base.ends_with(&format!("-{code}")) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn is_lat_axis(ctype_upper: &str) -> bool {
+    ctype_upper.starts_with("DEC")
+        || ctype_upper.starts_with("GLAT")
+        || ctype_upper.starts_with("ELAT")
+        || ctype_upper.starts_with("HLAT")
+        || ctype_upper.starts_with("SLAT")
+        || ctype_upper.starts_with("LAT")
+}
+
+fn is_lon_axis(ctype_upper: &str) -> bool {
+    ctype_upper.starts_with("RA")
+        || ctype_upper.starts_with("GLON")
+        || ctype_upper.starts_with("ELON")
+        || ctype_upper.starts_with("HLON")
+        || ctype_upper.starts_with("SLON")
+        || ctype_upper.starts_with("LON")
 }
 
 fn bitpix_bytes(bitpix: i32) -> Result<usize, IoError> {
@@ -204,27 +303,35 @@ fn bitpix_bytes(bitpix: i32) -> Result<usize, IoError> {
     }
 }
 
+/// Parse a FITS single-quoted string preserving internal spaces (needed for `CONTINUE`
+/// long-string concatenation), returning `None` if the value is not a quoted string.
+fn parse_fits_quoted_raw(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let after_open = trimmed.strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut chars = after_open.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                break;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 /// Parse a FITS card value field (bytes 10..80), handling single-quoted strings
 /// (including embedded `/` and `''` escaped quotes) and unquoted numeric/logical values.
 fn parse_fits_value(raw: &str) -> String {
-    let trimmed = raw.trim_start();
-    if let Some(after_open) = trimmed.strip_prefix('\'') {
-        let mut out = String::new();
-        let mut chars = after_open.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    out.push('\'');
-                } else {
-                    break;
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out.trim().to_string();
+    if let Some(quoted) = parse_fits_quoted_raw(raw) {
+        return quoted.trim().to_string();
     }
+    let trimmed = raw.trim_start();
 
     // Unquoted value: strip trailing `/ comment`
     let before_comment = match trimmed.find('/') {
@@ -304,6 +411,8 @@ struct RawHduHeader {
     rest_freq_hz: Option<f64>,
     rest_wav_m: Option<f64>,
     tform: Vec<String>,
+    zimage: bool,
+    zcmptype: String,
     header_blocks: usize,
 }
 
@@ -339,7 +448,11 @@ fn read_raw_hdu_header<R: Read>(
     let mut rest_freq_hz: Option<f64> = None;
     let mut rest_wav_m: Option<f64> = None;
     let mut tform: Vec<String> = Vec::new();
+    let mut zimage = false;
+    let mut zcmptype = String::new();
 
+    // Collect logical cards, assembling FITS 4.0 CONTINUE long-string continuations.
+    let mut logical_cards: Vec<(String, String, bool)> = Vec::new();
     let mut block = [0u8; FITS_BLOCK_BYTES];
     let mut blocks_read = 0usize;
     let mut found_end = false;
@@ -384,147 +497,28 @@ fn read_raw_hdu_header<R: Read>(
             }
 
             if !has_value_indicator {
+                // FITS 4.0 §4.2.1.2 CONTINUE long-string keyword convention
+                if key == "CONTINUE" && card_bytes.len() > 8 {
+                    if let Ok(cont_slice) = std::str::from_utf8(&card_bytes[8..]) {
+                        if let Some(cont_val) = parse_fits_quoted_raw(cont_slice) {
+                            if let Some((_, prev_val, true)) = logical_cards.last_mut() {
+                                let trimmed_end = prev_val.trim_end();
+                                if let Some(prefix) = trimmed_end.strip_suffix('&') {
+                                    *prev_val = format!("{prefix}{cont_val}");
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let Ok(val_slice) = std::str::from_utf8(&card_bytes[10..]) else {
                 continue;
             };
-
-            match key {
-                "SIMPLE" => {
-                    simple_ok = parse_fits_value(val_slice) == "T";
-                }
-                "XTENSION" => {
-                    xtension = Some(parse_fits_value(val_slice));
-                }
-                "EXTNAME" => {
-                    extname = parse_fits_value(val_slice);
-                }
-                "EXTVER" => {
-                    extver = parse_fits_i64(val_slice);
-                }
-                "BITPIX" => {
-                    bitpix = parse_fits_i64(val_slice).and_then(|v| i32::try_from(v).ok());
-                }
-                "NAXIS" => {
-                    if let Some(n) = parse_fits_i64(val_slice) {
-                        if n >= 0 {
-                            naxis = Some(n as usize);
-                        }
-                    }
-                }
-                "PCOUNT" => {
-                    if let Some(v) = parse_fits_i64(val_slice) {
-                        if v >= 0 {
-                            pcount = v as u64;
-                        }
-                    }
-                }
-                "GCOUNT" => {
-                    if let Some(v) = parse_fits_i64(val_slice) {
-                        if v >= 1 {
-                            gcount = v as u64;
-                        }
-                    }
-                }
-                "BSCALE" => {
-                    if let Some(v) = parse_fits_f64(val_slice) {
-                        bscale = v;
-                    }
-                }
-                "BZERO" => {
-                    if let Some(v) = parse_fits_f64(val_slice) {
-                        bzero = v;
-                    }
-                }
-                "BLANK" => {
-                    blank = parse_fits_i64(val_slice);
-                }
-                "BUNIT" => {
-                    unit = parse_fits_value(val_slice);
-                }
-                "OBJECT" => {
-                    object = parse_fits_value(val_slice);
-                }
-                "TELESCOP" => {
-                    telescope = parse_fits_value(val_slice);
-                }
-                "RESTFRQ" | "RESTFREQ" => {
-                    rest_freq_hz = parse_fits_f64(val_slice);
-                }
-                "RESTWAV" | "RESTWAVE" => {
-                    rest_wav_m = parse_fits_f64(val_slice);
-                }
-                _ => {
-                    if let Some(rest) = key.strip_prefix("NAXIS") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=MAX_FITS_NAXIS).contains(&idx) {
-                                if let Some(v) = parse_fits_i64(val_slice) {
-                                    if v >= 0 {
-                                        if axis_lens.len() < idx {
-                                            axis_lens.resize(idx, 0);
-                                        }
-                                        axis_lens[idx - 1] = v as usize;
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("CD") {
-                        if let Some((i, j)) = parse_matrix_indices(rest) {
-                            cd_matrix[i][j] = parse_fits_f64(val_slice);
-                        } else if let Some(rest) = key.strip_prefix("CDELT") {
-                            if let Ok(idx) = rest.parse::<usize>() {
-                                if (1..=4).contains(&idx) {
-                                    if let Some(v) = parse_fits_f64(val_slice) {
-                                        cdelt[idx - 1] = v;
-                                        cdelt_seen[idx - 1] = true;
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("PC") {
-                        if let Some((i, j)) = parse_matrix_indices(rest) {
-                            pc_matrix[i][j] = parse_fits_f64(val_slice);
-                        }
-                    } else if let Some(rest) = key.strip_prefix("CTYPE") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=4).contains(&idx) {
-                                ctype[idx - 1] = parse_fits_value(val_slice);
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("CUNIT") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=4).contains(&idx) {
-                                cunit[idx - 1] = parse_fits_value(val_slice);
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("CRVAL") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=4).contains(&idx) {
-                                if let Some(v) = parse_fits_f64(val_slice) {
-                                    crval[idx - 1] = v;
-                                }
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("CRPIX") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=4).contains(&idx) {
-                                if let Some(v) = parse_fits_f64(val_slice) {
-                                    crpix[idx - 1] = v;
-                                }
-                            }
-                        }
-                    } else if let Some(rest) = key.strip_prefix("TFORM") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=64).contains(&idx) {
-                                if tform.len() < idx {
-                                    tform.resize(idx, String::new());
-                                }
-                                tform[idx - 1] = parse_fits_value(val_slice).to_ascii_uppercase();
-                            }
-                        }
-                    }
-                }
+            if let Some(q) = parse_fits_quoted_raw(val_slice) {
+                logical_cards.push((key.to_string(), q, true));
+            } else {
+                logical_cards.push((key.to_string(), val_slice.to_string(), false));
             }
         }
 
@@ -537,6 +531,161 @@ fn read_raw_hdu_header<R: Read>(
         return Err(IoError::InvalidFits(
             "FITS header END card not found within header limit".into(),
         ));
+    }
+
+    for (key_owned, val_raw, is_quoted) in &logical_cards {
+        let key = key_owned.as_str();
+        let val_str = || -> String {
+            if *is_quoted {
+                val_raw.trim().to_string()
+            } else {
+                parse_fits_value(val_raw)
+            }
+        };
+        let val_slice = val_raw.as_str();
+
+        match key {
+            "SIMPLE" => {
+                simple_ok = val_str() == "T";
+            }
+            "XTENSION" => {
+                xtension = Some(val_str());
+            }
+            "EXTNAME" => {
+                extname = val_str();
+            }
+            "EXTVER" => {
+                extver = parse_fits_i64(val_slice);
+            }
+            "BITPIX" => {
+                bitpix = parse_fits_i64(val_slice).and_then(|v| i32::try_from(v).ok());
+            }
+            "NAXIS" => {
+                if let Some(n) = parse_fits_i64(val_slice) {
+                    if n >= 0 {
+                        naxis = Some(n as usize);
+                    }
+                }
+            }
+            "PCOUNT" => {
+                if let Some(v) = parse_fits_i64(val_slice) {
+                    if v >= 0 {
+                        pcount = v as u64;
+                    }
+                }
+            }
+            "GCOUNT" => {
+                if let Some(v) = parse_fits_i64(val_slice) {
+                    if v >= 1 {
+                        gcount = v as u64;
+                    }
+                }
+            }
+            "BSCALE" => {
+                if let Some(v) = parse_fits_f64(val_slice) {
+                    bscale = v;
+                }
+            }
+            "BZERO" => {
+                if let Some(v) = parse_fits_f64(val_slice) {
+                    bzero = v;
+                }
+            }
+            "BLANK" => {
+                blank = parse_fits_i64(val_slice);
+            }
+            "BUNIT" => {
+                unit = val_str();
+            }
+            "OBJECT" => {
+                object = val_str();
+            }
+            "TELESCOP" => {
+                telescope = val_str();
+            }
+            "RESTFRQ" | "RESTFREQ" => {
+                rest_freq_hz = parse_fits_f64(val_slice);
+            }
+            "RESTWAV" | "RESTWAVE" => {
+                rest_wav_m = parse_fits_f64(val_slice);
+            }
+            "ZIMAGE" => {
+                zimage = val_str() == "T";
+            }
+            "ZCMPTYPE" => {
+                zcmptype = val_str();
+            }
+            _ => {
+                if let Some(rest) = key.strip_prefix("NAXIS") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=MAX_FITS_NAXIS).contains(&idx) {
+                            if let Some(v) = parse_fits_i64(val_slice) {
+                                if v >= 0 {
+                                    if axis_lens.len() < idx {
+                                        axis_lens.resize(idx, 0);
+                                    }
+                                    axis_lens[idx - 1] = v as usize;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("CD") {
+                    if let Some((i, j)) = parse_matrix_indices(rest) {
+                        cd_matrix[i][j] = parse_fits_f64(val_slice);
+                    } else if let Some(rest) = key.strip_prefix("CDELT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=4).contains(&idx) {
+                                if let Some(v) = parse_fits_f64(val_slice) {
+                                    cdelt[idx - 1] = v;
+                                    cdelt_seen[idx - 1] = true;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("PC") {
+                    if let Some((i, j)) = parse_matrix_indices(rest) {
+                        pc_matrix[i][j] = parse_fits_f64(val_slice);
+                    }
+                } else if let Some(rest) = key.strip_prefix("CTYPE") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=4).contains(&idx) {
+                            ctype[idx - 1] = val_str();
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("CUNIT") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=4).contains(&idx) {
+                            cunit[idx - 1] = val_str();
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("CRVAL") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=4).contains(&idx) {
+                            if let Some(v) = parse_fits_f64(val_slice) {
+                                crval[idx - 1] = v;
+                            }
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("CRPIX") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=4).contains(&idx) {
+                            if let Some(v) = parse_fits_f64(val_slice) {
+                                crpix[idx - 1] = v;
+                            }
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("TFORM") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if (1..=64).contains(&idx) {
+                            if tform.len() < idx {
+                                tform.resize(idx, String::new());
+                            }
+                            tform[idx - 1] = val_str().to_ascii_uppercase();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(Some(RawHduHeader {
@@ -566,6 +715,8 @@ fn read_raw_hdu_header<R: Read>(
         rest_freq_hz,
         rest_wav_m,
         tform,
+        zimage,
+        zcmptype,
         header_blocks: blocks_read,
     }))
 }
@@ -694,6 +845,7 @@ fn finalize_image_hdu(
     // Resolve effective per-axis pixel scale (`cdelt`) from the resolved transformation matrix,
     // accounting for `CDi_j` (including off-diagonal rotation terms) and `PCi_j` + `CDELTi`.
     let mut effective_cdelt = orig_cdelt;
+    let _ = &raw.cdelt_seen;
     for j in 0..4 {
         let has_cd_col = (0..4).any(|i| raw.cd_matrix[i][j].is_some());
         if has_cd_col {
@@ -702,13 +854,21 @@ fn finalize_image_hdu(
             if norm > 0.0 {
                 let sign = match raw.cd_matrix[j][j] {
                     Some(d) if d < 0.0 => -1.0,
-                    _ => 1.0,
+                    Some(d) if d > 0.0 => 1.0,
+                    _ => {
+                        if j == 0 && (0..2).all(|r| (0..2).any(|c| raw.cd_matrix[r][c].is_some())) {
+                            let det = full_cd[0][0] * full_cd[1][1] - full_cd[0][1] * full_cd[1][0];
+                            if det < 0.0 { -1.0 } else { 1.0 }
+                        } else {
+                            1.0
+                        }
+                    }
                 };
                 effective_cdelt[j] = sign * norm;
             } else {
                 effective_cdelt[j] = 0.0;
             }
-        } else if raw.cdelt_seen[j] && has_any_pc {
+        } else if has_any_pc {
             let sum_sq: f64 = (0..4).map(|i| full_cd[i][j] * full_cd[i][j]).sum();
             let norm = sum_sq.sqrt();
             if norm > 0.0 {
@@ -774,9 +934,239 @@ fn finalize_image_hdu(
     })
 }
 
-/// Parse a FITS primary (or Multi-Extension FITS `IMAGE`) header from any `Read` stream,
-/// stopping right at the 2880-byte block boundary immediately preceding the pixel data payload.
-pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHeader, IoError> {
+struct PreScienceExt {
+    header: RawHduHeader,
+    raw_bytes: Vec<u8>,
+}
+
+fn is_err_extname(ext_name_u: &str) -> bool {
+    matches!(ext_name_u, "ERR" | "STAT" | "VAR" | "VCUBE")
+}
+
+fn is_dq_extname(ext_name_u: &str) -> bool {
+    matches!(ext_name_u, "DQ" | "MASK" | "FLAGS" | "MCUBE")
+}
+
+fn is_wcstab_extname(ext_name_u: &str) -> bool {
+    ext_name_u == "WCS-TAB" || ext_name_u.contains("WCS-TAB")
+}
+
+fn read_padded_hdu_payload<R: Read>(
+    reader: &mut R,
+    payload_bytes: usize,
+) -> Result<Vec<u8>, IoError> {
+    let mut raw_buf = vec![0u8; payload_bytes];
+    reader.read_exact(&mut raw_buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            IoError::InvalidFits("unexpected EOF while reading FITS extension payload".into())
+        } else {
+            IoError::Io(e)
+        }
+    })?;
+    let rem = payload_bytes % FITS_BLOCK_BYTES;
+    if rem > 0 {
+        let mut pad = vec![0u8; FITS_BLOCK_BYTES - rem];
+        reader.read_exact(&mut pad).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                IoError::InvalidFits("unexpected EOF while reading FITS extension padding".into())
+            } else {
+                IoError::Io(e)
+            }
+        })?;
+    }
+    Ok(raw_buf)
+}
+
+fn decode_err_hdu(ext: &RawHduHeader, raw_buf: &[u8]) -> Vec<f32> {
+    let ext_name_u = ext.extname.trim().to_ascii_uppercase();
+    let ext_bp = ext.bitpix.unwrap_or(0);
+    let bsc = ext.bscale;
+    let bzr = ext.bzero;
+    let is_variance = matches!(ext_name_u.as_str(), "STAT" | "VAR" | "VCUBE")
+        || ext.unit.contains("**2")
+        || ext.unit.contains("^2");
+    match ext_bp {
+        -32 => raw_buf
+            .par_chunks_exact(4)
+            .map(|c| {
+                let v = (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64) * bsc + bzr;
+                if is_variance { v.max(0.0).sqrt() as f32 } else { v as f32 }
+            })
+            .collect(),
+        -64 => raw_buf
+            .par_chunks_exact(8)
+            .map(|c| {
+                let v =
+                    f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bsc + bzr;
+                if is_variance { v.max(0.0).sqrt() as f32 } else { v as f32 }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn decode_dq_hdu(ext: &RawHduHeader, raw_buf: &[u8]) -> Vec<u32> {
+    let ext_bp = ext.bitpix.unwrap_or(0);
+    let bsc = ext.bscale;
+    let bzr = ext.bzero;
+    let scale_identity = (bsc - 1.0).abs() <= f64::EPSILON && bzr == 0.0;
+    match ext_bp {
+        8 => raw_buf
+            .iter()
+            .map(|&b| {
+                if scale_identity {
+                    b as u32
+                } else {
+                    ((b as f64) * bsc + bzr).clamp(0.0, u32::MAX as f64) as u32
+                }
+            })
+            .collect(),
+        16 => raw_buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if scale_identity {
+                    u16::from_be_bytes(*c) as u32
+                } else if (bsc - 1.0).abs() <= f64::EPSILON && (bzr - 32768.0).abs() <= f64::EPSILON {
+                    ((i16::from_be_bytes(*c) as i32) + 32768) as u32
+                } else {
+                    ((i16::from_be_bytes(*c) as f64) * bsc + bzr).clamp(0.0, u32::MAX as f64) as u32
+                }
+            })
+            .collect(),
+        32 => raw_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                if scale_identity {
+                    // Preserve raw 32-bit DQ bitmask including bit 31 (0x8000_0000)
+                    u32::from_be_bytes(*c)
+                } else if (bsc - 1.0).abs() <= f64::EPSILON
+                    && (bzr - 2_147_483_648.0).abs() <= f64::EPSILON
+                {
+                    ((i32::from_be_bytes(*c) as i64) + 2_147_483_648_i64) as u32
+                } else {
+                    ((i32::from_be_bytes(*c) as f64) * bsc + bzr).clamp(0.0, u32::MAX as f64) as u32
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn decode_wcstab_hdu(
+    ext: &RawHduHeader,
+    raw_buf: &[u8],
+    target_nz: usize,
+) -> Result<Option<Vec<f64>>, IoError> {
+    let row_bytes = ext.axis_lens.first().copied().unwrap_or(0);
+    let n_rows = ext.axis_lens.get(1).copied().unwrap_or(0);
+    let mut col_off = 0usize;
+    for tf in &ext.tform {
+        let s = tf.trim();
+        let Some(pos) = s.find(|c: char| c.is_ascii_alphabetic()) else {
+            break;
+        };
+        let rep = if pos == 0 {
+            1usize
+        } else {
+            s[..pos]
+                .parse::<usize>()
+                .map_err(|_| IoError::InvalidFits(format!("invalid WCS-TAB TFORM repeat: '{s}'")))?
+        };
+        let code = s.as_bytes()[pos] as char;
+        let (eb, col_w) = match code {
+            'L' | 'B' | 'A' => (1usize, rep),
+            'X' => (0usize, rep.div_ceil(8)),
+            'I' => (
+                2usize,
+                rep.checked_mul(2)
+                    .ok_or_else(|| IoError::InvalidFits("WCS-TAB TFORM column width overflow".into()))?,
+            ),
+            'J' | 'E' => (
+                4usize,
+                rep.checked_mul(4)
+                    .ok_or_else(|| IoError::InvalidFits("WCS-TAB TFORM column width overflow".into()))?,
+            ),
+            'K' | 'D' | 'C' | 'P' => (
+                8usize,
+                rep.checked_mul(8)
+                    .ok_or_else(|| IoError::InvalidFits("WCS-TAB TFORM column width overflow".into()))?,
+            ),
+            'M' | 'Q' => (
+                16usize,
+                rep.checked_mul(16)
+                    .ok_or_else(|| IoError::InvalidFits("WCS-TAB TFORM column width overflow".into()))?,
+            ),
+            _ => break,
+        };
+        let next_col_off = col_off
+            .checked_add(col_w)
+            .ok_or_else(|| IoError::InvalidFits("WCS-TAB TFORM column offset overflow".into()))?;
+
+        if code == 'D' || code == 'E' {
+            // Case 1: Single-row vector column (rep == target_nz)
+            if rep == target_nz && n_rows >= 1 && next_col_off <= raw_buf.len() {
+                let mut tab = Vec::with_capacity(rep);
+                for k in 0..rep {
+                    let p = col_off + k * eb;
+                    let v = if code == 'D' {
+                        f64::from_be_bytes([
+                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
+                            raw_buf[p + 4], raw_buf[p + 5], raw_buf[p + 6], raw_buf[p + 7],
+                        ])
+                    } else {
+                        f32::from_be_bytes([
+                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
+                        ]) as f64
+                    };
+                    tab.push(v);
+                }
+                return Ok(Some(tab));
+            }
+            // Case 2: Row-oriented scalar column (NAXIS2 == target_nz, TFORM = '1D' / 'D' / '1E')
+            if rep == 1 && n_rows == target_nz && target_nz > 0 && row_bytes >= next_col_off {
+                let mut tab = Vec::with_capacity(n_rows);
+                let mut ok = true;
+                for r in 0..n_rows {
+                    let Some(p) = r.checked_mul(row_bytes).and_then(|o| o.checked_add(col_off)) else {
+                        return Err(IoError::InvalidFits("WCS-TAB row offset overflow".into()));
+                    };
+                    let Some(end) = p.checked_add(eb) else {
+                        return Err(IoError::InvalidFits("WCS-TAB row end offset overflow".into()));
+                    };
+                    if end > raw_buf.len() {
+                        ok = false;
+                        break;
+                    }
+                    let v = if code == 'D' {
+                        f64::from_be_bytes([
+                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
+                            raw_buf[p + 4], raw_buf[p + 5], raw_buf[p + 6], raw_buf[p + 7],
+                        ])
+                    } else {
+                        f32::from_be_bytes([
+                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
+                        ]) as f64
+                    };
+                    tab.push(v);
+                }
+                if ok && tab.len() == target_nz {
+                    return Ok(Some(tab));
+                }
+            }
+        }
+        col_off = next_col_off;
+    }
+    Ok(None)
+}
+
+fn parse_fits_header_and_pre_exts<R: Read>(
+    reader: &mut R,
+    capture_pre_exts: bool,
+) -> Result<(FitsHeader, Vec<PreScienceExt>), IoError> {
     let primary = read_raw_hdu_header(reader, true)?
         .ok_or_else(|| IoError::InvalidFits("unexpected EOF while reading FITS primary header".into()))?;
     if !primary.simple_ok {
@@ -795,6 +1185,9 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         let primary_telescope = primary.telescope.clone();
         let primary_rest_freq_hz = primary.rest_freq_hz;
         let primary_rest_wav_m = primary.rest_wav_m;
+        let mut pre_exts: Vec<PreScienceExt> = Vec::new();
+        let mut pre_ext_bytes: u64 = 0;
+        let mut saw_zimage: Option<String> = None;
 
         total_blocks_read += skip_hdu_payload(reader, &primary)?;
 
@@ -807,6 +1200,18 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                 .xtension
                 .as_deref()
                 .is_some_and(|x| x.trim().eq_ignore_ascii_case("IMAGE"));
+            let is_bintable = ext
+                .xtension
+                .as_deref()
+                .is_some_and(|x| x.trim().eq_ignore_ascii_case("BINTABLE"));
+            if is_bintable && ext.zimage && saw_zimage.is_none() {
+                let cmp = if ext.zcmptype.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    ext.zcmptype.trim().to_string()
+                };
+                saw_zimage = Some(cmp);
+            }
             let ext_naxis = ext.naxis.unwrap_or(0);
             let ext_name_u = ext.extname.trim().to_ascii_uppercase();
             let is_non_science_ext = matches!(
@@ -826,9 +1231,47 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                 if ext.rest_wav_m.is_none() {
                     ext.rest_wav_m = primary_rest_wav_m;
                 }
-                return finalize_image_hdu(ext, total_blocks_read);
+                return Ok((finalize_image_hdu(ext, total_blocks_read)?, pre_exts));
+            }
+            if capture_pre_exts
+                && ((is_image && (is_err_extname(&ext_name_u) || is_dq_extname(&ext_name_u)))
+                    || (is_bintable && is_wcstab_extname(&ext_name_u)))
+            {
+                let payload_bytes_opt = if is_image {
+                    let ext_bpp = bitpix_bytes(ext.bitpix.unwrap_or(0)).unwrap_or(0);
+                    ext.axis_lens
+                        .iter()
+                        .try_fold(1usize, |acc, &l| acc.checked_mul(l))
+                        .and_then(|n| n.checked_mul(ext_bpp))
+                } else {
+                    let row_bytes = ext.axis_lens.first().copied().unwrap_or(0);
+                    let n_rows = ext.axis_lens.get(1).copied().unwrap_or(0);
+                    row_bytes
+                        .checked_mul(n_rows)
+                        .and_then(|n| usize::try_from(ext.pcount).ok().and_then(|p| n.checked_add(p)))
+                };
+                if let Some(pbytes) = payload_bytes_opt {
+                    if pbytes > 0
+                        && pre_ext_bytes.saturating_add(pbytes as u64) <= MAX_FITS_PAYLOAD_BYTES
+                    {
+                        let raw_bytes = read_padded_hdu_payload(reader, pbytes)?;
+                        total_blocks_read += pbytes.div_ceil(FITS_BLOCK_BYTES);
+                        pre_ext_bytes = pre_ext_bytes.saturating_add(pbytes as u64);
+                        pre_exts.push(PreScienceExt {
+                            header: ext,
+                            raw_bytes,
+                        });
+                        continue;
+                    }
+                }
             }
             total_blocks_read += skip_hdu_payload(reader, &ext)?;
+        }
+
+        if let Some(cmptype) = saw_zimage {
+            return Err(IoError::InvalidFits(format!(
+                "tile-compressed FITS image (ZIMAGE=T, ZCMPTYPE={cmptype}) is not directly supported; decompress with funpack or astropy.io.fits first"
+            )));
         }
 
         return Err(IoError::InvalidFits(
@@ -836,7 +1279,14 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         ));
     }
 
-    finalize_image_hdu(primary, total_blocks_read)
+    Ok((finalize_image_hdu(primary, total_blocks_read)?, Vec::new()))
+}
+
+/// Parse a FITS primary (or Multi-Extension FITS `IMAGE`) header from any `Read` stream,
+/// stopping right at the 2880-byte block boundary immediately preceding the pixel data payload.
+pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHeader, IoError> {
+    let (hdr, _) = parse_fits_header_and_pre_exts(reader, false)?;
+    Ok(hdr)
 }
 
 /// Load a full 2D/3D/4D (with degenerate `NAXIS4=1`) FITS cube from disk into `FitsCube3D`.
@@ -857,7 +1307,7 @@ fn load_fits_cube_from_reader<R: Read>(
     reader: &mut R,
     known_total_bytes: Option<u64>,
 ) -> Result<FitsCube3D, IoError> {
-    let hdr = parse_fits_header_from_reader(reader)?;
+    let (hdr, pre_exts) = parse_fits_header_and_pre_exts(reader, true)?;
     if hdr.data_bytes > MAX_FITS_PAYLOAD_BYTES {
         return Err(IoError::InvalidFits(format!(
             "FITS payload size ({} bytes) exceeds maximum allowed ({MAX_FITS_PAYLOAD_BYTES} bytes)",
@@ -869,6 +1319,15 @@ fn load_fits_cube_from_reader<R: Read>(
 
     let bpp = hdr.bytes_per_pixel()?;
     let total_voxels = data_len / bpp;
+    let decoded_science_bytes = (total_voxels as u64)
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .ok_or_else(|| IoError::InvalidFits("FITS decoded array size overflow".into()))?;
+    if decoded_science_bytes > MAX_FITS_PAYLOAD_BYTES {
+        return Err(IoError::InvalidFits(format!(
+            "FITS decoded f32 array size ({decoded_science_bytes} bytes) exceeds maximum allowed ({MAX_FITS_PAYLOAD_BYTES} bytes)"
+        )));
+    }
+    let mut decoded_bytes_used = decoded_science_bytes;
     let scale_identity = (hdr.bscale - 1.0).abs() <= f64::EPSILON && hdr.bzero == 0.0;
     let bscale = hdr.bscale;
     let bzero = hdr.bzero;
@@ -1004,6 +1463,58 @@ fn load_fits_cube_from_reader<R: Read>(
     let mut err_data: Option<Vec<f32>> = None;
     let mut dq_data: Option<Vec<u32>> = None;
     let mut wcs_tab_wave: Option<Vec<f64>> = None;
+
+    // Process any companion ERR/DQ/WCS-TAB extensions that preceded the science IMAGE HDU.
+    for pre in pre_exts {
+        let ext = &pre.header;
+        let ext_name_u = ext.extname.trim().to_ascii_uppercase();
+        let is_image = ext
+            .xtension
+            .as_deref()
+            .is_some_and(|x| x.trim().eq_ignore_ascii_case("IMAGE"));
+        let is_bintable = ext
+            .xtension
+            .as_deref()
+            .is_some_and(|x| x.trim().eq_ignore_ascii_case("BINTABLE"));
+        if is_image && is_err_extname(&ext_name_u) && err_data.is_none() {
+            let ext_elems = ext
+                .axis_lens
+                .iter()
+                .try_fold(1usize, |acc, &l| acc.checked_mul(l))
+                .unwrap_or(0);
+            let need_bytes = (ext_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+            if ext_elems == total_voxels
+                && decoded_bytes_used.saturating_add(need_bytes) <= MAX_FITS_PAYLOAD_BYTES
+            {
+                let decoded = decode_err_hdu(ext, &pre.raw_bytes);
+                if decoded.len() == total_voxels {
+                    decoded_bytes_used = decoded_bytes_used.saturating_add(need_bytes);
+                    err_data = Some(decoded);
+                }
+            }
+        } else if is_image && is_dq_extname(&ext_name_u) && dq_data.is_none() {
+            let ext_elems = ext
+                .axis_lens
+                .iter()
+                .try_fold(1usize, |acc, &l| acc.checked_mul(l))
+                .unwrap_or(0);
+            let need_bytes = (ext_elems as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+            if ext_elems == total_voxels
+                && decoded_bytes_used.saturating_add(need_bytes) <= MAX_FITS_PAYLOAD_BYTES
+            {
+                let decoded = decode_dq_hdu(ext, &pre.raw_bytes);
+                if decoded.len() == total_voxels {
+                    decoded_bytes_used = decoded_bytes_used.saturating_add(need_bytes);
+                    dq_data = Some(decoded);
+                }
+            }
+        } else if is_bintable && is_wcstab_extname(&ext_name_u) && wcs_tab_wave.is_none() {
+            if let Some(tab) = decode_wcstab_hdu(ext, &pre.raw_bytes, hdr.dims_3d[2])? {
+                wcs_tab_wave = Some(tab);
+            }
+        }
+    }
+
     let can_scan_mef = if pad_rem > 0 {
         let mut pad_buf = vec![0u8; FITS_BLOCK_BYTES - pad_rem];
         reader.read_exact(&mut pad_buf).is_ok()
@@ -1026,9 +1537,9 @@ fn load_fits_cube_from_reader<R: Read>(
                 .as_deref()
                 .is_some_and(|x| x.trim().eq_ignore_ascii_case("BINTABLE"));
 
-            let is_err_ext = matches!(ext_name_u.as_str(), "ERR" | "STAT" | "VAR" | "VCUBE");
-            let is_dq_ext = matches!(ext_name_u.as_str(), "DQ" | "MASK" | "FLAGS" | "MCUBE");
-            let is_wcstab = ext_name_u == "WCS-TAB" || ext_name_u.contains("WCS-TAB");
+            let is_err_ext = is_err_extname(&ext_name_u);
+            let is_dq_ext = is_dq_extname(&ext_name_u);
+            let is_wcstab = is_wcstab_extname(&ext_name_u);
 
             if is_image && (is_err_ext || is_dq_ext) {
                 let ext_bp = ext.bitpix.unwrap_or(0);
@@ -1038,64 +1549,23 @@ fn load_fits_cube_from_reader<R: Read>(
                     ext_elems = ext_elems.saturating_mul(l);
                 }
                 let ext_bytes = ext_elems.saturating_mul(ext_bpp);
+                let need_decoded = (ext_elems as u64).saturating_mul(4);
                 if ext_elems == total_voxels
                     && ext_bytes > 0
                     && (ext_bytes as u64) <= MAX_FITS_PAYLOAD_BYTES
+                    && decoded_bytes_used.saturating_add(need_decoded) <= MAX_FITS_PAYLOAD_BYTES
                 {
-                    let mut raw_buf = vec![0u8; ext_bytes];
-                    if reader.read_exact(&mut raw_buf).is_ok() {
-                        let rem = ext_bytes % FITS_BLOCK_BYTES;
-                        if rem > 0 {
-                            let mut pad = vec![0u8; FITS_BLOCK_BYTES - rem];
-                            let _ = reader.read_exact(&mut pad);
-                        }
-                        let bsc = ext.bscale;
-                        let bzr = ext.bzero;
+                    if let Ok(raw_buf) = read_padded_hdu_payload(reader, ext_bytes) {
                         if is_err_ext && err_data.is_none() {
-                            let is_variance = matches!(ext_name_u.as_str(), "STAT" | "VAR" | "VCUBE")
-                                || ext.unit.contains("**2")
-                                || ext.unit.contains("^2");
-                            let decoded: Vec<f32> = match ext_bp {
-                                -32 => raw_buf
-                                    .par_chunks_exact(4)
-                                    .map(|c| {
-                                        let v = (f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64) * bsc + bzr;
-                                        if is_variance { v.max(0.0).sqrt() as f32 } else { v as f32 }
-                                    })
-                                    .collect(),
-                                -64 => raw_buf
-                                    .par_chunks_exact(8)
-                                    .map(|c| {
-                                        let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) * bsc + bzr;
-                                        if is_variance { v.max(0.0).sqrt() as f32 } else { v as f32 }
-                                    })
-                                    .collect(),
-                                _ => Vec::new(),
-                            };
+                            let decoded = decode_err_hdu(&ext, &raw_buf);
                             if decoded.len() == total_voxels {
+                                decoded_bytes_used = decoded_bytes_used.saturating_add(need_decoded);
                                 err_data = Some(decoded);
                             }
                         } else if is_dq_ext && dq_data.is_none() {
-                            let decoded: Vec<u32> = match ext_bp {
-                                8 => raw_buf
-                                    .iter()
-                                    .map(|&b| ((b as f64) * bsc + bzr).max(0.0) as u32)
-                                    .collect(),
-                                16 => raw_buf
-                                    .as_chunks::<2>()
-                                    .0
-                                    .iter()
-                                    .map(|c| ((i16::from_be_bytes(*c) as f64) * bsc + bzr).max(0.0) as u32)
-                                    .collect(),
-                                32 => raw_buf
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|c| ((i32::from_be_bytes(*c) as f64) * bsc + bzr).max(0.0) as u32)
-                                    .collect(),
-                                _ => Vec::new(),
-                            };
+                            let decoded = decode_dq_hdu(&ext, &raw_buf);
                             if decoded.len() == total_voxels {
+                                decoded_bytes_used = decoded_bytes_used.saturating_add(need_decoded);
                                 dq_data = Some(decoded);
                             }
                         }
@@ -1111,54 +1581,9 @@ fn load_fits_cube_from_reader<R: Read>(
                     .saturating_mul(n_rows)
                     .saturating_add(ext.pcount as usize);
                 if tbl_bytes > 0 && tbl_bytes <= 16 * 1024 * 1024 {
-                    let mut raw_buf = vec![0u8; tbl_bytes];
-                    if reader.read_exact(&mut raw_buf).is_ok() {
-                        let rem = tbl_bytes % FITS_BLOCK_BYTES;
-                        if rem > 0 {
-                            let mut pad = vec![0u8; FITS_BLOCK_BYTES - rem];
-                            let _ = reader.read_exact(&mut pad);
-                        }
-                        // Decode first D/E vector column matching the spectral axis length (or any axis)
-                        let mut col_off = 0usize;
-                        for tf in &ext.tform {
-                            let s = tf.trim();
-                            let Some(pos) = s.find(|c: char| c.is_ascii_alphabetic()) else {
-                                break;
-                            };
-                            let rep = if pos == 0 { 1 } else { s[..pos].parse::<usize>().unwrap_or(0) };
-                            let code = s.as_bytes()[pos] as char;
-                            let (eb, col_w) = match code {
-                                'L' | 'B' | 'A' => (1, rep),
-                                'X' => (0, rep.div_ceil(8)),
-                                'I' => (2, rep * 2),
-                                'J' | 'E' => (4, rep * 4),
-                                'K' | 'D' | 'C' | 'P' => (8, rep * 8),
-                                'M' | 'Q' => (16, rep * 16),
-                                _ => break,
-                            };
-                            if (code == 'D' || code == 'E')
-                                && rep == hdr.dims_3d[2]
-                                && col_off + col_w <= raw_buf.len()
-                            {
-                                let mut tab = Vec::with_capacity(rep);
-                                for k in 0..rep {
-                                    let p = col_off + k * eb;
-                                    let v = if code == 'D' {
-                                        f64::from_be_bytes([
-                                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
-                                            raw_buf[p + 4], raw_buf[p + 5], raw_buf[p + 6], raw_buf[p + 7],
-                                        ])
-                                    } else {
-                                        f32::from_be_bytes([
-                                            raw_buf[p], raw_buf[p + 1], raw_buf[p + 2], raw_buf[p + 3],
-                                        ]) as f64
-                                    };
-                                    tab.push(v);
-                                }
-                                wcs_tab_wave = Some(tab);
-                                break;
-                            }
-                            col_off += col_w;
+                    if let Ok(raw_buf) = read_padded_hdu_payload(reader, tbl_bytes) {
+                        if let Some(tab) = decode_wcstab_hdu(&ext, &raw_buf, hdr.dims_3d[2])? {
+                            wcs_tab_wave = Some(tab);
                         }
                         continue;
                     } else {
@@ -1882,5 +2307,249 @@ mod tests {
         assert!((hdr2.cd_matrix[0][1] - (0.0002 * s)).abs() < 1e-12);
         assert!((hdr2.cd_matrix[1][0] - (0.0004 * s)).abs() < 1e-12);
         assert!((hdr2.cd_matrix[1][1] - (0.0004 * s)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pixel_to_world_swapped_axes_arcsec_tan_sip_car_and_wcstab_interp() {
+        // 1. Swapped (DEC--TAN, RA---TAN) cube
+        let swapped_cube = FitsCube3D {
+            nx: 10,
+            ny: 10,
+            nz: 4,
+            data: vec![0.0; 400],
+            vmin: 0.0,
+            vmax: 0.0,
+            finite_count: 400,
+            ctype: ["DEC--TAN".into(), "RA---TAN".into(), "WAVE-TAB".into()],
+            cunit: ["deg".into(), "deg".into(), "Angstrom".into()],
+            crval: [30.0, 150.0, 5000.0], // axis0=Dec=30, axis1=RA=150
+            cdelt: [0.01, -0.01, 1.0],
+            crpix: [5.0, 5.0, 1.0],
+            cd_matrix: [[0.01, 0.0, 0.0], [0.0, -0.01, 0.0], [0.0, 0.0, 1.0]],
+            unit: "Jy".into(),
+            object: "Swapped".into(),
+            telescope: "Test".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: Some(vec![5000.0, 5010.0, 5030.0, 5060.0]),
+        };
+        // At reference pixel (x=4, y=4) -> Dec=30, RA=150; at z=1.5 -> midpoint(5010, 5030) = 5020
+        let (dec0, ra0, w_mid) = swapped_cube.pixel_to_world(4.0, 4.0, 1.5);
+        assert!((dec0 - 30.0).abs() < 1e-9);
+        assert!((ra0 - 150.0).abs() < 1e-9);
+        assert!((w_mid - 5020.0).abs() < 1e-9);
+        // Step +10 px along axis 1 (RA) -> delta RA ~= -0.1 / cos(30 deg) ~= -0.11547 deg
+        let (dec1, ra1, _) = swapped_cube.pixel_to_world(4.0, 14.0, 0.0);
+        assert!((dec1 - 30.0).abs() < 1e-3);
+        let expected_dra = -0.1 / 30.0_f64.to_radians().cos();
+        assert!((ra1 - (150.0 + expected_dra)).abs() < 1e-4);
+
+        // 2. Arcsec CUNIT1/2 + RA---TAN-SIP
+        let arcsec_cube = FitsCube3D {
+            nx: 10,
+            ny: 10,
+            nz: 1,
+            data: vec![0.0; 100],
+            vmin: 0.0,
+            vmax: 0.0,
+            finite_count: 100,
+            ctype: ["RA---TAN-SIP".into(), "DEC--TAN-SIP".into(), "".into()],
+            cunit: ["arcsec".into(), "arcsec".into(), "".into()],
+            crval: [180.0 * 3600.0, 60.0 * 3600.0, 0.0],
+            cdelt: [-36.0, 36.0, 1.0], // 36 arcsec = 0.01 deg
+            crpix: [5.0, 5.0, 1.0],
+            cd_matrix: [[-36.0, 0.0, 0.0], [0.0, 36.0, 0.0], [0.0, 0.0, 1.0]],
+            unit: "Jy".into(),
+            object: "ArcsecSip".into(),
+            telescope: "JWST".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let (ra_s, dec_s, _) = arcsec_cube.pixel_to_world(14.0, 4.0, 0.0);
+        // +10 px in x -> xi = -360 arcsec = -0.1 deg; at dec=60 deg, cos(60)=0.5 => dRA ~= -0.2 deg
+        assert!((dec_s - 60.0).abs() < 1e-3);
+        assert!((ra_s - 179.8).abs() < 1e-3, "expected ~179.8 deg, got {ra_s}");
+
+        // 3. -CAR projection at dec=60 deg (spherical Euler rotation, not planar)
+        let mut car_cube = arcsec_cube.clone();
+        car_cube.ctype = ["RA---CAR".into(), "DEC--CAR".into(), "".into()];
+        car_cube.cunit = ["deg".into(), "deg".into(), "".into()];
+        car_cube.crval = [180.0, 60.0, 0.0];
+        car_cube.cd_matrix = [[-0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 1.0]];
+        let (ra_c, dec_c, _) = car_cube.pixel_to_world(14.0, 4.0, 0.0);
+        assert!((ra_c - 178.0).abs() < 0.05, "CAR at dec=60 should divide by cos(60), got {ra_c}");
+        assert!((dec_c - 60.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_continue_long_string_cards_and_zimage_diagnostic() {
+        // CONTINUE long-string card reconstruction across 3 cards
+        let fits_cont = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "OBJECT  = 'Abell 2744 &'",
+                "CONTINUE  'Pandora''s &'",
+                "CONTINUE  'Cluster'",
+            ],
+            &[0u8; 16],
+        );
+        let hdr = parse_fits_header_from_reader(&mut Cursor::new(&fits_cont)).unwrap();
+        assert_eq!(hdr.object, "Abell 2744 Pandora's Cluster");
+
+        // ZIMAGE = T tile-compressed BINTABLE produces explicit diagnostic error
+        let mut zfits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                    8",
+                "NAXIS   =                    0",
+                "EXTEND  =                    T",
+            ],
+            &[],
+        );
+        zfits.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    8",
+                "NAXIS2  =                    1",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "ZIMAGE  =                    T",
+                "ZCMPTYPE= 'RICE_1  '",
+            ],
+            &[0u8; 8],
+        ));
+        let err = parse_fits_header_from_reader(&mut Cursor::new(&zfits)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ZIMAGE=T") && msg.contains("RICE_1"),
+            "expected explicit tile-compressed diagnostic, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_wcstab_overflow_row_oriented_prescience_err_dq_bit31_and_pc_sign() {
+        // 1. Crafted huge TFORM1='2305843009213693952D' returns IoError instead of panicking
+        let mut bad_wcstab = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    1",
+                "NAXIS2  =                    1",
+                "NAXIS3  =                    2",
+            ],
+            &[0u8; 8],
+        );
+        bad_wcstab.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                   16",
+                "NAXIS2  =                    1",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "EXTNAME = 'WCS-TAB '",
+                "TFORM1  = '2305843009213693952D'",
+            ],
+            &[0u8; 16],
+        ));
+        let err = parse_fits_cube_from_bytes(&bad_wcstab).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "got: {err}");
+
+        // 2. Pre-science ERR + BITPIX=32 DQ (with bit 31 = 0x80000000) + row-oriented WCS-TAB
+        let mut mef = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                    8",
+                "NAXIS   =                    0",
+                "EXTEND  =                    T",
+            ],
+            &[],
+        );
+        // Pre-science ERR HDU (2 voxels: 0.25, 0.5)
+        let mut err_pay = Vec::new();
+        err_pay.extend_from_slice(&0.25_f32.to_be_bytes());
+        err_pay.extend_from_slice(&0.5_f32.to_be_bytes());
+        mef.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'IMAGE   '",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    1",
+                "NAXIS2  =                    1",
+                "NAXIS3  =                    2",
+                "EXTNAME = 'ERR     '",
+            ],
+            &err_pay,
+        ));
+        // Pre-science DQ HDU with BITPIX=32 and bit 31 set (0x80000001)
+        let mut dq_pay = Vec::new();
+        dq_pay.extend_from_slice(&0x8000_0001_u32.to_be_bytes());
+        dq_pay.extend_from_slice(&0_u32.to_be_bytes());
+        mef.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'IMAGE   '",
+                "BITPIX  =                   32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    1",
+                "NAXIS2  =                    1",
+                "NAXIS3  =                    2",
+                "EXTNAME = 'DQ      '",
+            ],
+            &dq_pay,
+        ));
+        // Science HDU with PC3_3 = -1.0 and omitted CDELT3
+        let mut sci_pay = Vec::new();
+        sci_pay.extend_from_slice(&1.0_f32.to_be_bytes());
+        sci_pay.extend_from_slice(&2.0_f32.to_be_bytes());
+        mef.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'IMAGE   '",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    1",
+                "NAXIS2  =                    1",
+                "NAXIS3  =                    2",
+                "EXTNAME = 'SCI     '",
+                "PC3_3   =                 -1.0",
+            ],
+            &sci_pay,
+        ));
+        // Row-oriented WCS-TAB (NAXIS2 = 2, TFORM1 = '1D')
+        let mut tab_pay = Vec::new();
+        tab_pay.extend_from_slice(&5000.0_f64.to_be_bytes());
+        tab_pay.extend_from_slice(&5050.0_f64.to_be_bytes());
+        mef.extend_from_slice(&build_fits_bytes(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    8",
+                "NAXIS2  =                    2",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "EXTNAME = 'WCS-TAB '",
+                "TFORM1  = '1D      '",
+            ],
+            &tab_pay,
+        ));
+
+        let cube = parse_fits_cube_from_bytes(&mef).unwrap();
+        assert_eq!(cube.err_data.as_deref(), Some(&[0.25_f32, 0.5_f32][..]));
+        assert_eq!(cube.dq_data.as_deref(), Some(&[0x8000_0001_u32, 0_u32][..]));
+        assert_eq!(cube.wcs_tab_wave.as_deref(), Some(&[5000.0, 5050.0][..]));
+        assert!((cube.cdelt[2] - (-1.0)).abs() < 1e-12, "PC3_3=-1 without CDELT3 must give cdelt[2]=-1");
     }
 }

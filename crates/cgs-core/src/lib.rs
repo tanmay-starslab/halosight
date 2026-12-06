@@ -860,10 +860,12 @@ pub use proto_disk::{
     SnowlineInfo, VelocityKinkProfilePoint, T_SNOW_CO2_K, T_SNOW_CO_K, T_SNOW_H2O_K, T_SNOW_N2_K,
 };
 pub use radex_toolkit::{
-    detect_radex_bridge, einstein_a_linear_rotor, escape_probability, generate_radex_inp,
-    generate_run_despotic_py, rotational_energy_k, run_radex_studio, transition_freq_ghz,
-    RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest, RadexRunResponse,
-    RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
+    compute_observed_sled_comparison, compute_radiation_temperature_k, detect_radex_bridge,
+    detect_radex_bridge_with_python, einstein_a_linear_rotor, escape_probability,
+    generate_radex_inp, generate_run_despotic_py, probe_radex_binary, rotational_energy_k,
+    run_radex_studio, transition_freq_ghz, ObservedSledComparison, ObservedSledPoint,
+    ObservedSledResidual, RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest,
+    RadexRunResponse, RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
 };
 pub use radio::{
     compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
@@ -1080,8 +1082,9 @@ pub use voigt_fit::{
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
     voxelize_multilevel_with_stretch, voxelize_single_level_with_bounds,
-    voxelize_single_level_with_stretch, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_single_level_with_stretch, voxelize_single_level_with_stretch_and_bounds,
+    MultilevelLevel, MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField,
+    VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,

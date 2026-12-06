@@ -440,6 +440,7 @@ pub struct CachedTelemetryStats {
 
 pub struct CachedVoronoiIndex {
     pub snapshot_version: u64,
+    pub seq: u64,
     pub target_kpc: [f64; 3],
     pub half_extent_kpc: Option<f64>,
     pub index: Arc<LocalVoronoiIndex>,
@@ -452,6 +453,9 @@ pub struct AppState {
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
     pub superres_seq: Arc<AtomicU64>,
+    pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
+    /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
+    pub superres_render_sem: Arc<tokio::sync::Semaphore>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub svo_inflight: svo_api::SvoInflightMap,
@@ -469,6 +473,7 @@ pub struct AppState {
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
+    pub catalog_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_ifu_gen: Arc<AtomicU64>,
@@ -556,6 +561,10 @@ pub struct AppState {
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
     pub(crate) ray_cast_test_gate: Arc<Mutex<Option<routes_spectra::RayCastTestGate>>>,
+    /// Test-only one-shot synchronization gate for deterministically testing client-abort
+    /// cancellation in `local_viz_superres_handler` without wall-clock races.
+    #[cfg(test)]
+    pub(crate) superres_test_gate: Arc<Mutex<Option<routes_volume::SuperresTestGate>>>,
     /// Test-only RAII cleanup guards for any `test_temp::unique_test_dir` paths passed into
     /// `AppState::new`, so server tests never leak unique directories in `/tmp`.
     #[cfg(test)]
@@ -607,6 +616,10 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
+            superres_streams: Arc::new(Mutex::new(HashMap::new())),
+            superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_volume::MAX_CONCURRENT_SUPERRES_RENDERS,
+            )),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             svo_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -630,6 +643,7 @@ impl AppState {
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
+            catalog_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
             active_ifu_gen: Arc::new(AtomicU64::new(0)),
@@ -695,6 +709,8 @@ impl AppState {
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            superres_test_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             _test_temp_guards: test_temp_guards,
         }
     }
@@ -728,6 +744,29 @@ impl AppState {
     /// Read the latest Voronoi super-resolution sequence ID.
     pub fn current_superres_seq(&self) -> u64 {
         self.superres_seq.load(Ordering::SeqCst)
+    }
+
+    /// Return the per-stream cancellation counter for `stream_key`, preventing unrelated
+    /// clients, tabs, `demo_voronoi`, or `object_id` requests from cancelling each other.
+    pub fn superres_stream_token(&self, stream_key: &str) -> Arc<AtomicU64> {
+        const MAX_SUPERRES_STREAMS: usize = 256;
+        let Ok(mut guard) = self.superres_streams.lock() else {
+            return Arc::new(AtomicU64::new(0));
+        };
+        if let Some(tok) = guard.get(stream_key) {
+            return Arc::clone(tok);
+        }
+        if guard.len() >= MAX_SUPERRES_STREAMS {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+            if guard.len() >= MAX_SUPERRES_STREAMS {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
+        }
+        let tok = Arc::new(AtomicU64::new(0));
+        guard.insert(stream_key.to_string(), Arc::clone(&tok));
+        tok
     }
 
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
@@ -1249,6 +1288,9 @@ impl AppState {
         }
         if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
             inflight.clear();
+        }
+        if let Ok(mut voronoi) = self.voronoi_index_cache.write() {
+            *voronoi = None;
         }
     }
 
@@ -2325,6 +2367,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/radex/status",
             get(radex_toolkit_api::radex_status_handler),
+        )
+        .route(
+            "/api/toolkits/radex/upload",
+            post(radex_toolkit_api::radex_upload_handler),
         )
         // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
         .route(

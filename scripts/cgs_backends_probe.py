@@ -320,16 +320,14 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         toolkit_id="radex",
         name="RADEX",
         category="Galaxy, ISM & Stars",
-        import_name="spectralradex",
-        pip_package="spectralradex",
-        # PyPI has wheels for CPython 3.9-3.11 only; the git source builds with numpy.distutils
-        # (removed in Python 3.12) and needs a Fortran compiler, so it is not a better default.
-        install_cmd="pip install spectralradex",
-        upgrade_cmd="pip install --upgrade spectralradex",
-        mamba_cmd="pip install spectralradex",
+        import_name="pythonradex",
+        pip_package="pythonradex",
+        install_cmd="pip install pythonradex",
+        upgrade_cmd="pip install --upgrade pythonradex",
+        mamba_cmd="pip install pythonradex",
         binary_names=("radex",),
-        min_version="0.3.0",
-        supported_extensions=(".dat", ".csv", ".fits"),
+        min_version="3.0.0",
+        supported_extensions=(".dat", ".csv", ".fits", ".hdf5", ".h5"),
     ),
     BackendSpec(
         id="galfit",
