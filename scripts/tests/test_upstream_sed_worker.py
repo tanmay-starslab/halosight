@@ -28,12 +28,12 @@ def _run_worker(mode: str, payload: dict | None = None) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def test_status_probes_all_12_upstream_packages() -> None:
+def test_status_probes_all_11_upstream_packages() -> None:
     rc, out, err = _run_worker("status")
     assert rc == 0, err
     data = json.loads(out)
-    assert data["total_count"] == 12
-    assert len(data["packages"]) == 12
+    assert data["total_count"] == 11
+    assert len(data["packages"]) == 11
     names = {p["name"] for p in data["packages"]}
     assert names == {
         "msaexp",
@@ -43,12 +43,12 @@ def test_status_probes_all_12_upstream_packages() -> None:
         "prospect",
         "bagpipes",
         "ppxf",
-        "lenstronomy",
         "emcee",
         "dynesty",
         "nautilus",
         "astropy",
     }
+    assert "lenstronomy" not in names
     assert isinstance(data["python_version"], str) and data["python_version"]
 
 
@@ -191,7 +191,7 @@ def test_resample_weighted_posterior_preserves_dynesty_weights() -> None:
     assert p50 == pytest.approx(10.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["msaexp", "grizli", "galapy", "dsps", "prospector", "bagpipes", "ppxf", "lenstronomy"])
+@pytest.mark.parametrize("engine", ["msaexp", "grizli", "galapy", "dsps", "prospector", "bagpipes", "ppxf"])
 def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> None:
     rc, out, err = _run_worker(
         "run",
@@ -224,11 +224,27 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
         assert "volume  = {521}" in data["bibtex"]
         assert "pages   = {1741-1756}" in data["bibtex"]
     if engine == "ppxf":
-        assert data["engine_mode"] in ("upstream", "analytical_preview")
+        assert data["engine_mode"] == "analytical_preview"
         assert "10.1093/mnras/stad2597" in data["bibtex"]
         assert "Cappellari2017MNRAS.466..798C" in data["bibtex"]
         assert "10.1093/mnras/stw3020" in data["bibtex"]
         assert "ppxf_util.log_rebin" in data["reproducible_script"]
+
+
+def test_run_rejects_lenstronomy_in_sed_workbench() -> None:
+    rc, _out, err = _run_worker(
+        "run",
+        {
+            "engine": "lenstronomy",
+            "sampler": "auto",
+            "data_kind": "photometry",
+            "n_walkers": 8,
+            "n_steps": 20,
+            "seed": 17,
+        },
+    )
+    assert rc != 0
+    assert "Unsupported" in err or "lenstronomy" in err
 
 
 @pytest.mark.parametrize("sampler", ["emcee", "dynesty"])

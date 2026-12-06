@@ -149,6 +149,9 @@ impl LenstronomyPreset {
                 source_pa_deg: 20.0,
                 fov_half_arcsec: 3.6,
                 grid_size: 64,
+                engine_mode: None,
+                observed_images: None,
+                observed_cutout: None,
             },
             Self::He0435Cross => LenstronomyToolkitRequest {
                 preset: Some(self.id().to_string()),
@@ -174,6 +177,9 @@ impl LenstronomyPreset {
                 source_pa_deg: 0.0,
                 fov_half_arcsec: 2.8,
                 grid_size: 64,
+                engine_mode: None,
+                observed_images: None,
+                observed_cutout: None,
             },
             Self::SlacsEinsteinRing => LenstronomyToolkitRequest {
                 preset: Some(self.id().to_string()),
@@ -199,6 +205,9 @@ impl LenstronomyPreset {
                 source_pa_deg: 35.0,
                 fov_half_arcsec: 3.2,
                 grid_size: 64,
+                engine_mode: None,
+                observed_images: None,
+                observed_cutout: None,
             },
             Self::Wfi2033Subhalo => LenstronomyToolkitRequest {
                 preset: Some(self.id().to_string()),
@@ -224,6 +233,9 @@ impl LenstronomyPreset {
                 source_pa_deg: -15.0,
                 fov_half_arcsec: 2.8,
                 grid_size: 64,
+                engine_mode: None,
+                observed_images: None,
+                observed_cutout: None,
             },
             Self::B1608Double => LenstronomyToolkitRequest {
                 preset: Some(self.id().to_string()),
@@ -249,9 +261,48 @@ impl LenstronomyPreset {
                 source_pa_deg: 10.0,
                 fov_half_arcsec: 2.8,
                 grid_size: 64,
+                engine_mode: None,
+                observed_images: None,
+                observed_cutout: None,
             },
         }
     }
+}
+
+/// User-uploaded observed multiple-image astrometry / flux / time-delay entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLensImage {
+    #[serde(default)]
+    pub label: String,
+    pub x_arcsec: f64,
+    pub y_arcsec: f64,
+    #[serde(default)]
+    pub flux_ratio: Option<f64>,
+    #[serde(default)]
+    pub time_delay_days: Option<f64>,
+}
+
+/// User-uploaded observed 2D lens cutout (from FITS or HDF5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLensCutout {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub grid_size: usize,
+    #[serde(default)]
+    pub fov_half_arcsec: Option<f64>,
+    pub pixels: Vec<f64>,
+}
+
+/// Residual summary comparing model predictions against uploaded observed lens data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLensComparison {
+    pub n_observed_images: usize,
+    pub matched_images: usize,
+    pub astrometric_rms_arcsec: Option<f64>,
+    pub time_delay_rms_days: Option<f64>,
+    pub cutout_rms_residual: Option<f64>,
+    pub cutout_chi2_reduced: Option<f64>,
+    pub source_name: Option<String>,
 }
 
 /// Request parameters for the `lenstronomy` Strong Lensing Studio.
@@ -301,8 +352,17 @@ pub struct LenstronomyToolkitRequest {
     pub source_pa_deg: f64,
     /// Half-width of the square image-plane field of view [arcsec].
     pub fov_half_arcsec: f64,
-    /// Square grid resolution N x N (clamped to 32..=96).
+    /// Square grid resolution N x N (clamped to 32..=96; 0 is rejected).
     pub grid_size: usize,
+    /// Requested execution mode: `"auto"` (default), `"upstream"`, or `"preview"`.
+    #[serde(default)]
+    pub engine_mode: Option<String>,
+    /// Optional uploaded observed multiple-image positions/delays for residual comparison.
+    #[serde(default)]
+    pub observed_images: Option<Vec<ObservedLensImage>>,
+    /// Optional uploaded observed 2D FITS/HDF5 cutout for residual comparison.
+    #[serde(default)]
+    pub observed_cutout: Option<ObservedLensCutout>,
 }
 
 impl Default for LenstronomyToolkitRequest {
@@ -401,6 +461,11 @@ pub struct LenstronomySummary {
 pub struct LenstronomyToolkitResponse {
     pub preset_id: Option<String>,
     pub preset_label: String,
+    pub engine_mode: String,
+    pub engine_used: String,
+    pub engine_label: String,
+    pub upstream_version: Option<String>,
+    pub fallback_reason: Option<String>,
     pub grid_size: usize,
     pub fov_half_arcsec: f64,
     pub pixel_scale_arcsec: f64,
@@ -422,6 +487,9 @@ pub struct LenstronomyToolkitResponse {
     pub fermat_potential_map: Vec<f64>,
     /// Flattened N x N deflection magnitude |alpha(x, y)| [arcsec].
     pub deflection_mag_map: Vec<f64>,
+    /// Optional comparison against uploaded observed positions or 2D cutout.
+    #[serde(default)]
+    pub observed_comparison: Option<ObservedLensComparison>,
     /// Reproducible Python script using `lenstronomy`.
     pub run_lenstronomy_py: String,
     /// Canonical BibTeX citations.
@@ -931,28 +999,54 @@ fn extract_zero_contour(field: &[f64], n: usize, fov: f64) -> Vec<CurvePoint2D> 
                 }
             }
         }
+        // Right boundary edge (ix = n - 1)
+        let v0 = field[row0 + n - 1];
+        let v1 = field[row1 + n - 1];
+        if (v0 <= 0.0 && v1 > 0.0) || (v0 > 0.0 && v1 <= 0.0) {
+            let t = -v0 / (v1 - v0);
+            if t.is_finite() {
+                pts.push(CurvePoint2D {
+                    x: fov,
+                    y: y0 + t.clamp(0.0, 1.0) * step,
+                });
+            }
+        }
+    }
+    // Top boundary edge (iy = n - 1)
+    let top_row = (n - 1) * n;
+    for ix in 0..(n - 1) {
+        let x0 = -fov + (ix as f64) * step;
+        let v0 = field[top_row + ix];
+        let v1 = field[top_row + ix + 1];
+        if (v0 <= 0.0 && v1 > 0.0) || (v0 > 0.0 && v1 <= 0.0) {
+            let t = -v0 / (v1 - v0);
+            if t.is_finite() {
+                pts.push(CurvePoint2D {
+                    x: x0 + t.clamp(0.0, 1.0) * step,
+                    y: fov,
+                });
+            }
+        }
     }
     pts
 }
 
-/// Solve the lens equation `theta - alpha(theta) = beta` for all point-source multiple images.
-fn solve_multiple_images(
+/// Collect local minima of `|theta - alpha(theta) - beta|^2` on a square mesh over `[-half_win, +half_win]`.
+fn collect_mesh_seeds(
     model: &CompositeLensModel,
     beta_x: f64,
     beta_y: f64,
-    fov: f64,
-    d_dt_mpc: f64,
-) -> Vec<LensedImageSolution> {
-    let search_n = 72usize;
-    let search_fov = fov.max(model.theta_e * 2.4);
-    let step = (2.0 * search_fov) / ((search_n - 1) as f64);
-
+    half_win: f64,
+    search_n: usize,
+    seeds: &mut Vec<(f64, f64)>,
+) {
+    let step = (2.0 * half_win) / ((search_n - 1) as f64);
     let mut err2_grid = vec![0.0_f64; search_n * search_n];
     for iy in 0..search_n {
-        let y = -search_fov + (iy as f64) * step;
+        let y = -half_win + (iy as f64) * step;
         let row = iy * search_n;
         for ix in 0..search_n {
-            let x = -search_fov + (ix as f64) * step;
+            let x = -half_win + (ix as f64) * step;
             let (ax, ay) = model.eval_deflection(x, y);
             let rx = (x - ax) - beta_x;
             let ry = (y - ay) - beta_y;
@@ -960,9 +1054,7 @@ fn solve_multiple_images(
         }
     }
 
-    // Collect local minima on the coarse grid as Newton-Raphson seeds
     let err2_thresh = (2.5 * step) * (2.5 * step);
-    let mut seeds: Vec<(f64, f64)> = Vec::with_capacity(16);
     for iy in 1..(search_n - 1) {
         let row_prev = (iy - 1) * search_n;
         let row = iy * search_n;
@@ -981,16 +1073,40 @@ fn solve_multiple_images(
                 && err2_grid[row_next + ix] >= c
                 && err2_grid[row_next + ix + 1] >= c
             {
-                let x = -search_fov + (ix as f64) * step;
-                let y = -search_fov + (iy as f64) * step;
+                let x = -half_win + (ix as f64) * step;
+                let y = -half_win + (iy as f64) * step;
                 seeds.push((x, y));
             }
         }
     }
+}
+
+/// Solve the lens equation `theta - alpha(theta) = beta` for all point-source multiple images.
+fn solve_multiple_images(
+    model: &CompositeLensModel,
+    beta_x: f64,
+    beta_y: f64,
+    fov: f64,
+    d_dt_mpc: f64,
+) -> Vec<LensedImageSolution> {
+    let search_n = 72usize;
+    let beta_r = beta_x.hypot(beta_y);
+    // Adaptive inner window scaled to theta_E so small-theta_E / large-FOV quads are never dropped.
+    let inner_fov = (2.5 * model.theta_e).max(beta_r + 1.5 * model.theta_e);
+    let outer_fov = fov.max(model.theta_e * 2.4);
+
+    let mut seeds: Vec<(f64, f64)> = Vec::with_capacity(32);
+    collect_mesh_seeds(model, beta_x, beta_y, inner_fov, search_n, &mut seeds);
+    if outer_fov > inner_fov * 1.15 {
+        collect_mesh_seeds(model, beta_x, beta_y, outer_fov, search_n, &mut seeds);
+    }
 
     // Polish each seed via damped 2D Newton-Raphson with exact analytical Jacobian,
     // carrying the accepted line-search LensEval forward to avoid redundant evals.
-    let bound_fov = search_fov * 1.5;
+    let bound_fov = outer_fov.max(inner_fov) * 1.5;
+    let max_nr_step = (0.35 * model.theta_e).clamp(0.08, 0.35);
+    let core_cut_r = (0.03 * model.theta_e).clamp(0.004, 0.03);
+    let dup_tol = (0.025 * model.theta_e).clamp(0.005, 0.025);
     let mut roots: Vec<(f64, f64, f64, LensEval)> = Vec::with_capacity(8);
     for (sx, sy) in seeds {
         let mut x = sx;
@@ -1016,7 +1132,11 @@ fn solve_multiple_images(
             let dx = (a22 * fx - a12 * fy) * inv_det;
             let dy = (-a12 * fx + a11 * fy) * inv_det;
             let step_len = dx.hypot(dy);
-            let scale = if step_len > 0.35 { 0.35 / step_len } else { 1.0 };
+            let scale = if step_len > max_nr_step {
+                max_nr_step / step_len
+            } else {
+                1.0
+            };
 
             // Backtracking line search
             let mut alpha_ls = 1.0;
@@ -1052,13 +1172,14 @@ fn solve_multiple_images(
 
         if best_res < 1.5e-3 && x.is_finite() && y.is_finite() {
             // Filter out infinitely demagnified central cusp artifact of singular SIE
-            if (x * x + y * y) < (0.03 * 0.03) && ev.signed_magnification().abs() < 0.05 {
+            if (x * x + y * y) < (core_cut_r * core_cut_r) && ev.signed_magnification().abs() < 0.05
+            {
                 continue;
             }
             let duplicate = roots.iter().any(|&(rx, ry, _, _)| {
                 let dx = rx - x;
                 let dy = ry - y;
-                dx * dx + dy * dy < (0.025 * 0.025)
+                dx * dx + dy * dy < (dup_tol * dup_tol)
             });
             if !duplicate {
                 roots.push((x, y, best_res, ev));
@@ -1242,22 +1363,28 @@ fn build_run_lenstronomy_script(
         "beta_x, beta_y = {:.4}, {:.4}",
         req.source_x_arcsec, req.source_y_arcsec
     );
+    let search_window = (2.0 * req.fov_half_arcsec).max(4.8 * req.theta_e_arcsec);
+    let min_dist = (req.theta_e_arcsec * 0.12).clamp(0.01, 0.05);
     let _ = writeln!(
         s,
-        "x_img, y_img = solver.image_position_from_source(beta_x, beta_y, kwargs_lens, min_distance=0.05, search_window={:.2})",
-        2.0 * req.fov_half_arcsec
+        "x_img, y_img = solver.image_position_from_source(beta_x, beta_y, kwargs_lens, min_distance={:.3}, search_window={:.2})",
+        min_dist, search_window
     );
     let _ = writeln!(
         s,
-        "t_days = lens_model.arrival_time(x_img, y_img, kwargs_lens)"
+        "t_days = lens_model.arrival_time(x_img, y_img, kwargs_lens) if len(x_img) > 0 else np.array([])"
     );
     let _ = writeln!(
         s,
-        "mag = lens_model.magnification(x_img, y_img, kwargs_lens)"
+        "mag = lens_model.magnification(x_img, y_img, kwargs_lens) if len(x_img) > 0 else np.array([])"
     );
     let _ = writeln!(
         s,
-        "print('Solved images:', len(x_img), 'Delta_t [days]:', np.round(t_days - np.min(t_days), 2))\n"
+        "dt_days = np.round(t_days - np.min(t_days), 2) if len(x_img) > 0 else np.array([])"
+    );
+    let _ = writeln!(
+        s,
+        "print('Solved images:', len(x_img), 'Delta_t [days]:', dt_days)\n"
     );
 
     let (se1, se2) = q_pa_to_e1_e2(req.source_axis_ratio, req.source_pa_deg);
@@ -1294,13 +1421,14 @@ fn require_finite(name: &str, v: f64) -> Result<f64, String> {
     }
 }
 
-/// Run the native Rust `lenstronomy` strong gravitational lensing engine.
+/// Strictly validate all physical domain bounds for a [`LenstronomyToolkitRequest`].
 ///
-/// Strictly validates `preset` (unknown non-empty preset returns `Err`) and rejects
-/// non-finite (`NaN`/`Inf`) numeric inputs before clamping to physical domains.
-pub fn run_lenstronomy_toolkit(
+/// Rejects unphysical values (`z_lens <= 0`, `z_source <= z_lens`, `theta_e_arcsec <= 0`,
+/// `axis_ratio_q <= 0 || > 1`, `omega_m <= 0 || > 1`, `h0_kms_mpc <= 0`, `grid_size == 0`, etc.)
+/// instead of silently clamping them to `200 OK`.
+pub fn validate_lenstronomy_request(
     raw_req: &LenstronomyToolkitRequest,
-) -> Result<LenstronomyToolkitResponse, String> {
+) -> Result<(Option<LenstronomyPreset>, LenstronomyToolkitRequest), String> {
     let resolved_preset = match raw_req.preset.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match LenstronomyPreset::from_name(raw) {
             Some(p) => Some(p),
@@ -1311,39 +1439,106 @@ pub fn run_lenstronomy_toolkit(
         _ => None,
     };
 
-    let z_lens = require_finite("z_lens", raw_req.z_lens)?.clamp(0.02, 2.5);
-    let z_source = require_finite("z_source", raw_req.z_source)?.clamp(z_lens + 0.05, 6.0);
-    let h0_kms_mpc = require_finite("h0_kms_mpc", raw_req.h0_kms_mpc)?.clamp(40.0, 100.0);
-    let omega_m = require_finite("omega_m", raw_req.omega_m)?.clamp(0.10, 0.60);
-    let theta_e_arcsec =
-        require_finite("theta_e_arcsec", raw_req.theta_e_arcsec)?.clamp(0.15, 5.0);
-    let axis_ratio_q = require_finite("axis_ratio_q", raw_req.axis_ratio_q)?.clamp(0.25, 1.0);
+    let z_lens = require_finite("z_lens", raw_req.z_lens)?;
+    if z_lens <= 0.0 || z_lens > 10.0 {
+        return Err(format!(
+            "Parameter 'z_lens' must be in (0, 10], got {z_lens}."
+        ));
+    }
+    let z_source = require_finite("z_source", raw_req.z_source)?;
+    if z_source <= z_lens || z_source > 20.0 {
+        return Err(format!(
+            "Parameter 'z_source' must satisfy z_lens < z_source <= 20 (got z_lens={z_lens}, z_source={z_source})."
+        ));
+    }
+    let h0_kms_mpc = require_finite("h0_kms_mpc", raw_req.h0_kms_mpc)?;
+    if h0_kms_mpc <= 0.0 || h0_kms_mpc > 200.0 {
+        return Err(format!(
+            "Parameter 'h0_kms_mpc' must be in (0, 200], got {h0_kms_mpc}."
+        ));
+    }
+    let omega_m = require_finite("omega_m", raw_req.omega_m)?;
+    if omega_m <= 0.0 || omega_m > 1.0 {
+        return Err(format!(
+            "Parameter 'omega_m' must be in (0, 1], got {omega_m}."
+        ));
+    }
+    let theta_e_arcsec = require_finite("theta_e_arcsec", raw_req.theta_e_arcsec)?;
+    if theta_e_arcsec <= 0.0 || theta_e_arcsec > 20.0 {
+        return Err(format!(
+            "Parameter 'theta_e_arcsec' must be in (0, 20], got {theta_e_arcsec}."
+        ));
+    }
+    let axis_ratio_q = require_finite("axis_ratio_q", raw_req.axis_ratio_q)?;
+    if axis_ratio_q <= 0.0 || axis_ratio_q > 1.0 {
+        return Err(format!(
+            "Parameter 'axis_ratio_q' must be in (0, 1], got {axis_ratio_q}."
+        ));
+    }
     let lens_pa_deg = require_finite("lens_pa_deg", raw_req.lens_pa_deg)?.clamp(-180.0, 180.0);
-    let gamma_ext = require_finite("gamma_ext", raw_req.gamma_ext)?.clamp(0.0, 0.35);
+    let gamma_ext = require_finite("gamma_ext", raw_req.gamma_ext)?;
+    if gamma_ext < 0.0 || gamma_ext >= 1.0 {
+        return Err(format!(
+            "Parameter 'gamma_ext' must be in [0, 1), got {gamma_ext}."
+        ));
+    }
     let gamma_ext_pa_deg =
         require_finite("gamma_ext_pa_deg", raw_req.gamma_ext_pa_deg)?.clamp(-180.0, 180.0);
     let subhalo_log10_m200 =
-        require_finite("subhalo_log10_m200", raw_req.subhalo_log10_m200)?.clamp(7.0, 11.5);
-    let subhalo_c200 = require_finite("subhalo_c200", raw_req.subhalo_c200)?.clamp(4.0, 40.0);
+        require_finite("subhalo_log10_m200", raw_req.subhalo_log10_m200)?.clamp(5.0, 13.0);
+    let subhalo_c200 = require_finite("subhalo_c200", raw_req.subhalo_c200)?;
+    if subhalo_c200 <= 0.0 {
+        return Err(format!(
+            "Parameter 'subhalo_c200' must be strictly positive, got {subhalo_c200}."
+        ));
+    }
     let subhalo_x_arcsec =
-        require_finite("subhalo_x_arcsec", raw_req.subhalo_x_arcsec)?.clamp(-4.0, 4.0);
+        require_finite("subhalo_x_arcsec", raw_req.subhalo_x_arcsec)?.clamp(-10.0, 10.0);
     let subhalo_y_arcsec =
-        require_finite("subhalo_y_arcsec", raw_req.subhalo_y_arcsec)?.clamp(-4.0, 4.0);
+        require_finite("subhalo_y_arcsec", raw_req.subhalo_y_arcsec)?.clamp(-10.0, 10.0);
     let source_x_arcsec =
-        require_finite("source_x_arcsec", raw_req.source_x_arcsec)?.clamp(-3.0, 3.0);
+        require_finite("source_x_arcsec", raw_req.source_x_arcsec)?.clamp(-10.0, 10.0);
     let source_y_arcsec =
-        require_finite("source_y_arcsec", raw_req.source_y_arcsec)?.clamp(-3.0, 3.0);
-    let source_r_eff_arcsec =
-        require_finite("source_r_eff_arcsec", raw_req.source_r_eff_arcsec)?.clamp(0.04, 1.2);
-    let source_sersic_n =
-        require_finite("source_sersic_n", raw_req.source_sersic_n)?.clamp(0.5, 4.5);
-    let source_axis_ratio =
-        require_finite("source_axis_ratio", raw_req.source_axis_ratio)?.clamp(0.25, 1.0);
+        require_finite("source_y_arcsec", raw_req.source_y_arcsec)?.clamp(-10.0, 10.0);
+    let source_r_eff_arcsec = require_finite("source_r_eff_arcsec", raw_req.source_r_eff_arcsec)?;
+    if source_r_eff_arcsec <= 0.0 {
+        return Err(format!(
+            "Parameter 'source_r_eff_arcsec' must be strictly positive, got {source_r_eff_arcsec}."
+        ));
+    }
+    let source_sersic_n = require_finite("source_sersic_n", raw_req.source_sersic_n)?;
+    if source_sersic_n <= 0.0 || source_sersic_n > 10.0 {
+        return Err(format!(
+            "Parameter 'source_sersic_n' must be in (0, 10], got {source_sersic_n}."
+        ));
+    }
+    let source_axis_ratio = require_finite("source_axis_ratio", raw_req.source_axis_ratio)?;
+    if source_axis_ratio <= 0.0 || source_axis_ratio > 1.0 {
+        return Err(format!(
+            "Parameter 'source_axis_ratio' must be in (0, 1], got {source_axis_ratio}."
+        ));
+    }
     let source_pa_deg =
         require_finite("source_pa_deg", raw_req.source_pa_deg)?.clamp(-180.0, 180.0);
-    let fov_half_arcsec =
-        require_finite("fov_half_arcsec", raw_req.fov_half_arcsec)?.clamp(1.2, 10.0);
+    let fov_half_arcsec = require_finite("fov_half_arcsec", raw_req.fov_half_arcsec)?;
+    if fov_half_arcsec <= 0.0 || fov_half_arcsec > 30.0 {
+        return Err(format!(
+            "Parameter 'fov_half_arcsec' must be in (0, 30], got {fov_half_arcsec}."
+        ));
+    }
+    if raw_req.grid_size == 0 {
+        return Err("Parameter 'grid_size' must be a positive integer.".to_string());
+    }
     let grid_size = raw_req.grid_size.clamp(32, 96);
+
+    if let Some(ref mode) = raw_req.engine_mode {
+        let m = mode.trim().to_ascii_lowercase();
+        if !m.is_empty() && !matches!(m.as_str(), "auto" | "upstream" | "preview") {
+            return Err(format!(
+                "Parameter 'engine_mode' must be 'auto', 'upstream', or 'preview', got '{mode}'."
+            ));
+        }
+    }
 
     let req = LenstronomyToolkitRequest {
         preset: resolved_preset.map(|p| p.id().to_string()),
@@ -1352,24 +1547,177 @@ pub fn run_lenstronomy_toolkit(
         h0_kms_mpc,
         omega_m,
         theta_e_arcsec,
-        axis_ratio_q,
+        axis_ratio_q: axis_ratio_q.clamp(0.20, 1.0),
         lens_pa_deg,
-        gamma_ext,
+        gamma_ext: gamma_ext.clamp(0.0, 0.5),
         gamma_ext_pa_deg,
         subhalo_enabled: raw_req.subhalo_enabled,
         subhalo_log10_m200,
-        subhalo_c200,
+        subhalo_c200: subhalo_c200.clamp(2.0, 60.0),
         subhalo_x_arcsec,
         subhalo_y_arcsec,
         source_x_arcsec,
         source_y_arcsec,
-        source_r_eff_arcsec,
-        source_sersic_n,
-        source_axis_ratio,
+        source_r_eff_arcsec: source_r_eff_arcsec.clamp(0.01, 5.0),
+        source_sersic_n: source_sersic_n.clamp(0.3, 8.0),
+        source_axis_ratio: source_axis_ratio.clamp(0.20, 1.0),
         source_pa_deg,
-        fov_half_arcsec,
+        fov_half_arcsec: fov_half_arcsec.clamp(0.5, 20.0),
         grid_size,
+        engine_mode: raw_req.engine_mode.clone(),
+        observed_images: raw_req.observed_images.clone(),
+        observed_cutout: raw_req.observed_cutout.clone(),
     };
+    Ok((resolved_preset, req))
+}
+
+/// Generate the reproducible `run_lenstronomy.py` script for a validated request.
+pub fn generate_run_lenstronomy_script(
+    req: &LenstronomyToolkitRequest,
+    preset_tag: &str,
+    cosmo: &LensingCosmologySummary,
+) -> String {
+    let (e1, e2) = q_pa_to_e1_e2(req.axis_ratio_q, req.lens_pa_deg);
+    let (ext_sin, ext_cos) = (2.0 * req.gamma_ext_pa_deg.to_radians()).sin_cos();
+    let gamma1_ext = req.gamma_ext * ext_cos;
+    let gamma2_ext = req.gamma_ext * ext_sin;
+    build_run_lenstronomy_script(req, preset_tag, cosmo, e1, e2, gamma1_ext, gamma2_ext)
+}
+
+/// Compare solved multiple images and normalized lensed image against optional uploaded observed data.
+fn compare_observed_data(
+    images: &[LensedImageSolution],
+    lensed_image: &[f64],
+    grid_size: usize,
+    observed_images: Option<&[ObservedLensImage]>,
+    observed_cutout: Option<&ObservedLensCutout>,
+) -> Option<ObservedLensComparison> {
+    let has_imgs = observed_images.map(|v| !v.is_empty()).unwrap_or(false);
+    let has_cutout = observed_cutout
+        .map(|c| !c.pixels.is_empty() && c.grid_size >= 4)
+        .unwrap_or(false);
+    if !has_imgs && !has_cutout {
+        return None;
+    }
+
+    let mut n_observed_images = 0usize;
+    let mut matched_images = 0usize;
+    let mut astrometric_rms_arcsec = None;
+    let mut time_delay_rms_days = None;
+
+    if let Some(obs_imgs) = observed_images.filter(|v| !v.is_empty()) {
+        n_observed_images = obs_imgs.len();
+        if !images.is_empty() {
+            let mut pos_sq = Vec::with_capacity(obs_imgs.len());
+            let mut dt_sq = Vec::new();
+            for obs in obs_imgs {
+                if !obs.x_arcsec.is_finite() || !obs.y_arcsec.is_finite() {
+                    continue;
+                }
+                if let Some(nearest) = images.iter().min_by(|a, b| {
+                    let da = (a.x_arcsec - obs.x_arcsec).powi(2) + (a.y_arcsec - obs.y_arcsec).powi(2);
+                    let db = (b.x_arcsec - obs.x_arcsec).powi(2) + (b.y_arcsec - obs.y_arcsec).powi(2);
+                    da.total_cmp(&db)
+                }) {
+                    let d2 = (nearest.x_arcsec - obs.x_arcsec).powi(2)
+                        + (nearest.y_arcsec - obs.y_arcsec).powi(2);
+                    pos_sq.push(d2);
+                    if let Some(obs_dt) = obs.time_delay_days.filter(|v| v.is_finite()) {
+                        dt_sq.push((nearest.time_delay_days - obs_dt).powi(2));
+                    }
+                }
+            }
+            matched_images = pos_sq.len();
+            if !pos_sq.is_empty() {
+                astrometric_rms_arcsec =
+                    Some((pos_sq.iter().sum::<f64>() / pos_sq.len() as f64).sqrt());
+            }
+            if !dt_sq.is_empty() {
+                time_delay_rms_days = Some((dt_sq.iter().sum::<f64>() / dt_sq.len() as f64).sqrt());
+            }
+        }
+    }
+
+    let mut cutout_rms_residual = None;
+    let mut cutout_chi2_reduced = None;
+    let mut source_name = None;
+
+    if let Some(cut) = observed_cutout.filter(|c| c.grid_size >= 4 && c.pixels.len() == c.grid_size * c.grid_size) {
+        source_name = cut.name.clone();
+        let obs_n = cut.grid_size;
+        let mut resampled = vec![0.0_f64; grid_size * grid_size];
+        let mut peak = 0.0_f64;
+        for iy in 0..grid_size {
+            let fy = (iy as f64) * ((obs_n - 1) as f64) / ((grid_size - 1).max(1) as f64);
+            let y0 = (fy.floor() as usize).min(obs_n - 1);
+            let y1 = (y0 + 1).min(obs_n - 1);
+            let wy = fy - y0 as f64;
+            for ix in 0..grid_size {
+                let fx = (ix as f64) * ((obs_n - 1) as f64) / ((grid_size - 1).max(1) as f64);
+                let x0 = (fx.floor() as usize).min(obs_n - 1);
+                let x1 = (x0 + 1).min(obs_n - 1);
+                let wx = fx - x0 as f64;
+                let v00 = cut.pixels[y0 * obs_n + x0];
+                let v10 = cut.pixels[y0 * obs_n + x1];
+                let v01 = cut.pixels[y1 * obs_n + x0];
+                let v11 = cut.pixels[y1 * obs_n + x1];
+                let val = v00 * (1.0 - wy) * (1.0 - wx)
+                    + v10 * (1.0 - wy) * wx
+                    + v01 * wy * (1.0 - wx)
+                    + v11 * wy * wx;
+                let clean = if val.is_finite() { val } else { 0.0 };
+                if clean.abs() > peak {
+                    peak = clean.abs();
+                }
+                resampled[iy * grid_size + ix] = clean;
+            }
+        }
+        if peak > 0.0 {
+            let mut sq_sum = 0.0_f64;
+            let mut border = Vec::with_capacity(grid_size * 4);
+            for iy in 0..grid_size {
+                for ix in 0..grid_size {
+                    let idx = iy * grid_size + ix;
+                    let norm_obs = resampled[idx] / peak;
+                    if iy == 0 || iy == grid_size - 1 || ix == 0 || ix == grid_size - 1 {
+                        border.push(norm_obs);
+                    }
+                    let d = norm_obs - lensed_image[idx];
+                    sq_sum += d * d;
+                }
+            }
+            let mean_sq = sq_sum / (resampled.len() as f64);
+            cutout_rms_residual = Some(mean_sq.sqrt());
+            let mean_b = border.iter().sum::<f64>() / (border.len().max(1) as f64);
+            let var_b = border
+                .iter()
+                .map(|v| (v - mean_b).powi(2))
+                .sum::<f64>()
+                / (border.len().max(1) as f64);
+            let sigma = var_b.sqrt().max(0.02);
+            cutout_chi2_reduced = Some(mean_sq / (sigma * sigma));
+        }
+    }
+
+    Some(ObservedLensComparison {
+        n_observed_images,
+        matched_images,
+        astrometric_rms_arcsec,
+        time_delay_rms_days,
+        cutout_rms_residual,
+        cutout_chi2_reduced,
+        source_name,
+    })
+}
+
+/// Run the built-in Rust Analytical Preview `lenstronomy` strong gravitational lensing engine.
+///
+/// Strictly validates `preset` and physical parameter bounds (rejects non-finite or
+/// out-of-domain values with `Err(...)`).
+pub fn run_lenstronomy_toolkit(
+    raw_req: &LenstronomyToolkitRequest,
+) -> Result<LenstronomyToolkitResponse, String> {
+    let (resolved_preset, req) = validate_lenstronomy_request(raw_req)?;
 
     let cosmo = compute_cosmology(
         req.z_lens,
@@ -1425,7 +1773,6 @@ pub fn run_lenstronomy_toolkit(
     let mut peak_convergence = 0.0_f64;
     let mut max_sb = 0.0_f64;
     let mut lensed_flux_sum = 0.0_f64;
-    let mut unlensed_flux_sum = 0.0_f64;
 
     for iy in 0..n {
         let y = -req.fov_half_arcsec + (iy as f64) * step;
@@ -1440,7 +1787,6 @@ pub fn run_lenstronomy_toolkit(
             let by = y - ev.alpha_y;
 
             let sb_lensed = sersic.eval(bx, by);
-            let sb_unlensed = sersic.eval(x, y);
             if sb_lensed > max_sb {
                 max_sb = sb_lensed;
             }
@@ -1471,7 +1817,6 @@ pub fn run_lenstronomy_toolkit(
 
             lensed_image[idx] = sb_lensed;
             lensed_flux_sum += sb_lensed;
-            unlensed_flux_sum += sb_unlensed;
             convergence_map[idx] = ev.kappa.min(15.0);
             magnification_map[idx] = signed_mu.clamp(-100.0, 100.0);
             fermat_potential_map[idx] = tau;
@@ -1480,6 +1825,23 @@ pub fn run_lenstronomy_toolkit(
             lambda_r_grid[idx] = one_minus_k + g_mag;
         }
     }
+
+    // Source-centered sub-grid integration for unlensed Sersic flux so magnification
+    // is insensitive to sub-pixel source shifts when R_eff < pixel_scale_arcsec.
+    let sub_n = 65usize;
+    let sub_half = req
+        .fov_half_arcsec
+        .min((6.0 * req.source_r_eff_arcsec).max(0.5));
+    let sub_step = (2.0 * sub_half) / ((sub_n - 1) as f64);
+    let mut sub_sum = 0.0_f64;
+    for iy in 0..sub_n {
+        let by = req.source_y_arcsec - sub_half + (iy as f64) * sub_step;
+        for ix in 0..sub_n {
+            let bx = req.source_x_arcsec - sub_half + (ix as f64) * sub_step;
+            sub_sum += sersic.eval(bx, by);
+        }
+    }
+    let unlensed_flux_sum = sub_sum * (sub_step * sub_step) / (step * step).max(1.0e-12);
 
     for t in &mut fermat_potential_map {
         *t = (*t - fermat_min).max(0.0);
@@ -1491,10 +1853,8 @@ pub fn run_lenstronomy_toolkit(
         *px *= inv_max_sb;
     }
 
-    // Extract tangential & radial critical curves and map them to source-plane caustics
+    // Extract tangential critical curve & caustic
     let tangential_critical = extract_zero_contour(&lambda_t_grid, n, req.fov_half_arcsec);
-    let radial_critical = extract_zero_contour(&lambda_r_grid, n, req.fov_half_arcsec);
-
     let tangential_caustic: Vec<CurvePoint2D> = tangential_critical
         .iter()
         .map(|p| {
@@ -1506,16 +1866,36 @@ pub fn run_lenstronomy_toolkit(
         })
         .collect();
 
-    let radial_caustic: Vec<CurvePoint2D> = radial_critical
-        .iter()
-        .map(|p| {
+    // Compute singular SIE radial cut / pseudo-caustic analytically at r = eps around the origin
+    // so it is always non-empty and independent of grid parity (even 64x64 vs odd 65x65).
+    let eps_cut = (1.0e-4 * req.theta_e_arcsec).max(1.0e-5);
+    let n_cut = 96usize;
+    let mut radial_critical = Vec::with_capacity(n_cut);
+    let mut radial_caustic = Vec::with_capacity(n_cut);
+    for i in 0..n_cut {
+        let phi = (2.0 * PI * (i as f64)) / (n_cut as f64);
+        let (s_phi, c_phi) = phi.sin_cos();
+        let rx = eps_cut * c_phi;
+        let ry = eps_cut * s_phi;
+        let (ax, ay) = model.eval_deflection(rx, ry);
+        radial_critical.push(CurvePoint2D { x: rx, y: ry });
+        radial_caustic.push(CurvePoint2D {
+            x: rx - ax,
+            y: ry - ay,
+        });
+    }
+    // Append any smooth radial critical contour away from the SIE core (e.g. NFW perturber)
+    let core_excl = (2.0 * step).max(0.05);
+    for p in extract_zero_contour(&lambda_r_grid, n, req.fov_half_arcsec) {
+        if p.x.hypot(p.y) > core_excl {
             let (ax, ay) = model.eval_deflection(p.x, p.y);
-            CurvePoint2D {
+            radial_critical.push(p);
+            radial_caustic.push(CurvePoint2D {
                 x: p.x - ax,
                 y: p.y - ay,
-            }
-        })
-        .collect();
+            });
+        }
+    }
 
     // Solve point-source multiple images & Fermat time delays
     let images = solve_multiple_images(
@@ -1581,9 +1961,22 @@ pub fn run_lenstronomy_toolkit(
     let run_lenstronomy_py =
         build_run_lenstronomy_script(&req, preset_tag, &cosmo, e1, e2, gamma1_ext, gamma2_ext);
 
+    let observed_comparison = compare_observed_data(
+        &images,
+        &lensed_image,
+        n,
+        req.observed_images.as_deref(),
+        req.observed_cutout.as_ref(),
+    );
+
     Ok(LenstronomyToolkitResponse {
         preset_id: req.preset,
         preset_label,
+        engine_mode: "analytical_preview".to_string(),
+        engine_used: "builtin_rust".to_string(),
+        engine_label: "Analytical Preview (Built-in Rust SIE + Shear + NFW)".to_string(),
+        upstream_version: None,
+        fallback_reason: None,
         grid_size: n,
         fov_half_arcsec: req.fov_half_arcsec,
         pixel_scale_arcsec: step,
@@ -1612,6 +2005,7 @@ pub fn run_lenstronomy_toolkit(
         magnification_map,
         fermat_potential_map,
         deflection_mag_map,
+        observed_comparison,
         run_lenstronomy_py,
         bibtex: LENSTRONOMY_BIBTEX.to_string(),
     })
@@ -1649,12 +2043,31 @@ fn probe_candidate_bounded(candidate: &str, deadline: Instant) -> Option<(bool, 
     Some((false, None))
 }
 
-fn probe_local_lenstronomy_uncached() -> LenstronomyExternalBridgeStatus {
+fn probe_local_lenstronomy_with_python_uncached(
+    extra_python: Option<&str>,
+) -> LenstronomyExternalBridgeStatus {
     let deadline = Instant::now() + PROBE_TOTAL_BUDGET;
     let mut candidates: Vec<String> = Vec::new();
+    if let Some(py) = extra_python.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(py.to_string());
+    }
+    if let Ok(envs_dir) = std::env::var("CGS_ENVS_DIR") {
+        let trimmed = envs_dir.trim();
+        if !trimmed.is_empty() {
+            for rel in ["dyn/bin/python", "dyn/bin/python3", "dyn/Scripts/python.exe"] {
+                let p = std::path::Path::new(trimmed).join(rel);
+                if p.is_file() {
+                    let s = p.to_string_lossy().into_owned();
+                    if !candidates.iter().any(|c| c == &s) {
+                        candidates.push(s);
+                    }
+                }
+            }
+        }
+    }
     if let Ok(py) = std::env::var("CGS_PYTHON") {
         let trimmed = py.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
             candidates.push(trimmed.to_string());
         }
     }
@@ -1675,16 +2088,16 @@ fn probe_local_lenstronomy_uncached() -> LenstronomyExternalBridgeStatus {
                 let version_label = ver.clone().unwrap_or_else(|| "installed".to_string());
                 return LenstronomyExternalBridgeStatus {
                     toolkit: "lenstronomy".to_string(),
-                    native_engine: "Native Rust SIE + Shear + NFW Strong Lensing Solver".to_string(),
+                    native_engine: "Analytical Preview (Built-in Rust SIE + Shear + NFW)".to_string(),
                     native_available: true,
                     external_engine: "lenstronomy (Python)".to_string(),
                     external_available: true,
                     python_available: true,
                     external_version: ver,
                     export_format: "run_lenstronomy.py".to_string(),
-                    mode: "dual_engine".to_string(),
+                    mode: "upstream".to_string(),
                     message: format!(
-                        "Local lenstronomy {version_label} detected; native Rust and script bridge are ready."
+                        "Upstream lenstronomy {version_label} ready; /api/toolkits/lenstronomy/run executes real upstream lenstronomy."
                     ),
                 };
             }
@@ -1693,22 +2106,29 @@ fn probe_local_lenstronomy_uncached() -> LenstronomyExternalBridgeStatus {
 
     LenstronomyExternalBridgeStatus {
         toolkit: "lenstronomy".to_string(),
-        native_engine: "Native Rust SIE + Shear + NFW Strong Lensing Solver".to_string(),
+        native_engine: "Analytical Preview (Built-in Rust SIE + Shear + NFW)".to_string(),
         native_available: true,
         external_engine: "lenstronomy (Python)".to_string(),
         external_available: false,
         python_available,
         external_version: None,
         export_format: "run_lenstronomy.py".to_string(),
-        mode: "native_rust".to_string(),
+        mode: "analytical_preview".to_string(),
         message: if python_available {
-            "Local Python detected without lenstronomy; running native Rust engine with run_lenstronomy.py export."
+            "Managed dyn/lenstronomy env not installed; running Analytical Preview (Built-in Rust) with run_lenstronomy.py export."
                 .to_string()
         } else {
-            "Running native Rust strong lensing engine; install lenstronomy (pip install lenstronomy) for external bridge runs."
+            "Running Analytical Preview (Built-in Rust); install the managed dyn env or pip install lenstronomy for upstream execution."
                 .to_string()
         },
     }
+}
+
+/// Probe `lenstronomy` using an explicit managed-env Python path (if installed) plus standard fallbacks.
+pub fn detect_local_lenstronomy_bridge_with_python(
+    extra_python: Option<&str>,
+) -> LenstronomyExternalBridgeStatus {
+    probe_local_lenstronomy_with_python_uncached(extra_python)
 }
 
 static LENSTRONOMY_PROBE_CACHE: OnceLock<Mutex<Option<(Instant, LenstronomyExternalBridgeStatus)>>> =
@@ -1725,7 +2145,7 @@ pub fn detect_local_lenstronomy_bridge() -> LenstronomyExternalBridgeStatus {
             }
         }
     }
-    let fresh = probe_local_lenstronomy_uncached();
+    let fresh = probe_local_lenstronomy_with_python_uncached(None);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), fresh.clone()));
     }
@@ -2052,5 +2472,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r8_radial_pseudo_caustic_is_non_empty_and_grid_parity_independent() {
+        let mut req_even = LenstronomyPreset::Rxj1131Quad.default_request();
+        req_even.grid_size = 64;
+        let resp_even = run_lenstronomy_toolkit(&req_even).expect("64x64 solve must succeed");
+
+        let mut req_odd = req_even.clone();
+        req_odd.grid_size = 65;
+        let resp_odd = run_lenstronomy_toolkit(&req_odd).expect("65x65 solve must succeed");
+
+        assert!(
+            resp_even.radial_caustic.len() >= 64,
+            "64x64 radial pseudo-caustic must be non-empty, got {}",
+            resp_even.radial_caustic.len()
+        );
+        assert!(
+            resp_even.radial_critical.len() >= 64,
+            "64x64 radial critical cut must be non-empty"
+        );
+        let max_r_even = resp_even
+            .radial_caustic
+            .iter()
+            .map(|p| p.x.hypot(p.y))
+            .fold(0.0_f64, f64::max);
+        let max_r_odd = resp_odd
+            .radial_caustic
+            .iter()
+            .map(|p| p.x.hypot(p.y))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_r_even > 0.5 && (max_r_even - max_r_odd).abs() < 1.0e-6,
+            "radial pseudo-caustic must be grid-parity-independent: even={max_r_even}, odd={max_r_odd}"
+        );
+    }
+
+    #[test]
+    fn r8_small_theta_e_large_fov_quad_recovers_all_4_images_and_stable_flux_mag() {
+        let mut req = LenstronomyPreset::Rxj1131Quad.default_request();
+        req.preset = None;
+        req.theta_e_arcsec = 0.30;
+        req.axis_ratio_q = 0.78;
+        req.gamma_ext = 0.04;
+        req.fov_half_arcsec = 3.6;
+        req.source_x_arcsec = 0.012;
+        req.source_y_arcsec = 0.0;
+        req.source_r_eff_arcsec = 0.05;
+        req.grid_size = 64;
+
+        let resp1 = run_lenstronomy_toolkit(&req).expect("small theta_E quad must succeed");
+        assert_eq!(
+            resp1.images.len(),
+            4,
+            "theta_E=0.30, fov=3.6 central quad must recover 4 images, got {}",
+            resp1.images.len()
+        );
+
+        // Sub-pixel shift of source should keep source_flux_magnification stable (not jump wildly)
+        let mut req2 = req.clone();
+        req2.source_x_arcsec = 0.012 + 0.02;
+        req2.source_y_arcsec = 0.015;
+        let resp2 = run_lenstronomy_toolkit(&req2).expect("shifted source must succeed");
+        let rel = (resp1.summary.source_flux_magnification - resp2.summary.source_flux_magnification)
+            .abs()
+            / resp1.summary.source_flux_magnification.max(1e-6);
+        assert!(
+            rel < 0.35,
+            "source_flux_magnification should remain stable under sub-pixel shift: {} vs {}",
+            resp1.summary.source_flux_magnification,
+            resp2.summary.source_flux_magnification
+        );
+    }
+
+    #[test]
+    fn r8_strict_domain_validation_rejects_unphysical_parameters() {
+        let cases: Vec<(&str, LenstronomyToolkitRequest)> = vec![
+            (
+                "z_lens=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    z_lens: 0.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "z_lens>=z_source",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    z_lens: 1.0,
+                    z_source: 0.8,
+                    ..Default::default()
+                },
+            ),
+            (
+                "theta_e<=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    theta_e_arcsec: -0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "axis_ratio_q=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    axis_ratio_q: 0.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "axis_ratio_q>1",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    axis_ratio_q: 1.2,
+                    ..Default::default()
+                },
+            ),
+            (
+                "omega_m<=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    omega_m: 0.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "h0<=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    h0_kms_mpc: 0.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "grid_size=0",
+                LenstronomyToolkitRequest {
+                    preset: None,
+                    grid_size: 0,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, req) in cases {
+            assert!(
+                run_lenstronomy_toolkit(&req).is_err(),
+                "Expected Err for invalid case {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_exported_script_uses_wide_search_window_and_guards_empty_images() {
+        let mut req = LenstronomyPreset::Rxj1131Quad.default_request();
+        req.preset = None;
+        req.theta_e_arcsec = 3.0;
+        req.fov_half_arcsec = 2.0; // 2*fov = 4.0 < 4.8*theta_E = 14.4
+        let resp = run_lenstronomy_toolkit(&req).expect("solve must succeed");
+        assert!(
+            resp.run_lenstronomy_py.contains("search_window=14.40"),
+            "Expected search_window >= 4.8*theta_E in script:\n{}",
+            resp.run_lenstronomy_py
+        );
+        assert!(
+            resp.run_lenstronomy_py.contains("if len(x_img) > 0 else np.array([])"),
+            "Expected empty-image guard before np.min(t_days) in script:\n{}",
+            resp.run_lenstronomy_py
+        );
+    }
+
+    #[test]
+    fn r8_bridge_probe_detects_managed_dyn_python() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs_lenstronomy_mock_dyn_{}",
+            std::process::id()
+        ));
+        let bin_dir = tmp_dir.join("dyn").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let py_path = bin_dir.join("python");
+        std::fs::write(&py_path, "#!/bin/sh\necho 1.14.3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&py_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&py_path, perms).unwrap();
+        }
+        let status = detect_local_lenstronomy_bridge_with_python(Some(
+            py_path.to_str().unwrap(),
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(status.external_available);
+        assert_eq!(status.external_version.as_deref(), Some("1.14.3"));
+        assert_eq!(status.mode, "upstream");
     }
 }

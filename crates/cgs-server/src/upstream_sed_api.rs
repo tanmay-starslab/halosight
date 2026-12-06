@@ -2,8 +2,8 @@
 //!
 //! Routes wired in `crates/cgs-server/src/lib.rs`:
 //! - `GET  /api/upstream-sed/status`          — probe real installed versions of `msaexp`,
-//!   `grizli`, `galapy`, `dsps`, `prospect`, `bagpipes`, `ppxf`, `lenstronomy`, `emcee`,
-//!   `dynesty`, and `astropy`.
+//!   `grizli`, `galapy`, `dsps`, `prospect`, `bagpipes`, `ppxf`, `emcee`,
+//!   `dynesty`, `nautilus`, and `astropy`.
 //! - `POST /api/upstream-sed/load-photometry` — path-confined loader for local FITS/CSV/TSV
 //!   photometry tables or JWST 1D spectra.
 //! - `POST /api/upstream-sed/run`             — execute SED/JWST fitting & Bayesian posterior
@@ -88,7 +88,7 @@ const MAX_PHOTOMETRY_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum number of photometry/spectrum points accepted by `POST /api/upstream-sed/run`.
 const MAX_INPUT_POINTS: usize = 4096;
 
-/// Allowed upstream JWST/SED/cosmology engines.
+/// Allowed upstream JWST/SED engines.
 pub const ALLOWED_SED_ENGINES: &[&str] = &[
     "msaexp",
     "grizli",
@@ -98,7 +98,6 @@ pub const ALLOWED_SED_ENGINES: &[&str] = &[
     "prospector",
     "bagpipes",
     "ppxf",
-    "lenstronomy",
 ];
 
 /// Allowed posterior samplers.
@@ -988,8 +987,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = res.into_body().collect().await.unwrap().to_bytes();
         let parsed: UpstreamSedStatusResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed.total_count, 12);
-        assert_eq!(parsed.packages.len(), 12);
+        assert_eq!(parsed.total_count, 11);
+        assert_eq!(parsed.packages.len(), 11);
         let names: Vec<&str> = parsed.packages.iter().map(|p| p.name.as_str()).collect();
         for expected in [
             "msaexp",
@@ -999,7 +998,6 @@ mod tests {
             "prospect",
             "bagpipes",
             "ppxf",
-            "lenstronomy",
             "emcee",
             "dynesty",
             "nautilus",
@@ -1007,6 +1005,27 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing probed package {expected}");
         }
+        assert!(
+            !names.contains(&"lenstronomy"),
+            "lenstronomy is a strong-lensing toolkit, not a JWST SED engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sed_rejects_lenstronomy_engine() {
+        let app = test_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"engine":"lenstronomy","sampler":"auto"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

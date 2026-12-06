@@ -412,7 +412,7 @@ fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats 
     let cpu_cores = cached_cpu_cores();
 
     let (cache_files, cache_bytes) = if cache_root.is_dir() {
-        walk_dir_stats(cache_root)
+        walk_cache_subdirs_stats(cache_root)
     } else {
         (0, 0)
     };
@@ -608,6 +608,24 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
     (files, bytes)
 }
 
+fn walk_cache_subdirs_stats(cache_root: &std::path::Path) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+        let sub_path = cache_root.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let (f, b) = walk_dir_stats(&sub_path);
+        files = files.saturating_add(f);
+        bytes = bytes.saturating_add(b);
+    }
+    (files, bytes)
+}
+
 fn current_process_rss_mb() -> Option<f64> {
     #[cfg(target_os = "linux")]
     if let Some(mem_bytes) = linux_process_rss_bytes() {
@@ -624,27 +642,18 @@ pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
     let mut scales = BTreeMap::new();
 
     if cache_root.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(cache_root) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    let key = entry.file_name().to_string_lossy().into_owned();
-                    let (dir_files, dir_bytes) = walk_dir_stats(&entry.path());
-                    total_files += dir_files;
-                    total_bytes += dir_bytes;
-                    scales.insert(key, dir_files);
-                } else if ft.is_file() {
-                    total_files += 1;
-                    if let Ok(meta) = entry.metadata() {
-                        total_bytes += meta.len();
-                    }
-                }
+        for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+            let sub_path = cache_root.join(sub);
+            let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
             }
+            let (dir_files, dir_bytes) = walk_dir_stats(&sub_path);
+            total_files = total_files.saturating_add(dir_files);
+            total_bytes = total_bytes.saturating_add(dir_bytes);
+            scales.insert((*sub).to_string(), dir_files);
         }
     }
 
@@ -732,8 +741,20 @@ pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearRespons
 
     let mut cleared_files = 0_u64;
     let mut freed_bytes = 0_u64;
-    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut dirs_to_visit = Vec::new();
     let mut subdirs_postorder = Vec::new();
+
+    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+        let sub_path = canonical_root.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        subdirs_postorder.push(sub_path.clone());
+        dirs_to_visit.push(sub_path);
+    }
 
     while let Some(cur) = dirs_to_visit.pop() {
         let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -826,9 +847,21 @@ pub(crate) fn enforce_cache_quota_safely(
     }
 
     let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut dirs_to_visit = Vec::new();
     let mut subdirs_postorder = Vec::new();
     let mut total_bytes = 0_u64;
+
+    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
+        let sub_path = canonical_root.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        subdirs_postorder.push(sub_path.clone());
+        dirs_to_visit.push(sub_path);
+    }
 
     while let Some(cur) = dirs_to_visit.pop() {
         let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -2008,12 +2041,22 @@ mod bounded_http_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let f1 = tmp_dir.join("old.bin");
-        let f2 = tmp_dir.join("mid.bin");
-        let f3 = tmp_dir.join("new.bin");
+        let hf_dir = tmp_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        let f1 = hf_dir.join("old.bin");
+        let f2 = hf_dir.join("mid.bin");
+        let f3 = hf_dir.join("new.bin");
+        let persistent = tmp_dir.join("remote_profiles.json");
+        let lab_state = tmp_dir.join("labs/jobs/lab-1/state.json");
+        std::fs::create_dir_all(lab_state.parent().unwrap()).unwrap();
         let now = std::time::SystemTime::now();
-        for (path, age_secs) in [(&f1, 300u64), (&f2, 200u64), (&f3, 100u64)] {
+        for (path, age_secs) in [
+            (&f1, 300u64),
+            (&f2, 200u64),
+            (&f3, 100u64),
+            (&persistent, 86_400u64),
+            (&lab_state, 86_400u64),
+        ] {
             std::fs::write(path, vec![0u8; 4096]).unwrap();
             std::fs::File::options()
                 .write(true)
@@ -2030,6 +2073,8 @@ mod bounded_http_tests {
         assert!(!f1.exists());
         assert!(!f2.exists());
         assert!(f3.exists(), "newest file must be retained");
+        assert!(persistent.exists(), "persistent config must survive quota eviction");
+        assert!(lab_state.exists(), "lab state must survive quota eviction");
 
         // A newer snapshot cache entry is evicted before an older downloaded file.
         let snap = tmp_dir.join("snapcache/ab/entry.cgsbin");
