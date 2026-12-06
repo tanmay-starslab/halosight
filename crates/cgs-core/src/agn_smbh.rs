@@ -2878,8 +2878,8 @@ mod tests {
             "L_Edd(1 Msun) must equal 4 pi G Msun m_p c / sigma_T ({expected_per_msun:.6e}), got {l1:.6e}"
         );
         assert!(
-            (l1 - 1.257_104e38).abs() / 1.257_104e38 < 1.0e-5,
-            "L_Edd(1 Msun) expected ~1.257104e38 erg/s, got {l1:.6e}"
+            (l1 - 1.257_066e38).abs() / 1.257_066e38 < 1.0e-5,
+            "L_Edd(1 Msun) expected ~1.257066e38 erg/s, got {l1:.6e}"
         );
         let l8 = eddington_luminosity_erg_s(1.0e8);
         let expected_l8 = expected_per_msun * 1.0e8;

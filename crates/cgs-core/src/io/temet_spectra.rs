@@ -1804,6 +1804,7 @@ pub fn temet_payload_to_ion_spectra(payload: &TemetSingleSpectrumPayload) -> Vec
                 v_centroid_kms,
                 dv90_kms,
                 voigt_fit: None,
+                lsf_warning: None,
             }
         });
 

@@ -5,6 +5,7 @@
 
 import { API_BASE, getDesktopAuthToken } from './client';
 import { CATALOG_OBJECTS } from '../data/catalog';
+import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
 import type { FieldId, ScaleId } from '../types';
 
@@ -140,7 +141,12 @@ function postTo3DStage(payload: Record<string, unknown>): void {
   const iframe = document.querySelector<HTMLIFrameElement>('iframe.local3d-iframe');
   if (iframe?.contentWindow) {
     try {
-      iframe.contentWindow.postMessage(payload, '*');
+      const hostOrigin =
+        typeof window !== 'undefined' && window.location ? window.location.origin : '';
+      const iframeSrc = iframe.getAttribute?.('src') ?? iframe.src;
+      const targetOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, API_BASE);
+      const safeOrigin = targetOrigin && targetOrigin !== 'null' ? targetOrigin : '/';
+      iframe.contentWindow.postMessage(payload, safeOrigin);
     } catch {
       // ignore cross-frame posting errors during teardown
     }

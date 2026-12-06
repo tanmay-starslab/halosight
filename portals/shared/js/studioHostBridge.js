@@ -13,6 +13,7 @@ export function createStudioHostBridge(opts = {}) {
   } = opts;
 
   let telemetryEnabled = false;
+  let hostRenderPaused = false;
   let telemetryDeltas = [];
   let telemetryRenderDurations = [];
   let telemetryLastFrameTs = 0;
@@ -52,7 +53,7 @@ export function createStudioHostBridge(opts = {}) {
   }
 
   function emitTelemetrySample() {
-    if (isCancelled() || !telemetryEnabled || (typeof document !== "undefined" && document.hidden)) return;
+    if (isCancelled() || !telemetryEnabled || hostRenderPaused || (typeof document !== "undefined" && document.hidden)) return;
     const viewer = getViewer();
     const stageEl = getStageEl();
     const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
@@ -83,7 +84,7 @@ export function createStudioHostBridge(opts = {}) {
   }
 
   function recordTelemetryFrame(renderMs = 0) {
-    if (isCancelled() || !telemetryEnabled || (typeof document !== "undefined" && document.hidden)) return;
+    if (isCancelled() || !telemetryEnabled || hostRenderPaused || (typeof document !== "undefined" && document.hidden)) return;
     const now = performance.now();
     if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
       telemetryRenderDurations.push(renderMs);
@@ -117,7 +118,7 @@ export function createStudioHostBridge(opts = {}) {
     telemetryLastFrameTs = 0;
     telemetryLastEmitTs = performance.now();
     telemetryInitialEmitted = false;
-    if (telemetryEnabled && !isCancelled() && (typeof document === "undefined" || !document.hidden)) {
+    if (telemetryEnabled && !hostRenderPaused && !isCancelled() && (typeof document === "undefined" || !document.hidden)) {
       telemetryInitialEmitted = true;
       emitTelemetrySample();
     }
@@ -462,6 +463,15 @@ export function createStudioHostBridge(opts = {}) {
     }
     if (msg.type === "cgs:telemetry-subscribe") {
       setTelemetrySubscribed(Boolean(msg.enabled));
+      return true;
+    }
+    if (msg.type === "cgs:set-render-paused") {
+      hostRenderPaused = Boolean(msg.paused);
+      try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
+      if (!hostRenderPaused && telemetryEnabled && !isCancelled() && (typeof document === "undefined" || !document.hidden) && !telemetryInitialEmitted) {
+        telemetryInitialEmitted = true;
+        emitTelemetrySample();
+      }
       return true;
     }
     if (msg.type === "cgs-export-png") {

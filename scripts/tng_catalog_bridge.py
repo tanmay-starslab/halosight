@@ -56,7 +56,6 @@ ID_DATASET_CANDIDATES = (
     "GroupID",
     "group_ID",
     "group_id",
-    "GroupNumber",
     "galaxy_id",
     "halo_id",
     "id",
@@ -109,81 +108,136 @@ def _read_header_meta(f: h5py.File) -> dict[str, Any]:
 
 def _detect_family(filename: str, dataset_paths: list[str]) -> str:
     fname = filename.lower()
-    lower_cols = [p.lower() for p in dataset_paths]
+    segs_list: list[list[str]] = []
+    leaves: list[str] = []
+    for p in dataset_paths:
+        segs = [s for s in p.lower().split("/") if s]
+        if segs:
+            segs_list.append(segs)
+            leaves.append(segs[-1])
 
-    def has_col(needle: str) -> bool:
-        return any(needle in c for c in lower_cols)
+    def has_exact(needle: str) -> bool:
+        return any(leaf == needle or needle in segs for segs, leaf in zip(segs_list, leaves))
 
-    if has_col("circabove07") or has_col("circtwicebelow0") or "stellar_circs" in fname:
+    def has_prefix(prefix: str) -> bool:
+        return any(leaf.startswith(prefix) for leaf in leaves)
+
+    if has_prefix("circabove07") or has_prefix("circtwicebelow0") or "stellar_circs" in fname:
         return "TngStellarCircs"
-    if has_col("m_h2_") or has_col("m_hi") or has_col("m_neutral_h") or "hih2" in fname:
+    if (
+        has_prefix("m_h2_")
+        or has_exact("m_hi")
+        or has_prefix("m_hi_")
+        or has_exact("m_neutral_h")
+        or has_prefix("m_neutral_h_")
+        or "hih2" in fname
+    ):
         return "TngHiH2"
     if (
-        has_col("stellarmassexsitu")
-        or has_col("stellarmassinsitu")
-        or has_col("nummajormergerstotal")
+        has_exact("stellarmassexsitu")
+        or has_exact("stellarmassinsitu")
+        or has_exact("nummajormergerstotal")
         or "stellar_assembly" in fname
     ):
         return "TngStellarAssembly"
-    if has_col("sfr_msunperyrs_in_rad") or "sfr_catalog" in fname:
+    if has_prefix("sfr_msunperyrs_in_rad") or "sfr_catalog" in fname or "sfr_cat" in fname:
         return "TngSfrCatalog"
-    if has_col("f_cold_disk") or has_col("kappa_rot") or "morphs_kinematic" in fname:
+    if (
+        has_exact("f_cold_disk")
+        or has_exact("kappa_rot")
+        or "morphs_kinematic" in fname
+        or "kinematic_decomp" in fname
+    ):
         return "TngMorphsKinematic"
-    if has_col("p_late") or has_col("t_type") or "morphs_deeplearn" in fname:
+    if (
+        has_exact("p_late")
+        or has_exact("t_type")
+        or "morphs_deeplearn" in fname
+        or "deeplearn" in fname
+    ):
         return "TngMorphsDeepLearn"
-    if has_col("subhalo_stellarphot") or "sdss_phot" in fname or "photometry" in fname:
+    if has_prefix("subhalo_stellarphot") or "sdss_phot" in fname or "photometry" in fname:
         return "TngSdssPhotometry"
-    if (has_col("gini") and has_col("m20")) or has_col("sersic_n") or "skirt" in fname:
+    if (
+        ((has_exact("gini") or has_prefix("gini_")) and (has_exact("m20") or has_prefix("m20_")))
+        or has_exact("sersic_n")
+        or has_prefix("sersic_n_")
+        or "skirt" in fname
+    ):
         return "TngSkirtMorphs"
-    if has_col("d_skel") or has_col("d_saddle") or has_col("d_minima") or "disperse" in fname:
+    if has_exact("d_skel") or has_prefix("d_saddle") or has_exact("d_minima") or "disperse" in fname:
         return "TngDisperse"
     if (
-        has_col("t_cool_0")
-        or has_col("tcool_0")
-        or has_col("k0_kev")
-        or has_col("c_sb")
+        has_exact("t_cool_0")
+        or has_prefix("t_cool_0_")
+        or has_exact("tcool_0")
+        or has_prefix("tcool_0_")
+        or has_exact("k_0")
+        or has_exact("k0")
+        or has_prefix("k0_kev")
+        or has_exact("c_sb")
         or "coolcore" in fname
         or "cool_core" in fname
     ):
         return "TngClusterCoolCore"
     if (
-        has_col("f_sub")
-        or has_col("offset_com")
-        or has_col("virial_ratio")
+        has_exact("f_sub")
+        or has_exact("offset_com")
+        or has_exact("virial_ratio")
         or "relaxedness" in fname
+        or "relaxed" in fname
     ):
         return "TngClusterRelaxedness"
-    if has_col("c200c") or has_col("spin_bullock") or "halo_structure" in fname:
+    if has_exact("c200c") or has_exact("spin_bullock") or "halo_structure" in fname:
         return "TngHaloStructure"
-    if has_col("m_star_30kpc") or has_col("m_tot_30kpc") or "aperture_mass" in fname:
+    if has_exact("m_star_30kpc") or has_exact("m_tot_30kpc") or "aperture_mass" in fname:
         return "TngApertureMasses"
     if (
-        has_col("bh_cumegy")
-        or has_col("id_out")
-        or has_col("lambda_edd")
+        has_prefix("bh_cumegy")
+        or has_exact("id_out")
+        or has_exact("lambda_edd")
         or "blackhole" in fname
+        or "bh_summary" in fname
     ):
         return "TngBlackholeSummary"
     if (
-        has_col("galaxy_data")
-        or has_col("halo_data")
+        has_exact("galaxy_data")
+        or has_exact("halo_data")
+        or has_exact("caesar_galaxy_index")
         or "caesar" in fname
         or "simba" in fname
     ):
         return "CaesarSimba"
-    if "eagle" in fname or has_col("groupnumber"):
+    if (
+        "eagle" in fname
+        or (has_exact("subfind") and has_exact("aperture"))
+        or has_exact("groupnumber")
+    ):
         return "EagleSubfind"
-    if "fire" in fname or "m12i" in fname or "m12f" in fname:
+    if (
+        "fire" in fname
+        or "m12i" in fname
+        or "m12f" in fname
+        or "m12m" in fname
+        or has_exact("formed_mass_msun")
+        or has_exact("mean_sfr_msun_per_yr")
+    ):
         return "Fire2Catalog"
     if (
         "fof_subhalo_tab" in fname
         or "groups_" in fname
-        or has_col("subhalomasstype")
-        or has_col("group_m_crit200")
-        or has_col("subhalosfr")
-        or has_col("subhalogasmetallicity")
+        or has_exact("subhalomasstype")
+        or has_exact("group_m_crit200")
+        or has_exact("subhalosfr")
+        or has_exact("subhalogasmetallicity")
     ):
         return "TngGroupCatalog"
+    if (
+        "camels" in fname
+        or (has_exact("a_sn1") and has_exact("a_agn1"))
+        or has_exact("camels_suite")
+    ):
+        return "CamelsCatalog"
     return "GenericTabular"
 
 
@@ -210,10 +264,14 @@ def _choose_target_group(
 
     if group_name:
         clean = group_name.strip().lstrip("/")
-        if clean in f and isinstance(f[clean], h5py.Group):
-            snap_m = re.search(r"(\d+)", clean)
-            snap_n = int(snap_m.group(1)) if snap_m and "snap" in clean.lower() else snapshot
-            return f"/{clean}", f[clean], snap_n
+        if clean not in f or not isinstance(f[clean], h5py.Group):
+            avail = [f"/{k}" for k in top_keys if isinstance(f[k], h5py.Group)]
+            raise ValueError(
+                f"Requested group '/{clean}' not found in HDF5 file (available groups: {avail})"
+            )
+        snap_m = re.search(r"(\d+)", clean)
+        snap_n = int(snap_m.group(1)) if snap_m and "snap" in clean.lower() else snapshot
+        return f"/{clean}", f[clean], snap_n
 
     # Snapshot_XXX groups (TNG supplementary catalogs)
     snap_groups: list[tuple[int, str]] = []
@@ -228,6 +286,10 @@ def _choose_target_group(
             for num, k in snap_groups:
                 if num == snapshot:
                     return f"/{k}", f[k], num
+            avail_snaps = [num for num, _ in snap_groups]
+            raise ValueError(
+                f"Requested snapshot {snapshot} not found in HDF5 file (available snapshots: {avail_snaps})"
+            )
         # Default to highest snapshot (usually z=0 Snapshot_99)
         num, k = snap_groups[-1]
         return f"/{k}", f[k], num
@@ -380,32 +442,56 @@ def _flatten_and_normalize_dataset(
     """Flatten known 1D/2D astrophysical arrays and apply TNG/CAESAR physical units."""
     base = rel_name.split("/")[-1]
     lower = base.lower()
-    h = float(header.get("HubbleParam", 0.6774)) if "HubbleParam" in header else None
-    a = float(header.get("Time", 1.0)) if "Time" in header else None
-    mass_scale = (1e10 / h) if (h and h > 0.1 and family in ("TngGroupCatalog", "TngStellarAssembly")) else None
+    h = float(header["HubbleParam"]) if "HubbleParam" in header else None
+    a = float(header["Time"]) if "Time" in header else None
+    is_tng_mass_fam = family in ("TngGroupCatalog", "TngStellarAssembly")
+    mass_scale = (1e10 / h) if (h and h > 0.1 and is_tng_mass_fam) else None
     len_scale = (a / h) if (h and h > 0.1 and a and a > 0.0 and family == "TngGroupCatalog") else None
+    tng_mass_fallback_unit = "1e10 Msun/h" if is_tng_mass_fam else None
+    tng_len_fallback_unit = "ckpc/h" if family == "TngGroupCatalog" else None
 
     if raw.ndim == 1:
         arr = np.asarray(raw, dtype=np.float64)
         unit = None
-        if mass_scale is not None and (
-            lower in (
-                "group_m_crit200",
-                "group_m_crit500",
-                "group_m_mean200",
-                "subhalomass",
-                "subhalobhmass",
-                "stellarmassinsitu",
-                "stellarmassexsitu",
-                "stellarmassfromcompletedmergers",
-                "stellarmassfromongoingmergers",
-            )
+        if is_tng_mass_fam and lower in (
+            "group_m_crit200",
+            "group_m_crit500",
+            "group_m_mean200",
+            "group_m_tophat200",
+            "subhalomass",
+            "subhalomassstellar",
+            "subhalobhmass",
+            "subhalomassinrad",
+            "subhalomassinhalfrad",
+            "subhalomassinmaxrad",
+            "stellarmassinsitu",
+            "stellarmassexsitu",
+            "stellarmassfromcompletedmergers",
+            "stellarmassfromongoingmergers",
         ):
-            arr = arr * mass_scale
-            unit = "Msun"
-        elif len_scale is not None and lower in ("group_r_crit200", "group_r_crit500", "subhalohalfmassrad"):
-            arr = arr * len_scale
-            unit = "kpc"
+            if mass_scale is not None:
+                arr = arr * mass_scale
+                unit = "Msun"
+            else:
+                unit = tng_mass_fallback_unit
+        elif family == "TngGroupCatalog" and lower in (
+            "group_r_crit200",
+            "group_r_crit500",
+            "group_r_mean200",
+            "group_r_tophat200",
+            "subhalohalfmassrad",
+            "subhalohalfmassradstars",
+            "subhalovmaxrad",
+        ):
+            if len_scale is not None:
+                arr = arr * len_scale
+                unit = "kpc"
+            else:
+                unit = tng_len_fallback_unit
+        elif family == "TngGroupCatalog" and lower == "subhalobhmdot":
+            # TNG internal BHMdot: (1e10 Msun/h) / (0.9778 Gyr/h) = 10.2271216505 Msun/yr (h cancels)
+            arr = arr * 10.2271216505
+            unit = "Msun/yr"
         elif family == "TngGroupCatalog" and lower in _TNG_METALLICITY_MASS_FRAC_COLS:
             # IllustrisTNG fof_subhalo_tab metallicity datasets are dimensionless metal mass
             # fractions (Z_sun = 0.0127, Wiersma+09); normalize to solar units to match
@@ -420,16 +506,30 @@ def _flatten_and_normalize_dataset(
         ncols = int(raw.shape[1])
         if lower in ("subhalomasstype", "groupmasstype") and ncols >= 6:
             scale = mass_scale if mass_scale is not None else 1.0
-            unit = "Msun" if mass_scale is not None else None
+            unit = "Msun" if mass_scale is not None else tng_mass_fallback_unit
             return [
                 ("M_gas", np.asarray(raw[:, 0], dtype=np.float64) * scale, unit),
                 ("M_dm", np.asarray(raw[:, 1], dtype=np.float64) * scale, unit),
                 ("M_star", np.asarray(raw[:, 4], dtype=np.float64) * scale, unit),
                 ("M_bh", np.asarray(raw[:, 5], dtype=np.float64) * scale, unit),
             ]
+        if lower in ("subhalomassinradtype", "subhalomassinhalfradtype", "subhalomassinmaxradtype") and ncols >= 6:
+            suffix = {
+                "subhalomassinradtype": "in_rad",
+                "subhalomassinhalfradtype": "in_halfrad",
+                "subhalomassinmaxradtype": "in_maxrad",
+            }[lower]
+            scale = mass_scale if mass_scale is not None else 1.0
+            unit = "Msun" if mass_scale is not None else tng_mass_fallback_unit
+            return [
+                (f"M_gas_{suffix}", np.asarray(raw[:, 0], dtype=np.float64) * scale, unit),
+                (f"M_dm_{suffix}", np.asarray(raw[:, 1], dtype=np.float64) * scale, unit),
+                (f"M_star_{suffix}", np.asarray(raw[:, 4], dtype=np.float64) * scale, unit),
+                (f"M_bh_{suffix}", np.asarray(raw[:, 5], dtype=np.float64) * scale, unit),
+            ]
         if lower == "subhalohalfmassradtype" and ncols >= 5:
             scale = len_scale if len_scale is not None else 1.0
-            unit = "kpc" if len_scale is not None else None
+            unit = "kpc" if len_scale is not None else tng_len_fallback_unit
             return [
                 ("R_half_gas", np.asarray(raw[:, 0], dtype=np.float64) * scale, unit),
                 ("R_half_dm", np.asarray(raw[:, 1], dtype=np.float64) * scale, unit),
@@ -493,6 +593,61 @@ def _flatten_and_normalize_dataset(
     return []
 
 
+def _parse_id_dataset_rows(id_name: str, id_ds: h5py.Dataset, n_rows: int) -> list[int]:
+    raw_ids = np.asarray(id_ds[:n_rows])
+    if np.issubdtype(raw_ids.dtype, np.bool_) or np.issubdtype(raw_ids.dtype, np.complexfloating) or not np.issubdtype(raw_ids.dtype, np.number):
+        raise ValueError(f"ID dataset '{id_name}' has unsupported non-integer dtype '{raw_ids.dtype}'")
+    if np.issubdtype(raw_ids.dtype, np.floating):
+        if not bool(np.all(np.isfinite(raw_ids))):
+            raise ValueError(f"ID dataset '{id_name}' contains NaN or Inf values")
+        if not bool(np.all(np.floor(raw_ids) == raw_ids)):
+            raise ValueError(f"ID dataset '{id_name}' contains non-integral fractional values")
+        if not bool(np.all((raw_ids >= -9223372036854775808.0) & (raw_ids < 9223372036854775808.0))):
+            raise ValueError(f"ID dataset '{id_name}' contains values outside signed 64-bit integer range")
+        return [int(v) for v in raw_ids.astype(np.int64).tolist()]
+    if np.issubdtype(raw_ids.dtype, np.unsignedinteger):
+        if not bool(np.all(raw_ids <= np.iinfo(np.int64).max)):
+            raise ValueError(f"ID dataset '{id_name}' contains unsigned integers exceeding int64 max")
+    return [int(v) for v in raw_ids.astype(np.int64).tolist()]
+
+
+def _resolve_fallback_row_ids(
+    path: Path,
+    chosen_path: str,
+    family: str,
+    n_rows: int,
+) -> tuple[str, list[int]]:
+    shard_m = re.match(r"^(.*)\.(\d+)\.(hdf5|h5)$", path.name, re.IGNORECASE)
+    if shard_m and int(shard_m.group(2)) > 0:
+        stem_prefix, shard_str, ext = shard_m.group(1), shard_m.group(2), shard_m.group(3)
+        shard_idx = int(shard_str)
+        offset = 0
+        grp_key = chosen_path.strip("/")
+        for prev_i in range(shard_idx):
+            prev_path = path.parent / f"{stem_prefix}.{prev_i}.{ext}"
+            if not prev_path.is_file():
+                raise ValueError(
+                    f"Shard '{path.name}' has no explicit ID dataset and preceding shard "
+                    f"'{prev_path.name}' is missing; cannot compute unique global IDs without colliding with shard 0"
+                )
+            with h5py.File(prev_path, "r") as pf:
+                target = pf[grp_key] if (grp_key and grp_key in pf and isinstance(pf[grp_key], h5py.Group)) else pf
+                prev_ds = _collect_group_datasets(target)
+                prev_rows = 0
+                for _, ds in prev_ds:
+                    if ds.ndim >= 1 and ds.shape[0] > 0:
+                        prev_rows = int(ds.shape[0])
+                        break
+                offset += prev_rows
+        id_label = (
+            "SubfindID"
+            if family == "TngGroupCatalog" and grp_key.lower() == "subhalo"
+            else ("GroupID" if family == "TngGroupCatalog" and grp_key.lower() == "group" else "row_index")
+        )
+        return id_label, list(range(offset, offset + n_rows))
+    return "row_index", list(range(n_rows))
+
+
 def extract_hdf5_catalog(
     raw_path: str,
     snapshot: int | None = None,
@@ -514,8 +669,8 @@ def extract_hdf5_catalog(
         if id_ds is not None:
             total_rows = int(id_ds.shape[0])
             n_rows = min(total_rows, max_rows)
-            row_ids = [int(v) for v in np.asarray(id_ds[:n_rows], dtype=np.int64).tolist()]
             id_col_name = id_name.split("/")[-1] if id_name else "SubfindID"
+            row_ids = _parse_id_dataset_rows(id_col_name, id_ds, n_rows)
         else:
             total_rows = 0
             for _, ds in datasets:
@@ -523,8 +678,7 @@ def extract_hdf5_catalog(
                     total_rows = int(ds.shape[0])
                     break
             n_rows = min(total_rows, max_rows)
-            row_ids = list(range(n_rows))
-            id_col_name = "row_index"
+            id_col_name, row_ids = _resolve_fallback_row_ids(path, chosen_path, family, n_rows)
 
         if chosen_snap is None:
             m = re.search(r"(?:snap|snapshot|tab)[_-]?(\d{2,4})", path.name, re.IGNORECASE)
@@ -558,14 +712,20 @@ def extract_hdf5_catalog(
 
         # Add derived convenience columns when canonical pairs exist
         col_map = {c["key"]: c["values"] for c in columns_out}
-        if "m_hi" in col_map and "m_h2_GK11" in col_map and "log_mh2_mhi" not in seen_keys:
+        if "m_hi" in col_map and "m_h2_GK11" in col_map and (
+            "log_mh2_mhi" not in seen_keys or "f_h2" not in seen_keys
+        ):
             hi = np.array([v if v is not None else np.nan for v in col_map["m_hi"]], dtype=np.float64)
             h2 = np.array([v if v is not None else np.nan for v in col_map["m_h2_GK11"]], dtype=np.float64)
             with np.errstate(divide="ignore", invalid="ignore"):
-                ratio = np.where((hi > 0) & (h2 > 0), np.log10(h2 / hi), np.nan)
-                fh2 = np.where((hi + h2) > 0, h2 / (hi + h2), np.nan)
-            columns_out.append({"key": "log_mh2_mhi", "unit": "dex", "values": _to_json_float_list(ratio)})
-            columns_out.append({"key": "f_h2", "unit": "fraction", "values": _to_json_float_list(fh2)})
+                if "log_mh2_mhi" not in seen_keys:
+                    ratio = np.where((hi > 0) & (h2 > 0), np.log10(h2 / hi), np.nan)
+                    seen_keys.add("log_mh2_mhi")
+                    columns_out.append({"key": "log_mh2_mhi", "unit": "dex", "values": _to_json_float_list(ratio)})
+                if "f_h2" not in seen_keys:
+                    fh2 = np.where((hi + h2) > 0, h2 / (hi + h2), np.nan)
+                    seen_keys.add("f_h2")
+                    columns_out.append({"key": "f_h2", "unit": "fraction", "values": _to_json_float_list(fh2)})
         if (
             "StellarMassInSitu" in col_map
             and "StellarMassExSitu" in col_map
@@ -575,6 +735,7 @@ def extract_hdf5_catalog(
             exs = np.array([v if v is not None else np.nan for v in col_map["StellarMassExSitu"]], dtype=np.float64)
             with np.errstate(divide="ignore", invalid="ignore"):
                 fex = np.where((ins + exs) > 0, exs / (ins + exs), np.nan)
+            seen_keys.add("ExSituFrac")
             columns_out.append({"key": "ExSituFrac", "unit": "fraction", "values": _to_json_float_list(fex)})
 
     return {

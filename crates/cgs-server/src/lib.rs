@@ -31,6 +31,7 @@ pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
+pub mod wave3d_realtools_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
@@ -440,6 +441,7 @@ pub struct CachedTelemetryStats {
 
 pub struct CachedVoronoiIndex {
     pub snapshot_version: u64,
+    pub seq: u64,
     pub target_kpc: [f64; 3],
     pub half_extent_kpc: Option<f64>,
     pub index: Arc<LocalVoronoiIndex>,
@@ -452,6 +454,9 @@ pub struct AppState {
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
     pub superres_seq: Arc<AtomicU64>,
+    pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
+    /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
+    pub superres_render_sem: Arc<tokio::sync::Semaphore>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub svo_inflight: svo_api::SvoInflightMap,
@@ -469,6 +474,7 @@ pub struct AppState {
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
+    pub catalog_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_ifu_gen: Arc<AtomicU64>,
@@ -556,6 +562,10 @@ pub struct AppState {
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
     pub(crate) ray_cast_test_gate: Arc<Mutex<Option<routes_spectra::RayCastTestGate>>>,
+    /// Test-only one-shot synchronization gate for deterministically testing client-abort
+    /// cancellation in `local_viz_superres_handler` without wall-clock races.
+    #[cfg(test)]
+    pub(crate) superres_test_gate: Arc<Mutex<Option<routes_volume::SuperresTestGate>>>,
     /// Test-only RAII cleanup guards for any `test_temp::unique_test_dir` paths passed into
     /// `AppState::new`, so server tests never leak unique directories in `/tmp`.
     #[cfg(test)]
@@ -607,6 +617,10 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
+            superres_streams: Arc::new(Mutex::new(HashMap::new())),
+            superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_volume::MAX_CONCURRENT_SUPERRES_RENDERS,
+            )),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             svo_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -630,6 +644,7 @@ impl AppState {
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
+            catalog_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
             active_ifu_gen: Arc::new(AtomicU64::new(0)),
@@ -695,6 +710,8 @@ impl AppState {
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            superres_test_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             _test_temp_guards: test_temp_guards,
         }
     }
@@ -728,6 +745,29 @@ impl AppState {
     /// Read the latest Voronoi super-resolution sequence ID.
     pub fn current_superres_seq(&self) -> u64 {
         self.superres_seq.load(Ordering::SeqCst)
+    }
+
+    /// Return the per-stream cancellation counter for `stream_key`, preventing unrelated
+    /// clients, tabs, `demo_voronoi`, or `object_id` requests from cancelling each other.
+    pub fn superres_stream_token(&self, stream_key: &str) -> Arc<AtomicU64> {
+        const MAX_SUPERRES_STREAMS: usize = 256;
+        let Ok(mut guard) = self.superres_streams.lock() else {
+            return Arc::new(AtomicU64::new(0));
+        };
+        if let Some(tok) = guard.get(stream_key) {
+            return Arc::clone(tok);
+        }
+        if guard.len() >= MAX_SUPERRES_STREAMS {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+            if guard.len() >= MAX_SUPERRES_STREAMS {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
+        }
+        let tok = Arc::new(AtomicU64::new(0));
+        guard.insert(stream_key.to_string(), Arc::clone(&tok));
+        tok
     }
 
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
@@ -1249,6 +1289,9 @@ impl AppState {
         }
         if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
             inflight.clear();
+        }
+        if let Ok(mut voronoi) = self.voronoi_index_cache.write() {
+            *voronoi = None;
         }
     }
 
@@ -2326,6 +2369,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/radex/status",
             get(radex_toolkit_api::radex_status_handler),
         )
+        .route(
+            "/api/toolkits/radex/upload",
+            post(radex_toolkit_api::radex_upload_handler),
+        )
         // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
         .route(
             "/api/toolkits/phoebe/status",
@@ -2611,6 +2658,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(upstream_runner::upstream_job_cancel_handler),
         )
         .route(
+            "/api/upstream/jobs/{id}/artifacts/{filename}",
+            get(upstream_runner::upstream_job_artifact_handler),
+        )
+        .route(
             "/api/upstream/inspect",
             get(upstream_runner::upstream_inspect_handler),
         )
@@ -2809,6 +2860,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/mcmc-sim/upstream-run",
             post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
+        )
+        .route(
+            "/api/wave3d/inspect-upload",
+            post(wave3d_realtools_api::wave3d_inspect_upload_handler),
+        )
+        .route(
+            "/api/wave3d/upstream-run",
+            post(wave3d_realtools_api::wave3d_upstream_run_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
@@ -4946,11 +5005,21 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
 }
 
 fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
-    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
-    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
+    let vf_bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+    let voigtfit_available = vf_bridge.python_voigtfit_available;
+    let voigtfit_cmd = if voigtfit_available {
+        Some(
+            vf_bridge
+                .python_voigtfit_version
+                .map(|v| format!("python3 (VoigtFit {v})"))
+                .unwrap_or_else(|| "python3".to_string()),
+        )
+    } else {
+        None
+    };
 
     let vpfit_available = vpfit_cmd.is_some();
-    let voigtfit_available = voigtfit_cmd.is_some();
     let recommended_mode = if vpfit_available || voigtfit_available {
         "dual_engine_bridge"
     } else {
@@ -5563,7 +5632,7 @@ pub mod ppxf_toolkit_api {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
     use crate::{resolve_python_executable, AppState};
@@ -5681,6 +5750,7 @@ pub mod ppxf_toolkit_api {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
             (
@@ -5688,51 +5758,61 @@ pub mod ppxf_toolkit_api {
                 format!("failed to spawn upstream ppxf worker: {e}"),
             )
         })?;
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_json.as_bytes())
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("failed to write upstream ppxf stdin: {e}"),
-                    )
-                })?;
-        }
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
         let wait_res = tokio::time::timeout(Duration::from_secs(UPSTREAM_PPXF_TIMEOUT_SECS), async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
             let read_out = async {
-                if let Some(ref mut s) = stdout_pipe {
-                    let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-                    let _ = limited.read_to_end(&mut out_buf).await;
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
                 }
             };
             let read_err = async {
-                if let Some(ref mut s) = stderr_pipe {
-                    let mut limited = s.take(64 * 1024);
-                    let _ = limited.read_to_end(&mut err_buf).await;
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
                 }
             };
-            tokio::join!(read_out, read_err);
-            let status = child.wait().await;
-            (status, out_buf, err_buf)
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         })
         .await;
 
-        let (status, out_buf, err_buf) = match wait_res {
-            Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
-            Ok((Err(e), _, _)) => {
+        let (status, out_buf, out_truncated, err_buf) = match wait_res {
+            Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                pg_guard.disarm();
+                (status, out_buf, out_truncated, err_buf)
+            }
+            Ok((Err(e), _, _, _)) => {
+                pg_guard.disarm();
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("upstream ppxf worker wait failed: {e}"),
                 ));
             }
             Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream ppxf worker timed out".to_string(),
@@ -5740,7 +5820,7 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return Err((
                 StatusCode::BAD_GATEWAY,
                 "upstream ppxf worker output exceeded 8 MiB".to_string(),
@@ -5792,6 +5872,8 @@ pub mod ppxf_toolkit_api {
             engine_label: parsed.engine_label,
             upstream_version: parsed.upstream_version,
             env_group: env_group.map(str::to_string),
+            fallback_reason: None,
+            warnings: Vec::new(),
             preset_id: prepared.preset.id().to_string(),
             preset_label: prepared.preset.label().to_string(),
             velscale_kms: parsed.velscale_kms,
@@ -5873,7 +5955,17 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        let want_upstream = match prepared.engine_mode.as_str() {
+        let effective_mode = if prepared.engine_mode == "auto" {
+            match state.backends.mode_for("ppxf") {
+                crate::backends_api::BackendExecutionMode::Upstream => "upstream",
+                crate::backends_api::BackendExecutionMode::Preview => "preview",
+                crate::backends_api::BackendExecutionMode::Auto => "auto",
+            }
+        } else {
+            prepared.engine_mode.as_str()
+        };
+
+        let want_upstream = match effective_mode {
             "upstream" => true,
             "preview" => false,
             _ => {
@@ -5891,22 +5983,32 @@ pub mod ppxf_toolkit_api {
             }
         };
 
+        let mut fallback_reason: Option<String> = None;
         if want_upstream {
             match run_upstream_ppxf_worker(&state, &prepared).await {
                 Ok(result) => return (StatusCode::OK, Json(result)).into_response(),
                 Err((code, msg)) => {
-                    if prepared.engine_mode == "upstream" {
+                    if effective_mode == "upstream" {
                         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
                     tracing::warn!(
                         "upstream ppxf execution failed in auto mode, falling back to Analytical Preview: {msg}"
                     );
+                    fallback_reason = Some(msg);
                 }
             }
         }
 
         match tokio::task::spawn_blocking(move || run_ppxf_fit(&req)).await {
-            Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+            Ok(Ok(mut result)) => {
+                if let Some(reason) = fallback_reason {
+                    result.warnings.push(format!(
+                        "Upstream pPXF execution failed ({reason}); showing Analytical Preview instead."
+                    ));
+                    result.fallback_reason = Some(reason);
+                }
+                (StatusCode::OK, Json(result)).into_response()
+            }
             Ok(Err(msg)) => (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": msg })),
@@ -6004,6 +6106,87 @@ pub mod ppxf_toolkit_api {
                 .as_str()
                 .unwrap()
                 .contains("Analytical Preview"));
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn r13_backends_mode_override_honored_by_dual_engine_toolkits() {
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-r13-mode-override-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let state = AppState::new(tmp.clone(), tmp.clone());
+            let app = build_router(state.clone());
+
+            for tk in ["ppxf", "rebound", "lenstronomy", "grizli"] {
+                let mode_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/backends/mode")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "toolkit": tk, "mode": "preview" }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(mode_resp.status(), StatusCode::OK);
+            }
+
+            let ppxf_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ppxf/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"star_forming_spiral","snr":40.0}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ppxf_resp.status(), StatusCode::OK);
+            let ppxf_bytes = ppxf_resp.into_body().collect().await.unwrap().to_bytes();
+            let ppxf_json: serde_json::Value = serde_json::from_slice(&ppxf_bytes).unwrap();
+            assert_eq!(ppxf_json["engine_mode"], "analytical_preview");
+
+            let reb_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/rebound/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"kozai_lidov_triple","n_samples":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reb_resp.status(), StatusCode::OK);
+            let reb_bytes = reb_resp.into_body().collect().await.unwrap().to_bytes();
+            let reb_json: serde_json::Value = serde_json::from_slice(&reb_bytes).unwrap();
+            assert_eq!(reb_json["execution_mode"], "analytical_preview");
+
+            let lens_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/lenstronomy/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"rxj1131_quad","grid_size":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lens_resp.status(), StatusCode::OK);
+            let lens_bytes = lens_resp.into_body().collect().await.unwrap().to_bytes();
+            let lens_json: serde_json::Value = serde_json::from_slice(&lens_bytes).unwrap();
+            assert_eq!(lens_json["engine_mode"], "analytical_preview");
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

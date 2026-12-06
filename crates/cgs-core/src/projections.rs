@@ -1400,7 +1400,10 @@ mod tests {
         assert!((snap.neutral_fraction(0) / f_hi - 1.0).abs() < 1e-5);
         // n_e no longer treats the gas as fully ionized.
         let ne = snap.electron_density(0);
-        assert!((ne / (nh * (1.0 - f_hi).max(1e-4) * 1.16) - 1.0).abs() < 1e-5);
+        assert!(
+            (ne / (nh * (1.0 - f_hi).max(1e-4) * crate::profiles::NE_OVER_NH_IONIZED) - 1.0).abs()
+                < 1e-5
+        );
 
         let size = 64usize;
         let cfg = ProjectionConfig {

@@ -32,8 +32,8 @@ pub const K_B_KEV: f64 = 8.617_333_262e-8;
 pub const G_CGS: f64 = 6.674_30e-8;
 /// Proton mass in g.
 pub const M_P_G: f64 = 1.672_621_923_69e-24;
-/// Solar mass in g.
-pub const MSUN_G: f64 = 1.988_47e33;
+/// Solar mass in g (canonical IAU 2015 Resolution B3 value from [`crate::cosmology::MSUN_G`]).
+pub const MSUN_G: f64 = crate::cosmology::MSUN_G;
 /// Kiloparsec in cm.
 pub const KPC_CM: f64 = 3.085_677_58e21;
 /// Megaparsec in cm.
@@ -44,12 +44,13 @@ pub const YR_S: f64 = 3.155_76e7;
 pub const GYR_S: f64 = 3.155_76e16;
 /// Primordial hydrogen mass fraction (Planck15 / IllustrisTNG).
 pub const HYDROGEN_MASS_FRAC: f64 = 0.76;
-/// Fully ionized electron-to-hydrogen number ratio $n_e / n_{\rm H} \approx 1 + 2 Y/(4X) \approx 1.16$.
-pub const NE_OVER_NH_IONIZED: f64 = 1.16;
-/// Total particle-to-electron number ratio $n_{\rm tot} / n_e \approx 1.92$ for ionized gas.
-pub const NTOT_OVER_NE_IONIZED: f64 = 1.92;
 /// Nuclear particle-to-hydrogen number ratio $(n_{\rm H} + n_{\rm He}) / n_{\rm H} = 1 + Y/(4X) \approx 1.07895$.
 pub const N_NUCLEI_OVER_NH: f64 = 1.0 + (1.0 - HYDROGEN_MASS_FRAC) / (4.0 * HYDROGEN_MASS_FRAC);
+/// Fully ionized electron-to-hydrogen number ratio $n_e / n_{\rm H} = 1 + 2 Y/(4X) \approx 1.15789$.
+pub const NE_OVER_NH_IONIZED: f64 =
+    1.0 + 2.0 * (1.0 - HYDROGEN_MASS_FRAC) / (4.0 * HYDROGEN_MASS_FRAC);
+/// Total particle-to-electron number ratio $n_{\rm tot} / n_e = 1 + (n_{\rm nuclei}/n_{\rm H}) / (n_e/n_{\rm H}) \approx 1.93182$.
+pub const NTOT_OVER_NE_IONIZED: f64 = 1.0 + N_NUCLEI_OVER_NH / NE_OVER_NH_IONIZED;
 /// Temperature threshold for Mazzotta et al. (2004) spectroscopic-like temperature: $0.5\,\mathrm{keV}$.
 pub const MAZZOTTA_MIN_TEMP_K: f64 = 0.5 / K_B_KEV;
 /// Cold-phase upper temperature boundary: $10^{4.5}\,\mathrm{K}$.

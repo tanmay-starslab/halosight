@@ -521,6 +521,7 @@ export interface DirectFitsSkyInput {
   redshift?: number;
   distanceMpc?: number;
   wcs?: {
+    projection?: string;
     crpix1?: number;
     crpix2?: number;
     cdelt1?: number;
@@ -585,6 +586,7 @@ export function directFitsSkyFields(map: DirectFitsSkyInput): {
   crpix?: [number, number];
   cd_deg?: [number, number, number, number];
   cdelt_deg?: [number, number];
+  wcs_projection?: string;
   ra_increases_with_x: boolean;
 } {
   const pos = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
@@ -615,6 +617,7 @@ export function directFitsSkyFields(map: DirectFitsSkyInput): {
     crpix?: [number, number];
     cd_deg?: [number, number, number, number];
     cdelt_deg?: [number, number];
+    wcs_projection?: string;
     ra_increases_with_x: boolean;
   } = {
     ra_deg: map.raDeg,
@@ -627,5 +630,7 @@ export function directFitsSkyFields(map: DirectFitsSkyInput): {
   } else if (srcScale !== undefined) {
     out.cdelt_deg = srcScale;
   }
+  const proj = map.wcs?.projection?.trim().toUpperCase();
+  if (proj) out.wcs_projection = proj;
   return out;
 }

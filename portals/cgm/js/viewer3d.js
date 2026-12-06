@@ -1946,7 +1946,7 @@ void main() {
     const v = emis ? null : velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = WIN_DEFAULT[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, WIN_DEFAULT[boundW]?.hi ?? f.proj.vmax)); } }
-    if (s.cmap !== lastCmap) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
@@ -2107,12 +2107,12 @@ void main() {
       const v = velView(species), s = fieldTf(species), names = v.signed ? VEL_NAMES.signed : VEL_NAMES.unsigned;
       if (o.W !== undefined && o.W !== null && Number.isFinite(+o.W)) s.W = Math.min(Math.max(+o.W, VEL_WMIN), Math.max(VEL_WMIN, VELI.V));
       if (o.opacity !== undefined && o.opacity !== null && Number.isFinite(+o.opacity)) s.opacity = Math.min(Math.max(+o.opacity, 0), 1);
-      if (o.cmap && names.includes(o.cmap)) s.cmap = o.cmap;
+      if (o.cmap && names.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; }
       s.lo = v.signed ? -s.W : 0; s.hi = s.W; syncTfInputs(); applyTf(); return; }
     const s = fieldTf(species), [a, b] = winRange(species);
     for (const k of ["lo", "hi", "opacity"]) if (o[k] !== undefined && o[k] !== null && Number.isFinite(+o[k])) s[k] = +o[k];
     s.lo = Math.min(Math.max(s.lo, a), b); s.hi = Math.min(Math.max(s.hi, a), b); s.opacity = Math.min(Math.max(s.opacity, 0), 1);
-    if (o.cmap && CMAPS.includes(o.cmap)) s.cmap = o.cmap; if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    if (o.cmap && CMAPS.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; } if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
     /* tf3d: in volume mode the low / high window also moves the TF ramp (Default ramp, Clouds), so they keep working */
     const ts = mode === "volume" && tfs[species]; if (ts?.ramp) { const was = tfOn(); ts.ramp.lo = s.lo; ts.ramp.hi = s.hi; if (!was && ts.preset !== "ramp") ts.preset = "custom"; }
     syncTfInputs(); applyTf(); }
@@ -2187,6 +2187,7 @@ void main() {
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
+  let hostPaused = false;
   let rq = false, rqId = 0, moving = false, quietT = null, calResizeT = 0, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
@@ -2200,11 +2201,11 @@ void main() {
     if (lastMoveRaf > 0) { const dt = now - lastMoveRaf; if (dt > 2 && dt < 250) syncMovingRung(movGov.push(dt)); }
     lastMoveRaf = now;
   }
-  function render() { if (disposed) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
-    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
+  function render() { if (disposed) return; if (hostPaused) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
+    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (hostPaused) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
   /* tune2: progressive refine frames while the view is still (each blends 1/(k+1) into the accumulation target) */
   function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
-    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
+    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || hostPaused || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return; if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth, stage.clientHeight, false); }
   function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
@@ -3525,18 +3526,12 @@ void main() {
   }
 
   /* ---- Render Studio Pro Controls Engine Bridge ---- */
-  const EXTRA_STUDIO_LUTS = {
-    plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
-    turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
-    "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
-  };
   let turntableSweepOn = false;
   let turntablePhase = 0;
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
-    const stops = EXTRA_STUDIO_LUTS[cmapId];
-    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const base = lut(cmapId, 256);
     const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
@@ -3545,18 +3540,8 @@ void main() {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
       t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
-      let r = 0, gr = 0, b = 0;
-      if (stops) {
-        const pos = t * (stops.length - 1);
-        const idx = Math.min(stops.length - 2, Math.floor(pos));
-        const frac = pos - idx;
-        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
-        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
-        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
-      } else {
-        const src = Math.min(255, Math.round(t * 255)) * 4;
-        r = base[src]; gr = base[src + 1]; b = base[src + 2];
-      }
+      const src = Math.min(255, Math.round(t * 255)) * 4;
+      let r = base[src], gr = base[src + 1], b = base[src + 2];
       if (isoOn) {
         const dist = (i / 255) - isoT;
         const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
@@ -3728,21 +3713,25 @@ void main() {
         if (volLo !== undefined) tfPatch.lo = volLo;
         if (volHi !== undefined) tfPatch.hi = volHi;
       }
+      const resolvedCmap = typeof v.colormap === "string" ? v.colormap : "inferno";
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = null;
       if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
-      const needsCustomLut =
-        (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+      const hasCustomTransform =
         Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
         (v.scaleMode ?? "log") !== "log" ||
         Boolean(v.isoEnabled) ||
+        !CMAPS.includes(resolvedCmap);
+      const needsCustomLut =
+        hasCustomTransform ||
+        resolvedCmap !== "inferno" ||
         lastCmap === "__studio_custom__";
       if (needsCustomLut) {
         const lutBytes = buildStudioLutBytes(
-          typeof v.colormap === "string" ? v.colormap : "inferno",
+          resolvedCmap,
           v.gamma ?? 1.0,
           v.scaleMode ?? "log",
           v.isoEnabled ?? false,
@@ -3750,7 +3739,7 @@ void main() {
         );
         RM.lutTex.image.data.set(lutBytes);
         RM.lutTex.needsUpdate = true;
-        lastCmap = "__studio_custom__";
+        lastCmap = hasCustomTransform ? "__studio_custom__" : resolvedCmap;
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
       else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
@@ -3837,7 +3826,7 @@ void main() {
   }
 
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
-    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, setRenderPaused, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
@@ -3918,7 +3907,7 @@ void main() {
   function thumbLabel() { const t = q(".v3d-tt .f"); if (t) t.textContent = species ? lab(species) : ""; }
   /* the thumbnail's slow turn about the disk normal: only while it is docked, on screen, the page visible, motion allowed */
   let fullOrbit = false;   // the full stage's orbit button (O): the same slow turn as the thumbnail, started by the user
-  const spinning = () => !!species && !document.hidden && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
+  const spinning = () => !!species && !document.hidden && !hostPaused && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
   const ORBIT_SVG = '<path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/>', STOP_SVG = '<rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/>';
   let orbitDeg = 20, orbitAxis = "auto";
   /* owner 2026-11-14: the orbit axis, fixed when the orbit starts (or the axis changes) so the turn is one smooth rotation.
@@ -3945,6 +3934,19 @@ void main() {
   function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
+  function setRenderPaused(paused) {
+    const next = Boolean(paused);
+    if (hostPaused === next) return;
+    hostPaused = next;
+    if (hostPaused) {
+      if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
+      if (rqId) { cancelAnimationFrame(rqId); rqId = 0; rq = false; }
+      if (accT) { cancelAnimationFrame(accT); accT = 0; }
+    } else {
+      spinKick();
+      render();
+    }
+  }
   function spinKick() {
     if (spinning()) { if (!spinRaf) { spinLast = 0; spinRaf = requestAnimationFrame(spinTick); } }
     else if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; render(); } }
