@@ -4241,6 +4241,7 @@ fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmReque
             }],
             resolving_power: demo.resolving_power,
             lsf: None,
+            redshift: 0.0,
             initial_components: Vec::new(),
             max_iterations: args
                 .get("max_iterations")
@@ -4288,6 +4289,11 @@ fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmReque
         }],
         resolving_power: args.get("resolving_power").and_then(Value::as_f64),
         lsf: None,
+        redshift: args
+            .get("redshift")
+            .or_else(|| args.get("z_obs"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
         initial_components: Vec::new(),
         max_iterations: args
             .get("max_iterations")

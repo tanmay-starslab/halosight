@@ -98,7 +98,6 @@ import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   computeKinematics,
   getIonAtomicLine,
-  snrPerPixel,
 } from '../lib/kinematics';
 import {
   formatObservatoryWindow,
@@ -140,7 +139,12 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import {
+  bandResolvingPower,
+  continuumPixelSnr,
+  reconvolveServerSpectrum,
+  serverIonIndex,
+} from '../lib/lsf';
 import { copyTextWithFeedback, downloadTextFile } from '../lib/exportUtils';
 import {
   fitCacheKey,
@@ -182,6 +186,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
+  cosTableCovers,
   effectiveUvLsf,
   rayLabels,
   scaleHasDisk,
@@ -700,13 +705,11 @@ function interpolateFluxAtVelocity(
   return getF(lo) + frac * (getF(hi) - getF(lo));
 }
 
-/** Per-pixel S/N on the spectrum's grid; the S/N control is per resolution element at the band's R. */
+/** Per-pixel S/N on the spectrum's grid; uses spec.fluxErr when present (e.g. COS LSF FWHM), else R. */
 function pixelSnrFor(spec: IonSpectrum, snrRes: number): number {
   const c = store.get().spectraControls;
   const R = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
-  const v = spec.velocity;
-  const dv = v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
-  return snrPerPixel(snrRes, dv, R);
+  return continuumPixelSnr(spec, snrRes, R);
 }
 
 function computeWindowedKinematicsForIon(
@@ -3637,10 +3640,10 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrograph</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" data-tip-title="UV Line Spread Function" data-tip="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900–2150 Å.">
+                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" data-tip-title="UV Line Spread Function" data-tip="Tabulated STScI COS LP4 LSFs with non-Gaussian wings (G130M/1291: 1134–1430 Å, detector gap 1274–1310 Å; G160M/1611: 1420–1782 Å, detector gap 1580–1617 Å). Lines outside the active grating's observed wavelength range fall back to Gaussian R.">
                       <option value="">Gaussian R</option>
-                      <option value="cos_g130m_lp4">HST/COS G130M</option>
-                      <option value="cos_g160m_lp4">HST/COS G160M</option>
+                      <option value="cos_g130m_lp4">HST/COS G130M (1134–1430 Å; gap 1274–1310 Å)</option>
+                      <option value="cos_g160m_lp4">HST/COS G160M (1420–1782 Å; gap 1580–1617 Å)</option>
                     </select>
                   </div>
                   <div class="spectra-sliders-grid">
@@ -7112,11 +7115,25 @@ export class SpectraPane {
   private fitInputFor(spec: IonSpectrum, st: StudioState): FitInput {
     const c = st.spectraControls;
     const bypass = settingsStore.get().lsfMode === 'none';
-    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
+    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R),
+    // and only when the line's observed wavelength falls inside the chosen grating's table.
+    const zObs = getObservatoryState().zObs || st.activeObject.redshift || 0;
+    const activeUvLsf = this.castUvLsf(st);
     const cos =
-      !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
-      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? this.castUvLsf(st) ?? null : null;
-    return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
+      !bypass &&
+      this.lastSource === 'rust-local' &&
+      activeUvLsf &&
+      cosTableCovers(activeUvLsf, spec.wavelengthA * (1 + zObs)) &&
+      (c.bandFilter === 'ALL' || c.bandFilter === 'UV')
+        ? activeUvLsf
+        : null;
+    return {
+      spec,
+      resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c),
+      lsf: cos,
+      snr: c.snr,
+      redshift: zObs,
+    };
   }
 
   /** Match fits to the shown spectra; queue the missing ones and flush the whole queue after 200 ms. */
@@ -7526,6 +7543,7 @@ export class SpectraPane {
         rayEndpoints,
         model: this.getSelectedCloudyModel(),
         bypassLsf: settingsStore.get().lsfMode === 'none',
+        zObs: getObservatoryState().zObs || st.activeObject.redshift || 0,
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;

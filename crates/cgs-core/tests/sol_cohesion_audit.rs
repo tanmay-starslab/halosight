@@ -185,6 +185,7 @@ fn assert_voigt_and_aod_cohesion(
         }],
         resolving_power,
         lsf: None,
+        redshift: 0.0,
         initial_components: initial_guesses,
         max_iterations: Some(80),
         v_fit_min_kms: Some(-250.0),

@@ -443,6 +443,7 @@ fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
         ],
         resolving_power: Some(r_pow),
         lsf: None,
+        redshift: 0.0,
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 2.0,
             log10_n_cm2: 13.3,
@@ -493,10 +494,11 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
     let true_n = 10.0_f64.powf(true_log_n);
     let true_b = 15.0;
     let lsf = CosLsf::CosG130mLp4;
+    let z_obs = 0.2; // Observed O VI 1032/1038 at 1238.3 / 1245.1 A (inside COS G130M 1134-1430 A)
     let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1031.9261, 0.1325, 4.17e8);
     let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1037.6167, 0.06580, 4.09e8);
-    let f1 = lsf.convolve(&f1_raw, 1.0, 1031.9261);
-    let f2 = lsf.convolve(&f2_raw, 1.0, 1037.6167);
+    let f1 = lsf.convolve(&f1_raw, 1.0, 1031.9261 * (1.0 + z_obs));
+    let f2 = lsf.convolve(&f2_raw, 1.0, 1037.6167 * (1.0 + z_obs));
     let err = vec![2.0e-3; n_pix];
 
     let req = VoigtLmRequest {
@@ -528,6 +530,7 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
         ],
         resolving_power: None,
         lsf: Some(lsf),
+        redshift: z_obs,
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 1.5,
             log10_n_cm2: 14.6,
