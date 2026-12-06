@@ -1015,6 +1015,7 @@ pub mod toolkit_upload_api {
         "arepo-sublink",
         "gizmo-fire",
         "ramses",
+        "rockstar",
         "colossus",
     ];
 

@@ -717,8 +717,22 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="mamba update -c conda-forge rockstar",
         mamba_cmd="mamba install -c conda-forge rockstar",
         kind="binary",
-        binary_names=("rockstar",),
+        binary_names=("rockstar", "rockstar-galaxies"),
         min_version="0.99.9",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="ytree",
+        toolkit_id="rockstar",
+        name="ytree",
+        category="Data & Compute",
+        import_name="ytree",
+        pip_package="ytree",
+        install_cmd="pip install ytree",
+        upgrade_cmd="pip install --upgrade ytree",
+        mamba_cmd="mamba install -c conda-forge ytree",
+        kind="python",
+        min_version="3.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -877,7 +891,7 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
                     binary_path = found
                     version = _probe_binary_version(found) or "installed"
                     break
-        if not installed and spec.import_name:
+        if not installed and spec.import_name and spec.id != "rockstar":
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
                     installed = True

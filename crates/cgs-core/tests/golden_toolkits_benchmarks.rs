@@ -1495,11 +1495,79 @@ fn toolkit_23_camb_class_presets_neutrino_and_cpl_scaling() {
 }
 
 // ============================================================================
-// 24. RAMSES — AMR Octree Conservation, Truelove Jeans Floor & MHD/RT Scaling
+// 24. ROCKSTAR — 6D Phase-Space FOF, Virial Scaling & Comoving Config
 // ============================================================================
 
 #[test]
-fn toolkit_24_ramses_presets_octree_truelove_and_mhd_rt_scaling() {
+fn toolkit_24_rockstar_presets_virial_comoving_and_mass_scaling() {
+    use cgs_core::rockstar_toolkit::{
+        generate_rockstar_cfg, rockstar_presets, run_rockstar_toolkit, RockstarToolkitRequest,
+    };
+
+    let presets = rockstar_presets();
+    assert_eq!(presets.len(), 5, "rockstar must expose all 5 presets");
+
+    for preset in &presets {
+        let mut req = preset.params.clone();
+        req.n_particles = req.n_particles.min(800);
+        let res = run_rockstar_toolkit(&req);
+        assert_finite("rockstar host m_vir_msun", res.host_halo.m_vir_msun);
+        assert_finite("rockstar host r_vir_kpc", res.host_halo.r_vir_kpc);
+        assert_finite("rockstar host v_max_kms", res.host_halo.v_max_kms);
+        assert_finite("rockstar shmf_slope_alpha", res.shmf_slope_alpha);
+        assert!(res.host_halo.m_vir_msun >= res.host_halo.m_200c_msun);
+        assert!(res.host_halo.m_200c_msun >= res.host_halo.m_500c_msun);
+        assert!(res.host_halo.r_vir_kpc >= res.host_halo.r_200c_kpc);
+        assert!(res.host_halo.r_200c_kpc >= res.host_halo.r_500c_kpc);
+        assert!(res.mah_track.len() == req.mah_snapshots);
+    }
+
+    // Virial scaling: +1.0 dex in host mass -> 10^(1/3) in R_vir and V_max
+    let low_req = RockstarToolkitRequest {
+        log_host_mass: 11.5,
+        n_particles: 900,
+        ..RockstarToolkitRequest::default()
+    };
+    let high_req = RockstarToolkitRequest {
+        log_host_mass: 12.5,
+        n_particles: 900,
+        ..RockstarToolkitRequest::default()
+    };
+    let r_low = run_rockstar_toolkit(&low_req);
+    let r_high = run_rockstar_toolkit(&high_req);
+    let expected_scale = 10.0_f64.cbrt();
+    assert_rel_close(
+        "rockstar R_vir ~ M^(1/3)",
+        r_high.host_halo.r_vir_kpc / r_low.host_halo.r_vir_kpc,
+        expected_scale,
+        0.12,
+    );
+    assert_rel_close(
+        "rockstar V_max ~ M^(1/3)",
+        r_high.host_halo.v_max_kms / r_low.host_halo.v_max_kms,
+        expected_scale,
+        0.12,
+    );
+
+    // Comoving (1+z) scaling in rockstar.cfg
+    let cfg_z0 = generate_rockstar_cfg(&low_req, &r_low.host_halo);
+    let mut z2_req = low_req;
+    z2_req.redshift = 2.0;
+    let cfg_z2 = generate_rockstar_cfg(&z2_req, &r_low.host_halo);
+    let fres = |cfg: &str| -> f64 {
+        cfg.lines()
+            .find_map(|ln| ln.trim().strip_prefix("FORCE_RES")?.trim().strip_prefix('=')?.trim().parse::<f64>().ok())
+            .expect("FORCE_RES")
+    };
+    assert_rel_close("rockstar FORCE_RES comoving (1+z)", fres(&cfg_z2) / fres(&cfg_z0), 3.0, 0.02);
+}
+
+// ============================================================================
+// 25. RAMSES — AMR Octree Conservation, Truelove Jeans Floor & MHD/RT Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_25_ramses_presets_octree_truelove_and_mhd_rt_scaling() {
     for preset in [
         RamsesPreset::CosmoZoomCgm,
         RamsesPreset::IsolatedDiskIsm,
