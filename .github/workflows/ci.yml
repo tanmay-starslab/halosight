@@ -105,6 +105,62 @@ jobs:
       - name: Astro-3DGS Moment-Conservation Sanity Gate
         run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
+  python-sdk:
+    name: Python SDK (Py ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install SDK test & build tools
+        run: |
+          python -m pip install --upgrade pip build pytest
+          if [ "${{ matrix.python-version }}" != "3.9" ]; then
+            python -m pip install numpy h5py mypy
+          fi
+
+      - name: Verify standalone pytest collection and run SDK tests
+        run: |
+          for test_file in python/cgs_client/tests/test_*.py; do
+            python -m pytest -q "$test_file"
+          done
+          python -m pytest -q python/cgs_client/tests
+
+      - name: Type-check cgs_client with mypy --strict
+        if: matrix.python-version != '3.9'
+        run: python -m mypy --strict python/cgs_client/cgs_client
+
+      - name: Build sdist/wheel and verify isolated package install
+        run: |
+          python -m build --outdir "${RUNNER_TEMP}/cgs-dist" python/cgs_client
+          python -m venv "${RUNNER_TEMP}/cgs-smoke"
+          "${RUNNER_TEMP}/cgs-smoke/bin/pip" install --no-cache-dir "${RUNNER_TEMP}"/cgs-dist/*.whl
+          "${RUNNER_TEMP}/cgs-smoke/bin/python" - <<'PY'
+          import os
+          import pathlib
+          os.chdir(os.environ["RUNNER_TEMP"])
+          import cgs_client
+          from cgs_client import CgsClient, HaloSightWidget, ToolRegistry, halosight_tool
+          assert (pathlib.Path(cgs_client.__file__).resolve().parent / "py.typed").is_file()
+          reg = ToolRegistry()
+          @halosight_tool(registry=reg)
+          def ping(x: int) -> dict:
+              return {"x": x}
+          assert reg.call("ping", {"x": 2}) == {"x": 2}
+          assert isinstance(CgsClient("http://127.0.0.1:8790").embed(), HaloSightWidget)
+          PY
+
   grizli-signatures:
     name: Grizli API Signature Parity
     runs-on: ubuntu-latest
