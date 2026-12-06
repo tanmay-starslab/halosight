@@ -41,8 +41,7 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   THERMO_KEYS, thermoList, thermoField, computeThermoCube,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
-import {makeMaterial} from "./raymarch.js?v=20261124c";
-import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
+import {makeMaterial, applyEmissionMode, lodWindow, strictPatch} from "./raymarch.js?v=20261124c";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
@@ -783,7 +782,7 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.uniforms.uL1Half = {value: 100.0 * boxScale};
-  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
+  RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader, "shift"))
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uL1Half; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
@@ -799,7 +798,7 @@ async function create(app, opts = {}) {
   float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
   if (min(min(min(qxp, qxm), min(qyp, qym)), min(qzp, qzm)) < 1.0) return vec3(0.0);
   return s * vec3(qxp - qxm, qyp - qym, qzp - qzm); }`)
-    .replace("float fp = uPxAng * max(length(pm - o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0;",
+    .replace("float fp = uPxAng * max(length(pm - o), 1.0), mg = 1.0, mw = 1.0, ms = 1.0;",
       "float fp = uPxAng * max(length(o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0;")
     .replace("vec3 starAt(vec3 p, int l) {", `float decDust(float q) { return q < 0.5 || q >= 254.5 ? 0.0 : exp2(LOG2_10 * (-4.5 + (q - 1.0) * 6.0 / 253.0)); }
 float exactDust(sampler3D s, vec3 p, float h) {

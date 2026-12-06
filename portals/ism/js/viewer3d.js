@@ -40,8 +40,7 @@ import {lut, cssGradient, NAMES as CMAPS, VEL_NAMES} from "./colormaps.js?v=2026
 import {VOL_KEYS, ION_KEYS, DERIVED_KEYS, derivedList, derivedFieldSpec, computeDerivedCube, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, speciesList, MU_ZERO,
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
-import {makeMaterial} from "./raymarch.js?v=20261124c";
-import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
+import {makeMaterial, applyEmissionMode, lodWindow, strictPatch} from "./raymarch.js?v=20261124c";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
@@ -764,17 +763,13 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
-  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
+  RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader, "cloudy"))
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
-  if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
   s *= hl(1) / hl(l);
-  float qxp = qAt(t + vec3(e, 0.0, 0.0), l), qxm = qAt(t - vec3(e, 0.0, 0.0), l);
-  float qyp = qAt(t + vec3(0.0, e, 0.0), l), qym = qAt(t - vec3(0.0, e, 0.0), l);
-  float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
-  if (min(min(min(qxp, qxm), min(qyp, qym)), min(qzp, qzm)) < 1.0) return vec3(0.0);
-  return s * vec3(qxp - qxm, qyp - qym, qzp - qzm); }`,
+  return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
+                  qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }`,
       `vec3 gradAt(vec3 p, int l) {
   if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;

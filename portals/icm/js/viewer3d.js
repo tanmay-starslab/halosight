@@ -41,8 +41,7 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   DERIVED_KEYS, derivedList, derivedMeta, computeDerivedCube,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
-import {makeMaterial} from "./raymarch.js?v=20261124c";
-import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
+import {makeMaterial, applyEmissionMode, lodWindow, strictPatch} from "./raymarch.js?v=20261124c";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
@@ -772,7 +771,7 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
-  RM.material.fragmentShader = strictPatch(RM.material.fragmentShader)
+  RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader, "shift"))
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
@@ -1271,7 +1270,7 @@ vec3 starAt(vec3 p, int l) {`)
       const s = layer.stars && TEX.get(keyOf("stars", "", sL)); fade(SLOT.stars, i, s?.tex, !!s);
     }
     for (const s of [SLOT.gas, SLOT.w, SLOT.vel, SLOT.stars]) FADE.set("init:" + s[0], 1);   // the first binding of a slot set is instant
-    if (emisL) { U.uGasRange.value.set(-48.0, -12.0); if (U.uRedshift) U.uRedshift.value = +(app.config?.galaxy?.redshift ?? G.redshift ?? 0) || 0; }
+    if (emisL) { U.uGasRange.value.set(-23.0, 13.0); if (U.uRedshift) U.uRedshift.value = +(app.config?.galaxy?.redshift ?? G.redshift ?? 0) || 0; }
     else if (species && !vel) { const f = fld(species); U.uGasRange.value.set(f.vmin, f.vmax); }
     if (vel) U.uVelV.value = VELI.V;
     if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
