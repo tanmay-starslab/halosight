@@ -328,3 +328,134 @@ def test_xh_validity_floor_matches_rust_0_1(tmp_path: Path) -> None:
     rho1 = fields["Density"][1] * u_mass / (u_len**3) * (h**2) / (a**3)
     np.testing.assert_allclose(arrays["nh_cm3"][0], rho0 * 0.25 / br.PROTON_MASS_G, rtol=1e-5)
     np.testing.assert_allclose(arrays["nh_cm3"][1], rho1 * br.XH_DEFAULT / br.PROTON_MASS_G, rtol=1e-5)
+
+
+def test_build_cgs_idx_and_cli_build_index(tmp_path: Path) -> None:
+    import json
+    import struct
+
+    h5_path = tmp_path / "tng_idx.hdf5"
+    idx_path = tmp_path / "tng_idx.hdf5.cgs-idx"
+    fx.write_fixture(str(h5_path), "tng")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(BRIDGE),
+            "--build-index",
+            str(idx_path),
+            "--brick-cells",
+            "16",
+            "--",
+            str(h5_path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    summary = json.loads(proc.stdout.decode())
+    assert summary["total_cells"] == fx.N_CELLS
+    assert summary["brick_count"] == 4
+    assert summary["shard_count"] == 1
+    assert idx_path.is_file()
+
+    raw = idx_path.read_bytes()
+    magic, ver, n_shards, n_bricks, n_cells = struct.unpack_from("<4sIIIQ", raw, 0)
+    assert magic == b"CGSI"
+    assert ver == 2
+    assert n_shards == 1
+    assert n_bricks == 4
+    assert n_cells == fx.N_CELLS
+
+    exp = _expected("tng")
+    np.testing.assert_allclose(summary["domain_min"], np.min(exp["pos_kpc"], axis=0), rtol=1e-5)
+    np.testing.assert_allclose(summary["domain_max"], np.max(exp["pos_kpc"], axis=0), rtol=1e-5)
+
+
+def test_unix_socket_streaming_and_error_handling(tmp_path: Path) -> None:
+    import socket
+    import threading
+
+    h5_path = tmp_path / "tng_sock.hdf5"
+    fx.write_fixture(str(h5_path), "tng")
+
+    # Non-existent socket must exit cleanly with status 1 and ERROR: on stderr (no traceback).
+    bad_sock = tmp_path / "missing.sock"
+    bad_proc = subprocess.run(
+        [sys.executable, str(BRIDGE), "--unix-socket", str(bad_sock), "--", str(h5_path)],
+        capture_output=True,
+    )
+    assert bad_proc.returncode == 1
+    err_txt = bad_proc.stderr.decode()
+    assert "ERROR:" in err_txt
+    assert "Traceback" not in err_txt
+
+    if not hasattr(socket, "AF_UNIX"):
+        return
+
+    sock_path = tmp_path / "cgs1.sock"
+    received: list[bytes] = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(1)
+
+    def _accept() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            chunks = []
+            while True:
+                buf = conn.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            received.append(b"".join(chunks))
+
+    t = threading.Thread(target=_accept, daemon=True)
+    t.start()
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), "--unix-socket", str(sock_path), "--", str(h5_path)],
+            capture_output=True,
+            check=True,
+        )
+        assert proc.stdout == b""
+    finally:
+        t.join(timeout=5.0)
+        srv.close()
+
+    assert len(received) == 1
+    assert received[0][:4] == b"CGS1"
+
+
+def test_discover_shards_and_athena_options_reject_escaping_symlinks(tmp_path: Path) -> None:
+    import json
+
+    br = _load_bridge()
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+
+    # 1. Symlinked shard inside snapdir escaping to outside/
+    snapdir = allowed / "snapdir_001"
+    snapdir.mkdir()
+    fx.write_fixture(str(snapdir / "snap_001.0.hdf5"), "tng")
+    secret_h5 = outside / "secret.hdf5"
+    fx.write_fixture(str(secret_h5), "tng")
+    (snapdir / "snap_001.1.hdf5").symlink_to(secret_h5)
+
+    with pytest.raises(PermissionError, match="escaping snapshot directory"):
+        br.discover_hdf5_shards(str(snapdir))
+    with pytest.raises(PermissionError, match="escaping snapshot directory"):
+        br.discover_hdf5_shards(str(snapdir / "snap_001.0.hdf5"))
+
+    # 2. Symlinked athena_units.json escaping to outside/
+    athena_dir = allowed / "athena_run"
+    athena_dir.mkdir()
+    dump = athena_dir / "dump.0000.athdf"
+    dump.write_bytes(b"")
+    secret_json = outside / "secret.json"
+    secret_json.write_text(json.dumps({"SECRET_KEY": "leaked"}), encoding="utf-8")
+    (athena_dir / "athena_units.json").symlink_to(secret_json)
+
+    with pytest.raises(PermissionError, match="escaping snapshot directory"):
+        br._athena_options(str(dump))

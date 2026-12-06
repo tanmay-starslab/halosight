@@ -714,10 +714,44 @@ export async function openNativeSnapshot(
   const reader = typeof streamingStats?.reader === 'string' && streamingStats.reader.trim()
     ? streamingStats.reader.trim()
     : undefined;
+  const scale = (data.scale ?? defaultScale) as CosmicObject['scale'];
+  const unitRaw = String(data.unit ?? meta.unit ?? '');
+  const hasExplicitUnit =
+    unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc';
+  const unit: CosmicObject['unit'] = hasExplicitUnit
+    ? (unitRaw as CosmicObject['unit'])
+    : scale === 'ICM' || scale === 'IGM'
+      ? 'Mpc'
+      : scale === 'ISM'
+        ? 'pc'
+        : 'kpc';
+  const rawRvirKpc = Number(meta.rvir_kpc);
+  const rawBoxKpc = Number(meta.box_size_kpc ?? data.box_size_kpc);
+  const rawBox = Number(data.box_size ?? meta.box_size);
+  const kpcBox =
+    Number.isFinite(rawRvirKpc) && rawRvirKpc > 0
+      ? rawRvirKpc * 2
+      : Number.isFinite(rawBoxKpc) && rawBoxKpc > 0
+        ? rawBoxKpc
+        : !hasExplicitUnit && Number.isFinite(rawBox) && rawBox > 0
+          ? rawBox
+          : null;
+  const boxSize =
+    kpcBox !== null
+      ? kpcBox / unitToKpcFactor(unit)
+      : hasExplicitUnit && Number.isFinite(rawBox) && rawBox > 0
+        ? rawBox
+        : scale === 'ICM'
+          ? 8
+          : scale === 'IGM'
+            ? 20
+            : scale === 'ISM'
+              ? 50
+              : 320;
   const base = presetObject ?? {
     id: `native-${hashSeed(pathOrPreset).toString(16)}`,
     name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
-    scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
+    scale,
     suite: resolveSnapshotSuiteLabel(
       String(meta.format ?? data.format ?? ''),
       reader,
@@ -731,8 +765,8 @@ export async function openNativeSnapshot(
         : isFits
           ? 'FITS 3D Cube'
           : 'Local Simulation'),
-    boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (meta.box_size_kpc ?? data.box_size ?? 320)),
-    unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
+    boxSize,
+    unit,
     cells: Number(meta.num_cells ?? data.cells ?? 100_000),
     hdf5Path: pathOrPreset,
     ...(reader ? { reader } : {}),

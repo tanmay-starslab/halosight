@@ -10,6 +10,7 @@ import {
   loadSupplementaryCatalogs,
   openNativeSnapshot,
   subscribeCatalogOverview,
+  unitToKpcFactor,
   type CatalogColumnsOverview,
   type CatalogInspectResponse,
   type StreamingLoadStats,
@@ -985,6 +986,7 @@ export class Hdf5Modal {
   private openReqId = 0;
   private openAbortCtrl: AbortController | null = null;
   private openerEl: HTMLElement | null = null;
+  private restoreFocusOnClose = true;
 
   constructor(opts: Hdf5ModalOptions = {}) {
     this.opts = opts;
@@ -1005,6 +1007,10 @@ export class Hdf5Modal {
       this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
         this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        this.restoreFocusOnClose = true;
+        (this._focusTrap ??= new ModalFocusTrap(this.el, {
+          onEscape: () => this.close(),
+        })).activate({ focusFirst: false });
         this.renderLoadFeedback();
         this.feedbackEl.classList.remove('is-error');
         void this.browseDir(this.currentDir ?? undefined);
@@ -1020,13 +1026,16 @@ export class Hdf5Modal {
           }
         });
       } else {
+        this._focusTrap?.deactivate({ restoreFocus: false });
         this.openAbortCtrl?.abort();
         this.openAbortCtrl = null;
         this.openReqId++;
         this.tngTab.stopArchivePolling();
+        const shouldRestore = this.restoreFocusOnClose;
+        this.restoreFocusOnClose = true;
         const opener = this.openerEl;
         this.openerEl = null;
-        if (opener && document.contains(opener)) {
+        if (shouldRestore && opener && document.contains(opener)) {
           opener.focus();
         }
       }
@@ -1044,13 +1053,13 @@ export class Hdf5Modal {
   }
 
   open(tab?: 'local' | 'tng' | 'catalogs'): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.setActiveTab(tab);
     store.patch({ hdf5ModalOpen: true });
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.restoreFocusOnClose = !opts?.silent;
+    this._focusTrap?.deactivate({ restoreFocus: false });
     if (!store.get().hdf5ModalOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
     store.patch({ hdf5ModalOpen: false });
@@ -1120,8 +1129,10 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab is-active"
+            id="sim-tab-local"
             role="tab"
             aria-selected="true"
+            aria-controls="sim-panel-local"
             data-sim-tab="local"
           >
             ${renderShellGlassIcon('status-fits', 15)}
@@ -1130,8 +1141,10 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab"
+            id="sim-tab-tng"
             role="tab"
             aria-selected="false"
+            aria-controls="sim-panel-tng"
             data-sim-tab="tng"
           >
             ${renderShellGlassIcon('status-sync', 15)}
@@ -1140,8 +1153,10 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab"
+            id="sim-tab-catalogs"
             role="tab"
             aria-selected="false"
+            aria-controls="sim-panel-catalogs"
             data-sim-tab="catalogs"
           >
             ${renderShellGlassIcon('rail-layers', 15)}
@@ -1149,7 +1164,7 @@ export class Hdf5Modal {
           </button>
         </div>
 
-        <div class="sim-local-panel" data-sim-panel="local">
+        <div class="sim-local-panel" id="sim-panel-local" role="tabpanel" aria-labelledby="sim-tab-local" data-sim-panel="local">
         <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
           <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop a simulation file or snapdir (.hdf5, .h5, .fits, .fit, .npz)</div>
           <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++, and FITS 3D cubes</div>
@@ -1183,10 +1198,10 @@ export class Hdf5Modal {
             <div class="sim-region-section">
               <span class="sim-region-label">Region Preset</span>
               <div class="sim-region-pills" role="group" aria-label="Region crop presets" data-slot="region-presets">
-                <button type="button" class="sim-region-pill is-active" data-region-preset="full" data-radius="">Full Cutout</button>
-                <button type="button" class="sim-region-pill" data-region-preset="halo-250" data-radius="250">250 kpc Halo</button>
-                <button type="button" class="sim-region-pill" data-region-preset="cgm-500" data-radius="500">500 kpc CGM</button>
-                <button type="button" class="sim-region-pill" data-region-preset="cluster-2000" data-radius="2000">2 Mpc Cluster</button>
+                <button type="button" class="sim-region-pill is-active" data-region-preset="full" data-radius="" aria-pressed="true">Full Cutout</button>
+                <button type="button" class="sim-region-pill" data-region-preset="halo-250" data-radius="250" aria-pressed="false">250 kpc Halo</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cgm-500" data-radius="500" aria-pressed="false">500 kpc CGM</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cluster-2000" data-radius="2000" aria-pressed="false">2 Mpc Cluster</button>
               </div>
             </div>
             <div class="sim-region-inputs-row">
@@ -1214,11 +1229,11 @@ export class Hdf5Modal {
             <div class="sim-region-section">
               <span class="sim-region-label">Cell Budget</span>
               <div class="sim-region-pills" role="group" aria-label="Cell memory budget" data-slot="budget-presets">
-                <button type="button" class="sim-region-pill is-active" data-budget-preset="auto">Auto</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="250k">250k</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="1m">1M</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="4m">4M</button>
-                <button type="button" class="sim-region-pill" data-budget-preset="unlimited">Unlimited</button>
+                <button type="button" class="sim-region-pill is-active" data-budget-preset="auto" aria-pressed="true">Auto</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="250k" aria-pressed="false">250k</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="1m" aria-pressed="false">1M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="4m" aria-pressed="false">4M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="unlimited" aria-pressed="false">Unlimited</button>
               </div>
             </div>
           </div>
@@ -1265,7 +1280,7 @@ export class Hdf5Modal {
 
         <div data-slot="tng-tab-host"></div>
 
-        <div class="sim-pane" data-sim-pane="catalogs" hidden>
+        <div class="sim-pane" id="sim-panel-catalogs" role="tabpanel" aria-labelledby="sim-tab-catalogs" data-sim-pane="catalogs" hidden>
           <div class="cat-intro-note">
             Auto-detect &amp; hash-join IllustrisTNG supplementary HDF5 catalogs (stellar_circs, hih2_galaxy, stellar_assembly, sfr_catalog, disperse, fof_subhalo_tab_*), CAESAR/SIMBA, FIRE-2, EAGLE, or CSV/TSV tables by SubfindID / GroupID.
           </div>
@@ -1340,6 +1355,9 @@ export class Hdf5Modal {
         }
       },
     });
+    this.tngTab.el.id = 'sim-panel-tng';
+    this.tngTab.el.setAttribute('role', 'tabpanel');
+    this.tngTab.el.setAttribute('aria-labelledby', 'sim-tab-tng');
     const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
     tngHost?.replaceWith(this.tngTab.el);
 
@@ -1415,9 +1433,8 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.attachCatalogPath(this.catPathInput.value.trim());
       } else if (e.key === 'Escape') {
-      consumeEscapeEvent(e);
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        consumeEscapeEvent(e);
+        this.close();
       }
     });
 
@@ -1433,7 +1450,7 @@ export class Hdf5Modal {
 
     this.catOpenExplorerBtn.addEventListener('click', () => {
       uisfx.play('select');
-      store.patch({ hdf5ModalOpen: false });
+      this.close({ silent: true });
       this.opts.onOpenScalingExplorer?.('supplementary');
     });
 
@@ -1467,7 +1484,9 @@ export class Hdf5Modal {
           | 'unlimited';
         this.budgetMode = mode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-budget-preset]').forEach((b) => {
-          b.classList.toggle('is-active', b.dataset.budgetPreset === mode);
+          const active = b.dataset.budgetPreset === mode;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
         this.updateRegionSummaryBadge();
       });
@@ -1475,14 +1494,12 @@ export class Hdf5Modal {
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        this.close();
       }
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      uisfx.play('popover-close');
-      store.patch({ hdf5ModalOpen: false });
+      this.close();
     });
 
     this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
@@ -1517,9 +1534,8 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.openPath(this.pathInput.value.trim());
       } else if (e.key === 'Escape') {
-      consumeEscapeEvent(e);
-        uisfx.play('popover-close');
-        store.patch({ hdf5ModalOpen: false });
+        consumeEscapeEvent(e);
+        this.close();
       }
     });
 
@@ -1554,7 +1570,7 @@ export class Hdf5Modal {
           : file.name;
       uisfx.play('select');
       this.pathInput.value = target;
-      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/')) {
+      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/') && !target.includes('\\')) {
         this.feedbackEl.classList.add('is-error');
         this.feedbackEl.textContent = 'Unsupported format. Drop .hdf5, .h5, .fits, .fit, or .npz.';
         return;
@@ -1992,6 +2008,7 @@ export class Hdf5Modal {
     path: string,
     data: Record<string, unknown>,
     elapsedMs: number,
+    scaleOverride?: ScaleId,
   ): { object: CosmicObject; latencyMs: number } {
     const meta = (data.meta && typeof data.meta === 'object' ? data.meta : {}) as Record<string, unknown>;
     const inspect =
@@ -2002,26 +2019,38 @@ export class Hdf5Modal {
 
     const scaleRaw = String(data.scale ?? meta.scale ?? '').toUpperCase();
     const scale: ScaleId =
-      scaleRaw === 'ISM' || scaleRaw === 'CGM' || scaleRaw === 'ICM' || scaleRaw === 'IGM'
+      scaleOverride ??
+      (scaleRaw === 'ISM' || scaleRaw === 'CGM' || scaleRaw === 'ICM' || scaleRaw === 'IGM'
         ? (scaleRaw as ScaleId)
-        : inferScaleFromPath(path, inspect);
+        : inferScaleFromPath(path, inspect));
 
     const unitRaw = String(data.unit ?? meta.unit ?? '');
-    const unit: CosmicObject['unit'] =
-      unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc'
-        ? unitRaw
-        : scale === 'ICM' || scale === 'IGM'
-          ? 'Mpc'
-          : scale === 'ISM'
-            ? 'pc'
-            : 'kpc';
+    const hasExplicitUnit =
+      unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc';
+    const unit: CosmicObject['unit'] = hasExplicitUnit
+      ? (unitRaw as CosmicObject['unit'])
+      : scale === 'ICM' || scale === 'IGM'
+        ? 'Mpc'
+        : scale === 'ISM'
+          ? 'pc'
+          : 'kpc';
 
+    const kpcToUnit = 1 / unitToKpcFactor(unit);
     const rvirKpc = asNumber(meta.rvir_kpc);
-    const boxSize =
+    const boxSizeKpc =
       (rvirKpc !== null && rvirKpc > 0 ? rvirKpc * 2 : null) ??
-      asNumber(data.box_size_kpc ?? data.box_size ?? meta.box_size_kpc ?? meta.box_size) ??
+      asNumber(data.box_size_kpc ?? meta.box_size_kpc) ??
+      (hasExplicitUnit ? null : asNumber(data.box_size ?? meta.box_size)) ??
       inspect?.boxSizeKpc ??
-      (scale === 'ICM' ? 8 : scale === 'IGM' ? 20 : scale === 'ISM' ? 50 : 320);
+      null;
+    const explicitUnitBoxSize = hasExplicitUnit
+      ? asNumber(data.box_size ?? meta.box_size)
+      : null;
+    const boxSize =
+      boxSizeKpc !== null
+        ? boxSizeKpc * kpcToUnit
+        : explicitUnitBoxSize ??
+          (scale === 'ICM' ? 8 : scale === 'IGM' ? 20 : scale === 'ISM' ? 50 : 320);
 
     const cells = Math.max(
       1,
@@ -2091,6 +2120,7 @@ export class Hdf5Modal {
           ? raw === ''
           : num !== null && Number.isFinite(num) && Math.abs(num - Number(target)) < 1e-6;
       btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -2289,6 +2319,7 @@ export class Hdf5Modal {
           path,
           primary.data,
           elapsed,
+          objectOverride?.scale,
         );
         const merged = objectOverride ? { ...object, ...objectOverride } : object;
         const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
@@ -2306,6 +2337,7 @@ export class Hdf5Modal {
             path,
             hdf5Fallback.data,
             elapsed,
+            objectOverride?.scale,
           );
           const merged = objectOverride ? { ...object, ...objectOverride } : object;
           const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
