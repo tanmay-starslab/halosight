@@ -446,6 +446,62 @@ export async function desktopUpdateInstall(): Promise<void> {
   await invoke<void>('desktop_update_install');
 }
 
+export function hasTauriBridge(): boolean {
+  return tauriInvoke() !== null;
+}
+
+export interface DesktopOpenRouterListenerStart {
+  listener_id: string;
+  callback_url: string;
+}
+
+export interface DesktopOpenRouterCallbackResult {
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+  error_description?: string | null;
+}
+
+/** Open an `https://` URL in the OS system browser via Tauri's opener plugin. */
+export async function openExternalHttpsUrl(rawUrl: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop external browser bridge is unavailable');
+  }
+  const base = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://openrouter.ai/';
+  const safeHref = externalHttpsUrl(rawUrl, base);
+  if (!safeHref) {
+    throw new Error('External browser URL must use https without embedded credentials');
+  }
+  await invoke<void>('plugin:opener|open_url', { url: safeHref });
+}
+
+export async function startDesktopOpenRouterOAuthListener(): Promise<DesktopOpenRouterListenerStart> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterListenerStart>('start_openrouter_oauth_listener');
+}
+
+export async function awaitDesktopOpenRouterOAuthCallback(
+  listenerId: string,
+): Promise<DesktopOpenRouterCallbackResult> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterCallbackResult>('await_openrouter_oauth_callback', { listenerId });
+}
+
+export async function cancelDesktopOpenRouterOAuthListener(listenerId?: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('cancel_openrouter_oauth_listener', {
+    listenerId: listenerId ?? null,
+  }).catch(() => undefined);
+}
+
 /** The absolute URL when `raw` leaves the app over https; null for app, loopback, relative, other schemes and userinfo. */
 export function externalHttpsUrl(raw: string, base: string): string | null {
   try {

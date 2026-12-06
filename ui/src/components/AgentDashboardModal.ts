@@ -345,7 +345,10 @@ export function computeGoalRunnerReadiness(opts: {
     if (opts.detectedProviders) {
       return {
         mode: 'missing_server_key',
-        label: `Mode: ${provider} server key missing (configure key or disable server env)`,
+        label:
+          opts.detectedProviders.server_env_allowed === false
+            ? `Mode: ${provider} server env locked (enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN, or set API key)`
+            : `Mode: ${provider} server key missing (configure key or disable server env)`,
       };
     }
     return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, server env)` };
@@ -562,7 +565,7 @@ export const ENV_KEY_PROVIDERS: ReadonlySet<string> = new Set([
   'openrouter',
 ]);
 
-export function hasDetectedEnvKeyForProvider(
+function hasRawEnvKeyForProvider(
   detected: DetectedAiProviders | null,
   provider: string,
 ): boolean {
@@ -579,6 +582,14 @@ export function hasDetectedEnvKeyForProvider(
     default:
       return false;
   }
+}
+
+export function hasDetectedEnvKeyForProvider(
+  detected: DetectedAiProviders | null,
+  provider: string,
+): boolean {
+  if (!detected || detected.server_env_allowed === false) return false;
+  return hasRawEnvKeyForProvider(detected, provider);
 }
 
 /**
@@ -1027,8 +1038,10 @@ export class AgentDashboardModal {
     const profile = settings.aiProfiles[fallback];
     const defaults = PROVIDER_DEFAULTS[fallback] ?? PROVIDER_DEFAULTS.ollama;
     const storedKey = getAiProviderApiKey(fallback) ?? '';
+    const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
     const canUseEnv =
       ENV_KEY_PROVIDERS.has(fallback) &&
+      serverEnvAllowed &&
       (hasDetectedEnvKeyForProvider(this.detectedProviders, fallback) ||
         Boolean(settings.aiUseServerEnv));
     const isLocal = fallback === 'ollama';
@@ -1051,8 +1064,10 @@ export class AgentDashboardModal {
     const resolvedKey = this.resolveStoredSessionKey(this.provider);
     const hasSessionKey =
       this.sessionApiKey.trim().length > 0 || resolvedKey.key.length > 0;
+    const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
     this.useServerEnv =
       !hasSessionKey &&
+      serverEnvAllowed &&
       (Boolean(settings.aiUseServerEnv && settings.aiProvider === this.provider) ||
         hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider));
   }
@@ -2664,6 +2679,9 @@ export class AgentDashboardModal {
       resolvedKey.settingsProvider === this.provider && Boolean(resolvedKey.key);
     const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
     const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+    const envKeyLocked =
+      this.detectedProviders?.server_env_allowed === false &&
+      hasRawEnvKeyForProvider(this.detectedProviders, this.provider);
     const apiKeyPlaceholder =
       this.useServerEnv && supportsEnvKey
         ? 'Using server environment key (optional override)'
@@ -2715,9 +2733,11 @@ export class AgentDashboardModal {
                  <span>Use server environment API key${
                    envKeyDetected
                      ? ' (detected)'
-                     : this.detectedProviders
-                       ? ' (not detected on server)'
-                       : ''
+                     : envKeyLocked
+                       ? ' (locked: enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)'
+                       : this.detectedProviders
+                         ? ' (not detected on server)'
+                         : ''
                  }</span>
                </label>
                ${
