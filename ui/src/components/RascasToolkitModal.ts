@@ -1038,7 +1038,8 @@ export class RascasToolkitModal {
         toolkit: 'rascas',
         toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
         upstreamLabel: 'RASCAS / COLT',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External binaries: RASCAS (Fortran/MPI) or COLT (C++/MPI)',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           const dp = res.detected_params;
           let changed = false;
@@ -1092,7 +1093,7 @@ export class RascasToolkitModal {
             toolkit: 'rascas',
             toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.req },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_rascas_colt.py',
@@ -1166,7 +1167,7 @@ export class RascasToolkitModal {
       upstreamLabel: 'RASCAS / COLT',
       upstreamExecuted,
       upstreamDetected: anyUpstream,
-      envGroup: 'cgm',
+      envGroup: null,
     });
     badge.textContent = prov.badgeText;
     badge.dataset.tooltip = prov.tooltip;
