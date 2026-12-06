@@ -3,7 +3,7 @@ import type { IonSpectrum } from '../types';
 import type { WcsParams, WcsProjection } from './fitsObservatoryMath';
 
 export const MAX_DROPPED_FITS_BYTES = 128 * 1024 * 1024;
-export const MAX_DROPPED_TEXT_BYTES = 16 * 1024 * 1024;
+export const MAX_DROPPED_TEXT_BYTES = 32 * 1024 * 1024;
 export const MAX_FITS_DIMENSION = 16384;
 export const MAX_FITS_PIXELS = 16_777_216;
 
@@ -131,7 +131,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     };
   }
 
-  if (ext === '.csv' || ext === '.tsv' || ext === '.dat' || ext === '.ecsv') {
+  if (ext === '.csv' || ext === '.tsv' || ext === '.dat') {
     return {
       category: 'spectrum-table',
       targetWorkspace: 'spectra',
@@ -156,6 +156,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
   }
 
   const universalImporterExts = new Set([
+    '.ecsv',
     '.tipsy',
     '.std',
     '.enzo',
@@ -793,25 +794,86 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
   };
 }
 
+function normalizeTableHeaderName(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/\s*[\[(].*[\])]\s*$/, '')
+    .trim()
+    .toLowerCase();
+}
+
+function isSpectrumAxisHeader(col: string): boolean {
+  return /(?:vel|wave|lam|freq|flux|spec|norm|int|tau|ew|mag|ab|jy|erg|err|continuum|rest|obs|km\/s|ang|nm|um|micron|channel|dv|lambda)/.test(
+    col,
+  );
+}
+
+function isSpatialOrGasCatalogHeader(cols: string[]): boolean {
+  const set = new Set(cols);
+  const hasSpatialTriplet =
+    (set.has('x') && set.has('y') && set.has('z')) ||
+    (set.has('x_kpc') && set.has('y_kpc')) ||
+    (set.has('x_mpc') && set.has('y_mpc')) ||
+    (set.has('pos_x') && set.has('pos_y')) ||
+    cols.some((c) => c.startsWith('parttype0/coordinates') || c.startsWith('coordinates['));
+  if (hasSpatialTriplet) return true;
+
+  return cols.some((c) =>
+    /^(?:n_h|nh|nh_cm3|rho|rho_cgs|rho_code|density|densities|t_k|temp_k|temperature|temperatures|internalenerg(?:y|ies)|u_int|hsml|hsml_kpc|hsmooth|smoothinglength(?:s)?|metallicity|metallicity_zsun|z_sun|z_solar|metals|sfr|sfr_msun_yr|bx|by|bz|bx_ug|by_ug|bz_ug)$/.test(
+      c,
+    ),
+  );
+}
+
 /**
  * Parse a 2-column (or multi-column) CSV/TSV/ASCII 1D spectrum table.
+ * Returns `null` for ECSV, IPAC, 3D spatial/gas catalogs, or >=4-column non-spectrum tables
+ * so they route to the Universal Importer instead of the 1D Spectra workspace.
  */
 export function parseSpectrumTableText(text: string, filename: string): ParsedSpectrumTable | null {
-  const lines = text.split(/\r?\n/);
+  const cleanText = text.replace(/^\uFEFF/, '');
+  const lines = cleanText.split(/\r?\n/);
+  for (const rawLine of lines.slice(0, 12)) {
+    const trimmed = rawLine.trim();
+    if (/^#\s*%ecsv/i.test(trimmed)) return null;
+  }
+
   const xs: number[] = [];
   const ys: number[] = [];
   let xLabel = 'Velocity / Wavelength';
   let yLabel = 'Flux';
+  let checkedFirstRow = false;
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
+    const line = rawLine.replace(/^\uFEFF/, '').trim();
+    if (!line || line.startsWith('#') || line.startsWith('\\')) continue;
+    if (line.startsWith('|') && line.endsWith('|')) return null;
+
     const parts = line.includes('\t')
       ? line.split('\t')
       : line.includes(',')
         ? line.split(',')
         : line.split(/\s+/);
     if (parts.length < 2) continue;
+
+    if (!checkedFirstRow) {
+      checkedFirstRow = true;
+      const normCols = parts.map(normalizeTableHeaderName);
+      const firstTwoNumeric =
+        parts[0].trim() !== '' &&
+        parts[1].trim() !== '' &&
+        Number.isFinite(Number(parts[0].trim())) &&
+        Number.isFinite(Number(parts[1].trim()));
+      if (!firstTwoNumeric && isSpatialOrGasCatalogHeader(normCols)) {
+        return null;
+      }
+      if (parts.length >= 4 && (firstTwoNumeric || !normCols.slice(0, 2).some(isSpectrumAxisHeader))) {
+        return null;
+      }
+    }
+
     const rawX = parts[0].trim();
     const rawY = parts[1].trim();
     if (rawX === '' || rawY === '') {
