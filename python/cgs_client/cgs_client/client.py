@@ -12,6 +12,7 @@ import base64
 import collections
 import hashlib
 import http.client
+import importlib
 import json
 import math
 import numbers
@@ -35,8 +36,9 @@ from .jupyter import (
     wrap_response,
 )
 
+_np: Any = None
 try:
-    import numpy as _np  # type: ignore[import-not-found]
+    _np = importlib.import_module("numpy")
 except ImportError:  # pragma: no cover
     _np = None
 
