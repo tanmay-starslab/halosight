@@ -1,4 +1,4 @@
-//! Dual-Engine VoigtFit QSO / CGM / DLA Multi-Component Absorption Fitter
+//! VoigtFit QSO / CGM / DLA Multi-Component Absorption Fitter
 //! (Krogager 2018, arXiv:1803.01187, `jkrogager/VoigtFit`).
 //!
 //! Provides a self-contained, physically authentic native Rust multi-component,
@@ -82,190 +82,50 @@ pub struct VoigtfitLineSpec {
     pub atomic_mass_amu: f64,
 }
 
-/// Canonical QSO / CGM / DLA / sub-DLA atomic transition database (Morton 2003; Cashman+2017).
+/// Mapping from VoigtFit line tag (Krogager 2018 convention) to canonical `voigt_fit::LINE_ID_CATALOG` ID.
+const VOIGTFIT_TO_CATALOG_IDS: &[(&str, &str)] = &[
+    ("HI_1215", "HI_1216"),
+    ("HI_1025", "HI_1026"),
+    ("FeII_1608", "FeII_1608"),
+    ("FeII_2344", "FeII_2344"),
+    ("FeII_2382", "FeII_2383"),
+    ("FeII_2600", "FeII_2600"),
+    ("SiII_1260", "SiII_1260"),
+    ("SiII_1526", "SiII_1527"),
+    ("SiII_1808", "SiII_1808"),
+    ("CIV_1548", "CIV_1548"),
+    ("CIV_1550", "CIV_1551"),
+    ("MgII_2796", "MgII_2796"),
+    ("MgII_2803", "MgII_2803"),
+    ("SiIV_1393", "SiIV_1394"),
+    ("SiIV_1402", "SiIV_1403"),
+    ("OVI_1031", "OVI_1032"),
+    ("OVI_1037", "OVI_1038"),
+    ("ZnII_2026", "ZnII_2026"),
+    ("CrII_2056", "CrII_2056"),
+    ("OI_1302", "OI_1302"),
+];
+
+/// Canonical QSO / CGM / DLA / sub-DLA atomic transition database, sourced directly from
+/// `crate::voigt_fit::LINE_ID_CATALOG` (Morton 2003, ApJS, 149, 205, Table 2) so the
+/// VoigtFit toolkit and Voigt Lab fitter share a single atomic-data table.
 pub fn supported_voigtfit_lines() -> Vec<VoigtfitLineSpec> {
-    vec![
-        VoigtfitLineSpec {
-            line_tag: "HI_1215".to_string(),
-            ion: "HI".to_string(),
-            label: "H I 1215.67".to_string(),
-            lambda_rest_a: 1215.6701,
-            f_osc: 0.4164,
-            gamma_s: 6.265e8,
-            atomic_mass_amu: 1.00794,
-        },
-        VoigtfitLineSpec {
-            line_tag: "HI_1025".to_string(),
-            ion: "HI".to_string(),
-            label: "H I 1025.72".to_string(),
-            lambda_rest_a: 1025.7223,
-            f_osc: 0.07912,
-            gamma_s: 1.897e8,
-            atomic_mass_amu: 1.00794,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_1608".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 1608.45".to_string(),
-            lambda_rest_a: 1608.4511,
-            f_osc: 0.0577,
-            gamma_s: 2.77e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2344".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2344.21".to_string(),
-            lambda_rest_a: 2344.2139,
-            f_osc: 0.114,
-            gamma_s: 2.68e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2382".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2382.77".to_string(),
-            lambda_rest_a: 2382.7652,
-            f_osc: 0.320,
-            gamma_s: 3.13e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2600".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2600.17".to_string(),
-            lambda_rest_a: 2600.1729,
-            f_osc: 0.239,
-            gamma_s: 2.70e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1260".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1260.42".to_string(),
-            lambda_rest_a: 1260.4221,
-            f_osc: 1.22,
-            gamma_s: 2.57e9,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1526".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1526.71".to_string(),
-            lambda_rest_a: 1526.7070,
-            f_osc: 0.133,
-            gamma_s: 1.96e9,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1808".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1808.01".to_string(),
-            lambda_rest_a: 1808.0129,
-            f_osc: 0.00208,
-            gamma_s: 2.54e6,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CIV_1548".to_string(),
-            ion: "CIV".to_string(),
-            label: "C IV 1548.20".to_string(),
-            lambda_rest_a: 1548.2041,
-            f_osc: 0.1899,
-            gamma_s: 2.643e8,
-            atomic_mass_amu: 12.0107,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CIV_1550".to_string(),
-            ion: "CIV".to_string(),
-            label: "C IV 1550.78".to_string(),
-            lambda_rest_a: 1550.7812,
-            f_osc: 0.09475,
-            gamma_s: 2.628e8,
-            atomic_mass_amu: 12.0107,
-        },
-        VoigtfitLineSpec {
-            line_tag: "MgII_2796".to_string(),
-            ion: "MgII".to_string(),
-            label: "Mg II 2796.35".to_string(),
-            lambda_rest_a: 2796.3543,
-            f_osc: 0.6155,
-            gamma_s: 2.625e8,
-            atomic_mass_amu: 24.305,
-        },
-        VoigtfitLineSpec {
-            line_tag: "MgII_2803".to_string(),
-            ion: "MgII".to_string(),
-            label: "Mg II 2803.53".to_string(),
-            lambda_rest_a: 2803.5315,
-            f_osc: 0.3058,
-            gamma_s: 2.595e8,
-            atomic_mass_amu: 24.305,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiIV_1393".to_string(),
-            ion: "SiIV".to_string(),
-            label: "Si IV 1393.76".to_string(),
-            lambda_rest_a: 1393.7602,
-            f_osc: 0.513,
-            gamma_s: 8.80e8,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiIV_1402".to_string(),
-            ion: "SiIV".to_string(),
-            label: "Si IV 1402.77".to_string(),
-            lambda_rest_a: 1402.7729,
-            f_osc: 0.254,
-            gamma_s: 8.63e8,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OVI_1031".to_string(),
-            ion: "OVI".to_string(),
-            label: "O VI 1031.93".to_string(),
-            lambda_rest_a: 1031.9261,
-            f_osc: 0.1325,
-            gamma_s: 4.17e8,
-            atomic_mass_amu: 15.9994,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OVI_1037".to_string(),
-            ion: "OVI".to_string(),
-            label: "O VI 1037.62".to_string(),
-            lambda_rest_a: 1037.6167,
-            f_osc: 0.0658,
-            gamma_s: 4.09e8,
-            atomic_mass_amu: 15.9994,
-        },
-        VoigtfitLineSpec {
-            line_tag: "ZnII_2026".to_string(),
-            ion: "ZnII".to_string(),
-            label: "Zn II 2026.14".to_string(),
-            lambda_rest_a: 2026.1370,
-            f_osc: 0.501,
-            gamma_s: 4.07e8,
-            atomic_mass_amu: 65.38,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CrII_2056".to_string(),
-            ion: "CrII".to_string(),
-            label: "Cr II 2056.26".to_string(),
-            lambda_rest_a: 2056.2569,
-            f_osc: 0.103,
-            gamma_s: 2.68e8,
-            atomic_mass_amu: 51.9961,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OI_1302".to_string(),
-            ion: "OI".to_string(),
-            label: "O I 1302.17".to_string(),
-            lambda_rest_a: 1302.1685,
-            f_osc: 0.0480,
-            gamma_s: 5.65e8,
-            atomic_mass_amu: 15.9994,
-        },
-    ]
+    VOIGTFIT_TO_CATALOG_IDS
+        .iter()
+        .map(|&(line_tag, catalog_id)| {
+            let entry = crate::voigt_fit::lookup_line(catalog_id)
+                .unwrap_or_else(|| panic!("missing canonical line {catalog_id} in LINE_ID_CATALOG"));
+            VoigtfitLineSpec {
+                line_tag: line_tag.to_string(),
+                ion: entry.ion.replace(' ', ""),
+                label: format!("{} {:.2}", entry.ion, entry.lambda_rest_a),
+                lambda_rest_a: entry.lambda_rest_a,
+                f_osc: entry.f_osc,
+                gamma_s: entry.gamma_s,
+                atomic_mass_amu: entry.mass_amu,
+            }
+        })
+        .collect()
 }
 
 fn find_line_spec(tag: &str) -> Option<VoigtfitLineSpec> {
@@ -765,7 +625,7 @@ pub struct VoigtfitFitSummary {
     pub delta_v90_pw97: bool,
 }
 
-/// Dual-Engine bridge status for `GET /api/toolkits/voigtfit/status`.
+/// Local bridge status for `GET /api/toolkits/voigtfit/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtfitBridgeStatus {
     pub toolkit: String,
@@ -778,7 +638,41 @@ pub struct VoigtfitBridgeStatus {
     pub workflow_note: String,
 }
 
-/// Complete response payload for `POST /api/toolkits/voigtfit/run`.
+/// Per-ion parameter comparison between the native Rust engine and upstream Python `VoigtFit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtfitUpstreamIonComparison {
+    pub component_index: usize,
+    pub ion: String,
+    pub native_v_kms: f64,
+    pub upstream_v_kms: f64,
+    pub delta_v_kms: f64,
+    pub native_b_total_kms: f64,
+    pub upstream_b_total_kms: f64,
+    pub delta_b_kms: f64,
+    pub native_log_n: f64,
+    pub upstream_log_n: f64,
+    pub upstream_log_n_err: f64,
+    pub delta_log_n: f64,
+}
+
+/// Result of running upstream Python `VoigtFit` on the exact same data, LSF kernels,
+/// atomic data, and tied-kinematics model as the native Rust fit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtfitUpstreamComparison {
+    pub python_voigtfit_version: String,
+    pub runtime_ms: u64,
+    pub upstream_chi2: f64,
+    pub upstream_reduced_chi2: f64,
+    pub upstream_dof: usize,
+    pub native_reduced_chi2: f64,
+    pub max_abs_delta_v_kms: f64,
+    pub max_abs_delta_log_n: f64,
+    pub max_abs_delta_b_kms: f64,
+    pub upstream_total_log_n_by_ion: BTreeMap<String, f64>,
+    pub rows: Vec<VoigtfitUpstreamIonComparison>,
+}
+
+/// Complete response payload for `POST /api/toolkits/voigtfit/run` and `/upstream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtfitToolkitResult {
     pub engine: String,
@@ -794,6 +688,8 @@ pub struct VoigtfitToolkitResult {
     pub run_voigtfit_py: String,
     pub bibtex: String,
     pub supported_lines: Vec<VoigtfitLineSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_comparison: Option<VoigtfitUpstreamComparison>,
 }
 
 /// Thermal Doppler parameter `b_th = sqrt(2 k_B T / m_ion)` in `km/s`.
@@ -1994,6 +1890,32 @@ fn run_lm_optimizer(
         errs[p] = if e.is_finite() { e } else { 0.0 };
     }
 
+    // Profile-likelihood 1-sigma calibration for saturated non-damped column densities.
+    // On the flat curve-of-growth (peak tau >= 1.5, log N < 18.8), chi^2(log N) is strongly
+    // non-quadratic and curved along the (log N, b) valley, so linearized J^T J covariance
+    // underestimates uncertainties.
+    if iters > 0 && cur_chi2.is_finite() {
+        calibrate_saturated_log_n_profile_errors(
+            work_lines,
+            &inv_err_lines,
+            &line_ion_idx,
+            &line_offsets,
+            &cur_tau_comp,
+            &cur_tau_total,
+            &cur_res,
+            n_comps,
+            &theta,
+            &flat_kinds,
+            &bounds,
+            &steps,
+            &param_lines,
+            &free,
+            cur_chi2,
+            red_chi2,
+            &mut errs,
+        );
+    }
+
     LmOutcome {
         components: current_comps,
         errs,
@@ -2001,6 +1923,550 @@ fn run_lm_optimizer(
         at_bound,
         termination: stop.unwrap_or("max_iter"),
         iters,
+    }
+}
+
+/// Profile-likelihood posterior 1-sigma error calibration for free `LogN` parameters on the
+/// saturated flat curve of growth (all transitions of that ion have component peak tau >= 1.5
+/// and `log_n < 18.8`, below the Lorentzian damping-wing regime).
+///
+/// Evaluates the exact nonlinear multi-line chi^2 across all transitions of the component while
+/// re-optimizing that component's nuisance parameters (`v`, `b_turb`, `log_t`, and other ions'
+/// `log_n`), then integrates the 1D profile posterior `w(x) = exp(-0.5 * Delta_chi2 / red_chi2)`
+/// to obtain a calibrated 1-sigma uncertainty even on strongly skewed/flat saturation shelves.
+#[allow(clippy::too_many_arguments)]
+fn calibrate_saturated_log_n_profile_errors(
+    work_lines: &[LineWorkData],
+    inv_err_lines: &[Vec<f64>],
+    line_ion_idx: &[Option<usize>],
+    line_offsets: &[usize],
+    opt_tau_comp: &[Vec<f64>],
+    opt_tau_total: &[Vec<f64>],
+    opt_res: &[f64],
+    n_comps: usize,
+    opt_theta: &[f64],
+    flat_kinds: &[FlatParamKind],
+    bounds: &[(f64, f64)],
+    steps: &[f64],
+    param_lines: &[&[usize]],
+    free: &[usize],
+    opt_chi2: f64,
+    red_chi2: f64,
+    errs: &mut [f64],
+) {
+    const SAT_TAU_MIN: f64 = 1.5;
+    const DAMPED_LOG_N_THRESHOLD: f64 = 18.8;
+    const PROFILE_LM_ITERS: usize = 5;
+
+    let n_params = opt_theta.len();
+
+    // Identify free LogN parameters whose ion is saturated across all its transitions.
+    let saturated_params: Vec<(usize, usize, usize)> = free
+        .iter()
+        .copied()
+        .filter_map(|p| {
+            let FlatParamKind::LogN { comp, ion_idx } = flat_kinds[p] else {
+                return None;
+            };
+            if opt_theta[p] >= DAMPED_LOG_N_THRESHOLD {
+                return None;
+            }
+            let lines = param_lines[p];
+            if lines.is_empty() {
+                return None;
+            }
+            let all_sat = lines.iter().all(|&l_idx| {
+                let pad = (work_lines[l_idx].kernel.len() - 1) / 2;
+                let n = work_lines[l_idx].vel_kms.len();
+                let tc = &opt_tau_comp[l_idx * n_comps + comp];
+                let peak = tc[pad..pad + n]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                peak >= SAT_TAU_MIN
+            });
+            if all_sat {
+                Some((p, comp, ion_idx))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if saturated_params.is_empty() {
+        return;
+    }
+
+    let n_ions = line_ion_idx
+        .iter()
+        .filter_map(|&x| x)
+        .chain(flat_kinds.iter().filter_map(|k| match *k {
+            FlatParamKind::LogN { ion_idx, .. } => Some(ion_idx),
+            _ => None,
+        }))
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    let mut base_state: Vec<FlatCompState> = (0..n_comps)
+        .map(|_| FlatCompState {
+            v_kms: 0.0,
+            b_turb_kms: 10.0,
+            log_t_k: 4.0,
+            log_n: vec![None; n_ions],
+        })
+        .collect();
+    apply_theta_to_flat_state(&mut base_state, opt_theta, flat_kinds);
+
+    for (p_fix, comp_fix, sat_ion_idx) in saturated_params {
+        // Re-optimize all other free parameters belonging to `comp_fix` (v, b_turb, log_t,
+        // other ions' log_n) PLUS other components' LogN of the same saturated ion (for blended
+        // saturation troughs) against all lines touching `comp_fix` with exact nonlinear LSF.
+        let nuis: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|&q| {
+                if q == p_fix {
+                    return false;
+                }
+                match flat_kinds[q] {
+                    FlatParamKind::Velocity { comp }
+                    | FlatParamKind::BTurb { comp }
+                    | FlatParamKind::LogT { comp } => comp == comp_fix,
+                    FlatParamKind::LogN { comp, ion_idx } => {
+                        comp == comp_fix || ion_idx == sat_ion_idx
+                    }
+                }
+            })
+            .collect();
+        let nn = nuis.len();
+
+        // Collect sorted lines touching `comp_fix`
+        let mut active_lines: Vec<usize> = Vec::new();
+        for (l_idx, ion_opt) in line_ion_idx.iter().enumerate() {
+            if let Some(ion_idx) = *ion_opt {
+                if base_state[comp_fix].log_n[ion_idx].is_some() {
+                    active_lines.push(l_idx);
+                }
+            }
+        }
+        if active_lines.is_empty() {
+            continue;
+        }
+        let sub_pix: usize = active_lines.iter().map(|&l| work_lines[l].vel_kms.len()).sum();
+        let mut sub_offsets = vec![0usize; active_lines.len()];
+        let mut acc = 0usize;
+        for (si, &l_idx) in active_lines.iter().enumerate() {
+            sub_offsets[si] = acc;
+            acc += work_lines[l_idx].vel_kms.len();
+        }
+        let max_model_pix = active_lines
+            .iter()
+            .map(|&l| work_lines[l].vel_model.len())
+            .max()
+            .unwrap_or(0);
+        let max_data_pix = active_lines
+            .iter()
+            .map(|&l| work_lines[l].vel_kms.len())
+            .max()
+            .unwrap_or(0);
+
+        // Background optical depth from components not varied on each active line:
+        // for non-sat lines, all components except `comp_fix` are fixed;
+        // for sat-ion lines, every component carrying `sat_ion_idx` can scale its cached tau.
+        let bg_tau_non_sat: Vec<Vec<f64>> = active_lines
+            .iter()
+            .map(|&l_idx| {
+                let tot = &opt_tau_total[l_idx];
+                let own = &opt_tau_comp[l_idx * n_comps + comp_fix];
+                tot.iter()
+                    .zip(own.iter())
+                    .map(|(&t, &o)| (t - o).max(0.0))
+                    .collect()
+            })
+            .collect();
+
+        // Baseline chi^2 on active_lines at optimum
+        let mut opt_sub_chi2 = 0.0_f64;
+        for &l_idx in &active_lines {
+            let off = line_offsets[l_idx];
+            let end = off + work_lines[l_idx].vel_kms.len();
+            for &r in &opt_res[off..end] {
+                opt_sub_chi2 += r * r;
+            }
+        }
+        let _ = opt_chi2;
+
+        let mut cur_tau_comp: Vec<Vec<f64>> = Vec::with_capacity(active_lines.len() * n_comps);
+        for &l_idx in &active_lines {
+            for c in 0..n_comps {
+                cur_tau_comp.push(opt_tau_comp[l_idx * n_comps + c].clone());
+            }
+        }
+        let mut cand_tau_comp = cur_tau_comp.clone();
+        let mut cur_tau_tot: Vec<Vec<f64>> = active_lines
+            .iter()
+            .map(|&l| opt_tau_total[l].clone())
+            .collect();
+        let mut cand_tau_tot = cur_tau_tot.clone();
+        let mut scratch_raw = vec![0.0_f64; max_model_pix];
+        let mut scratch_conv = vec![0.0_f64; max_data_pix];
+        let mut scratch_tau = vec![0.0_f64; max_model_pix];
+        let mut cur_res = vec![0.0_f64; sub_pix];
+        let mut cand_res = vec![0.0_f64; sub_pix];
+        let mut jac = vec![0.0_f64; nn * sub_pix];
+        let mut jtj = vec![0.0_f64; nn * nn];
+        let mut jtr = vec![0.0_f64; nn];
+        let mut a_buf = vec![0.0_f64; nn * nn];
+        let mut piv = vec![0usize; nn];
+        let mut delta = vec![0.0_f64; nn];
+        let mut cur_state = base_state.clone();
+        let mut cand_state = base_state.clone();
+        let mut theta_work = vec![0.0_f64; n_params];
+        let mut cand_theta = vec![0.0_f64; n_params];
+
+        let eval_comp_lines = |state: &[FlatCompState],
+                               tau_comp: &mut [Vec<f64>],
+                               tau_tot: &mut [Vec<f64>],
+                               raw_buf: &mut [f64],
+                               conv_buf: &mut [f64],
+                               res_out: &mut [f64]|
+         -> f64 {
+            let mut chi2 = 0.0_f64;
+            for (si, &l_idx) in active_lines.iter().enumerate() {
+                let line = &work_lines[l_idx];
+                let n = line.vel_kms.len();
+                let n_model = line.vel_model.len();
+                let ion_idx = line_ion_idx[l_idx].unwrap();
+                let tot = &mut tau_tot[si];
+                if ion_idx == sat_ion_idx {
+                    tot.fill(0.0);
+                    for c_idx in 0..n_comps {
+                        let tc = &mut tau_comp[si * n_comps + c_idx];
+                        if let Some(log_n) = state[c_idx].log_n[sat_ion_idx] {
+                            if c_idx == comp_fix {
+                                let b_tot = total_b_kms(
+                                    state[c_idx].log_t_k,
+                                    state[c_idx].b_turb_kms,
+                                    line.spec.atomic_mass_amu,
+                                );
+                                component_tau_profile_into(
+                                    &line.vel_model,
+                                    &line.spec,
+                                    state[c_idx].v_kms,
+                                    b_tot,
+                                    log_n,
+                                    tc,
+                                );
+                            } else {
+                                // Only LogN changed for other components: scale opt_tau_comp directly
+                                let opt_ln = base_state[c_idx].log_n[sat_ion_idx].unwrap_or(log_n);
+                                let scale = 10.0_f64.powf(log_n - opt_ln);
+                                let base_tc = &opt_tau_comp[l_idx * n_comps + c_idx];
+                                for i in 0..n_model {
+                                    tc[i] = (base_tc[i] * scale).clamp(0.0, 1.0e6);
+                                }
+                            }
+                            for i in 0..n_model {
+                                tot[i] += tc[i];
+                            }
+                        } else {
+                            tc.fill(0.0);
+                        }
+                    }
+                } else {
+                    let st = &state[comp_fix];
+                    let log_n = st.log_n[ion_idx].unwrap();
+                    let b_tot = total_b_kms(st.log_t_k, st.b_turb_kms, line.spec.atomic_mass_amu);
+                    let tc = &mut tau_comp[si * n_comps + comp_fix];
+                    component_tau_profile_into(
+                        &line.vel_model,
+                        &line.spec,
+                        st.v_kms,
+                        b_tot,
+                        log_n,
+                        tc,
+                    );
+                    let bg = &bg_tau_non_sat[si];
+                    for i in 0..n_model {
+                        tot[i] = bg[i] + tc[i];
+                    }
+                }
+                let raw = &mut raw_buf[..n_model];
+                for i in 0..n_model {
+                    raw[i] = (-tot[i]).exp();
+                }
+                let conv = &mut conv_buf[..n];
+                convolve_flux_into(raw, &line.kernel, conv);
+                let off = sub_offsets[si];
+                let inv_err = &inv_err_lines[l_idx];
+                for i in 0..n {
+                    let r = (line.obs_flux[i] - conv[i]) * inv_err[i];
+                    res_out[off + i] = r;
+                    chi2 += r * r;
+                }
+            }
+            chi2
+        };
+
+        let mut eval_profile_chi2 = |val: f64, warm_theta: &[f64]| -> (f64, Vec<f64>) {
+            theta_work.copy_from_slice(warm_theta);
+            theta_work[p_fix] = val.clamp(bounds[p_fix].0, bounds[p_fix].1);
+            apply_theta_to_flat_state(&mut cur_state, &theta_work, flat_kinds);
+            let mut chi2 = eval_comp_lines(
+                &cur_state,
+                &mut cur_tau_comp,
+                &mut cur_tau_tot,
+                &mut scratch_raw,
+                &mut scratch_conv,
+                &mut cur_res,
+            );
+            if nn == 0 || !chi2.is_finite() {
+                return (chi2, theta_work.clone());
+            }
+            let mut lambda = 1.0e-2_f64;
+            for _ in 0..PROFILE_LM_ITERS {
+                for (a, &q) in nuis.iter().enumerate() {
+                    let h = steps[q];
+                    let orig_val = theta_work[q];
+                    let plus_val = (orig_val + h).clamp(bounds[q].0, bounds[q].1);
+                    let dh = plus_val - orig_val;
+                    let (pert_val, actual_h) = if dh.abs() > 1.0e-9 {
+                        (plus_val, dh)
+                    } else {
+                        let minus_val = (orig_val - h).clamp(bounds[q].0, bounds[q].1);
+                        (minus_val, minus_val - orig_val)
+                    };
+                    let jac_col = &mut jac[a * sub_pix..(a + 1) * sub_pix];
+                    jac_col.fill(0.0);
+                    if actual_h.abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    let inv_actual_h = -1.0 / actual_h;
+                    let c_idx = match flat_kinds[q] {
+                        FlatParamKind::Velocity { comp }
+                        | FlatParamKind::BTurb { comp }
+                        | FlatParamKind::LogT { comp }
+                        | FlatParamKind::LogN { comp, .. } => comp,
+                    };
+                    let base_c = &cur_state[c_idx];
+                    let is_log_n = matches!(flat_kinds[q], FlatParamKind::LogN { .. });
+                    let target_ion = match flat_kinds[q] {
+                        FlatParamKind::LogN { ion_idx, .. } => Some(ion_idx),
+                        _ => None,
+                    };
+                    let log_n_scale = if is_log_n && orig_val > 8.0 && pert_val > 8.0 {
+                        Some(10.0_f64.powf(pert_val - orig_val))
+                    } else {
+                        None
+                    };
+                    let v_kms = match flat_kinds[q] {
+                        FlatParamKind::Velocity { .. } => pert_val,
+                        _ => base_c.v_kms,
+                    };
+                    let b_turb_kms = match flat_kinds[q] {
+                        FlatParamKind::BTurb { .. } => pert_val,
+                        _ => base_c.b_turb_kms,
+                    };
+                    let log_t_k = match flat_kinds[q] {
+                        FlatParamKind::LogT { .. } => pert_val,
+                        _ => base_c.log_t_k,
+                    };
+                    for (si, &l_idx) in active_lines.iter().enumerate() {
+                        let ion_idx = line_ion_idx[l_idx].unwrap();
+                        if let Some(ti) = target_ion {
+                            if ti != ion_idx {
+                                continue;
+                            }
+                        }
+                        let line = &work_lines[l_idx];
+                        let n = line.vel_kms.len();
+                        let n_model = line.vel_model.len();
+                        let base_tot = &cur_tau_tot[si];
+                        let old_tc = &cur_tau_comp[si * n_comps + c_idx];
+                        let raw = &mut scratch_raw[..n_model];
+                        let can_scale = if let Some(scale) = log_n_scale {
+                            if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
+                                for i in 0..n_model {
+                                    let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
+                                    raw[i] = (-(base_tot[i] - old_tc[i] + new_t)).exp();
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !can_scale {
+                            let log_n = if target_ion.is_some() {
+                                pert_val
+                            } else {
+                                base_c.log_n[ion_idx].unwrap()
+                            };
+                            let b_tot =
+                                total_b_kms(log_t_k, b_turb_kms, line.spec.atomic_mass_amu);
+                            let new_tc = &mut scratch_tau[..n_model];
+                            component_tau_profile_into(
+                                &line.vel_model,
+                                &line.spec,
+                                v_kms,
+                                b_tot,
+                                log_n,
+                                new_tc,
+                            );
+                            for i in 0..n_model {
+                                raw[i] = (-(base_tot[i] - old_tc[i] + new_tc[i])).exp();
+                            }
+                        }
+                        let conv = &mut scratch_conv[..n];
+                        convolve_flux_into(raw, &line.kernel, conv);
+                        let off = sub_offsets[si];
+                        let inv_err = &inv_err_lines[l_idx];
+                        for i in 0..n {
+                            let r_pert = (line.obs_flux[i] - conv[i]) * inv_err[i];
+                            jac_col[off + i] = (r_pert - cur_res[off + i]) * inv_actual_h;
+                        }
+                    }
+                }
+                for a in 0..nn {
+                    let ja = &jac[a * sub_pix..(a + 1) * sub_pix];
+                    let mut g = 0.0;
+                    for (&jv, &rv) in ja.iter().zip(cur_res.iter()) {
+                        g += jv * rv;
+                    }
+                    jtr[a] = g;
+                    for b in a..nn {
+                        let jb = &jac[b * sub_pix..(b + 1) * sub_pix];
+                        let mut s = 0.0;
+                        for (&va, &vb) in ja.iter().zip(jb.iter()) {
+                            s += va * vb;
+                        }
+                        jtj[a * nn + b] = s;
+                        jtj[b * nn + a] = s;
+                    }
+                }
+                let mut accepted = false;
+                for _ in 0..5 {
+                    a_buf.copy_from_slice(&jtj);
+                    for a in 0..nn {
+                        let idx = a * nn + a;
+                        a_buf[idx] += lambda * a_buf[idx].abs().max(1.0e-3);
+                    }
+                    if lu_factor_flat_in_place(&mut a_buf, nn, &mut piv)
+                        && lu_solve_flat(&a_buf, &piv, &jtr, &mut delta, nn)
+                    {
+                        cand_theta.copy_from_slice(&theta_work);
+                        for (a, &q) in nuis.iter().enumerate() {
+                            let max_step = match flat_kinds[q] {
+                                FlatParamKind::Velocity { .. } => 25.0,
+                                FlatParamKind::BTurb { .. } => 12.0,
+                                FlatParamKind::LogT { .. } => 0.65,
+                                FlatParamKind::LogN { .. } => 0.65,
+                            };
+                            let d = delta[a].clamp(-max_step, max_step);
+                            cand_theta[q] = (theta_work[q] + d).clamp(bounds[q].0, bounds[q].1);
+                        }
+                        apply_theta_to_flat_state(&mut cand_state, &cand_theta, flat_kinds);
+                        let cand_chi2 = eval_comp_lines(
+                            &cand_state,
+                            &mut cand_tau_comp,
+                            &mut cand_tau_tot,
+                            &mut scratch_raw,
+                            &mut scratch_conv,
+                            &mut cand_res,
+                        );
+                        if cand_chi2.is_finite() && cand_chi2 < chi2 {
+                            let rel = (chi2 - cand_chi2) / chi2.max(1.0);
+                            theta_work.copy_from_slice(&cand_theta);
+                            std::mem::swap(&mut cur_state, &mut cand_state);
+                            std::mem::swap(&mut cur_tau_comp, &mut cand_tau_comp);
+                            std::mem::swap(&mut cur_tau_tot, &mut cand_tau_tot);
+                            std::mem::swap(&mut cur_res, &mut cand_res);
+                            chi2 = cand_chi2;
+                            lambda = (lambda * 0.35).max(1.0e-6);
+                            accepted = true;
+                            if rel < 1.0e-5 {
+                                return (chi2, theta_work.clone());
+                            }
+                            break;
+                        }
+                    }
+                    lambda = (lambda * 4.0).min(1.0e6);
+                }
+                if !accepted {
+                    break;
+                }
+            }
+            (chi2, theta_work.clone())
+        };
+
+        // Evaluate the 1D exact profile-likelihood curve on both sides of opt_theta[p_fix]
+        // until Delta chi^2 / red_chi2 >= 12 (or bound reached), then integrate posterior moments.
+        let base_step = errs[p_fix].clamp(0.06, 0.35);
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(20);
+        pts.push((opt_theta[p_fix], opt_sub_chi2));
+
+        for &dir in &[-1.0_f64, 1.0_f64] {
+            let max_dist = if dir < 0.0 {
+                (opt_theta[p_fix] - bounds[p_fix].0).max(0.0)
+            } else {
+                (bounds[p_fix].1 - opt_theta[p_fix]).max(0.0)
+            };
+            if max_dist <= 1.0e-6 {
+                continue;
+            }
+            let mut warm = opt_theta.to_vec();
+            let mut dist = base_step.min(max_dist);
+            let mut step = base_step;
+            for _ in 0..7 {
+                let x = opt_theta[p_fix] + dir * dist;
+                let (c2, next_warm) = eval_profile_chi2(x, &warm);
+                if c2.is_finite() {
+                    pts.push((x, c2));
+                    warm = next_warm;
+                }
+                if (c2 - opt_sub_chi2) / red_chi2 >= 12.0 || dist >= max_dist - 1.0e-9 {
+                    break;
+                }
+                step = (step * 1.75).min(0.75);
+                dist = (dist + step).min(max_dist);
+            }
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        if pts.len() >= 3 {
+            let min_c2 = pts.iter().map(|&(_, c)| c).fold(f64::INFINITY, f64::min);
+            let mut w_tot = 0.0_f64;
+            let mut w_mean = 0.0_f64;
+            let mut w_m2 = 0.0_f64;
+            let ws: Vec<f64> = pts
+                .iter()
+                .map(|&(_, c)| (-0.5 * ((c - min_c2) / red_chi2).max(0.0)).exp())
+                .collect();
+            for i in 0..pts.len() - 1 {
+                let dx = (pts[i + 1].0 - pts[i].0).max(0.0);
+                if dx <= 0.0 {
+                    continue;
+                }
+                let x0 = pts[i].0;
+                let x1 = pts[i + 1].0;
+                let w0 = ws[i];
+                let w1 = ws[i + 1];
+                w_tot += 0.5 * (w0 + w1) * dx;
+                w_mean += 0.5 * (w0 * x0 + w1 * x1) * dx;
+                w_m2 += 0.5 * (w0 * x0 * x0 + w1 * x1 * x1) * dx;
+            }
+            if w_tot > 1.0e-12 {
+                let mean = w_mean / w_tot;
+                let var = (w_m2 / w_tot - mean * mean).max(0.0);
+                let skew_shift = opt_theta[p_fix] - mean;
+                let sigma_prof = (var + skew_shift * skew_shift).sqrt();
+                if sigma_prof.is_finite() && sigma_prof > errs[p_fix] {
+                    errs[p_fix] = sigma_prof;
+                }
+            }
+        }
     }
 }
 
@@ -2080,7 +2546,7 @@ pub fn format_voigtfit_latex_table(
     summary: &VoigtfitFitSummary,
 ) -> String {
     let mut out = String::new();
-    out.push_str("% VoigtFit Multi-Component Absorber Table (HaloSight Dual-Engine)\n");
+    out.push_str("% VoigtFit Multi-Component Absorber Table (HaloSight Native Rust Engine)\n");
     out.push_str("\\begin{table*}\n");
     out.push_str("\\centering\n");
     out.push_str(&format!(
@@ -2179,6 +2645,43 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
     out
 }
 
+/// Thermal broadening constant `2 k_B / m_u` in `(km/s)^2 / K` for `VoigtFit` `tie_b` expressions.
+const TWO_KB_OVER_AMU_KMS2_PER_K: f64 = (2.0 * K_B_ERG_K / AMU_G) / (CM_PER_KM * CM_PER_KM);
+
+/// Shared `VoigtFit` Python script preamble used by both `voigtfit_toolkit` and `vpfit_toolkit`.
+pub(crate) fn write_voigtfit_script_header(
+    out: &mut String,
+    docstring: &str,
+    z_sys: f64,
+    resolving_power: f64,
+    dataset_name: &str,
+) {
+    out.push_str("#!/usr/bin/env python3\n");
+    out.push_str(&format!("\"\"\"{docstring}\"\"\"\n\n"));
+    out.push_str("import numpy as np\n");
+    out.push_str("import VoigtFit\n\n");
+    out.push_str(&format!("c_kms = {C_KMS}\n"));
+    out.push_str(&format!("z_sys = {z_sys:.6}\n"));
+    out.push_str(&format!("resolving_power = {resolving_power:.1}\n"));
+    out.push_str(&format!(
+        "res_kms = {:.3}  # c / R for R = {:.0}\n",
+        C_KMS / resolving_power,
+        resolving_power
+    ));
+    out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
+    out.push_str(&format!("dataset.set_name('{dataset_name}')\n\n"));
+}
+
+/// Format an `lmfit` expression tying an ion's Doppler `b` to component `comp_idx`'s
+/// `(b_turb_c, logT_c)` static variables via `b^2 = b_turb^2 + (2 k_B / m_ion) * 10**logT`.
+pub(crate) fn voigtfit_thermal_b_expr(comp_idx: usize, atomic_mass_amu: f64) -> String {
+    let mass = atomic_mass_amu.max(1.0);
+    format!(
+        "sqrt(b_turb_{comp_idx}**2 + {:.9} * 10**logT_{comp_idx} / {mass:.4})",
+        TWO_KB_OVER_AMU_KMS2_PER_K
+    )
+}
+
 /// Format canonical `jkrogager/VoigtFit` Python script for local full-covariance reproduction.
 ///
 /// The script carries the spectra the native fit used (one `add_data` chunk per line, mapped to
@@ -2188,6 +2691,8 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
 /// native kernel as an HST-format LSF file (VoigtFit applies such kernels per data pixel, with
 /// the same correlation orientation as the native fit). Flux and error are written to 1e-6.
 /// Each line's rest wavelength, f and gamma are set to the native values after `add_line`.
+/// Component velocities are tied via `tie_z` and Doppler `b` values are tied across ions via
+/// `dataset.static_variables` (`b_turb_c`, `logT_c`) + `tie_b`.
 /// shortcut: if two line windows overlap in observed wavelength, VoigtFit models every
 /// registered line in the shared region while the native fit models only each window's own
 /// transition; the presets do not overlap, merge such chunks if custom line sets need it.
@@ -2209,22 +2714,17 @@ fn format_voigtfit_python_script(
             .join(",\n      ")
     };
     let mut out = String::new();
-    out.push_str("#!/usr/bin/env python3\n");
-    out.push_str(&format!(
-        "\"\"\"HaloSight Dual-Engine VoigtFit export (preset: {}, z_sys = {:.5}).\"\"\"\n\n",
+    let doc = format!(
+        "HaloSight VoigtFit export (preset: {}, z_sys = {:.5}).",
         req.preset_id, req.z_sys
-    ));
-    out.push_str("import numpy as np\n");
-    out.push_str("import VoigtFit\n\n");
-    out.push_str(&format!("c_kms = {C_KMS}\n"));
-    out.push_str(&format!("z_sys = {:.6}\n", req.z_sys));
-    out.push_str(&format!(
-        "res_kms = {:.3}  # c / R for R = {:.0}\n",
-        C_KMS / req.resolving_power,
-        req.resolving_power
-    ));
-    out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
-    out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
+    );
+    write_voigtfit_script_header(
+        &mut out,
+        &doc,
+        req.z_sys,
+        req.resolving_power,
+        "halosight_voigtfit",
+    );
     out.push_str("# Spectra fitted natively, one chunk per line:\n");
     out.push_str(
         "# (tag, rest wavelength [A], f, gamma [1/s], velspan [km/s], velocity [km/s], flux, 1-sigma error)\n",
@@ -2270,14 +2770,25 @@ fn format_voigtfit_python_script(
         "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)\n",
     );
     out.push_str("    dataset.add_line(tag, velspan=velspan)\n");
-    // VoigtFit's own line list differs (C IV 1548.187 vs 1548.2041 A moves components by 3 km/s,
-    // Zn II 2026 f = 0.63 vs 0.501), so the script runs on the native atomic data.
+    // VoigtFit's own line list differs (C IV 1548.187 vs 1548.2040 A moves components by 3.3 km/s,
+    // Zn II 2026 f = 0.63 vs 0.501), so the script runs on the shared Morton (2003) atomic data.
     out.push_str("    line = dataset.lines[tag]\n");
     out.push_str("    line.l0, line.f, line.gam = lam0, fosc, gam\n");
-    out.push_str("\n# Add multi-component tied-kinematics structure:\n");
+    out.push_str("\n# Add multi-component tied-kinematics structure (tied v and thermal+turbulent b):\n");
     // VoigtFit numbers components per ion (z0_FeII, z1_FeII, ...), in the order they are added.
     let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
     for c in components {
+        if c.tie_kinematics && !c.ions.is_empty() {
+            let vary_t = if c.log_t_fixed { "False" } else { "True" };
+            out.push_str(&format!(
+                "dataset.static_variables.add('b_turb_{}', value={:.4}, min=0.5, max=150.0, vary=True)\n",
+                c.index, c.b_turb_kms
+            ));
+            out.push_str(&format!(
+                "dataset.static_variables.add('logT_{}', value={:.4}, min=2.0, max=7.0, vary={vary_t})\n",
+                c.index, c.log_t_k
+            ));
+        }
         let mut anchor: Option<(&str, usize)> = None;
         for ion in &c.ions {
             let slot = per_ion_count.entry(ion.ion.as_str()).or_insert(0);
@@ -2290,9 +2801,17 @@ fn format_voigtfit_python_script(
                     String::new()
                 }
             };
+            let tie_b = if c.tie_kinematics {
+                format!(
+                    ", tie_b='{}'",
+                    voigtfit_thermal_b_expr(c.index, ion.atomic_mass_amu)
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "dataset.add_component_velocity('{}', {:.2}, {:.2}, {:.2}{})  # logT={:.2}, b_turb={:.2}\n",
-                ion.ion, c.v_kms, ion.b_total_kms, ion.log_n, tie_z, c.log_t_k, c.b_turb_kms
+                "dataset.add_component_velocity('{}', {:.4}, {:.4}, {:.4}{}{})  # logT={:.2}, b_turb={:.2}\n",
+                ion.ion, c.v_kms, ion.b_total_kms, ion.log_n, tie_z, tie_b, c.log_t_k, c.b_turb_kms
             ));
         }
     }
@@ -2391,7 +2910,7 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
     status
 }
 
-/// Run the Dual-Engine VoigtFit synthesizer + Levenberg-Marquardt fitter.
+/// Run the VoigtFit synthesizer + Levenberg-Marquardt fitter.
 pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitToolkitResult, String> {
     let line_specs = validate_voigtfit_request(req)?;
 
@@ -2757,6 +3276,207 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         run_voigtfit_py,
         bibtex: voigtfit_bibtex(),
         supported_lines: supported_voigtfit_lines(),
+        upstream_comparison: None,
+    })
+}
+
+/// Run upstream Python `VoigtFit` on the exact spectra, LSF kernels, atomic data, and tied
+/// component model from a native [`VoigtfitToolkitResult`], returning a per-ion comparison.
+pub fn run_upstream_voigtfit_comparison(
+    res: &VoigtfitToolkitResult,
+) -> Result<VoigtfitUpstreamComparison, String> {
+    const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+    const MAX_STDOUT: usize = 512 * 1024;
+    const MAX_STDERR: usize = 128 * 1024;
+
+    let mut chosen_py: Option<(String, String)> = None;
+    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+        let mut probe = Command::new(&py);
+        probe.args([
+            "-c",
+            "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
+        ]);
+        if let Ok(out) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut probe,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let clean_ver = if !ver.is_empty()
+                    && ver.len() <= 48
+                    && !ver.contains('/')
+                    && !ver.contains('\\')
+                {
+                    ver
+                } else {
+                    "installed".to_string()
+                };
+                chosen_py = Some((py, clean_ver));
+                break;
+            }
+        }
+    }
+    let Some((py_bin, py_version)) = chosen_py else {
+        return Err(
+            "Python VoigtFit is not installed in the configured Python environment (pip install VoigtFit)."
+                .to_string(),
+        );
+    };
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cgs-voigtfit-upstream-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("failed to create upstream working directory: {e}"))?;
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(work_dir.clone());
+
+    let mut script = res
+        .run_voigtfit_py
+        .replace("dataset.fit(verbose=True)", "dataset.fit(verbose=False)")
+        .replace("dataset.print_total()\n", "")
+        .replace("dataset.plot_fit(filename='voigtfit_bestfit.pdf')\n", "");
+    script.push_str(
+        r#"
+import json
+_out = {
+    "chi2": float(chi2),
+    "reduced_chi2": float(getattr(popt, "redchi", float("nan"))),
+    "dof": int(getattr(popt, "nfree", 0)),
+    "pars": {k: {"value": float(p.value), "stderr": float(p.stderr) if p.stderr is not None else 0.0} for k, p in dataset.best_fit.items()},
+}
+print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out))
+"#,
+    );
+    let script_path = work_dir.join("run_voigtfit_upstream.py");
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("failed to write upstream VoigtFit script: {e}"))?;
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&py_bin);
+    cmd.arg(&script_path)
+        .current_dir(&work_dir)
+        .env("MPLBACKEND", "Agg");
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        UPSTREAM_TIMEOUT,
+        MAX_STDOUT,
+        MAX_STDERR,
+    )
+    .map_err(|e| format!("upstream VoigtFit execution failed: {e:?}"))?;
+    let runtime_ms = t0.elapsed().as_millis() as u64;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.chars().rev().take(400).collect::<String>().chars().rev().collect();
+        return Err(format!("upstream VoigtFit exited with error: {}", tail.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("HALOSIGHT_VOIGTFIT_JSON:"))
+        .ok_or_else(|| "upstream VoigtFit did not emit structured fit output".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(json_line)
+        .map_err(|e| format!("failed to parse upstream VoigtFit JSON: {e}"))?;
+
+    let upstream_chi2 = parsed["chi2"].as_f64().unwrap_or(f64::NAN);
+    let upstream_reduced_chi2 = parsed["reduced_chi2"].as_f64().unwrap_or(f64::NAN);
+    let upstream_dof = parsed["dof"].as_u64().unwrap_or(0) as usize;
+    let pars = parsed["pars"]
+        .as_object()
+        .ok_or_else(|| "upstream VoigtFit JSON missing 'pars' map".to_string())?;
+
+    let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut max_dv = 0.0_f64;
+    let mut max_dn = 0.0_f64;
+    let mut max_db = 0.0_f64;
+    let mut up_total_lin: BTreeMap<String, f64> = BTreeMap::new();
+
+    for c in &res.components {
+        for ion in &c.ions {
+            let slot = per_ion_count.entry(ion.ion.as_str()).or_insert(0);
+            let ion_idx = *slot;
+            *slot += 1;
+
+            let z_key = format!("z{ion_idx}_{}", ion.ion);
+            let b_key = format!("b{ion_idx}_{}", ion.ion);
+            let n_key = format!("logN{ion_idx}_{}", ion.ion);
+
+            let up_z = pars
+                .get(&z_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(c.z_comp);
+            let up_v = C_KMS * (up_z - res.z_sys) / (1.0 + res.z_sys);
+            let up_b = pars
+                .get(&b_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(ion.b_total_kms);
+            let up_n = pars
+                .get(&n_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(ion.log_n);
+            let up_n_err = pars
+                .get(&n_key)
+                .and_then(|v| v["stderr"].as_f64())
+                .unwrap_or(0.0);
+
+            let dv = up_v - c.v_kms;
+            let db = up_b - ion.b_total_kms;
+            let dn = up_n - ion.log_n;
+            max_dv = max_dv.max(dv.abs());
+            max_db = max_db.max(db.abs());
+            max_dn = max_dn.max(dn.abs());
+            *up_total_lin.entry(ion.ion.clone()).or_insert(0.0) += 10.0_f64.powf(up_n);
+
+            rows.push(VoigtfitUpstreamIonComparison {
+                component_index: c.index,
+                ion: ion.ion.clone(),
+                native_v_kms: c.v_kms,
+                upstream_v_kms: up_v,
+                delta_v_kms: dv,
+                native_b_total_kms: ion.b_total_kms,
+                upstream_b_total_kms: up_b,
+                delta_b_kms: db,
+                native_log_n: ion.log_n,
+                upstream_log_n: up_n,
+                upstream_log_n_err: up_n_err,
+                delta_log_n: dn,
+            });
+        }
+    }
+
+    let upstream_total_log_n_by_ion = up_total_lin
+        .into_iter()
+        .map(|(ion, lin)| (ion, lin.max(1.0).log10()))
+        .collect();
+
+    Ok(VoigtfitUpstreamComparison {
+        python_voigtfit_version: py_version,
+        runtime_ms,
+        upstream_chi2,
+        upstream_reduced_chi2,
+        upstream_dof,
+        native_reduced_chi2: res.summary.reduced_chi2,
+        max_abs_delta_v_kms: max_dv,
+        max_abs_delta_log_n: max_dn,
+        max_abs_delta_b_kms: max_db,
+        upstream_total_log_n_by_ion,
+        rows,
     })
 }
 
@@ -3937,6 +4657,163 @@ mod tests {
             assert!(
                 (up - native).abs() < 0.02,
                 "{ion}: upstream {up} vs native {native}"
+            );
+        }
+    }
+
+    /// Pin all 20 VoigtFit transitions against Morton (2003, ApJS, 149, 205, Table 2) and verify
+    /// exact sharing with `crate::voigt_fit::LINE_ID_CATALOG`.
+    #[test]
+    fn morton_2003_atomic_data_pinned_and_shared() {
+        // Expected (line_tag, catalog_id, lambda_vac [A], f_osc, Gamma [s^-1]) from
+        // Morton, D. C. (2003), ApJS, 149, 205, Table 2 ("Resonance lines by Element").
+        let expected: &[(&str, &str, f64, f64, f64)] = &[
+            ("HI_1215", "HI_1216", 1215.6701, 0.4164, 6.265e8),
+            ("HI_1025", "HI_1026", 1025.7223, 0.07912, 1.897e8),
+            ("FeII_1608", "FeII_1608", 1608.4511, 0.0577, 2.74e8),
+            ("FeII_2344", "FeII_2344", 2344.2139, 0.114, 2.68e8),
+            ("FeII_2382", "FeII_2383", 2382.7652, 0.320, 3.13e8),
+            ("FeII_2600", "FeII_2600", 2600.1729, 0.2394, 2.70e8),
+            ("SiII_1260", "SiII_1260", 1260.4221, 1.18, 2.95e9),
+            ("SiII_1526", "SiII_1527", 1526.7070, 0.133, 1.13e9),
+            ("SiII_1808", "SiII_1808", 1808.0129, 0.00208, 2.38e6),
+            ("CIV_1548", "CIV_1548", 1548.2040, 0.1899, 2.643e8),
+            ("CIV_1550", "CIV_1551", 1550.7810, 0.09475, 2.628e8),
+            ("MgII_2796", "MgII_2796", 2796.3543, 0.6155, 2.625e8),
+            ("MgII_2803", "MgII_2803", 2803.5315, 0.3058, 2.595e8),
+            ("SiIV_1393", "SiIV_1394", 1393.7602, 0.513, 8.80e8),
+            ("SiIV_1402", "SiIV_1403", 1402.7729, 0.254, 8.62e8),
+            ("OVI_1031", "OVI_1032", 1031.9261, 0.1325, 4.149e8),
+            ("OVI_1037", "OVI_1038", 1037.6167, 0.06580, 4.076e8),
+            ("ZnII_2026", "ZnII_2026", 2026.1370, 0.501, 4.07e8),
+            ("CrII_2056", "CrII_2056", 2056.2569, 0.103, 4.07e8),
+            ("OI_1302", "OI_1302", 1302.1685, 0.0480, 5.65e8),
+        ];
+        let lines = supported_voigtfit_lines();
+        assert_eq!(lines.len(), expected.len());
+        for (line, &(tag, cat_id, lam, f_osc, gamma)) in lines.iter().zip(expected.iter()) {
+            assert_eq!(line.line_tag, tag);
+            assert_eq!(line.lambda_rest_a, lam, "{tag} lambda_rest_a");
+            assert_eq!(line.f_osc, f_osc, "{tag} f_osc");
+            assert_eq!(line.gamma_s, gamma, "{tag} gamma_s");
+            let cat = crate::voigt_fit::lookup_line(cat_id)
+                .unwrap_or_else(|| panic!("{cat_id} missing from LINE_ID_CATALOG"));
+            assert_eq!(line.lambda_rest_a, cat.lambda_rest_a, "{tag} vs {cat_id} lambda");
+            assert_eq!(line.f_osc, cat.f_osc, "{tag} vs {cat_id} f_osc");
+            assert_eq!(line.gamma_s, cat.gamma_s, "{tag} vs {cat_id} gamma");
+            assert_eq!(line.atomic_mass_amu, cat.mass_amu, "{tag} vs {cat_id} mass");
+        }
+    }
+
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated (pull sd near 1.0, not ~1.74 as with linearized J^T J covariance alone).
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated (pull sd near 1.0, not ~1.74 as with linearized J^T J covariance alone).
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated via profile-likelihood posterior quadrature (68% pull width near 1.0 and
+    /// empirical 1-sigma coverage near 68%, rather than the underestimated J^T J covariance).
+    #[test]
+    fn saturated_hi_log_n_pulls_calibrated_with_profile_likelihood() {
+        let mut pulls_by_ion: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for seed in 0..16_u64 {
+            let mut req = preset_request("cgm_civ_siiv");
+            req.seed = 20_000 + seed;
+            let res = run_voigtfit_toolkit(&req).unwrap();
+            for (c_in, c_out) in req.components.iter().zip(&res.components) {
+                for ion in &c_out.ions {
+                    if c_out
+                        .at_bound
+                        .iter()
+                        .any(|b| b == &format!("log_n_{}", ion.ion))
+                    {
+                        continue;
+                    }
+                    if ion.log_n_err > 0.0 {
+                        let truth = c_in.log_n_by_ion[&ion.ion];
+                        pulls_by_ion
+                            .entry(ion.ion.clone())
+                            .or_default()
+                            .push((ion.log_n - truth) / ion.log_n_err);
+                    }
+                }
+            }
+        }
+        for ion in ["HI", "CIV", "SiIV"] {
+            let pulls = pulls_by_ion.get(ion).expect(ion);
+            let n = pulls.len() as f64;
+            let mut sorted = pulls.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let p16 = sorted[(0.16 * n) as usize];
+            let p84 = sorted[((0.84 * n) as usize).min(sorted.len() - 1)];
+            let robust_sd = 0.5 * (p84 - p16);
+            let cov68 = pulls.iter().filter(|&&p| p.abs() <= 1.0).count() as f64 / n;
+            eprintln!("cgm_civ_siiv {ion}: n={n} p16..p84/2={robust_sd:.3} cov68={cov68:.3}");
+            assert!(
+                n >= 40.0 && (0.55..1.35).contains(&robust_sd) && cov68 >= 0.55,
+                "{ion} pull calibration failed: n={n} robust_sd={robust_sd:.3} cov68={cov68:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_ties_b_thermally_and_omits_dual_engine_labels() {
+        let res = run_voigtfit_toolkit(&no_fit("cgm_civ_siiv")).unwrap();
+        assert!(
+            !res.latex_table.contains("Dual-Engine"),
+            "LaTeX table must not say Dual-Engine"
+        );
+        assert!(
+            !res.run_voigtfit_py.contains("Dual-Engine"),
+            "Python export docstring must not say Dual-Engine"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("dataset.static_variables.add('b_turb_0'"),
+            "export must declare b_turb_0 static variable"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("dataset.static_variables.add('logT_0'"),
+            "export must declare logT_0 static variable"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("tie_b='sqrt(b_turb_0**2 +"),
+            "export must tie ion b values thermally via tie_b"
+        );
+    }
+
+    #[test]
+    fn upstream_comparison_reproduces_dla_and_full_cgm_with_hi() {
+        if !detect_local_voigtfit_bridge().python_voigtfit_available {
+            return;
+        }
+        let dla = run_voigtfit_toolkit(&preset_request("dla_z25")).unwrap();
+        let cmp_dla = run_upstream_voigtfit_comparison(&dla).expect("DLA upstream comparison");
+        assert!(cmp_dla.upstream_chi2.is_finite() && cmp_dla.upstream_dof > 0);
+        assert!(
+            cmp_dla.max_abs_delta_log_n < 0.02,
+            "DLA max |delta log N| = {:.4}",
+            cmp_dla.max_abs_delta_log_n
+        );
+        assert!(
+            cmp_dla.max_abs_delta_v_kms < 0.5,
+            "DLA max |delta v| = {:.3}",
+            cmp_dla.max_abs_delta_v_kms
+        );
+
+        // Full cgm_civ_siiv INCLUDING H I: thermal b-tying keeps saturated H I aligned!
+        let cgm = run_voigtfit_toolkit(&preset_request("cgm_civ_siiv")).unwrap();
+        let cmp_cgm = run_upstream_voigtfit_comparison(&cgm).expect("CGM upstream comparison");
+        assert!(cmp_cgm.upstream_chi2.is_finite() && cmp_cgm.rows.len() == 9);
+        assert!(
+            cmp_cgm.max_abs_delta_v_kms < 1.5,
+            "CGM max |delta v| = {:.3}",
+            cmp_cgm.max_abs_delta_v_kms
+        );
+        for (ion, native) in &cgm.summary.total_log_n_by_ion {
+            let up = cmp_cgm.upstream_total_log_n_by_ion[ion];
+            eprintln!("CGM {ion}: native={native:.4} upstream={up:.4}");
+            assert!(
+                (up - native).abs() < 0.15,
+                "CGM {ion} total logN mismatch: native={native} upstream={up}"
             );
         }
     }

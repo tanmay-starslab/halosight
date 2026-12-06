@@ -1829,6 +1829,9 @@ export class SpectraPane {
   setSelectedCloudyModel(model: CloudyModelId): boolean {
     const changed = this.selectedCloudyModel !== model;
     this.selectedCloudyModel = model;
+    if (store.get().cloudyModel !== model) {
+      store.patch({ cloudyModel: model });
+    }
     if (this.analysisView) {
       return this.analysisView.setSelectedCloudyModel(model);
     }
@@ -1862,6 +1865,9 @@ export class SpectraPane {
             onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
             onCloudyModelChange: (model) => {
               this.selectedCloudyModel = model;
+              if (store.get().cloudyModel !== model) {
+                store.patch({ cloudyModel: model });
+              }
               if (modelChangeRecasts(this.lastSource)) this.scheduleCast();
             },
           });
