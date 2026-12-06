@@ -717,9 +717,9 @@ export class MsaexpToolkitModal {
     this.runAbortController = null;
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.abortPendingRequests();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     window.removeEventListener('keydown', this.handleKeyDown);
@@ -875,13 +875,13 @@ export class MsaexpToolkitModal {
             <section class="msaexp-card">
               <h3>2D Rectified MSA Trace &amp; 1D Optimal Extraction Spectrum</h3>
               <div class="msaexp-canvas-wrap">
-                <canvas class="msaexp-canvas" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-canvas="spectrum" aria-label="2D Rectified MSA Trace & 1D Optimal Extraction Spectrum"></canvas>
               </div>
             </section>
             <section class="msaexp-card">
               <h3>Redshift Posterior p(z)</h3>
               <div class="msaexp-canvas-wrap msaexp-pz-wrap">
-                <canvas class="msaexp-canvas" data-canvas="pz"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-canvas="pz" aria-label="Msaexp pz plot"></canvas>
               </div>
             </section>
             <section class="msaexp-card">

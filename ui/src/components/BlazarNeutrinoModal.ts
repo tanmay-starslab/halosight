@@ -12,7 +12,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type BlazarTabId = 'sed' | 'neutrino' | 'sequence' | 'catalog';
 export type BlazarPresetId =
   | 'txs0506_056'
@@ -435,16 +435,16 @@ export class BlazarNeutrinoModal {
         </div>
 
         <div class="blz-tabs" role="tablist" aria-label="Multi-Messenger Blazar Neutrino Views">
-          <button class="blz-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="sed">
+          <button class="blz-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="sed">
             1. Multi-Messenger Photon + Neutrino SED
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" aria-selected="false" data-tab="neutrino">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="neutrino">
             2. IceCube Neutrino Spectrum &amp; Event Rate
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" aria-selected="false" data-tab="sequence">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sequence">
             3. Blazar Sequence &amp; EBL Horizon
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" aria-selected="false" data-tab="catalog">
+          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
             4. Multi-Messenger Catalog &amp; Power Budget
           </button>
         </div>
@@ -584,7 +584,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="sed-badge">Lepto-Hadronic</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="sed"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="sed" aria-label="Blazar Neutrino SED plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -593,7 +593,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="doppler-badge">&#948;D = 22.5</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="doppler"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="doppler" aria-label="Blazar Neutrino doppler plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -608,7 +608,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="nu-badge">p&#947; + pp</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="nuSpec"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="nuSpec" aria-label="Blazar Neutrino nuSpec plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -617,7 +617,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="aeff-badge">IC86 Point Source</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="aeff"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="aeff" aria-label="Blazar Neutrino aeff plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -632,7 +632,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="seq-badge">FSRQ / LBL / IBL / HBL</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="seq"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="seq" aria-label="Blazar Neutrino seq plot"></canvas>
                   </div>
                 </div>
                 <div class="blz-canvas-card">
@@ -641,7 +641,7 @@ export class BlazarNeutrinoModal {
                     <span class="blz-badge mono" data-badge="ebl-badge">&#964;(1 TeV) = 3.4</span>
                   </div>
                   <div class="blz-canvas-wrap blz-tall-wrap">
-                    <canvas class="blz-canvas" data-canvas="ebl"></canvas>
+                    <canvas role="img" class="blz-canvas" data-canvas="ebl" aria-label="Blazar Neutrino ebl plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -906,11 +906,7 @@ export class BlazarNeutrinoModal {
 
   private setActiveTab(tab: BlazarTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === tab);
     });

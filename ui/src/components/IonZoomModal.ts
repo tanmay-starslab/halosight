@@ -1568,7 +1568,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-lines-pill {
-      height: 21px;
+      height: 24px;
       padding: 0 7px;
       border: none;
       background: transparent;
@@ -1642,7 +1642,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-lines-slider {
       width: 112px;
-      height: 18px;
+      height: 24px;
       margin: 0;
       accent-color: #38bdf8;
       cursor: ew-resize;
@@ -3924,8 +3924,8 @@ export class IonZoomModal {
     this.draw();
   }
 
-  close(): void {
-    this._focusTrap?.deactivate();
+  close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.pointerMoveScheduler?.cancel();
     this.sliderDrawScheduler?.cancel();

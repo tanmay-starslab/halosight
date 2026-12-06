@@ -8,7 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { fetchEnvs } from '../lib/managedEnvs';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -662,16 +662,16 @@ export class VpfitToolkitModal {
                 <span class="vpfit-cite-tag">Velocity space (km s<sup>&minus;1</sup>)</span>
               </div>
               <div class="vpfit-canvas-wrap">
-                <canvas class="vpfit-canvas" data-vpfit-canvas></canvas>
+                <canvas role="img" class="vpfit-canvas" data-vpfit-canvas aria-label="Multi-Ion Profiles & Normalized Residuals plot"></canvas>
               </div>
             </section>
 
             <section class="vpfit-section">
               <div class="vpfit-tabs">
                 <div class="vpfit-tab-list" role="tablist">
-                  <button type="button" class="vpfit-tab active" role="tab" aria-selected="true" data-vpfit-tab="f26">vpfit.f26</button>
-                  <button type="button" class="vpfit-tab" role="tab" aria-selected="false" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
-                  <button type="button" class="vpfit-tab" role="tab" aria-selected="false" data-vpfit-tab="bibtex">BibTeX</button>
+                  <button type="button" class="vpfit-tab active" role="tab" tabindex="0" aria-selected="true" data-vpfit-tab="f26">vpfit.f26</button>
+                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
+                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="vpfit-controls">
                   <button type="button" class="vpfit-btn" data-vpfit-copy>Copy</button>
@@ -816,11 +816,7 @@ export class VpfitToolkitModal {
       btn.addEventListener('click', () => {
         const tab = (btn.dataset.vpfitTab as ExportTabId) ?? 'f26';
         this.exportTab = tab;
-        this.tabButtons.forEach((b) => {
-          const active = b.dataset.vpfitTab === tab;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', String(active));
-        });
+        syncRovingTablistState(Array.from(this.tabButtons), (b) => b.dataset.vpfitTab === tab);
         this.renderExportDeck();
       });
     });
@@ -945,7 +941,7 @@ export class VpfitToolkitModal {
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.detachResizeObserver();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);

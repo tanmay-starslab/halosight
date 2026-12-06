@@ -2,7 +2,7 @@ import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
@@ -837,9 +837,7 @@ export class GrizliToolkitModal {
       this.updateStatusBadge();
       if (this.activeEngineMode === 'upstream' && this.result.beams.length === 0 && this.activeTab === 'beams') {
         this.activeTab = 'spec_pz';
-        this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', b.dataset.tab === this.activeTab ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (b) => b.dataset.tab === this.activeTab);
       }
       if (this.activePaIndex >= this.result.beams.length) {
         this.activePaIndex = 0;
@@ -971,10 +969,10 @@ export class GrizliToolkitModal {
             <div class="hs-grizli-kpi-row" data-role="kpi-row"></div>
             <div class="hs-grizli-tabs">
               <div class="hs-grizli-tab-group" role="tablist">
-                <button type="button" class="hs-grizli-tab" role="tab" data-tab="beams" aria-selected="true">2D Grism Beams</button>
-                <button type="button" class="hs-grizli-tab" role="tab" data-tab="spec_pz" aria-selected="false">1D Spectrum & p(z)</button>
-                <button type="button" class="hs-grizli-tab" role="tab" data-tab="line_maps" aria-selected="false">2D Line Maps</button>
-                <button type="button" class="hs-grizli-tab" role="tab" data-tab="code" aria-selected="false">Python & BibTeX</button>
+                <button type="button" class="hs-grizli-tab" role="tab" tabindex="0" data-tab="beams" aria-selected="true">2D Grism Beams</button>
+                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="spec_pz" aria-selected="false">1D Spectrum & p(z)</button>
+                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="line_maps" aria-selected="false">2D Line Maps</button>
+                <button type="button" class="hs-grizli-tab" role="tab" tabindex="-1" data-tab="code" aria-selected="false">Python & BibTeX</button>
               </div>
               <div data-role="pa-selector"></div>
             </div>
@@ -1134,9 +1132,7 @@ export class GrizliToolkitModal {
         const next = btn.dataset.tab as GrizliTabId;
         if (next && next !== this.activeTab) {
           this.activeTab = next;
-          this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-            b.setAttribute('aria-selected', b.dataset.tab === next ? 'true' : 'false');
-          });
+          syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (b) => b.dataset.tab === next);
           this.renderActivePanel();
         }
       });
@@ -1378,7 +1374,7 @@ export class GrizliToolkitModal {
         )
         .join('');
       panel.innerHTML = `
-        <div class="hs-grizli-canvas-wrap" style="min-height:250px;"><canvas data-role="canvas"></canvas></div>
+        <div class="hs-grizli-canvas-wrap" style="min-height:250px;"><canvas data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>
         <table class="hs-grizli-table">
           <thead>
             <tr>
@@ -1395,7 +1391,7 @@ export class GrizliToolkitModal {
         </table>
       `;
     } else {
-      panel.innerHTML = `<div class="hs-grizli-canvas-wrap"><canvas data-role="canvas"></canvas></div>`;
+      panel.innerHTML = `<div class="hs-grizli-canvas-wrap"><canvas data-role="canvas" aria-label="Grizli diagnostic plot"></canvas></div>`;
     }
 
     const wrap = panel.querySelector<HTMLElement>('.hs-grizli-canvas-wrap');

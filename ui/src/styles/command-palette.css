@@ -8,16 +8,18 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border-hairline);
 }
 
 .palette-input {
   flex: 1;
+  min-height: 26px;
   background: none;
   border: none;
   outline: none;
   font-size: 14px;
+  line-height: 26px;
   color: var(--text-primary);
 }
 
