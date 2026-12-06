@@ -2127,7 +2127,7 @@ pub mod toolkit_upload_api {
             let csv_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")
-                .body(Body::from("halo_id,redshift,mvir\nm12i,0.0,1.1e12\nm12f,2.0,2.5e11\n"))
+                .body(Body::from("snapnum,redshift,mvir\n600,0.0,1.1e12\n172,2.0,2.5e11\n"))
                 .unwrap();
             let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
             assert_eq!(csv_resp.status(), StatusCode::OK);
@@ -2140,7 +2140,7 @@ pub mod toolkit_upload_api {
             assert_eq!(csv_val["row_count"], 2);
             assert_eq!(
                 csv_val["table_columns"],
-                serde_json::json!(["halo_id", "redshift", "mvir"])
+                serde_json::json!(["snapnum", "redshift", "mvir"])
             );
 
             let gf_fits = make_minimal_fits(128, 128, "FIRE2_M12F_Z2");
