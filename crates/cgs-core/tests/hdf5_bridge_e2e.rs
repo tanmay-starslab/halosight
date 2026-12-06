@@ -469,3 +469,72 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hdf5_bridge_periodic_center_gt_1_5_box_via_cgs_idx_and_wrapped_bbox_end_to_end() {
+    use cgs_core::io::brick_index::{morton3_from_pos, BrickDirectory, SpatialBrick};
+    use cgs_core::io::multifile::{
+        canonical_sidecar_index_path, load_multifile_subvolume_with_bbox, resolve_snapshot_shards,
+    };
+
+    let Some(path) = write_fixture("tng", "periodic_wrap_idx") else {
+        return;
+    };
+    // TNG fixture has BoxSize=1000 ckpc/h, a=0.5, h=0.7 -> physical box_size_kpc = 1000 * 0.5 / 0.7
+    // (meta.box_size_kpc is shrunk to the subhalo cutout extent, while periodic wrapping uses Header BoxSize).
+    let (full, _) = load_hdf5_subvolume(&path, &SubvolumeFilter::default()).unwrap();
+    let shard_set = resolve_snapshot_shards(&path).unwrap();
+    let idx_path = canonical_sidecar_index_path(&shard_set);
+    let box_kpc = 1000.0_f64 * 0.5 / 0.7;
+    let cx = full.meta.center_kpc[0];
+    let cy = full.meta.center_kpc[1];
+    let cz = full.meta.center_kpc[2];
+
+    // Write a .cgs-idx covering the galaxy cluster near `center_kpc`
+    let brick = SpatialBrick {
+        key: morton3_from_pos(
+            [cx as f32, cy as f32, cz as f32],
+            [0.0; 3],
+            [box_kpc as f32; 3],
+        ),
+        shard_idx: 0,
+        cell_offset: 0,
+        cell_count: full.len() as u32,
+        bbox_min: [(cx - 50.0).max(0.0) as f32, (cy - 50.0).max(0.0) as f32, (cz - 50.0).max(0.0) as f32],
+        bbox_max: [(cx + 50.0).min(box_kpc) as f32, (cy + 50.0).min(box_kpc) as f32, (cz + 50.0).min(box_kpc) as f32],
+    };
+    let dir = BrickDirectory::new([0.0; 3], [box_kpc as f32; 3], 1, vec![brick]);
+    dir.write_to_file(&idx_path).unwrap();
+
+    // 1. Sphere center at > 1.5 * box_kpc (`cx + 2 * box_kpc`) must wrap and NOT return empty!
+    let shifted_filter = SubvolumeFilter {
+        center_kpc: Some([cx + 2.0 * box_kpc, cy, cz]),
+        radius_kpc: Some(60.0),
+        max_cells: None,
+    };
+    let (shifted, stats) = load_hdf5_subvolume(&path, &shifted_filter).unwrap();
+    assert!(
+        !shifted.is_empty(),
+        "center > 1.5*BoxSize must wrap through .cgs-idx and load gas cells"
+    );
+    assert!(stats.shards_read >= 1);
+
+    // 2. load_multifile_subvolume_with_bbox with wrapped (min > max) periodic bbox forwards --bbox
+    //    to the bridge instead of post-filtering disk-rotated coordinates.
+    let wrapped_bbox = [
+        cx + 0.9 * box_kpc,
+        (cy - 40.0).rem_euclid(box_kpc),
+        (cz - 40.0).rem_euclid(box_kpc),
+        (cx + 40.0).rem_euclid(box_kpc),
+        (cy + 40.0).rem_euclid(box_kpc),
+        (cz + 40.0).rem_euclid(box_kpc),
+    ];
+    assert!(wrapped_bbox[0] > wrapped_bbox[3], "expected wrapped min > max bbox");
+    let (bbox_snap, _) =
+        load_multifile_subvolume_with_bbox(&path, &SubvolumeFilter::default(), Some(wrapped_bbox))
+            .expect("wrapped periodic bbox on HDF5 must succeed");
+    assert!(!bbox_snap.is_empty(), "wrapped periodic bbox must retain cells");
+
+    let _ = std::fs::remove_file(&idx_path);
+    let _ = std::fs::remove_file(&path);
+}

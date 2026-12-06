@@ -134,3 +134,87 @@ def test_tight_subhalo_cutout_keeps_existing_sizing(tmp_path: pathlib.Path) -> N
     meta, _, _, _ = bridge.load_parttype0_multifile(str(snap))
     assert 60.0 <= meta["rvir_kpc"] <= 160.0
     assert meta["box_size_kpc"] <= 600.0
+
+
+def test_zoom_in_comoving_missing_omega_defaults_to_planck(tmp_path: pathlib.Path) -> None:
+    """Comoving zoom-ins omitting Omega0/OmegaLambda must default to Planck values instead of crashing."""
+    snap = tmp_path / "zoom_no_omega.hdf5"
+    _write_zoom_hdf5(snap)
+    with h5py.File(snap, "r+") as f:
+        hdr = f["Header"].attrs
+        del hdr["Omega0"]
+        del hdr["OmegaLambda"]
+        hdr["ComovingIntegrationOn"] = 1
+
+    meta, _arrays, _stars, stats = bridge.load_parttype0_multifile(str(snap))
+    assert 90.0 <= meta["rvir_kpc"] <= 170.0
+    assert any("Omega0/OmegaLambda not found" in w for w in stats["unit_warnings"])
+
+
+def test_zoom_in_parttype2_contamination_warning_and_inspect(tmp_path: pathlib.Path) -> None:
+    """inspect_path reports PartType2/3 fields/counts and load warns only when low-res DM enters R_vir."""
+    snap_clean = tmp_path / "zoom_pt2_clean.hdf5"
+    snap_dirty = tmp_path / "zoom_pt2_dirty.hdf5"
+    h = 0.68
+    center_code = np.array([42000.0, 41000.0, 39000.0]) * h
+    for p, offset_kpc in ((snap_clean, 900.0), (snap_dirty, 25.0)):
+        _write_zoom_hdf5(p)
+        with h5py.File(p, "r+") as f:
+            pt2 = f.create_group("PartType2")
+            pt2.create_dataset(
+                "Coordinates",
+                data=(center_code + np.array([[offset_kpc * h, 0.0, 0.0], [950.0 * h, 0.0, 0.0]])).astype(np.float32),
+            )
+            pt2.create_dataset("Masses", data=np.full(2, 1e-2, dtype=np.float32))
+            nt = f["Header"].attrs["NumPart_Total"].copy()
+            nt[2] = 2
+            f["Header"].attrs["NumPart_Total"] = nt
+            f["Header"].attrs["NumPart_ThisFile"] = nt
+
+    manifest = bridge.inspect_path(str(snap_dirty))
+    assert manifest["part_counts"]["PartType2"] == 2
+    assert manifest["low_res_dm_count"] == 2
+    assert "Coordinates" in manifest["part2_fields"]
+
+    *_, stats_clean = bridge.load_parttype0_multifile(str(snap_clean))
+    assert not any("Zoom-in contamination" in w for w in stats_clean["unit_warnings"])
+
+    *_, stats_dirty = bridge.load_parttype0_multifile(str(snap_dirty))
+    assert any("Zoom-in contamination" in w and "PartType2/3" in w for w in stats_dirty["unit_warnings"])
+
+
+def test_sparse_cutout_n_lt_100_periodic_boundary_centering(tmp_path: pathlib.Path) -> None:
+    """Sparse n < 100 cutouts straddling 0/BoxSize must center near the cluster, not at BoxSize/2."""
+    snap = tmp_path / "sparse_edge.hdf5"
+    box = 100.0
+    n = 24
+    rng = np.random.default_rng(1862)
+    coords = np.empty((n, 3), dtype=np.float32)
+    coords[:12, 0] = rng.uniform(0.2, 1.8, size=12)
+    coords[12:, 0] = rng.uniform(98.2, 99.8, size=12)
+    coords[:, 1] = rng.uniform(49.0, 51.0, size=n)
+    coords[:, 2] = rng.uniform(49.0, 51.0, size=n)
+
+    with h5py.File(snap, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = box
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 1.0
+        hdr.attrs["ComovingIntegrationOn"] = 0
+        hdr.attrs["UnitLength_in_cm"] = 3.0856775814913673e21
+        hdr.attrs["UnitMass_in_g"] = 1.988409870698051e43
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+        hdr.attrs["NumPart_ThisFile"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["MassTable"] = np.zeros(6)
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=coords)
+        p0.create_dataset("Density", data=np.full(n, 1e-6, dtype=np.float32))
+        p0.create_dataset("InternalEnergy", data=np.full(n, 100.0, dtype=np.float32))
+        p0.create_dataset("Masses", data=np.full(n, 1e-5, dtype=np.float32))
+
+    meta, arrays, _stars, _stats = bridge.load_parttype0_multifile(str(snap))
+    cx = meta["center_kpc"][0]
+    assert cx <= 5.0 or cx >= 95.0, f"expected periodic cluster center near 0/100, got {cx}"
+    assert float(np.max(np.abs(arrays["x_kpc"]))) < 5.0

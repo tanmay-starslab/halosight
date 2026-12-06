@@ -1863,6 +1863,7 @@ impl SubvolumeChunkAccumulator {
             black_holes: filtered_bhs,
             element_abundances,
         };
+        snap.sanitize_element_abundances();
         apply_eeos_unless_grid_code(&mut snap);
 
         let stride_factor = if self.strided_by_budget && cells_loaded > 0 {
@@ -2446,7 +2447,7 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None, None, run_oneshot_bridge)
+    load_hdf5_subvolume_impl(path, filter, None, cache, None, None, run_oneshot_bridge)
         .map(|(snap, stats, _)| (snap, stats))
 }
 
@@ -2489,6 +2490,7 @@ pub fn load_hdf5_subvolume_deferring_star_hsml_with_runner(
     let (snap, stats, slot) = load_hdf5_subvolume_impl(
         path,
         filter,
+        None,
         cache,
         Some(star_coords_npy),
         bridge_script_override,
@@ -2549,12 +2551,20 @@ fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotErr
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
     bridge_script_override: Option<&Path>,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(SnapshotError::InvalidFormat(
+                "Invalid bbox: coordinates must be finite".to_string(),
+            ));
+        }
+    }
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
@@ -2569,7 +2579,44 @@ fn load_hdf5_subvolume_impl(
 
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
-    let cull_plan = plan_brick_index_culling(&shard_set, &clean, None);
+    let cull_plan = if let Some(b) = bbox {
+        let bbox_plan = plan_brick_index_culling_for_bbox(&shard_set, b, None);
+        if clean.radius_kpc.is_some() {
+            match (bbox_plan, plan_brick_index_culling(&shard_set, &clean, None)) {
+                (Some(bp), Some(sp)) => {
+                    let sp_keys: std::collections::HashSet<(u32, u64)> = sp
+                        .matching_bricks
+                        .iter()
+                        .map(|br| (br.shard_idx, br.cell_offset))
+                        .collect();
+                    let matching_bricks: Vec<SpatialBrick> = bp
+                        .matching_bricks
+                        .into_iter()
+                        .filter(|br| sp_keys.contains(&(br.shard_idx, br.cell_offset)))
+                        .collect();
+                    let mut selected_shards: Vec<u32> = matching_bricks
+                        .iter()
+                        .map(|br| br.shard_idx)
+                        .collect();
+                    selected_shards.sort_unstable();
+                    selected_shards.dedup();
+                    let skipped_shards = shards_total.saturating_sub(selected_shards.len());
+                    Some(BrickCullPlan {
+                        index_path: bp.index_path,
+                        total_shards: bp.total_shards,
+                        selected_shards,
+                        skipped_shards,
+                        matching_bricks,
+                    })
+                }
+                (bp, sp) => bp.or(sp),
+            }
+        } else {
+            bbox_plan
+        }
+    } else {
+        plan_brick_index_culling(&shard_set, &clean, None)
+    };
 
     // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere, skip ALL shards immediately!
     if let Some(plan) = &cull_plan {
@@ -2612,6 +2659,7 @@ fn load_hdf5_subvolume_impl(
         &bridge_script,
         path,
         &clean,
+        bbox,
         cull_plan.as_ref(),
         shards_total,
         defer_star_hsml,
@@ -2679,18 +2727,16 @@ pub fn load_multifile_subvolume_with_bbox(
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
 
     match shard_set.format {
-        FileFormat::Hdf5 | FileFormat::AmrYt => {
-            if bbox.is_some() {
-                let (raw, mut stats) = load_hdf5_subvolume(path, filter)?;
-                let (snap, crop_stats) = filter_snapshot_subvolume_with_bbox(&raw, filter, bbox)?;
-                stats.cells_loaded = snap.len();
-                stats.cropped_by_radius |= crop_stats.cropped_by_radius;
-                stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Ok((snap, stats))
-            } else {
-                load_hdf5_subvolume(path, filter)
-            }
-        }
+        FileFormat::Hdf5 | FileFormat::AmrYt => load_hdf5_subvolume_impl(
+            path,
+            filter,
+            bbox,
+            None,
+            None,
+            None,
+            run_oneshot_bridge,
+        )
+        .map(|(snap, stats, _)| (snap, stats)),
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
             let cull_plan = if let Some(b) = bbox {
@@ -2868,11 +2914,13 @@ pub fn attach_brick_cull_args(
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
 /// so a path starting with `-` can never be parsed as a bridge option (#844).
+#[allow(clippy::too_many_arguments)]
 fn subvolume_bridge_command(
     python: &str,
     bridge_script: &Path,
     path: &Path,
     clean: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
     cull_plan: Option<&BrickCullPlan>,
     shards_total: usize,
     defer_star_hsml: Option<&Path>,
@@ -2885,6 +2933,10 @@ fn subvolume_bridge_command(
     }
     if let Some(r) = clean.radius_kpc {
         cmd.arg("--radius").arg(format!("{r}"));
+    }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
@@ -2970,6 +3022,7 @@ mod tests {
             Path::new("bridge.py"),
             Path::new("--inspect"),
             &filter,
+            None,
             None,
             1,
             Some(Path::new("stars.npy")),
@@ -3777,6 +3830,7 @@ mod tests {
             &filter,
             None,
             None,
+            None,
             Some(&stub),
             run_oneshot_bridge,
         )
@@ -3888,6 +3942,7 @@ mod tests {
             Path::new("bridge.py"),
             Path::new("snap.hdf5"),
             &filter,
+            None,
             Some(&plan),
             32,
             None,

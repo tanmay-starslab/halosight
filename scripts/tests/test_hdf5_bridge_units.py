@@ -567,6 +567,52 @@ def test_swift_unit_fallbacks_and_missing_box_size_warn():
         assert meta["box_size_kpc"] <= 1.0
 
 
+def test_gfm_metals_nan_partial_and_missing_metallicity_fallback():
+    with tempfile.TemporaryDirectory() as d:
+        # 1. Partial 5-column GFM_Metals [H, He, C, N, O] with NaN and no GFM_Metallicity
+        p_partial = os.path.join(d, "gfm_partial.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}
+        pt0 = _gas()
+        n = pt0["Coordinates"].shape[0]
+        gfm5 = np.tile(np.array([0.75, 0.24, 0.003, 0.001, 0.006], dtype=np.float32), (n, 1))
+        gfm5[0, 2] = np.nan  # C fraction NaN in cell 0 must zero cleanly
+        gfm5[1, 3] = np.inf  # N fraction Inf in cell 1 must zero cleanly
+        pt0["GFM_Metals"] = gfm5
+        _write(p_partial, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0)
+
+        _meta, arr, stats = _load(p_partial)
+        assert "elem_c_frac" in arr
+        assert arr["elem_c_frac"][0] == 0.0
+        assert np.isclose(arr["elem_c_frac"][1], 0.003, rtol=1e-5)
+        assert arr["elem_n_frac"][1] == 0.0
+        assert np.isclose(arr["elem_o_frac"][0], 0.006, rtol=1e-5)
+        # Missing columns [Ne, Mg, Si, Fe] are zero-padded cleanly
+        for k in ("elem_ne_frac", "elem_mg_frac", "elem_si_frac", "elem_fe_frac"):
+            assert np.all(arr[k] == 0.0)
+        # Metallicity derived from 1 - H - He = 0.01 / Z_SOLAR (~0.787 Zsun), not 0.3 Zsun
+        expected_z = 0.01 / br.Z_SOLAR
+        np.testing.assert_allclose(arr["z_zsun"], expected_z, rtol=1e-4)
+        assert any("omitted metal species default to 0.0" in w for w in stats["unit_warnings"])
+        assert any("derived total Z from GFM_Metals" in w for w in stats["unit_warnings"])
+
+        # 2. Full 10-column GFM_Metals without GFM_Metallicity uses column 9 (Total)
+        p_col9 = os.path.join(d, "gfm_col9.hdf5")
+        pt0_10 = _gas()
+        gfm10 = np.tile(
+            np.array([0.74, 0.24, 0.002, 0.001, 0.005, 0.001, 0.001, 0.001, 0.001, 0.0254], dtype=np.float32),
+            (n, 1),
+        )
+        gfm10[0, 8] = np.nan  # Fe NaN
+        pt0_10["GFM_Metals"] = gfm10
+        _write(p_col9, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0_10)
+
+        _meta2, arr2, stats2 = _load(p_col9)
+        assert arr2["elem_fe_frac"][0] == 0.0
+        assert np.isclose(arr2["elem_fe_frac"][1], 0.001, rtol=1e-5)
+        np.testing.assert_allclose(arr2["z_zsun"], 0.0254 / br.Z_SOLAR, rtol=1e-4)
+        assert any("GFM_Metals[:, 9]" in w for w in stats2["unit_warnings"])
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
