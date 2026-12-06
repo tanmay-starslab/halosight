@@ -426,6 +426,9 @@ enum Commands {
         /// Optional compact-source MSA shutter LSF scale factor override (0.5..=2.5).
         #[arg(long, allow_negative_numbers = true)]
         lsf_scale: Option<f64>,
+        /// Optional 1D JWST FITS (*.fits, *.fits.gz) or CSV/TSV/ASCII spectrum file to fit.
+        #[arg(long)]
+        input: Option<std::path::PathBuf>,
         /// Print local Python msaexp bridge status instead of running template fitting.
         #[arg(long, default_value_t = false)]
         status: bool,
@@ -4174,6 +4177,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             dust_ebv,
             line_strength,
             lsf_scale,
+            input,
             status,
             json,
         } => {
@@ -4220,6 +4224,36 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             if let Some(v) = lsf_scale {
                 req.lsf_scale = v;
+            }
+            if let Some(ref path) = input {
+                let raw = std::fs::read(path).map_err(|e| {
+                    CliError::Usage(format!(
+                        "Failed to read msaexp input '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_fits = raw.starts_with(b"SIMPLE  =")
+                    || raw.starts_with(&[0x1f, 0x8b])
+                    || matches!(ext.as_str(), "fits" | "fit" | "fts" | "gz");
+                let (w, f, e) = if is_fits {
+                    cgs_core::msaexp_toolkit::parse_jwst_fits_spectrum(&raw)
+                        .map_err(|err| CliError::Usage(format!("FITS parse error: {err}")))?
+                } else {
+                    let text = std::str::from_utf8(&raw).map_err(|err| {
+                        CliError::Usage(format!("Invalid UTF-8 in CSV spectrum: {err}"))
+                    })?;
+                    cgs_core::msaexp_toolkit::parse_jwst_csv_spectrum(text)
+                        .map_err(|err| CliError::Usage(format!("CSV parse error: {err}")))?
+                };
+                req.preset_id = "custom".to_string();
+                req.custom_wave_um = Some(w);
+                req.custom_flux_ujy = Some(f);
+                req.custom_err_ujy = Some(e);
             }
             let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
                 .map_err(|e| classify_toolkit_error(Some("msaexp error"), e))?;

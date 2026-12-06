@@ -63,6 +63,27 @@ pub struct TauAttribution {
     pub cells: Vec<CellTau>,
 }
 
+fn empty_attribution(ion: IonId, v_lo_kms: f64, v_hi_kms: f64) -> TauAttribution {
+    TauAttribution {
+        ion,
+        v_lo_kms,
+        v_hi_kms,
+        velocity_kms: Vec::new(),
+        tau: Vec::new(),
+        log_t: Vec::new(),
+        log_nh: Vec::new(),
+        log_z: Vec::new(),
+        s_kpc: Vec::new(),
+        tau_total: 0.0,
+        mean_log_t: None,
+        mean_log_nh: None,
+        mean_log_z: None,
+        mean_s_kpc: None,
+        num_contributing: 0,
+        cells: Vec::new(),
+    }
+}
+
 /// Attribute the optical depth of `ion` in `[v_lo_kms, v_hi_kms]` to the ray cells.
 /// Uses the same velocity grid, b_turb and line physics as `cfg`; LSF and noise do not
 /// enter tau and are ignored.
@@ -73,6 +94,9 @@ pub fn attribute_tau(
     v_lo_kms: f64,
     v_hi_kms: f64,
 ) -> TauAttribution {
+    if !v_lo_kms.is_finite() || !v_hi_kms.is_finite() {
+        return empty_attribution(ion, 0.0, 0.0);
+    }
     let (v_lo, v_hi) = if v_lo_kms <= v_hi_kms {
         (v_lo_kms, v_hi_kms)
     } else {
@@ -81,27 +105,13 @@ pub fn attribute_tau(
     let mut eval = CellTauEvaluator::new(ion, samples, cfg, v_lo, v_hi);
     let n = eval.pix.len();
     if n == 0 {
-        return TauAttribution {
-            ion,
-            v_lo_kms: v_lo,
-            v_hi_kms: v_hi,
-            velocity_kms: Vec::new(),
-            tau: Vec::new(),
-            log_t: Vec::new(),
-            log_nh: Vec::new(),
-            log_z: Vec::new(),
-            s_kpc: Vec::new(),
-            tau_total: 0.0,
-            mean_log_t: None,
-            mean_log_nh: None,
-            mean_log_z: None,
-            mean_s_kpc: None,
-            num_contributing: 0,
-            cells: Vec::new(),
-        };
+        return empty_attribution(ion, v_lo, v_hi);
     }
 
     let mut tau = vec![0.0_f64; n];
+    let mut tau_nh = vec![0.0_f64; n];
+    let mut tau_z = vec![0.0_f64; n];
+    let mut tau_s = vec![0.0_f64; n];
     let mut w_t = vec![0.0_f64; n];
     let mut w_nh = vec![0.0_f64; n];
     let mut w_z = vec![0.0_f64; n];
@@ -114,38 +124,52 @@ pub fn attribute_tau(
             continue;
         }
         // Same log floors as the LOS profile (raycast.rs).
+        // `temp_k` is guaranteed finite by `eval_cell_into`; guard the remaining metadata fields
+        // individually so a corrupt cell cannot poison weighted means while keeping `tau` exact.
         let log_t = cell.temp_k.max(1.0).log10();
-        let log_nh = cell.nh_cm3.max(1e-30).log10();
-        let log_z = cell.z_zsun.max(1e-10).log10();
-        let s_kpc = cell.s_kpc;
+        let log_nh_opt = cell.nh_cm3.is_finite().then(|| cell.nh_cm3.max(1e-30).log10());
+        let log_z_opt = cell.z_zsun.is_finite().then(|| cell.z_zsun.max(1e-10).log10());
+        let s_kpc_opt = cell.s_kpc.is_finite().then_some(cell.s_kpc);
         let mut sum = 0.0_f64;
         for (idx, &w) in t_cell[..n].iter().enumerate() {
             if w != 0.0 {
                 tau[idx] += w;
                 w_t[idx] += w * log_t;
-                w_nh[idx] += w * log_nh;
-                w_z[idx] += w * log_z;
-                w_s[idx] += w * s_kpc;
+                if let Some(lnh) = log_nh_opt {
+                    w_nh[idx] += w * lnh;
+                    tau_nh[idx] += w;
+                }
+                if let Some(lz) = log_z_opt {
+                    w_z[idx] += w * lz;
+                    tau_z[idx] += w;
+                }
+                if let Some(s) = s_kpc_opt {
+                    w_s[idx] += w * s;
+                    tau_s[idx] += w;
+                }
                 sum += w;
             }
         }
         if sum > 0.0 {
             cells.push(CellTau {
                 cell_index: cell.cell_index,
-                s_kpc,
+                s_kpc: s_kpc_opt.unwrap_or(0.0),
                 v_los_kms: cell.v_los_kms,
                 log_t,
-                log_nh,
-                log_z,
+                log_nh: log_nh_opt.unwrap_or(-30.0),
+                log_z: log_z_opt.unwrap_or(-10.0),
                 tau_sum: sum,
                 fraction: 0.0,
             });
         }
     }
 
-    // Fuse tau_total, all 4 per-pixel weighted means (with a single 1/tau reciprocal),
-    // and all 4 window-integrated weighted sums into one pass over 0..n.
+    // Fuse tau_total, per-pixel weighted means (using per-field finite weight sums),
+    // and window-integrated weighted sums into one pass over 0..n.
     let mut tau_total = 0.0_f64;
+    let mut tau_nh_total = 0.0_f64;
+    let mut tau_z_total = 0.0_f64;
+    let mut tau_s_total = 0.0_f64;
     let mut sum_wt = 0.0_f64;
     let mut sum_wnh = 0.0_f64;
     let mut sum_wz = 0.0_f64;
@@ -156,40 +180,39 @@ pub fn attribute_tau(
     let mut s_kpc = Vec::with_capacity(n);
     for idx in 0..n {
         let t = tau[idx];
+        let t_nh = tau_nh[idx];
+        let t_z = tau_z[idx];
+        let t_s = tau_s[idx];
         let wt = w_t[idx];
         let wnh = w_nh[idx];
         let wz = w_z[idx];
         let ws = w_s[idx];
         tau_total += t;
+        tau_nh_total += t_nh;
+        tau_z_total += t_z;
+        tau_s_total += t_s;
         sum_wt += wt;
         sum_wnh += wnh;
         sum_wz += wz;
         sum_ws += ws;
-        if t > 0.0 {
-            let inv_t = 1.0 / t;
-            log_t.push(Some(wt * inv_t));
-            log_nh.push(Some(wnh * inv_t));
-            log_z.push(Some(wz * inv_t));
-            s_kpc.push(Some(ws * inv_t));
-        } else {
-            log_t.push(None);
-            log_nh.push(None);
-            log_z.push(None);
-            s_kpc.push(None);
-        }
+        log_t.push((t > 0.0).then(|| wt / t).filter(|v| v.is_finite()));
+        log_nh.push((t_nh > 0.0).then(|| wnh / t_nh).filter(|v| v.is_finite()));
+        log_z.push((t_z > 0.0).then(|| wz / t_z).filter(|v| v.is_finite()));
+        s_kpc.push((t_s > 0.0).then(|| ws / t_s).filter(|v| v.is_finite()));
     }
 
-    let (mean_log_t, mean_log_nh, mean_log_z, mean_s_kpc) = if tau_total > 0.0 {
-        let inv_tot = 1.0 / tau_total;
-        (
-            Some(sum_wt * inv_tot),
-            Some(sum_wnh * inv_tot),
-            Some(sum_wz * inv_tot),
-            Some(sum_ws * inv_tot),
-        )
-    } else {
-        (None, None, None, None)
-    };
+    let mean_log_t = (tau_total > 0.0)
+        .then(|| sum_wt / tau_total)
+        .filter(|v| v.is_finite());
+    let mean_log_nh = (tau_nh_total > 0.0)
+        .then(|| sum_wnh / tau_nh_total)
+        .filter(|v| v.is_finite());
+    let mean_log_z = (tau_z_total > 0.0)
+        .then(|| sum_wz / tau_z_total)
+        .filter(|v| v.is_finite());
+    let mean_s_kpc = (tau_s_total > 0.0)
+        .then(|| sum_ws / tau_s_total)
+        .filter(|v| v.is_finite());
 
     let num_contributing = cells.len();
     let cmp_desc = |a: &CellTau, b: &CellTau| {
@@ -517,5 +540,86 @@ mod tests {
         // Empty window short-circuit parity
         let empty = attribute_tau(ion, &samples, &cfg, 5000.0, 5100.0);
         assert!(empty.tau.is_empty() && empty.cells.is_empty() && empty.tau_total == 0.0);
+    }
+
+    #[test]
+    fn non_finite_metadata_does_not_poison_weighted_means_or_tau() {
+        let ion = IonId::CIV;
+        let cfg = SynthesisConfig::default();
+
+        // Single contributing cell with non-finite s_kpc, nh_cm3, and z_zsun.
+        let mut corrupt = slab(ion, 42, f64::NAN, 0.0, 1.0e5, f64::INFINITY, 3e-9);
+        corrupt.z_zsun = f64::INFINITY;
+        let solo = attribute_tau(ion, std::slice::from_ref(&corrupt), &cfg, -600.0, 600.0);
+        let full_solo = synthesize_ion_spectrum(ion, std::slice::from_ref(&corrupt), &cfg);
+        assert_eq!(solo.tau.len(), full_solo.tau.len());
+        for (x, y) in solo.tau.iter().zip(&full_solo.tau) {
+            assert!((x - y).abs() <= 1e-12 * y.abs().max(1e-30));
+        }
+        assert!(solo.tau_total > 0.0);
+        assert!((solo.mean_log_t.unwrap() - 5.0).abs() < 1e-6);
+        assert!(solo.mean_s_kpc.is_none());
+        assert!(solo.mean_log_nh.is_none());
+        assert!(solo.mean_log_z.is_none());
+        assert!(solo.s_kpc.iter().all(Option::is_none));
+        assert!(solo.log_nh.iter().all(Option::is_none));
+        assert!(solo.log_z.iter().all(Option::is_none));
+        assert_eq!(solo.cells.len(), 1);
+        assert!(solo.cells[0].s_kpc.is_finite());
+        assert!(solo.cells[0].log_nh.is_finite());
+        assert!(solo.cells[0].log_z.is_finite());
+
+        // Mix of valid + corrupt cells overlapping at the same velocity:
+        // tau must match the full spectrum, and weighted means must match the valid cell without bias.
+        let valid = slab(ion, 7, 25.0, 0.0, 1.0e4, 1e-3, 3e-9);
+        let samples = vec![valid, corrupt];
+        let mixed = attribute_tau(ion, &samples, &cfg, -600.0, 600.0);
+        let full_mixed = synthesize_ion_spectrum(ion, &samples, &cfg);
+        for (x, y) in mixed.tau.iter().zip(&full_mixed.tau) {
+            assert!((x - y).abs() <= 1e-12 * y.abs().max(1e-30));
+        }
+        assert!((mixed.mean_s_kpc.unwrap() - 25.0).abs() < 1e-9);
+        assert!((mixed.mean_log_nh.unwrap() + 3.0).abs() < 1e-9);
+        assert!((mixed.mean_log_z.unwrap() - 0.3_f64.log10()).abs() < 1e-9);
+        assert!(mixed.mean_log_t.unwrap().is_finite());
+        assert!(mixed
+            .s_kpc
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && (*v - 25.0).abs() < 1e-9));
+        assert!(mixed
+            .log_nh
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && (*v + 3.0).abs() < 1e-9));
+        assert!(mixed
+            .log_z
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && (*v - 0.3_f64.log10()).abs() < 1e-9));
+    }
+
+    #[test]
+    fn non_finite_window_bounds_return_empty_finite_attribution() {
+        let (ion, samples, cfg) = two_slabs();
+        for (v_lo, v_hi) in [
+            (f64::NAN, 100.0),
+            (-100.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::NEG_INFINITY, 100.0),
+            (-100.0, f64::INFINITY),
+        ] {
+            let a = attribute_tau(ion, &samples, &cfg, v_lo, v_hi);
+            assert!(a.v_lo_kms.is_finite() && a.v_hi_kms.is_finite());
+            assert!(a.velocity_kms.is_empty());
+            assert!(a.tau.is_empty());
+            assert!(a.cells.is_empty());
+            assert_eq!(a.tau_total, 0.0);
+            assert_eq!(a.num_contributing, 0);
+            assert!(a.mean_log_t.is_none());
+            assert!(a.mean_log_nh.is_none());
+            assert!(a.mean_log_z.is_none());
+            assert!(a.mean_s_kpc.is_none());
+        }
     }
 }
