@@ -1458,8 +1458,8 @@ export class TopHeader {
         : 'Local HDF5';
     this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     const fullObjectLabel = isLocal
-      ? `${obj.scale} · ${obj.name} (${localBadge})`
-      : `${obj.scale} · ${obj.name}`;
+      ? `${obj.scale}: ${obj.name} (${localBadge})`
+      : `${obj.scale}: ${obj.name}`;
     this.breadcrumbEl.dataset.tipTitle = fullObjectLabel;
     this.breadcrumbEl.dataset.tip = 'Search objects and commands';
     this.breadcrumbEl.setAttribute('aria-label', `${fullObjectLabel} — Search objects and commands`);

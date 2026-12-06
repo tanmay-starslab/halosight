@@ -684,7 +684,7 @@ async function create(app, opts = {}) {
     const wait = Math.max(0, 2000 - (performance.now() - liveAt)); if (wait) liveT = setTimeout(go, wait); else go(); }
   const say = (t, bad, transient = false, small = "", prog = false) => { msgEl.textContent = t || ""; if (small) { const s = document.createElement("small"); s.textContent = small; msgEl.appendChild(s); }
     const fullTip = t ? (small ? `${t} — ${small}` : t) : "";
-    if (fullTip) { msgEl.title = fullTip; msgEl.dataset.tip = fullTip; } else { msgEl.removeAttribute("title"); delete msgEl.dataset.tip; }
+    if (fullTip) { msgEl.dataset.tip = fullTip; } else { delete msgEl.dataset.tip; }
     msgEl.className = "v3d-ov v3d-msg" + (bad ? " bad" : ""); msgEl.dataset.transient = t && transient ? "1" : ""; msgEl.dataset.prog = t && prog ? "1" : "";
     if (t && !prog) announce(t);
     /* final: while an error stands on a stage with no gas data, the sightlines are not drawn (they crossed the message) */
