@@ -24,7 +24,6 @@ import importlib.util
 import io
 import json
 import math
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -121,7 +120,6 @@ def _inspect_tabular_text(path: Path, max_rows: int) -> dict[str, Any]:
             "preview_rows": [],
             "warnings": ["File contains no non-comment data rows."],
         }
-    sample = "\n".join(lines[:20])
     delim = "\t" if "\t" in lines[0] else ("," if "," in lines[0] else None)
     rows: list[list[str]] = []
     if delim is not None:

@@ -282,7 +282,7 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, Strin
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err("Invalid base64 payload length.".to_string());
     }
     let estimated = (cleaned.len() / 4) * 3;
@@ -303,7 +303,7 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, Strin
             _ => Err("Invalid base64 character.".to_string()),
         }
     };
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -355,7 +355,7 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
     if matches!(ext.as_str(), "fits" | "fit") {
         let mut cards = serde_json::Map::new();
         let slice = &bytes[..bytes.len().min(28_800)];
-        for card in slice.chunks_exact(80) {
+        for card in slice.as_chunks::<80>().0 {
             let s = String::from_utf8_lossy(card);
             if s.starts_with("END     ") {
                 break;
