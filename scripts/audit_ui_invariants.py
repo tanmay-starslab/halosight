@@ -534,10 +534,19 @@ PSEUDO_TOOLTIP_RE = re.compile(
 )
 # SVG <title> children show a native tooltip that the engine's title promotion cannot strip.
 SVG_TITLE_RE = re.compile(r"<title>|createElementNS\([^)]*['\"]title['\"]")
-# Surfaces where the unified tooltip engine runs (ui/src/lib/unifiedTooltip.ts, the unified3d copy,
-# portals/shared/js/tips.js). The learn story under portals/learn has no engine, so its CSS tooltip is
-# its only one.
-TOOLTIP_SURFACE_DIRS = ("ui/src", "portals/unified3d", "portals/shared", "portals/cgm", "portals/icm", "portals/igm", "portals/ism")
+# Surfaces where the unified tooltip engine runs (ui/src/lib/unifiedTooltip.ts and its standalone
+# bundle portals/shared/js/unifiedTooltip.js loaded by unified3d, local3d, portals, and learn).
+TOOLTIP_SURFACE_DIRS = (
+    "ui/src",
+    "portals/unified3d",
+    "portals/local3d",
+    "portals/shared",
+    "portals/cgm",
+    "portals/icm",
+    "portals/igm",
+    "portals/ism",
+    "portals/learn",
+)
 
 
 def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
@@ -548,6 +557,8 @@ def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
             dirnames[:] = [d for d in dirnames if d not in ("__tests__", "data", "node_modules", "vendor")]
             targets += [Path(dirpath) / f for f in sorted(filenames) if f.endswith(UI_SOURCE_EXTS)]
     violations: List[str] = []
+    if (root / "portals" / "shared" / "js" / "tips.js").exists():
+        violations.append("portals/shared/js/tips.js: legacy tooltip engine must stay removed")
     checked = 0
     for path in targets:
         if not path.is_file():

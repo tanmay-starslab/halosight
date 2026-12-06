@@ -1108,6 +1108,120 @@ def _bbox_mask(coords, bbox, periodic_box: float):
     return np.all(np.abs(d) <= 0.5 * (hi - lo), axis=1)
 
 
+def _estimate_r200c_kpc(
+    r_gas_kpc,
+    m_gas_msun,
+    gas_stride_scale: float,
+    shards: list[str],
+    active_shard_indices: list[int],
+    coord_scale: float,
+    mass_scale_msun: float,
+    center,
+    periodic_box: Optional[float],
+    a: float,
+    h: float,
+    omega_m: float,
+    omega_lambda: float,
+    r_max_kpc: float,
+    max_dm_samples: int = 150_000,
+) -> tuple[Optional[float], bool]:
+    """Estimate spherical-overdensity R200c [kpc] around `center` from gas + PartType1 DM.
+
+    Returns `(r200c_kpc, used_dm)`. When `PartType1` dark matter is present, R200c is
+    computed from total (gas + DM) enclosed mass vs `200 * rho_crit(z)`. When no DM is
+    present, falls back to gas mass scaled by the cosmic baryon fraction `f_b = 0.157`.
+    """
+    import h5py
+    import numpy as np
+
+    if r_gas_kpc.size == 0 or r_max_kpc <= 1.0:
+        return None, False
+    a_safe = max(float(a), 1e-4)
+    h_safe = max(float(h), 0.1)
+    ez2 = max(float(omega_m) / (a_safe ** 3) + float(omega_lambda), 1e-6)
+    # H(z) in km/s/kpc = 0.1 * h * E(z); G = 4.30091e-6 kpc (km/s)^2 / Msun
+    h_kpc = 0.1 * h_safe * (ez2 ** 0.5)
+    rho_crit = (3.0 * h_kpc * h_kpc) / (8.0 * np.pi * 4.30091e-6)
+    if not (np.isfinite(rho_crit) and rho_crit > 0.0):
+        return None, False
+
+    dm_r_parts: list[np.ndarray] = []
+    dm_m_parts: list[np.ndarray] = []
+    # Count total PartType1 particles across active shards first so we pick a single uniform stride.
+    total_dm = 0
+    shard_dm_counts: list[tuple[str, int]] = []
+    for s_idx in active_shard_indices:
+        sp = shards[s_idx]
+        try:
+            with h5py.File(sp, "r") as f:
+                if "PartType1" in f and "Coordinates" in f["PartType1"]:
+                    cnt = int(f["PartType1"]["Coordinates"].shape[0])
+                    if cnt > 0:
+                        total_dm += cnt
+                        shard_dm_counts.append((sp, cnt))
+        except Exception:
+            continue
+
+    used_dm = False
+    if total_dm > 0:
+        s1 = max(1, total_dm // max_dm_samples)
+        for sp, _cnt in shard_dm_counts:
+            try:
+                with h5py.File(sp, "r") as f:
+                    pt1 = f["PartType1"]
+                    c1 = np.asarray(pt1["Coordinates"][::s1], dtype=np.float64) * coord_scale
+                    if c1.size == 0:
+                        continue
+                    if "Masses" in pt1:
+                        m1 = np.asarray(pt1["Masses"][::s1], dtype=np.float64) * mass_scale_msun * s1
+                    else:
+                        mt = f["Header"].attrs.get("MassTable")
+                        m_part = float(mt[1]) if mt is not None and len(mt) > 1 else 0.0
+                        if m_part <= 0.0:
+                            continue
+                        m1 = np.full(c1.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
+                    r1 = np.linalg.norm(_periodic_diff(c1, center, periodic_box), axis=1)
+                    dm_r_parts.append(r1)
+                    dm_m_parts.append(m1)
+            except Exception:
+                continue
+        if dm_r_parts:
+            used_dm = True
+
+    if used_dm:
+        r_comb = np.concatenate([r_gas_kpc] + dm_r_parts)
+        m_comb = np.concatenate([m_gas_msun * max(gas_stride_scale, 1.0)] + dm_m_parts)
+    else:
+        r_comb = r_gas_kpc
+        # Cosmic baryon fraction proxy (Planck 2018: Omega_b / Omega_m ~ 0.157)
+        m_comb = m_gas_msun * (max(gas_stride_scale, 1.0) / 0.157)
+
+    order = np.argsort(r_comb)
+    r_sorted = r_comb[order]
+    m_cum = np.cumsum(m_comb[order])
+
+    r_lo = max(2.0, float(np.percentile(r_gas_kpc, 1.0)))
+    r_hi = max(r_max_kpc, r_lo * 2.0)
+    radii = np.geomspace(r_lo, r_hi, 128)
+    idx = np.searchsorted(r_sorted, radii, side="right")
+    m_enc = np.where(idx > 0, m_cum[np.clip(idx - 1, 0, m_cum.size - 1)], 0.0)
+    delta = (m_enc / ((4.0 / 3.0) * np.pi * (radii ** 3))) / rho_crit
+
+    above = np.nonzero(delta >= 200.0)[0]
+    if above.size == 0:
+        return None, used_dm
+    last = int(above[-1])
+    if last + 1 < radii.size and delta[last] > 0.0 and delta[last + 1] > 0.0:
+        # Log-linear interpolation between the bracketing shells
+        ld0 = np.log10(delta[last])
+        ld1 = np.log10(delta[last + 1])
+        if ld0 > ld1:
+            t = (np.log10(200.0) - ld0) / (ld1 - ld0)
+            r200 = float(radii[last] * ((radii[last + 1] / radii[last]) ** np.clip(t, 0.0, 1.0)))
+            return r200, used_dm
+    return float(radii[last]), used_dm
+
+
 def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
     """Shrinking-sphere centre (Power et al. 2003, MNRAS 338, 14): weighted mean of the
     points inside a sphere that shrinks by 2.5% per step, until fewer than min(1000, 1% of the
@@ -2366,16 +2480,51 @@ def load_parttype0_multifile(
         box_size_kpc = 2.0 * cutout_half_kpc
         rvir_kpc = min(r_p90, cutout_half_kpc * 0.62)
     elif header_box_kpc > 2.2 * (2.0 * max(r_p95, 1.0)):
-        # Subhalo cutout inside a much larger cosmological box: anchor L0 half-width to
-        # the dense halo extent (1.6 * R_vir, floored by 95th-percentile gas radius and
-        # capped at 800 kpc for galaxy/group cutouts) so stray outer gas cells never inflate
-        # L0..L4 by 2-3x.
-        rvir_est = max(r_p90, 1.0)
-        half_cap = max(800.0, 1.8 * rvir_est) if rvir_est > 500.0 else 800.0
-        half_lo = min(max(r_p95, 1.0), half_cap)
-        half_kpc = min(max(1.6 * rvir_est, half_lo), half_cap)
-        box_size_kpc = 2.0 * half_kpc
-        rvir_kpc = min(rvir_est, half_kpc * 0.65)
+        # Subhalo cutout or cosmological zoom-in inside a much larger cosmological box.
+        # For cosmological zoom-ins (e.g. FIRE-2 m11d), the high-resolution Lagrangian region
+        # spans several Mpc (r_p90 ~ 1800 kpc) around a dwarf/MW halo with R200c ~ 100-250 kpc.
+        # Estimate spherical-overdensity R200c from gas + PartType1 DM so the L0..L4 ladder
+        # tracks the central halo rather than the multi-Mpc zoom-in padding.
+        zoom_r200 = None
+        if units_info["comoving"] and n >= 100:
+            total_gas_in_shards = sum(shard_counts[i] for i in active_shard_indices)
+            gas_stride_scale = max(float(total_gas_in_shards) / float(n), 1.0)
+            r200_est, used_dm = _estimate_r200c_kpc(
+                r_gas_kpc=r_all,
+                m_gas_msun=masses_msun,
+                gas_stride_scale=gas_stride_scale,
+                shards=shards,
+                active_shard_indices=active_shard_indices,
+                coord_scale=coord_scale,
+                mass_scale_msun=mass_scale_msun,
+                center=center,
+                periodic_box=periodic_box,
+                a=a,
+                h=h,
+                omega_m=omega_m,
+                omega_lambda=omega_lambda,
+                r_max_kpc=min(max(r_p95, 1.0), 0.5 * header_box_kpc),
+            )
+            if r200_est is not None and r200_est >= 10.0:
+                if used_dm and r_p90 > 1.8 * r200_est:
+                    zoom_r200 = r200_est
+                elif (not used_dm) and r_p90 > 600.0 and r200_est < 0.35 * r_p90:
+                    zoom_r200 = r200_est
+        if zoom_r200 is not None:
+            rvir_est = max(zoom_r200, 1.0)
+            half_kpc = min(max(1.6 * rvir_est, 20.0), max(r_p95, 1.0), 0.5 * header_box_kpc)
+            box_size_kpc = 2.0 * half_kpc
+            rvir_kpc = min(rvir_est, half_kpc * 0.65)
+        else:
+            # Subhalo cutout: anchor L0 half-width to the dense halo extent (1.6 * R_vir,
+            # floored by 95th-percentile gas radius and capped at 800 kpc for galaxy/group
+            # cutouts) so stray outer gas cells never inflate L0..L4 by 2-3x.
+            rvir_est = max(r_p90, 1.0)
+            half_cap = max(800.0, 1.8 * rvir_est) if rvir_est > 500.0 else 800.0
+            half_lo = min(max(r_p95, 1.0), half_cap)
+            half_kpc = min(max(1.6 * rvir_est, half_lo), half_cap)
+            box_size_kpc = 2.0 * half_kpc
+            rvir_kpc = min(rvir_est, half_kpc * 0.65)
     else:
         box_size_kpc = header_box_kpc
         rvir_kpc = max(r_p90, 1.0)
@@ -2963,6 +3112,32 @@ def amr_cells_from_yt(
         raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
+    # Preserve native neutral-hydrogen field when the dataset carries one (otherwise x_hi stays 0
+    # and cgs-core computes H I from its CLOUDY table, matching the HDF5 path).
+    hi_mode = None
+    hi_candidates = (
+        (("gas", "H_p0_number_density"), ("stream", "H_p0_number_density"))
+        if ptype is None
+        else ((ptype, "H_p0_number_density"),)
+    )
+    hi_frac_candidates = (
+        (("gas", "H_p0_fraction"), ("stream", "H_p0_fraction"))
+        if ptype is None
+        else ((ptype, "H_p0_fraction"),)
+    )
+    hi_field = next((f for f in hi_candidates if f in fields), None)
+    if hi_field is not None:
+        hi_mode = "number_density"
+        specs["hi_raw"] = ("1/cm**3", None)
+        names["hi_raw"] = hi_field
+        present.add("hi_raw")
+    else:
+        hi_field = next((f for f in hi_frac_candidates if f in fields), None)
+        if hi_field is not None:
+            hi_mode = "fraction"
+            specs["hi_raw"] = ("dimensionless", None)
+            names["hi_raw"] = hi_field
+            present.add("hi_raw")
     # Cell-centred B in uG. shortcut: only Athena++ (code_type 5) is checked against a known field
     # (scripts/tests/test_athena_pp_bridge.py); add other yt frontends with their own B test.
     bfield = code_type == 5 and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
@@ -3005,6 +3180,12 @@ def amr_cells_from_yt(
     per = np.asarray(ds.periodicity, dtype=bool)
     coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
     n = coords.shape[0]
+    if hi_mode == "number_density":
+        x_hi = np.clip(cols["hi_raw"] / nh_cm3, 0.0, 1.0)
+    elif hi_mode == "fraction":
+        x_hi = np.clip(cols["hi_raw"], 0.0, 1.0)
+    else:
+        x_hi = np.zeros(n, dtype=np.float64)
     r_p90 = float(np.percentile(np.linalg.norm(coords, axis=1), 90.0)) if n else 1.0
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
@@ -3020,7 +3201,7 @@ def amr_cells_from_yt(
         "z_zsun": f4(z_zsun),
         "hsml_kpc": f4(hsml_kpc),
         "mass_msun": f4(masses_msun),
-        "x_hi": f4(np.zeros(n)),
+        "x_hi": f4(x_hi),
     }
     if bfield:
         for ax in "xyz":

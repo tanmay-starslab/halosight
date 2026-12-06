@@ -49,7 +49,7 @@ import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescri
   createLodQueue} from "../../shared/js/progressive_lod.js";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
-import {initTips} from "./tips.js";
+import {installUnifiedTooltip} from "./unifiedTooltip.js";
 import {sfx} from "./uisound.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, velocityList, TEMET_KEYS, temetList, computeTemetCube,
@@ -540,7 +540,7 @@ let ENGINE = null;   // Promise<viewer>: the one engine of this page (see the AP
 export function current() { return ENGINE; }
 function engine(app, opts) { if (!ENGINE) ENGINE = create(app, opts).catch(x => { ENGINE = null; throw x; }); return ENGINE; }
 export async function mount(root, app, opts = {}) {
-  initTips(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
+  installUnifiedTooltip(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
 }
 export async function mountThumb(host, app, opts = {}) {
   const v = await engine(app, opts), t = v._attachThumb(host, opts); v._start(opts.species).catch(() => {}); return t;

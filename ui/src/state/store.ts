@@ -446,6 +446,7 @@ export class StudioStore {
       renderMode: 'volume',
       activeField: 'OVI',
       activeEmissionLine: 'Ha_6563',
+      cloudyModel: 'c17-fg11',
       layers: {
         gas: true,
         stars: true,

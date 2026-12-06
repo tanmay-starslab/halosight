@@ -310,7 +310,9 @@ export function createAstroSplatStageController(options = {}) {
   let backendKind = "none";
   let fallbackReason = null;
   const explicitDefaultPack = typeof options.pack === "string" && options.pack ? options.pack : null;
+  const badgeEl = options.badgeEl || null;
   let activePack = explicitDefaultPack;
+  let activePackDatasetKey = null;
   let loadedPack = null;
   let splatCount = 0;
   let progressiveFraction = 0;
@@ -335,9 +337,22 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function applyCanvasPresentation() {
+    const active = !disposed && isSplatMode();
+    if (badgeEl) {
+      if ("hidden" in badgeEl) {
+        badgeEl.hidden = !active;
+      }
+      if (badgeEl.style) {
+        badgeEl.style.display = active ? "inline-flex" : "none";
+      }
+      if (badgeEl.dataset) {
+        badgeEl.dataset.splatEngineMode = engineMode;
+        badgeEl.dataset.splatRadiativeTransfer = radiativeTransfer;
+        badgeEl.dataset.splatActive = active ? "true" : "false";
+      }
+    }
     const c = getActiveCanvas();
     if (!c) return;
-    const active = !disposed && isSplatMode();
     if ("hidden" in c) {
       c.hidden = !active;
     }
@@ -423,6 +438,7 @@ export function createAstroSplatStageController(options = {}) {
     progressiveFraction = 0;
     loadedPack = null;
     activePack = explicitDefaultPack;
+    activePackDatasetKey = null;
     status = "idle";
     lastError = null;
   }
@@ -514,7 +530,29 @@ export function createAstroSplatStageController(options = {}) {
     }
   }
 
-  async function resolvePackName(signal) {
+  function getDatasetContextKey(datasetContext) {
+    if (!datasetContext || typeof datasetContext !== "object") return "";
+    return JSON.stringify(datasetContext);
+  }
+
+  function resetPackCache() {
+    activePack = explicitDefaultPack;
+    activePackDatasetKey = null;
+  }
+
+  async function resolvePackName(signal, resolveOpts = {}) {
+    const datasetContext = getDatasetContext ? getDatasetContext() : null;
+    const datasetKey = getDatasetContextKey(datasetContext);
+    const forceRefresh = Boolean(resolveOpts && resolveOpts.refresh);
+    const datasetChanged =
+      !explicitDefaultPack &&
+      activePackDatasetKey !== null &&
+      datasetKey !== activePackDatasetKey;
+
+    if (forceRefresh || datasetChanged) {
+      activePack = explicitDefaultPack;
+      activePackDatasetKey = null;
+    }
     if (activePack) return activePack;
     if (!fetchFn) return null;
     const base = String(getApiBase() || "").replace(/\/+$/, "");
@@ -524,9 +562,12 @@ export function createAstroSplatStageController(options = {}) {
     }
     const data = await resp.json();
     const files = Array.isArray(data?.files) ? data.files : [];
-    const datasetContext = getDatasetContext ? getDatasetContext() : null;
     const chosen = selectDatasetPack(files, datasetContext);
-    if (!chosen) return null;
+    activePackDatasetKey = datasetKey;
+    if (!chosen) {
+      activePack = null;
+      return null;
+    }
     activePack = chosen;
     return activePack;
   }
@@ -715,6 +756,7 @@ export function createAstroSplatStageController(options = {}) {
       radiativeTransfer = normalizeRadiativeTransfer(msg.radiativeTransfer, radiativeTransfer);
       if (typeof msg.pack === "string" && msg.pack) {
         activePack = msg.pack;
+        activePackDatasetKey = null;
         packRequested = true;
       }
     }
@@ -811,9 +853,9 @@ export function createAstroSplatStageController(options = {}) {
   applyCanvasPresentation();
 
   // Whether a splat pack matches this dataset, without activating a splat engine (the UI disables splat modes if not).
-  async function probePack() {
+  async function probePack(probeOpts = {}) {
     try {
-      return await resolvePackName(undefined);
+      return await resolvePackName(undefined, probeOpts);
     } catch {
       return null;
     }
@@ -822,6 +864,7 @@ export function createAstroSplatStageController(options = {}) {
   return {
     setRenderMode,
     probePack,
+    resetPackCache,
     uploadSplats,
     attachViewer,
     scheduleRender,

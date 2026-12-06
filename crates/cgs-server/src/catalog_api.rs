@@ -17,8 +17,8 @@ use axum::{
     Json,
 };
 use cgs_core::catalog::{
-    build_demo_tng50_bundle, load_csv_catalog, CatalogColumn, CatalogFamily, CatalogTable,
-    JoinMode, JoinedCatalogStore, ScatterQueryRequest,
+    build_demo_tng50_bundle, load_csv_catalog, CatalogColumn, CatalogColumnsOverview,
+    CatalogFamily, CatalogTable, JoinMode, JoinedCatalogStore, ScatterQueryRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -359,6 +359,18 @@ fn redact_inspect_path(val: &mut serde_json::Value, path: &Path) {
     }
 }
 
+/// Redact canonical host directory prefixes from [`JoinedCatalogSummary::path`]
+/// before returning [`CatalogColumnsOverview`] over HTTP, while preserving
+/// virtual `demo://` URIs and keeping full paths server-side for append dedup.
+fn redact_catalog_overview_paths(mut overview: CatalogColumnsOverview) -> CatalogColumnsOverview {
+    for summary in &mut overview.catalogs {
+        if !summary.path.starts_with("demo://") {
+            summary.path = sanitized_file_label(Path::new(&summary.path));
+        }
+    }
+    overview
+}
+
 fn inspect_catalog_blocking(
     raw_path: &str,
     allowed_roots: &[PathBuf],
@@ -642,7 +654,7 @@ pub async fn catalog_load_handler(
         }
 
         let joined = JoinedCatalogStore::join_tables(combined, req.join_mode)?;
-        let overview = joined.overview();
+        let overview = redact_catalog_overview_paths(joined.overview());
         let mut guard = state
             .catalog_store
             .write()
@@ -670,7 +682,7 @@ pub async fn catalog_load_handler(
 pub async fn catalog_columns_handler(State(state): State<AppState>) -> Response {
     // Drop the RwLock read guard before JSON serialization.
     let overview = match state.catalog_store.read() {
-        Ok(guard) => guard.overview(),
+        Ok(guard) => redact_catalog_overview_paths(guard.overview()),
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1280,6 +1292,161 @@ mod tests {
                 assert!(!alive, "grandchild pid {gpid} must be terminated on timeout");
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_catalog_load_and_columns_redact_host_paths_while_preserving_append_dedup() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r6-catalog-path-redact");
+        let dir_a = tmp.join("secret_host_dir_a");
+        let dir_b = tmp.join("secret_host_dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let csv_a = dir_a.join("good.csv");
+        let csv_b = dir_b.join("good.csv");
+        std::fs::write(&csv_a, "SubhaloID,ValA\n1,2.5\n2,4.5\n").unwrap();
+        std::fs::write(&csv_b, "SubhaloID,ValB\n1,10.0\n2,20.0\n").unwrap();
+
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        // 1. POST /api/catalog/load must redact host directory prefix in catalogs[0].path
+        let load_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [csv_a.to_string_lossy().as_ref()],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load_resp.status(), StatusCode::OK);
+        let load_bytes = load_resp.into_body().collect().await.unwrap().to_bytes();
+        let load_raw = String::from_utf8_lossy(&load_bytes);
+        assert!(
+            !load_raw.contains("secret_host_dir_a"),
+            "POST /api/catalog/load leaked host directory: {load_raw}"
+        );
+        let load_json: serde_json::Value = serde_json::from_slice(&load_bytes).unwrap();
+        assert_eq!(load_json["loaded_count"].as_u64().unwrap(), 1);
+        assert_eq!(load_json["catalogs"][0]["path"].as_str().unwrap(), "good.csv");
+
+        // 2. GET /api/catalog/columns must also redact host directory prefix
+        let cols_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/catalog/columns")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cols_resp.status(), StatusCode::OK);
+        let cols_bytes = cols_resp.into_body().collect().await.unwrap().to_bytes();
+        let cols_raw = String::from_utf8_lossy(&cols_bytes);
+        assert!(
+            !cols_raw.contains("secret_host_dir_a"),
+            "GET /api/catalog/columns leaked host directory: {cols_raw}"
+        );
+        let cols_json: serde_json::Value = serde_json::from_slice(&cols_bytes).unwrap();
+        assert_eq!(cols_json["catalogs"][0]["path"].as_str().unwrap(), "good.csv");
+
+        // 3. Re-appending the same canonical file deduplicates server-side (still 1 table)
+        let dedup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [csv_a.to_string_lossy().as_ref()],
+                            "append": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dedup_resp.status(), StatusCode::OK);
+        let dedup_json: serde_json::Value = serde_json::from_slice(
+            &dedup_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(dedup_json["loaded_count"].as_u64().unwrap(), 1);
+        assert_eq!(dedup_json["catalogs"][0]["path"].as_str().unwrap(), "good.csv");
+
+        // 4. Appending a different file with the same basename keeps both tables
+        //    (internal canonical path dedup is preserved) while redacting both in JSON
+        let append_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [csv_b.to_string_lossy().as_ref()],
+                            "append": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(append_resp.status(), StatusCode::OK);
+        let append_bytes = append_resp.into_body().collect().await.unwrap().to_bytes();
+        let append_raw = String::from_utf8_lossy(&append_bytes);
+        assert!(
+            !append_raw.contains("secret_host_dir_a") && !append_raw.contains("secret_host_dir_b"),
+            "appended response leaked host directory: {append_raw}"
+        );
+        let append_json: serde_json::Value = serde_json::from_slice(&append_bytes).unwrap();
+        assert_eq!(append_json["loaded_count"].as_u64().unwrap(), 2);
+        assert_eq!(append_json["catalogs"][0]["path"].as_str().unwrap(), "good.csv");
+        assert_eq!(append_json["catalogs"][1]["path"].as_str().unwrap(), "good.csv");
+
+        // 5. Demo bundle keeps virtual demo:// URIs intact
+        let demo_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"demo_bundle":"tng50-supp"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demo_resp.status(), StatusCode::OK);
+        let demo_json: serde_json::Value = serde_json::from_slice(
+            &demo_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            demo_json["catalogs"][0]["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("demo://"),
+            "demo bundle should preserve virtual demo:// URI"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
