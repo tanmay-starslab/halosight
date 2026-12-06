@@ -43,6 +43,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "linetools",
     "rbcodes",
     "msaexp",
+    "ppxf",
     "cloudy",
     "pyneb",
     "agama",
@@ -1185,6 +1186,7 @@ mod tests {
             "voigtfit",
             "pianistpy",
             "msaexp",
+    "ppxf",
             "pyigm",
             "rbcodes",
             "galax",
@@ -1483,24 +1485,25 @@ mod tests {
         assert_eq!(yt_after.engine, "builtin_rust");
 
         // An installed package with no execution path is never reported as the upstream engine.
-        let mut ppxf_resp = yt_overlaid;
-        ppxf_resp
+        let mut bagpipes_resp = yt_overlaid;
+        bagpipes_resp
             .packages
             .iter_mut()
-            .find(|p| p.id == "ppxf")
+            .find(|p| p.id == "bagpipes")
             .unwrap()
             .installed = true;
-        let mut ppxf_modes = BTreeMap::new();
-        ppxf_modes.insert("ppxf".to_string(), BackendExecutionMode::Upstream);
-        let ppxf_overlaid = apply_modes_overlay(ppxf_resp, &ppxf_modes);
-        let ppxf = ppxf_overlaid
+        let mut bagpipes_modes = BTreeMap::new();
+        bagpipes_modes.insert("bagpipes".to_string(), BackendExecutionMode::Upstream);
+        let bagpipes_overlaid = apply_modes_overlay(bagpipes_resp, &bagpipes_modes);
+        let bagpipes = bagpipes_overlaid
             .packages
             .iter()
-            .find(|p| p.id == "ppxf")
+            .find(|p| p.id == "bagpipes")
             .unwrap();
-        assert!(!ppxf.upstream_exec);
-        assert_eq!(ppxf.effective_mode, "preview");
-        assert_eq!(ppxf.engine, "builtin_rust");
+        assert!(!bagpipes.upstream_exec);
+        assert_eq!(bagpipes.effective_mode, "preview");
+        assert_eq!(bagpipes.engine, "builtin_rust");
+        assert!(UPSTREAM_EXEC_BACKENDS.contains(&"ppxf"));
         assert!(UPSTREAM_EXEC_BACKENDS
             .iter()
             .all(|id| is_known_backend_id(id)));

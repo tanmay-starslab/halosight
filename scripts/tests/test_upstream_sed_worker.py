@@ -28,12 +28,12 @@ def _run_worker(mode: str, payload: dict | None = None) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def test_status_probes_all_11_upstream_packages() -> None:
+def test_status_probes_all_12_upstream_packages() -> None:
     rc, out, err = _run_worker("status")
     assert rc == 0, err
     data = json.loads(out)
-    assert data["total_count"] == 11
-    assert len(data["packages"]) == 11
+    assert data["total_count"] == 12
+    assert len(data["packages"]) == 12
     names = {p["name"] for p in data["packages"]}
     assert names == {
         "msaexp",
@@ -46,6 +46,7 @@ def test_status_probes_all_11_upstream_packages() -> None:
         "lenstronomy",
         "emcee",
         "dynesty",
+        "nautilus",
         "astropy",
     }
     assert isinstance(data["python_version"], str) and data["python_version"]
@@ -206,8 +207,10 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert rc == 0, err
     data = json.loads(out)
     assert data["engine"] == engine
-    # Photometry never reaches upstream msaexp (it fits 1D spectra); see the msaexp tests below.
-    assert data["engine_mode"] == "builtin_preview"
+    # Without the managed sed/jax envs (or with photometry for msaexp), fallback is analytical_preview.
+    assert data["engine_mode"] in ("upstream", "analytical_preview")
+    if data["engine_mode"] == "analytical_preview":
+        assert data["fallback_reason"]
     assert len(data["sed_curve"]) == 140
     assert len(data["posterior_summary"]) == 5
     for q in data["posterior_summary"]:
@@ -220,6 +223,12 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
         assert "10.1093/mnras/stad456" in data["bibtex"]
         assert "volume  = {521}" in data["bibtex"]
         assert "pages   = {1741-1756}" in data["bibtex"]
+    if engine == "ppxf":
+        assert data["engine_mode"] == "builtin_preview"
+        assert "10.1093/mnras/stad2597" in data["bibtex"]
+        assert "Cappellari2017MNRAS.466..798C" in data["bibtex"]
+        assert "10.1093/mnras/stw3020" in data["bibtex"]
+        assert "ppxf_util.log_rebin" in data["reproducible_script"]
 
 
 @pytest.mark.parametrize("sampler", ["emcee", "dynesty"])
@@ -497,7 +506,7 @@ def test_msaexp_spectrum_runs_upstream_fit_redshift_not_builtin(monkeypatch: pyt
         {"engine": "msaexp", "data_kind": "spectrum_1d", "points": pts, "priors": {"z": [2.3, 2.8]}, "n_steps": 40, "n_walkers": 10}
     )
     assert calls == {}
-    assert out["engine_mode"] == "builtin_preview"
+    assert out["engine_mode"] == "analytical_preview"
     assert "fit_redshift not run" in out["provenance_note"]
     assert "0.30 pixels per G235M/F170LP resolution element" in out["provenance_note"]
 
@@ -534,7 +543,7 @@ def test_msaexp_real_upstream_recovers_redshift() -> None:
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     data = json.loads(proc.stdout)
-    assert data["engine_mode"] == "builtin_preview"
+    assert data["engine_mode"] == "analytical_preview"
     assert "fit_redshift not run" in data["provenance_note"]
 
 
@@ -587,16 +596,398 @@ def test_grizli_export_targets_grizli_1_14_3_api_and_is_marked_export_only() -> 
     assert grizli.__version__
 
 
-def test_galapy_provenance_is_builtin_preview_and_bibtex_has_doi() -> None:
+def test_galapy_provenance_is_analytical_preview_when_absent_and_bibtex_has_doi() -> None:
     rc, out, err = _run_worker(
         "run",
-        {"engine": "galapy", "sampler": "builtin_affine_mcmc", "n_walkers": 10, "n_steps": 40, "seed": 5},
+        {
+            "engine": "galapy",
+            "sampler": "builtin_affine_mcmc",
+            "force_analytical_preview": True,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 5,
+        },
     )
     assert rc == 0, err
     data = json.loads(out)
     assert data["engine"] == "galapy"
-    assert data["engine_mode"] == "builtin_preview"
+    assert data["engine_mode"] == "analytical_preview"
+    assert data["fallback_reason"]
     assert "10.1051/0004-6361/202346978" in data["bibtex"]
     assert "Ronconi2024galapy" in data["bibtex"]
     assert "from galapy.Galaxy import GXY" in data["reproducible_script"]
+
+
+def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify BAGPIPES calls real bagpipes.galaxy + bagpipes.fit (nautilus) and model_galaxy."""
+    import ast
+    import types
+    import numpy as np
+
+    calls: dict = {"galaxy": 0, "fit": 0, "model_galaxy": 0}
+
+    class FakeModelGalaxy:
+        def __init__(self, comp, filt_list=None, spec_wavs=None):
+            calls["model_galaxy"] += 1
+            self.wavelengths = np.geomspace(1000.0, 20000.0, 120)
+            self.spectrum_full = np.full_like(self.wavelengths, 1e-19)
+            if filt_list is not None:
+                self.photometry = np.full(len(filt_list), 1e-19)
+            else:
+                self.photometry = None
+            if spec_wavs is not None:
+                self.spectrum = np.column_stack([spec_wavs, np.full_like(spec_wavs, 1e-19)])
+            else:
+                self.spectrum = None
+
+    class FakeGalaxy:
+        def __init__(self, obj_id, load_data, filt_list=None, spectrum_exists=False, photometry_exists=True, phot_units="mujy"):
+            calls["galaxy"] += 1
+            self.data = load_data(obj_id)
+            self.filt_list = filt_list
+
+    class FakePosterior:
+        def __init__(self, sfh_key: str):
+            rng = np.random.default_rng(11)
+            n = 60
+            self.samples = {
+                "redshift": rng.normal(2.1, 0.05, n),
+                "stellar_mass": rng.normal(10.2, 0.1, n),
+                f"{sfh_key}:massformed": rng.normal(10.3, 0.1, n),
+                "dust:Av": np.clip(rng.normal(0.5, 0.08, n), 0.05, 3.0),
+                f"{sfh_key}:age": np.clip(rng.normal(1.2, 0.1, n), 0.1, 3.0),
+                f"{sfh_key}:metallicity": np.clip(rng.normal(0.5, 0.05, n), 0.05, 2.0),
+                "sfr": np.clip(rng.normal(12.0, 2.0, n), 0.1, 100.0),
+                "chisq_phot": rng.uniform(5.0, 12.0, n),
+            }
+
+    class FakeFit:
+        def __init__(self, galaxy, fit_instructions, run="halosight_run"):
+            self.sfh_key = "delayed" if "delayed" in fit_instructions else "exponential"
+            self.posterior = FakePosterior(self.sfh_key)
+            self.results = {"lnz": (-14.2, 0.3)}
+
+        def fit(self, verbose=False, sampler="nautilus", n_live=100):
+            calls["fit"] += 1
+            calls["sampler"] = sampler
+
+    fake_pipes = types.ModuleType("bagpipes")
+    fake_pipes.__version__ = "1.4.1-fake"
+    fake_pipes.galaxy = FakeGalaxy
+    fake_pipes.fit = FakeFit
+    fake_pipes.model_galaxy = FakeModelGalaxy
+
+    fake_naut = types.ModuleType("nautilus")
+    fake_naut.__version__ = "1.0.5-fake"
+    monkeypatch.setitem(sys.modules, "bagpipes", fake_pipes)
+    monkeypatch.setitem(sys.modules, "nautilus", fake_naut)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.52, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.78, "err_ujy": 0.04},
+        {"label": "F444W", "wave_um": 4.421, "flux_ujy": 0.91, "err_ujy": 0.05},
+    ]
+    out = mod.handle_run(
+        {
+            "engine": "bagpipes",
+            "sampler": "auto",
+            "data_kind": "photometry",
+            "sfh_model": "delayed",
+            "dust_law": "Salim",
+            "points": pts,
+            "priors": {"z": [1.5, 3.0]},
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 7,
+        }
+    )
+    json.dumps(out, allow_nan=False)
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_version"] == "1.4.1-fake"
+    assert out["sampler_used"] == "nautilus"
+    assert out["fallback_reason"] is None
+    assert calls["galaxy"] == 1 and calls["fit"] == 1 and calls["model_galaxy"] >= 1
+    assert calls["sampler"] == "nautilus"
+    ast.parse(out["reproducible_script"])
+
+    # Also test Path 2 (explicit builtin_affine_mcmc -> bagpipes.model_galaxy forward SPS)
+    calls.update(galaxy=0, fit=0, model_galaxy=0)
+    out2 = mod.handle_run(
+        {
+            "engine": "bagpipes",
+            "sampler": "builtin_affine_mcmc",
+            "data_kind": "photometry",
+            "points": pts,
+            "priors": {"z": [1.5, 3.0]},
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 7,
+        }
+    )
+    assert out2["engine_mode"] == "upstream"
+    assert calls["fit"] == 0 and calls["model_galaxy"] > 10
+
+    # Explicit force_analytical_preview must bypass upstream
+    calls.update(galaxy=0, fit=0, model_galaxy=0)
+    out3 = mod.handle_run(
+        {
+            "engine": "bagpipes",
+            "force_analytical_preview": True,
+            "points": pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 7,
+        }
+    )
+    assert out3["engine_mode"] == "analytical_preview"
+    assert calls["fit"] == 0 and calls["model_galaxy"] == 0
+
+
+def test_prospector_runs_real_upstream_and_falls_back_without_sps_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Prospector invokes CSPSpecBasis + SpecModel + sedpy, and falls back honestly without SPS_HOME."""
+    import ast
+    import types
+    import numpy as np
+
+    calls = {"sps": 0, "predict": 0}
+
+    class FakeFilter:
+        def __init__(self, data=None, nick="f"):
+            self.wavelength = np.asarray(data[0], dtype=float)
+            self.transmission = np.asarray(data[1], dtype=float)
+            self.nick = nick
+
+    class FakeSPS:
+        def __init__(self, zcontinuous=1):
+            calls["sps"] += 1
+            self.wavelengths = np.geomspace(1000.0, 20000.0, 100)
+
+    class FakeSpecModel:
+        def __init__(self, params):
+            self.params = params
+            self.free_params = ["zred", "mass", "dust2", "tage", "logzsol"]
+
+        def predict(self, theta, obs=None, sps=None):
+            calls["predict"] += 1
+            n_phot = len(obs["filters"]) if obs and obs.get("filters") else 0
+            spec = np.full(len(sps.wavelengths), 1e-10)
+            phot = np.full(n_phot, 1e-10) if n_phot else None
+            return spec, phot, 0.85
+
+    fake_prospect = types.ModuleType("prospect")
+    fake_prospect.__version__ = "1.4.1-fake"
+    fake_models = types.ModuleType("prospect.models")
+    fake_models.SpecModel = FakeSpecModel
+    fake_priors = types.ModuleType("prospect.models.priors")
+    fake_priors.TopHat = lambda mini, maxi: ("TopHat", mini, maxi)
+    fake_priors.LogUniform = lambda mini, maxi: ("LogUniform", mini, maxi)
+    fake_models.priors = fake_priors
+    fake_templates = types.ModuleType("prospect.models.templates")
+    fake_templates.TemplateLibrary = {
+        "parametric_sfh": {
+            "zred": {"isfree": False, "init": 1.0},
+            "mass": {"isfree": True, "init": 1e10},
+            "dust2": {"isfree": True, "init": 0.2},
+            "tage": {"isfree": True, "init": 1.0},
+            "logzsol": {"isfree": True, "init": -0.5},
+            "tau": {"isfree": True, "init": 1.0},
+        }
+    }
+    fake_sources = types.ModuleType("prospect.sources")
+    fake_sources.CSPSpecBasis = FakeSPS
+    fake_sedpy = types.ModuleType("sedpy")
+    fake_sedpy_obs = types.ModuleType("sedpy.observate")
+    fake_sedpy_obs.Filter = FakeFilter
+    fake_sedpy_obs.load_filters = lambda names: [FakeFilter((np.linspace(8000, 12000, 20), np.ones(20)), n) for n in names]
+    fake_sedpy.observate = fake_sedpy_obs
+
+    for name, m in [
+        ("prospect", fake_prospect),
+        ("prospect.models", fake_models),
+        ("prospect.models.priors", fake_priors),
+        ("prospect.models.templates", fake_templates),
+        ("prospect.sources", fake_sources),
+        ("sedpy", fake_sedpy),
+        ("sedpy.observate", fake_sedpy_obs),
+    ]:
+        monkeypatch.setitem(sys.modules, name, m)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.45, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.04},
+    ]
+    out = mod.handle_run(
+        {"engine": "prospector", "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3}
+    )
+    json.dumps(out, allow_nan=False)
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_version"] == "1.4.1-fake"
+    assert calls["sps"] == 1 and calls["predict"] > 10
+    ast.parse(out["reproducible_script"])
+
+    # Simulate missing SPS_HOME -> honest analytical_preview fallback
+    def broken_sps(zcontinuous=1):
+        raise RuntimeError("SPS_HOME environment variable is not set")
+
+    fake_sources.CSPSpecBasis = broken_sps
+    out_fb = mod.handle_run(
+        {"engine": "prospector", "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3}
+    )
+    assert out_fb["engine_mode"] == "analytical_preview"
+    assert "SPS_HOME" in (out_fb["fallback_reason"] or "")
+
+
+def test_dsps_runs_real_upstream_with_ssp_file_and_falls_back_without_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify DSPS invokes load_ssp_templates + calc_rest_sed_sfh_table_lognormal_mdf when SSP file exists."""
+    import ast
+    import types
+    import numpy as np
+
+    calls = {"load": 0, "calc": 0, "dust": 0}
+    ssp_path = tmp_path / "ssp_test.h5"
+    ssp_path.write_bytes(b"fake-hdf5")
+
+    class FakeSSPData:
+        ssp_wave = np.geomspace(1000.0, 20000.0, 80)
+        ssp_lgmet = np.linspace(-2.0, 0.2, 5)
+        ssp_lg_age_gyr = np.linspace(-2.0, 1.0, 6)
+        ssp_flux = np.ones((5, 6, 80))
+
+    class FakeSedInfo:
+        def __init__(self, n: int):
+            self.rest_sed = np.full(n, 1e-18)
+
+    fake_dsps = types.ModuleType("dsps")
+    fake_dsps.__version__ = "0.4.8-fake"
+
+    def fake_load(path):
+        calls["load"] += 1
+        return FakeSSPData()
+
+    def fake_calc(t_tab, sfr_tab, lgmet, lgmet_scat, ssp_lgmet, ssp_lg_age, ssp_flux, t_obs):
+        calls["calc"] += 1
+        return FakeSedInfo(ssp_flux.shape[-1])
+
+    def fake_calzetti(wave_um):
+        calls["dust"] += 1
+        return np.full_like(np.asarray(wave_um, dtype=float), 4.05)
+
+    fake_dsps.load_ssp_templates = fake_load
+    fake_dsps.calc_rest_sed_sfh_table_lognormal_mdf = fake_calc
+    fake_dust = types.ModuleType("dsps.dust")
+    fake_att = types.ModuleType("dsps.dust.att_curves")
+    fake_att.calzetti00_k_lambda = fake_calzetti
+    fake_dust.att_curves = fake_att
+    fake_jax = types.ModuleType("jax")
+    fake_jax.numpy = np
+
+    for name, m in [
+        ("dsps", fake_dsps),
+        ("dsps.dust", fake_dust),
+        ("dsps.dust.att_curves", fake_att),
+        ("jax", fake_jax),
+        ("jax.numpy", np),
+    ]:
+        monkeypatch.setitem(sys.modules, name, m)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.45, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.04},
+    ]
+    out = mod.handle_run(
+        {
+            "engine": "dsps",
+            "sampler": "builtin_affine_mcmc",
+            "ssp_file": str(ssp_path),
+            "allowed_roots": [str(tmp_path)],
+            "points": pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 5,
+        }
+    )
+    json.dumps(out, allow_nan=False)
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_version"] == "0.4.8-fake"
+    assert calls["load"] == 1 and calls["calc"] > 10 and calls["dust"] > 10
+    ast.parse(out["reproducible_script"])
+
+    # Without ssp_file and without CGS_DSPS_SSP_FILE -> honest analytical_preview fallback
+    monkeypatch.delenv("CGS_DSPS_SSP_FILE", raising=False)
+    monkeypatch.delenv("DSPS_SSP_FILE", raising=False)
+    out_fb = mod.handle_run(
+        {"engine": "dsps", "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 5}
+    )
+    assert out_fb["engine_mode"] == "analytical_preview"
+    assert "SSP template" in (out_fb["fallback_reason"] or "")
+
+
+def test_galapy_runs_real_upstream_gxy_and_falls_back_without_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GalaPy invokes galapy.Galaxy.GXY and falls back honestly if its database is missing."""
+    import ast
+    import types
+    import numpy as np
+
+    calls = {"init": 0, "set_params": 0, "sed": 0}
+
+    class FakeGXY:
+        def __init__(self, age=1e9, redshift=2.0):
+            calls["init"] += 1
+            self._z = redshift
+
+        def set_parameters(self, **kwargs):
+            calls["set_params"] += 1
+            if "redshift" in kwargs:
+                self._z = kwargs["redshift"]
+
+        def wl(self, obs=True):
+            base = np.geomspace(1000.0, 1e6, 90)
+            return base * (1.0 + self._z) if obs else base
+
+        def sed(self):
+            calls["sed"] += 1
+            return np.full(90, 5e-4)  # mJy -> 0.5 uJy
+
+    fake_galapy = types.ModuleType("galapy")
+    fake_galapy.__version__ = "0.6.2-fake"
+    fake_galaxy_mod = types.ModuleType("galapy.Galaxy")
+    fake_galaxy_mod.GXY = FakeGXY
+    fake_galapy.Galaxy = fake_galaxy_mod
+    monkeypatch.setitem(sys.modules, "galapy", fake_galapy)
+    monkeypatch.setitem(sys.modules, "galapy.Galaxy", fake_galaxy_mod)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.45, "err_ujy": 0.05},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.52, "err_ujy": 0.05},
+        {"label": "SPIRE250", "wave_um": 250.0, "flux_ujy": 0.55, "err_ujy": 0.06},
+    ]
+    out = mod.handle_run(
+        {"engine": "galapy", "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 9}
+    )
+    json.dumps(out, allow_nan=False)
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_version"] == "0.6.2-fake"
+    assert calls["init"] == 1 and calls["set_params"] > 10 and calls["sed"] > 10
+    ast.parse(out["reproducible_script"])
+
+    # Simulate missing GalaPy SSP database -> honest analytical_preview fallback
+    class BrokenGXY:
+        def __init__(self, **kwargs):
+            raise FileNotFoundError("GalaPy SSP database not found")
+
+    fake_galaxy_mod.GXY = BrokenGXY
+    out_fb = mod.handle_run(
+        {"engine": "galapy", "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 9}
+    )
+    assert out_fb["engine_mode"] == "analytical_preview"
+    assert "GalaPy" in (out_fb["fallback_reason"] or "")
 

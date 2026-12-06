@@ -603,6 +603,10 @@ function ensureStyles(): void {
 
 export interface DspsToolkitModalOptions {
   onPopOut?: () => void;
+  onRunUpstream?: (handoff: {
+    redshift: number;
+    points: Array<{ label: string; wave_um: number; flux_ujy: number; err_ujy: number }>;
+  }) => void;
 }
 
 export class DspsToolkitModal {
@@ -731,7 +735,8 @@ export class DspsToolkitModal {
             </div>
           </div>
           <div class="dsps-header-actions">
-            <span class="dsps-badge" data-dsps-bridge data-tooltip="Native Rust analytical preview solver (optional local Python JAX dsps/diffstar probed for exported run_dsps.py)" role="status" aria-live="polite">Native Rust Preview</span>
+            <span class="dsps-badge" data-dsps-bridge data-tooltip="Native Rust analytical preview solver (optional local Python JAX dsps/diffstar probed for exported run_dsps.py)" role="status" aria-live="polite">Analytical Preview</span>
+            ${this.options.onRunUpstream ? '<button type="button" class="dsps-btn" data-dsps-run-upstream data-tooltip="Hand off photometry and redshift to the real upstream DSPS/JAX Python runner in the managed jax env">Run Upstream</button>' : ''}
             <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
             <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
           </div>
@@ -858,6 +863,19 @@ export class DspsToolkitModal {
       if (ev.target === overlay) this.close();
     });
     overlay.querySelector('[data-dsps-close]')?.addEventListener('click', () => this.close());
+    overlay.querySelector('[data-dsps-run-upstream]')?.addEventListener('click', () => {
+      if (!this.options.onRunUpstream) return;
+      const pts = (this.lastResult?.photometry ?? [])
+        .filter((p) => p.obs_flux_ujy > 0)
+        .map((p) => ({
+          label: p.band_label,
+          wave_um: p.wave_eff_a / 1e4,
+          flux_ujy: p.obs_flux_ujy,
+          err_ujy: Math.max(p.obs_flux_ujy * 0.08, 1e-4),
+        }));
+      this.close();
+      this.options.onRunUpstream({ redshift: this.state.redshift, points: pts });
+    });
     overlay.querySelector('[data-dsps-popout]')?.addEventListener('click', () => {
       if (this.options.onPopOut) {
         this.options.onPopOut();

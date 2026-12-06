@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Upstream pPXF (Cappellari 2017, 2023) worker for HaloSight.
+
+Reads a JSON payload from stdin, runs the real upstream ``ppxf.ppxf.ppxf`` solver
+(with ``ppxf.ppxf_util.log_rebin`` and ``ppxf.ppxf_util.emission_lines``), and
+writes the structured fit result as JSON to stdout.
+
+All upstream print output is redirected to stderr so stdout remains strictly
+valid JSON.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import sys
+import time
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+C_KMS = 299_792.458
+
+
+def _is_uniform_log_grid(wave: np.ndarray, velscale_kms: float) -> bool:
+    if len(wave) < 2:
+        return False
+    expected_dln = velscale_kms / C_KMS
+    dln = np.diff(np.log(wave))
+    return bool(np.all(np.abs(dln - expected_dln) / expected_dln <= 1e-4))
+
+
+def _flux_conserving_log_rebin(
+    wave: np.ndarray,
+    flux: np.ndarray,
+    err: np.ndarray,
+    velscale_kms: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Rebin spectrum onto a uniform log-wavelength grid using upstream ppxf_util.log_rebin."""
+    from ppxf import ppxf_util
+
+    if _is_uniform_log_grid(wave, velscale_kms):
+        ln_lam = np.log(wave)
+        return wave.copy(), ln_lam, flux.copy(), err.copy(), float(velscale_kms)
+
+    # Upstream flux-conserving log rebinning (Cappellari 2017)
+    galaxy, ln_lam, velscale = ppxf_util.log_rebin(wave, flux, velscale=velscale_kms)
+    # Propagate variance conservatively via log_rebin of err^2
+    var_rebin, _, _ = ppxf_util.log_rebin(wave, err * err, velscale=velscale_kms)
+    # Account for pixel-width averaging so S/N is preserved on downsampling/upsampling
+    in_dw = np.gradient(wave)
+    out_wave = np.exp(ln_lam)
+    out_dw = np.gradient(out_wave)
+    in_dw_at_out = np.interp(out_wave, wave, in_dw)
+    n_pix_eff = np.maximum(out_dw / np.maximum(in_dw_at_out, 1e-30), 1e-12)
+    err_out = np.sqrt(np.maximum(var_rebin / n_pix_eff, np.finfo(float).tiny))
+    return out_wave, ln_lam, galaxy, err_out, float(velscale)
+
+
+def _gauss_hermite_losvd(v: np.ndarray, v0: float, sigma: float, h3: float, h4: float) -> np.ndarray:
+    s = max(float(sigma), 1e-6)
+    y = (v - v0) / s
+    h3_poly = (2.0 * np.sqrt(2.0) * y**3 - 3.0 * np.sqrt(2.0) * y) / np.sqrt(6.0)
+    h4_poly = (4.0 * y**4 - 12.0 * y**2 + 3.0) / np.sqrt(24.0)
+    g = np.exp(-0.5 * y * y) / (np.sqrt(2.0 * np.pi) * s)
+    return np.maximum(0.0, g * (1.0 + h3 * h3_poly + h4 * h4_poly))
+
+
+def _normalize_scale(flux: np.ndarray) -> float:
+    pos = flux[flux > 0.0]
+    if len(pos) > 0:
+        scale = float(np.median(pos))
+    else:
+        scale = float(np.median(np.abs(flux)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("Spectrum flux scale must be finite and positive")
+    return scale
+
+
+def run_upstream_ppxf(payload: Dict[str, Any]) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+
+    try:
+        import ppxf as ppxf_pkg
+        from ppxf import ppxf_util
+        from ppxf.ppxf import ppxf as PpxfSolver
+    except Exception as exc:
+        raise RuntimeError(f"ppxf package is not importable: {exc}") from exc
+
+    ppxf_version = str(getattr(ppxf_pkg, "__version__", "unknown"))
+
+    wave_in = np.asarray(payload["wavelength_a"], dtype=float)
+    flux_in = np.asarray(payload["flux"], dtype=float)
+    err_in = np.asarray(payload["flux_err"], dtype=float)
+    velscale_kms = float(payload.get("velscale_kms", 65.0))
+    degree = int(payload.get("degree", 2))
+    mdegree = int(payload.get("mdegree", 2))
+    fit_gas = bool(payload.get("fit_gas", True))
+    tie_gas = bool(payload.get("tie_gas_kinematics", False))
+    fit_moments_4 = bool(payload.get("fit_moments_4", True))
+
+    if len(wave_in) < 32 or len(wave_in) != len(flux_in) or len(wave_in) != len(err_in):
+        raise ValueError("wavelength_a, flux, and flux_err must have equal length >= 32")
+    if not (np.all(np.isfinite(wave_in)) and np.all(np.isfinite(flux_in)) and np.all(np.isfinite(err_in))):
+        raise ValueError("wavelength_a, flux, and flux_err must contain only finite values")
+    if np.any(err_in <= 0.0):
+        raise ValueError("flux_err must contain only strictly positive values")
+
+    # Rebin onto uniform log-wavelength grid using upstream ppxf_util.log_rebin
+    wave, ln_lam, galaxy_phys, noise_phys, velscale = _flux_conserving_log_rebin(
+        wave_in, flux_in, err_in, velscale_kms
+    )
+    n_pix = len(wave)
+
+    # Scale-invariant normalization (handles physical cgs ~1e-17 spectra cleanly)
+    flux_scale = _normalize_scale(galaxy_phys)
+    galaxy = galaxy_phys / flux_scale
+    noise = np.maximum(noise_phys / flux_scale, np.finfo(float).tiny)
+
+    # Initial kinematics guess
+    v_init = float(payload.get("start_v_kms", 0.0))
+    sig_init = float(payload.get("start_sigma_kms", 150.0))
+    gv_init = float(payload.get("start_gas_v_kms", v_init))
+    gs_init = float(payload.get("start_gas_sigma_kms", min(sig_init, 120.0)))
+
+    # Build padded template log-wavelength grid covering ppxf's default velocity
+    # search bounds (start +/- 2900 km/s per Cappellari 2023 eq. 5c).
+    dln = velscale / C_KMS
+    v_pad_kms = max(abs(v_init), abs(gv_init)) + 3200.0
+    pad_pix = max(64, int(math.ceil(v_pad_kms / max(velscale, 1.0))))
+    ln_lam_temp = np.concatenate([
+        ln_lam[0] - dln * np.arange(pad_pix, 0, -1),
+        ln_lam,
+        ln_lam[-1] + dln * np.arange(1, pad_pix + 1),
+    ])
+    wave_temp = np.exp(ln_lam_temp)
+
+    # Build stellar templates on the padded log-rebinned grid.
+    stellar_meta = payload.get("stellar_template_meta") or [
+        {"id": "ssp_young", "label": "Young SSP (0.5 Gyr, [M/H]=-0.2)", "age_gyr": 0.5, "metallicity_mh": -0.2},
+        {"id": "ssp_inter", "label": "Intermediate SSP (3.0 Gyr, [M/H]=0.0)", "age_gyr": 3.0, "metallicity_mh": 0.0},
+        {"id": "ssp_old", "label": "Old Metal-Rich SSP (12.0 Gyr, [M/H]=+0.2)", "age_gyr": 12.0, "metallicity_mh": 0.2},
+    ]
+    raw_templates = payload.get("stellar_templates")
+    if raw_templates is not None and len(raw_templates) > 0 and len(raw_templates[0]) == len(wave_temp):
+        stars_templates = np.column_stack([np.asarray(t, dtype=float) for t in raw_templates])
+    else:
+        stars_templates = _build_optical_ssp_templates(wave_temp)
+
+    n_stars = stars_templates.shape[1]
+    # Normalize each stellar template to median ~1 for numerical conditioning
+    star_norms = np.array([
+        float(np.median(stars_templates[:, j])) if np.median(stars_templates[:, j]) > 0 else 1.0
+        for j in range(n_stars)
+    ])
+    stars_templates = stars_templates / star_norms[None, :]
+
+    stellar_moments = 4 if fit_moments_4 else 2
+    start_stars = [v_init, sig_init, 0.0, 0.0] if fit_moments_4 else [v_init, sig_init]
+
+    gas_names: List[str] = []
+    line_waves: np.ndarray = np.array([], dtype=float)
+    has_gas_templates = False
+
+    with contextlib.redirect_stdout(sys.stderr):
+        if fit_gas:
+            # Instrumental FWHM for emission_lines: 1.5 velocity pixels in Angstroms
+            def _fwhm_gal(lam_arr: np.ndarray) -> np.ndarray:
+                return np.asarray(lam_arr, dtype=float) * (1.5 * velscale / C_KMS)
+
+            lam_range = [float(wave[0]), float(wave[-1])]
+            gas_templates, gas_names_arr, line_wave_arr = ppxf_util.emission_lines(
+                ln_lam_temp, lam_range, _fwhm_gal
+            )
+            if gas_templates.size > 0 and gas_templates.ndim == 2 and gas_templates.shape[1] > 0:
+                has_gas_templates = True
+                gas_names = [str(g) for g in gas_names_arr]
+                line_waves = np.asarray(line_wave_arr, dtype=float)
+                templates = np.column_stack([stars_templates, gas_templates])
+                n_gas = gas_templates.shape[1]
+                gas_component = np.array([False] * n_stars + [True] * n_gas, dtype=bool)
+                if tie_gas:
+                    component = [0] * (n_stars + n_gas)
+                    moments = stellar_moments
+                    start: Any = start_stars
+                else:
+                    component = [0] * n_stars + [1] * n_gas
+                    moments = [stellar_moments, 2]
+                    start = [start_stars, [gv_init, gs_init]]
+            else:
+                templates = stars_templates
+                gas_component = None
+                component = 0
+                moments = stellar_moments
+                start = start_stars
+        else:
+            templates = stars_templates
+            gas_component = None
+            component = 0
+            moments = stellar_moments
+            start = start_stars
+
+        pp = PpxfSolver(
+            templates,
+            galaxy,
+            noise,
+            velscale,
+            start,
+            degree=degree,
+            mdegree=mdegree,
+            moments=moments,
+            component=component,
+            gas_component=gas_component,
+            gas_names=gas_names if has_gas_templates else None,
+            lam=wave,
+            lam_temp=wave_temp,
+            quiet=True,
+        )
+
+    # Extract fitted kinematics and formal 1-sigma errors
+    chi2_red = float(pp.chi2) if math.isfinite(float(pp.chi2)) else 1.0
+    err_scale = math.sqrt(max(chi2_red, 1.0))
+
+    if has_gas_templates and not tie_gas:
+        sol_star = np.asarray(pp.sol[0], dtype=float)
+        err_star = np.asarray(pp.error[0], dtype=float) * err_scale
+        sol_gas = np.asarray(pp.sol[1], dtype=float)
+        err_gas = np.asarray(pp.error[1], dtype=float) * err_scale
+        gas_tied = False
+    else:
+        sol_star = np.asarray(pp.sol, dtype=float)
+        err_star = np.asarray(pp.error, dtype=float) * err_scale
+        sol_gas = sol_star[:2]
+        err_gas = err_star[:2]
+        gas_tied = True
+
+    v_fit = float(sol_star[0])
+    sig_fit = float(sol_star[1])
+    h3_fit = float(sol_star[2]) if len(sol_star) > 2 else 0.0
+    h4_fit = float(sol_star[3]) if len(sol_star) > 3 else 0.0
+
+    v_err = float(err_star[0]) if math.isfinite(float(err_star[0])) else 0.0
+    sig_err = float(err_star[1]) if math.isfinite(float(err_star[1])) else 0.0
+    h3_err = float(err_star[2]) if len(err_star) > 2 and math.isfinite(float(err_star[2])) else 0.0
+    h4_err = float(err_star[3]) if len(err_star) > 3 and math.isfinite(float(err_star[3])) else 0.0
+
+    gv_fit = float(sol_gas[0])
+    gs_fit = float(sol_gas[1])
+    gv_err = float(err_gas[0]) if math.isfinite(float(err_gas[0])) else 0.0
+    gs_err = float(err_gas[1]) if math.isfinite(float(err_gas[1])) else 0.0
+
+    # Reconstruct physical-unit model components
+    bestfit_norm = np.asarray(pp.bestfit, dtype=float)
+    if has_gas_templates and getattr(pp, "gas_bestfit", None) is not None:
+        gas_norm = np.asarray(pp.gas_bestfit, dtype=float)
+    else:
+        gas_norm = np.zeros_like(bestfit_norm)
+    stellar_norm = bestfit_norm - gas_norm
+    resid_norm = galaxy - bestfit_norm
+
+    bestfit_phys = bestfit_norm * flux_scale
+    gas_phys = gas_norm * flux_scale
+    stellar_phys = stellar_norm * flux_scale
+    resid_phys = resid_norm * flux_scale
+
+    total_chi2 = float(np.sum((resid_norm / noise) ** 2))
+    n_nonlin = (4 if fit_moments_4 else 2) + (2 if (has_gas_templates and not tie_gas) else 0) + mdegree
+    n_lin = templates.shape[1] + (degree + 1 if degree >= 0 else 0)
+    dof = max(1, n_pix - n_nonlin - n_lin)
+    reduced_chi2 = total_chi2 / dof
+    rms_residual = float(np.sqrt(np.mean(resid_phys * resid_phys)))
+
+    # Emission lines from upstream pp.gas_flux / pp.gas_flux_error
+    emission_lines: List[Dict[str, Any]] = []
+    if has_gas_templates:
+        gas_flux_arr = np.asarray(getattr(pp, "gas_flux", np.zeros(len(gas_names))), dtype=float)
+        gas_flux_err_arr = np.asarray(getattr(pp, "gas_flux_error", np.zeros(len(gas_names))), dtype=float) * err_scale
+        gas_weights = np.asarray(pp.weights[n_stars:], dtype=float)
+        for idx, name in enumerate(gas_names):
+            lam0 = float(line_waves[idx]) if idx < len(line_waves) else 5000.0
+            integ_norm = float(gas_flux_arr[idx]) if idx < len(gas_flux_arr) else 0.0
+            integ_err_norm = float(gas_flux_err_arr[idx]) if idx < len(gas_flux_err_arr) else 0.0
+            amp_norm = float(gas_weights[idx]) if idx < len(gas_weights) else 0.0
+
+            nearest_idx = int(np.argmin(np.abs(wave - lam0)))
+            local_cont_norm = max(abs(float(stellar_norm[nearest_idx])), 1e-6)
+            ew_a = integ_norm / local_cont_norm
+
+            integ_phys = integ_norm * flux_scale
+            integ_err_phys = integ_err_norm * flux_scale
+            snr_line = (
+                integ_phys / integ_err_phys
+                if integ_err_phys > np.finfo(float).tiny
+                else (999.0 if integ_phys > 0.0 else 0.0)
+            )
+            emission_lines.append({
+                "id": name.lower().replace("[", "").replace("]", "").replace(" ", "_"),
+                "label": name,
+                "rest_wavelength_a": lam0,
+                "amplitude": amp_norm * flux_scale,
+                "integrated_flux": integ_phys,
+                "flux_err": integ_err_phys,
+                "snr": snr_line,
+                "equivalent_width_a": ew_a,
+            })
+
+    # Stellar template weights
+    star_weights_raw = np.asarray(pp.weights[:n_stars], dtype=float)
+    w_sum = max(float(np.sum(star_weights_raw)), 1e-12)
+    template_weights: List[Dict[str, Any]] = []
+    for idx in range(n_stars):
+        meta = stellar_meta[idx] if idx < len(stellar_meta) else {
+            "id": f"ssp_{idx}",
+            "label": f"SSP Template {idx + 1}",
+            "age_gyr": 1.0,
+            "metallicity_mh": 0.0,
+        }
+        w = float(star_weights_raw[idx])
+        template_weights.append({
+            "id": str(meta["id"]),
+            "label": str(meta["label"]),
+            "age_gyr": float(meta["age_gyr"]),
+            "metallicity_mh": float(meta["metallicity_mh"]),
+            "weight": w * flux_scale,
+            "light_fraction": w / w_sum,
+        })
+
+    # LOSVD profile L(v) around V +/- 4*sigma
+    v_span = max(4.0 * sig_fit, 300.0)
+    v_grid = np.linspace(v_fit - v_span, v_fit + v_span, 121)
+    losvd_vals = _gauss_hermite_losvd(v_grid, v_fit, sig_fit, h3_fit, h4_fit)
+    gauss_vals = _gauss_hermite_losvd(v_grid, v_fit, sig_fit, 0.0, 0.0)
+    losvd_profile = [
+        {"v_kms": float(vv), "losvd": float(ll), "gaussian_ref": float(gg)}
+        for vv, ll, gg in zip(v_grid, losvd_vals, gauss_vals)
+    ]
+
+    nfev = int(getattr(pp, "nfev", 1) or 1)
+    status_code = int(getattr(pp, "status", 1) or 0)
+    converged = status_code > 0
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "engine_mode": "upstream",
+        "engine_label": f"Upstream pPXF {ppxf_version}",
+        "upstream_version": ppxf_version,
+        "velscale_kms": velscale,
+        "n_pixels": n_pix,
+        "degree": degree,
+        "mdegree": mdegree,
+        "fit_gas": fit_gas and has_gas_templates,
+        "stellar": {
+            "v_kms": v_fit,
+            "v_err_kms": v_err,
+            "sigma_kms": sig_fit,
+            "sigma_err_kms": sig_err,
+            "h3": h3_fit,
+            "h3_err": h3_err,
+            "h4": h4_fit,
+            "h4_err": h4_err,
+        },
+        "gas": {
+            "v_kms": gv_fit,
+            "v_err_kms": gv_err,
+            "sigma_kms": gs_fit,
+            "sigma_err_kms": gs_err,
+            "tied_to_stars": gas_tied,
+        },
+        "chi2": total_chi2,
+        "dof": dof,
+        "reduced_chi2": reduced_chi2,
+        "rms_residual": rms_residual,
+        "iterations": nfev,
+        "converged": converged,
+        "wavelength_a": wave.tolist(),
+        "data_flux": galaxy_phys.tolist(),
+        "flux_err": noise_phys.tolist(),
+        "best_fit": bestfit_phys.tolist(),
+        "stellar_component": stellar_phys.tolist(),
+        "gas_component": gas_phys.tolist(),
+        "residual": resid_phys.tolist(),
+        "emission_lines": emission_lines,
+        "template_weights": template_weights,
+        "losvd_profile": losvd_profile,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _build_optical_ssp_templates(wave: np.ndarray) -> np.ndarray:
+    """Fallback 3-age optical SSP template basis on `wave` when templates are not supplied."""
+    x = wave / 5000.0
+    t_young = x ** (-0.9)
+    t_inter = x ** 0.1
+    t_old = x ** 0.75
+    features = [
+        (3933.66, 3.2, 0.12, 0.35, 0.55),
+        (3968.47, 3.2, 0.16, 0.36, 0.50),
+        (4101.74, 4.5, 0.38, 0.18, 0.06),
+        (4304.40, 4.0, 0.05, 0.22, 0.38),
+        (4340.47, 4.5, 0.36, 0.16, 0.05),
+        (4861.33, 4.8, 0.35, 0.18, 0.07),
+        (5175.40, 3.8, 0.04, 0.20, 0.38),
+        (5270.00, 3.5, 0.03, 0.14, 0.26),
+        (5335.00, 3.5, 0.03, 0.12, 0.22),
+        (5892.50, 3.5, 0.04, 0.16, 0.32),
+    ]
+    for lam0, sig_a, d_y, d_i, d_o in features:
+        prof = np.exp(-0.5 * ((wave - lam0) / sig_a) ** 2)
+        t_young = t_young * (1.0 - d_y * prof)
+        t_inter = t_inter * (1.0 - d_i * prof)
+        t_old = t_old * (1.0 - d_o * prof)
+    return np.column_stack([t_young, t_inter, t_old])
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw)
+        result = run_upstream_ppxf(payload)
+        sys.stdout.write(json.dumps(result))
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        err_payload = {"error": str(exc), "error_code": type(exc).__name__}
+        sys.stdout.write(json.dumps(err_payload))
+        sys.stdout.flush()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

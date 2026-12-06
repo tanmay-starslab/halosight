@@ -1678,6 +1678,9 @@ pub struct LocalSurveyEntry {
     pub peak_nh_cm3: f64,
     pub peak_temp_k: f64,
     pub num_cells: usize,
+    pub covered_path_kpc: f64,
+    pub has_gas_coverage: bool,
+    pub censored_ions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1796,6 +1799,9 @@ pub(crate) async fn simulation_cast_survey_handler(
                 peak_nh_cm3: e.peak_nh_cm3,
                 peak_temp_k: e.peak_temp_k,
                 num_cells: e.num_cells,
+                covered_path_kpc: e.covered_path_kpc,
+                has_gas_coverage: e.has_gas_coverage,
+                censored_ions: e.censored_ions,
             })
             .collect();
         let meta = &loaded.snapshot.meta;
@@ -2489,6 +2495,50 @@ if "--inspect-daemon" in sys.argv:
         assert!(converted.vy_kms.iter().all(|&v| v == 0.0));
         assert!(converted.x_hi.iter().all(|&v| v == 0.0));
         assert!(converted.hsml_kpc.iter().all(|&h| h > 0.0 && h == converted.hsml_kpc[0]));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_cast_survey_respects_small_n_rays_and_fixed_b() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-survey-small-n");
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(512)).unwrap();
+        state.load_snapshot_blocking(snap, "demo-cgm".into());
+        let app = crate::build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"n_rays":4,"b_min_kpc":25.0,"b_max_kpc":25.0,"seed":7}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["n_rays"].as_u64(), Some(4));
+        assert_eq!(json["b_min_kpc"].as_f64(), Some(25.0));
+        assert_eq!(json["b_max_kpc"].as_f64(), Some(25.0));
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        for entry in entries {
+            let b = entry["b_kpc"].as_f64().unwrap();
+            assert!((b - 25.0).abs() < 1e-12, "Expected b_kpc == 25.0, got {b}");
+            assert!(entry["has_gas_coverage"].is_boolean());
+            assert!(entry["censored_ions"].is_array());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
