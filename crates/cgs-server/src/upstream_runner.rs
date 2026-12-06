@@ -117,6 +117,7 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
     "pynbody",
     "pyneb",
     "pyradex",
+    "pythonradex",
     "radmc3dPy",
     "rascas",
     "rbcodes",
