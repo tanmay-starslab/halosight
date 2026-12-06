@@ -683,6 +683,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         upgrade_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         mamba_cmd="mamba install -c conda-forge grackle",
+        dist_names=("gracklepy", "pygrackle"),
         min_version="3.2.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
