@@ -1475,6 +1475,7 @@ pub fn export_radio_map_fits(res: &SynchrotronMapResult, layer: RadioFitsLayer) 
         redshift: res.redshift,
         map_kind: format!("radio_{}_{}", res.band, layer.id()),
         view: res.view.clone(),
+        deposition: None,
     };
     // Radio maps are rasterized top-down (row 0 = +half_ext, y_sky decreasing with row index).
     // Flip rows to canonical FITS bottom-up order (row 0 = -half_ext) so CDELT2 > 0 preserves

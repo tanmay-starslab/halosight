@@ -906,6 +906,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         star_fields = list_group_fields("PartType4")
         bh_fields = list_group_fields("PartType5")
         header_attrs = sorted(str(k) for k in header.keys())
+        cutout_source = _cutout_source(f)
+        simulation_name = _attr_str(header, "SimulationName", "")
 
     h5_inspect_ms = (time.perf_counter() - t_h5) * 1000.0
     total_ms = (time.perf_counter() - t0) * 1000.0
@@ -915,6 +917,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         "format": "hdf5",
         "sim_code": sim_code,
         "code_type_id": code_type_id,
+        "cutout_source": cutout_source,
+        "simulation_name": simulation_name,
         "shard_count": len(shards),
         "num_files_header": num_files_hdr,
         "shards": shards,

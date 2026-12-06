@@ -26,14 +26,16 @@ describe('UpstreamRtWorkbenchModal registration, API wiring, and WCAG 2.2 AA inv
     const src = readUi('components/UpstreamRtWorkbenchModal.ts');
     assert.match(src, /\/api\/upstream-rt\/status/);
     assert.match(src, /\/api\/upstream-rt\/generate-deck/);
+    assert.match(src, /\/api\/upstream-rt\/upload-input/);
     assert.match(src, /\/api\/upstream-rt\/run/);
 
-    for (const eng of ['cloudy', 'pyneb', 'rascas', 'powderday', 'thor', 'smart']) {
+    for (const eng of ['cloudy', 'pyneb', 'radmc3d', 'rascas', 'powderday', 'thor', 'smart']) {
       assert.ok(src.includes(`${eng}:`), `Missing engine '${eng}' in UpstreamRtWorkbenchModal`);
     }
     assert.match(src, /engine_mode/);
     assert.match(src, /builtin_preview/);
     assert.match(src, /input_file_path/);
+    assert.match(src, /urt-export-prov/);
   });
 
   it('satisfies Tactile Elevated UI, WCAG 2.2 AA ARIA, single data-tooltip, and zero forbidden chars', () => {

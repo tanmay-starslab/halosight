@@ -152,7 +152,7 @@ The same view opens FIRE-2 and TNG50 halos, TNG-Cluster halos and TNG100 cosmic-
 - Ionization from CLOUDY tables, spectra from native gas cells along the ray
 - Render Studio for publication figures: camera presets, stars, slices and PDF or PNG export
 - Remote compute over SSH and Slurm
-- `cgs` command line, a 95-method Python SDK and a 49-tool MCP server for scripting and agents
+- `cgs` command line, a 97-method Python SDK and a 49-tool MCP server for scripting and agents
 - FITS, CSV, LaTeX and VOTable export, plus SAMP and TAP
 - Explorer mode for teaching and outreach
 

@@ -77,6 +77,20 @@ impl SimCodeKind {
         top_groups: &[&str],
         header_attrs: &[&str],
     ) -> Self {
+        Self::detect_from_hdf5_schema_with_provenance(gas_fields, top_groups, header_attrs, &[])
+    }
+
+    /// Infer simulation code from HDF5 schema plus optional provenance strings such as
+    /// `CutoutInfo.Selection["source"]` and `Header["SimulationName"]`.
+    ///
+    /// Slimmed FIRE-2 and SIMBA cutouts rename gas fields to the TNG `GFM_*` schema, so their
+    /// provenance is the only record of the originating code.
+    pub fn detect_from_hdf5_schema_with_provenance(
+        gas_fields: &[&str],
+        top_groups: &[&str],
+        header_attrs: &[&str],
+        provenance: &[&str],
+    ) -> Self {
         let has_field = |needle: &str| {
             gas_fields.iter().any(|f| {
                 let leaf = f.rsplit('/').next().unwrap_or(f);
@@ -85,6 +99,17 @@ impl SimCodeKind {
         };
         let has_group = |needle: &str| top_groups.iter().any(|g| g.eq_ignore_ascii_case(needle));
         let has_attr = |needle: &str| header_attrs.iter().any(|a| a.eq_ignore_ascii_case(needle));
+        let has_prov_token = |needle: &str| {
+            provenance
+                .iter()
+                .any(|p| p.to_ascii_lowercase().contains(needle))
+        };
+        let has_prov_word = |word: &str| {
+            provenance.iter().any(|p| {
+                p.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok.eq_ignore_ascii_case(word))
+            })
+        };
 
         // SWIFT: explicit Units + Cosmology groups or pluralized field names
         if (has_group("Units") && has_group("Cosmology"))
@@ -96,20 +121,31 @@ impl SimCodeKind {
         }
 
         // SIMBA / MUFASA: two or more SIMBA-specific gas fields, the same rule as the Python
-        // bridge (`SIMBA_GAS_FIELDS`); cases shared in scripts/tests/simba_detection_cases.json.
+        // bridge (`SIMBA_GAS_FIELDS`), or run provenance (slimmed SIMBA cutouts use GFM_* names).
         // AGS-Softening alone is generic GIZMO adaptive softening, not SIMBA.
-        if SIMBA_GAS_FIELDS.iter().filter(|f| has_field(f)).count() >= 2 {
+        if SIMBA_GAS_FIELDS.iter().filter(|f| has_field(f)).count() >= 2
+            || has_prov_token("simba")
+            || has_prov_token("mufasa")
+        {
             return Self::Simba;
         }
 
-        // EAGLE: SmoothedMetallicity or ElementAbundance subgroup
+        // EAGLE: SmoothedMetallicity or ElementAbundance subgroup (or provenance)
         if has_field("SmoothedMetallicity")
             || has_field("ElementAbundance")
+            || has_field("SmoothedElementAbundance")
             || gas_fields
                 .iter()
                 .any(|f| f.contains("ElementAbundance/"))
+            || has_prov_token("eagle")
         {
             return Self::Eagle;
+        }
+
+        // FIRE-2 provenance (CutoutInfo.Selection["source"] / Header SimulationName / ReadMe),
+        // checked before GFM_* because slimmed FIRE-2 cutouts carry TNG field names.
+        if has_prov_word("fire") || has_attr("Compactify_Version") {
+            return Self::GizmoFire;
         }
 
         // AREPO / IllustrisTNG: GFM_* fields or SubfindHsml without SPH SmoothingLength
@@ -154,6 +190,11 @@ impl SimCodeKind {
         // matching `ATHENA_ROOT_ATTRS` in `scripts/hdf5_mmap_bridge.py`.
         if ATHENA_ROOT_ATTRS.iter().all(|a| has_attr(a)) {
             return Self::AthenaGrid;
+        }
+
+        // RAMSES converted HDF5 dump (`hydro` group), matching `scripts/hdf5_mmap_bridge.py`.
+        if has_group("hydro") {
+            return Self::RamsesAmr;
         }
 
         // Enzo AMR grid hierarchy (Grid00000001, Grid00010000, ...)
@@ -843,6 +884,81 @@ mod tests {
         assert_eq!(
             SimCodeKind::detect_from_hdf5_schema(&[], &["Grid", "GridData", "Grid0001_meta"], &[]),
             SimCodeKind::GenericHdf5
+        );
+
+        // Converted RAMSES HDF5 (`hydro` group)
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Density", "InternalEnergy", "Masses", "Metallicity"],
+                &["Header", "PartType0", "hydro"],
+                &["BoxSize", "Redshift"],
+            ),
+            SimCodeKind::RamsesAmr
+        );
+    }
+
+    #[test]
+    fn test_slim_cutout_provenance_detection() {
+        let slim_tng_fields = [
+            "Coordinates",
+            "Density",
+            "ElectronAbundance",
+            "GFM_Metallicity",
+            "GFM_Metals",
+            "InternalEnergy",
+            "Masses",
+            "NeutralHydrogenAbundance",
+            "Velocities",
+        ];
+        let groups = ["CutoutInfo", "Header", "PartType0"];
+        let attrs = ["BoxSize", "Git_commit", "HubbleParam", "Redshift"];
+
+        // Without provenance, TNG field names fall through to ArepoTng.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&slim_tng_fields, &groups, &attrs),
+            SimCodeKind::ArepoTng
+        );
+
+        // Slimmed FIRE-2 cutout carrying CutoutInfo.Selection["source"] or Header SimulationName.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["FIRE-2 m12i_res7100 snapshot 600"],
+            ),
+            SimCodeKind::GizmoFire
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["FIRE-2"],
+            ),
+            SimCodeKind::GizmoFire
+        );
+
+        // Slimmed SIMBA cutout carrying CutoutInfo.Selection["source"].
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["SIMBA m100n1024 snapshot 151 (z=0)"],
+            ),
+            SimCodeKind::Simba
+        );
+
+        // Whole-word FIRE match must not false-positive on "campfire".
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["campfire test run"],
+            ),
+            SimCodeKind::ArepoTng
         );
     }
 
