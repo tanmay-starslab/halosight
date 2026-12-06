@@ -12,7 +12,7 @@
 import {
   AI_PROVIDER_DEFAULTS,
   isAiSessionStorageOptIn,
-  setAiSessionApiKey,
+  setAiProviderApiKey,
   settingsStore,
   type StudioSettings,
 } from '../state/settingsStore';
@@ -311,7 +311,7 @@ export async function completePendingOpenRouterOAuth(
       options.fetchImpl ?? fetch,
     );
     const sessionOptIn = isAiSessionStorageOptIn();
-    setAiSessionApiKey(exchanged.key, sessionOptIn);
+    setAiProviderApiKey('openrouter', exchanged.key, 'session');
     const cur = settingsStore.get();
     const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
     const patch: Partial<StudioSettings> = {
@@ -324,9 +324,7 @@ export async function completePendingOpenRouterOAuth(
     settingsStore.update(patch);
     options.onNotify?.(
       'Signed in with OpenRouter',
-      sessionOptIn
-        ? 'OAuth PKCE session key stored in sessionStorage (tab only)'
-        : 'OAuth PKCE session key stored in memory only',
+      'OAuth PKCE session key stored for this browser session (tab only)',
     );
     return { status: 'completed', provider: 'openrouter', sessionOptIn };
   } catch (err) {

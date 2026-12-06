@@ -18,7 +18,9 @@ import {
 } from '../aiAuth';
 import {
   AI_PROVIDER_DEFAULTS,
+  clearAllAiProviderApiKeys,
   clearAiSessionApiKey,
+  getAiProviderApiKey,
   getAiSessionApiKey,
   settingsStore,
 } from '../../state/settingsStore';
@@ -204,6 +206,7 @@ describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () 
 
       assert.equal(result.status, 'completed');
       assert.equal(replacedUrl, 'http://127.0.0.1:8790/?view=cgm');
+      assert.equal(getAiProviderApiKey('openrouter'), 'sk-or-v1-startup-oauth-key');
       assert.equal(getAiSessionApiKey(), 'sk-or-v1-startup-oauth-key');
       assert.equal(settingsStore.get().aiProvider, 'openrouter');
       assert.equal(settingsStore.get().aiBaseUrl, AI_PROVIDER_DEFAULTS.openrouter.baseUrl);
@@ -218,6 +221,7 @@ describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () 
       });
       assert.equal(idle.status, 'idle');
     } finally {
+      clearAllAiProviderApiKeys();
       clearAiSessionApiKey();
       if (prevSessionStorage === undefined) {
         delete (globalThis as Record<string, unknown>).sessionStorage;
