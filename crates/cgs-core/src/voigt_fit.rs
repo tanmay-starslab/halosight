@@ -1083,10 +1083,15 @@ pub struct TransitionSpectrumInput {
     pub flux_err: Vec<f64>,
     #[serde(default)]
     pub resolving_power: Option<f64>,
-    /// Optional tabulated HST/COS instrument LSF; when set and covering `lambda_rest_a`,
-    /// replaces the Gaussian `resolving_power` kernel.
+    /// Optional tabulated HST/COS instrument LSF; when set and covering the observed-frame
+    /// wavelength `(1 + redshift) * lambda_rest_a` via [`CosLsf::table_covers`], replaces the
+    /// Gaussian `resolving_power` kernel.
     #[serde(default)]
     pub lsf: Option<CosLsf>,
+    /// Optional absorber redshift `z` for observed-frame COS LSF gating (defaults to request
+    /// `redshift` or `0.0`).
+    #[serde(default)]
+    pub redshift: Option<f64>,
 }
 
 /// Resolved atomic & spectral data for one transition inside the LM fitter.
@@ -1101,6 +1106,7 @@ struct ResolvedTransition {
     flux: Vec<f64>,
     flux_err: Vec<f64>,
     lsf_plan: LsfPlan,
+    lsf_warning: Option<String>,
     mask: Vec<bool>,
 }
 
@@ -1130,10 +1136,14 @@ pub struct VoigtLmRequest {
     pub transitions: Vec<TransitionSpectrumInput>,
     #[serde(default)]
     pub resolving_power: Option<f64>,
-    /// Optional global tabulated HST/COS LSF applied to transitions whose rest wavelength
-    /// is covered by [`CosLsf::covers`] (replaces the Gaussian `resolving_power` kernel).
+    /// Optional global tabulated HST/COS LSF applied to transitions whose observed-frame
+    /// wavelength `(1 + redshift) * lambda_rest_a` is covered by [`CosLsf::table_covers`]
+    /// (replaces the Gaussian `resolving_power` kernel).
     #[serde(default)]
     pub lsf: Option<CosLsf>,
+    /// Optional global absorber redshift `z` used for observed-frame COS LSF gating (default `0.0`).
+    #[serde(default)]
+    pub redshift: Option<f64>,
     #[serde(default)]
     pub initial_components: Vec<VoigtComponentGuess>,
     #[serde(default)]
@@ -1201,6 +1211,9 @@ pub struct VoigtLmResult {
     pub covariance: Vec<Vec<f64>>,
     pub apj_latex: String,
     pub csv: String,
+    /// Non-fatal scientific warnings (e.g., requested COS LSF outside grating table coverage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1221,6 +1234,7 @@ fn resolve_transition(
     t: &TransitionSpectrumInput,
     global_r: Option<f64>,
     global_lsf: Option<CosLsf>,
+    global_redshift: Option<f64>,
     v_fit_min: Option<f64>,
     v_fit_max: Option<f64>,
 ) -> Result<ResolvedTransition, String> {
@@ -1295,7 +1309,23 @@ fn resolve_transition(
     let dv_kms = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
     let r = t.resolving_power.or(global_r).filter(|&v| v.is_finite() && v > 10.0);
     let cos_lsf = t.lsf.or(global_lsf);
-    let lsf_plan = LsfPlan::build(n, dv_kms, lambda_rest_a, r, cos_lsf);
+    let z_eff = t
+        .redshift
+        .or(global_redshift)
+        .filter(|&z| z.is_finite() && z >= 0.0)
+        .unwrap_or(0.0);
+    let lambda_obs_a = lambda_rest_a * (1.0 + z_eff);
+    let lsf_warning = cos_lsf.and_then(|lsf| {
+        if lsf.table_covers(lambda_obs_a) {
+            None
+        } else {
+            Some(format!(
+                "{line_id}: requested COS LSF {lsf:?} does not cover observed wavelength \
+                 {lambda_obs_a:.2} A (rest {lambda_rest_a:.2} A at z={z_eff:.4}); fell back to Gaussian LSF."
+            ))
+        }
+    });
+    let lsf_plan = LsfPlan::build(n, dv_kms, lambda_obs_a, r, cos_lsf);
 
     let mask: Vec<bool> = vel_kms
         .iter()
@@ -1319,6 +1349,7 @@ fn resolve_transition(
         flux,
         flux_err,
         lsf_plan,
+        lsf_warning,
         mask,
     })
 }
@@ -1345,7 +1376,8 @@ pub fn evaluate_voigt_transition_flux(
 }
 
 /// Evaluate exact multi-component Voigt model flux with optional tabulated HST/COS LSF or
-/// Gaussian LSF convolution for a given transition atomic spec and velocity grid.
+/// Gaussian LSF convolution at `z = 0`. For non-zero absorber redshift, use
+/// [`evaluate_voigt_transition_flux_with_lsf_at_z`].
 pub fn evaluate_voigt_transition_flux_with_lsf(
     lambda_rest_a: f64,
     f_osc: f64,
@@ -1354,6 +1386,31 @@ pub fn evaluate_voigt_transition_flux_with_lsf(
     components: &[(f64, f64, f64)],
     resolving_power: Option<f64>,
     lsf: Option<CosLsf>,
+) -> Vec<f64> {
+    evaluate_voigt_transition_flux_with_lsf_at_z(
+        lambda_rest_a,
+        f_osc,
+        gamma_s,
+        vel_kms,
+        components,
+        resolving_power,
+        lsf,
+        0.0,
+    )
+}
+
+/// Evaluate exact multi-component Voigt model flux with optional tabulated HST/COS LSF
+/// gated on observed-frame wavelength `(1 + redshift) * lambda_rest_a`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+    vel_kms: &[f64],
+    components: &[(f64, f64, f64)],
+    resolving_power: Option<f64>,
+    lsf: Option<CosLsf>,
+    redshift: f64,
 ) -> Vec<f64> {
     let n = vel_kms.len();
     if n == 0 {
@@ -1384,7 +1441,9 @@ pub fn evaluate_voigt_transition_flux_with_lsf(
     let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
     if n >= 3 {
         let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
-        let plan = LsfPlan::build(n, dv, lambda_rest_a, resolving_power, lsf);
+        let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+        let lambda_obs_a = lambda_rest_a * (1.0 + z_eff);
+        let plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
         let mut out = vec![0.0_f64; n];
         plan.convolve_into(&flux, &mut out);
         return out;
@@ -1724,6 +1783,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
             t,
             req.resolving_power,
             req.lsf,
+            req.redshift,
             req.v_fit_min_kms,
             req.v_fit_max_kms,
         )?);
@@ -2341,6 +2401,11 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Sightline");
 
+    let warnings: Vec<String> = transitions
+        .iter()
+        .filter_map(|t| t.lsf_warning.clone())
+        .collect();
+
     let mut result = VoigtLmResult {
         converged,
         iterations,
@@ -2360,6 +2425,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         covariance,
         apj_latex: String::new(),
         csv: String::new(),
+        warnings,
     };
     result.apj_latex = format_voigt_apj_latex(&result, obj_name);
     result.csv = format_voigt_csv(&result);
@@ -3142,6 +3208,7 @@ fn finalize_parsed_spectrum(
         flux: flux_norm.clone(),
         flux_err: flux_err.clone(),
         lsf_plan: LsfPlan::None,
+        lsf_warning: None,
         mask: vec![true; n],
     };
     let initial_components = auto_seed_components(&dummy_tr, 3);
@@ -4194,8 +4261,9 @@ fn build_demo_cos_ovi() -> ParsedObservedSpectrum {
         &truth,
         Some(r),
     );
-    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr, 401_032);
-    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr, 401_038);
+    let snr_pix = crate::voigt::snr_per_pixel(snr, dv, Some(r));
+    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr_pix, 401_032);
+    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr_pix, 401_038);
 
     let wave_obs_a: Vec<f64> = vel_kms
         .iter()
@@ -4299,8 +4367,9 @@ fn build_demo_hires_mgii() -> ParsedObservedSpectrum {
         &truth,
         Some(r),
     );
-    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr, 402_796);
-    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr, 402_803);
+    let snr_pix = crate::voigt::snr_per_pixel(snr, dv, Some(r));
+    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr_pix, 402_796);
+    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr_pix, 402_803);
 
     let wave_obs_a: Vec<f64> = vel_kms
         .iter()
@@ -4540,9 +4609,11 @@ mod tests {
                 flux_err,
                 resolving_power: Some(r),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -32.0,
@@ -4654,6 +4725,7 @@ mod tests {
                     flux_err: e_s,
                     resolving_power: Some(r),
                     lsf: None,
+                    redshift: None,
                 },
                 TransitionSpectrumInput {
                     line_id: Some("OVI_1038".into()),
@@ -4666,10 +4738,12 @@ mod tests {
                     flux_err: e_w,
                     resolving_power: Some(r),
                     lsf: None,
+                    redshift: None,
                 },
             ],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 4.0,
                 log10_n_cm2: 14.4,
@@ -4881,9 +4955,11 @@ mod tests {
                 flux_err,
                 resolving_power: Some(18_000.0),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(18_000.0),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 0.0,
                 log10_n_cm2: LOG_N_MIN,
@@ -4949,9 +5025,11 @@ mod tests {
                 flux_err,
                 resolving_power: Some(r),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -5.0,
@@ -5048,7 +5126,9 @@ mod tests {
 
         for (line_id, truth, guess, seed) in cases {
             let line = lookup_line(line_id).unwrap();
-            let clean = evaluate_voigt_transition_flux_with_lsf(
+            // O VI 1032 requires z > 0.10 to fall inside COS G130M LP4 (1134 - 1430 A).
+            let z_abs = if line.lambda_rest_a < 1134.0 { 0.2 } else { 0.0 };
+            let clean = evaluate_voigt_transition_flux_with_lsf_at_z(
                 line.lambda_rest_a,
                 line.f_osc,
                 line.gamma_s,
@@ -5056,6 +5136,7 @@ mod tests {
                 &[truth],
                 None,
                 Some(cos),
+                z_abs,
             );
             let (flux_obs, flux_err) = apply_photon_noise(&clean, snr, seed);
 
@@ -5071,9 +5152,11 @@ mod tests {
                     flux_err: flux_err.clone(),
                     resolving_power: None,
                     lsf: None,
+                    redshift: Some(z_abs),
                 }],
                 resolving_power: r,
                 lsf,
+                redshift: Some(z_abs),
                 initial_components: vec![VoigtComponentGuess {
                     v_center_kms: guess.0,
                     log10_n_cm2: guess.1,
@@ -5186,8 +5269,9 @@ mod tests {
                     flux_err: vec![0.02; vel.len()],
                     resolving_power: r_opt,
                     lsf: lsf_opt,
+                    redshift: None,
                 };
-                transitions.push(resolve_transition(&input, r_opt, lsf_opt, None, None).unwrap());
+                transitions.push(resolve_transition(&input, r_opt, lsf_opt, None, None, None).unwrap());
             }
 
             let guesses = vec![
@@ -5448,10 +5532,12 @@ mod tests {
                         flux_err: vec![0.02; vel.len()],
                         resolving_power: r_opt,
                         lsf: lsf_opt,
+                        redshift: None,
                     })
                     .collect(),
                 resolving_power: r_opt,
                 lsf: lsf_opt,
+                redshift: None,
                 initial_components: guesses,
                 max_iterations: Some(80),
                 v_fit_min_kms: None,
@@ -5543,9 +5629,11 @@ mod tests {
                 flux_err: vec![0.02; vel.len()],
                 resolving_power: Some(20_000.0),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             initial_components,
             max_iterations: Some(60),
             v_fit_min_kms: None,
@@ -5777,6 +5865,7 @@ mod tests {
             covariance: vec![],
             apj_latex: String::new(),
             csv: String::new(),
+            warnings: Vec::new(),
         };
         let tex = format_voigt_apj_latex(&res, r"TNG50_Subhalo #488530 ($10^{12}$) \input{x}");
         assert!(tex.contains(r"TNG50\_Subhalo \#488530 (\$10\textasciicircum{}\{12\}\$) \textbackslash{}input\{x\}"));
@@ -5917,9 +6006,11 @@ mod tests {
                 flux_err: vec![0.05; 10],
                 resolving_power: None,
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -5950,9 +6041,11 @@ mod tests {
                 flux_err: vec![0.02; vel.len()],
                 resolving_power: Some(20_000.0),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: f64::NAN,
                 log10_n_cm2: f64::INFINITY,
@@ -5988,9 +6081,11 @@ mod tests {
                 flux_err: vec![0.05; MAX_FIT_PIXELS + 1],
                 resolving_power: None,
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -6010,11 +6105,13 @@ mod tests {
             flux_err: vec![0.02; 41],
             resolving_power: None,
             lsf: None,
+            redshift: None,
         };
         let too_many_tr = VoigtLmRequest {
             transitions: vec![base_tr; MAX_VOIGT_FIT_TRANSITIONS + 1],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -6165,6 +6262,7 @@ mod tests {
             f_osc,
             gamma_s: gamma,
             lsf_plan: LsfPlan::build(n_pix, 2.0, lam, Some(20_000.0), None),
+            lsf_warning: None,
         };
         let comp_states = [
             CompState { v: -18.0, log_n: 14.1, b: 16.0 },
@@ -6246,9 +6344,11 @@ mod tests {
                 gamma_s: Some(gamma),
                 resolving_power: Some(20_000.0),
                 lsf: None,
+                redshift: None,
             }],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             initial_components: perturbed_guesses,
             max_iterations: Some(80),
             v_fit_min_kms: None,
@@ -6282,6 +6382,7 @@ mod tests {
                 flux_err: vec![1.0e-4; n],
                 resolving_power: None,
                 lsf: None,
+                redshift: None,
             }],
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 0.0,
@@ -6296,6 +6397,7 @@ mod tests {
             }],
             resolving_power: Some(18_000.0),
             lsf: None,
+            redshift: None,
             max_iterations: Some(15),
             v_fit_min_kms: None,
             v_fit_max_kms: None,
@@ -6599,6 +6701,7 @@ mod tests {
                     flux_err: err.clone(),
                     resolving_power: None,
                     lsf: None,
+                    redshift: None,
                 },
                 TransitionSpectrumInput {
                     line_id: Some("OVI_1038".into()),
@@ -6611,6 +6714,7 @@ mod tests {
                     flux_err: err.clone(),
                     resolving_power: None,
                     lsf: None,
+                    redshift: None,
                 },
             ],
             initial_components: vec![
@@ -6639,6 +6743,7 @@ mod tests {
             ],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             max_iterations: Some(60),
             v_fit_min_kms: Some(-150.0),
             v_fit_max_kms: Some(150.0),

@@ -57,23 +57,14 @@ SPLAT_PACK_HEADER_SIZE: int = 40
 SPLAT_RECORD_BYTES: int = 64
 DEFAULT_MAX_SPLAT_COUNT: int = 50_000_000
 MIN_SCALE_KPC: float = 1.0e-12
-_F32_MAX: float = float(np.finfo(np.float32).max)
-
-
-def _is_finite_f32(val: float) -> bool:
-    v = float(val)
-    return math.isfinite(v) and abs(v) <= _F32_MAX and math.isfinite(float(np.float32(v)))
-
-
-def _is_positive_f32(val: float) -> bool:
-    v = float(val)
-    return _is_finite_f32(v) and v > 0.0 and float(np.float32(v)) > 0.0
 
 # Header: magic(8s), version(H), flags(H), splat_count(I), record_bytes(I),
 #         payload_crc32(I), total_weight(d), bounding_radius_kpc(f),
 #         header_crc32(I)
 _HEADER_BODY_STRUCT = struct.Struct("<8sHHIIIdf")  # 36 bytes
 _HEADER_FULL_STRUCT = struct.Struct("<8sHHIIIdfI")  # 40 bytes
+_F32_STRUCT = struct.Struct("<f")
+_F64_STRUCT = struct.Struct("<d")
 
 # Record: pos(3f), scale(3f), quat(4f), weight(d), temp(f), metal(f),
 #         opacity(f), phase(B), reserved(3s)
@@ -190,29 +181,44 @@ class AstroGaussianSplat:
         )
 
     def validate(self) -> None:
-        if len(self.position_kpc) != 3 or not all(
-            _is_finite_f32(v) for v in self.position_kpc
-        ):
-            raise SplatFormatError("position_kpc must contain 3 finite float32-representable values")
-        if len(self.scale_kpc) != 3 or not all(
-            _is_positive_f32(v) for v in self.scale_kpc
-        ):
+        if len(self.position_kpc) != 3:
+            raise SplatFormatError("position_kpc must contain 3 finite values")
+        for v in self.position_kpc:
+            _to_f32(v, "position_kpc")
+
+        if len(self.scale_kpc) != 3:
             raise SplatFormatError(
-                "scale_kpc must contain 3 finite strictly positive float32-representable values"
+                "scale_kpc must contain 3 finite strictly positive values"
             )
-        if len(self.quat) != 4 or not all(math.isfinite(v) for v in self.quat):
+        for v in self.scale_kpc:
+            sv = _to_f32(v, "scale_kpc")
+            if sv <= 0.0:
+                raise SplatFormatError(
+                    "scale_kpc must contain 3 finite strictly positive IEEE-754 f32 values"
+                )
+
+        if len(self.quat) != 4:
             raise SplatFormatError("quat must contain 4 finite values")
-        q_norm_sq = sum(float(v) * float(v) for v in self.quat)
-        if q_norm_sq <= 1.0e-20:
+        q_f32 = tuple(_to_f32(v, "quat") for v in self.quat)
+        q_norm_sq = sum(q * q for q in q_f32)
+        if not math.isfinite(q_norm_sq) or q_norm_sq <= 1.0e-20:
             raise SplatFormatError("quat must have non-zero norm")
+
         if not math.isfinite(self.weight):
             raise SplatFormatError("weight must be finite")
-        if not _is_finite_f32(self.temperature_k) or self.temperature_k < 0.0:
-            raise SplatFormatError("temperature_k must be finite float32-representable and non-negative")
-        if not _is_finite_f32(self.metallicity_zsun) or self.metallicity_zsun < 0.0:
-            raise SplatFormatError("metallicity_zsun must be finite float32-representable and non-negative")
-        if not _is_finite_f32(self.opacity_kappa) or self.opacity_kappa < 0.0:
-            raise SplatFormatError("opacity_kappa must be finite float32-representable and non-negative")
+
+        temp_f32 = _to_f32(self.temperature_k, "temperature_k")
+        if temp_f32 < 0.0:
+            raise SplatFormatError("temperature_k must be finite and non-negative")
+
+        metal_f32 = _to_f32(self.metallicity_zsun, "metallicity_zsun")
+        if metal_f32 < 0.0:
+            raise SplatFormatError("metallicity_zsun must be finite and non-negative")
+
+        kappa_f32 = _to_f32(self.opacity_kappa, "opacity_kappa")
+        if kappa_f32 < 0.0:
+            raise SplatFormatError("opacity_kappa must be finite and non-negative")
+
         try:
             SplatPhase(self.phase)
         except ValueError as exc:
@@ -630,45 +636,119 @@ def crc32_ieee(data: bytes | bytearray | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+def _to_f32(value: float, field_name: str) -> float:
+    """Convert ``value`` to a finite IEEE-754 ``f32`` or raise ``SplatFormatError``."""
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise SplatFormatError(f"{field_name} must be finite")
+    try:
+        packed = _F32_STRUCT.pack(fval)
+    except (OverflowError, struct.error) as exc:
+        raise SplatFormatError(
+            f"{field_name} exceeds IEEE-754 f32 range: {fval!r}"
+        ) from exc
+    return _F32_STRUCT.unpack(packed)[0]
+
+
+def _f32_total_key(value: float, field_name: str) -> int:
+    """Order-preserving integer key matching Rust ``f32::total_cmp``."""
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise SplatFormatError(f"{field_name} must be finite")
+    try:
+        packed = _F32_STRUCT.pack(fval)
+    except (OverflowError, struct.error) as exc:
+        raise SplatFormatError(
+            f"{field_name} exceeds IEEE-754 f32 range: {fval!r}"
+        ) from exc
+    bits = struct.unpack("<I", packed)[0]
+    return bits ^ 0xFFFFFFFF if (bits & 0x80000000) else bits ^ 0x80000000
+
+
+def _f64_total_key(value: float, field_name: str) -> int:
+    """Order-preserving integer key matching Rust ``f64::total_cmp``."""
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise SplatFormatError(f"{field_name} must be finite")
+    bits = struct.unpack("<Q", _F64_STRUCT.pack(fval))[0]
+    return (
+        bits ^ 0xFFFFFFFFFFFFFFFF
+        if (bits & 0x8000000000000000)
+        else bits ^ 0x8000000000000000
+    )
+
+
+def _splat_sort_key(splat: AstroGaussianSplat) -> tuple[int, ...]:
+    """Total-order sort key matching Rust ``compare_splat_importance_desc``."""
+    sx = _to_f32(splat.scale_kpc[0], "scale_kpc")
+    sy = _to_f32(splat.scale_kpc[1], "scale_kpc")
+    sz = _to_f32(splat.scale_kpc[2], "scale_kpc")
+    s_clamp_x = max(sx, MIN_SCALE_KPC)
+    s_clamp_y = max(sy, MIN_SCALE_KPC)
+    s_clamp_z = max(sz, MIN_SCALE_KPC)
+    importance = abs(float(splat.weight)) * (
+        (s_clamp_x * s_clamp_y * s_clamp_z) ** (2.0 / 3.0)
+    )
+    q_f32 = tuple(_to_f32(v, "quat") for v in splat.quat)
+    qx, qy, qz, qw = normalize_quat(q_f32)
+    return (
+        -_f64_total_key(importance, "importance_score"),
+        -_f64_total_key(splat.weight, "weight"),
+        _f32_total_key(splat.position_kpc[0], "position_kpc"),
+        _f32_total_key(splat.position_kpc[1], "position_kpc"),
+        _f32_total_key(splat.position_kpc[2], "position_kpc"),
+        int(SplatPhase(splat.phase)),
+        _f32_total_key(sx, "scale_kpc"),
+        _f32_total_key(sy, "scale_kpc"),
+        _f32_total_key(sz, "scale_kpc"),
+        _f32_total_key(qx, "quat"),
+        _f32_total_key(qy, "quat"),
+        _f32_total_key(qz, "quat"),
+        _f32_total_key(qw, "quat"),
+        _f32_total_key(splat.temperature_k, "temperature_k"),
+        _f32_total_key(splat.metallicity_zsun, "metallicity_zsun"),
+        _f32_total_key(splat.opacity_kappa, "opacity_kappa"),
+    )
+
+
 def sort_splats_by_importance(
     splats: Sequence[AstroGaussianSplat],
 ) -> list[AstroGaussianSplat]:
-    """Deterministically sort splats in descending order of physical importance."""
-    # Python's Timsort is stable; tie-break deterministically on weight & position
-    return sorted(
-        splats,
-        key=lambda s: (
-            -s.importance_score(),
-            -abs(float(s.weight)),
-            float(s.position_kpc[0]),
-            float(s.position_kpc[1]),
-            float(s.position_kpc[2]),
-        ),
-    )
+    """Deterministically sort splats in descending order of physical importance.
+
+    Matches Rust ``cgs_core::gaussian_splat::compare_splat_importance_desc``
+    across all serialized ``f32``/``f64``/``u8`` fields so any permutation of
+    the input produces byte-for-byte identical ``CGSSPLT1`` payloads.
+    """
+    return sorted(splats, key=_splat_sort_key)
 
 
 def encode_splat_record(splat: AstroGaussianSplat) -> bytes:
     """Encode one validated ``AstroGaussianSplat`` into its 64-byte LE record."""
     splat.validate()
-    qx, qy, qz, qw = normalize_quat(splat.quat)
-    return _RECORD_STRUCT.pack(
-        float(splat.position_kpc[0]),
-        float(splat.position_kpc[1]),
-        float(splat.position_kpc[2]),
-        float(splat.scale_kpc[0]),
-        float(splat.scale_kpc[1]),
-        float(splat.scale_kpc[2]),
-        float(qx),
-        float(qy),
-        float(qz),
-        float(qw),
-        float(splat.weight),
-        float(splat.temperature_k),
-        float(splat.metallicity_zsun),
-        float(splat.opacity_kappa),
-        int(SplatPhase(splat.phase)),
-        b"\x00\x00\x00",
-    )
+    q_f32 = tuple(_to_f32(v, "quat") for v in splat.quat)
+    qx, qy, qz, qw = normalize_quat(q_f32)
+    try:
+        return _RECORD_STRUCT.pack(
+            _to_f32(splat.position_kpc[0], "position_kpc"),
+            _to_f32(splat.position_kpc[1], "position_kpc"),
+            _to_f32(splat.position_kpc[2], "position_kpc"),
+            _to_f32(splat.scale_kpc[0], "scale_kpc"),
+            _to_f32(splat.scale_kpc[1], "scale_kpc"),
+            _to_f32(splat.scale_kpc[2], "scale_kpc"),
+            _to_f32(qx, "quat"),
+            _to_f32(qy, "quat"),
+            _to_f32(qz, "quat"),
+            _to_f32(qw, "quat"),
+            float(splat.weight),
+            _to_f32(splat.temperature_k, "temperature_k"),
+            _to_f32(splat.metallicity_zsun, "metallicity_zsun"),
+            _to_f32(splat.opacity_kappa, "opacity_kappa"),
+            int(SplatPhase(splat.phase)),
+            b"\x00\x00\x00",
+        )
+    except (OverflowError, struct.error) as exc:
+        raise SplatFormatError(f"failed to encode CGSSPLT1 record: {exc}") from exc
 
 
 def decode_splat_record(buf: bytes | memoryview) -> AstroGaussianSplat:
@@ -731,9 +811,15 @@ def write_splat_pack_bytes(
     for s in splats:
         s.validate()
         total_weight += float(s.weight)
-        px, py, pz = s.position_kpc
+        px = _to_f32(s.position_kpc[0], "position_kpc")
+        py = _to_f32(s.position_kpc[1], "position_kpc")
+        pz = _to_f32(s.position_kpc[2], "position_kpc")
         r = math.sqrt(px * px + py * py + pz * pz)
-        max_s = max(float(s.scale_kpc[0]), float(s.scale_kpc[1]), float(s.scale_kpc[2]))
+        max_s = max(
+            _to_f32(s.scale_kpc[0], "scale_kpc"),
+            _to_f32(s.scale_kpc[1], "scale_kpc"),
+            _to_f32(s.scale_kpc[2], "scale_kpc"),
+        )
         bounding_radius_kpc = max(bounding_radius_kpc, r + 3.0 * max_s)
 
     sorted_splats = sort_splats_by_importance(splats)

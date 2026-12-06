@@ -410,21 +410,40 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
   let endFound = false;
   const headers = new Map<string, string>();
 
+  const parseQuotedCardValue = (afterEq: string): string => {
+    // FITS single-quoted string with '' escape decoding
+    let out = '';
+    let idx = 1;
+    while (idx < afterEq.length) {
+      const ch = afterEq[idx];
+      if (ch === "'") {
+        if (afterEq[idx + 1] === "'") {
+          out += "'";
+          idx += 2;
+        } else {
+          break;
+        }
+      } else {
+        out += ch;
+        idx += 1;
+      }
+    }
+    return `'${out}'`;
+  };
+
   while (offset + 2880 <= bytes.byteLength && !endFound) {
     const block = decoder.decode(bytes.subarray(offset, offset + 2880));
     for (let i = 0; i < 2880; i += 80) {
       const card = block.slice(i, i + 80);
       const key = card.slice(0, 8).trim();
-      if (key === 'END') {
+      if (key === 'END' && !(card[8] === '=' && card[9] === ' ')) {
         endFound = true;
         break;
       }
       if (card[8] === '=' && card[9] === ' ') {
         const afterEq = card.slice(10).trimStart();
         if (afterEq.startsWith("'")) {
-          const endQuote = afterEq.indexOf("'", 1);
-          const rawVal = endQuote > 0 ? afterEq.slice(0, endQuote + 1) : afterEq.split('/')[0].trim();
-          headers.set(key, rawVal);
+          headers.set(key, parseQuotedCardValue(afterEq));
         } else {
           const rawVal = afterEq.split('/')[0].trim();
           headers.set(key, rawVal);
@@ -460,8 +479,19 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
   const dataBytes = count * bytesPerPix;
   if (!Number.isSafeInteger(dataBytes) || offset + dataBytes > buffer.byteLength) return null;
 
-  const bscale = Number.isFinite(Number(headers.get('BSCALE'))) ? Number(headers.get('BSCALE')) : 1;
-  const bzero = Number.isFinite(Number(headers.get('BZERO'))) ? Number(headers.get('BZERO')) : 0;
+  const parseFinite = (key: string): number | undefined => {
+    const raw = headers.get(key)?.trim();
+    if (!raw) return undefined;
+    // Normalize legacy Fortran 'D'/'d' exponents (e.g. 1.0D+03 -> 1.0E+03)
+    const normalized = raw.replace(/[Dd](?=[+-]?\d)/g, 'E');
+    const n = Number(normalized);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const bscale = parseFinite('BSCALE') ?? 1;
+  const bzero = parseFinite('BZERO') ?? 0;
+  const blankRaw = bitpix > 0 ? parseFinite('BLANK') : undefined;
+  const blankInt = blankRaw !== undefined && Number.isInteger(blankRaw) ? blankRaw : undefined;
 
   const view = new DataView(buffer, offset, count * bytesPerPix);
   const values = new Float32Array(count);
@@ -482,7 +512,11 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     } else {
       return null;
     }
-    values[i] = Number.isFinite(raw) ? raw * bscale + bzero : Number.NaN;
+    if (blankInt !== undefined && raw === blankInt) {
+      values[i] = Number.NaN;
+    } else {
+      values[i] = Number.isFinite(raw) ? raw * bscale + bzero : Number.NaN;
+    }
   }
 
   const stripQuotes = (s: string | undefined, fallback: string) => {
@@ -492,13 +526,6 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
       return trimmed.slice(1, -1).trim() || fallback;
     }
     return trimmed || fallback;
-  };
-
-  const parseFinite = (key: string): number | undefined => {
-    const raw = headers.get(key);
-    if (raw === undefined) return undefined;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : undefined;
   };
 
   const ctype1 = stripQuotes(headers.get('CTYPE1'), '');
@@ -531,11 +558,21 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     return undefined;
   };
 
-  const inferProjection = (ct1: string, ct2: string): WcsProjection => {
-    const combined = `${ct1.toUpperCase()} ${ct2.toUpperCase()}`;
-    if (combined.includes('-SIN')) return 'SIN';
-    if (combined.includes('-CAR')) return 'CAR';
-    return 'TAN';
+  const inferProjection = (ct1: string, ct2: string): WcsProjection | undefined => {
+    const norm = (ct: string) => ct.trim().toUpperCase().replace(/-SIP$/, '');
+    const u1 = norm(ct1);
+    const u2 = norm(ct2);
+    const check = (u: string): WcsProjection | null => {
+      if (u.endsWith('-TAN')) return 'TAN';
+      if (u.endsWith('-SIN')) return 'SIN';
+      if (u.endsWith('-CAR')) return 'CAR';
+      return null;
+    };
+    const found = check(u1) ?? check(u2);
+    if (found) return found;
+    // Reject unknown explicit projection codes (e.g. -AIT, -ZEA, -ARC, -MOL) rather than misrouting to TAN
+    const hasExplicitProj = /-[A-Z]{3}$/.test(u1) || /-[A-Z]{3}$/.test(u2);
+    return hasExplicitProj ? undefined : 'TAN';
   };
 
   const kpcFactor1 = physicalUnitToKpc(cunit1);
@@ -606,23 +643,44 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
   } else if (allowCelestial) {
     const deg1 = angularUnitToDeg(cunit1) ?? 1;
     const deg2 = angularUnitToDeg(cunit2) ?? 1;
-    raDeg = crval1Raw !== undefined ? crval1Raw * deg1 : undefined;
-    decDeg = crval2Raw !== undefined ? crval2Raw * deg2 : undefined;
+    const isLatAxis = (ct: string) => /^(DEC|GLAT|ELAT|HLAT|SLAT|LAT)(?:-|$)/.test(ct);
+    const isLonAxis = (ct: string) => /^(RA|GLON|ELON|HLON|SLON|LON)(?:-|$)/.test(ct);
+    const swappedAxes = isLatAxis(ctype1Up) && isLonAxis(ctype2Up);
+    const proj = inferProjection(ctype1, ctype2);
+
+    raDeg = swappedAxes
+      ? crval2Raw !== undefined
+        ? crval2Raw * deg2
+        : undefined
+      : crval1Raw !== undefined
+        ? crval1Raw * deg1
+        : undefined;
+    decDeg = swappedAxes
+      ? crval1Raw !== undefined
+        ? crval1Raw * deg1
+        : undefined
+      : crval2Raw !== undefined
+        ? crval2Raw * deg2
+        : undefined;
 
     let degPerPix: number | undefined;
     if (hasCdMatrix) {
-      const cd1_1 = (cd11Raw ?? 0) * deg1;
-      const cd1_2 = (cd12Raw ?? 0) * deg1;
-      const cd2_1 = (cd21Raw ?? 0) * deg2;
-      const cd2_2 = (cd22Raw ?? 0) * deg2;
+      const rawCd11 = (cd11Raw ?? 0) * deg1;
+      const rawCd12 = (cd12Raw ?? 0) * deg1;
+      const rawCd21 = (cd21Raw ?? 0) * deg2;
+      const rawCd22 = (cd22Raw ?? 0) * deg2;
+      // WcsParams always treats row 1 as longitude (RA) and row 2 as latitude (Dec)
+      const [cd1_1, cd1_2, cd2_1, cd2_2] = swappedAxes
+        ? [rawCd21, rawCd22, rawCd11, rawCd12]
+        : [rawCd11, rawCd12, rawCd21, rawCd22];
       const sx = Math.hypot(cd1_1, cd2_1);
       const sy = Math.hypot(cd1_2, cd2_2);
       const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
       if (scale > 0) {
         degPerPix = scale;
-        if (raDeg !== undefined && decDeg !== undefined) {
+        if (raDeg !== undefined && decDeg !== undefined && proj !== undefined) {
           wcs = {
-            projection: inferProjection(ctype1, ctype2),
+            projection: proj,
             crpix1,
             crpix2,
             crval1: raDeg,
@@ -652,21 +710,63 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
       const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
       if (scale > 0) {
         degPerPix = scale;
-        if (raDeg !== undefined && decDeg !== undefined) {
-          wcs = {
-            projection: inferProjection(ctype1, ctype2),
-            crpix1,
-            crpix2,
-            crval1: raDeg,
-            crval2: decDeg,
-            cdelt1,
-            cdelt2,
-            pc1_1: parseFinite('PC1_1'),
-            pc1_2: parseFinite('PC1_2'),
-            pc2_1: parseFinite('PC2_1'),
-            pc2_2: parseFinite('PC2_2'),
-            crota2: parseFinite('CROTA2'),
-          };
+        if (raDeg !== undefined && decDeg !== undefined && proj !== undefined) {
+          const pc1_1 = parseFinite('PC1_1');
+          const pc1_2 = parseFinite('PC1_2');
+          const pc2_1 = parseFinite('PC2_1');
+          const pc2_2 = parseFinite('PC2_2');
+          const crota2 = parseFinite('CROTA2');
+          if (swappedAxes) {
+            const hasPc =
+              pc1_1 !== undefined ||
+              pc1_2 !== undefined ||
+              pc2_1 !== undefined ||
+              pc2_2 !== undefined;
+            let orig11 = cdelt1;
+            let orig12 = 0;
+            let orig21 = 0;
+            let orig22 = cdelt2;
+            if (hasPc) {
+              orig11 = cdelt1 * (pc1_1 ?? 1);
+              orig12 = cdelt1 * (pc1_2 ?? 0);
+              orig21 = cdelt2 * (pc2_1 ?? 0);
+              orig22 = cdelt2 * (pc2_2 ?? 1);
+            } else if (crota2 !== undefined && crota2 !== 0) {
+              const rho = (crota2 * Math.PI) / 180;
+              const c = Math.cos(rho);
+              const s = Math.sin(rho);
+              orig11 = cdelt1 * c;
+              orig12 = -cdelt2 * s;
+              orig21 = cdelt1 * s;
+              orig22 = cdelt2 * c;
+            }
+            wcs = {
+              projection: proj,
+              crpix1,
+              crpix2,
+              crval1: raDeg,
+              crval2: decDeg,
+              cd1_1: orig21,
+              cd1_2: orig22,
+              cd2_1: orig11,
+              cd2_2: orig12,
+            };
+          } else {
+            wcs = {
+              projection: proj,
+              crpix1,
+              crpix2,
+              crval1: raDeg,
+              crval2: decDeg,
+              cdelt1,
+              cdelt2,
+              pc1_1,
+              pc1_2,
+              pc2_1,
+              pc2_2,
+              crota2,
+            };
+          }
         }
       }
     }
