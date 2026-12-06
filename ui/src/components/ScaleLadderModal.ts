@@ -1324,7 +1324,7 @@ export class ScaleLadderModal {
           <div class="sl-ruler-header">
             <div class="sl-ruler-readout">
               <span>Current Scale:</span>
-              <span class="sl-ruler-primary mono" data-slot="readout-primary">158 kpc</span>
+              <span class="sl-ruler-primary mono" data-slot="readout-primary" role="status" aria-live="polite">158 kpc</span>
               <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
@@ -1363,7 +1363,7 @@ export class ScaleLadderModal {
         <div class="sl-body">
           <div class="sl-visual-col">
             <div class="sl-canvas-frame">
-              <canvas class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
+              <canvas role="img" class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
             </div>
 
             <div class="sl-converter-card" aria-label="Live astronomical unit converter">
@@ -1372,7 +1372,7 @@ export class ScaleLadderModal {
             </div>
           </div>
 
-          <section class="sl-detail-col" data-slot="detail-col" aria-live="polite"></section>
+          <section class="sl-detail-col" data-slot="detail-col"></section>
         </div>
       </div>
     `;

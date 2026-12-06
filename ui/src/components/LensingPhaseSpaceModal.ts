@@ -10,7 +10,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -893,8 +893,8 @@ export class LensingPhaseSpaceModal {
           </div>
           <div class="lp-header-right">
             <div class="lp-seg" role="tablist" aria-label="Lab Tabs">
-              <button class="lp-seg-btn active" role="tab" data-tab="lensing">Gravitational Lensing</button>
-              <button class="lp-seg-btn" role="tab" data-tab="phase-space">Cluster Phase-Space (Rhee+17)</button>
+              <button class="lp-seg-btn active" role="tab" tabindex="0" data-tab="lensing">Gravitational Lensing</button>
+              <button class="lp-seg-btn" role="tab" tabindex="-1" data-tab="phase-space">Cluster Phase-Space (Rhee+17)</button>
             </div>
             <button class="lp-btn" data-action="close" data-tooltip="Close (Esc)" aria-label="Close modal">
               ${iconSvg('close', 13)}
@@ -936,11 +936,7 @@ export class LensingPhaseSpaceModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isAct = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private renderSubbar(): void {
@@ -1321,7 +1317,7 @@ export class LensingPhaseSpaceModal {
             </div>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas class="lp-canvas is-draggable" data-canvas="lensing-map"></canvas>
+            <canvas role="img" class="lp-canvas is-draggable" data-canvas="lensing-map" aria-label="Lensing Phase Space lensing 2D spatial map plot"></canvas>
             <div class="lp-drag-hint">Click &amp; drag gold crosshair to move background source across caustic</div>
           </div>
         </div>
@@ -1331,7 +1327,7 @@ export class LensingPhaseSpaceModal {
             <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${safeLog10Fixed(d.m200c_msun, 2)}$ | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</span>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas class="lp-canvas" data-canvas="delta-sigma"></canvas>
+            <canvas role="img" class="lp-canvas" data-canvas="delta-sigma" aria-label="Lensing Phase Space delta sigma plot"></canvas>
           </div>
         </div>
       </div>
@@ -1541,7 +1537,7 @@ export class LensingPhaseSpaceModal {
             <span class="lp-panel-meta">Rhee+17 Zones A-E | Oman+13 Caustic</span>
           </div>
           <div class="lp-canvas-wrap">
-            <canvas class="lp-canvas" data-canvas="phase-space"></canvas>
+            <canvas role="img" class="lp-canvas" data-canvas="phase-space" aria-label="Lensing Phase Space phase diagram space plot"></canvas>
             <div class="lp-hover-badge" data-slot="ps-hover"></div>
           </div>
         </div>
@@ -1552,7 +1548,7 @@ export class LensingPhaseSpaceModal {
               <span class="lp-panel-meta">68% Wilson CI</span>
             </div>
             <div class="lp-canvas-wrap">
-              <canvas class="lp-canvas" data-canvas="zone-bars"></canvas>
+              <canvas role="img" class="lp-canvas" data-canvas="zone-bars" aria-label="Lensing Phase Space zone bars plot"></canvas>
             </div>
           </div>
           <div class="lp-table-wrap">

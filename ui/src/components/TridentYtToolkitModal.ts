@@ -739,7 +739,7 @@ export class TridentYtToolkitModal {
     this.focusTrap?.deactivate({ restoreFocus: false });
     const opener = this.previouslyFocused;
     this.previouslyFocused = null;
-    if (wasOpen && opener && opener.isConnected && opener !== document.body && !opener.hidden) {
+    if (!opts?.silent && wasOpen && opener && opener.isConnected && opener !== document.body && !opener.hidden) {
       opener.focus();
     }
     if (!wasOpen) return;
@@ -1422,7 +1422,7 @@ export class TridentYtToolkitModal {
           <span>${specSourceTag}: ${escapeHtml(specLineLabel)} (&#955;<sub>obs</sub> = ${specObsWave.toFixed(2)} &#8491;)</span>
           <span>S/N = ${specSnr.toFixed(0)} | FWHM = ${specFwhm.toFixed(1)} km s<sup>&#8722;1</sup></span>
         </div>
-        <canvas class="tyt-canvas" data-canvas="spectrum" width="880" height="195"></canvas>
+        <canvas role="img" class="tyt-canvas" data-canvas="spectrum" width="880" height="195" aria-label="Trident Yt spectrum plot"></canvas>
       </div>
 
       <div class="tyt-split-row">
@@ -1431,14 +1431,14 @@ export class TridentYtToolkitModal {
             <span>Light-Ray Thermodynamic Profile</span>
             <span>log<sub>10</sub>(n<sub>H</sub> / cm<sup>&#8722;3</sup>) &amp; log<sub>10</sub>(T / K)</span>
           </div>
-          <canvas class="tyt-canvas" data-canvas="ray" width="480" height="190"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="ray" width="480" height="190" aria-label="Trident Yt ray plot"></canvas>
         </div>
         <div class="tyt-canvas-card">
           <div class="tyt-canvas-head">
             <span>yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
             <span>${escapeHtml(r.preview_map.colorbar_label)}</span>
           </div>
-          <canvas class="tyt-canvas" data-canvas="map" width="320" height="190"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="map" width="320" height="190" aria-label="Trident Yt 2D spatial map plot"></canvas>
         </div>
       </div>
 
