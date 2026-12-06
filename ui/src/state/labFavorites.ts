@@ -13,44 +13,29 @@ export const LAB_FAVORITES_STORAGE_KEY = 'halosight.starredLabs.v1';
 type FavoritesListener = (ids: ReadonlySet<string>) => void;
 
 const listeners = new Set<FavoritesListener>();
+const boundWindows = new WeakSet<object>();
 let memoryFavorites: Set<string> | null = null;
 
-function readStorage(): Set<string> {
-  if (memoryFavorites !== null) {
-    return new Set(memoryFavorites);
-  }
+function parseFavoritesPayload(raw: string | null): Set<string> {
   const next = new Set<string>();
+  if (!raw) return next;
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(LAB_FAVORITES_STORAGE_KEY);
-      if (raw) {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (typeof item === 'string' && item.trim().length > 0) {
-              const norm = normalizeFavoriteKey(item);
-              if (norm) next.add(norm);
-            }
-          }
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          const norm = normalizeFavoriteKey(item);
+          if (norm) next.add(norm);
         }
       }
     }
   } catch {
-    // Storage disabled or corrupted JSON: fall back cleanly to empty set.
+    // Corrupted JSON: fall back cleanly to empty set.
   }
-  memoryFavorites = next;
-  return new Set(next);
+  return next;
 }
 
-function writeStorage(next: Set<string>): void {
-  memoryFavorites = new Set(next);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LAB_FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(next)));
-    }
-  } catch {
-    // Quota exceeded or private mode: keep in-memory state working smoothly.
-  }
+function notifyListeners(next: ReadonlySet<string>): void {
   const snapshot: ReadonlySet<string> = new Set(next);
   for (const fn of listeners) {
     try {
@@ -76,6 +61,55 @@ export function normalizeFavoriteKey(id: string): string {
   }
   const canonical = normalizeToolkitId(clean);
   return canonical ? `toolkit:${canonical}` : clean;
+}
+
+function handleStorageEvent(ev: StorageEvent): void {
+  if (ev.key !== null && ev.key !== LAB_FAVORITES_STORAGE_KEY) return;
+  if (typeof ev.newValue === 'string') {
+    memoryFavorites = parseFavoritesPayload(ev.newValue);
+    notifyListeners(memoryFavorites);
+    return;
+  }
+  memoryFavorites = null;
+  notifyListeners(readStorage());
+}
+
+function ensureStorageSyncBound(): void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  if (boundWindows.has(window)) return;
+  boundWindows.add(window);
+  window.addEventListener('storage', handleStorageEvent);
+}
+
+function readStorage(): Set<string> {
+  ensureStorageSyncBound();
+  if (memoryFavorites !== null) {
+    return new Set(memoryFavorites);
+  }
+  let next = new Set<string>();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LAB_FAVORITES_STORAGE_KEY);
+      next = parseFavoritesPayload(raw);
+    }
+  } catch {
+    // Storage disabled: fall back cleanly to empty set.
+  }
+  memoryFavorites = next;
+  return new Set(next);
+}
+
+function writeStorage(next: Set<string>): void {
+  ensureStorageSyncBound();
+  memoryFavorites = new Set(next);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAB_FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(next)));
+    }
+  } catch {
+    // Quota exceeded or private mode: keep in-memory state working smoothly.
+  }
+  notifyListeners(next);
 }
 
 export function favoriteKeyForLab(labId: string): string {
@@ -132,6 +166,7 @@ export function resetLabFavoritesCacheForTests(): void {
 }
 
 export function subscribeLabFavorites(listener: FavoritesListener): () => void {
+  ensureStorageSyncBound();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

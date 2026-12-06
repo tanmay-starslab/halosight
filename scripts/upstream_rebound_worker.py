@@ -288,7 +288,21 @@ def run_upstream_rebound(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main() -> int:
+    real_stdout = sys.stdout
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw)
@@ -296,8 +310,9 @@ def main() -> int:
             raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
             result = run_upstream_rebound(payload)
-        sys.stdout.write(json.dumps(result))
-        sys.stdout.write("\n")
+        real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
+        real_stdout.write("\n")
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"upstream_rebound_worker error: {exc}\n")
