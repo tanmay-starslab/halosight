@@ -4306,11 +4306,14 @@ async fn auth_embed_redeem_handler(
 const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TOOLKIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-static GALFIT_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<
-        Option<(Option<String>, Instant, cgs_core::ExternalMorphologyBridgeStatus)>,
-    >,
-> = OnceLock::new();
+type GalfitStatusCacheEntry = (
+    Option<String>,
+    Instant,
+    cgs_core::ExternalMorphologyBridgeStatus,
+);
+
+static GALFIT_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<GalfitStatusCacheEntry>>> =
+    OnceLock::new();
 static CLOUDY_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
 > = OnceLock::new();

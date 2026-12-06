@@ -898,7 +898,7 @@ mod tests {
         fits_bytes.resize(5760, 0);
         const B64_TBL: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut fits_b64 = String::with_capacity((fits_bytes.len() + 2) / 3 * 4);
+        let mut fits_b64 = String::with_capacity(fits_bytes.len().div_ceil(3) * 4);
         for chunk in fits_bytes.chunks(3) {
             let b0 = chunk[0] as u32;
             let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
