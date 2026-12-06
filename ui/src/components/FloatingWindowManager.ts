@@ -239,10 +239,20 @@ function getDefaultViewport(): ViewportBounds {
       sideInset: VIEWPORT_SAFE_INSET,
     };
   }
+  let topInset = 48;
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const header = document.querySelector('.top-header') as HTMLElement | null;
+    if (header && typeof header.getBoundingClientRect === 'function') {
+      const rect = header.getBoundingClientRect();
+      if (Number.isFinite(rect.bottom) && rect.bottom > 0) {
+        topInset = Math.max(48, Math.ceil(rect.bottom));
+      }
+    }
+  }
   return {
-    width: Math.max(360, window.innerWidth || 1440),
-    height: Math.max(280, window.innerHeight || 900),
-    topInset: 48,
+    width: Math.max(320, window.innerWidth || 1440),
+    height: Math.max(240, window.innerHeight || 900),
+    topInset,
     bottomInset: DOCK_CLEARANCE_BOTTOM,
     sideInset: VIEWPORT_SAFE_INSET,
   };
@@ -376,17 +386,21 @@ export function computeSnapRect(
   const gap = 10;
   const x0 = vp.sideInset;
   const y0 = vp.topInset;
-  const totalW = Math.max(minWidth, vp.width - vp.sideInset * 2);
-  const totalH = Math.max(minHeight, vp.height - vp.topInset - vp.bottomInset);
+  const availableW = Math.max(160, vp.width - vp.sideInset * 2);
+  const availableH = Math.max(140, vp.height - vp.topInset - vp.bottomInset);
+  const effMinW = Math.min(minWidth, availableW);
+  const effMinH = Math.min(minHeight, availableH);
+  const totalW = Math.max(effMinW, availableW);
+  const totalH = Math.max(effMinH, availableH);
 
-  const canSplitH = totalW >= minWidth * 2 + gap;
-  const leftW = canSplitH ? Math.floor((totalW - gap) / 2) : Math.min(totalW, minWidth);
-  const rightW = canSplitH ? totalW - gap - leftW : Math.min(totalW, minWidth);
+  const canSplitH = totalW >= effMinW * 2 + gap;
+  const leftW = canSplitH ? Math.floor((totalW - gap) / 2) : Math.min(totalW, effMinW);
+  const rightW = canSplitH ? totalW - gap - leftW : Math.min(totalW, effMinW);
   const rightX = canSplitH ? x0 + leftW + gap : Math.max(x0, x0 + totalW - rightW);
 
-  const canSplitV = totalH >= minHeight * 2 + gap;
-  const topH = canSplitV ? Math.floor((totalH - gap) / 2) : Math.min(totalH, minHeight);
-  const bottomH = canSplitV ? totalH - gap - topH : Math.min(totalH, minHeight);
+  const canSplitV = totalH >= effMinH * 2 + gap;
+  const topH = canSplitV ? Math.floor((totalH - gap) / 2) : Math.min(totalH, effMinH);
+  const bottomH = canSplitV ? totalH - gap - topH : Math.min(totalH, effMinH);
   const bottomY = canSplitV ? y0 + topH + gap : Math.max(y0, y0 + totalH - bottomH);
 
   switch (zone) {
