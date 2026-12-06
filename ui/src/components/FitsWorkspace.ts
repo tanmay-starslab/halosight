@@ -1871,7 +1871,7 @@ export class FitsWorkspace {
   ): Promise<void> {
     const gen = ++this.projGen;
     const [nx, ny, nz] = cube.dims ?? [cube.dim, cube.dim, cube.dim];
-    const dim = cube.dim;
+    const dim = Math.max(nx, ny, nz);
     const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
     // Geometry of the cube itself: a hosted cube spans its level's half_kpc, not the object's boxSize.
     const boxKpc = Math.max(1e-9, 2 * cube.halfExtent * kpcScale);

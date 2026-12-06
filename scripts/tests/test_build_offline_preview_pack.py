@@ -421,3 +421,118 @@ def test_cli_verify_returns_nonzero_on_corrupt_pack(
     assert rc == 2
     err = capsys.readouterr().err
     assert "CGSPACK1 verify FAILED" in err
+
+
+def test_parse_canonical_key_supports_sim_snap_and_rejects_malformed(tmp_path: Path) -> None:
+    assert pack.parse_canonical_key("TNG50-1/099/L0/density") == ("TNG50-1/099", 0, "density")
+    assert pack.parse_canonical_key("suite/sub/halo/L12/SB_OVI") == ("suite/sub/halo", 12, "SB_OVI")
+
+    for bad_key in ("no-level", "obj/Lx/density", "obj/L-1/density", "obj/L+0/density", "obj/L0/a/b"):
+        with pytest.raises(ValueError):
+            pack.parse_canonical_key(bad_key)
+
+    cube = pack.generate_synthetic_halo_cube(dim=16, channels=1, seed=5)
+    out = tmp_path / "sim_snap.cgspack"
+    pack.build_pack(
+        [pack.VolumeItem(object_id="TNG50-1/099", cube=cube, level=0, field="density")],
+        out,
+        target_dim=16,
+        codec="zlib",
+    )
+    with pack.PackReader(out) as reader:
+        entry = reader.lookup("TNG50-1/099/L0/density")
+        assert entry is not None
+        assert entry.object_id == "TNG50-1/099"
+        assert len(reader.read_bytes("TNG50-1/099/L0/density")) == 16**3
+        np.testing.assert_array_equal(reader.read_cube("TNG50-1/099/L0/density"), cube)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pack.DTYPE_U8, pack.DTYPE_U16_LE, pack.DTYPE_F32_LE, pack.DTYPE_F64_LE],
+)
+def test_reader_rejects_zero_dim_typed_volumes_on_open(tmp_path: Path, dtype: int) -> None:
+    entry = pack.TocEntry(
+        object_id="zero-dim",
+        level=0,
+        field="density",
+        codec=pack.CODEC_NONE,
+        dtype=dtype,
+        dims=(0, 4, 4),
+        payload_offset=pack.HEADER_SIZE,
+        compressed_len=0,
+        raw_len=0,
+        raw_crc32=0,
+    )
+    toc_bytes = pack.serialize_toc([entry])
+    header = pack.HEADER_STRUCT.pack(
+        pack.MAGIC,
+        pack.FORMAT_VERSION,
+        0,
+        1,
+        pack.HEADER_SIZE,
+        len(toc_bytes),
+        zlib.crc32(toc_bytes) & 0xFFFFFFFF,
+        0,
+    )
+    out = tmp_path / f"zero_dim_{dtype}.cgspack"
+    out.write_bytes(header + toc_bytes)
+    with pytest.raises(pack.PackFormatError, match="non-zero dims"):
+        pack.PackReader(out)
+
+
+def test_reader_roundtrips_u16_and_f64_payloads(tmp_path: Path) -> None:
+    u16_arr = np.arange(12, dtype="<u2").reshape((3, 2, 2)) * 1000
+    f64_arr = (np.arange(12, dtype="<f8").reshape((2, 3, 2)) * 0.25) - 1.25
+    u16_raw = u16_arr.tobytes(order="C")
+    f64_raw = f64_arr.tobytes(order="C")
+    u16_comp = zlib.compress(u16_raw, level=6)
+
+    off0 = pack.HEADER_SIZE
+    off1 = off0 + len(u16_comp)
+    entries = [
+        pack.TocEntry(
+            object_id="TNG50-1/099",
+            level=0,
+            field="f64_val",
+            codec=pack.CODEC_NONE,
+            dtype=pack.DTYPE_F64_LE,
+            dims=(2, 3, 2),
+            payload_offset=off1,
+            compressed_len=len(f64_raw),
+            raw_len=len(f64_raw),
+            raw_crc32=zlib.crc32(f64_raw) & 0xFFFFFFFF,
+        ),
+        pack.TocEntry(
+            object_id="TNG50-1/099",
+            level=0,
+            field="u16_val",
+            codec=pack.CODEC_ZLIB,
+            dtype=pack.DTYPE_U16_LE,
+            dims=(3, 2, 2),
+            payload_offset=off0,
+            compressed_len=len(u16_comp),
+            raw_len=len(u16_raw),
+            raw_crc32=zlib.crc32(u16_raw) & 0xFFFFFFFF,
+        ),
+    ]
+    toc_bytes = pack.serialize_toc(entries)
+    toc_offset = off1 + len(f64_raw)
+    header = pack.HEADER_STRUCT.pack(
+        pack.MAGIC,
+        pack.FORMAT_VERSION,
+        0,
+        2,
+        toc_offset,
+        len(toc_bytes),
+        zlib.crc32(toc_bytes) & 0xFFFFFFFF,
+        0,
+    )
+    out = tmp_path / "u16_f64.cgspack"
+    out.write_bytes(header + u16_comp + f64_raw + toc_bytes)
+    assert pack.verify_pack(out).valid is True
+    with pack.PackReader(out) as reader:
+        got_u16 = np.frombuffer(reader.read_bytes("TNG50-1/099/L0/u16_val"), dtype="<u2").reshape((3, 2, 2))
+        got_f64 = np.frombuffer(reader.read_bytes("TNG50-1/099/L0/f64_val"), dtype="<f8").reshape((2, 3, 2))
+        np.testing.assert_array_equal(got_u16, u16_arr)
+        np.testing.assert_array_equal(got_f64, f64_arr)
