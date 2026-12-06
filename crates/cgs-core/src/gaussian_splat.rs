@@ -3738,7 +3738,7 @@ mod tests {
         truncated_snap.z_kpc.truncate(2);
         if let Some(ref mut stars) = truncated_snap.stars {
             stars.y_kpc.truncate(1);
-            stars.z_kpc.truncate(0);
+            stars.z_kpc.clear();
         }
         let safe_splats = splats_from_snapshot(&truncated_snap, &SnapshotSplatConfig::default());
         assert_eq!(safe_splats.len(), 2);
