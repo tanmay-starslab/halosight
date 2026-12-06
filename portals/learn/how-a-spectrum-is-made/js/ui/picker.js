@@ -80,14 +80,16 @@ export function caseHref(id, index) {
   if (!(id === def && id === "full")) {
     params.set("story", id);
   }
+  const tokFallback = typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__ ? String(window.__CGS_PORTAL_TOKEN__).trim() : "";
+  let token = tokFallback;
   if (typeof location !== "undefined") {
     const q = new URLSearchParams(location.search);
     if (q.get("embed") === "1") params.set("embed", "1");
     const theme = q.get("theme");
     if (theme === "light" || theme === "dark") params.set("theme", theme);
-    const token = (q.get("token") || "").trim();
-    if (token) params.set("token", token);
+    token = (q.get("token") || tokFallback).trim();
   }
+  if (token) params.set("token", token);
   const qs = params.toString();
   return qs ? `index.html?${qs}` : "index.html";
 }

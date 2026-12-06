@@ -2568,6 +2568,7 @@ import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateCon
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
+import { createTelemetryTracker } from "/portals/shared/js/studioHostBridge.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
 import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
@@ -5727,6 +5728,8 @@ let disposeWebGpuHook = null;
 let resizeWebGpuOverlayHook = null;
 let attachWebGpuViewerHook = null;
 let scheduleWebGpuRenderHook = null;
+let applyAdaptiveQualityWebGpuHook = null;
+let adaptiveQualityReceived = false;
 
 function disposeSvoWireframe3D() {
   if (!svoWireframeGroup) return;
@@ -5961,6 +5964,7 @@ const adaptiveQualityState = {
 
 function applyAdaptiveQuality3D(msg) {
   if (!msg || typeof msg !== "object") return;
+  adaptiveQualityReceived = true;
   if (typeof msg.deviceTier === "string" && msg.deviceTier) {
     adaptiveQualityState.deviceTier = msg.deviceTier;
   }
@@ -6007,6 +6011,8 @@ function applyAdaptiveQuality3D(msg) {
 
   // Apply bounded DPR / step / FPS-tier quality without resetting camera, orbit, or overlays.
   viewer?.setAdaptiveQuality?.(adaptiveQualityState);
+  applyAdaptiveQualityWebGpuHook?.(adaptiveQualityState);
+  astroSplatStageController?.setAdaptiveQuality?.(adaptiveQualityState);
 
   if (adaptiveQualityState.backend === "webgl2" && typeof disableWebGpuHook === "function") {
     disableWebGpuHook();
@@ -8868,13 +8874,7 @@ if (controls && typeof MutationObserver !== "undefined") {
 }
 
 /* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
-let telemetryEnabled = false;
-let telemetryLastFrameTs = 0;
-let telemetryLastEmitTs = 0;
-let telemetryDeltas = [];
-let telemetryRenderDurations = [];
 let telemetryCachedRenderer = "";
-let telemetryInitialEmitted = false;
 
 function queryGpuRenderer() {
   if (telemetryCachedRenderer) return telemetryCachedRenderer;
@@ -8905,83 +8905,43 @@ function queryGpuRenderer() {
   return "WebGL2";
 }
 
+const telemetryTracker = createTelemetryTracker({
+  emitIntervalMs: 250,
+  idleGapMs: 500,
+  windowSize: 16,
+  canEmit: () => !cancelled && !document.hidden && !hostRenderPaused,
+  onEmit: (sample) => {
+    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    postToParent({
+      type: "cgs:telemetry",
+      fps: sample.fps,
+      frameMs: sample.frameMs,
+      frameIntervalMs: sample.frameIntervalMs,
+      renderMs: sample.renderMs,
+      continuous: sample.continuous,
+      renderer: queryGpuRenderer(),
+      width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
+      height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
+    });
+  },
+});
+
 function emitTelemetrySample() {
-  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
-  const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
-  let frameMs = 0;
-  let fps = 0;
-  if (telemetryRenderDurations.length > 0) {
-    let sumMs = 0;
-    for (let i = 0; i < telemetryRenderDurations.length; i++) sumMs += telemetryRenderDurations[i];
-    const avgMs = sumMs / telemetryRenderDurations.length;
-    frameMs = Math.round(avgMs * 10) / 10;
-  }
-  if (telemetryDeltas.length > 0) {
-    let sumDt = 0;
-    for (let i = 0; i < telemetryDeltas.length; i++) sumDt += telemetryDeltas[i];
-    const avgDt = sumDt / telemetryDeltas.length;
-    if (frameMs === 0) frameMs = Math.round(avgDt * 10) / 10;
-    fps = avgDt > 0 ? Math.min(240, Math.round(1000 / avgDt)) : 0;
-  } else if (frameMs > 0) {
-    fps = Math.min(240, Math.round(1000 / Math.max(frameMs, 16.67)));
-  }
-  postToParent({
-    type: "cgs:telemetry",
-    fps,
-    frameMs,
-    renderer: queryGpuRenderer(),
-    width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
-    height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
-  });
+  return telemetryTracker.emitSample();
 }
 
 function recordTelemetryFrame(renderMs = 0) {
-  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
-  const now = performance.now();
-  if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
-    telemetryRenderDurations.push(renderMs);
-    if (telemetryRenderDurations.length > 30) telemetryRenderDurations.shift();
-  }
-  if (telemetryLastFrameTs > 0) {
-    const dt = now - telemetryLastFrameTs;
-    if (dt > 0.25 && dt < 500) {
-      telemetryDeltas.push(dt);
-      if (telemetryDeltas.length > 30) telemetryDeltas.shift();
-    }
-  }
-  telemetryLastFrameTs = now;
-
-  if (!telemetryInitialEmitted) {
-    telemetryInitialEmitted = true;
-    telemetryLastEmitTs = now;
-    emitTelemetrySample();
-  } else if (now - telemetryLastEmitTs >= 750) {
-    telemetryLastEmitTs = now;
-    emitTelemetrySample();
-  }
+  return telemetryTracker.recordFrame(renderMs);
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    telemetryLastFrameTs = 0;
+    telemetryTracker.onVisibilityHidden();
   }
 });
 
 function setTelemetrySubscribed(enabled) {
-  const next = Boolean(enabled);
-  if (next === telemetryEnabled) return;
-  telemetryEnabled = next;
-  telemetryDeltas = [];
-  telemetryRenderDurations = [];
-  telemetryLastFrameTs = 0;
-  telemetryLastEmitTs = performance.now();
-  telemetryInitialEmitted = false;
-  if (telemetryEnabled && !cancelled && !document.hidden && !hostRenderPaused) {
-    // Emit one initial snapshot (renderer + viewport size) without starting an idle 60Hz rAF loop;
-    // subsequent samples emit only when viewer.draw() or webgpuCtrl.renderNow() actually renders a frame.
-    telemetryInitialEmitted = true;
-    emitTelemetrySample();
-  }
+  return telemetryTracker.setSubscribed(enabled);
 }
 
 /* c5 movie: one offline frame of a camera path at a fixed size, returned as PNG bytes (viewer3d renderMovieFrame) */
@@ -9464,6 +9424,9 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
       return;
     }
     viewer = v;
+    if (adaptiveQualityReceived) {
+      v?.setAdaptiveQuality?.(adaptiveQualityState);
+    }
     const initExpRaw = qs.get("exposure");
     const initExp = initExpRaw !== null && initExpRaw !== "" ? Number(initExpRaw) : NaN;
     if (Number.isFinite(initExp) && Math.abs(initExp - 1.0) > 1e-3) {
@@ -9950,9 +9913,8 @@ window.addEventListener("message", (ev) => {
     }
     try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
     syncOrbitTrackingLoop();
-    if (!hostRenderPaused && telemetryEnabled && !cancelled && !document.hidden && !telemetryInitialEmitted) {
-      telemetryInitialEmitted = true;
-      emitTelemetrySample();
+    if (!hostRenderPaused) {
+      telemetryTracker.notifyUnpaused();
     }
   } else if (msg.type === "cgs-export-png") {
     const canvas = viewer?.canvas;
@@ -10336,7 +10298,12 @@ var webgpuUsable = false;
     onRender: (renderMs) => {
       recordTelemetryFrame(renderMs);
     },
-    onAfterEnable: () => syncSvoBricksToWebGpu(),
+    onAfterEnable: () => {
+      if (adaptiveQualityReceived) {
+        webgpuCtrl.setAdaptiveQuality(adaptiveQualityState);
+      }
+      return syncSvoBricksToWebGpu();
+    },
   });
 
   const disableWebGpu = () => {
@@ -10434,6 +10401,10 @@ var webgpuUsable = false;
     }
     astroSplatStageController.scheduleRender();
   };
+  applyAdaptiveQualityWebGpuHook = (q) => webgpuCtrl.setAdaptiveQuality(q);
+  if (adaptiveQualityReceived) {
+    webgpuCtrl.setAdaptiveQuality(adaptiveQualityState);
+  }
 
   toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
