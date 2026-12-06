@@ -605,9 +605,9 @@ export class PynebToolkitModal {
       this._bindRovingTablists();
   }
 
-  close(_opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openFlag = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
@@ -1003,7 +1003,7 @@ export class PynebToolkitModal {
 
       tabBody = `
         <div class="pyneb-canvas-wrap">
-          <canvas class="pyneb-canvas" data-pyneb-canvas></canvas>
+          <canvas role="img" class="pyneb-canvas" data-pyneb-canvas aria-label="Pyneb diagnostic plot"></canvas>
           <div class="pyneb-hover-readout" data-pyneb-hover>Hover plot to inspect (log<sub>10</sub> n<sub>e</sub>, T<sub>e</sub>)</div>
         </div>
         <table class="pyneb-table">

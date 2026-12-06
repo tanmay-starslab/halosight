@@ -765,10 +765,10 @@ export class PynbodyToolkitModal {
     this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     if (!this.isOpen) {
-      this.focusTrap?.deactivate();
+      this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
     }
     this.isOpen = false;
@@ -786,8 +786,9 @@ export class PynbodyToolkitModal {
     this.backdrop?.classList.remove('open');
     this.backdrop?.setAttribute('aria-hidden', 'true');
     if (this.focusTrap) {
-      this.focusTrap.deactivate();
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     } else if (
+      !opts?.silent &&
       this.previouslyFocused &&
       this.previouslyFocused !== document.body &&
       document.contains(this.previouslyFocused)
@@ -1073,11 +1074,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1086,7 +1087,7 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Angular Momentum &amp; Reduced Inertia Alignment</div>
@@ -1099,11 +1100,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
                 </div>
               </div>
             </div>

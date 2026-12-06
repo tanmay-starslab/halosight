@@ -314,7 +314,7 @@ export class CamelsSuiteModal {
                   <span class="camels-panel-title">Baryon Retention <i>f</i><sub>b</sub>(<i>r</i>) / <i>f</i><sub>b,cos</sub></span>
                 </div>
                 <div class="camels-canvas-wrap">
-                  <canvas data-slot="fb-canvas"></canvas>
+                  <canvas role="img" data-slot="fb-canvas" aria-label="Camels Suite fb plot"></canvas>
                 </div>
               </section>
 
@@ -323,7 +323,7 @@ export class CamelsSuiteModal {
                   <span class="camels-panel-title">Power Suppression <i>P</i>(<i>k</i>) / <i>P</i><sub>DMO</sub>(<i>k</i>)</span>
                 </div>
                 <div class="camels-canvas-wrap">
-                  <canvas data-slot="pk-canvas"></canvas>
+                  <canvas role="img" data-slot="pk-canvas" aria-label="Camels Suite pk plot"></canvas>
                 </div>
               </section>
 
@@ -332,7 +332,7 @@ export class CamelsSuiteModal {
                   <span class="camels-panel-title">Thermal Pressure log<sub>10</sub> <i>P</i><sub>th</sub> (keV cm<sup>−3</sup>)</span>
                 </div>
                 <div class="camels-canvas-wrap">
-                  <canvas data-slot="pth-canvas"></canvas>
+                  <canvas role="img" data-slot="pth-canvas" aria-label="Camels Suite pth plot"></canvas>
                 </div>
               </section>
 
@@ -346,7 +346,7 @@ export class CamelsSuiteModal {
                   </div>
                 </div>
                 <div class="camels-canvas-wrap">
-                  <canvas data-slot="fc-canvas"></canvas>
+                  <canvas role="img" data-slot="fc-canvas" aria-label="Camels Suite fc plot"></canvas>
                 </div>
               </section>
             </div>

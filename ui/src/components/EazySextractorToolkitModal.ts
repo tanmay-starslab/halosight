@@ -959,10 +959,10 @@ export class EazySextractorToolkitModal {
     this.loading = false;
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     this.abortPendingRun();
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
@@ -1393,14 +1393,14 @@ export class EazySextractorToolkitModal {
             <span>Normalized Redshift Posterior p(z)</span>
             <span class="ezs-status" id="ezs-pz-hover">Hover curve to inspect</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-pz-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas" id="ezs-pz-canvas" aria-label="Eazy Sextractor ezs pz plot"></canvas>
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Best-Fit Broadband SED (f<sub>&nu;</sub> in &mu;Jy)</span>
             <span class="ezs-status">NNLS Template Combination</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-sed-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas" id="ezs-sed-canvas" aria-label="Eazy Sextractor ezs SED plot"></canvas>
         </div>
       </div>
     `;
@@ -1540,7 +1540,7 @@ export class EazySextractorToolkitModal {
             <span>2D Field + Kron Aperture Overlay</span>
             <span class="ezs-status">Cyan: isolated | Amber: deblended</span>
           </div>
-          <canvas class="ezs-canvas-sq" id="ezs-field-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas-sq" id="ezs-field-canvas" aria-label="Eazy Sextractor ezs field plot"></canvas>
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">

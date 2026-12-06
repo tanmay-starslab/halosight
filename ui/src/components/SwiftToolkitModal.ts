@@ -8,7 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import {
   McmcSimRealToolsBar,
@@ -742,7 +742,7 @@ export class SwiftToolkitModal {
     this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.abortPendingRequests();
     if (this.runDebounceTimer !== null) {
@@ -754,7 +754,7 @@ export class SwiftToolkitModal {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
   }
 
   public destroy(): void {
@@ -1137,12 +1137,10 @@ export class SwiftToolkitModal {
         const nextTab = btn.dataset.swtTab as SwiftTabId | undefined;
         if (!nextTab) return;
         this.activeTab = nextTab;
-        backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]').forEach((t) => {
-          const isSel = t.dataset.swtTab === nextTab;
-          t.setAttribute('aria-selected', isSel ? 'true' : 'false');
-          t.tabIndex = isSel ? 0 : -1;
-          t.setAttribute('tabindex', isSel ? '0' : '-1');
-        });
+        syncRovingTablistState(
+          Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]')),
+          (t) => t.dataset.swtTab === nextTab,
+        );
         const stagePanel = backdrop.querySelector<HTMLElement>('#swt-stage-panel');
         if (stagePanel && btn.id) {
           stagePanel.setAttribute('aria-labelledby', btn.id);
@@ -1454,14 +1452,14 @@ export class SwiftToolkitModal {
               <span>Halo Baryon Fraction f_b(&lt;R₅₀₀c) vs M₅₀₀c</span>
               <span>Cosmic Ωb/Ωm = ${fmtFinite(this.lastResult.kpi.cosmic_f_baryon, 4)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cumulative Radial Profile f_b(&lt;r/R₅₀₀c)</span>
               <span>log₁₀(M₅₀₀c/M☉) = ${fmtFinite(this.lastResult.log_m500c_msun, 2)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
           </div>
         </div>
       `;
@@ -1475,14 +1473,14 @@ export class SwiftToolkitModal {
               <span>Galaxy Stellar Mass Function Φ(M★)</span>
               <span>Driver+22 GAMA z=0 reference</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cosmic SFRD(z) History</span>
               <span>Peak z = ${fmtFinite(this.lastResult.kpi.sfrd_peak_z, 2)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
           </div>
         </div>
       `;
@@ -1503,7 +1501,7 @@ export class SwiftToolkitModal {
             <span>SPHENIX SPH Gas-Phase Diagram (log₁₀ nH vs log₁₀ T)</span>
             <span>${phaseSubtitle}</span>
           </div>
-          <canvas class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
+          <canvas role="img" class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
         </div>
         <div class="swt-phase-bars">
           <div class="swt-phase-chip"><span>Diffuse IGM</span><strong>${fmtFinite(b.igm_frac * 100, 1)}%</strong></div>

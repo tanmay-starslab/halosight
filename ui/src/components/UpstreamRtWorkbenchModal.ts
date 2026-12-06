@@ -706,9 +706,9 @@ export class UpstreamRtWorkbenchModal {
       this._bindRovingTablists();
   }
 
-  public close(_opts?: { silent?: boolean }): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.modalOpen = false;
     this.busy = false;
     this.el.setAttribute('aria-hidden', 'true');
@@ -1050,10 +1050,10 @@ export class UpstreamRtWorkbenchModal {
             <div class="urt-step-label">Step 4: Diagnostics, Cooling &amp; Emergent Spectrum</div>
             ${kpisHtml}
             <div class="urt-tabs" role="tablist" aria-label="RT diagnostic views">
-              <button type="button" class="urt-tab" role="tab" data-tab="cooling" aria-selected="${this.activeTab === 'cooling'}">Cooling &amp; Heating</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="lines" aria-selected="${this.activeTab === 'lines'}">Ionization &amp; Lines</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="spectrum" aria-selected="${this.activeTab === 'spectrum'}">Emergent Spectrum</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="script" aria-selected="${this.activeTab === 'script'}">Reproducible Script</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'cooling') ? '0' : '-1'}" data-tab="cooling" aria-selected="${this.activeTab === 'cooling'}">Cooling &amp; Heating</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'lines') ? '0' : '-1'}" data-tab="lines" aria-selected="${this.activeTab === 'lines'}">Ionization &amp; Lines</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'spectrum') ? '0' : '-1'}" data-tab="spectrum" aria-selected="${this.activeTab === 'spectrum'}">Emergent Spectrum</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'script') ? '0' : '-1'}" data-tab="script" aria-selected="${this.activeTab === 'script'}">Reproducible Script</button>
             </div>
             ${tabContentHtml}
           </div>
@@ -1092,7 +1092,7 @@ export class UpstreamRtWorkbenchModal {
           </div>
         `
         : '';
-    return `<canvas id="urt-canvas" class="urt-canvas"></canvas>${tableHtml}`;
+    return `<canvas role="img" id="urt-canvas" class="urt-canvas" aria-label="Upstream Rt Workbench urt plot"></canvas>${tableHtml}`;
   }
 
   private readParamsFromDom(dialog: Element): void {
