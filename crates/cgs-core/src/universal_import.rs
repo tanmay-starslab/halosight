@@ -4798,6 +4798,14 @@ pub fn convert_to_gas_snapshot(
     }
     let has_bfield = col_bx.is_some() && col_by.is_some() && col_bz.is_some();
 
+    let electron_col_is_physical_ne = mapping.electron_abundance.as_deref().is_some_and(|col| {
+        col == "ne_cm3"
+            || raw
+                .column_units
+                .get(col)
+                .is_some_and(|u| u.trim() == "cm^-3")
+    });
+
     let mut x_kpc = Vec::with_capacity(n);
     let mut y_kpc = Vec::with_capacity(n);
     let mut z_kpc = Vec::with_capacity(n);
@@ -4815,6 +4823,7 @@ pub fn convert_to_gas_snapshot(
     let mut bx_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut by_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut bz_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
+    let mut kept_indices = Vec::with_capacity(if raw.native_snapshot.is_some() { n } else { 0 });
 
     let hoisted = HoistedUnitFactors::from_spec(units);
 
@@ -4856,6 +4865,9 @@ pub fn convert_to_gas_snapshot(
         x_kpc.push(px_f32);
         y_kpc.push(py_f32);
         z_kpc.push(pz_f32);
+        if raw.native_snapshot.is_some() {
+            kept_indices.push(i);
+        }
 
         let vx = col_vx
             .and_then(|c| c.get(i).copied())
@@ -4888,9 +4900,14 @@ pub fn convert_to_gas_snapshot(
         nh_cm3.push(nh as f32);
 
         let xe_i = col_xe.and_then(|c| c.get(i).copied());
+        let xe_for_temp = if electron_col_is_physical_ne {
+            xe_i.and_then(|ne| (ne.is_finite() && nh > 0.0).then_some((ne / nh).max(0.0)))
+        } else {
+            xe_i
+        };
         let t_raw = col_temp
             .and_then(|c| c.get(i).copied())
-            .map(|v| hoisted.thermal_to_temp_k(v, xe_i))
+            .map(|v| hoisted.thermal_to_temp_k(v, xe_for_temp))
             .unwrap_or(1.0e5);
         let t = if t_raw.is_finite() && t_raw > 0.0 {
             let c = t_raw.clamp(10.0, 1.0e9);
@@ -4941,6 +4958,7 @@ pub fn convert_to_gas_snapshot(
         if col_xe.is_some() {
             let fallback_ne = (nh * (1.0 - xhi).max(1.0e-4) * 1.16) as f32;
             let ne = match xe_i.filter(|v| v.is_finite()) {
+                Some(val) if electron_col_is_physical_ne => finite_f32_or(val.max(0.0), 0.0),
                 Some(xe) => finite_f32_or(xe.max(0.0) * nh, fallback_ne),
                 None => fallback_ne,
             };
@@ -5142,27 +5160,94 @@ pub fn convert_to_gas_snapshot(
         sp
     });
 
+    let native_ref = raw.native_snapshot.as_ref();
+    if col_xe.is_none() {
+        if let Some(native) = native_ref {
+            if native.ne_cm3.len() == native.len() {
+                ne_cm3 = kept_indices
+                    .iter()
+                    .filter_map(|&idx| native.ne_cm3.get(idx).copied())
+                    .collect();
+            }
+        }
+    }
+    let dust_msun = match native_ref {
+        Some(native) if native.dust_msun.len() == native.len() => kept_indices
+            .iter()
+            .filter_map(|&idx| native.dust_msun.get(idx).copied())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let element_abundances = native_ref
+        .and_then(|native| {
+            native
+                .element_abundances
+                .as_ref()
+                .filter(|el| el.is_valid_for(native.len()))
+        })
+        .map(|el| {
+            let gather = |src: &[f32]| -> Vec<f32> {
+                kept_indices
+                    .iter()
+                    .filter_map(|&idx| src.get(idx).copied())
+                    .collect()
+            };
+            crate::snapshot::ElementAbundances {
+                c_frac: gather(&el.c_frac),
+                n_frac: gather(&el.n_frac),
+                o_frac: gather(&el.o_frac),
+                ne_frac: gather(&el.ne_frac),
+                mg_frac: gather(&el.mg_frac),
+                si_frac: gather(&el.si_frac),
+                fe_frac: gather(&el.fe_frac),
+                h_frac: if !el.h_frac.is_empty() {
+                    gather(&el.h_frac)
+                } else {
+                    Vec::new()
+                },
+            }
+        });
+    let black_holes = native_ref.and_then(|native| native.black_holes.clone()).map(|mut bh| {
+        if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
+            for i in 0..bh.len() {
+                bh.x_kpc[i] = finite_f32_or(wrap_periodic(bh.x_kpc[i] as f64 - center_shift[0]), 0.0);
+                bh.y_kpc[i] = finite_f32_or(wrap_periodic(bh.y_kpc[i] as f64 - center_shift[1]), 0.0);
+                bh.z_kpc[i] = finite_f32_or(wrap_periodic(bh.z_kpc[i] as f64 - center_shift[2]), 0.0);
+            }
+        }
+        bh
+    });
+    let center_shifted = center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0;
+
     let snapshot = GasSnapshot {
         meta: SnapshotMeta {
             periodic: periodic_box,
             name: dataset_name.clone(),
-            format: raw.detection.format.sim_format(),
+            format: native_ref.map_or_else(|| raw.detection.format.sim_format(), |nat| nat.meta.format),
             num_cells: n,
             redshift: raw.redshift,
             box_size_kpc,
-            center_kpc: [0.0, 0.0, 0.0],
+            center_kpc: if center_shifted {
+                [0.0, 0.0, 0.0]
+            } else {
+                native_ref.map_or([0.0, 0.0, 0.0], |nat| nat.meta.center_kpc)
+            },
             rvir_kpc,
             eeos_reconstructed_cells: 0,
             eeos_cold_fraction: 0.0,
-            xhat: [1.0, 0.0, 0.0],
-            yhat: [0.0, 1.0, 0.0],
-            lhat: [0.0, 0.0, 1.0],
-            cosmology: units.cosmology.filter(|_| {
-                units.comoving_a_scaling
-                    || !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift)
-            }),
-            vsys_kms: None,
-            file_to_local_basis: None,
+            xhat: native_ref.map_or([1.0, 0.0, 0.0], |nat| nat.meta.xhat),
+            yhat: native_ref.map_or([0.0, 1.0, 0.0], |nat| nat.meta.yhat),
+            lhat: native_ref.map_or([0.0, 0.0, 1.0], |nat| nat.meta.lhat),
+            cosmology: native_ref
+                .and_then(|nat| nat.meta.cosmology)
+                .or_else(|| {
+                    units.cosmology.filter(|_| {
+                        units.comoving_a_scaling
+                            || !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift)
+                    })
+                }),
+            vsys_kms: native_ref.and_then(|nat| nat.meta.vsys_kms),
+            file_to_local_basis: native_ref.and_then(|nat| nat.meta.file_to_local_basis),
             sanitized_counts: Default::default(),
         },
         x_kpc,
@@ -5182,10 +5267,10 @@ pub fn convert_to_gas_snapshot(
         bz_ug,
         ne_cm3,
         sfr_msun_yr,
-        dust_msun: Vec::new(),
+        dust_msun,
         stars,
-        black_holes: None,
-        element_abundances: None,
+        black_holes,
+        element_abundances,
     };
 
     let diagnostics = ImportDiagnostics {
@@ -8326,6 +8411,140 @@ label,x,y,z,n_H,T_K
         .unwrap();
         assert!(!is_native_snapshot_path(&info_path));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_convert_to_gas_snapshot_remapped_cgs1_and_npz_preserves_ne_and_physics() {
+        use std::io::Write as _;
+
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(32)).unwrap();
+        let n = snap.len();
+        snap.meta.format = SimFormat::CgsBinary;
+        snap.meta.periodic = true;
+        snap.meta.cosmology =
+            crate::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.meta.xhat = [0.0, 1.0, 0.0];
+        snap.meta.yhat = [0.0, 0.0, 1.0];
+        snap.meta.lhat = [1.0, 0.0, 0.0];
+        snap.meta.vsys_kms = Some([12.0, -8.0, 4.0]);
+        snap.meta.file_to_local_basis = Some([
+            [0.8, 0.6, 0.0],
+            [-0.6, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        snap.nh_cm3 = vec![1.0e-3; n];
+        snap.ne_cm3 = vec![0.0123; n];
+        snap.sfr_msun_yr = vec![0.456; n];
+        snap.dust_msun = vec![78.9; n];
+        snap.black_holes = Some(crate::snapshot::BlackHoleParticles {
+            x_kpc: vec![1.5],
+            y_kpc: vec![-2.5],
+            z_kpc: vec![0.5],
+            vx_kms: vec![10.0],
+            vy_kms: vec![-5.0],
+            vz_kms: vec![2.0],
+            mass_msun: vec![4.2e6],
+            mdot_msun_yr: vec![0.02],
+            cum_egy_therm: vec![1.0],
+            cum_egy_kin: vec![0.5],
+            eddington_ratio: vec![0.05],
+        });
+        snap.element_abundances = Some(crate::snapshot::ElementAbundances {
+            c_frac: vec![2.1e-3; n],
+            n_frac: vec![6.5e-4; n],
+            o_frac: vec![5.4e-3; n],
+            ne_frac: vec![1.2e-3; n],
+            mg_frac: vec![6.8e-4; n],
+            si_frac: vec![6.4e-4; n],
+            fe_frac: vec![1.1e-3; n],
+            h_frac: vec![0.74; n],
+        });
+
+        let dir = std::env::temp_dir().join(format!("cgs-r24-uimp-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cgs_path = dir.join("remapped.cgs-snap");
+        std::fs::write(&cgs_path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        let raw_cgs = parse_dataset_path(&cgs_path).unwrap();
+        let mut mapping = inspect_parsed_dataset(&raw_cgs, None, None)
+            .unwrap()
+            .suggested_mapping;
+        // Force non-default mapping: explicitly map ne_cm3 and remap vx -> vy_kms
+        mapping.electron_abundance = Some("ne_cm3".into());
+        mapping.vx = Some("vy_kms".into());
+        assert!(!is_default_native_mapping(&mapping));
+
+        let units = resolve_units_for_mapping(&raw_cgs, &mapping, None);
+        let (out_cgs, _) =
+            convert_to_gas_snapshot(&raw_cgs, &mapping, &units, Some("remapped-cgs")).unwrap();
+
+        assert_eq!(out_cgs.meta.format, SimFormat::CgsBinary);
+        assert_eq!(out_cgs.meta.cosmology, snap.meta.cosmology);
+        assert_eq!(out_cgs.meta.xhat, snap.meta.xhat);
+        assert_eq!(out_cgs.meta.yhat, snap.meta.yhat);
+        assert_eq!(out_cgs.meta.lhat, snap.meta.lhat);
+        assert_eq!(out_cgs.meta.vsys_kms, snap.meta.vsys_kms);
+        assert_eq!(out_cgs.meta.file_to_local_basis, snap.meta.file_to_local_basis);
+        assert_rel_close(out_cgs.ne_cm3[0] as f64, 0.0123, 1e-5, "ne_cm3 must not multiply by nh_cm3");
+        assert_rel_close(out_cgs.dust_msun[0] as f64, 78.9, 1e-5, "dust_msun preserved");
+        assert_eq!(out_cgs.black_holes.as_ref().map(|b| b.len()), Some(1));
+        assert!(out_cgs.element_abundances.as_ref().is_some_and(|e| e.len() == n));
+        assert_rel_close(
+            out_cgs.element_abundances.as_ref().unwrap().o_frac[0] as f64,
+            5.4e-3,
+            1e-5,
+            "element_abundances preserved",
+        );
+
+        // Also verify .npz remapping preserves SimFormat::NumpyNpz
+        let npz_path = dir.join("remapped.npz");
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let raw_npz = parse_dataset_path(&npz_path).unwrap();
+        let mut npz_map = inspect_parsed_dataset(&raw_npz, None, None)
+            .unwrap()
+            .suggested_mapping;
+        npz_map.vx = Some("vy_kms".into());
+        assert!(!is_default_native_mapping(&npz_map));
+        let npz_units = resolve_units_for_mapping(&raw_npz, &npz_map, None);
+        let (out_npz, _) = convert_to_gas_snapshot(&raw_npz, &npz_map, &npz_units, None).unwrap();
+        assert_eq!(out_npz.meta.format, SimFormat::NumpyNpz);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
