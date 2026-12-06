@@ -1495,6 +1495,10 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             model: "",
             model_label: "",
             hi_source: "",
+            uvb_warning: body
+                .get("uvb_warning")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
         };
         let bytes = cgs_core::maps::export_field_map_fits(&field_map);
         std::fs::write(path, &bytes).map_err(|e| {

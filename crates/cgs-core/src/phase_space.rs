@@ -823,7 +823,7 @@ fn extract_from_session_catalog(
         let f_hi = fhi_col
             .and_then(|c| c.get(idx).copied())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or_else(|| if log_ssfr < quench_thresh { 0.01 } else { 0.22 });
+            .unwrap_or(if log_ssfr < quench_thresh { 0.01 } else { 0.22 });
         let t_infall = match zone {
             RheeZone::ZoneA => 0.7,
             RheeZone::ZoneB => 2.2,

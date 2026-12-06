@@ -4613,6 +4613,7 @@ mod tests {
             }],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -32.0,
@@ -4742,6 +4743,7 @@ mod tests {
             ],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 4.0,
                 log10_n_cm2: 14.4,
@@ -4957,6 +4959,7 @@ mod tests {
             }],
             resolving_power: Some(18_000.0),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 0.0,
                 log10_n_cm2: LOG_N_MIN,
@@ -5026,6 +5029,7 @@ mod tests {
             }],
             resolving_power: Some(r),
             lsf: None,
+            redshift: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -5.0,
@@ -5122,7 +5126,9 @@ mod tests {
 
         for (line_id, truth, guess, seed) in cases {
             let line = lookup_line(line_id).unwrap();
-            let clean = evaluate_voigt_transition_flux_with_lsf(
+            // O VI 1032 requires z > 0.10 to fall inside COS G130M LP4 (1134 - 1430 A).
+            let z_abs = if line.lambda_rest_a < 1134.0 { 0.2 } else { 0.0 };
+            let clean = evaluate_voigt_transition_flux_with_lsf_at_z(
                 line.lambda_rest_a,
                 line.f_osc,
                 line.gamma_s,
@@ -5130,6 +5136,7 @@ mod tests {
                 &[truth],
                 None,
                 Some(cos),
+                z_abs,
             );
             let (flux_obs, flux_err) = apply_photon_noise(&clean, snr, seed);
 
@@ -5145,10 +5152,11 @@ mod tests {
                     flux_err: flux_err.clone(),
                     resolving_power: None,
                     lsf: None,
-                    redshift: None,
+                    redshift: Some(z_abs),
                 }],
                 resolving_power: r,
                 lsf,
+                redshift: Some(z_abs),
                 initial_components: vec![VoigtComponentGuess {
                     v_center_kms: guess.0,
                     log10_n_cm2: guess.1,
@@ -5529,6 +5537,7 @@ mod tests {
                     .collect(),
                 resolving_power: r_opt,
                 lsf: lsf_opt,
+                redshift: None,
                 initial_components: guesses,
                 max_iterations: Some(80),
                 v_fit_min_kms: None,
@@ -6001,6 +6010,7 @@ mod tests {
             }],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -6035,6 +6045,7 @@ mod tests {
             }],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: f64::NAN,
                 log10_n_cm2: f64::INFINITY,
@@ -6074,6 +6085,7 @@ mod tests {
             }],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -6099,6 +6111,7 @@ mod tests {
             transitions: vec![base_tr; MAX_VOIGT_FIT_TRANSITIONS + 1],
             resolving_power: None,
             lsf: None,
+            redshift: None,
             initial_components: vec![],
             max_iterations: Some(5),
             v_fit_min_kms: None,
@@ -6249,6 +6262,7 @@ mod tests {
             f_osc,
             gamma_s: gamma,
             lsf_plan: LsfPlan::build(n_pix, 2.0, lam, Some(20_000.0), None),
+            lsf_warning: None,
         };
         let comp_states = [
             CompState { v: -18.0, log_n: 14.1, b: 16.0 },
@@ -6334,6 +6348,7 @@ mod tests {
             }],
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: None,
             initial_components: perturbed_guesses,
             max_iterations: Some(80),
             v_fit_min_kms: None,

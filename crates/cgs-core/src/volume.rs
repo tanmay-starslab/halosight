@@ -33,10 +33,9 @@ const SIGMA_T_CM2: f64 = 6.6524587321e-25;
 const ME_C2_ERG: f64 = 8.1871057769e-7;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const GYR_TO_S: f64 = 3.15576e16;
-const MSUN_G: f64 = 1.98847e33;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
-const Z_SOLAR_MASS_FRAC: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 const INV_8PI: f64 = 1.0 / (8.0 * std::f64::consts::PI);
 const COMPTON_Y_PREF: f64 = K_B_ERG * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM;
 const TCOOL_PREF: f64 = (1.5 * 2.25 * K_B_ERG) / GYR_TO_S;
@@ -273,6 +272,10 @@ pub struct VolumeCube {
     pub max_val: f32,
     pub active_cells_used: usize,
     pub elapsed_ms: f64,
+    /// Explicit warning when an emission-line volume cube (`VolumeField::SbLine`) uses the
+    /// embedded `z = 0` FG11 UVB CLOUDY emissivity table at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
     /// Flat x-fastest `[ix + N * (iy + N * iz)]` array of length `resolution^3`.
     #[serde(skip_serializing)]
     pub data: Vec<f32>,
@@ -926,6 +929,11 @@ pub fn voxelize_cube_raw_with(
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let uvb_warning = if matches!(req.field, VolumeField::SbLine(_)) {
+        crate::emissivity::uvb_redshift_warning(z_red)
+    } else {
+        None
+    };
     VolumeCube {
         resolution: n,
         center_kpc: req.center_kpc,
@@ -936,6 +944,7 @@ pub fn voxelize_cube_raw_with(
         max_val,
         active_cells_used: raw.active_cells_used,
         elapsed_ms,
+        uvb_warning,
         data,
     }
 }
@@ -3452,6 +3461,7 @@ mod tests {
             max_val: hi,
             active_cells_used: 0,
             elapsed_ms: 0.0,
+            uvb_warning: None,
             data,
         };
         for mode in [
@@ -4763,6 +4773,7 @@ mod tests {
             max_val: 2.0,
             active_cells_used: 5,
             elapsed_ms: 0.1,
+            uvb_warning: None,
             data: vec![
                 f32::NAN,
                 f32::INFINITY,

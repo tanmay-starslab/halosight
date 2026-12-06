@@ -1170,8 +1170,13 @@ fn synthesize_ion_spectrum_impl(
         _ => (flux_lsf.clone(), vec![0.01; n_pix]),
     };
 
-    // Optical-depth-weighted velocity centroid and Delta v_90
-    let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau);
+    // Apparent-optical-depth-weighted velocity centroid and Delta v_90 on the LSF-convolved
+    // spectrum (matching `kinematics.rs::compute_kinematics_with_continuum_err`).
+    let tau_lsf: Vec<f64> = flux_lsf
+        .iter()
+        .map(|&f| -(f.clamp(1.0e-3, 1.0)).ln())
+        .collect();
+    let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau_lsf);
 
     let voigt_fit = if cfg.run_voigt_fit && ew_angstrom > 1e-4 {
         Some(fit_voigt_components_with_lsf_at_z(
@@ -3120,19 +3125,24 @@ mod tests {
 
     #[test]
     fn test_cos_lsf_sets_the_resolution_element() {
-        // With the COS LSF on, R is ignored for FUV lines, so it must not set the noise either.
+        // With the COS LSF on and observed-frame wavelength inside G130M (O VI 1032 at z=0.2 => 1238 A),
+        // R is ignored for in-band FUV lines, so it must not set the noise either.
         let cos = crate::cos_lsf::CosLsf::CosG130mLp4;
         let lam = IonId::OVI.spec().lambda_a;
-        let fwhm = cos.fwhm_kms(lam);
+        let z = 0.2;
+        let lam_obs = lam * (1.0 + z);
+        let fwhm = cos.fwhm_kms(lam_obs);
         let cfg = SynthesisConfig {
             resolving_power: Some(3000.0),
             lsf: Some(cos),
+            redshift: z,
             snr: Some(10.0),
             ..SynthesisConfig::default()
         };
         assert_eq!(cfg.resel_resolving_power(lam), Some(C_KMS / fwhm));
         assert_eq!(cfg.resel_resolving_power(2796.4), Some(3000.0));
         let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+        assert!(sp.lsf_warning.is_none());
         let want_err = 1.0 / (10.0 * (2.0 / fwhm).sqrt());
         let got = sp.flux_err[0];
         assert!((got / want_err - 1.0).abs() < 1e-9, "{got} vs {want_err}");
@@ -3155,34 +3165,39 @@ mod tests {
         let dv = 2.0;
 
         let cases = [
-            (IonId::OVI, VoigtComponent { log10_n_cm2: 14.35, b_kms: 18.0, v_center_kms: 15.0 }),
-            (IonId::HI, VoigtComponent { log10_n_cm2: 13.75, b_kms: 22.0, v_center_kms: -20.0 }),
+            // z=0.2 shifts O VI 1031.93 A to 1238.31 A (inside G130M LP4: 1134 - 1430 A).
+            (IonId::OVI, 0.2_f64, VoigtComponent { log10_n_cm2: 14.35, b_kms: 18.0, v_center_kms: 15.0 }),
+            // z=0.0 keeps H I Ly-alpha 1215.67 A inside G130M LP4.
+            (IonId::HI, 0.0_f64, VoigtComponent { log10_n_cm2: 13.75, b_kms: 22.0, v_center_kms: -20.0 }),
         ];
 
-        for (ion, truth) in cases {
+        for (ion, z, truth) in cases {
             let spec = ion.spec();
+            let lam_obs = spec.lambda_a * (1.0 + z);
             let flux_true = eval_voigt_model(ion, &v_grid, std::slice::from_ref(&truth), None);
-            let flux_cos = cos.convolve(&flux_true, dv, spec.lambda_a);
+            let flux_cos = cos.convolve(&flux_true, dv, lam_obs);
             let flux_err = vec![0.008; n];
 
             // Mode 1: cfg.lsf = Some(CosG130mLp4), resolving_power = None
-            let fit_mode1 = fit_voigt_components_with_lsf(
+            let fit_mode1 = fit_voigt_components_with_lsf_at_z(
                 ion,
                 &v_grid,
                 &flux_cos,
                 &flux_err,
                 None,
                 Some(cos),
+                z,
                 4,
             );
             // Mode 2: cfg.lsf = Some(CosG130mLp4), resolving_power = Some(20_000.0)
-            let fit_mode2 = fit_voigt_components_with_lsf(
+            let fit_mode2 = fit_voigt_components_with_lsf_at_z(
                 ion,
                 &v_grid,
                 &flux_cos,
                 &flux_err,
                 Some(20_000.0),
                 Some(cos),
+                z,
                 4,
             );
             // Mismatched baselines: Gaussian R=20_000 and no LSF
@@ -3198,7 +3213,7 @@ mod tests {
 
             assert_eq!(fit_mode1.components.len(), 1, "{ion:?} mode1 component count");
             assert_eq!(fit_mode2.components.len(), 1, "{ion:?} mode2 component count");
-            // Mode 1 and Mode 2 must be identical because CosLsf replaces Gaussian R for FUV lines
+            // Mode 1 and Mode 2 must be identical because CosLsf replaces Gaussian R for in-band lines
             assert!(
                 (fit_mode1.reduced_chi2 - fit_mode2.reduced_chi2).abs() < 1e-12,
                 "{ion:?}: mode1 chi2 ({}) != mode2 chi2 ({})",
@@ -3208,7 +3223,7 @@ mod tests {
 
             // Model flux inside the fitter must match CosLsf::convolve to machine precision
             let fitted_true = eval_voigt_model(ion, &v_grid, &fit_mode1.components, None);
-            let expected_model = cos.convolve(&fitted_true, dv, spec.lambda_a);
+            let expected_model = cos.convolve(&fitted_true, dv, lam_obs);
             let max_model_diff = fit_mode1
                 .model_flux
                 .iter()
@@ -3269,6 +3284,7 @@ mod tests {
         let mut sample = single_ion_cell(IonId::OVI, 10.0_f64.powf(14.35), 1.0);
         sample.temp_k = 2.8e5;
         sample.v_los_kms = 12.0;
+        let z_ovi = 0.2;
         let cfg = SynthesisConfig {
             v_min_kms: -300.0,
             v_max_kms: 300.0,
@@ -3276,14 +3292,16 @@ mod tests {
             b_turb_kms: 5.0,
             resolving_power: None,
             lsf: Some(cos),
+            redshift: z_ovi,
             snr: None,
             run_voigt_fit: true,
             ..SynthesisConfig::default()
         };
         let sp = synthesize_ion_spectrum(IonId::OVI, &[sample], &cfg);
+        assert!(sp.lsf_warning.is_none());
         let fit = sp.voigt_fit.as_ref().expect("voigt_fit must be present");
         let fitted_true = eval_voigt_model(IonId::OVI, &sp.velocity_kms, &fit.components, None);
-        let expected_cos = cos.convolve(&fitted_true, 2.0, sp.lambda_a);
+        let expected_cos = cos.convolve(&fitted_true, 2.0, sp.lambda_a * (1.0 + z_ovi));
         let max_diff = fit
             .model_flux
             .iter()
@@ -3809,32 +3827,17 @@ mod tests {
             );
         }
 
-        // Verify compute_kinematics parity against naive 3-pass reference
-        let total: f64 = got.tau.iter().sum();
-        let ref_vcen: f64 = got
-            .velocity_kms
-            .iter()
-            .zip(&got.tau)
-            .map(|(&v, &t)| v * t)
-            .sum::<f64>()
-            / total;
-        let mut cum = 0.0;
-        let mut v05 = got.velocity_kms[0];
-        let mut v95 = *got.velocity_kms.last().unwrap();
-        let mut f05 = false;
-        for (&v, &t) in got.velocity_kms.iter().zip(&got.tau) {
-            cum += t / total;
-            if !f05 && cum >= 0.05 {
-                v05 = v;
-                f05 = true;
-            }
-            if cum >= 0.95 {
-                v95 = v;
-                break;
-            }
-        }
-        assert!((got.v_centroid_kms - ref_vcen).abs() <= 1e-12);
-        assert!((got.dv90_kms - (v95 - v05).max(0.0)).abs() <= 1e-12);
+        // Verify compute_kinematics parity against kinematics.rs on LSF-convolved flux
+        let spec_ovi = IonId::OVI.spec();
+        let kin_ref = crate::kinematics::compute_kinematics(
+            &got.velocity_kms,
+            &got.flux_lsf,
+            spec_ovi.lambda_a,
+            spec_ovi.f_osc,
+            100.0,
+        );
+        assert!((got.v_centroid_kms - kin_ref.v_centroid_kms).abs() <= 1e-6);
+        assert!((got.dv90_kms - kin_ref.dv90_kms).abs() <= 1e-6);
 
         // Empty-line fast path must return exact continuum
         let empty = synthesize_ion_spectrum(IonId::OVI, &[], &cfg_over);

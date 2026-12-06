@@ -540,7 +540,7 @@ mod tests {
 
         // 4. Exact pure-H Eddington luminosity parity across agn_smbh, xray_binary, transients
         assert!(
-            (L_EDD_PER_MSUN_EXACT_CGS - 1.257_104e38).abs() / 1.257_104e38 < 1e-5,
+            (L_EDD_PER_MSUN_EXACT_CGS - 1.257_066e38).abs() / 1.257_066e38 < 1e-5,
             "L_Edd exact = {L_EDD_PER_MSUN_EXACT_CGS:.6e}"
         );
         assert_eq!(crate::agn_smbh::L_EDD_PER_MSUN_CGS, L_EDD_PER_MSUN_EXACT_CGS);

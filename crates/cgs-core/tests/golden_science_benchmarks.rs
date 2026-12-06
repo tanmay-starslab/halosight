@@ -26,11 +26,10 @@ use cgs_core::snapshot::{
     ElementAbundances, GasSnapshot, SimFormat, SnapshotMeta, CGS1_FLAG_ELEMENT_ABUNDANCES,
 };
 use cgs_core::voigt::{
-    convolve_lsf, snr_per_pixel, synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig,
-    AMU_G, SQRT_PI_E2_OVER_MEC,
+    synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig, AMU_G,
 };
 use cgs_core::voigt_fit::{
-    build_demo_spectrum, compute_aod_profile, evaluate_voigt_transition_flux,
+    compute_aod_profile, evaluate_voigt_transition_flux,
     evaluate_voigt_transition_flux_with_lsf_at_z, fit_voigt_lm, lookup_line,
     parse_observed_spectrum, AodRequest, AodTransitionInput, TransitionSpectrumInput,
     VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
@@ -253,6 +252,7 @@ fn prod_synthesize_ew_and_tau0(
     let mut ion_densities = [0.0_f64; NUM_IONS];
     ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
     let sample = RayCellSample {
+        cell_index: 0,
         s_kpc: 0.5,
         dl_kpc,
         v_los_kms: 0.0,
