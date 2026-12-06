@@ -11386,6 +11386,56 @@ with h5py.File(path, "w") as f:
     }
 
     #[tokio::test]
+    async fn r31_request_timeout_middleware_exempts_movie_finish_and_mp4() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r31_movie_timeout");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_http_request_timeout(Some(Duration::from_millis(30)));
+        let router = Router::new()
+            .route(
+                "/api/movie/finish",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "finished"
+                }),
+            )
+            .route(
+                "/api/movie/mp4",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "mp4-bytes"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+
+        let finish_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/movie/finish")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+
+        let mp4_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/movie/mp4?job=testjob12")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp4_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn r11_expired_embed_session_cookie_is_rejected_with_401() {
         let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_expired_embed");
         let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("root-tok");

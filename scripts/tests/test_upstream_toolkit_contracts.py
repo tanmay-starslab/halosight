@@ -138,9 +138,9 @@ def test_ui_toolkit_registry_declares_upstream_package_probe_version_and_extensi
     ui_specs = _parse_ui_toolkit_specs()
     assert len(ui_specs) == 47, f"Expected 47 built-in UI toolkits (46 dual-engine + yt-workbench), got {len(ui_specs)}"
 
-    # Map canonical 46 toolkit slugs to UI registry IDs (trident-yt -> trident)
+    # Canonical 46 toolkit slugs + yt-workbench (exact 1-to-1 parity with UI registry IDs)
     canonical = set(live_client.CANONICAL_TOOLKIT_SLUGS)
-    expected_ui_ids = (canonical - {"trident-yt"}) | {"trident", "yt-workbench"}
+    expected_ui_ids = canonical | {"yt-workbench"}
     assert set(ui_specs.keys()) == expected_ui_ids
 
     # Build lookup from probe catalog
@@ -353,7 +353,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle"):
         assert f'"{tid}"' in mcmc_src, f"{tid} missing from upstream_mcmc_sim_worker.py"
 
-    backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
+    backend_to_tid = {"yt": "trident-yt", "trident": "trident-yt", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
                       "dynesty": "emcee-dynesty", "sep": "eazy-sextractor"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
     unverified = {"cloudy", "agama", "powderday", "radmc3d", "smart"}  # code path exists; not installable on the CI/sc112 hosts

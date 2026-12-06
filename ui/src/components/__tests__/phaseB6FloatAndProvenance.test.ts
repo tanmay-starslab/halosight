@@ -114,7 +114,8 @@ describe('Phase B6: Backend Provenance Resolution & Live Status Cache', () => {
   });
 
   it('normalizes aliased toolkit slugs and matches split multi-package toolkits', () => {
-    assert.equal(normalizeBackendToolkitKey('trident-yt'), 'trident');
+    assert.equal(normalizeBackendToolkitKey('trident-yt'), 'trident-yt');
+    assert.equal(normalizeBackendToolkitKey('trident'), 'trident-yt');
     assert.equal(normalizeBackendToolkitKey('CLOUDY-TOOLKIT'), 'cloudy');
     assert.equal(normalizeBackendToolkitKey('galpy'), 'galpy-gala');
 

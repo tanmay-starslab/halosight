@@ -2702,12 +2702,17 @@ function resolveParentTargetOrigin() {
   return null;
 }
 
-function postToParent(payload) {
+function postToParent(payload, transfer) {
   if (cancelled) return;
   if (window.parent && window.parent !== window) {
     const targetOrigin = resolveParentTargetOrigin();
     if (!targetOrigin) return;
-    window.parent.postMessage({ ...payload, loadId }, targetOrigin);
+    const msg = { ...payload, loadId };
+    if (Array.isArray(transfer) && transfer.length > 0) {
+      window.parent.postMessage(msg, targetOrigin, transfer);
+    } else {
+      window.parent.postMessage(msg, targetOrigin);
+    }
   }
 }
 
@@ -9075,10 +9080,19 @@ async function renderMovieFrameToParent(msg) {
     const w = Math.round(Number(msg.width)), h = Math.round(Number(msg.height));
     if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) throw new Error("Frame size must be within 3840x2160");
     const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
-    const blob = await new Promise((resolve, reject) => {
-      out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
-    });
-    postToParent({ type: "cgs:movie-frame-result", requestId, png: await blob.arrayBuffer(), width: w, height: h, dropped });
+    let buf;
+    try {
+      const blob = await new Promise((resolve, reject) => {
+        out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+      });
+      buf = await blob.arrayBuffer();
+    } finally {
+      if (out && out !== viewer?.canvas) {
+        out.width = 0;
+        out.height = 0;
+      }
+    }
+    postToParent({ type: "cgs:movie-frame-result", requestId, png: buf, width: w, height: h, dropped }, [buf]);
   } catch (err) {
     postToParent({ type: "cgs:movie-frame-result", requestId, error: String(err?.message || err) });
   }
