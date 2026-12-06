@@ -5262,12 +5262,12 @@ mod tests {
     #[test]
     fn test_compound_ray_clamps_tachyonic_and_nan_velocities_no_nan() {
         let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
-        for i in 0..snap.len() {
-            match i % 3 {
-                0 => snap.vx_kms[i] = 400_000.0,         // |v| > c (tachyonic)
-                1 => snap.vx_kms[i] = C_LIGHT_KMS as f32, // |v| == c
-                _ => snap.vx_kms[i] = f32::NAN,           // corrupted NaN velocity
-            }
+        for (i, vx) in snap.vx_kms.iter_mut().enumerate() {
+            *vx = match i % 3 {
+                0 => 400_000.0,         // |v| > c (tachyonic)
+                1 => C_LIGHT_KMS as f32, // |v| == c
+                _ => f32::NAN,           // corrupted NaN velocity
+            };
         }
         let index = SpatialIndex::build(&snap);
         let res = cast_compound_periodic_ray(
