@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, and `phoebe` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, `phoebe`, and `colossus` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -30,7 +30,7 @@ installed and are not verified.
 | camb-class | camb 2.0.5 | native Rust / upstream via POST /api/toolkits/camb-class/upstream | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
-| colossus | colossus 1.4.0 | native Rust | dynamics colossus hmf | upstream (1.4.0) |
+| colossus | colossus 1.4.0 | native Rust / upstream via POST /api/toolkits/colossus/upstream | dynamics colossus hmf | upstream (1.4.0) |
 | dsps | dsps 0.4.8 | native Rust | sed dsps | builtin_preview |
 | eazy-sextractor | eazy 0.8.7 | native Rust | none | - |
 | emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |

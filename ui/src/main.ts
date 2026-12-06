@@ -5688,6 +5688,7 @@ function bootstrap(): () => void {
               void copyTextReliable(text);
               showToast(`Copied ${label}`, 'Ready to paste');
             },
+            onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
           });
           toolkitPopoutInstance = view;
           root.appendChild(view.el);

@@ -5,12 +5,13 @@
  *  1. An instant native Rust/WASM interactive engine inside HaloSight, and
  *  2. A canonical external code bridge (install command, deck filename, citation/BibTeX).
  *
- * Pre-populated with the flagship 6 toolkits and cleanly extensible to all 38 planned toolkits.
+ * Pre-populated with all 47 built-in Dual-Engine toolkits and cleanly extensible to 48 planned toolkits.
  */
 
 import {
-  TOOLKIT_ID_ALIASES,
+  normalizeToolkitId as normalizeKnownToolkitId,
   registerKnownToolkitId,
+  resetKnownToolkitIds,
   unregisterKnownToolkitId,
 } from './toolkitIds';
 
@@ -35,7 +36,9 @@ export type FlagshipToolkitId =
   | 'prospector'
   | 'cloudy'
   | 'trident'
+  | 'yt-workbench'
   | 'galfit'
+  | 'voigtfit'
   | 'vpfit'
   | 'ppxf'
   | 'radex'
@@ -111,7 +114,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'prospect',
     minUpstreamVersion: '1.3.0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install astro-prospector python-fsps',
+    installCmd: "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy",
     canonicalDeckFilename: 'prospector_params.py',
     supportsPopout: true,
     deepLinkLabId: 'prospector',
@@ -1180,7 +1183,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'mesa_reader',
     minUpstreamVersion: '0.3.0',
     supportedInputExtensions: ['.dat', '.csv', '.hdf5'],
-    installCmd: 'pip install mesa-reader',
+    installCmd: 'pip install mesa_reader',
     canonicalDeckFilename: 'inlist_project',
     supportsPopout: true,
     deepLinkLabId: 'mesa',
@@ -1704,11 +1707,8 @@ seedFlagshipToolkits();
 
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
-  if (!cleaned) return null;
-  const canonical = TOOLKIT_ID_ALIASES[cleaned] ?? cleaned;
-  return registryMap.has(canonical) ? canonical : null;
+  const canonical = normalizeKnownToolkitId(raw);
+  return canonical && registryMap.has(canonical) ? canonical : null;
 }
 
 export function getToolkitRegistry(): readonly ExternalToolkitSpec[] {
@@ -1743,6 +1743,7 @@ export function unregisterToolkitSpec(id: string): boolean {
 
 export function resetToolkitRegistry(): void {
   registryMap.clear();
+  resetKnownToolkitIds();
   seedFlagshipToolkits();
 }
 

@@ -11,6 +11,7 @@ import {
   type BroadcastChannelLike,
   type WorkspaceSyncPayload,
 } from '../../state/workspaceRouter';
+import { normalizeToolkitId as normalizeKnownToolkitId } from '../toolkitIds';
 import {
   EXTENDED_TOOLKIT_SPECS,
   FLAGSHIP_TOOLKIT_SPECS,
@@ -237,6 +238,20 @@ describe('ExternalToolkitSpec registry', () => {
 
     assert.equal(unregisterToolkitSpec(lastSlotId), true);
     assert.equal(getToolkitById(lastSlotId), null);
+
+    // resetToolkitRegistry() must also clear dynamically registered IDs from toolkitIds.ts
+    registerToolkitSpec({
+      ...FLAGSHIP_TOOLKIT_SPECS[0],
+      id: 'custom-temp-toolkit',
+      name: 'Custom Temp Toolkit',
+    });
+    assert.equal(normalizeToolkitId('custom-temp-toolkit'), 'custom-temp-toolkit');
+    assert.equal(normalizeKnownToolkitId('custom-temp-toolkit'), 'custom-temp-toolkit');
+    resetToolkitRegistry();
+    assert.equal(getToolkitById('custom-temp-toolkit'), null);
+    assert.equal(normalizeToolkitId('custom-temp-toolkit'), null);
+    assert.equal(normalizeKnownToolkitId('custom-temp-toolkit'), null);
+    assert.equal(normalizeKnownToolkitId('cloudy'), 'cloudy');
 
     assert.throws(() => {
       registerToolkitSpec({

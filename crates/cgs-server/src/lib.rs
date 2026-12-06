@@ -4830,10 +4830,21 @@ async fn bagpipes_run_handler(
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Bagpipes request: expected a JSON object"
+            })),
+        ));
+    };
+    let preset_id = override_map
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("quiescent_z1");
     let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
         .unwrap_or_else(|_| serde_json::json!({}));
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4864,16 +4875,24 @@ async fn bagpipes_run_handler(
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
-async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
-    let mut status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
-        .await
-        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
-            active_engine: "native_rust".to_string(),
-            external_available: false,
-            external_version: None,
-            python_executable: None,
-            note: "Native Rust engine active.".to_string(),
-        });
+async fn bagpipes_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("bagpipes")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_local_bagpipes_engine_with_python(managed_py.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+        active_engine: "native_rust".to_string(),
+        external_available: false,
+        external_version: None,
+        python_executable: None,
+        note: "Native Rust engine active.".to_string(),
+    });
     status.python_executable = None;
     axum::Json(status)
 }
@@ -4888,7 +4907,15 @@ async fn prospector_run_handler(
     axum::Json<cgs_core::ProspectorRunResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Prospector request: expected a JSON object"
+            })),
+        ));
+    };
+    let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
         serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
             .unwrap_or_else(|_| serde_json::json!({}))
     } else {
@@ -4896,7 +4923,7 @@ async fn prospector_run_handler(
             .unwrap_or_else(|_| serde_json::json!({}))
     };
 
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4930,18 +4957,26 @@ async fn prospector_run_handler(
 }
 
 /// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
-async fn prospector_bridge_handler() -> Result<
+async fn prospector_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<
     axum::Json<cgs_core::ProspectorBridgeStatus>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
-        .await
-        .map_err(|err| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
-            )
-        })?;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("prospector")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_prospector_bridge_with_python(managed_py.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+        )
+    })?;
     Ok(axum::Json(status))
 }
 
@@ -5057,7 +5092,7 @@ const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+    tokio::sync::Mutex<Option<(String, std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
 > = std::sync::OnceLock::new();
 
 async fn vpfit_toolkit_run_handler(
@@ -5134,9 +5169,10 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+fn detect_vpfit_bridge_status(preferred_python: Option<&str>) -> cgs_core::VpfitBridgeStatus {
     let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
-    let vf_bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+    let vf_bridge =
+        cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge_with_python(preferred_python);
     let voigtfit_available = vf_bridge.python_voigtfit_available;
     let voigtfit_cmd = if voigtfit_available {
         Some(
@@ -5181,7 +5217,14 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+async fn vpfit_toolkit_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = cgs_core::python_env_cache_key(managed_py.as_deref());
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
     let mut headers = axum::http::HeaderMap::new();
@@ -5189,21 +5232,21 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60"),
     );
-    if let Some((cached_at, ref status)) = *guard {
-        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
             return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()));
         }
     }
     let status = match tokio::time::timeout(
         VPFIT_BRIDGE_PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+        tokio::task::spawn_blocking(move || detect_vpfit_bridge_status(managed_py.as_deref())),
     )
     .await
     {
         Ok(Ok(detected)) => detected,
         _ => fallback_vpfit_bridge_status(),
     };
-    *guard = Some((std::time::Instant::now(), status.clone()));
+    *guard = Some((cache_key, std::time::Instant::now(), status.clone()));
     (axum::http::StatusCode::OK, headers, axum::Json(status))
 }
 

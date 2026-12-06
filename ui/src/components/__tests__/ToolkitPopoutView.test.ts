@@ -1,19 +1,28 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import {
+  resetBackendsStatusCacheForTests,
+  setCachedBackendsStatus,
+} from '../../lib/backendProvenance';
 import { createToolkitPopoutActivator } from '../../lib/toolkitPopoutActivator';
 import { getToolkitById } from '../../lib/toolkitRegistry';
+import { settingsStore } from '../../state/settings';
 import { store } from '../../state/store';
 import { workspaceRouter } from '../../state/workspaceRouter';
 import { withDom } from '../../test/domHarness';
+import type { BackendsStatusPayload } from '../SettingsModal';
 import { ToolkitPopoutView } from '../ToolkitPopoutView';
 
 describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concurrency', () => {
   it('mounts toolkit companion, updates dynamic slots in-place, routes actions, and cleans up on destroy', async () => {
     const prevState = store.get();
     await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      settingsStore.reset();
       const launchedLabs: string[] = [];
       const selectedToolkits: string[] = [];
       const copied: Array<{ text: string; label: string }> = [];
+      const settingsOpenedFor: string[] = [];
       let exitCalls = 0;
       let themeToggles = 0;
 
@@ -27,6 +36,7 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
           themeToggles += 1;
         },
         onCopyText: (text, label) => copied.push({ text, label }),
+        onOpenBackendSettings: (id) => settingsOpenedFor.push(id),
       });
       document.body.appendChild(view.el);
 
@@ -34,6 +44,51 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
       assert.equal(view.el.classList.contains('active'), true);
       assert.equal(view.el.dataset.toolkitId, 'cloudy');
       assert.equal(view.getActiveToolkit()?.id, 'cloudy');
+
+      const provBtn = view.el.querySelector<HTMLButtonElement>('[data-slot="provenance-pill"]')!;
+      const provLabel = view.el.querySelector('[data-slot="provenance-label"]')!;
+      assert.ok(provBtn, 'ToolkitPopoutView must render live backend provenance pill');
+      assert.equal(provBtn.dataset.provenance, 'preview');
+      assert.equal(provLabel.textContent, 'Built-in Preview');
+
+      // Live backend probe updates provenance in-place (preserving button node identity)
+      const mockBackends: BackendsStatusPayload = {
+        ok: true,
+        python_version: '3.12.0',
+        python_executable: 'python3',
+        env_type: 'venv',
+        env_name: 'cgs',
+        total_packages: 1,
+        installed_packages: 1,
+        modes: {},
+        packages: [
+          {
+            id: 'cloudy',
+            toolkit_id: 'cloudy',
+            name: 'CLOUDY',
+            category: 'Photoionization',
+            kind: 'binary',
+            import_name: 'cloudy',
+            pip_package: 'cloudy',
+            installed: true,
+            version: '23.01',
+            mode: 'auto',
+            install_cmd: 'conda install -c conda-forge cloudy',
+          },
+        ],
+      };
+      setCachedBackendsStatus(mockBackends);
+      assert.equal(view.el.querySelector('[data-slot="provenance-pill"]'), provBtn);
+      assert.equal(provBtn.dataset.provenance, 'native');
+      assert.equal(provLabel.textContent, 'Native Upstream');
+
+      // Settings backend mode change updates provenance live
+      settingsStore.setBackendMode('cloudy', 'preview');
+      assert.equal(provBtn.dataset.provenance, 'preview');
+      assert.equal(provLabel.textContent, 'Built-in Preview');
+
+      provBtn.click();
+      assert.deepEqual(settingsOpenedFor, ['cloudy']);
 
       const targetSlot = view.el.querySelector('[data-slot="kv-target"]')!;
       const scaleSlot = view.el.querySelector('[data-slot="kv-scale"]')!;
@@ -86,6 +141,9 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
 
       // Store update after destroy must not throw
       store.patch({ activeScale: prevState.activeScale, theme: prevState.theme, ray: prevState.ray });
+      setCachedBackendsStatus(null);
+      resetBackendsStatusCacheForTests();
+      settingsStore.reset();
     });
     workspaceRouter.setActiveToolkit(null, { updateUrl: false });
   });
