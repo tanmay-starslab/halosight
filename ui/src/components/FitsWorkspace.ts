@@ -1712,7 +1712,8 @@ export class FitsWorkspace {
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
       this.opts.onFitsChange?.(file.name);
-      const fitsRedshift = parsed.redshift ?? store.get().activeObject.redshift;
+      // Do not attach unrelated active 3D object redshift to standalone dropped FITS files
+      const fitsRedshift = parsed.redshift ?? 0;
       let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
       if (parsed.pixScaleKpc && parsed.pixScaleKpc > 0) {
         halfExtentKpc = Math.max(0.1, Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc);
