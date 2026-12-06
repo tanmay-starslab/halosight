@@ -1702,38 +1702,79 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         *,
         binary: bool = False,
+        deposition: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Render a 2D temet-style field map (`POST /api/maps/render`).
 
         ``binary=True`` fetches the pixels as lossless raw floats. f32 pixels arrive as the exact
         f32 rather than its shortest decimal, so they can differ from the JSON values below f32
-        precision.
+        precision. ``deposition`` selects ``"fast"`` (default), ``"exact_cubic"``, or
+        ``"exact_wendland"``.
         """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if deposition is not None:
+            body["deposition"] = deposition
         # Default calls keep the plain signature that callers and test doubles rely on.
         return self._request_json("POST", "/api/maps/render", body, **({"binary": True} if binary else {}))
 
     def maps_fits(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        deposition: str | None = None,
         **kwargs: Any,
     ) -> bytes:
         """Render a 2D field map and return raw FITS/WCS bytes (`POST /api/maps/fits`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if deposition is not None:
+            body["deposition"] = deposition
         return self._request_bytes("POST", "/api/maps/fits", body, accept="application/fits")
 
     def maps_panel_grid(
         self,
         payload: dict[str, Any] | None = None,
+        *,
+        deposition: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if deposition is not None:
+            body["deposition"] = deposition
         return self._request_json("POST", "/api/maps/panel-grid", body)
+
+    def projections_map(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        binary: bool = False,
+        deposition: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Render multi-messenger 2D sky projection maps (`POST /api/projections/map`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        if deposition is not None:
+            body["deposition"] = deposition
+        return self._request_json("POST", "/api/projections/map", body, **({"binary": True} if binary else {}))
+
+    def projections_fits(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        deposition: str | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Export a single multi-messenger 2D sky projection map as FITS (`POST /api/projections/fits`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        if deposition is not None:
+            body["deposition"] = deposition
+        return self._request_bytes("POST", "/api/projections/fits", body, accept="application/fits")
 
     def toolkit_status(self, toolkit_id: str) -> dict[str, Any]:
         """Query dual-engine toolkit availability and status."""

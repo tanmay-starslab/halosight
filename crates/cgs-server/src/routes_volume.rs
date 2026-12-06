@@ -23,7 +23,7 @@ use cgs_core::{
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode},
     volume::{
-        voxelize_cube_raw, voxelize_cube_with, voxelize_multilevel_with_stretch,
+        voxelize_cube_raw, voxelize_multilevel_with_stretch,
         MultilevelVolumeRequest, VolumeField, VolumeRequest,
     },
     voronoi_render::{render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField},
@@ -265,7 +265,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // Stretch limits and quantization are O(N log N) on up to 256^3 voxels, so they
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
-        let cube = voxelize_cube_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
+        let cube = cgs_core::volume::try_voxelize_cube_with(
+            &loaded.snapshot,
+            &loaded.index,
+            &vreq,
+            deposition,
+        )?;
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
         let (z1, z2) = compute_stretch_limits(
@@ -281,12 +286,19 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             "u8" => quantize_with_stretch(&cube.data, stretch_mode, z1, z2, false),
             _ => cube.to_f32_le_bytes(),
         };
-        (cube, z1, z2, body)
+        Ok::<_, String>((cube, z1, z2, body))
     })
     .await;
 
     let (cube, z1, z2, body) = match res {
-        Ok(c) => c,
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -302,6 +314,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             "x-cgs-stretch",
             HeaderValue::from_static(stretch_mode.as_str()),
         );
+        headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
         insert_ionization_headers(&mut headers, model, hi_source);

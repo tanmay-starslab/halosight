@@ -911,6 +911,39 @@ def test_maps_and_jwst_presets_wrappers() -> None:
     assert fits_raw.startswith(b"SIMPLE")
 
 
+def test_client_forwards_deposition_for_maps_and_projections() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    json_calls: list[tuple[str, str, Any]] = []
+    bytes_calls: list[tuple[str, str, Any]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, **_kw: Any) -> dict[str, Any]:
+        json_calls.append((method, path, body))
+        return {"ok": True}
+
+    def fake_bytes(method: str, path: str, body: Any = None, **_kw: Any) -> bytes:
+        bytes_calls.append((method, path, body))
+        return b"SIMPLE  =                    T"
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_json), mock.patch.object(
+        c, "_request_bytes", side_effect=fake_bytes
+    ):
+        c.maps_render(field="nH", n_pix=64, deposition="exact_cubic")
+        c.maps_fits(field="nH", n_pix=64, deposition="exact_wendland")
+        c.maps_panel_grid(panels=["nH", "T"], n_pix=64, deposition="exact_cubic")
+        c.projections_map(maps=["hi_column"], size=64, deposition="exact_cubic")
+        c.projections_fits(map="hi_column", size=64, deposition="exact_wendland")
+
+    assert json_calls == [
+        ("POST", "/api/maps/render", {"field": "nH", "n_pix": 64, "deposition": "exact_cubic"}),
+        ("POST", "/api/maps/panel-grid", {"panels": ["nH", "T"], "n_pix": 64, "deposition": "exact_cubic"}),
+        ("POST", "/api/projections/map", {"maps": ["hi_column"], "size": 64, "deposition": "exact_cubic"}),
+    ]
+    assert bytes_calls == [
+        ("POST", "/api/maps/fits", {"field": "nH", "n_pix": 64, "deposition": "exact_wendland"}),
+        ("POST", "/api/projections/fits", {"map": "hi_column", "size": 64, "deposition": "exact_wendland"}),
+    ]
+
+
 def test_client_rejects_nan_and_inf_in_json_bodies_and_rpc() -> None:
     c = CgsClient("http://127.0.0.1:8790")
     with pytest.raises(ValueError):

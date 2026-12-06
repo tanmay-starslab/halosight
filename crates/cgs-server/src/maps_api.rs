@@ -262,6 +262,9 @@ pub struct PanelGridApiRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
     /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
@@ -373,6 +376,15 @@ pub async fn maps_panel_grid_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let deposition = match Deposition::from_name(dep_name) {
+        Some(d) => d,
+        None => {
+            return *bad_request(format!(
+                "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+            ));
+        }
+    };
     let loaded = if parsed_panels
         .iter()
         .any(|p| matches!(p, PanelKind::StarsGri { .. }))
@@ -394,6 +406,7 @@ pub async fn maps_panel_grid_handler(
             box_rvir,
             depth_kpc,
             resolution,
+            deposition,
             model,
         };
         render_panel_grid(&loaded.snapshot, &grid_req)
@@ -513,6 +526,84 @@ mod tests {
         let (status, _) = post(
             "/api/maps/render",
             serde_json::json!({ "n_pix": 16, "demo_scale": "cgm", "deposition": "nope" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // FITS provenance: fast omits DEPOSIT card; exact records DEPOSIT = 'exact_cubic'.
+        let (status, fast_fits) = post(
+            "/api/maps/fits",
+            serde_json::json!({ "field": "nH", "method": "column", "n_pix": 16, "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&fast_fits[..2880]).contains("DEPOSIT "));
+
+        let (status, exact_fits) = post(
+            "/api/maps/fits",
+            serde_json::json!({
+                "field": "nH", "method": "column", "n_pix": 16,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&exact_fits[..2880]).contains("DEPOSIT = 'exact_cubic'"));
+
+        // Panel grid accepts deposition and rejects unknown names.
+        let (status, bytes) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nH", "T"], "resolution": 16,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let grid_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(grid_json["panels"][0]["deposition"], "exact_cubic");
+        assert_eq!(grid_json["panels"][1]["deposition"], "exact_cubic");
+
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nH"], "resolution": 16,
+                "demo_scale": "cgm", "deposition": "nope"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Projections endpoints accept deposition and record FITS provenance.
+        let (status, bytes) = post(
+            "/api/projections/map",
+            serde_json::json!({
+                "maps": ["hi_column"], "size": 32,
+                "demo_scale": "cgm", "deposition": "exact_cubic"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let proj_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(proj_json["deposition"], "exact_cubic");
+
+        let (status, proj_fits) = post(
+            "/api/projections/fits",
+            serde_json::json!({
+                "map": "hi_column", "size": 32,
+                "demo_scale": "cgm", "deposition": "exact_wendland"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&proj_fits[..2880]).contains("DEPOSIT = 'exact_wendland'"));
+
+        let (status, _) = post(
+            "/api/projections/map",
+            serde_json::json!({
+                "maps": ["hi_column"], "size": 32,
+                "demo_scale": "cgm", "deposition": "nope"
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

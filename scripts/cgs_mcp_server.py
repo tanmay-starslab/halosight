@@ -700,6 +700,11 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
                 "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
                 "scale": {"type": "string", "description": "Object scale (ISM, CGM, ICM, IGM)."},
+                "deposition": {
+                    "type": "string",
+                    "enum": ["fast", "exact_cubic", "exact_wendland"],
+                    "description": "SPH kernel deposition method ('fast' default, 'exact_cubic', or 'exact_wendland').",
+                },
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/maps/render.",
@@ -726,6 +731,11 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
                 "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
                 "scale": {"type": "string", "description": "Object scale (ISM, CGM, ICM, IGM)."},
+                "deposition": {
+                    "type": "string",
+                    "enum": ["fast", "exact_cubic", "exact_wendland"],
+                    "description": "SPH kernel deposition method ('fast' default, 'exact_cubic', or 'exact_wendland').",
+                },
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/maps/fits.",
@@ -765,6 +775,11 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "n_pix": {"type": "integer", "description": "Per-panel square resolution in pixels."},
                 "box_rvir": {"type": "number", "description": "Shared full box width in units of R_200c."},
                 "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "deposition": {
+                    "type": "string",
+                    "enum": ["fast", "exact_cubic", "exact_wendland"],
+                    "description": "SPH kernel deposition method ('fast' default, 'exact_cubic', or 'exact_wendland').",
+                },
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/maps/panel-grid.",

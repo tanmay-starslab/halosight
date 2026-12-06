@@ -5,10 +5,12 @@ import {
   DEFAULT_MAP_STATE,
   buildMapFields,
   buildMapRequest,
+  depositionApplies,
   ionSourceTag,
   lutOffset,
   mapErrorText,
   weightApplies,
+  type MapDepositionUi,
   type MapMethodUi,
   type MapRenderBody,
   type MapUiState,
@@ -127,6 +129,7 @@ export class MapPanel {
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private weightSel!: HTMLSelectElement;
+  private depositionSel!: HTMLSelectElement;
   private widthVal!: HTMLElement;
 
   constructor() {
@@ -183,6 +186,16 @@ export class MapPanel {
             s.view,
           )}</select>
         </label>
+        <label class="analysis-field" data-tooltip="Kernel deposition">
+          <select class="analysis-select" data-map="deposition" aria-label="Kernel deposition">${opts(
+            [
+              ['fast', 'Fast'],
+              ['exact_cubic', 'Exact M4'],
+              ['exact_wendland', 'Exact C2'],
+            ],
+            s.deposition,
+          )}</select>
+        </label>
         <label class="analysis-field" data-tooltip="Width in virial radii">
           <input type="range" class="studio-range" data-map="width" aria-label="Map width in virial radii"
             min="0.25" max="4" step="0.25" value="${s.widthRvir}" style="width:72px;" />
@@ -204,21 +217,23 @@ export class MapPanel {
     this.canvas = this.el.querySelector('canvas')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.weightSel = this.el.querySelector('[data-map="weight"]')!;
+    this.depositionSel = this.el.querySelector('[data-map="deposition"]')!;
     this.widthVal = this.el.querySelector('[data-map="width-val"]')!;
     this.syncControls();
 
-    const bindSelect = (key: 'field' | 'method' | 'weight' | 'view') => {
+    const bindSelect = (key: 'field' | 'method' | 'weight' | 'view' | 'deposition') => {
       const sel = this.el.querySelector<HTMLSelectElement>(`[data-map="${key}"]`)!;
       sel.addEventListener('change', () => {
         if (key === 'field') this.state.field = sel.value;
         if (key === 'method') this.state.method = sel.value as MapMethodUi;
         if (key === 'weight') this.state.weight = sel.value as MapWeightUi;
         if (key === 'view') this.state.view = sel.value as MapViewUi;
+        if (key === 'deposition') this.state.deposition = sel.value as MapDepositionUi;
         this.syncControls();
         this.refresh();
       });
     };
-    (['field', 'method', 'weight', 'view'] as const).forEach(bindSelect);
+    (['field', 'method', 'weight', 'view', 'deposition'] as const).forEach(bindSelect);
     const width = this.el.querySelector<HTMLInputElement>('[data-map="width"]')!;
     width.addEventListener('input', () => {
       this.state.widthRvir = Number(width.value);
@@ -235,7 +250,9 @@ export class MapPanel {
   }
 
   private syncControls(): void {
-    this.weightSel.disabled = !weightApplies(this.body());
+    const body = this.body();
+    this.weightSel.disabled = !weightApplies(body);
+    this.depositionSel.disabled = !depositionApplies(body);
     this.widthVal.innerHTML = `${this.state.widthRvir.toFixed(2)} R<sub>vir</sub>`;
   }
 
