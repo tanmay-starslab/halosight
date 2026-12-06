@@ -1,0 +1,449 @@
+//! Cross-path ingest parity tests comparing pure-Rust (`universal_import` / `io::schema`)
+//! against the Python HDF5 bridge (`scripts/hdf5_mmap_bridge.py`) on identical inputs.
+
+use cgs_core::io::schema::SimCodeKind;
+use cgs_core::universal_import::{
+    convert_to_gas_snapshot, detect_dataset_format, parse_gadget_swift_json, DatasetFormat,
+    SchemaMapping, UnitConversionSpec,
+};
+use cgs_core::{load_hdf5_subvolume, SubvolumeFilter};
+use std::process::Command;
+
+fn python_exe() -> String {
+    std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into())
+}
+
+fn run_python_script(code: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new(python_exe());
+    cmd.arg("-c").arg(code);
+    for a in args {
+        cmd.arg(a);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => Some(o),
+        other => {
+            let why = match other {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                "CGS_REQUIRE_H5 is set but Python HDF5 parity helper failed: {why}"
+            );
+            eprintln!("skipping cross-path HDF5 parity test (needs python3 + numpy + h5py): {why}");
+            None
+        }
+    }
+}
+
+#[test]
+fn test_eagle_vs_swift_and_git_commit_schema_parity() {
+    // Classic EAGLE has Units + Cosmology + singular SmoothingLength + ElementAbundance:
+    // must classify as Eagle, NOT Swift.
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &[
+                "Coordinates",
+                "Density",
+                "InternalEnergy",
+                "Mass",
+                "SmoothingLength",
+                "SmoothedMetallicity",
+                "SmoothedElementAbundance/Carbon",
+            ],
+            &["Header", "Units", "Cosmology", "Constants", "PartType0"],
+            &["BoxSize", "Redshift", "HubbleParam"],
+        ),
+        SimCodeKind::Eagle
+    );
+
+    // SWIFT has Units + Cosmology + plural SmoothingLengths (or InternalEnergies / MetalMassFractions):
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &[
+                "Coordinates",
+                "Densities",
+                "InternalEnergies",
+                "Masses",
+                "SmoothingLengths",
+                "SmoothedElementMassFractions",
+            ],
+            &["Header", "Units", "Cosmology", "HydroScheme", "PartType0"],
+            &["BoxSize", "Redshift"],
+        ),
+        SimCodeKind::Swift
+    );
+
+    // Gadget-4 with Git_commit and without SmoothingLength must classify as Gadget4, NOT ArepoTng.
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &["Coordinates", "Density", "InternalEnergy", "Masses"],
+            &["Header", "Parameters", "PartType0"],
+            &["BoxSize", "Git_commit", "HubbleParam"],
+        ),
+        SimCodeKind::Gadget4
+    );
+
+    // Athena++, RAMSES, and Enzo with Git_commit must NOT be hijacked by ArepoTng.
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &["rho", "press"],
+            &["MeshBlock"],
+            &[
+                "Git_commit",
+                "RootGridX1",
+                "RootGridSize",
+                "MeshBlockSize",
+                "DatasetNames",
+                "VariableNames",
+            ],
+        ),
+        SimCodeKind::AthenaGrid
+    );
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &["Coordinates", "Density"],
+            &["Header", "hydro"],
+            &["Git_commit"],
+        ),
+        SimCodeKind::RamsesAmr
+    );
+    assert_eq!(
+        SimCodeKind::detect_from_hdf5_schema(
+            &[],
+            &["Grid00000001"],
+            &["Git_commit"],
+        ),
+        SimCodeKind::EnzoGrid
+    );
+
+    // DatasetFormat::from_id("eagle") uses Gadget4Arepo (Gadget-h scaling), not SwiftHdf5.
+    assert_eq!(DatasetFormat::from_id("eagle"), Some(DatasetFormat::Gadget4Arepo));
+    assert_eq!(DatasetFormat::from_id("swift_eagle"), Some(DatasetFormat::SwiftHdf5));
+}
+
+#[test]
+fn test_universal_import_missing_xhi_leaves_zero_for_cloudy_ie() {
+    let payload = serde_json::json!({
+        "sim_code": "EAGLE",
+        "Header": {
+            "Redshift": 0.5,
+            "HubbleParam": 0.6777,
+            "Omega0": 0.307,
+            "OmegaLambda": 0.693,
+            "ComovingIntegrationOn": 1,
+            "BoxSize": 1000.0
+        },
+        "Units": {
+            "UnitLength_in_cm": 3.085_677_581_491_367e21,
+            "UnitMass_in_g": 1.988_409_870_698_051e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5
+        },
+        "Cosmology": {
+            "Omega_m": 0.307,
+            "Omega_lambda": 0.693,
+            "h": 0.6777
+        },
+        "PartType0": {
+            "Coordinates": [[100.0, 100.0, 100.0], [110.0, 100.0, 100.0]],
+            "Velocities": [[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]],
+            "Density": [1.0e-5, 5.0e-6],
+            "Temperature": [1.0e4, 2.0e5],
+            "Masses": [1.0e-5, 1.0e-5],
+            "SmoothingLength": [2.0, 2.0],
+            "SmoothedMetallicity": [0.0127, 0.00635]
+        }
+    });
+    let json_text = payload.to_string();
+    let det = detect_dataset_format(Some("eagle_snap_028.json"), json_text.as_bytes());
+    assert_eq!(
+        det.format,
+        DatasetFormat::Gadget4Arepo,
+        "classic EAGLE JSON with Units+Cosmology must not be misclassified as SWIFT"
+    );
+
+    let raw = parse_gadget_swift_json(&json_text, "eagle_snap_028.json").expect("parse EAGLE JSON");
+    assert_eq!(raw.detection.format, DatasetFormat::Gadget4Arepo);
+    assert!(
+        raw.inferred_units.little_h_scaling,
+        "classic EAGLE must keep little_h_scaling=true"
+    );
+
+    let mapping = SchemaMapping {
+        x: Some("PartType0/Coordinates[x]".into()),
+        y: Some("PartType0/Coordinates[y]".into()),
+        z: Some("PartType0/Coordinates[z]".into()),
+        vx: Some("PartType0/Velocities[x]".into()),
+        vy: Some("PartType0/Velocities[y]".into()),
+        vz: Some("PartType0/Velocities[z]".into()),
+        density: Some("PartType0/Density".into()),
+        temperature: Some("PartType0/Temperature".into()),
+        mass: Some("PartType0/Masses".into()),
+        metallicity: Some("PartType0/SmoothedMetallicity".into()),
+        hsml: Some("PartType0/SmoothingLength".into()),
+        x_hi: None,
+        ..Default::default()
+    };
+    let (snap, _diag) =
+        convert_to_gas_snapshot(&raw, &mapping, &raw.inferred_units, Some("eagle_test"))
+            .expect("convert EAGLE");
+
+    for i in 0..snap.len() {
+        assert_eq!(snap.x_hi[i], 0.0, "missing x_HI must stay 0.0");
+        assert_eq!(
+            snap.snapshot_x_hi(i),
+            None,
+            "missing x_HI must delegate to CLOUDY IE rather than synthetic CIE"
+        );
+    }
+}
+
+#[test]
+fn test_rust_vs_python_swift_and_eagle_ingest_parity() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cgs_cross_path_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let swift_h5 = tmp_dir.join("swift_parity.hdf5");
+    let eagle_h5 = tmp_dir.join("eagle_parity.hdf5");
+
+    let writer = r#"
+import sys, h5py, numpy as np
+swift_path, eagle_path = sys.argv[1], sys.argv[2]
+kpc_cm = 3.0856775814913673e21
+mpc_cm = 1000.0 * kpc_cm
+msun_g = 1.988409870698051e33
+u_mass = 1.0e10 * msun_g
+
+# 1. SWIFT with SmoothedElementMassFractions (9 cols: H, He, C, N, O, Ne, Mg, Si, Fe)
+with h5py.File(swift_path, "w") as f:
+    hdr = f.create_group("Header")
+    hdr.attrs["Redshift"] = 1.0
+    hdr.attrs["Scale-factor"] = 0.5
+    hdr.attrs["BoxSize"] = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    hdr.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+    hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+    hdr.attrs["NumFilesPerSnapshot"] = 1
+    hdr.attrs["Cosmological run"] = 1
+    code = f.create_group("Code")
+    code.attrs["Code"] = "SWIFT"
+    units = f.create_group("Units")
+    units.attrs["Unit length in cgs (U_L)"] = mpc_cm
+    units.attrs["Unit mass in cgs (U_M)"] = u_mass
+    units.attrs["Unit time in cgs (U_t)"] = mpc_cm / 1.0e5
+    cosmo = f.create_group("Cosmology")
+    cosmo.attrs["h"] = 0.6777
+    cosmo.attrs["Omega_m"] = 0.307
+    cosmo.attrs["Omega_lambda"] = 0.693
+    cosmo.attrs["Redshift"] = 1.0
+    cosmo.attrs["Scale-factor"] = 0.5
+    hs = f.create_group("HydroScheme")
+    hs.attrs["Kernel function"] = "Cubic spline (M4)"
+    p0 = f.create_group("PartType0")
+    p0.create_dataset("Coordinates", data=np.array([[0.10, 0.10, 0.10], [0.12, 0.10, 0.10], [0.10, 0.12, 0.10], [0.10, 0.10, 0.12]], dtype=np.float64))
+    p0.create_dataset("Velocities", data=np.zeros((4, 3), dtype=np.float64))
+    p0.create_dataset("Densities", data=np.array([2.0e3, 3.0e3, 4.0e3, 5.0e3], dtype=np.float64))
+    p0.create_dataset("InternalEnergies", data=np.array([100.0, 200.0, 300.0, 400.0], dtype=np.float64))
+    p0.create_dataset("Masses", data=np.array([1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5], dtype=np.float64))
+    p0.create_dataset("SmoothingLengths", data=np.array([0.004, 0.004, 0.004, 0.004], dtype=np.float64))
+    p0.create_dataset("SmoothedMetalMassFractions", data=np.full(4, 0.0127, dtype=np.float64))
+    elems = np.tile(np.array([0.75, 0.24, 0.002, 0.0006, 0.005, 0.0012, 0.0006, 0.00065, 0.0012], dtype=np.float64), (4, 1))
+    p0.create_dataset("SmoothedElementMassFractions", data=elems)
+
+# 2. Classic EAGLE with Units + Cosmology groups
+with h5py.File(eagle_path, "w") as f:
+    hdr = f.create_group("Header")
+    hdr.attrs["Redshift"] = 1.0
+    hdr.attrs["ExpansionFactor"] = 0.5
+    hdr.attrs["HubbleParam"] = 0.7
+    hdr.attrs["Omega0"] = 0.307
+    hdr.attrs["OmegaLambda"] = 0.693
+    hdr.attrs["ComovingIntegrationOn"] = 1
+    hdr.attrs["BoxSize"] = 1000.0
+    hdr.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+    hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+    hdr.attrs["NumFilesPerSnapshot"] = 1
+    units = f.create_group("Units")
+    units.attrs["UnitLength_in_cm"] = kpc_cm
+    units.attrs["UnitMass_in_g"] = u_mass
+    units.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+    cosmo = f.create_group("Cosmology")
+    cosmo.attrs["h"] = 0.7
+    cosmo.attrs["Omega_m"] = 0.307
+    cosmo.attrs["Omega_lambda"] = 0.693
+    p0 = f.create_group("PartType0")
+    p0.create_dataset("Coordinates", data=np.array([[100.0, 100.0, 100.0], [110.0, 100.0, 100.0], [100.0, 110.0, 100.0], [100.0, 100.0, 110.0]], dtype=np.float64))
+    p0.create_dataset("Velocities", data=np.zeros((4, 3), dtype=np.float64))
+    p0.create_dataset("Density", data=np.array([1.0e-6, 2.0e-6, 3.0e-6, 4.0e-6], dtype=np.float64))
+    p0.create_dataset("Temperature", data=np.array([1.0e4, 2.0e4, 5.0e4, 1.0e5], dtype=np.float64))
+    p0.create_dataset("Mass", data=np.array([1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5], dtype=np.float64))
+    p0.create_dataset("SmoothingLength", data=np.array([5.0, 5.0, 5.0, 5.0], dtype=np.float64))
+    p0.create_dataset("SmoothedMetallicity", data=np.full(4, 0.0127, dtype=np.float64))
+    ea = p0.create_group("SmoothedElementAbundance")
+    ea.create_dataset("Carbon", data=np.full(4, 0.002, dtype=np.float64))
+"#;
+
+    if run_python_script(
+        writer,
+        &[swift_h5.to_str().unwrap(), eagle_h5.to_str().unwrap()],
+    )
+    .is_none()
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    }
+
+    // Load both via Python bridge -> CGS1 -> Rust GasSnapshot
+    let (py_swift, _) =
+        load_hdf5_subvolume(&swift_h5, &SubvolumeFilter::default()).expect("load SWIFT via bridge");
+    let (py_eagle, _) =
+        load_hdf5_subvolume(&eagle_h5, &SubvolumeFilter::default()).expect("load EAGLE via bridge");
+
+    // Verify SWIFT element_abundances are populated by the Python bridge
+    let swift_el = py_swift
+        .element_abundances
+        .as_ref()
+        .expect("SWIFT SmoothedElementMassFractions must populate element_abundances");
+    assert!((swift_el.c_frac[0] as f64 - 0.002).abs() < 1e-6);
+    assert!((swift_el.o_frac[0] as f64 - 0.005).abs() < 1e-6);
+    assert!((swift_el.fe_frac[0] as f64 - 0.0012).abs() < 1e-6);
+    assert!((swift_el.h_mass_fraction(0) - 0.75).abs() < 1e-6);
+
+    // Build identical SWIFT JSON for pure-Rust universal_import and assert parity with Python bridge
+    let swift_json = serde_json::json!({
+        "sim_code": "SWIFT",
+        "Header": {
+            "Redshift": 1.0,
+            "Scale-factor": 0.5,
+            "BoxSize": [1.0, 1.0, 1.0],
+            "Cosmological run": 1
+        },
+        "Units": {
+            "Unit length in cgs (U_L)": 3.085_677_581_491_367e24,
+            "Unit mass in cgs (U_M)": 1.988_409_870_698_051e43,
+            "Unit time in cgs (U_t)": 3.085_677_581_491_367e19
+        },
+        "Cosmology": {
+            "h": 0.6777,
+            "Omega_m": 0.307,
+            "Omega_lambda": 0.693,
+            "Redshift": 1.0,
+            "Scale-factor": 0.5
+        },
+        "HydroScheme": {
+            "Kernel function": "Cubic spline (M4)"
+        },
+        "PartType0": {
+            "Coordinates": [[0.10, 0.10, 0.10], [0.12, 0.10, 0.10], [0.10, 0.12, 0.10], [0.10, 0.10, 0.12]],
+            "Velocities": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "Densities": [2.0e3, 3.0e3, 4.0e3, 5.0e3],
+            "InternalEnergies": [100.0, 200.0, 300.0, 400.0],
+            "Masses": [1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5],
+            "SmoothingLengths": [0.004, 0.004, 0.004, 0.004],
+            "SmoothedMetalMassFractions": [0.0127, 0.0127, 0.0127, 0.0127]
+        }
+    });
+    let raw_swift = parse_gadget_swift_json(&swift_json.to_string(), "swift_parity.json")
+        .expect("parse SWIFT JSON");
+    let swift_map = SchemaMapping {
+        x: Some("PartType0/Coordinates[x]".into()),
+        y: Some("PartType0/Coordinates[y]".into()),
+        z: Some("PartType0/Coordinates[z]".into()),
+        vx: Some("PartType0/Velocities[x]".into()),
+        vy: Some("PartType0/Velocities[y]".into()),
+        vz: Some("PartType0/Velocities[z]".into()),
+        density: Some("PartType0/Densities".into()),
+        temperature: Some("PartType0/InternalEnergies".into()),
+        mass: Some("PartType0/Masses".into()),
+        metallicity: Some("PartType0/SmoothedMetalMassFractions".into()),
+        hsml: Some("PartType0/SmoothingLengths".into()),
+        ..Default::default()
+    };
+    let mut swift_units: UnitConversionSpec = raw_swift.inferred_units.clone();
+    swift_units.hydrogen_mass_fraction = 0.75; // matches SmoothedElementMassFractions[:, 0]
+    let (rust_swift, _) =
+        convert_to_gas_snapshot(&raw_swift, &swift_map, &swift_units, Some("swift_parity"))
+            .expect("convert SWIFT");
+
+    assert_eq!(rust_swift.len(), py_swift.len());
+    for i in 0..py_swift.len() {
+        let rel_m = ((rust_swift.mass_msun[i] - py_swift.mass_msun[i]) / py_swift.mass_msun[i]).abs();
+        assert!(rel_m < 1e-5, "SWIFT mass mismatch at {i}: rust={} py={}", rust_swift.mass_msun[i], py_swift.mass_msun[i]);
+        let rel_h = ((rust_swift.hsml_kpc[i] - py_swift.hsml_kpc[i]) / py_swift.hsml_kpc[i]).abs();
+        assert!(rel_h < 1e-5, "SWIFT hsml support mismatch at {i}: rust={} py={}", rust_swift.hsml_kpc[i], py_swift.hsml_kpc[i]);
+        let rel_nh = ((rust_swift.nh_cm3[i] - py_swift.nh_cm3[i]) / py_swift.nh_cm3[i]).abs();
+        assert!(rel_nh < 1e-5, "SWIFT n_H mismatch at {i}: rust={} py={}", rust_swift.nh_cm3[i], py_swift.nh_cm3[i]);
+        assert_eq!(rust_swift.x_hi[i], py_swift.x_hi[i], "SWIFT missing x_hi parity");
+    }
+
+    // Also verify EAGLE mass/hsml/nh/x_hi parity between Rust and Python bridge
+    let eagle_json = serde_json::json!({
+        "sim_code": "EAGLE",
+        "Header": {
+            "Redshift": 1.0,
+            "HubbleParam": 0.7,
+            "Omega0": 0.307,
+            "OmegaLambda": 0.693,
+            "ComovingIntegrationOn": 1,
+            "BoxSize": 1000.0
+        },
+        "Units": {
+            "UnitLength_in_cm": 3.085_677_581_491_367e21,
+            "UnitMass_in_g": 1.988_409_870_698_051e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5
+        },
+        "Cosmology": {
+            "h": 0.7,
+            "Omega_m": 0.307,
+            "Omega_lambda": 0.693
+        },
+        "PartType0": {
+            "Coordinates": [[100.0, 100.0, 100.0], [110.0, 100.0, 100.0], [100.0, 110.0, 100.0], [100.0, 100.0, 110.0]],
+            "Velocities": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "Density": [1.0e-6, 2.0e-6, 3.0e-6, 4.0e-6],
+            "Temperature": [1.0e4, 2.0e4, 5.0e4, 1.0e5],
+            "Mass": [1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5],
+            "SmoothingLength": [5.0, 5.0, 5.0, 5.0],
+            "SmoothedMetallicity": [0.0127, 0.0127, 0.0127, 0.0127]
+        }
+    });
+    let raw_eagle = parse_gadget_swift_json(&eagle_json.to_string(), "eagle_parity.json")
+        .expect("parse EAGLE JSON");
+    let eagle_map = SchemaMapping {
+        x: Some("PartType0/Coordinates[x]".into()),
+        y: Some("PartType0/Coordinates[y]".into()),
+        z: Some("PartType0/Coordinates[z]".into()),
+        vx: Some("PartType0/Velocities[x]".into()),
+        vy: Some("PartType0/Velocities[y]".into()),
+        vz: Some("PartType0/Velocities[z]".into()),
+        density: Some("PartType0/Density".into()),
+        temperature: Some("PartType0/Temperature".into()),
+        mass: Some("PartType0/Mass".into()),
+        metallicity: Some("PartType0/SmoothedMetallicity".into()),
+        hsml: Some("PartType0/SmoothingLength".into()),
+        ..Default::default()
+    };
+    let (rust_eagle, _) = convert_to_gas_snapshot(
+        &raw_eagle,
+        &eagle_map,
+        &raw_eagle.inferred_units,
+        Some("eagle_parity"),
+    )
+    .expect("convert EAGLE");
+
+    assert_eq!(rust_eagle.len(), py_eagle.len());
+    for i in 0..py_eagle.len() {
+        let rel_m = ((rust_eagle.mass_msun[i] - py_eagle.mass_msun[i]) / py_eagle.mass_msun[i]).abs();
+        assert!(rel_m < 1e-5, "EAGLE mass mismatch at {i}: rust={} py={}", rust_eagle.mass_msun[i], py_eagle.mass_msun[i]);
+        let rel_h = ((rust_eagle.hsml_kpc[i] - py_eagle.hsml_kpc[i]) / py_eagle.hsml_kpc[i]).abs();
+        assert!(rel_h < 1e-5, "EAGLE hsml mismatch at {i}: rust={} py={}", rust_eagle.hsml_kpc[i], py_eagle.hsml_kpc[i]);
+        let rel_nh = ((rust_eagle.nh_cm3[i] - py_eagle.nh_cm3[i]) / py_eagle.nh_cm3[i]).abs();
+        assert!(rel_nh < 1e-5, "EAGLE n_H mismatch at {i}: rust={} py={}", rust_eagle.nh_cm3[i], py_eagle.nh_cm3[i]);
+        let rel_t = ((rust_eagle.temp_k[i] - py_eagle.temp_k[i]) / py_eagle.temp_k[i]).abs();
+        assert!(rel_t < 1e-5, "EAGLE temp mismatch at {i}: rust={} py={}", rust_eagle.temp_k[i], py_eagle.temp_k[i]);
+        assert_eq!(rust_eagle.x_hi[i], py_eagle.x_hi[i], "EAGLE missing x_hi parity");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
