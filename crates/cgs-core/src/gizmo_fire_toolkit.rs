@@ -36,13 +36,13 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 /// Gravitational constant in kpc (km/s)^2 / M_sun.
-pub const G_KPC_KMS2_MSUN: f64 = 4.3009172706e-6;
+pub const G_KPC_KMS2_MSUN: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 /// Planck18 Hubble constant H0 in km/s/Mpc.
-pub const PLANCK18_H0: f64 = 67.4;
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Planck18 matter density parameter Omega_m0.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Planck18 dark energy density parameter Omega_L0.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Seconds per year.
 const SEC_PER_YR: f64 = 3.15576e7;
 /// Core-collapse supernova energy in erg.
