@@ -116,6 +116,8 @@ export interface RamsesBridgeStatus {
   ramses_version: string | null;
   pymses_available: boolean;
   pymses_version: string | null;
+  osyris_available: boolean;
+  osyris_version: string | null;
   yt_available: boolean;
   yt_version: string | null;
   default_engine: string;
@@ -163,10 +165,10 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
     boxLenMpcH: 25.0,
     redshift: 2.0,
     levelmin: 8,
-    levelmax: 18,
+    levelmax: 20,
     mRefine: 8.0,
     jeansNcells: 4,
-    tFloorK: 100.0,
+    tFloorK: 200.0,
     gammaPoly: 2.0,
     nStarCm3: 10.0,
     machNumber: 6.5,
@@ -184,10 +186,10 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
     boxLenMpcH: 0.06,
     redshift: 0.0,
     levelmin: 7,
-    levelmax: 15,
+    levelmax: 16,
     mRefine: 8.0,
     jeansNcells: 8,
-    tFloorK: 50.0,
+    tFloorK: 100.0,
     gammaPoly: 2.0,
     nStarCm3: 50.0,
     machNumber: 10.0,
@@ -226,10 +228,10 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
     boxLenMpcH: 10.0,
     redshift: 7.0,
     levelmin: 8,
-    levelmax: 16,
+    levelmax: 17,
     mRefine: 8.0,
     jeansNcells: 4,
-    tFloorK: 200.0,
+    tFloorK: 300.0,
     gammaPoly: 2.0,
     nStarCm3: 5.0,
     machNumber: 8.0,
@@ -247,11 +249,11 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
     boxLenMpcH: 50.0,
     redshift: 0.1,
     levelmin: 7,
-    levelmax: 15,
+    levelmax: 16,
     mRefine: 8.0,
     jeansNcells: 4,
     tFloorK: 10000.0,
-    gammaPoly: 1.667,
+    gammaPoly: 2.0,
     nStarCm3: 0.1,
     machNumber: 1.8,
     virialAlpha: 3.5,
@@ -382,13 +384,28 @@ function ensureStyles(): void {
     }
     .ramses-field { display: flex; flex-direction: column; gap: 4px; }
     .ramses-field label { font-size: 12px; color: var(--text-secondary, #cbd5e1); font-weight: 500; }
-    .ramses-field select, .ramses-field input[type="text"] {
+    .ramses-field select, .ramses-field input[type="text"], .ramses-field input[type="number"] {
       background: var(--bg-canvas, #131d31);
       color: var(--text-primary, #f1f5f9);
       border: 1px solid var(--border-strong, rgba(120, 165, 225, 0.28));
       border-radius: 6px;
       padding: 6px 8px;
       font-size: 12px;
+      min-width: 0;
+    }
+    .ramses-grid2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .ramses-upstream-box {
+      border: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.2));
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: var(--bg-surface-2, rgba(18, 28, 46, 0.45));
     }
     .ramses-slider { display: flex; flex-direction: column; gap: 3px; }
     .ramses-slider-head {
@@ -529,10 +546,15 @@ function ensureStyles(): void {
       color: #0369a1;
     }
     [data-theme='light'] .ramses-field select,
-    [data-theme='light'] .ramses-field input[type="text"] {
+    [data-theme='light'] .ramses-field input[type="text"],
+    [data-theme='light'] .ramses-field input[type="number"] {
       background: #ffffff;
       color: #141821;
       border-color: rgba(17, 19, 24, 0.22);
+    }
+    [data-theme='light'] .ramses-upstream-box {
+      background: #f0f0ea;
+      border-color: rgba(17, 19, 24, 0.14);
     }
     [data-theme='light'] .ramses-slider-head span,
     [data-theme='light'] .ramses-kpi-sub {
@@ -583,6 +605,7 @@ export class RamsesToolkitModal {
   private installBusy = false;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
+  private upstreamAbort: AbortController | null = null;
   private runGen = 0;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private previousFocus: HTMLElement | null = null;
@@ -621,8 +644,8 @@ export class RamsesToolkitModal {
     }
     this.isOpenFlag = true;
     this.root.hidden = false;
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.root.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.syncControlsFromParams();
     this.bindGlobalListeners();
     uisfx.play('popover-open');
@@ -635,7 +658,7 @@ export class RamsesToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.focusTrap?.deactivate({ restoreFocus: false });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.clearTimersAndRequests();
@@ -644,7 +667,7 @@ export class RamsesToolkitModal {
       this.root.hidden = true;
       this.root.setAttribute('aria-hidden', 'true');
     }
-    if (this.previousFocus && document.contains(this.previousFocus)) {
+    if (!opts?.silent && this.previousFocus && document.contains(this.previousFocus)) {
       this.previousFocus.focus();
     }
     this.previousFocus = null;
@@ -675,13 +698,15 @@ export class RamsesToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
   }
 
   private bindGlobalListeners(): void {
     this.unbindGlobalListeners();
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (!this.isOpenFlag || !this.root) return;
-      if (!e.defaultPrevented && e.key === 'Escape') {
+      if (!this.isOpenFlag || !this.root || e.defaultPrevented) return;
+      if (e.key === 'Escape') {
         consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
@@ -774,6 +799,17 @@ export class RamsesToolkitModal {
               <input id="ramses-run-name" type="text" data-param="runName" value="cosmo_zoom_cgm" maxlength="48" />
             </div>
 
+            <div class="ramses-grid2">
+              <div class="ramses-field">
+                <label for="ramses-boxlen">Box Size (Mpc/h or Mpc)</label>
+                <input id="ramses-boxlen" type="number" min="0.0001" max="500" step="any" value="25" data-param="boxLenMpcH" />
+              </div>
+              <div class="ramses-field">
+                <label for="ramses-redshift">Redshift z</label>
+                <input id="ramses-redshift" type="number" min="0" max="20" step="0.1" value="2" data-param="redshift" />
+              </div>
+            </div>
+
             <div class="ramses-slider">
               <div class="ramses-slider-head">
                 <label for="ramses-lmin">Coarse Level (levelmin)</label>
@@ -785,9 +821,17 @@ export class RamsesToolkitModal {
             <div class="ramses-slider">
               <div class="ramses-slider-head">
                 <label for="ramses-lmax">Finest Level (levelmax)</label>
-                <span data-val="levelmax">18</span>
+                <span data-val="levelmax">20</span>
               </div>
-              <input id="ramses-lmax" type="range" min="6" max="24" step="1" value="18" data-param="levelmax" />
+              <input id="ramses-lmax" type="range" min="5" max="24" step="1" value="20" data-param="levelmax" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-mrefine">Mass Refine Threshold m<sub>refine</sub></label>
+                <span data-val="mRefine">8.0</span>
+              </div>
+              <input id="ramses-mrefine" type="range" min="1" max="64" step="0.5" value="8" data-param="mRefine" />
             </div>
 
             <div class="ramses-slider">
@@ -801,9 +845,9 @@ export class RamsesToolkitModal {
             <div class="ramses-slider">
               <div class="ramses-slider-head">
                 <label for="ramses-tfloor">Polytropic Floor T<sub>floor</sub> (K)</label>
-                <span data-val="tFloorK">100</span>
+                <span data-val="tFloorK">200</span>
               </div>
-              <input id="ramses-tfloor" type="range" min="10" max="10000" step="10" value="100" data-param="tFloorK" />
+              <input id="ramses-tfloor" type="range" min="10" max="10000" step="10" value="200" data-param="tFloorK" />
             </div>
 
             <div class="ramses-slider">
@@ -812,6 +856,11 @@ export class RamsesToolkitModal {
                 <span data-val="gammaPoly">2.00</span>
               </div>
               <input id="ramses-gpoly" type="range" min="1.0" max="2.5" step="0.05" value="2.0" data-param="gammaPoly" />
+            </div>
+
+            <div class="ramses-field">
+              <label for="ramses-nstar">SF Density Threshold n<sub>*</sub> (H cm<sup>-3</sup>)</label>
+              <input id="ramses-nstar" type="number" min="0.001" max="100000" step="any" value="10" data-param="nStarCm3" />
             </div>
 
             <div class="ramses-slider">
@@ -832,10 +881,26 @@ export class RamsesToolkitModal {
 
             <div class="ramses-slider">
               <div class="ramses-slider-head">
+                <label for="ramses-bturb">Turbulence Forcing b<sub>turb</sub></label>
+                <span data-val="bTurb">0.40</span>
+              </div>
+              <input id="ramses-bturb" type="range" min="0.25" max="1.0" step="0.01" value="0.4" data-param="bTurb" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
                 <label for="ramses-beta">Plasma &beta; (MHD)</label>
                 <span data-val="plasmaBeta">10.0</span>
               </div>
               <input id="ramses-beta" type="range" min="0.2" max="100.0" step="0.2" value="10.0" data-param="plasmaBeta" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-eps-star">Baseline SFE &varepsilon;<sub>*</sub></label>
+                <span data-val="epsStarBase">0.020</span>
+              </div>
+              <input id="ramses-eps-star" type="range" min="0.001" max="0.25" step="0.005" value="0.02" data-param="epsStarBase" />
             </div>
 
             <div class="ramses-toggles" aria-label="Physics Modules">
@@ -844,11 +909,28 @@ export class RamsesToolkitModal {
               <label><input type="checkbox" data-param="mhdEnabled" checked /> CT-MHD</label>
             </div>
 
+            <div class="ramses-upstream-box">
+              <div class="ramses-field">
+                <label for="ramses-snapshot-path">Upstream Snapshot (output_XXXXX / info_XXXXX.txt)</label>
+                <input id="ramses-snapshot-path" type="text" placeholder="/data/output_00001 or info_00001.txt" data-role="upstream-snapshot-path" />
+              </div>
+              <div class="ramses-field">
+                <label for="ramses-upstream-reader">Upstream Reader</label>
+                <select id="ramses-upstream-reader" data-role="upstream-reader">
+                  <option value="auto">Auto (osyris / yt / pymses)</option>
+                  <option value="osyris">osyris.RamsesDataset</option>
+                  <option value="yt">yt.load</option>
+                  <option value="pymses">pymses.RamsesOutput</option>
+                </select>
+              </div>
+              <span data-role="upstream-result" style="font-size:11px;color:var(--text-muted, #94a3b8);">Analytical Preview active; enter snapshot path and click Run Upstream to load real RAMSES data.</span>
+            </div>
+
             <div class="ramses-field">
-              <label for="ramses-upload-input">User AMR / Snapshot / Table Data</label>
+              <label for="ramses-upload-input">User AMR / Snapshot / Namelist Data</label>
               <input id="ramses-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
               <div style="display:flex;gap:6px;">
-                <button type="button" class="ramses-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="ramses-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5 / NML</button>
                 <button type="button" class="ramses-btn" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <span data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #94a3b8);">No user dataset loaded</span>
@@ -860,12 +942,12 @@ export class RamsesToolkitModal {
             <div class="ramses-kpi-strip" data-role="kpi"></div>
 
             <div class="ramses-tabs" role="tablist" aria-label="Diagnostic Plot Views" data-tablist="plot">
-              <button type="button" class="ramses-tab active" role="tab" aria-selected="true" tabindex="0" data-plot-tab="octree">Octree Hierarchy</button>
-              <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-plot-tab="jeans">Truelove Jeans Floor</button>
-              <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-plot-tab="mach">Turbulent Mach PDF</button>
+              <button type="button" id="ramses-plot-tab-octree" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-plot-panel" tabindex="0" data-plot-tab="octree">Octree Hierarchy</button>
+              <button type="button" id="ramses-plot-tab-jeans" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="jeans">Truelove Jeans Floor</button>
+              <button type="button" id="ramses-plot-tab-mach" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="mach">Turbulent Mach PDF</button>
             </div>
 
-            <div class="ramses-plot-wrap">
+            <div class="ramses-plot-wrap" id="ramses-plot-panel" role="tabpanel" aria-labelledby="ramses-plot-tab-octree">
               <canvas role="img" class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
             </div>
 
@@ -894,16 +976,16 @@ export class RamsesToolkitModal {
               <section class="ramses-panel">
                 <div class="ramses-panel-head">
                   <div class="ramses-tabs" role="tablist" aria-label="Export Artifacts" data-tablist="export" style="border:none;padding:0">
-                    <button type="button" class="ramses-tab active" role="tab" aria-selected="true" tabindex="0" data-export-tab="nml">ramses.nml</button>
-                    <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="pymses">run_pymses.py</button>
-                    <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="bibtex">BibTeX</button>
+                    <button type="button" id="ramses-export-tab-nml" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-export-panel" tabindex="0" data-export-tab="nml">ramses.nml</button>
+                    <button type="button" id="ramses-export-tab-pymses" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="pymses">run_pymses.py</button>
+                    <button type="button" id="ramses-export-tab-bibtex" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-export-panel" tabindex="-1" data-export-tab="bibtex">BibTeX</button>
                   </div>
                   <div style="display:flex;gap:6px;">
                     <button type="button" class="ramses-btn" data-action="copy-export">Copy</button>
                     <button type="button" class="ramses-btn" data-action="download-export">Download</button>
                   </div>
                 </div>
-                <pre class="ramses-code" data-role="export-code"></pre>
+                <pre class="ramses-code" id="ramses-export-panel" role="tabpanel" aria-labelledby="ramses-export-tab-nml" tabindex="0" data-role="export-code"></pre>
               </section>
             </div>
           </main>
@@ -958,6 +1040,7 @@ export class RamsesToolkitModal {
         void this.runSimulation();
       } else {
         this.params.preset = null;
+        void this.runSimulation();
       }
     });
 
@@ -970,18 +1053,24 @@ export class RamsesToolkitModal {
       this.scheduleRun();
     });
 
-    // Range sliders (debounced, clearing preset to null on manual edit)
-    const sliderKeys: (keyof RamsesParams)[] = [
+    // Numeric & range controls (debounced, clearing preset to null on manual edit)
+    const numericKeys: (keyof RamsesParams)[] = [
+      'boxLenMpcH',
+      'redshift',
       'levelmin',
       'levelmax',
+      'mRefine',
       'jeansNcells',
       'tFloorK',
       'gammaPoly',
+      'nStarCm3',
       'machNumber',
       'virialAlpha',
+      'bTurb',
       'plasmaBeta',
+      'epsStarBase',
     ];
-    for (const key of sliderKeys) {
+    for (const key of numericKeys) {
       const input = backdrop.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
       input?.addEventListener('input', () => {
         const val = Number(input.value);
@@ -1010,35 +1099,43 @@ export class RamsesToolkitModal {
       });
     }
 
-    // Plot tablist with WCAG 2.2 AA roving tabindex
+    // Plot tablist with WCAG 2.2 AA roving tabindex and aria-labelledby sync
     const plotTablist = backdrop.querySelector<HTMLElement>('[data-tablist="plot"]');
     if (plotTablist) {
       this.unbindPlotTabs = bindRovingTablist(plotTablist);
       const plotTabs = Array.from(plotTablist.querySelectorAll<HTMLButtonElement>('[data-plot-tab]'));
+      const plotPanel = backdrop.querySelector<HTMLElement>('#ramses-plot-panel');
       for (const tab of plotTabs) {
         tab.addEventListener('click', () => {
           const next = tab.dataset.plotTab as RamsesPlotTab;
           if (!next) return;
           this.activePlotTab = next;
           syncRovingTablistState(plotTabs, (t) => t.dataset.plotTab === next);
+          if (plotPanel && tab.id) {
+            plotPanel.setAttribute('aria-labelledby', tab.id);
+          }
           this.drawPlot();
         });
       }
     }
 
-    // Export tablist with WCAG 2.2 AA roving tabindex
+    // Export tablist with WCAG 2.2 AA roving tabindex and aria-labelledby sync
     const exportTablist = backdrop.querySelector<HTMLElement>('[data-tablist="export"]');
     if (exportTablist) {
       this.unbindExportTabs = bindRovingTablist(exportTablist);
       const exportTabs = Array.from(
         exportTablist.querySelectorAll<HTMLButtonElement>('[data-export-tab]'),
       );
+      const exportPanel = backdrop.querySelector<HTMLElement>('#ramses-export-panel');
       for (const tab of exportTabs) {
         tab.addEventListener('click', () => {
           const next = tab.dataset.exportTab as RamsesExportTab;
           if (!next) return;
           this.activeExportTab = next;
           syncRovingTablistState(exportTabs, (t) => t.dataset.exportTab === next);
+          if (exportPanel && tab.id) {
+            exportPanel.setAttribute('aria-labelledby', tab.id);
+          }
           this.renderExportCode();
         });
       }
@@ -1066,18 +1163,26 @@ export class RamsesToolkitModal {
     }
 
     const numBindings: [keyof RamsesParams, string][] = [
+      ['boxLenMpcH', String(this.params.boxLenMpcH)],
+      ['redshift', fmtFinite(this.params.redshift, 2)],
       ['levelmin', String(Math.round(this.params.levelmin))],
       ['levelmax', String(Math.round(this.params.levelmax))],
+      ['mRefine', fmtFinite(this.params.mRefine, 1)],
       ['jeansNcells', String(Math.round(this.params.jeansNcells))],
       ['tFloorK', fmtFinite(this.params.tFloorK, 0)],
       ['gammaPoly', fmtFinite(this.params.gammaPoly, 2)],
+      ['nStarCm3', String(this.params.nStarCm3)],
       ['machNumber', fmtFinite(this.params.machNumber, 1)],
       ['virialAlpha', fmtFinite(this.params.virialAlpha, 2)],
+      ['bTurb', fmtFinite(this.params.bTurb, 2)],
       ['plasmaBeta', fmtFinite(this.params.plasmaBeta, 1)],
+      ['epsStarBase', fmtFinite(this.params.epsStarBase, 3)],
     ];
     for (const [key, label] of numBindings) {
       const input = this.root.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
-      if (input) input.value = String(this.params[key]);
+      if (input && document.activeElement !== input) {
+        input.value = String(this.params[key]);
+      }
       const span = this.root.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (span) span.textContent = label;
     }
@@ -1102,15 +1207,25 @@ export class RamsesToolkitModal {
 
   private currentProvenance() {
     const d = this.bridgeStatus;
-    const pkgLabel = d?.pymses_available
-      ? 'pymses'
-      : d?.ramses_available
-        ? 'ramses'
-        : d?.yt_available || this.envReady
-          ? 'yt / osyris'
-          : 'pymses / yt';
-    const upstreamInstalled = Boolean(d?.ramses_available || d?.pymses_available || d?.yt_available || this.envReady);
-    const ver = this.upstreamVersion ?? d?.pymses_version ?? d?.yt_version ?? d?.ramses_version ?? null;
+    const pkgLabel = d?.osyris_available
+      ? 'osyris'
+      : d?.pymses_available
+        ? 'pymses'
+        : d?.ramses_available
+          ? 'ramses'
+          : d?.yt_available || this.envReady
+            ? 'yt / osyris'
+            : 'osyris / yt';
+    const upstreamInstalled = Boolean(
+      d?.ramses_available || d?.pymses_available || d?.osyris_available || d?.yt_available || this.envReady,
+    );
+    const ver =
+      this.upstreamVersion ??
+      d?.osyris_version ??
+      d?.pymses_version ??
+      d?.yt_version ??
+      d?.ramses_version ??
+      null;
     return formatEngineProvenance({
       toolkitName: 'RAMSES',
       packageLabel: pkgLabel,
@@ -1140,9 +1255,153 @@ export class RamsesToolkitModal {
     }
   }
 
+  private applyDetectedNmlParams(detected: Record<string, unknown>): boolean {
+    let changed = false;
+    if (typeof detected.cosmo_enabled === 'boolean') {
+      this.params.cosmoEnabled = detected.cosmo_enabled;
+      changed = true;
+    }
+    if (typeof detected.rt_enabled === 'boolean') {
+      this.params.rtEnabled = detected.rt_enabled;
+      changed = true;
+    }
+    if (typeof detected.mhd_enabled === 'boolean') {
+      this.params.mhdEnabled = detected.mhd_enabled;
+      changed = true;
+    }
+    if (typeof detected.box_len_mpc_h === 'number' && Number.isFinite(detected.box_len_mpc_h) && detected.box_len_mpc_h > 0) {
+      this.params.boxLenMpcH = detected.box_len_mpc_h;
+      changed = true;
+    }
+    if (typeof detected.redshift === 'number' && Number.isFinite(detected.redshift) && detected.redshift >= 0) {
+      this.params.redshift = detected.redshift;
+      changed = true;
+    }
+    if (typeof detected.levelmin === 'number' && Number.isFinite(detected.levelmin)) {
+      this.params.levelmin = Math.max(4, Math.min(12, Math.round(detected.levelmin)));
+      changed = true;
+    }
+    if (typeof detected.levelmax === 'number' && Number.isFinite(detected.levelmax)) {
+      this.params.levelmax = Math.max(this.params.levelmin + 1, Math.min(24, Math.round(detected.levelmax)));
+      changed = true;
+    }
+    if (typeof detected.m_refine === 'number' && Number.isFinite(detected.m_refine) && detected.m_refine > 0) {
+      this.params.mRefine = detected.m_refine;
+      changed = true;
+    }
+    if (typeof detected.jeans_ncells === 'number' && Number.isFinite(detected.jeans_ncells)) {
+      this.params.jeansNcells = Math.max(1, Math.min(64, Math.round(detected.jeans_ncells)));
+      changed = true;
+    }
+    if (typeof detected.t_floor_k === 'number' && Number.isFinite(detected.t_floor_k) && detected.t_floor_k > 0) {
+      this.params.tFloorK = detected.t_floor_k;
+      changed = true;
+    }
+    if (typeof detected.gamma_poly === 'number' && Number.isFinite(detected.gamma_poly) && detected.gamma_poly > 0) {
+      this.params.gammaPoly = detected.gamma_poly;
+      changed = true;
+    }
+    if (typeof detected.n_star_cm3 === 'number' && Number.isFinite(detected.n_star_cm3) && detected.n_star_cm3 > 0) {
+      this.params.nStarCm3 = detected.n_star_cm3;
+      changed = true;
+    }
+    if (typeof detected.eps_star_base === 'number' && Number.isFinite(detected.eps_star_base) && detected.eps_star_base > 0) {
+      this.params.epsStarBase = detected.eps_star_base;
+      changed = true;
+    }
+    if (changed) {
+      this.params.preset = null;
+      this.syncControlsFromParams();
+    }
+    return changed;
+  }
+
+  private parseNmlClientSide(text: string): Record<string, unknown> {
+    const detected: Record<string, unknown> = {};
+    for (const raw of text.split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('#') || trimmed.startsWith('&') || trimmed === '/') {
+        continue;
+      }
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim().toLowerCase();
+      const valRaw = trimmed.slice(eq + 1).split(/[!#]/)[0].trim().replace(/^['"]|['"]$/g, '');
+      if (key === 'cosmo') {
+        if (valRaw.toLowerCase() === '.true.' || valRaw.toLowerCase() === 'true') detected.cosmo_enabled = true;
+        else if (valRaw.toLowerCase() === '.false.' || valRaw.toLowerCase() === 'false') detected.cosmo_enabled = false;
+      } else if (key === 'rt') {
+        if (valRaw.toLowerCase() === '.true.' || valRaw.toLowerCase() === 'true') detected.rt_enabled = true;
+        else if (valRaw.toLowerCase() === '.false.' || valRaw.toLowerCase() === 'false') detected.rt_enabled = false;
+      } else if (key === 'riemann') {
+        if (valRaw.toLowerCase() === 'hlld') detected.mhd_enabled = true;
+        else if (valRaw.toLowerCase() === 'hllc') detected.mhd_enabled = false;
+      } else if (key === 'm_refine') {
+        const first = Number(valRaw.split(',')[0]?.trim());
+        if (Number.isFinite(first) && first > 0) detected.m_refine = first;
+      } else if (key === 'jeans_refine') {
+        const first = Number(valRaw.split(',')[0]?.trim());
+        if (Number.isFinite(first) && first >= 1) detected.jeans_ncells = Math.round(first);
+      } else {
+        const num = Number(valRaw);
+        if (!Number.isFinite(num)) continue;
+        if (key === 'boxlen' && num > 0) detected.box_len_mpc_h = num;
+        else if (key === 'aout' && num > 0 && num <= 1) detected.redshift = Math.max(0, 1 / num - 1);
+        else if (key === 'levelmin' && num >= 4) detected.levelmin = num;
+        else if (key === 'levelmax' && num >= 5) detected.levelmax = num;
+        else if (key === 't2_star' && num > 0) detected.t_floor_k = num;
+        else if (key === 'g_star' && num > 0) detected.gamma_poly = num;
+        else if (key === 'n_star' && num > 0) detected.n_star_cm3 = num;
+        else if (key === 'eps_star' && num > 0) detected.eps_star_base = num;
+      }
+    }
+    return detected;
+  }
+
   private async handleUploadedFile(file: File): Promise<void> {
     const st = this.root?.querySelector<HTMLElement>('[data-slot="upload-status"]');
     try {
+      if (file.name.toLowerCase().endsWith('.nml')) {
+        const text = await file.text();
+        let detected = this.parseNmlClientSide(text);
+        let summary = `NML (${Object.keys(detected).length} parameters detected)`;
+        try {
+          const resp = await fetch(
+            `${API_BASE}/api/toolkit-upload/inspect?toolkit=ramses&filename=${encodeURIComponent(file.name)}`,
+            { method: 'POST', body: text },
+          );
+          if (resp.ok) {
+            const inspected = (await resp.json()) as {
+              detected_params?: Record<string, unknown>;
+              summary?: string;
+            };
+            if (inspected.detected_params && Object.keys(inspected.detected_params).length > 0) {
+              detected = { ...detected, ...inspected.detected_params };
+            }
+            if (inspected.summary) summary = inspected.summary;
+          }
+        } catch {
+          // Offline / test fallback uses client-side .nml parser
+        }
+        this.uploadedDataset = {
+          filename: file.name,
+          format: 'json',
+          columns: Object.keys(detected),
+          numericColumns: Object.keys(detected).filter((k) => typeof detected[k] === 'number'),
+          rows: [detected as Record<string, number | string | null>],
+          rowCount: Object.keys(detected).length,
+          metadata: { source: 'ramses_nml' },
+          summary,
+        };
+        this.syncUploadUi();
+        this.setRunError(null);
+        if (this.applyDetectedNmlParams(detected)) {
+          await this.runSimulation();
+        }
+        this.opts.onNotify?.('Loaded RAMSES namelist', summary);
+        return;
+      }
+
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
       this.syncUploadUi();
@@ -1179,47 +1438,154 @@ export class RamsesToolkitModal {
     if (btn) btn.disabled = false;
     if (res.ok) {
       this.opts.onNotify?.('Managed cgm environment ready', 'yt and osyris installed for RAMSES');
-      await this.fetchStatus();
+      await this.fetchStatus(true);
     } else {
       this.setRunError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
       this.renderBridgeStatus();
     }
   }
 
+  private resolveSelectedUpstreamReader(): 'osyris' | 'yt' | 'pymses' {
+    const sel = this.root?.querySelector<HTMLSelectElement>('[data-role="upstream-reader"]')?.value;
+    if (sel === 'osyris' || sel === 'yt' || sel === 'pymses') return sel;
+    if (this.bridgeStatus?.osyris_available) return 'osyris';
+    if (this.bridgeStatus?.yt_available) return 'yt';
+    if (this.bridgeStatus?.pymses_available) return 'pymses';
+    if (this.envReady) return 'osyris';
+    return 'yt';
+  }
+
   private async runUpstreamCheck(): Promise<void> {
-    const moduleName = this.bridgeStatus?.pymses_available
-      ? 'pymses'
-      : this.envReady
-        ? 'osyris'
-        : 'yt';
+    const moduleName = this.resolveSelectedUpstreamReader();
+    const snapInput = this.root?.querySelector<HTMLInputElement>('[data-role="upstream-snapshot-path"]');
+    const snapPath = snapInput?.value.trim() ?? '';
+    const resultEl = this.root?.querySelector<HTMLElement>('[data-role="upstream-result"]');
     const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
-    if (pill) pill.textContent = `Probing upstream ${moduleName}...`;
+
+    this.upstreamAbort?.abort();
+    const ctrl = new AbortController();
+    this.upstreamAbort = ctrl;
+
+    if (!snapPath) {
+      if (pill) pill.textContent = `Probing upstream ${moduleName}...`;
+      try {
+        const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(moduleName)}`, {
+          signal: ctrl.signal,
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          installed?: boolean;
+          version?: string | null;
+          error?: string;
+        };
+        if (!this.isOpenFlag || ctrl.signal.aborted) return;
+        this.upstreamResult = data as Record<string, unknown>;
+        this.activeEngineMode = 'analytical_preview';
+        if (data.version) this.upstreamVersion = data.version;
+        this.renderBridgeStatus();
+        if (resp.ok && data.ok && data.installed) {
+          const msg = `${moduleName}${data.version ? ` v${data.version}` : ''} verified; enter a RAMSES output_XXXXX or info_XXXXX.txt path to run real snapshot loading.`;
+          if (resultEl) resultEl.textContent = msg;
+          this.opts.onNotify?.(`Verified ${moduleName}${data.version ? ` v${data.version}` : ''}`, msg);
+        } else {
+          const msg = data.error ?? `Upstream ${moduleName} not installed; Analytical Preview active`;
+          if (resultEl) resultEl.textContent = msg;
+          this.setRunError(msg);
+        }
+      } catch (err) {
+        if ((err as { name?: string } | null)?.name === 'AbortError') return;
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeStatus();
+        this.setRunError(err instanceof Error ? err.message : 'Upstream check failed');
+      }
+      return;
+    }
+
+    // Real upstream execution via POST /api/upstream/run
+    const noutMatch = snapPath.match(/(?:output|info)_(\d+)/i);
+    const nout = noutMatch ? Math.max(1, Number.parseInt(noutMatch[1], 10)) : 1;
+    const parentDir = snapPath.replace(/[\\/]+(?:output_\d+[\\/]*|info_\d+\.txt)$/i, '') || '.';
+    const runBody =
+      moduleName === 'yt'
+        ? { module: 'yt', method: 'load', dataset_path: snapPath, kwargs: {} }
+        : moduleName === 'osyris'
+          ? { module: 'osyris', method: 'RamsesDataset', kwargs: { nout, path: parentDir } }
+          : { module: 'pymses', method: 'RamsesOutput', kwargs: { output_path: parentDir, iout: nout } };
+
+    if (pill) pill.textContent = `Running ${moduleName}.${runBody.method}...`;
+    if (resultEl) resultEl.textContent = `Submitting ${moduleName}.${runBody.method} job...`;
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(moduleName)}`);
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        installed?: boolean;
+      const startRes = await fetch(`${API_BASE}/api/upstream/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(runBody),
+        signal: ctrl.signal,
+      });
+      const started = (await startRes.json()) as {
+        job_id?: string;
+        status?: string;
+        result?: unknown;
         version?: string | null;
         error?: string;
       };
-      this.upstreamResult = data as Record<string, unknown>;
-      // Interactive AMR octree / Jeans / Mach metrics run in HaloSight's built-in Rust kernel;
-      // osyris / pymses / yt inspect simulation outputs, so badge remains Analytical Preview.
-      this.activeEngineMode = 'analytical_preview';
-      if (data.version) this.upstreamVersion = data.version;
-      this.renderBridgeStatus();
-      if (resp.ok && data.ok && data.installed) {
-        this.opts.onNotify?.(
-          `Verified ${moduleName}${data.version ? ` v${data.version}` : ''}`,
-          'Analytical Preview active; snapshot reader verified',
-        );
+      if (!this.isOpenFlag || ctrl.signal.aborted) return;
+      if (!startRes.ok) {
+        throw new Error(started.error ?? `HTTP ${startRes.status}`);
+      }
+
+      let finalJob: {
+        status?: string;
+        result?: unknown;
+        version?: string | null;
+        error?: string;
+      } = started;
+
+      if (started.job_id && started.status !== 'succeeded' && started.status !== 'failed') {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          if (ctrl.signal.aborted || !this.isOpenFlag) return;
+          const pollRes = await fetch(
+            `${API_BASE}/api/upstream/jobs/${encodeURIComponent(started.job_id)}`,
+            { signal: ctrl.signal },
+          );
+          if (!pollRes.ok) break;
+          const polled = (await pollRes.json()) as {
+            status?: string;
+            result?: unknown;
+            version?: string | null;
+            error?: string;
+          };
+          finalJob = polled;
+          if (polled.status === 'succeeded' || polled.status === 'failed' || polled.status === 'cancelled') {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+
+      if (!this.isOpenFlag || ctrl.signal.aborted) return;
+      if (finalJob.status === 'succeeded') {
+        this.upstreamResult = finalJob as Record<string, unknown>;
+        if (finalJob.version) this.upstreamVersion = finalJob.version;
+        this.activeEngineMode = 'upstream';
+        this.setRunError(null);
+        this.renderBridgeStatus();
+        const summary = `Executed ${moduleName}.${runBody.method} (${finalJob.version ? `v${finalJob.version}` : 'upstream'})`;
+        if (resultEl) resultEl.textContent = summary;
+        this.opts.onNotify?.('RAMSES Real Upstream Executed', summary);
       } else {
-        this.setRunError(data.error ?? `Upstream ${moduleName} not installed; Analytical Preview active`);
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeStatus();
+        const errMsg = finalJob.error ?? `Upstream ${moduleName}.${runBody.method} failed`;
+        if (resultEl) resultEl.textContent = errMsg;
+        this.setRunError(errMsg);
       }
     } catch (err) {
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
       this.activeEngineMode = 'analytical_preview';
       this.renderBridgeStatus();
-      this.setRunError(err instanceof Error ? err.message : 'Upstream check failed');
+      const errMsg = err instanceof Error ? err.message : 'Upstream execution failed';
+      if (resultEl) resultEl.textContent = errMsg;
+      this.setRunError(errMsg);
     }
   }
 
@@ -1254,7 +1620,7 @@ export class RamsesToolkitModal {
         engine_mode: prov.mode,
         engine_label: prov.badgeText,
         env_group: 'cgm',
-        upstream_version: this.upstreamVersion ?? this.bridgeStatus?.pymses_version ?? this.bridgeStatus?.yt_version ?? null,
+        upstream_version: this.upstreamVersion ?? this.bridgeStatus?.osyris_version ?? this.bridgeStatus?.pymses_version ?? this.bridgeStatus?.yt_version ?? null,
         uploaded_file: this.uploadedDataset?.filename ?? null,
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
       },
@@ -1283,13 +1649,14 @@ export class RamsesToolkitModal {
     this.opts.onNotify?.(`Downloaded ${filename}`);
   }
 
-  private async fetchStatus(): Promise<void> {
+  private async fetchStatus(refresh = false): Promise<void> {
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
     try {
+      const statusUrl = `${API_BASE}/api/toolkits/ramses/status${refresh ? '?refresh=1' : ''}`;
       const [res, envReady] = await Promise.all([
-        fetch(`${API_BASE}/api/toolkits/ramses/status`, { signal: ctrl.signal }),
+        fetch(statusUrl, { signal: ctrl.signal }),
         probeToolkitEnvReady('cgm', { signal: ctrl.signal }),
       ]);
       if (ctrl.signal.aborted) return;
@@ -1547,22 +1914,35 @@ export class RamsesToolkitModal {
   ): void {
     if (levels.length === 0) return;
     const pal = this.getCanvasPalette();
-    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pad = { l: 58, r: 58, t: 26, b: 42 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     const maxLogCells = Math.max(...levels.map((l) => Math.log10(Math.max(1, l.cell_count))), 2);
     const minLogCells = 0;
+    const maxMass = Math.max(...levels.map((l) => l.mass_fraction), 0.05);
 
-    // Gridlines
+    // Gridlines & left-Y / right-Y numeric ticks
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
+    ctx.font = `10px ${UI_MONO}`;
     for (let i = 0; i <= 4; i++) {
+      const frac = 1 - i / 4;
       const y = pad.t + (ph * i) / 4;
       ctx.beginPath();
       ctx.moveTo(pad.l, y);
       ctx.lineTo(w - pad.r, y);
       ctx.stroke();
+
+      const logVal = minLogCells + (maxLogCells - minLogCells) * frac;
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(logVal.toFixed(1), pad.l - 6, y + 3);
+
+      const massPctVal = (maxMass / 0.9) * frac * 100;
+      ctx.fillStyle = pal.amber;
+      ctx.textAlign = 'left';
+      ctx.fillText(`${massPctVal.toFixed(0)}%`, w - pad.r + 6, y + 3);
     }
 
     // Bars for log10(cell_count)
@@ -1577,11 +1957,10 @@ export class RamsesToolkitModal {
       ctx.fillStyle = pal.muted;
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
-      ctx.fillText(`L${lvl.level}`, cx, h - pad.b + 15);
+      ctx.fillText(`L${lvl.level}`, cx, pad.t + ph + 15);
     });
 
     // Mass fraction overlay curve
-    const maxMass = Math.max(...levels.map((l) => l.mass_fraction), 0.05);
     ctx.strokeStyle = pal.amber;
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -1592,6 +1971,30 @@ export class RamsesToolkitModal {
       else ctx.lineTo(cx, y);
     });
     ctx.stroke();
+
+    // Axis titles & legend
+    ctx.save();
+    ctx.translate(14, pad.t + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = pal.muted;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('log₁₀(AMR Cells)', 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(w - 12, pad.t + ph / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.fillStyle = pal.amber;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('Mass Fraction fM', 0, 0);
+    ctx.restore();
+
+    ctx.fillStyle = pal.muted;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('AMR Refinement Level', pad.l + pw / 2, h - 6);
 
     ctx.fillStyle = pal.text;
     ctx.font = `11px ${UI_SANS}`;
@@ -1631,7 +2034,7 @@ export class RamsesToolkitModal {
   ): void {
     if (curve.length < 2) return;
     const pal = this.getCanvasPalette();
-    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pad = { l: 58, r: 22, t: 26, b: 42 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1642,6 +2045,31 @@ export class RamsesToolkitModal {
     const mapX = (x: number) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const mapY = (logT: number) =>
       pad.t + ph - ((Math.min(yMax, Math.max(yMin, logT)) - yMin) / (yMax - yMin)) * ph;
+
+    // Gridlines and numeric X / Y axis ticks
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.font = `10px ${UI_MONO}`;
+    for (const logT of [1, 2, 3, 4, 5, 6, 7]) {
+      const y = mapY(logT);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(w - pad.r, y);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(logT.toFixed(1), pad.l - 6, y + 3);
+    }
+    for (const xTick of [-4, -2, 0, 2, 4]) {
+      const x = mapX(xTick);
+      ctx.beginPath();
+      ctx.moveTo(x, pad.t);
+      ctx.lineTo(x, pad.t + ph);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'center';
+      ctx.fillText(String(xTick), x, pad.t + ph + 14);
+    }
 
     // Truelove under-resolved shaded zone below T_truelove
     ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
@@ -1673,10 +2101,40 @@ export class RamsesToolkitModal {
     drawSeries((p) => p.t_poly_k, pal.amber, [3, 3]);
     drawSeries((p) => p.t_eff_k, pal.cyan);
 
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['log10_nh', 'log_nh', 'nh', 'n_h'],
+        ['t_eff_k', 't_eff', 'temp_k', 'temperature', 't_k', 'log10_t'],
+      );
+      if (pairs) {
+        ctx.fillStyle = pal.emerald;
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const rawX = pairs.xs[i];
+          const logN = !pairs.xCol.toLowerCase().includes('log') && rawX > 0 ? Math.log10(rawX) : rawX;
+          const rawY = pairs.ys[i];
+          const logT = !pairs.yCol.toLowerCase().includes('log') && rawY > 0 ? Math.log10(rawY) : rawY;
+          if (logN < xMin || logN > xMax) continue;
+          ctx.beginPath();
+          ctx.arc(mapX(logN), mapY(logT), 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.save();
+    ctx.translate(14, pad.t + ph / 2);
+    ctx.rotate(-Math.PI / 2);
     ctx.fillStyle = pal.muted;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 10);
+    ctx.fillText('log₁₀(T / K)', 0, 0);
+    ctx.restore();
+
+    ctx.fillStyle = pal.muted;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 6);
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
     ctx.fillText('Cyan: Effective T | Amber: Polytropic Floor | Red dashed: Truelove Limit', pad.l, 15);
@@ -1691,7 +2149,7 @@ export class RamsesToolkitModal {
   ): void {
     if (pdf.length < 2) return;
     const pal = this.getCanvasPalette();
-    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pad = { l: 58, r: 22, t: 26, b: 42 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1700,6 +2158,34 @@ export class RamsesToolkitModal {
     const pMax = Math.max(...pdf.map((p) => Math.max(p.p_vol, p.p_mass)), 0.05);
     const mapX = (s: number) => pad.l + ((s - sMin) / Math.max(1e-6, sMax - sMin)) * pw;
     const mapY = (p: number) => pad.t + ph - (p / pMax) * ph * 0.92;
+
+    // Gridlines and numeric X / Y axis ticks
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let i = 0; i <= 4; i++) {
+      const frac = 1 - i / 4;
+      const pVal = (pMax / 0.92) * frac;
+      const y = pad.t + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(w - pad.r, y);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(pVal.toFixed(2), pad.l - 6, y + 3);
+    }
+    for (let i = 0; i <= 4; i++) {
+      const sTick = sMin + ((sMax - sMin) * i) / 4;
+      const x = mapX(sTick);
+      ctx.beginPath();
+      ctx.moveTo(x, pad.t);
+      ctx.lineTo(x, pad.t + ph);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'center';
+      ctx.fillText(sTick.toFixed(1), x, pad.t + ph + 14);
+    }
 
     // Shaded star-forming dense tail above s_crit
     ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
@@ -1756,10 +2242,40 @@ export class RamsesToolkitModal {
       ctx.setLineDash([]);
     }
 
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['s', 'log_overdensity', 'log10_rho_ratio'],
+        ['p_vol', 'p_mass', 'pdf', 'probability'],
+      );
+      if (pairs) {
+        ctx.fillStyle = pal.cyan;
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const sVal = pairs.xCol.toLowerCase().includes('log10')
+            ? pairs.xs[i] * Math.LN10
+            : pairs.xs[i];
+          const pVal = pairs.ys[i];
+          if (sVal < sMin || sVal > sMax || pVal < 0) continue;
+          ctx.beginPath();
+          ctx.arc(mapX(sVal), Math.max(pad.t, Math.min(pad.t + ph, mapY(pVal))), 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.save();
+    ctx.translate(14, pad.t + ph / 2);
+    ctx.rotate(-Math.PI / 2);
     ctx.fillStyle = pal.muted;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 10);
+    ctx.fillText('PDF p(s)', 0, 0);
+    ctx.restore();
+
+    ctx.fillStyle = pal.muted;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 6);
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
     drawMathText(ctx, 'Cyan: Volume PDF p_{V}(s) | Green: Mass PDF p_{M}(s) | Amber: s_{crit}', pad.l, 15, {

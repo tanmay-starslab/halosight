@@ -1791,6 +1791,7 @@ export class RenderStudioPanel {
   private keyStatusEl!: HTMLElement;
   private movieBusy = false;
   private movieCancel = false;
+  private movieAbort: AbortController | null = null;
   private disposed = false;
   private tfHistCanvas: HTMLCanvasElement | null = null;
   private tfHistBandEl: HTMLElement | null = null;
@@ -2142,6 +2143,9 @@ export class RenderStudioPanel {
 
   dispose(): void {
     this.disposed = true;
+    this.movieCancel = true;
+    this.movieAbort?.abort();
+    this.movieAbort = null;
     this.el.remove();
   }
 
@@ -3289,6 +3293,11 @@ export class RenderStudioPanel {
 
   private async addCameraKey(): Promise<void> {
     const res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
+    const rawPose = res?.pose as { projection?: unknown } | undefined;
+    if (rawPose && rawPose.projection === 'ortho') {
+      this.keyStatusEl.textContent = 'Switch the 3D view to perspective before adding camera path keys';
+      return;
+    }
     const pose = parseCameraPose(res?.pose);
     if (!pose) {
       this.keyStatusEl.textContent = 'The 3D view is not ready';
@@ -3820,6 +3829,7 @@ export class RenderStudioPanel {
   private async renderMovie(btn: HTMLButtonElement, status: HTMLElement, w: number, h: number, fps: number): Promise<void> {
     if (this.movieBusy) {
       this.movieCancel = true;
+      this.movieAbort?.abort();
       return;
     }
     const viewer = this.host.requestViewer?.bind(this.host);
@@ -3834,58 +3844,82 @@ export class RenderStudioPanel {
     }
     this.movieBusy = true;
     this.movieCancel = false;
+    const abort = new AbortController();
+    this.movieAbort = abort;
     btn.textContent = 'Cancel';
-    const n = frameCount(keys, fps);
+    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+    const n = frameCount(keys, safeFps);
     const dropped = new Set<string>();
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let jobUploaded = false;
+    let apiBase = '';
     const errorOf = async (res: Response) => {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
       return body?.error || `HTTP ${res.status}`;
+    };
+    const cleanupServerJob = async () => {
+      if (!jobUploaded) return;
+      jobUploaded = false;
+      await fetch(`${apiBase}/api/movie/job?job=${job}`, { method: 'DELETE' }).catch(() => {});
     };
     try {
       const [{ API_BASE }, { triggerBlobDownload }] = await Promise.all([
         import('../api/coreClient'),
         import('../lib/exportUtils'),
       ]);
+      apiBase = API_BASE;
       for (let i = 0; i < n; i++) {
         if (this.movieCancel) throw new Error('cancelled');
-        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, fps, i), width: w, height: h }, 120000);
+        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, safeFps, i), width: w, height: h }, 120000);
+        if (this.movieCancel) throw new Error('cancelled');
         if (!r) throw new Error('the 3D view did not answer');
         if (typeof r.error === 'string') throw new Error(r.error);
         if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
         if (Array.isArray(r.dropped)) for (const L of r.dropped) dropped.add(String(L));
+        jobUploaded = true;
         const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
           method: 'POST',
           headers: { 'Content-Type': 'image/png' },
+          signal: abort.signal,
           body: r.png,
         });
         if (!res.ok) throw new Error(await errorOf(res));
         status.textContent = `Frame ${i + 1} of ${n}`;
       }
+      if (this.movieCancel) throw new Error('cancelled');
       status.textContent = 'Encoding';
       const fin = await fetch(`${API_BASE}/api/movie/finish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job, fps }),
+        signal: abort.signal,
+        body: JSON.stringify({ job, fps: safeFps }),
       });
       if (!fin.ok) throw new Error(await errorOf(fin));
       const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
       if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
       const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
       if (out.mp4) {
-        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`);
+        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`, { signal: abort.signal });
         if (!mp4.ok) throw new Error(await errorOf(mp4));
         triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
-        status.textContent = `Saved MP4, ${out.frames} PNG frames in ${out.dir}${budget}`;
+        await cleanupServerJob();
+        status.textContent = `Saved MP4, ${out.frames} frames${budget}`;
       } else if (!out.ffmpeg) {
         status.textContent = `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`;
       } else {
         status.textContent = `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`;
       }
     } catch (err) {
-      status.textContent = `Movie stopped: ${err instanceof Error ? err.message : String(err)}`;
+      await cleanupServerJob();
+      const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
+        ? 'cancelled'
+        : (err instanceof Error ? err.message : String(err));
+      status.textContent = `Movie stopped: ${msg}`;
     } finally {
-      await viewer('cgs:movie-end', {}, 5000);
+      if (this.movieAbort === abort) {
+        this.movieAbort = null;
+      }
+      await viewer('cgs:movie-end', {}, 5000).catch(() => {});
       this.movieBusy = false;
       btn.textContent = 'Render Movie';
     }

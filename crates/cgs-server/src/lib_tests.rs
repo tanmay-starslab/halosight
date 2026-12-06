@@ -8930,8 +8930,11 @@ with h5py.File(path, "w") as f:
         let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
-            engine_mode: "Native Rust, CLOUDY detected".to_string(),
+            engine_mode: "Analytical Preview (CLOUDY detected)".to_string(),
             install_hint: "hint".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         };
         let redacted = crate::redact_cloudy_bridge_status(raw_status);
         assert!(redacted.available);
@@ -8961,6 +8964,118 @@ with h5py.File(path, "w") as f:
             run_json["external_bridge"]["binary_path"].is_null(),
             "POST /api/toolkits/cloudy/run must redact external_bridge.binary_path"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_exe_status_detection_and_prefer_upstream_execution() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvRestore(Option<std::ffi::OsString>);
+            impl Drop for EnvRestore {
+                fn drop(&mut self) {
+                    if let Some(ref old) = self.0 {
+                        std::env::set_var("CLOUDY_EXE", old);
+                    } else {
+                        std::env::remove_var("CLOUDY_EXE");
+                    }
+                }
+            }
+
+            struct DirCleanup(std::path::PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp_path = std::env::temp_dir().join(format!(
+                "cgs_cloudy_mock_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            std::fs::create_dir_all(&tmp_path).unwrap();
+            let _dir_cleanup = DirCleanup(tmp_path.clone());
+            let mock_bin = tmp_path.join("cloudy");
+            std::fs::write(
+                &mock_bin,
+                "#!/usr/bin/env bash\nset -euo pipefail\ncat > halosight_cloudy.ovr <<'EOF'\n#depth\tTe\tHtot\thden\teden\n1.0e18\t14500.0\t1.0e-25\t1.0e-3\t1.08e-3\n2.0e18\t15500.0\t1.0e-25\t1.0e-3\t1.12e-3\nEOF\ncat > halosight_cloudy.cool <<'EOF'\n#depth\tTemp\tHtot\tCtot\n1.0e18\t14500.0\t2.0e-29\t5.0e-29\nEOF\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+            let _restore = EnvRestore(std::env::var_os("CLOUDY_EXE"));
+            std::env::set_var("CLOUDY_EXE", &mock_bin);
+
+            let app = build_router(AppState::new(
+                "ui/dist",
+                "/tmp/cgs-server-test-cache-cloudy-exe-e2e",
+            ));
+
+            // 1. /api/toolkits/cloudy/status immediately reflects CLOUDY_EXE (no stale 60s cache)
+            //    and redacts binary_path
+            let st_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/toolkits/cloudy/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(st_resp.status(), StatusCode::OK);
+            let st_json: serde_json::Value = serde_json::from_slice(
+                &st_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(st_json["available"].as_bool(), Some(true));
+            assert!(st_json["binary_path"].is_null());
+
+            // 2. /api/toolkits/cloudy/run with prefer_upstream=true executes mock CLOUDY and parses outputs
+            let run_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cloudy/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "sed": "fg11",
+                                "log_nh": -3.0,
+                                "prefer_upstream": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run_resp.status(), StatusCode::OK);
+            let run_json: serde_json::Value = serde_json::from_slice(
+                &run_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(run_json["external_bridge"]["available"].as_bool(), Some(true));
+            assert_eq!(
+                run_json["external_bridge"]["upstream_executed"].as_bool(),
+                Some(true)
+            );
+            assert!(run_json["external_bridge"]["binary_path"].is_null());
+            let log_t_eq = run_json["log_t_eq"].as_f64().unwrap();
+            assert!(
+                (log_t_eq - 15000.0_f64.log10()).abs() < 1e-3,
+                "expected log_t_eq from mock .ovr (~4.176), got {log_t_eq}"
+            );
+            let xe = run_json["electron_fraction_eval"].as_f64().unwrap();
+            assert!(
+                (xe - 1.10).abs() < 1e-3,
+                "expected electron_fraction_eval from mock .ovr (~1.10), got {xe}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11386,6 +11501,56 @@ with h5py.File(path, "w") as f:
     }
 
     #[tokio::test]
+    async fn r31_request_timeout_middleware_exempts_movie_finish_and_mp4() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r31_movie_timeout");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_http_request_timeout(Some(Duration::from_millis(30)));
+        let router = Router::new()
+            .route(
+                "/api/movie/finish",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "finished"
+                }),
+            )
+            .route(
+                "/api/movie/mp4",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "mp4-bytes"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+
+        let finish_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/movie/finish")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+
+        let mp4_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/movie/mp4?job=testjob12")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp4_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn r11_expired_embed_session_cookie_is_rejected_with_401() {
         let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_expired_embed");
         let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("root-tok");
@@ -11408,6 +11573,469 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn r33_derived_cache_key_separates_subvolume_crops_and_multishard_updates() {
+        let tmp_dir = crate::test_temp::TestTempDir::new("cgs_r33_derived_crops");
+        let cache_root = tmp_dir.path().join("cache");
+        let snap_file = tmp_dir.path().join("same_snapshot.hdf5");
+        std::fs::write(&snap_file, b"FAKE_HDF5_CONTENT_FOR_DERIVED_CACHE_TEST").unwrap();
+
+        let state = AppState::new("ui/dist", &cache_root);
+        let app = build_router(state.clone());
+
+        // Crop A: center [0,0,0], box 400 kpc, dense core
+        let mut snap_a = GasSnapshot::load_preset("cgm", Some(1200)).unwrap();
+        snap_a.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap_a.meta.box_size_kpc = 400.0;
+        state.load_snapshot_blocking(snap_a, snap_file.to_string_lossy().into_owned());
+
+        let radial_body = serde_json::json!({ "n_bins": 12 }).to_string();
+        let req_radial = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/analysis/radial-profiles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let r_a1 = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_a1.status(), StatusCode::OK);
+        assert_eq!(r_a1.headers().get("x-cgs-derived-cache").unwrap(), "MISS");
+        let body_a1 = axum::body::to_bytes(r_a1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Same crop again -> HIT
+        let r_a2 = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_a2.status(), StatusCode::OK);
+        assert_eq!(r_a2.headers().get("x-cgs-derived-cache").unwrap(), "HIT");
+
+        // Also populate local-viz derived cache for Crop A
+        let lv_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lv_a.status(), StatusCode::OK);
+        assert_eq!(lv_a.headers().get("x-cgs-cache").unwrap(), "MISS");
+        let lv_a_bytes = axum::body::to_bytes(lv_a.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Crop B: SAME file path, EQUAL box_size_kpc & cell count, different center_kpc & distinct spatial/density structure
+        let mut snap_b = GasSnapshot::load_preset("cgm", Some(1200)).unwrap();
+        snap_b.meta.center_kpc = [250.0, -120.0, 80.0];
+        snap_b.meta.box_size_kpc = 400.0;
+        for (i, nh) in snap_b.nh_cm3.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *nh *= 25.0;
+            }
+        }
+        for x in &mut snap_b.x_kpc {
+            *x = -*x;
+        }
+        state.load_snapshot_blocking(snap_b, snap_file.to_string_lossy().into_owned());
+
+        // Radial profiles MUST MISS and produce distinct output (not Crop A's cached profile!)
+        let r_b = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_b.status(), StatusCode::OK);
+        assert_eq!(
+            r_b.headers().get("x-cgs-derived-cache").unwrap(),
+            "MISS",
+            "re-opening same file at a different center_kpc must not hit Crop A's derived cache"
+        );
+        let body_b = axum::body::to_bytes(r_b.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_ne!(body_a1, body_b);
+
+        // Local-viz MUST MISS (not DISK-HIT Crop A) and return distinct cube bytes
+        let lv_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lv_b.status(), StatusCode::OK);
+        assert_eq!(
+            lv_b.headers().get("x-cgs-cache").unwrap(),
+            "MISS",
+            "local-viz must not DISK-HIT Crop A for a different center_kpc crop"
+        );
+        let lv_b_bytes = axum::body::to_bytes(lv_b.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_ne!(lv_a_bytes, lv_b_bytes);
+
+        // Multi-shard snapdir invalidation: modifying shard 1 must invalidate keys built from both
+        // the `snapdir_000` directory path AND the `snap_000.0.hdf5` shard-0 path.
+        let snapdir = tmp_dir.path().join("snapdir_000");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        let shard0 = snapdir.join("snap_000.0.hdf5");
+        let shard1 = snapdir.join("snap_000.1.hdf5");
+        std::fs::write(&shard0, b"SHARD_ZERO_V1").unwrap();
+        std::fs::write(&shard1, b"SHARD_ONE__V1").unwrap();
+
+        let snap_multi = GasSnapshot::load_preset("cgm", Some(256)).unwrap();
+        let idx_multi = SpatialIndex::build(&snap_multi);
+        let loaded_dir = LoadedSnapshot {
+            snapshot: snap_multi.clone(),
+            index: SpatialIndex::build(&snap_multi),
+            source: snapdir.to_string_lossy().into_owned(),
+            version: 1,
+        };
+        let loaded_s0 = LoadedSnapshot {
+            snapshot: snap_multi,
+            index: idx_multi,
+            source: shard0.to_string_lossy().into_owned(),
+            version: 1,
+        };
+
+        let key_dir_before = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
+        let key_s0_before = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+
+        // Mutate shard 1 in-place (same byte length, bumped mtime)
+        std::fs::write(&shard1, b"SHARD_ONE__V2").unwrap();
+        let bumped = std::time::SystemTime::now() + Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard1)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+
+        let key_dir_after = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
+        let key_s0_after = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+        assert_ne!(
+            key_dir_before.digest_hex(),
+            key_dir_after.digest_hex(),
+            "snapdir derived key must invalidate when shard 1 changes"
+        );
+        assert_ne!(
+            key_s0_before.digest_hex(),
+            key_s0_after.digest_hex(),
+            "shard-0 derived key must invalidate when sibling shard 1 changes"
+        );
+    }
+
+    #[tokio::test]
+    async fn r33_cache_clear_quota_isolation_and_perf_telemetry_buckets() {
+        let tmp_dir = crate::test_temp::TestTempDir::new("cgs_r33_cache_coord");
+        let cache_root = tmp_dir.path().join("cache");
+        let mut state = AppState::new("ui/dist", &cache_root);
+        // Set explicit custom budgets to verify telemetry does not hardcode defaults
+        state.cache = Arc::new(DiskCache::new(&cache_root).with_max_bytes(128 * 1024 * 1024));
+        state.derived_cache = Arc::new(DerivedDiskCache::new(&cache_root).with_max_mb(64));
+        state.snap_cache = Some(Arc::new(
+            DerivedDiskCache::in_dir(cache_root.join("snapcache")).with_max_mb(256),
+        ));
+
+        // Populate all three caches
+        let hf_file = cache_root.join("hf/test/a.bin");
+        state.cache.write_path_atomic(&hf_file, &[1u8; 2048]).unwrap();
+        let dk = DerivedCacheKey::from_parts("snap.h5", 10, 1, "derived-1");
+        state.derived_cache.put(&dk, &[2u8; 2048]).unwrap();
+        let sk = DerivedCacheKey::from_parts("snap.h5", 10, 1, "snap-1");
+        state
+            .snap_cache
+            .as_ref()
+            .unwrap()
+            .put(&sk, &[3u8; 2048])
+            .unwrap();
+
+        // 1. Unrelated DiskCache::prune_now with small quota must NOT truncate derived/ or snapcache/
+        state.cache.set_max_bytes(512);
+        let rep = state.cache.prune_now();
+        assert_eq!(rep.lru_removed, 1);
+        assert!(!hf_file.exists());
+        assert!(
+            state.derived_cache.get(&dk).is_some(),
+            "DiskCache::prune_now must not delete derived_cache entries"
+        );
+        assert!(
+            state.snap_cache.as_ref().unwrap().get(&sk).is_some(),
+            "DiskCache::prune_now must not delete snap_cache entries"
+        );
+
+        // Restore a clean quota for telemetry assertion
+        state.cache.set_max_bytes(128 * 1024 * 1024);
+        let app = build_router(state.clone());
+
+        // 2. /api/perf/telemetry reports actual max_mb for all three disk caches + evictions
+        let perf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/perf/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(perf_resp.status(), StatusCode::OK);
+        let perf_bytes = axum::body::to_bytes(perf_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let perf_json: serde_json::Value = serde_json::from_slice(&perf_bytes).unwrap();
+        let caches = perf_json["caches"].as_array().unwrap();
+        let derived_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "Derived Disk LRU")
+            .expect("Derived Disk LRU bucket");
+        assert_eq!(derived_bucket["max_mb"].as_f64(), Some(64.0));
+        let atlas_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "Atlas SSD Proxy Cache")
+            .expect("Atlas SSD Proxy Cache bucket");
+        assert_eq!(atlas_bucket["max_mb"].as_f64(), Some(128.0));
+        assert!(
+            atlas_bucket["evictions"].as_u64().unwrap_or(0) >= 1,
+            "Atlas SSD Proxy Cache must report non-zero evictions after prune_now"
+        );
+        let snap_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "HDF5 Bridge Snapshot Cache")
+            .expect("HDF5 Bridge Snapshot Cache bucket");
+        assert_eq!(snap_bucket["max_mb"].as_f64(), Some(256.0));
+        assert_eq!(snap_bucket["entries"].as_u64(), Some(1));
+
+        // 3. POST /api/cache/clear clears derived_cache (and its lru_lock) + snap_cache cleanly
+        state.cache.write_path_atomic(&hf_file, &[1u8; 2048]).unwrap();
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_bytes = axum::body::to_bytes(clear_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let clear_json: serde_json::Value = serde_json::from_slice(&clear_bytes).unwrap();
+        assert_eq!(clear_json["cleared_files"].as_u64(), Some(3));
+        assert_eq!(state.derived_cache.stats().entry_count, 0);
+        assert_eq!(
+            state.derived_cache.lru_len(),
+            0,
+            "POST /api/cache/clear must clear derived_cache.lru_lock"
+        );
+        assert_eq!(state.snap_cache.as_ref().unwrap().stats().entry_count, 0);
+        assert_eq!(
+            state.snap_cache.as_ref().unwrap().lru_len(),
+            0,
+            "POST /api/cache/clear must clear snap_cache.lru_lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn root_query_token_handoff_sets_cookie_and_docker_remote_bind_cors_flow() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r32_token_handoff");
+        let ui_dir = tmp_cache.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
+
+        let token = "hpc-session-tok-42";
+
+        // 1. Non-loopback bind (0.0.0.0:8790) WITHOUT CGS_CORS_ALLOW_LOCALHOST or CGS_CORS_ORIGINS:
+        //    - GET /?token=<valid> still exchanges into an HttpOnly cookie + 303 redirect to /.
+        //    - GET /?workspace=spectra&token=<valid> preserves non-token query parameters.
+        //    - Wrong token on GET /?token=wrong returns 401 without Set-Cookie.
+        //    - Browser POST from Origin: http://127.0.0.1:8790 is rejected with 403.
+        let mut state_no_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_no_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        state_no_cors.trusted_proxies = Arc::new(parse_trusted_proxies_env("127.0.0.1"));
+        let app_no_cors = build_router(state_no_cors);
+
+        let handoff = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let set_cookie = handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /?token=<valid> must set cgs_token cookie");
+        assert!(set_cookie.starts_with(&format!("cgs_token={token};")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(!set_cookie.contains("Secure"));
+
+        // Preserves extra query parameters when stripping token
+        let handoff_with_extra = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?workspace=spectra&token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff_with_extra.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff_with_extra
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?workspace=spectra")
+        );
+
+        // Over trusted HTTPS reverse proxy, cookie carries Secure
+        let mut https_req = Request::builder()
+            .uri(format!("/?token={token}"))
+            .header(header::HOST, "halosight.example.org")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        https_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let https_handoff = app_no_cors.clone().oneshot(https_req).await.unwrap();
+        assert_eq!(https_handoff.status(), StatusCode::SEE_OTHER);
+        let https_cookie = https_handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(https_cookie.contains("; Secure"));
+
+        // Wrong token on GET /?token=wrong must return 401 without Set-Cookie
+        let wrong = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(wrong.headers().get(header::SET_COOKIE).is_none());
+
+        // /api/* still strictly rejects ?token=
+        let api_qtok = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/health?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_qtok.status(), StatusCode::UNAUTHORIZED);
+
+        // Browser POST from http://127.0.0.1:8790 against 0.0.0.0:8790 without CORS opt-in -> 403
+        let post_blocked = app_no_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_blocked.status(), StatusCode::FORBIDDEN);
+
+        // 2. With CGS_CORS_ALLOW_LOCALHOST=1 on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_allow_local = AppState::new(&ui_dir, &tmp_cache)
+            .with_auth_token(token)
+            .with_allow_localhost_cors_remote(true);
+        state_allow_local.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_allow_local = build_router(state_allow_local);
+        let post_ok_local = app_allow_local
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_local.status(), StatusCode::OK);
+
+        // 3. With explicit CGS_CORS_ORIGINS on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_explicit_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_explicit_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_explicit_cors = build_router_with_cors_origins(
+            state_explicit_cors,
+            parse_cors_origins_env("http://127.0.0.1:8790"),
+        );
+        let post_ok_explicit = app_explicit_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_explicit.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
 

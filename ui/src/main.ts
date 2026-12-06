@@ -97,9 +97,11 @@ import {
   hasExplicitWorkspaceInSearch,
   isPopoutSearch,
   isSplitViewActive,
+  parsePopoutWindowFromSearch,
   parseToolkitFromSearch,
   parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
+  resolvePopoutWindowRoute,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -124,7 +126,12 @@ import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { createLazyBgActivityController } from './lib/bgActivityLazy';
 import { createToastController } from './lib/toastController';
-import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
+import {
+  consumeEscapeEvent,
+  hasOpenMenuOverlay,
+  hasOpenModalOverlay,
+  isInteractiveSpaceTarget,
+} from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
 import {
@@ -138,7 +145,6 @@ import type {
   WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
-  getActiveWorkspacePresetId,
   getWorkspacePresetById,
   saveCustomWorkspacePreset,
   setActiveWorkspacePresetId,
@@ -803,72 +809,14 @@ function bootstrap(): () => void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onOpenExplainer: () => openSpectrumExplainer(),
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenDiskIsm: () => openDiskIsmLab(),
-    onOpenMergerHistory: () => openMergerHistory(),
     onOpenFigureComposer: () => openFigureComposer(),
-    onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
-    onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
-    onUndo: () => performUndo(),
-    onRedo: () => performRedo(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenXrismSz: () => openXrismSz(),
-    onOpenGwSmbh: () => openGwSmbh(),
-    onOpenTransients: () => openTransients(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenTimeSeries: () => openTimeSeries(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenMhdTopology: () => openMhdTopology(),
-    onOpenDustPolarization: () => openDustPolarization(),
-    onOpenFrbTomography: () => openFrbTomography(),
-    onOpenMultiSimCompare: () => openMultiSimCompare(),
-    onOpenVoigtLab: () => openVoigtLab(),
-    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
-    onOpenBlindFinder: () => openBlindFinder(),
-    onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
-    onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
-    onOpenJwstAlma: () => openJwstAlma(),
-    onOpenMockSps: () => openMockSps(),
-    onOpenSubstructureLab: () => openSubstructureLab(),
-    onOpenDmHaloLab: () => openDmHaloLab(),
-    onOpenIgmEor: () => openIgmEor(),
-    onOpenReionization: () => openReionization(),
-    onOpenNeutronStar: () => openNeutronStar(),
-    onOpenXrayBinary: () => openXrayBinary(),
-    onOpenGrbAfterglow: () => openGrbAfterglow(),
-    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
-    onOpenPdrAstrochem: () => openPdrAstrochem(),
-    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
-    onOpenStellarEvo: () => openStellarEvo(),
-    onOpenStellarWind: () => openStellarWind(),
-    onOpenCosmoEvolution: () => openCosmoEvolution(),
-    onOpenGalacticDynamics: () => openGalacticDynamics(),
-    onOpenOutflowsLab: () => openOutflowsLab(),
-    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
-    onOpenAgnSmbh: () => openAgnSmbh(),
-    onOpenStarforgeGmc: () => openStarforgeGmc(),
-    onOpenProtoDisk: () => openProtoDisk(),
-    onOpenExoplanetSpec: () => openExoplanetSpec(),
-    onOpenLssBao: () => openLssBao(),
-    onOpenCmbSpectra: () => openCmbSpectra(),
-    onOpenCosmicRays: () => openCosmicRays(),
-    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
-    onOpenAdaptiveLod: () => openAdaptiveLod(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
-    onOpenLyaMcrt: () => openLyaMcrt(),
-    onOpenPerfProfiler: () => openPerfProfiler(),
-    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
-    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
-    onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
     onOpenLabsHub: () => openLabsHub(),
-    onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
     onToggleSplitView: () => {
@@ -1268,7 +1216,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
-        onPopOut: () => popOutToolkit('trident'),
+        onPopOut: () => popOutToolkit('trident-yt'),
       }),
     lazyModalBase,
   );
@@ -2076,7 +2024,6 @@ function bootstrap(): () => void {
       splitMode: initialSt.layoutMode,
     });
   }
-  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
     const { handleImportSessionAction } = await import('./lib/sessionBundleDispatcher');
@@ -2887,9 +2834,14 @@ function bootstrap(): () => void {
       case 'athena':
       case 'athena-toolkit':
       case 'athena-pluto':
-      case 'pluto':
-        openAthenaToolkit({ presetId: presetId ?? null });
+      case 'pluto': {
+        const params = new URLSearchParams(window.location.search);
+        openAthenaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'phoebe':
       case 'phoebe-toolkit':
         openPhoebeToolkit({ presetId: presetId ?? null });
@@ -4262,7 +4214,6 @@ function bootstrap(): () => void {
         lastCameraPreset = preset.cameraPreset;
         viewport.setCameraPreset(preset.cameraPreset);
         setActiveWorkspacePresetId(preset.id);
-        header.syncActivePreset(preset.id);
       })
       .then(() => {
         pushCurrentUndoSnapshot({
@@ -4293,7 +4244,6 @@ function bootstrap(): () => void {
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
-    header.syncActivePreset(saved.id);
     paletteInstance?.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);
@@ -5463,6 +5413,9 @@ function bootstrap(): () => void {
               void copyTextReliable(text);
               showToast(`Copied ${label}`, 'Ready to paste');
             },
+            onOpenBackendSettings: () => {
+              openSettingsModal('scientific_backends');
+            },
           });
           toolkitPopoutInstance = view;
           root.appendChild(view.el);
@@ -5738,7 +5691,9 @@ function bootstrap(): () => void {
   disposers.push(() => unifiedTooltip.dispose());
   disposers.push(installModalFocusTrap());
   disposers.push(installDelegatedRovingTablist());
-  disposers.push(initLiveRpcSync());
+  if (!isTauriRuntime() || (!getDesktopBackendError() && Boolean(API_BASE))) {
+    disposers.push(initLiveRpcSync());
+  }
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||
@@ -6044,6 +5999,7 @@ function bootstrap(): () => void {
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
   if (typeof tauriListen === 'function') {
     const handleNativeMenuAction = (actionId: string) => {
+      header.closeMenu(false);
       const cur = store.get();
       switch (actionId) {
         case 'menu:open-hdf5':
@@ -6262,6 +6218,11 @@ function bootstrap(): () => void {
         consumeEscapeEvent(e);
         return;
       }
+      if (header.hasOpenMenu() && !hasOpenModalOverlay()) {
+        consumeEscapeEvent(e);
+        header.closeMenuAndRestoreFocus();
+        return;
+      }
       if (e.fromIframe) {
         const zoomClose = document.querySelector<HTMLButtonElement>(
           '.ion-zoom-backdrop.open [data-action="close"]',
@@ -6281,10 +6242,14 @@ function bootstrap(): () => void {
     }
 
     const st = store.get();
+    const menuOpen =
+      header.hasOpenMenu() ||
+      hasOpenMenuOverlay() ||
+      Boolean(!e.fromIframe && target?.closest('[role="menu"]'));
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
     // Typed key only: on QWERTZ Shift+Slash types '_'.
     const isQuestionKey = noCommandMods && e.key === '?';
-    if (isQuestionKey && !isInput) {
+    if (isQuestionKey && !isInput && !menuOpen) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
@@ -6301,6 +6266,7 @@ function bootstrap(): () => void {
       isEditableShortcutTarget(e.target) ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
+      menuOpen ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
@@ -6711,10 +6677,37 @@ function bootstrap(): () => void {
     syncViewportActiveState('cgm');
   }
 
-  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
+  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
+  let routedPopoutToolkit = false;
   if (initialToolkit) {
     activateToolkitPopout(initialToolkit, { updateUrl: false });
+  } else if (initialPopoutMode) {
+    const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
+    if (initialPopoutWindow) {
+      const route = resolvePopoutWindowRoute(initialPopoutWindow);
+      if (route.kind === 'toolkit') {
+        routedPopoutToolkit = true;
+        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+      } else if (route.kind === 'docs') {
+        requestAnimationFrame(() => openDocsPortal());
+      } else if (route.kind === 'terminal') {
+        requestAnimationFrame(() => toggleTerminalDrawer());
+      } else if (route.kind === 'agent-dashboard') {
+        requestAnimationFrame(() => {
+          void agentDashboardModal.open();
+        });
+      } else if (route.kind === 'labs-hub') {
+        requestAnimationFrame(() => openLabsHub());
+      } else if (route.kind === 'settings') {
+        requestAnimationFrame(() => openSettingsModal());
+      } else if (route.kind === 'lab') {
+        const dlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+        requestAnimationFrame(() => {
+          openLabByDeepLinkId(route.labId, dlPreset);
+        });
+      }
+    }
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n> or #workflow=...)
@@ -6728,8 +6721,9 @@ function bootstrap(): () => void {
     };
     hasDeepLinkedWorkflow =
       !initialToolkit &&
+      !routedPopoutToolkit &&
       (hasWfParam(window.location.search) || hasWfParam(window.location.hash));
-    if (!initialToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
+    if (!initialToolkit && !routedPopoutToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem('cgs.activeWorkflow');
       if (raw) {
         const parsed = JSON.parse(raw) as { activeWorkflowId?: unknown } | null;
@@ -6830,7 +6824,7 @@ function bootstrap(): () => void {
         ...(deep.ot !== undefined ? { orthoTop: deep.ot } : {}),
       });
     }
-    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit) {
+    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit && !routedPopoutToolkit) {
       const dlLab = deep.lab;
       const dlPreset = deep.preset ?? null;
       requestAnimationFrame(() => {

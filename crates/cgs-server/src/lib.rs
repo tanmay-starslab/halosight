@@ -275,6 +275,98 @@ pub struct LoadedSnapshot {
     pub version: u64,
 }
 
+/// Fast O(1) deterministic SHA-256 fingerprint of an active `GasSnapshot`'s subvolume geometry,
+/// frame orientation, cell/star counts, and evenly-spaced particle samples.
+fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
+    #[inline]
+    fn push_f64(buf: &mut Vec<u8>, v: f64) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+    #[inline]
+    fn push_f32(buf: &mut Vec<u8>, v: f32) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(b"cgs-snap-fp-v1\0");
+    buf.extend_from_slice(snap.meta.name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(snap.len() as u64).to_le_bytes());
+    let num_stars = snap.stars.as_ref().map_or(0usize, |s| s.len());
+    buf.extend_from_slice(&(num_stars as u64).to_le_bytes());
+    push_f64(&mut buf, snap.meta.box_size_kpc);
+    for c in snap.meta.center_kpc {
+        push_f64(&mut buf, c);
+    }
+    push_f64(&mut buf, snap.meta.rvir_kpc);
+    push_f64(&mut buf, snap.meta.redshift);
+    for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
+        for c in vec3 {
+            push_f64(&mut buf, c);
+        }
+    }
+    if let Some(basis) = snap.meta.file_to_local_basis {
+        buf.push(1);
+        for row in basis {
+            for c in row {
+                push_f64(&mut buf, c);
+            }
+        }
+    } else {
+        buf.push(0);
+    }
+    if let Some(vsys) = snap.meta.vsys_kms {
+        buf.push(1);
+        for c in vsys {
+            push_f64(&mut buf, c);
+        }
+    } else {
+        buf.push(0);
+    }
+
+    let n = snap.len();
+    if n > 0 {
+        const SAMPLES: usize = 16;
+        let count = n.min(SAMPLES);
+        for k in 0..count {
+            let idx = if count == 1 {
+                0
+            } else {
+                (k * (n - 1)) / (count - 1)
+            };
+            push_f32(&mut buf, snap.x_kpc[idx]);
+            push_f32(&mut buf, snap.y_kpc[idx]);
+            push_f32(&mut buf, snap.z_kpc[idx]);
+            push_f32(&mut buf, snap.nh_cm3[idx]);
+            push_f32(&mut buf, snap.temp_k[idx]);
+            push_f32(&mut buf, snap.metallicity_zsun[idx]);
+        }
+    }
+
+    if let Some(ref stars) = snap.stars {
+        let ns = stars.len();
+        if ns > 0 {
+            const STAR_SAMPLES: usize = 8;
+            let count = ns.min(STAR_SAMPLES);
+            for k in 0..count {
+                let idx = if count == 1 {
+                    0
+                } else {
+                    (k * (ns - 1)) / (count - 1)
+                };
+                push_f32(&mut buf, stars.x_kpc[idx]);
+                push_f32(&mut buf, stars.y_kpc[idx]);
+                push_f32(&mut buf, stars.z_kpc[idx]);
+                push_f32(&mut buf, stars.hsml_kpc[idx]);
+            }
+        }
+    }
+
+    cgs_core::derived_cache::sha256_hex(&buf)
+}
+
 const NONE_F64_SENTINEL: u64 = u64::MAX;
 
 #[derive(Debug)]
@@ -740,23 +832,52 @@ impl AppState {
         }
     }
 
-    /// Build a persistent derived-cache key incorporating local source file `size` & `mtime_ns`
-    /// when `loaded.source` points to a file on disk, or deterministic snapshot metadata otherwise.
+    /// Build a persistent derived-cache key incorporating local source file/shard `size` &
+    /// `mtime_ns` (across all shards of multi-file snapshots and `snapdir` directories) plus
+    /// a deterministic fingerprint of the active subvolume/crop, orientation frame, and cell
+    /// budget so different crops or modified shards never collide or serve stale results.
     pub fn derived_cache_key_for_snapshot(
         loaded: &LoadedSnapshot,
         query_params: &str,
     ) -> DerivedCacheKey {
+        let snap_fp = snapshot_content_fingerprint(&loaded.snapshot);
+        let full_query = format!("{query_params}|snap_fp={snap_fp}");
         let src_path = std::path::Path::new(&loaded.source);
-        if src_path.is_file() {
-            if let Ok(key) = DerivedCacheKey::from_path(src_path, query_params) {
-                return key;
+        if src_path.exists() {
+            if let Ok(shard_set) = cgs_core::io::multifile::resolve_snapshot_shards(src_path) {
+                if !shard_set.shards.is_empty() {
+                    if let Ok(key) =
+                        DerivedCacheKey::from_paths(&shard_set.shards, full_query.as_str())
+                    {
+                        return key;
+                    }
+                }
+            }
+            if src_path.is_file() {
+                if let Ok(key) = DerivedCacheKey::from_path(src_path, full_query.as_str()) {
+                    return key;
+                }
+            } else if src_path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(src_path) {
+                    let mut files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    if !files.is_empty() {
+                        if let Ok(key) = DerivedCacheKey::from_paths(&files, full_query.as_str()) {
+                            return key;
+                        }
+                    }
+                }
             }
         }
         DerivedCacheKey::from_parts(
             format!("{}|{}", loaded.source, loaded.snapshot.meta.name),
             loaded.snapshot.len() as u64,
             0,
-            query_params,
+            full_query,
         )
     }
 
@@ -2401,6 +2522,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/athena/status",
             get(athena_toolkit_api::athena_status_handler),
         )
+        .route(
+            "/api/toolkits/athena/upstream",
+            post(athena_toolkit_api::athena_upstream_handler),
+        )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))
         .route(
@@ -3110,7 +3235,7 @@ async fn reject_unmatched_api_ws_fallback_middleware(
     next.run(req).await
 }
 
-/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades).
+/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades and long movie encode/download routes).
 async fn request_timeout_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -3120,18 +3245,21 @@ async fn request_timeout_middleware(
     let Some(timeout) = state.http_request_timeout else {
         return next.run(req).await;
     };
+    let path = req.uri().path();
     let is_ws = req
         .headers()
         .get(axum::http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || path_matches_segment(req.uri().path(), "/ws")
-        || req.uri().path() == "/api/terminal/pty";
+        || path_matches_segment(path, "/ws")
+        || path == "/api/terminal/pty";
     // `POST /api/remote/connect` has its own bounded `QUEUE_TIMEOUT_SECS` (1800s) and
     // explicit cancellation via `POST /api/remote/disconnect`; do not abort it at 300s.
-    let is_long_running_connect = req.method() == axum::http::Method::POST
-        && req.uri().path() == "/api/remote/connect";
-    if is_ws || is_long_running_connect {
+    let is_long_running_connect =
+        req.method() == axum::http::Method::POST && path == "/api/remote/connect";
+    // Movie encode runs up to FFMPEG_TIMEOUT (1800s) and multi-GB 4K MP4 downloads stream via ReaderStream.
+    let is_movie_long_op = path == "/api/movie/finish" || path == "/api/movie/mp4";
+    if is_ws || is_long_running_connect || is_movie_long_op {
         return next.run(req).await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {
@@ -3970,10 +4098,18 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/envs",
         "/api/workers",
         "/api/upstream",
+        "/api/upstream-spec",
+        "/api/upstream-rt",
+        "/api/upstream-dynamics",
+        "/api/upstream-sed",
+        "/api/yt-workbench",
+        "/api/labs",
         "/api/cache",
         "/api/orchestrator",
         "/api/ai",
         "/api/samp",
+        "/api/vo/samp",
+        "/api/vo/temp",
     ]
     .iter()
     .any(|prefix| path_matches_segment(path, prefix))
@@ -4003,9 +4139,24 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_token_query_param(raw_query: Option<&str>) -> Option<String> {
+    let q = raw_query?;
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("token=") && *part != "token")
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
 /// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
 /// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` bundled
 /// read-only assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// Opening `GET /?token=<token>` validates the token, sets an `HttpOnly` `cgs_token` cookie,
+/// and redirects (`303 See Other`) to `/` without the secret in the URL.
 /// Unmatched `/api/*`, `/ws*`, and `/live*` paths are intercepted here before any static SPA fallback.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -4019,17 +4170,6 @@ async fn auth_token_middleware(
     // inside `portals_asset_handler` when `CGS_AUTH_TOKEN` is set). All `/api*`, `/ws*`, and
     // `/live*` paths — matched or unmatched — are strictly authenticated here.
     let req_path = req.uri().path().to_string();
-    if !is_protected_api_or_ws_path(&req_path) {
-        return next.run(req).await;
-    }
-    let query_allowed = allows_query_token_auth(&req_path, req.headers());
-    let query = if query_allowed {
-        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
-            .ok()
-            .and_then(|q| q.0.token)
-    } else {
-        None
-    };
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -4041,6 +4181,94 @@ async fn auth_token_middleware(
         &state.trusted_proxies,
     );
     let auth_enabled = state.is_auth_enabled();
+
+    if req.method() == axum::http::Method::GET
+        && req_path == "/"
+        && auth_enabled
+        && req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|p| p == "token" || p.starts_with("token=")))
+    {
+        let presented = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token);
+        let qtok = presented
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected = state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches = matches!(
+            (qtok, expected),
+            (Some(tok), Some(exp)) if live_rpc::constant_time_eq(tok.as_bytes(), exp.as_bytes())
+        );
+        if !matches {
+            let mut resp = (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: invalid authentication token"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        let Some(cookie_val) =
+            build_cgs_token_cookie(qtok.unwrap_or_default(), req_is_https, false, None)
+        else {
+            let mut resp = (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "CGS_AUTH_TOKEN contains characters invalid in HTTP cookies; use /auth/embed or Authorization: Bearer"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        };
+        let next_loc = match strip_token_query_param(req.uri().query()) {
+            Some(q) => format!("/?{q}"),
+            None => "/".to_string(),
+        };
+        let location_val =
+            HeaderValue::from_str(&next_loc).unwrap_or_else(|_| HeaderValue::from_static("/"));
+        let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::LOCATION, location_val);
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp.headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie_val);
+        return resp;
+    }
+
+    if !is_protected_api_or_ws_path(&req_path) {
+        return next.run(req).await;
+    }
+    let query_allowed = allows_query_token_auth(&req_path, req.headers());
+    let query = if query_allowed {
+        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token)
+    } else {
+        None
+    };
     let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
     let embed_authed =
         !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());
@@ -4361,11 +4589,17 @@ type GalfitStatusCacheEntry = (
     cgs_core::ExternalMorphologyBridgeStatus,
 );
 
+type CloudyStatusCacheKey = (Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+type CloudyStatusCacheEntry = (
+    CloudyStatusCacheKey,
+    Instant,
+    cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus,
+);
+
 static GALFIT_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<GalfitStatusCacheEntry>>> =
     OnceLock::new();
-static CLOUDY_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
-> = OnceLock::new();
+static CLOUDY_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<CloudyStatusCacheEntry>>> =
+    OnceLock::new();
 static SKIRT_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::skirt_toolkit::SkirtExternalEngineStatus)>>,
 > = OnceLock::new();
@@ -4428,8 +4662,11 @@ fn fallback_cloudy_status() -> cgs_core::cloudy_toolkit::CloudyExternalBridgeSta
     cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
         available: false,
         binary_path: None,
-        engine_mode: "Native Rust Engine".to_string(),
-        install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+        engine_mode: "Analytical Preview".to_string(),
+        install_hint: "Install CLOUDY c23.01 (mamba install -c conda-forge cloudy or https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local runs.".to_string(),
+        upstream_executed: false,
+        upstream_version: None,
+        upstream_note: None,
     }
 }
 
@@ -4830,10 +5067,21 @@ async fn bagpipes_run_handler(
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Bagpipes request: expected a JSON object"
+            })),
+        ));
+    };
+    let preset_id = override_map
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("quiescent_z1");
     let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
         .unwrap_or_else(|_| serde_json::json!({}));
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4864,16 +5112,24 @@ async fn bagpipes_run_handler(
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
-async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
-    let mut status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
-        .await
-        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
-            active_engine: "native_rust".to_string(),
-            external_available: false,
-            external_version: None,
-            python_executable: None,
-            note: "Native Rust engine active.".to_string(),
-        });
+async fn bagpipes_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("bagpipes")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_local_bagpipes_engine_with_python(managed_py.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+        active_engine: "native_rust".to_string(),
+        external_available: false,
+        external_version: None,
+        python_executable: None,
+        note: "Native Rust engine active.".to_string(),
+    });
     status.python_executable = None;
     axum::Json(status)
 }
@@ -4888,7 +5144,15 @@ async fn prospector_run_handler(
     axum::Json<cgs_core::ProspectorRunResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Prospector request: expected a JSON object"
+            })),
+        ));
+    };
+    let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
         serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
             .unwrap_or_else(|_| serde_json::json!({}))
     } else {
@@ -4896,7 +5160,7 @@ async fn prospector_run_handler(
             .unwrap_or_else(|_| serde_json::json!({}))
     };
 
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4930,18 +5194,26 @@ async fn prospector_run_handler(
 }
 
 /// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
-async fn prospector_bridge_handler() -> Result<
+async fn prospector_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<
     axum::Json<cgs_core::ProspectorBridgeStatus>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
-        .await
-        .map_err(|err| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
-            )
-        })?;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("prospector")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_prospector_bridge_with_python(managed_py.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+        )
+    })?;
     Ok(axum::Json(status))
 }
 
@@ -5057,7 +5329,7 @@ const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+    tokio::sync::Mutex<Option<(String, std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
 > = std::sync::OnceLock::new();
 
 async fn vpfit_toolkit_run_handler(
@@ -5134,9 +5406,10 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+fn detect_vpfit_bridge_status(preferred_python: Option<&str>) -> cgs_core::VpfitBridgeStatus {
     let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
-    let vf_bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+    let vf_bridge =
+        cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge_with_python(preferred_python);
     let voigtfit_available = vf_bridge.python_voigtfit_available;
     let voigtfit_cmd = if voigtfit_available {
         Some(
@@ -5181,7 +5454,14 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+async fn vpfit_toolkit_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = cgs_core::python_env_cache_key(managed_py.as_deref());
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
     let mut headers = axum::http::HeaderMap::new();
@@ -5189,21 +5469,21 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60"),
     );
-    if let Some((cached_at, ref status)) = *guard {
-        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
             return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()));
         }
     }
     let status = match tokio::time::timeout(
         VPFIT_BRIDGE_PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+        tokio::task::spawn_blocking(move || detect_vpfit_bridge_status(managed_py.as_deref())),
     )
     .await
     {
         Ok(Ok(detected)) => detected,
         _ => fallback_vpfit_bridge_status(),
     };
-    *guard = Some((std::time::Instant::now(), status.clone()));
+    *guard = Some((cache_key, std::time::Instant::now(), status.clone()));
     (axum::http::StatusCode::OK, headers, axum::Json(status))
 }
 
@@ -5215,37 +5495,234 @@ fn redact_cloudy_bridge_status(
     status
 }
 
+/// Execute a detected local CLOUDY binary on `resp.cloudy_in_deck` inside a bounded
+/// temporary directory and fold any parsed `.ovr`/`.cool` outputs into `resp`.
+async fn try_execute_local_cloudy_bridge(
+    bin_path: &str,
+    resp: &mut cgs_core::cloudy_toolkit::CloudyToolkitResponse,
+) {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static CLOUDY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CLOUDY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "halosight_cloudy_run_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = std::fs::create_dir_all(&tmp_path) {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not create temp workspace for local CLOUDY ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+    let tmp_dir = TempDirGuard(tmp_path);
+
+    let deck_path = tmp_dir.0.join("halosight_cloudy.in");
+    if let Err(e) = tokio::fs::write(&deck_path, &resp.cloudy_in_deck).await {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not write halosight_cloudy.in ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.args(["-r", "halosight_cloudy"])
+        .current_dir(&tmp_dir.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Failed to spawn local CLOUDY binary ({e}); showing Analytical Preview."
+            ));
+            return;
+        }
+        Err(_) => {
+            resp.external_bridge.upstream_note = Some(
+                "Local CLOUDY run timed out after 30 s; showing Analytical Preview.".to_string(),
+            );
+            return;
+        }
+    };
+
+    if !output.status.success() {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local CLOUDY exited with status {}; showing Analytical Preview.",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ));
+        return;
+    }
+
+    let mut parsed_any = false;
+    let ovr_path = tmp_dir.0.join("halosight_cloudy.ovr");
+    if let Ok(ovr_text) = tokio::fs::read_to_string(&ovr_path).await {
+        let mut te_sum = 0.0_f64;
+        let mut ne_sum = 0.0_f64;
+        let mut nh_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        for line in ovr_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 5 {
+                if let (Ok(te), Ok(nh), Ok(ne)) = (
+                    cols[1].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                    cols[4].trim().parse::<f64>(),
+                ) {
+                    if te.is_finite() && te > 0.0 && ne.is_finite() && ne >= 0.0 {
+                        te_sum += te;
+                        ne_sum += ne;
+                        if nh.is_finite() && nh > 0.0 {
+                            nh_sum += nh;
+                        }
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            let te_mean = te_sum / (n_rows as f64);
+            resp.log_t_eq = Some(te_mean.log10());
+            if nh_sum > 0.0 {
+                resp.electron_fraction_eval = (ne_sum / nh_sum).clamp(1.0e-4, 1.5);
+            }
+            parsed_any = true;
+        }
+    }
+
+    let cool_path = tmp_dir.0.join("halosight_cloudy.cool");
+    if let Ok(cool_text) = tokio::fs::read_to_string(&cool_path).await {
+        let mut net_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        let n_h_sq = 10_f64.powf(2.0 * resp.log_nh).max(1.0e-30);
+        for line in cool_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 4 {
+                if let (Ok(htot), Ok(ctot)) = (
+                    cols[2].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                ) {
+                    if htot.is_finite() && ctot.is_finite() {
+                        net_sum += (ctot - htot) / n_h_sq;
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            resp.lambda_net_eval = net_sum / (n_rows as f64);
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        resp.external_bridge.upstream_executed = true;
+        resp.external_bridge.engine_mode = "Upstream CLOUDY".to_string();
+        resp.external_bridge.upstream_version = Some("local".to_string());
+        resp.external_bridge.upstream_note = Some(
+            "Executed local CLOUDY binary on halosight_cloudy.in and parsed equilibrium outputs."
+                .to_string(),
+        );
+    } else {
+        resp.external_bridge.upstream_note = Some(
+            "Local CLOUDY exited 0 without parseable .ovr/.cool outputs; showing Analytical Preview."
+                .to_string(),
+        );
+    }
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(move || {
-        let mut resp = cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req);
-        resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
-        resp
+    let prefer_upstream = req.prefer_upstream;
+    let mut resp = match tokio::task::spawn_blocking(move || {
+        cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req)
     })
     .await
     {
-        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("CLOUDY toolkit worker failed: {e}")
-            })),
-        )
-            .into_response(),
+        Ok(resp) => resp,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!("CLOUDY toolkit worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        if let Some(bin_path) = resp.external_bridge.binary_path.clone() {
+            try_execute_local_cloudy_bridge(&bin_path, &mut resp).await;
+        } else {
+            resp.external_bridge.upstream_note = Some(
+                "No local CLOUDY binary detected on CLOUDY_EXE or PATH; showing Analytical Preview."
+                    .to_string(),
+            );
+        }
     }
+    resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
+    (axum::http::StatusCode::OK, axum::Json(resp)).into_response()
 }
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
 async fn cloudy_toolkit_status_handler() -> axum::response::Response {
-    cached_toolkit_status_response(
-        &CLOUDY_STATUS_CACHE,
-        || redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge()),
-        fallback_cloudy_status,
+    use axum::response::IntoResponse;
+    let env_key: CloudyStatusCacheKey = (std::env::var_os("CLOUDY_EXE"), std::env::var_os("PATH"));
+    let mutex = CLOUDY_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == env_key && cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(|| {
+            redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+        }),
     )
     .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_cloudy_status(),
+    };
+    *guard = Some((env_key, Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
 #[derive(Debug, serde::Deserialize, Default)]

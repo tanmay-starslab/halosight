@@ -260,21 +260,28 @@ make setup &amp;&amp; make dev
             <pre><code># Build the production container image
 docker build -t halosight:latest .
 
+# Generate a bearer token (Dockerfile binds 0.0.0.0:8790, which fails closed without CGS_AUTH_TOKEN)
+export CGS_AUTH_TOKEN="$(openssl rand -hex 24)"
+
 # Run with read-only simulation snapshots and a persistent SSD tile cache
 docker run --rm -p 127.0.0.1:8790:8790 \
   -v /path/to/snapshots:/data:ro \
   -v halosight-cache:/app/.cgs-cache \
+  -e CGS_AUTH_TOKEN="$CGS_AUTH_TOKEN" \
+  -e CGS_CORS_ALLOW_LOCALHOST=1 \
   -e CGS_SNAPSHOT=demo-cgm \
   halosight:latest
 
-# Verify readiness
-curl -fsS http://127.0.0.1:8790/api/health</code></pre>
+# Verify readiness (pass the bearer token for /api/* routes; for local-only unauthenticated testing pass -e CGS_ALLOW_UNAUTHENTICATED_REMOTE=1)
+curl -fsS -H "Authorization: Bearer $CGS_AUTH_TOKEN" http://127.0.0.1:8790/api/health</code></pre>
           </div>
 
           <div class="callout callout-warn">
-            <strong>Remote &amp; Multi-User Security:</strong> Set <code>CGS_AUTH_TOKEN="$(openssl rand -hex 24)"</code>
-            whenever binding beyond loopback. HaloSight also enforces a DNS-rebinding and CORS origin guard
-            (configure trusted non-loopback origins via <code>CGS_CORS_ORIGINS</code>).
+            <strong>Remote &amp; Multi-User Security:</strong> The container image sets <code>CGS_BIND="0.0.0.0:8790"</code>,
+            and <code>cgs-server</code> refuses non-loopback binds without <code>CGS_AUTH_TOKEN</code> (unless
+            <code>CGS_ALLOW_UNAUTHENTICATED_REMOTE=1</code> is explicitly set for trusted local-only testing). HaloSight also
+            enforces a DNS-rebinding and CORS origin guard (set <code>CGS_CORS_ALLOW_LOCALHOST=1</code> for Docker localhost
+            port-forwarding, or list public origins in <code>CGS_CORS_ORIGINS</code> alongside <code>CGS_TRUSTED_PROXIES</code>).
           </div>
 
           <h3 id="install-hpc">Apptainer &amp; ASU Sol Slurm HPC</h3>
@@ -676,13 +683,22 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
 
           <h3 id="dual-engine-toolkits">46 Dual-Engine Toolkits</h3>
           <p>
-            Every toolkit implements a uniform HTTP contract across <strong>107 <code>/api/toolkits/*</code> routes</strong>
-            (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias, upstream, and upload routes). Run computes with the pure-Rust kernel in <code>cgs-core</code>
-            and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
-            a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
-            <code>ppxf</code>, <code>radex</code>, and <code>phoebe</code> can hand the run itself to the upstream package on
-            <code>POST /api/toolkits/&lt;slug&gt;/run</code>. The Upstream workbenches call an installed package where
-            they have a run path for it and report which engine ran in <code>engine_mode</code>.
+            Every toolkit implements a uniform HTTP contract across <strong>108 <code>/api/toolkits/*</code> routes</strong>
+            (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias,
+            upstream, and upload routes). Run computes with the deterministic pure-Rust kernel in <code>cgs-core</code>
+            (<code>Analytical Preview</code> fallback when optional Python packages are absent) and reports it in
+            <code>engine_used</code> (and <code>engine_mode</code> / <code>execution_mode</code> /
+            <code>bridge.bridge_mode</code> where applicable). Each run also returns a reproducible upstream script;
+            <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>, <code>ppxf</code>, <code>radex</code>,
+            <code>phoebe</code>, <code>colossus</code>, <code>pyigm</code>, <code>rebound</code>, <code>grizli</code>,
+            <code>powderday</code>, <code>camb-class</code>, and <code>rockstar</code> (plus <code>rascas</code> when an external
+            <code>RASCAS</code>/<code>COLT</code> binary is configured) can hand runs directly to the upstream package on
+            <code>POST /api/toolkits/&lt;slug&gt;/run</code>. Install optional upstream packages with one click in
+            <strong>Settings &rarr; Scientific Backends</strong> or via <code>cgs envs install &lt;group&gt;</code>
+            across the 7 managed <code>uv</code> environment groups in <code>toolkits/envs/</code> (<code>cgm</code>,
+            <code>sed</code>, <code>dyn</code>, <code>jax</code>, <code>ppxf</code>, <code>radex</code>,
+            <code>cigale</code>). The Upstream workbenches call an installed package where they have a run path for it
+            and report which engine ran in <code>engine_mode</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -746,14 +762,15 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             <li><strong>Clean Export:</strong> Convert ingested tables directly into HaloSight <code>ObsSurvey</code> plot overlays, RFC-4180 CSV, or publication-ready LaTeX <code>tabular</code> blocks.</li>
           </ul>
 
-          <h3 id="cloudy-c23-grid" data-keywords="cloudy c23.01 fg20 external hdf5 grid loader grid_ions.hdf5 cgsc23g1 trident hm2012 fg2020 provenance ionization">CLOUDY <code>c23.01</code> External HDF5 Grid Loader</h3>
+          <h3 id="cloudy-c23-grid" data-keywords="cloudy c23.01 fg20 external hdf5 grid loader grid_ions.hdf5 cgsc23g1 trident hm2012 fg2020 provenance ionization">CLOUDY <code>c23.01</code> Embedded &amp; External HDF5 Grid Loader</h3>
           <p>
-            Alongside the embedded bit-exact <code>CLOUDY c17.03 / FG11</code> 4D lookup table and the approximate
-            <code>c23-fg20</code> response, <code>cgs-core</code> provides <code>load_external_cloudy_grid_table</code>
-            (and <code>load_cloudy_grid_table_or_fallback</code>) to load user-supplied external
-            <strong>CLOUDY <code>c23.01 / FG20</code></strong> or Trident (<code>hm2012</code> / <code>fg2020</code>)
-            grids from either HDF5 (<code>grid_ions.hdf5</code>) or binary (<code>CGSC23G1</code> / raw <code>u8</code> LUT)
-            files with explicit <code>CloudyGridProvenance</code> metadata tracking.
+            Alongside the embedded <code>CLOUDY c17.03 / FG11</code> (<code>c17-fg11</code>) and embedded
+            <code>CLOUDY c23.01 / FG20</code> (<code>c23-fg20</code>, 102,480 single-zone models in
+            <code>cloudy_ions_16_c23_fg20.bin</code>) 4D lookup tables, <code>cgs-core</code> provides
+            <code>load_external_cloudy_grid_table</code> (and <code>load_cloudy_grid_table_or_fallback</code>) to load
+            user-supplied external <strong>CLOUDY <code>c23.01 / FG20</code></strong> or Trident (<code>hm2012</code> /
+            <code>fg2020</code>) grids from either HDF5 (<code>grid_ions.hdf5</code>) or binary (<code>CGSC23G1</code> /
+            raw <code>u8</code> LUT) files with explicit <code>CloudyGridProvenance</code> metadata tracking.
           </p>
 
           <h3 id="multi-instrument-ifu" data-keywords="multi-instrument synthetic ifu data cube muse kcwi jwst nirspec xrism resolve lsf psf moment maps m0 m1 m2 flux conservation">Multi-Instrument Synthetic IFU Data-Cube Engine</h3>
@@ -1009,7 +1026,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
         </section>
 
         <!-- SECTION 7: REPRODUCIBLE SCIENCE & GOLDEN BENCHMARKS -->
-        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks cloudy trident voigtfit astropy colossus gala">
+        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks 25 toolkit benchmarks cloudy trident voigtfit astropy colossus gala">
           <h2>7. Reproducible Science &amp; Validation Benchmarks</h2>
 
           <h3 id="paper-packages">Export Paper Package (<code>.zip</code>) &amp; Shareable <code>.halosight.json</code></h3>
@@ -1029,7 +1046,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             HaloSight's numerical accuracy is continuously verified in CI by <strong>32 Golden Science Validation Benchmarks</strong>
             in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (29 core astrophysics benchmarks held to
             <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
-            alongside 26 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+            alongside 48 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -1057,14 +1074,14 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
                   <td>Faddeeva tabulated grid, thermal/turbulent <code>b</code> decomposition, <code>CIV</code> doublet LM + AOD parity, and COS LSF saturated <code>OVI</code> recovery.</td>
                 </tr>
                 <tr>
-                  <td><strong>Golden 16 to 18</strong></td>
+                  <td><strong>Golden 16 to 18b</strong></td>
                   <td>Astropy (Planck18 Flat&Lambda;CDM)</td>
-                  <td>Luminosity/comoving/angular-diameter distances (z=0.5, 1, 2, 6), cosmic age &amp; <code>H(z)</code>, and critical density <code>&rho;_crit(z=0)</code>.</td>
+                  <td>Luminosity/comoving/angular-diameter distances (z=0.5, 1, 2, 6), cosmic age &amp; <code>H(z)</code>, critical density <code>&rho;_crit(z=0)</code>, and non-Planck18 / Bryan &amp; Norman (1998) virial scaling.</td>
                 </tr>
                 <tr>
-                  <td><strong>Golden 19 to 22</strong></td>
+                  <td><strong>Golden 19 to 22b</strong></td>
                   <td>Colossus</td>
-                  <td>Tinker+08 halo multiplicity (200m, z=0), Dutton+14 concentration (200c), Planck18 <code>&sigma;_8</code> &amp; growth factor, and More+15 splashback ratio.</td>
+                  <td>Tinker+08 halo multiplicity (200m, z=0), Dutton+14 concentration (200c), Planck18 <code>&sigma;_8</code> &amp; growth factor, More+15 splashback ratio, and Despali+16 / DJ19 / Ishiyama+21 HMF &amp; P(k) parity.</td>
                 </tr>
                 <tr>
                   <td><strong>Golden 23 to 25</strong></td>
@@ -1076,12 +1093,17 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
                   <td>HST/COS, VLT/MUSE, FIRE-2</td>
                   <td>Multi-row COS FUVA/FUVB + DQ masking + gzip, MUSE air-to-vacuum + MEF STAT/DQ + CD matrix, and CGS1 v4 / FIRE-2 element abundances.</td>
                 </tr>
+                <tr>
+                  <td><strong>Kinematics &amp; Emissivity</strong></td>
+                  <td>AODM, 3-Regime CoG, CLOUDY</td>
+                  <td>Windowed AOD vs. three-regime Curve of Growth parity and CLOUDY <code>c17-fg11</code> / <code>c23-fg20</code> emissivity benchmarks.</td>
+                </tr>
               </tbody>
             </table>
           </div>
 
           <div class="code-block" data-lang="bash">
-            <pre><code># Run all 32 Golden Science Validation Benchmarks and 26 toolkit benchmarks locally
+            <pre><code># Run all 32 Golden Science Validation Benchmarks and 48 toolkit benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           </div>

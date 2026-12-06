@@ -22,16 +22,31 @@ import { pinDropdown, scrollSidewaysOnWheel, unpinDropdown } from '../lib/header
 
 let menuDropdownCssReady = false;
 let menuDropdownCssPromise: Promise<boolean> | null = null;
+let menuDropdownCssLoader: (() => Promise<boolean>) | null = null;
+
+export function setMenuDropdownCssLoaderForTest(loader: (() => Promise<boolean>) | null): void {
+  menuDropdownCssLoader = loader;
+  menuDropdownCssReady = false;
+  menuDropdownCssPromise = null;
+}
+
 function ensureMenuDropdownStyles(): Promise<boolean> {
   if (menuDropdownCssReady) return Promise.resolve(true);
   if (!menuDropdownCssPromise) {
-    menuDropdownCssPromise = Promise.all([
-      import('../styles/top-header-menu-dropdown.css'),
-      import('../styles/ion-zoom-export-glass.css'),
-    ])
-      .then(() => {
-        menuDropdownCssReady = true;
-        return true;
+    const load = menuDropdownCssLoader
+      ? menuDropdownCssLoader()
+      : Promise.all([
+          import('../styles/top-header-menu-dropdown.css'),
+          import('../styles/ion-zoom-export-glass.css'),
+        ]).then(() => true);
+    menuDropdownCssPromise = load
+      .then((ok) => {
+        if (ok) {
+          menuDropdownCssReady = true;
+          return true;
+        }
+        menuDropdownCssPromise = null;
+        return false;
       })
       .catch(() => {
         menuDropdownCssPromise = null;
@@ -60,70 +75,12 @@ export interface TopHeaderActions {
   onOpenSettings?: () => void;
   onOpenDocs?: () => void;
   onOpenExplainer?: () => void;
-  onOpenScalingExplorer?: () => void;
-  onOpenDiskIsm?: () => void;
-  onOpenMergerHistory?: () => void;
   onOpenFigureComposer?: () => void;
-  onApplyWorkspacePreset?: (presetId: string) => void;
-  onSaveWorkspacePreset?: () => void;
-  onUndo?: () => void;
-  onRedo?: () => void;
-  onOpenIfuViewer?: () => void;
-  onOpenMorphEnv?: () => void;
-  onOpenMultiMessenger?: () => void;
-  onOpenXrismSz?: () => void;
-  onOpenGwSmbh?: () => void;
-  onOpenTransients?: () => void;
-  onOpenNeutronStar?: () => void;
-  onOpenXrayBinary?: () => void;
-  onOpenGrbAfterglow?: () => void;
-  onOpenBlazarNeutrino?: () => void;
-  onOpenPdrAstrochem?: () => void;
-  onOpenHabitabilityEbm?: () => void;
-  onOpenShocksCavities?: () => void;
-  onOpenTimeSeries?: () => void;
-  onOpenRadioObservatory?: () => void;
-  onOpenMhdTopology?: () => void;
-  onOpenDustPolarization?: () => void;
-  onOpenFrbTomography?: () => void;
-  onOpenMultiSimCompare?: () => void;
-  onOpenVoigtLab?: () => void;
-  onOpenUpstreamSpecPipeline?: () => void;
-  onOpenBlindFinder?: () => void;
-  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
-  onOpenLensingPhaseSpace?: () => void;
-  onOpenJwstAlma?: () => void;
-  onOpenMockSps?: () => void;
-  onOpenSubstructureLab?: () => void;
-  onOpenDmHaloLab?: () => void;
-  onOpenIgmEor?: () => void;
-  onOpenReionization?: () => void;
-  onOpenOutflowsLab?: () => void;
-  onOpenMlPhaseSpace?: () => void;
-  onOpenAgnSmbh?: () => void;
-  onOpenStarforgeGmc?: () => void;
-  onOpenStellarEvo?: () => void;
-  onOpenStellarWind?: () => void;
-  onOpenCosmoEvolution?: () => void;
-  onOpenGalacticDynamics?: () => void;
-  onOpenProtoDisk?: () => void;
-  onOpenExoplanetSpec?: () => void;
-  onOpenLssBao?: () => void;
-  onOpenCmbSpectra?: () => void;
-  onOpenCosmicRays?: () => void;
-  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenUniversalImporter?: () => void;
   onToggleNotebookConsole?: () => void;
-  onOpenPerfProfiler?: () => void;
-  onOpenArchiveCollector?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
-  onOpenAdaptiveLod?: () => void;
-  onOpenIonZoom?: () => void;
-  onOpenLyaMcrt?: () => void;
-  onOpenWorkflowWorkbench?: () => void;
-  onOpenScaleLadder?: () => void;
   onOpenProjectBundler?: () => void;
   onOpenLabsHub?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
@@ -139,8 +96,9 @@ export interface TopHeaderActions {
 
 type MenuName = 'file' | 'view' | 'help' | null;
 type OpenMenuName = Exclude<MenuName, null>;
+type MenubarItemKey = OpenMenuName | 'labs';
 
-const MENU_ORDER: readonly OpenMenuName[] = ['file', 'view', 'help'];
+const MENUBAR_ORDER: readonly MenubarItemKey[] = ['file', 'view', 'labs', 'help'];
 
 let topHeaderStylesInjected = false;
 function ensureTopHeaderStyles(): void {
@@ -157,6 +115,10 @@ function ensureTopHeaderStyles(): void {
       background: var(--border-strong);
       opacity: 0.7;
       flex-shrink: 0;
+    }
+    .top-header.menu-open,
+    .top-header.has-open-menu {
+      z-index: var(--z-floating-dock, 180);
     }
     .menu-option:focus-visible {
       background: var(--bg-active);
@@ -314,11 +276,34 @@ function ensureTopHeaderStyles(): void {
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-right > .ui-mode-segmented {
         margin-left: auto;
       }
-      /* Fixed drawers and toasts sit 8px below the header, which is 69px tall here instead of 40px. */
+      /* Fixed drawers and toasts sit 8px below the measured header height (default 69px -> 77px). */
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) #ask-chat-drawer,
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) .nb-drawer.nb-dock-side,
       :root:not([data-popout='true']):not([data-ui-mode='explorer']) .cgs-toast {
-        top: 77px;
+        top: var(--cgs-drawer-top, 77px);
+      }
+    }
+    @media (max-width: 480px) {
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header {
+        gap: 3px;
+        padding: 3px 4px;
+      }
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-left {
+        min-width: 0;
+        gap: 3px;
+      }
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .brand-mark {
+        padding-right: 0;
+      }
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-ask-label,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .compute-pill-label {
+        display: none;
+      }
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-compute-pill,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-macro-pill,
+      :root:not([data-popout='true']):not([data-ui-mode='explorer']) .studio-shell .top-header .header-ask-btn {
+        padding: 0 5px;
+        min-width: 26px;
       }
     }
   `;
@@ -347,11 +332,31 @@ export class TopHeader {
   private unsubSound: (() => void) | null = null;
   private unsubMacro: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
+  private headerResizeObserver: ResizeObserver | null = null;
   private readonly onWindowClick = (): void => {
     if (this.openMenu || this.pendingMenu) this.setMenu(null);
   };
+  private readonly onWindowBlur = (): void => {
+    if (this.openMenu || this.pendingMenu) this.setMenu(null, false);
+  };
+  private readonly onWindowPointerDownCapture = (e: Event): void => {
+    if (!this.openMenu && !this.pendingMenu) return;
+    const rawTarget = e.target as Node | null;
+    const el =
+      rawTarget && 'nodeType' in rawTarget && rawTarget.nodeType === 3
+        ? rawTarget.parentElement
+        : (rawTarget as Element | null);
+    if (el && typeof el.closest === 'function' && this.el.contains(el) && el.closest('[data-menu], [data-dropdown]')) {
+      return;
+    }
+    this.setMenu(null, false);
+  };
+  private readonly onOverlayActivated = (): void => {
+    if (this.openMenu || this.pendingMenu) this.setMenu(null, false);
+  };
   private readonly repinOpenMenu = (): void => {
     if (this.openMenu) this.applyMenuDom(this.openMenu);
+    this.syncHeaderDrawerOffset();
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (
@@ -382,6 +387,11 @@ export class TopHeader {
     this.unsubSound = uisfx.subscribe((enabled) => this.syncSound(enabled));
     this.unsubMacro = macroStore.subscribe((mState) => this.syncMacro(mState));
     this.unsubSettings = settingsStore.subscribe(() => this.syncSettings());
+    if (typeof ResizeObserver !== 'undefined') {
+      this.headerResizeObserver = new ResizeObserver(() => this.syncHeaderDrawerOffset());
+      this.headerResizeObserver.observe(this.el);
+    }
+    this.syncHeaderDrawerOffset();
   }
 
   private render(): void {
@@ -453,10 +463,10 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
                 <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-notebook-console">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-notebook-console">
                 <span>Python Console</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="notebook"></span>
+                  <span class="menu-check" data-check="notebook" aria-hidden="true"></span>
                   <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+J')}</span>
                 </span>
               </button>
@@ -499,29 +509,29 @@ export class TopHeader {
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-rail">
                 <span>Atlas Sidebar</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="railVisible"></span>
+                  <span class="menu-check" data-check="railVisible" aria-hidden="true"></span>
                   <span class="menu-kbd">${formatShortcutLabel('\\ / Mod+B')}</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-3d-pane">
                 <span>3D Viewport</span>
-                <span class="menu-check" data-check="pane3d"></span>
+                <span class="menu-check" data-check="pane3d" aria-hidden="true"></span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-spectra-pane">
                 <span>Spectra Pane</span>
-                <span class="menu-check" data-check="paneSpectra"></span>
+                <span class="menu-check" data-check="paneSpectra" aria-hidden="true"></span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-status-bar">
                 <span>Status Bar</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="statusBar"></span>
+                  <span class="menu-check" data-check="statusBar" aria-hidden="true"></span>
                   <span class="menu-kbd">Alt+B</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="swap-panes">
                 <span>Swap 3D / Spectra Sides</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="swapPanes"></span>
+                  <span class="menu-check" data-check="swapPanes" aria-hidden="true"></span>
                   <span class="menu-kbd">Alt+S</span>
                 </span>
               </button>
@@ -537,45 +547,45 @@ export class TopHeader {
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">0 / R</span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-handsfree" data-tooltip="Toggle hands-free head and hand 3D camera control (H)">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-handsfree" data-tooltip="Toggle hands-free head and hand 3D camera control (H)">
                 <span>Hands-Free (Head &amp; Hand)</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="handsFree"></span>
+                  <span class="menu-check" data-check="handsFree" aria-hidden="true"></span>
                   <span class="menu-kbd">H</span>
                 </span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-orbit">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-orbit">
                 <span data-label="orbit-check">Auto-Orbit</span>
                 <span class="menu-meta">
-                  <span class="menu-check" data-check="autoOrbit"></span>
+                  <span class="menu-check" data-check="autoOrbit" aria-hidden="true"></span>
                   <span class="menu-kbd">O</span>
                 </span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-stars">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-stars">
                 <span data-label="stars-check">Stars / Stellar Light</span>
-                <span class="menu-check" data-check="stars"></span>
+                <span class="menu-check" data-check="stars" aria-hidden="true"></span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-dust">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-dust">
                 <span data-label="dust-check">Dust Lanes / Extinction</span>
-                <span class="menu-check" data-check="dust"></span>
+                <span class="menu-check" data-check="dust" aria-hidden="true"></span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-virial">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-virial">
                 <span>${formatMathHtml('Virial R_200c Shell')}</span>
-                <span class="menu-check" data-check="virialShell"></span>
+                <span class="menu-check" data-check="virialShell" aria-hidden="true"></span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-sightline">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-sightline">
                 <span>3D Sightline Ray</span>
-                <span class="menu-check" data-check="sightline"></span>
+                <span class="menu-check" data-check="sightline" aria-hidden="true"></span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-cvd">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-cvd">
                 <span>Colorblind-Safe Palette (Cividis / Okabe-Ito)</span>
-                <span class="menu-check" data-check="colorblindSafe"></span>
+                <span class="menu-check" data-check="colorblindSafe" aria-hidden="true"></span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-sound">
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-sound">
                 <span>UI Sounds</span>
-                <span class="menu-check" data-check="sound"></span>
+                <span class="menu-check" data-check="sound" aria-hidden="true"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-theme">
                 <span data-label="theme-mode">Switch to light theme</span>
@@ -829,48 +839,60 @@ export class TopHeader {
       const menu = btn.dataset.menu as OpenMenuName;
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const nextMenu = this.openMenu === menu ? null : menu;
+        const activeMenu = this.openMenu ?? this.pendingMenu;
+        const nextMenu = activeMenu === menu ? null : menu;
         this.setMenu(nextMenu, true, nextMenu && e.detail === 0 ? 0 : undefined);
       });
       btn.addEventListener('mouseenter', () => {
-        if (this.openMenu && this.openMenu !== menu) {
+        const activeMenu = this.openMenu ?? this.pendingMenu;
+        if (activeMenu && activeMenu !== menu) {
           this.setMenu(menu);
         }
       });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('.menu-bar .menu-trigger').forEach((btn) => {
+      const menuAttr = btn.dataset.menu as OpenMenuName | undefined;
+      const itemKey: MenubarItemKey | null = menuAttr
+        ? menuAttr
+        : btn.dataset.cmd === 'open-labs-hub'
+          ? 'labs'
+          : null;
+      if (!itemKey) return;
       btn.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowDown') {
+        if (itemKey !== 'labs' && e.key === 'ArrowDown') {
           e.preventDefault();
           e.stopPropagation();
-          this.setMenu(menu, true, 0);
-        } else if (e.key === 'ArrowUp') {
+          this.setMenu(itemKey, true, 0);
+        } else if (itemKey !== 'labs' && e.key === 'ArrowUp') {
           e.preventDefault();
           e.stopPropagation();
-          this.setMenu(menu, true, -1);
+          this.setMenu(itemKey, true, -1);
         } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
           e.preventDefault();
           e.stopPropagation();
           const delta = e.key === 'ArrowRight' ? 1 : -1;
-          const nextMenu = this.adjacentMenu(menu, delta);
-          if (this.openMenu) {
-            this.setMenu(nextMenu);
-            this.focusMenuItem(nextMenu, 0);
-          } else {
-            this.focusMenuTrigger(nextMenu);
-          }
+          const targetItem = this.adjacentMenubarItem(itemKey, delta);
+          this.navigateMenubarTrigger(targetItem);
         } else if (e.key === 'Home' || e.key === 'End') {
           e.preventDefault();
           e.stopPropagation();
-          const targetMenu = e.key === 'Home' ? MENU_ORDER[0] : MENU_ORDER[MENU_ORDER.length - 1];
-          if (this.openMenu) {
-            this.setMenu(targetMenu);
-            this.focusMenuItem(targetMenu, 0);
-          } else {
-            this.focusMenuTrigger(targetMenu);
-          }
+          const targetItem = e.key === 'Home' ? MENUBAR_ORDER[0] : MENUBAR_ORDER[MENUBAR_ORDER.length - 1];
+          this.navigateMenubarTrigger(targetItem);
         } else if (e.key === 'Escape' && (this.openMenu || this.pendingMenu)) {
           e.preventDefault();
           e.stopPropagation();
           this.closeMenuAndRestoreFocus();
+        } else if (
+          (this.openMenu || this.pendingMenu) &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          e.key !== 'Tab' &&
+          e.key !== 'Enter' &&
+          e.key !== ' '
+        ) {
+          e.stopPropagation();
         }
       });
     });
@@ -886,37 +908,44 @@ export class TopHeader {
           return;
         }
         if (e.key === 'Tab') {
+          this.focusMenuTrigger(menu);
           this.setMenu(null);
           return;
         }
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
           e.preventDefault();
           e.stopPropagation();
-          const nextMenu = this.adjacentMenu(menu, e.key === 'ArrowRight' ? 1 : -1);
-          this.setMenu(nextMenu);
-          this.focusMenuItem(nextMenu, 0);
+          const nextItem = this.adjacentMenubarItem(menu, e.key === 'ArrowRight' ? 1 : -1);
+          if (nextItem === 'labs') {
+            this.setMenu(null, false);
+            this.focusMenuTrigger('labs');
+          } else {
+            this.setMenu(nextItem, true, 0);
+          }
           return;
         }
-        if (items.length === 0) return;
-        const activeIdx = items.findIndex((item) => item === document.activeElement);
-        if (e.key === 'ArrowDown') {
+        if (e.key === 'ArrowDown' && items.length > 0) {
           e.preventDefault();
           e.stopPropagation();
+          const activeIdx = items.findIndex((item) => item === document.activeElement);
           const nextIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
           items[nextIdx]?.focus();
-        } else if (e.key === 'ArrowUp') {
+        } else if (e.key === 'ArrowUp' && items.length > 0) {
           e.preventDefault();
           e.stopPropagation();
+          const activeIdx = items.findIndex((item) => item === document.activeElement);
           const prevIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
           items[prevIdx]?.focus();
-        } else if (e.key === 'Home') {
+        } else if (e.key === 'Home' && items.length > 0) {
           e.preventDefault();
           e.stopPropagation();
           items[0]?.focus();
-        } else if (e.key === 'End') {
+        } else if (e.key === 'End' && items.length > 0) {
           e.preventDefault();
           e.stopPropagation();
           items[items.length - 1]?.focus();
+        } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.stopPropagation();
         }
       });
     });
@@ -978,6 +1007,10 @@ export class TopHeader {
     });
 
     window.addEventListener('click', this.onWindowClick);
+    window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('pointerdown', this.onWindowPointerDownCapture, true);
+    window.addEventListener('cgs:modal-opened', this.onOverlayActivated);
+    window.addEventListener('cgs:floating-window-activated', this.onOverlayActivated);
     window.addEventListener('keydown', this.onWindowKeyDown);
     // An open dropdown is pinned in viewport coordinates, so follow the header when it moves.
     window.addEventListener('resize', this.repinOpenMenu);
@@ -993,10 +1026,44 @@ export class TopHeader {
     window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
   }
 
-  private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
-    const idx = MENU_ORDER.indexOf(current);
-    const nextIdx = (idx + delta + MENU_ORDER.length) % MENU_ORDER.length;
-    return MENU_ORDER[nextIdx];
+  hasOpenMenu(): boolean {
+    return this.openMenu !== null || this.pendingMenu !== null;
+  }
+
+  closeMenu(playCloseSound = false): void {
+    if (this.openMenu || this.pendingMenu) {
+      this.setMenu(null, playCloseSound);
+    }
+  }
+
+  private syncHeaderDrawerOffset(): void {
+    if (typeof document === 'undefined' || !this.el.isConnected) return;
+    const rectHeight =
+      typeof this.el.getBoundingClientRect === 'function' ? this.el.getBoundingClientRect().height : 0;
+    const height = Math.max(rectHeight, this.el.offsetHeight || 0);
+    if (Number.isFinite(height) && height > 0) {
+      document.documentElement.style.setProperty('--cgs-drawer-top', `${Math.round(height) + 8}px`);
+    }
+  }
+
+  private adjacentMenubarItem(current: MenubarItemKey, delta: -1 | 1): MenubarItemKey {
+    const idx = MENUBAR_ORDER.indexOf(current);
+    const nextIdx = (idx + delta + MENUBAR_ORDER.length) % MENUBAR_ORDER.length;
+    return MENUBAR_ORDER[nextIdx];
+  }
+
+  private navigateMenubarTrigger(targetItem: MenubarItemKey): void {
+    const isMenuActive = Boolean(this.openMenu ?? this.pendingMenu);
+    if (isMenuActive) {
+      if (targetItem === 'labs') {
+        this.setMenu(null, false);
+        this.focusMenuTrigger('labs');
+      } else {
+        this.setMenu(targetItem, true, 0);
+      }
+      return;
+    }
+    this.focusMenuTrigger(targetItem);
   }
 
   private getMenuItems(menu: OpenMenuName): HTMLButtonElement[] {
@@ -1009,8 +1076,11 @@ export class TopHeader {
     );
   }
 
-  private focusMenuTrigger(menu: OpenMenuName): void {
-    const trigger = this.el.querySelector<HTMLButtonElement>(`[data-menu="${menu}"]`);
+  private focusMenuTrigger(menu: MenubarItemKey): void {
+    const trigger =
+      menu === 'labs'
+        ? this.el.querySelector<HTMLButtonElement>('.menu-trigger[data-cmd="open-labs-hub"]')
+        : this.el.querySelector<HTMLButtonElement>(`[data-menu="${menu}"]`);
     trigger?.focus({ preventScroll: true });
   }
 
@@ -1021,7 +1091,7 @@ export class TopHeader {
     items[resolved]?.focus({ preventScroll: true });
   }
 
-  private closeMenuAndRestoreFocus(fallbackMenu?: OpenMenuName): void {
+  closeMenuAndRestoreFocus(fallbackMenu?: OpenMenuName): void {
     const targetMenu = this.openMenu ?? this.pendingMenu ?? fallbackMenu ?? null;
     this.setMenu(null);
     if (targetMenu) {
@@ -1030,6 +1100,7 @@ export class TopHeader {
   }
 
   private applyMenuDom(name: MenuName): void {
+    this.el.classList.toggle('menu-open', name !== null);
     this.el.classList.toggle('has-open-menu', name !== null);
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const isOpen = btn.dataset.menu === name;
@@ -1040,7 +1111,7 @@ export class TopHeader {
       const isOpen = dd.dataset.dropdown === name;
       dd.classList.toggle('open', isOpen);
       const trigger = this.el.querySelector<HTMLElement>(`[data-menu="${dd.dataset.dropdown}"]`);
-      if (isOpen && trigger) pinDropdown(dd, trigger, window.innerWidth);
+      if (isOpen && trigger) pinDropdown(dd, trigger, window.innerWidth, window.innerHeight);
       else unpinDropdown(dd);
     });
   }
@@ -1085,6 +1156,9 @@ export class TopHeader {
   private syncSound(enabled: boolean): void {
     const check = this.el.querySelector('[data-check="sound"]');
     if (check) check.textContent = enabled ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-sound"]')
+      ?.setAttribute('aria-checked', String(enabled));
   }
 
   private syncSettings(): void {
@@ -1246,11 +1320,6 @@ export class TopHeader {
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
         break;
-      case 'open-palette':
-        uisfx.play('popover-open');
-        store.closeAllModals();
-        store.patch({ paletteOpen: true });
-        break;
       case 'open-labs-hub':
         this.actions.onOpenLabsHub?.();
         break;
@@ -1264,191 +1333,11 @@ export class TopHeader {
       case 'open-explainer':
         this.actions.onOpenExplainer?.();
         break;
-      case 'open-scaling-explorer':
-        this.actions.onOpenScalingExplorer?.();
-        break;
-      case 'open-disk-ism':
-        this.actions.onOpenDiskIsm?.();
-        break;
-      case 'open-merger-history':
-        this.actions.onOpenMergerHistory?.();
-        break;
       case 'open-figure-composer':
         this.actions.onOpenFigureComposer?.();
         break;
-      case 'preset-spectroscopy-lab':
-        this.actions.onApplyWorkspacePreset?.('spectroscopy-lab');
-        break;
-      case 'preset-cluster-icm-xray':
-        this.actions.onApplyWorkspacePreset?.('cluster-icm-xray');
-        break;
-      case 'preset-catalog-explorer':
-        this.actions.onApplyWorkspacePreset?.('catalog-explorer');
-        break;
-      case 'preset-3d-presentation':
-        this.actions.onApplyWorkspacePreset?.('3d-presentation');
-        break;
-      case 'preset-save-current':
-        this.actions.onSaveWorkspacePreset?.();
-        break;
-      case 'undo-nav':
-        this.actions.onUndo?.();
-        break;
-      case 'redo-nav':
-        this.actions.onRedo?.();
-        break;
-      case 'open-ifu-viewer':
-        this.actions.onOpenIfuViewer?.();
-        break;
-      case 'open-morph-env':
-        this.actions.onOpenMorphEnv?.();
-        break;
-      case 'open-multimessenger':
-        this.actions.onOpenMultiMessenger?.();
-        break;
-      case 'open-xrism-sz':
-        this.actions.onOpenXrismSz?.();
-        break;
-      case 'open-gw-smbh':
-        this.actions.onOpenGwSmbh?.();
-        break;
-      case 'open-transients':
-        this.actions.onOpenTransients?.();
-        break;
-      case 'open-shocks-cavities':
-        this.actions.onOpenShocksCavities?.();
-        break;
-      case 'open-timeseries':
-        this.actions.onOpenTimeSeries?.();
-        break;
-      case 'open-radio-observatory':
-        this.actions.onOpenRadioObservatory?.();
-        break;
-      case 'open-mhd-topology':
-        this.actions.onOpenMhdTopology?.();
-        break;
-      case 'open-dust-polarization':
-        this.actions.onOpenDustPolarization?.();
-        break;
-      case 'open-frb-tomography':
-        this.actions.onOpenFrbTomography?.();
-        break;
-      case 'open-multisim-compare':
-        this.actions.onOpenMultiSimCompare?.();
-        break;
-      case 'open-voigt-lab':
-        this.actions.onOpenVoigtLab?.();
-        break;
-      case 'open-upstream-spec-pipeline':
-        this.actions.onOpenUpstreamSpecPipeline?.();
-        break;
-      case 'open-blind-finder':
-        this.actions.onOpenBlindFinder?.();
-        break;
-      case 'open-bayesian-lab':
-        this.actions.onOpenBayesianLab?.();
-        break;
-      case 'open-ion-zoom':
-        uisfx.play('popover-open');
-        if (this.actions.onOpenIonZoom) {
-          this.actions.onOpenIonZoom();
-        } else {
-          if (st.layoutMode === '3d') {
-            store.patch({ layoutMode: 'split' });
-          }
-          const spectraTab = document.querySelector<HTMLButtonElement>('.pane-tab[data-tab="spectra"]');
-          if (spectraTab && !spectraTab.classList.contains('active')) {
-            spectraTab.click();
-          }
-          window.requestAnimationFrame(() => {
-            const canvas = document.querySelector<HTMLCanvasElement>('.spectra-canvas');
-            canvas?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-          });
-        }
-        break;
       case 'open-vo-interop':
         this.actions.onOpenVoInterop?.('votable');
-        break;
-      case 'open-lensing-phase-space':
-        this.actions.onOpenLensingPhaseSpace?.();
-        break;
-      case 'open-jwst-alma':
-        this.actions.onOpenJwstAlma?.();
-        break;
-      case 'open-mock-sps':
-        this.actions.onOpenMockSps?.();
-        break;
-      case 'open-substructure-lab':
-        this.actions.onOpenSubstructureLab?.();
-        break;
-      case 'open-dm-halo-lab':
-        this.actions.onOpenDmHaloLab?.();
-        break;
-      case 'open-igm-eor':
-        this.actions.onOpenIgmEor?.();
-        break;
-      case 'open-reionization':
-        this.actions.onOpenReionization?.();
-        break;
-      case 'open-neutron-star':
-        this.actions.onOpenNeutronStar?.();
-        break;
-      case 'open-xray-binary':
-        this.actions.onOpenXrayBinary?.();
-        break;
-      case 'open-grb-afterglow':
-        this.actions.onOpenGrbAfterglow?.();
-        break;
-      case 'open-blazar-neutrino':
-        this.actions.onOpenBlazarNeutrino?.();
-        break;
-      case 'open-pdr-astrochem':
-        this.actions.onOpenPdrAstrochem?.();
-        break;
-      case 'open-outflows-lab':
-        this.actions.onOpenOutflowsLab?.();
-        break;
-      case 'open-ml-phase-space':
-        this.actions.onOpenMlPhaseSpace?.();
-        break;
-      case 'open-agn-smbh':
-        this.actions.onOpenAgnSmbh?.();
-        break;
-      case 'open-starforge-gmc':
-        this.actions.onOpenStarforgeGmc?.();
-        break;
-      case 'open-stellar-evo':
-        this.actions.onOpenStellarEvo?.();
-        break;
-      case 'open-stellar-wind':
-        this.actions.onOpenStellarWind?.();
-        break;
-      case 'open-cosmo-evolution':
-        this.actions.onOpenCosmoEvolution?.();
-        break;
-      case 'open-galactic-dynamics':
-        this.actions.onOpenGalacticDynamics?.();
-        break;
-      case 'open-proto-disk':
-        this.actions.onOpenProtoDisk?.();
-        break;
-      case 'open-exoplanet-spec':
-        this.actions.onOpenExoplanetSpec?.();
-        break;
-      case 'open-habitability-ebm':
-        this.actions.onOpenHabitabilityEbm?.();
-        break;
-      case 'open-lss-bao':
-        this.actions.onOpenLssBao?.();
-        break;
-      case 'open-cmb-spectra':
-        this.actions.onOpenCmbSpectra?.();
-        break;
-      case 'open-cosmic-rays':
-        this.actions.onOpenCosmicRays?.();
-        break;
-      case 'open-chem-evo':
-        this.actions.onOpenChemEvo?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
@@ -1461,24 +1350,6 @@ export class TopHeader {
         break;
       case 'open-macro-recorder':
         this.actions.onOpenMacroRecorder?.('ipynb');
-        break;
-      case 'open-adaptive-lod':
-        this.actions.onOpenAdaptiveLod?.();
-        break;
-      case 'open-lya-mcrt':
-        this.actions.onOpenLyaMcrt?.();
-        break;
-      case 'open-perf-profiler':
-        this.actions.onOpenPerfProfiler?.();
-        break;
-      case 'open-archive-collector':
-        this.actions.onOpenArchiveCollector?.();
-        break;
-      case 'open-workflow-workbench':
-        this.actions.onOpenWorkflowWorkbench?.();
-        break;
-      case 'open-scale-ladder':
-        this.actions.onOpenScaleLadder?.();
         break;
       case 'open-project-bundler':
         this.actions.onOpenProjectBundler?.();
@@ -1525,6 +1396,17 @@ export class TopHeader {
   }
 
   private sync(state: StudioState): void {
+    if (
+      (this.openMenu || this.pendingMenu) &&
+      (state.uiMode === 'explorer' ||
+        state.paletteOpen ||
+        state.hdf5ModalOpen ||
+        state.helpModalOpen ||
+        state.updateModalOpen)
+    ) {
+      this.setMenu(null, false);
+    }
+
     const activeWs = workspaceRouter.getActive();
     const splitActive = isSplitViewActive(activeWs, state.layoutMode);
     if (this.splitToggleBtn) {
@@ -1604,9 +1486,19 @@ export class TopHeader {
 
     // A gated stars/dust item is not drawn, so no check; the stored choice is kept for the next object.
     const gatedOff: Partial<Record<string, string | null>> = { stars: starReasons.stars, dust: starReasons.dust };
+    const layerCmdMap: Record<'stars' | 'dust' | 'virialShell' | 'sightline', string> = {
+      stars: 'toggle-stars',
+      dust: 'toggle-dust',
+      virialShell: 'toggle-virial',
+      sightline: 'toggle-sightline',
+    };
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);
       if (node) node.textContent = state.layers[key] && !gatedOff[key] ? '✓' : '';
+      const isChecked = Boolean(state.layers[key] && !gatedOff[key]);
+      this.el
+        .querySelector(`[data-cmd="${layerCmdMap[key]}"]`)
+        ?.setAttribute('aria-checked', String(isChecked));
     };
     setCheck('stars');
     setCheck('dust');
@@ -1615,12 +1507,21 @@ export class TopHeader {
 
     const orbitNode = this.el.querySelector('[data-check="autoOrbit"]');
     if (orbitNode) orbitNode.textContent = state.autoOrbit ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-orbit"]')
+      ?.setAttribute('aria-checked', String(state.autoOrbit));
 
     const hfNode = this.el.querySelector('[data-check="handsFree"]');
     if (hfNode) hfNode.textContent = state.handsFree ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-handsfree"]')
+      ?.setAttribute('aria-checked', String(state.handsFree));
 
     const cvdNode = this.el.querySelector('[data-check="colorblindSafe"]');
     if (cvdNode) cvdNode.textContent = state.colorblindSafe ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-cvd"]')
+      ?.setAttribute('aria-checked', String(state.colorblindSafe));
 
     const syncViewToggle = (checkKey: string, cmd: string, checked: boolean) => {
       const node = this.el.querySelector(`[data-check="${checkKey}"]`);
@@ -1633,17 +1534,23 @@ export class TopHeader {
     syncViewToggle('pane3d', 'toggle-3d-pane', isSplitHostActive && effectiveLayout !== 'spectra');
     syncViewToggle('paneSpectra', 'toggle-spectra-pane', isSplitHostActive && effectiveLayout !== '3d');
     syncViewToggle('swapPanes', 'swap-panes', state.swapPanes);
+    this.syncHeaderDrawerOffset();
   }
 
   setAskOpen(open: boolean): void {
+    if (open) this.closeMenu(false);
     if (!this.askBtn) return;
     this.askBtn.classList.toggle('active', open);
     this.askBtn.setAttribute('aria-expanded', String(open));
   }
 
   setNotebookConsoleOpen(open: boolean): void {
+    if (open) this.closeMenu(false);
     const check = this.el.querySelector('[data-check="notebook"]');
     if (check) check.textContent = open ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-notebook-console"]')
+      ?.setAttribute('aria-checked', String(open));
   }
 
   setComputeTarget(opts: {
@@ -1672,12 +1579,7 @@ export class TopHeader {
       this.computePillBtn.dataset.tip =
         'Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF).';
     }
-  }
-
-  syncActivePreset(presetId: string | null): void {
-    this.el.querySelectorAll<HTMLElement>('[data-preset-check]').forEach((node) => {
-      node.textContent = presetId && node.dataset.presetCheck === presetId ? '✓' : '';
-    });
+    this.syncHeaderDrawerOffset();
   }
 
   private syncMacro(mState: MacroStoreState): void {
@@ -1693,6 +1595,7 @@ export class TopHeader {
     } else {
       this.macroPillCountEl.hidden = true;
     }
+    this.syncHeaderDrawerOffset();
   }
 
   destroy(): void {
@@ -1706,7 +1609,16 @@ export class TopHeader {
     this.unsubMacro = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
+    this.headerResizeObserver?.disconnect();
+    this.headerResizeObserver = null;
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.removeProperty('--cgs-drawer-top');
+    }
     window.removeEventListener('click', this.onWindowClick);
+    window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('pointerdown', this.onWindowPointerDownCapture, true);
+    window.removeEventListener('cgs:modal-opened', this.onOverlayActivated);
+    window.removeEventListener('cgs:floating-window-activated', this.onOverlayActivated);
     window.removeEventListener('keydown', this.onWindowKeyDown);
     window.removeEventListener('resize', this.repinOpenMenu);
     window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);

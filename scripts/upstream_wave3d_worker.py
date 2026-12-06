@@ -18,6 +18,7 @@ Contract:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import importlib
 import importlib.metadata
@@ -74,7 +75,8 @@ def probe_package(import_name: str, dist_name: str) -> dict[str, Any]:
         return {"name": import_name, "installed": installed, "version": version}
 
     try:
-        mod = importlib.import_module(import_name)
+        with contextlib.redirect_stdout(sys.stderr):
+            mod = importlib.import_module(import_name)
         installed = True
         if version is None:
             v = getattr(mod, "__version__", None)
@@ -101,6 +103,19 @@ def _safe_float(val: Any, default: float) -> float:
         return f if math.isfinite(f) else default
     except Exception:
         return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
@@ -1808,13 +1823,20 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
     dens = np.asarray(ray[("gas", "density")].in_units("g/cm**3"), dtype=float) if ("gas", "density") in ds.derived_field_list else None
     temp = np.asarray(ray[("gas", "temperature")].in_units("K"), dtype=float) if ("gas", "temperature") in ds.derived_field_list else None
 
-    mean_temp = float(np.mean(temp)) if temp is not None and len(temp) > 0 else None
-    col_dens = (
-        float(np.sum((dens / 1.6726219e-24) * dl_cm))
-        if (dens is not None and dl_cm is not None and len(dens) > 0)
-        else None
-    )
-    ray_len_kpc = float(np.linalg.norm((ray.end_point - ray.start_point).in_units("kpc").value))
+    if temp is not None and len(temp) > 0:
+        finite_temp = temp[np.isfinite(temp)]
+        mean_temp_raw = float(np.mean(finite_temp)) if finite_temp.size > 0 else None
+        mean_temp = mean_temp_raw if (mean_temp_raw is not None and math.isfinite(mean_temp_raw)) else None
+    else:
+        mean_temp = None
+    if dens is not None and dl_cm is not None and len(dens) > 0:
+        col_arr = (dens / 1.6726219e-24) * dl_cm
+        finite_col = col_arr[np.isfinite(col_arr)]
+        col_dens_raw = float(np.sum(finite_col)) if finite_col.size > 0 else None
+        col_dens = col_dens_raw if (col_dens_raw is not None and math.isfinite(col_dens_raw)) else None
+    else:
+        col_dens = None
+    ray_len_kpc = _safe_float(np.linalg.norm((ray.end_point - ray.start_point).in_units("kpc").value), 0.0)
     try:
         ray_t_vals = np.asarray(ray["t"], dtype=float)
         ray_n_cells = int(len(ray_t_vals))
@@ -1827,10 +1849,10 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
         n_pts = len(dens)
         step = max(1, n_pts // 128)
         for i in range(0, n_pts, step):
-            frac = float(ray_t_vals[i]) if (ray_t_vals is not None and i < len(ray_t_vals)) else (i / max(1, n_pts - 1))
-            l_kpc = (frac - 0.5) * ray_len_kpc
-            nh_val = max(float(dens[i]) / 1.6726219e-24, 1e-18)
-            t_val = max(float(temp[i]), 10.0)
+            frac = _safe_float(ray_t_vals[i], i / max(1, n_pts - 1)) if (ray_t_vals is not None and i < len(ray_t_vals)) else (i / max(1, n_pts - 1))
+            l_kpc = _safe_float((frac - 0.5) * ray_len_kpc, 0.0)
+            nh_val = max(_safe_float(dens[i], 1e-42) / 1.6726219e-24, 1e-18)
+            t_val = max(_safe_float(temp[i], 10.0), 10.0)
             ray_profile.append({
                 "l_kpc": round(l_kpc, 3),
                 "log_nh_cm3": round(math.log10(nh_val), 4),
@@ -1925,25 +1947,28 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
                     flux_noisy = np.asarray(sg.flux_field, dtype=float)
                     tau_arr = np.asarray(sg.tau_field, dtype=float)
                     vel_arr = c_kms * (wave_arr - obs_wave) / obs_wave
-                    ew_rest_ma = (
-                        float(np.trapezoid(np.maximum(0.0, 1.0 - flux_conv), wave_arr) / (1.0 + redshift) * 1000.0)
+                    ew_raw = (
+                        float(np.trapezoid(np.maximum(0.0, 1.0 - np.where(np.isfinite(flux_conv), flux_conv, 1.0)), wave_arr) / (1.0 + redshift) * 1000.0)
                         if hasattr(np, "trapezoid")
-                        else float(np.trapz(np.maximum(0.0, 1.0 - flux_conv), wave_arr) / (1.0 + redshift) * 1000.0)
+                        else float(np.trapz(np.maximum(0.0, 1.0 - np.where(np.isfinite(flux_conv), flux_conv, 1.0)), wave_arr) / (1.0 + redshift) * 1000.0)
                     )
+                    ew_rest_ma = _safe_float(ew_raw, 0.0)
+                    finite_tau = tau_arr[np.isfinite(tau_arr)]
+                    max_tau = float(np.max(finite_tau)) if finite_tau.size else 0.0
                     trident_spectrum = {
                         "ion": primary_ion_name,
                         "trident_line": primary_meta["line"],
-                        "rest_wave_angstrom": rest_wave,
-                        "obs_wave_angstrom": round(obs_wave, 4),
+                        "rest_wave_angstrom": _safe_float(rest_wave, 0.0),
+                        "obs_wave_angstrom": round(_safe_float(obs_wave, 0.0), 4),
                         "instrument": instrument,
-                        "lsf_fwhm_kms": lsf_fwhm_kms,
+                        "lsf_fwhm_kms": _safe_float(lsf_fwhm_kms, 0.0),
                         "lsf_sigma_bins": sigma_pix,
-                        "snr": snr,
+                        "snr": _safe_float(snr, 0.0),
                         "ew_rest_ma": round(ew_rest_ma, 3),
-                        "max_tau": round(float(np.max(tau_arr)) if tau_arr.size else 0.0, 5),
+                        "max_tau": round(_safe_float(max_tau, 0.0), 5),
                         "n_pixels": int(wave_arr.size),
-                        "velocity_kms": [round(float(v), 2) for v in vel_arr],
-                        "wavelength_a": [round(float(w), 4) for w in wave_arr],
+                        "velocity_kms": [round(_safe_float(v, 0.0), 2) for v in vel_arr],
+                        "wavelength_a": [round(_safe_float(w, 0.0), 4) for w in wave_arr],
                         "flux_convolved": [round(float(f), 5) for f in np.where(np.isfinite(flux_conv), flux_conv, 1.0)],
                         "flux_noisy": [round(float(f), 5) for f in np.where(np.isfinite(flux_noisy), flux_noisy, 1.0)],
                         "tau": [round(float(t), 5) for t in np.where(np.isfinite(tau_arr), tau_arr, 0.0)],
@@ -1968,8 +1993,8 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
         "domain_dimensions": [int(d) for d in ds.domain_dimensions],
         "ray_n_cells": ray_n_cells,
         "ray_length_kpc": round(ray_len_kpc, 3),
-        "mean_temperature_k": round(mean_temp, 2) if mean_temp is not None else None,
-        "log10_h_col_dens_cm2": round(math.log10(col_dens), 4) if (col_dens is not None and col_dens > 0) else None,
+        "mean_temperature_k": round(mean_temp, 2) if (mean_temp is not None and math.isfinite(mean_temp)) else None,
+        "log10_h_col_dens_cm2": round(math.log10(col_dens), 4) if (col_dens is not None and math.isfinite(col_dens) and col_dens > 0) else None,
         "ray_samples": ray_profile,
         "spectrum": trident_spectrum,
     }
@@ -2008,7 +2033,8 @@ def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
     file_path_str = str(file_path) if isinstance(file_path, str) and file_path else None
 
     try:
-        res = RUNNERS[toolkit](params, file_path_str)
+        with contextlib.redirect_stdout(sys.stderr):
+            res = RUNNERS[toolkit](params, file_path_str)
         return {
             "engine_mode": "upstream",
             "upstream_available": True,
@@ -2034,26 +2060,28 @@ def main() -> int:
     parser.add_argument("--toolkit", choices=sorted(TOOLKIT_SPECS.keys()), required=True)
     args = parser.parse_args()
 
+    real_stdout = sys.stdout
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
     if not isinstance(payload, dict):
         payload = {}
 
-    if args.mode == "probe":
-        env_group, probes, available = probe_toolkit(args.toolkit)
-        out = {
-            "toolkit": args.toolkit,
-            "env_group": env_group,
-            "upstream_available": available,
-            "packages": probes,
-        }
-    elif args.mode == "inspect":
-        out = inspect_upload(payload)
-    else:
-        out = run_upstream(args.toolkit, payload)
+    with contextlib.redirect_stdout(sys.stderr):
+        if args.mode == "probe":
+            env_group, probes, available = probe_toolkit(args.toolkit)
+            out = {
+                "toolkit": args.toolkit,
+                "env_group": env_group,
+                "upstream_available": available,
+                "packages": probes,
+            }
+        elif args.mode == "inspect":
+            out = inspect_upload(payload)
+        else:
+            out = run_upstream(args.toolkit, payload)
 
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+    real_stdout.write(json.dumps(_sanitize_json(out), allow_nan=False))
+    real_stdout.flush()
     return 0
 
 

@@ -205,6 +205,7 @@ EOF
                 echo "HaloSight listens on ${CGS_BIND}; access URL (mode 0600) written to ${URL_FILE}" >&2
             fi
             export CGS_AUTH_TOKEN
+            export CGS_CORS_ALLOW_LOCALHOST="${CGS_CORS_ALLOW_LOCALHOST:-1}"
             ;;
     esac
 

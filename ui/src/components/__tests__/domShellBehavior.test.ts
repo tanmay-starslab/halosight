@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
-import { TopHeader, type TopHeaderActions } from '../TopHeader';
+import { setMenuDropdownCssLoaderForTest, TopHeader, type TopHeaderActions } from '../TopHeader';
 import { ScaleRail } from '../ScaleRail';
 import { ensureFullCatalogLoaded } from '../../data/catalog';
 import { installUnifiedTooltip, unifiedTooltip } from '../../lib/unifiedTooltip';
@@ -10,12 +12,15 @@ import {
   installDelegatedRovingTablist,
   syncRovingTablistState,
 } from '../../lib/rovingTablist';
+import { hasOpenMenuOverlay } from '../../lib/modalOverlayGuard';
 import { SAVED_SUITE_FILTER } from '../../lib/objectFilter';
 import { SPLIT_RATIO_STORAGE_KEY, SplitPane } from '../SplitPane';
 import { PopoutToolbar, WorkspaceBar } from '../WorkspaceBar';
+import { ModalManager } from '../../state/modalManager';
 import { settingsStore } from '../../state/settings';
 import { shortcutsStore } from '../../state/shortcutsStore';
 import { store } from '../../state/store';
+import { uisfx } from '../../utils/uisfx';
 import { WORKSPACES, workspaceRouter, type WorkspaceId } from '../../state/workspaceRouter';
 
 function makeHeaderActions(overrides: Partial<TopHeaderActions> = {}): TopHeaderActions {
@@ -108,6 +113,322 @@ describe('Shell DOM behavior (happy-dom)', () => {
         store.setUiMode(prevMode);
       }
     });
+  });
+
+  it('TopHeader dismisses open menus on blur, outside stopPropagation pointerdown, modal/drawer/floating/Explorer transitions, and blocks single-key shortcuts', async () => {
+    await withDom(async ({ window, document }) => {
+      const prevMode = store.get().uiMode;
+      const prevPalette = store.get().paletteOpen;
+      const header = new TopHeader(makeHeaderActions());
+      document.body.appendChild(header.el);
+
+      const outsideWidget = document.createElement('div');
+      outsideWidget.addEventListener('pointerdown', (e) => e.stopPropagation());
+      outsideWidget.addEventListener('click', (e) => e.stopPropagation());
+      document.body.appendChild(outsideWidget);
+
+      const modalMgr = new ModalManager();
+      let dummyOpen = false;
+      modalMgr.register({
+        id: 'dummy',
+        isOpen: () => dummyOpen,
+        close: () => {
+          dummyOpen = false;
+        },
+      });
+
+      try {
+        const fileTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="file"]')!;
+        const fileDropdown = header.el.querySelector<HTMLElement>('[data-dropdown="file"]')!;
+        const viewDropdown = header.el.querySelector<HTMLElement>('[data-dropdown="view"]')!;
+
+        // 1. window blur closes open menu
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(fileDropdown.classList.contains('open'), true);
+        assert.equal(header.el.classList.contains('menu-open'), true);
+        assert.equal(hasOpenMenuOverlay(), true);
+        window.dispatchEvent(new window.Event('blur'));
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        assert.equal(header.el.classList.contains('menu-open'), false);
+        assert.equal(hasOpenMenuOverlay(), false);
+
+        // 2. Capture-phase pointerdown closes even if target calls stopPropagation()
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(fileDropdown.classList.contains('open'), true);
+        outsideWidget.dispatchEvent(new window.Event('pointerdown', { bubbles: true }) as unknown as Event);
+        assert.equal(fileDropdown.classList.contains('open'), false);
+
+        // 3. ModalManager.open closes open menu
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        modalMgr.open('dummy', () => {
+          dummyOpen = true;
+        });
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        modalMgr.close('dummy');
+
+        // 4. Store paletteOpen / Ask drawer / Notebook console / FloatingWindow activation closes open menu
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        store.patch({ paletteOpen: true });
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        store.patch({ paletteOpen: false });
+
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        header.setAskOpen(true);
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        header.setAskOpen(false);
+
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        header.setNotebookConsoleOpen(true);
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        header.setNotebookConsoleOpen(false);
+
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        window.dispatchEvent(new window.CustomEvent('cgs:floating-window-activated', { detail: { id: 'docs' } }));
+        assert.equal(fileDropdown.classList.contains('open'), false);
+
+        // 5. Switching to Explorer mode clears openMenu & aria-expanded so returning to Research does not re-open it
+        const viewTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="view"]')!;
+        viewTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(viewDropdown.classList.contains('open'), true);
+        store.setUiMode('explorer');
+        assert.equal(viewDropdown.classList.contains('open'), false);
+        assert.equal(viewTrigger.getAttribute('aria-expanded'), 'false');
+        store.setUiMode('research');
+        assert.equal(viewDropdown.classList.contains('open'), false);
+
+        // 6. Unmodified single-key shortcuts inside open [role="menu"] do not leak to window
+        let windowSawKey = 0;
+        const onWindowKey = () => {
+          windowSawKey += 1;
+        };
+        window.addEventListener('keydown', onWindowKey);
+        try {
+          fileTrigger.click();
+          await new Promise((r) => setTimeout(r, 15));
+          const firstItem = fileDropdown.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+          firstItem.focus();
+          firstItem.dispatchEvent(
+            new window.KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }) as unknown as Event,
+          );
+          firstItem.dispatchEvent(
+            new window.KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }) as unknown as Event,
+          );
+          assert.equal(windowSawKey, 0, 'Unmodified single-key shortcuts inside [role="menu"] must not reach window');
+        } finally {
+          window.removeEventListener('keydown', onWindowKey);
+        }
+      } finally {
+        header.destroy();
+        store.patch({ paletteOpen: prevPalette });
+        store.setUiMode(prevMode);
+      }
+    });
+  });
+
+  it('TopHeader navigates all 4 menubar triggers including Labs, preserves Tab focus on trigger, and avoids async CSS open races', async () => {
+    await withDom(async ({ window, document }) => {
+      let resolveCss: (ok: boolean) => void = () => {};
+      setMenuDropdownCssLoaderForTest(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveCss = resolve;
+          }),
+      );
+
+      const header = new TopHeader(makeHeaderActions());
+      document.body.appendChild(header.el);
+
+      try {
+        const fileTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="file"]')!;
+        const viewTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="view"]')!;
+        const labsTrigger = header.el.querySelector<HTMLButtonElement>('.menu-trigger[data-cmd="open-labs-hub"]')!;
+        const helpTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="help"]')!;
+        const fileDropdown = header.el.querySelector<HTMLElement>('[data-dropdown="file"]')!;
+        const viewDropdown = header.el.querySelector<HTMLElement>('[data-dropdown="view"]')!;
+
+        // 1. Async pendingMenu race: double-clicking File before CSS resolves cancels pending open
+        fileTrigger.click();
+        assert.equal(header.hasOpenMenu(), true);
+        fileTrigger.click();
+        assert.equal(header.hasOpenMenu(), false);
+        resolveCss(true);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(fileDropdown.classList.contains('open'), false, 'Cancelled pendingMenu must stay closed');
+
+        // 2. Async pendingMenu race with ArrowRight: File pending -> ArrowRight moves to View, not stale File
+        let resolveCss2: (ok: boolean) => void = () => {};
+        setMenuDropdownCssLoaderForTest(
+          () =>
+            new Promise<boolean>((resolve) => {
+              resolveCss2 = resolve;
+            }),
+        );
+        fileTrigger.focus();
+        fileTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        fileTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        resolveCss2(true);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(fileDropdown.classList.contains('open'), false, 'Stale File menu must not pop open after ArrowRight');
+        assert.equal(viewTrigger.getAttribute('aria-expanded'), 'true', 'View trigger must mark aria-expanded="true"');
+        assert.equal(viewDropdown.classList.contains('open'), true, 'View menu must open after ArrowRight during pending open');
+        assert.equal(document.activeElement?.closest('[data-dropdown]')?.getAttribute('data-dropdown'), 'view');
+
+        // 3. ArrowRight from View dropdown moves onto Labs and closes dropdown
+        const viewItem = viewDropdown.querySelector<HTMLButtonElement>('[role="menuitemcheckbox"]')!;
+        viewItem.focus();
+        viewItem.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(viewDropdown.classList.contains('open'), false);
+        assert.equal(document.activeElement, labsTrigger);
+
+        // 4. Closed menubar traversal across all 4 triggers (File -> View -> Labs -> Help -> Home/End)
+        labsTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, helpTrigger);
+        helpTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, labsTrigger);
+        labsTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, fileTrigger);
+        fileTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, helpTrigger);
+
+        // 5. Tab inside open dropdown restores focus to trigger before hiding dropdown (not document.body)
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 10));
+        const fileItem = fileDropdown.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+        fileItem.focus();
+        fileItem.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(fileDropdown.classList.contains('open'), false);
+        assert.equal(document.activeElement, fileTrigger, 'Tab must return focus to trigger rather than document.body');
+      } finally {
+        setMenuDropdownCssLoaderForTest(null);
+        header.destroy();
+      }
+    });
+  });
+
+  it('TopHeader marks all checkable items as menuitemcheckbox with aria-checked, hides decorative checkmarks, honors aria-disabled, and suppresses tooltips while open', async () => {
+    await withDom(async ({ window, document }) => {
+      const prevScale = store.get().activeScale;
+      const prevObj = store.get().activeObject;
+      const prevDelay = settingsStore.get().tooltipDelayMs;
+      settingsStore.update({ tooltipDelayMs: 120 });
+      const origSound = uisfx.isEnabled();
+
+      const header = new TopHeader(makeHeaderActions());
+      document.body.appendChild(header.el);
+      installUnifiedTooltip();
+
+      try {
+        // 1. Every [data-check] menu item must be role="menuitemcheckbox" with aria-checked, and .menu-check must be aria-hidden="true"
+        const checks = Array.from(header.el.querySelectorAll<HTMLElement>('[data-check]'));
+        assert.equal(checks.length, 14, 'Expected all 14 toggleable header menu items');
+        for (const check of checks) {
+          assert.equal(check.getAttribute('aria-hidden'), 'true', `Checkmark ${check.dataset.check} must be aria-hidden="true"`);
+          const option = check.closest<HTMLElement>('.menu-option');
+          assert.ok(option, `Checkmark ${check.dataset.check} must belong to .menu-option`);
+          assert.equal(option.getAttribute('role'), 'menuitemcheckbox', `${option.dataset.cmd} must use role="menuitemcheckbox"`);
+          const ariaChecked = option.getAttribute('aria-checked');
+          assert.ok(ariaChecked === 'true' || ariaChecked === 'false', `${option.dataset.cmd} must define aria-checked`);
+        }
+
+        // Sync updates aria-checked on sound, notebook console, and auto-orbit
+        const orbitBtn = header.el.querySelector<HTMLButtonElement>('[data-cmd="toggle-orbit"]')!;
+        const soundBtn = header.el.querySelector<HTMLButtonElement>('[data-cmd="toggle-sound"]')!;
+        const nbBtn = header.el.querySelector<HTMLButtonElement>('[data-cmd="toggle-notebook-console"]')!;
+        const prevOrbit = store.get().autoOrbit;
+        orbitBtn.click();
+        assert.equal(orbitBtn.getAttribute('aria-checked'), String(!prevOrbit));
+        orbitBtn.click();
+        assert.equal(orbitBtn.getAttribute('aria-checked'), String(prevOrbit));
+
+        soundBtn.click();
+        assert.equal(soundBtn.getAttribute('aria-checked'), String(!origSound));
+        soundBtn.click();
+        assert.equal(soundBtn.getAttribute('aria-checked'), String(origSound));
+
+        header.setNotebookConsoleOpen(true);
+        assert.equal(nbBtn.getAttribute('aria-checked'), 'true');
+        header.setNotebookConsoleOpen(false);
+        assert.equal(nbBtn.getAttribute('aria-checked'), 'false');
+
+        // 2. aria-disabled guard blocks click on toggle-virial when object is ISM (no host halo)
+        store.patch({ activeObject: { ...prevObj, scale: 'ISM' }, activeScale: 'ISM' });
+        const virialBtn = header.el.querySelector<HTMLButtonElement>('[data-cmd="toggle-virial"]')!;
+        const prevVirial = store.get().layers.virialShell;
+        assert.equal(virialBtn.getAttribute('aria-disabled'), 'true');
+        virialBtn.click();
+        assert.equal(store.get().layers.virialShell, prevVirial, 'aria-disabled menu option must not toggle state');
+
+        // 3. TopHeader + UnifiedTooltip integration: open menu suppresses tooltips on outside buttons
+        const fileTrigger = header.el.querySelector<HTMLButtonElement>('[data-menu="file"]')!;
+        const askBtn = header.el.querySelector<HTMLButtonElement>('[data-action="toggle-ask"]')!;
+        askBtn.getBoundingClientRect = () =>
+          ({ left: 300, top: 8, right: 340, bottom: 34, width: 40, height: 26, x: 300, y: 8, toJSON: () => ({}) }) as DOMRect;
+        fileTrigger.click();
+        await new Promise((r) => setTimeout(r, 15));
+        askBtn.dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }) as unknown as Event);
+        await new Promise((r) => setTimeout(r, 150));
+        const tooltipEl = document.getElementById('cgs-unified-tooltip');
+        if (tooltipEl) {
+          assert.equal(tooltipEl.getAttribute('aria-hidden'), 'true', 'Tooltip must stay hidden while TopHeader menu is open');
+        }
+      } finally {
+        unifiedTooltip.dispose();
+        settingsStore.update({ tooltipDelayMs: prevDelay });
+        store.patch({ activeObject: prevObj, activeScale: prevScale });
+        header.destroy();
+      }
+    });
+  });
+
+  it('TopHeader runCommand cases match interactive [data-cmd] elements with zero dead legacy handlers and compact <=480px header layout', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/components/TopHeader.ts'), 'utf8');
+    const renderStart = src.indexOf('private render(): void');
+    const renderEnd = src.indexOf('\n  hasOpenMenu(', renderStart);
+    assert.ok(renderStart !== -1 && renderEnd !== -1, 'Could not locate TopHeader render() block');
+    const renderBody = src.slice(renderStart, renderEnd);
+    const htmlCmds = new Set(
+      Array.from(renderBody.matchAll(/data-cmd="([^"]+)"/g), (m) => m[1]).filter((c) => !c.includes('${')),
+    );
+    const runCommandStart = src.indexOf('private runCommand(cmd: string): void');
+    const runCommandEnd = src.indexOf('\n  private sync(', runCommandStart);
+    assert.ok(runCommandStart !== -1 && runCommandEnd !== -1, 'Could not locate TopHeader runCommand() block');
+    const runCommandBody = src.slice(runCommandStart, runCommandEnd);
+    const switchCases = new Set(Array.from(runCommandBody.matchAll(/case '([^']+)':/g), (m) => m[1]));
+
+    for (const c of switchCases) {
+      assert.ok(htmlCmds.has(c), `Dead runCommand case '${c}' has no matching [data-cmd] element in TopHeader.ts`);
+    }
+    for (const cmd of htmlCmds) {
+      assert.ok(switchCases.has(cmd), `Interactive [data-cmd="${cmd}"] has no matching case in runCommand()`);
+    }
+    assert.ok(!src.includes('syncActivePreset'), 'Dead syncActivePreset() must be removed');
+    assert.ok(!src.includes('data-preset-check'), 'Dead [data-preset-check] hook must be removed');
+    assert.match(src, /@media\s*\(max-width:\s*480px\)/);
+    assert.match(src, /top:\s*var\(--cgs-drawer-top,\s*77px\)/);
   });
 
   it('UnifiedTooltip promotes native title to data-cgs-title + aria-label and renders single tooltip on hover', async () => {

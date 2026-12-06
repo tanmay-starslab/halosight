@@ -1119,16 +1119,23 @@ export class VoigtfitToolkitModal {
       this._bindRovingTablists();
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
+    if (!this.isOpen) return;
     this.isOpen = false;
-    if (!opts?.silent) uisfx.play('popover-close');
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
-      this.previouslyFocused.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+        this.previouslyFocused.focus();
+      }
     }
     this.previouslyFocused = null;
   }
@@ -1583,7 +1590,7 @@ export class VoigtfitToolkitModal {
         const bytes = new Uint8Array(buf);
         let bin = '';
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const res = await fetch(`${API_BASE}/api/voigt/import`, {
+        const res = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

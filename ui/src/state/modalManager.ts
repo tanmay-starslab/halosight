@@ -164,6 +164,7 @@ export class ModalManager {
       this.closeAll({ except: id, silent: true });
     }
     this.pushToStackTop(id);
+    this.notifyModalOpened(id);
   }
 
   /**
@@ -181,8 +182,15 @@ export class ModalManager {
     if (triggerFocus || !this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
-    openAction();
     this.pushToStackTop(id);
+    openAction();
+    this.notifyModalOpened(id);
+  }
+
+  private notifyModalOpened(id: string): void {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgs:modal-opened', { detail: { id } }));
+    }
   }
 
   /**

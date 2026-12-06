@@ -2926,6 +2926,20 @@ impl AgentOrchestratorState {
         req: ApproveNodeRequest,
         slurm_cluster: &SlurmClusterState,
     ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        self.approve_node_with_slurm_policy(dag_id, node_id, req, slurm_cluster, (true, String::new()))
+            .await
+    }
+
+    /// Approve or reject a DAG node with explicit execution-policy enforcement for
+    /// Slurm-targeted dispatches.
+    pub async fn approve_node_with_slurm_policy(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: ApproveNodeRequest,
+        slurm_cluster: &SlurmClusterState,
+        execution_policy: (bool, String),
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
         let reserve_ts = now_ms();
         let pending_slurm_req: Option<SbatchPreviewRequest> = {
             let mut guard = self.dags.write().map_err(|_| {
@@ -2974,6 +2988,16 @@ impl AgentOrchestratorState {
                 ));
             }
             if req.approved && dag.nodes[node_idx].execution_target == ExecutionTarget::Slurm {
+                let (allowed, reason) = execution_policy;
+                if !allowed {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "error": reason,
+                            "code": "EXECUTION_POLICY_DISABLED"
+                        }),
+                    ));
+                }
                 let sbatch_req = build_sbatch_request_for_node(dag_id, &dag.nodes[node_idx]);
                 // Atomically reserve the node before releasing the lock so concurrent
                 // approval requests cannot submit duplicate sbatch jobs.
@@ -3863,7 +3887,13 @@ impl AgentOrchestratorState {
 
         if !is_live_local_approve {
             return self
-                .approve_node_with_slurm(dag_id, node_id, req, &state.slurm_cluster)
+                .approve_node_with_slurm_policy(
+                    dag_id,
+                    node_id,
+                    req,
+                    &state.slurm_cluster,
+                    state.notebook.execution_policy(),
+                )
                 .await;
         }
 

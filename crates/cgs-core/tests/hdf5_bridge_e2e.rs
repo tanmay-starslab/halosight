@@ -5,8 +5,9 @@
 //! in which case the missing toolchain is a failure.
 
 use cgs_core::io::multifile::{
-    compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
-    store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+    build_sidecar_index, compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
+    load_multifile_subvolume_with_bbox, store_deferred_star_hsml,
+    DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
 };
 use cgs_core::{load_hdf5_subvolume, SimFormat, SubvolumeFilter};
 use std::path::{Path, PathBuf};
@@ -496,6 +497,75 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
 }
 
 #[test]
+fn hdf5_bridge_periodic_center_gt_1_5_box_via_cgs_idx_and_wrapped_bbox_end_to_end() {
+    use cgs_core::io::brick_index::{morton3_from_pos, BrickDirectory, SpatialBrick};
+    use cgs_core::io::multifile::{
+        canonical_sidecar_index_path, load_multifile_subvolume_with_bbox, resolve_snapshot_shards,
+    };
+
+    let Some(path) = write_fixture("tng", "periodic_wrap_idx") else {
+        return;
+    };
+    // TNG fixture has BoxSize=1000 ckpc/h, a=0.5, h=0.7 -> physical box_size_kpc = 1000 * 0.5 / 0.7
+    // (meta.box_size_kpc is shrunk to the subhalo cutout extent, while periodic wrapping uses Header BoxSize).
+    let (full, _) = load_hdf5_subvolume(&path, &SubvolumeFilter::default()).unwrap();
+    let shard_set = resolve_snapshot_shards(&path).unwrap();
+    let idx_path = canonical_sidecar_index_path(&shard_set);
+    let box_kpc = 1000.0_f64 * 0.5 / 0.7;
+    let cx = full.meta.center_kpc[0];
+    let cy = full.meta.center_kpc[1];
+    let cz = full.meta.center_kpc[2];
+
+    // Write a .cgs-idx covering the galaxy cluster near `center_kpc`
+    let brick = SpatialBrick {
+        key: morton3_from_pos(
+            [cx as f32, cy as f32, cz as f32],
+            [0.0; 3],
+            [box_kpc as f32; 3],
+        ),
+        shard_idx: 0,
+        cell_offset: 0,
+        cell_count: full.len() as u32,
+        bbox_min: [(cx - 50.0).max(0.0) as f32, (cy - 50.0).max(0.0) as f32, (cz - 50.0).max(0.0) as f32],
+        bbox_max: [(cx + 50.0).min(box_kpc) as f32, (cy + 50.0).min(box_kpc) as f32, (cz + 50.0).min(box_kpc) as f32],
+    };
+    let dir = BrickDirectory::new([0.0; 3], [box_kpc as f32; 3], 1, vec![brick]);
+    dir.write_to_file(&idx_path).unwrap();
+
+    // 1. Sphere center at > 1.5 * box_kpc (`cx + 2 * box_kpc`) must wrap and NOT return empty!
+    let shifted_filter = SubvolumeFilter {
+        center_kpc: Some([cx + 2.0 * box_kpc, cy, cz]),
+        radius_kpc: Some(60.0),
+        max_cells: None,
+    };
+    let (shifted, stats) = load_hdf5_subvolume(&path, &shifted_filter).unwrap();
+    assert!(
+        !shifted.is_empty(),
+        "center > 1.5*BoxSize must wrap through .cgs-idx and load gas cells"
+    );
+    assert!(stats.shards_read >= 1);
+
+    // 2. load_multifile_subvolume_with_bbox with wrapped (min > max) periodic bbox forwards --bbox
+    //    to the bridge instead of post-filtering disk-rotated coordinates.
+    let wrapped_bbox = [
+        cx + 0.9 * box_kpc,
+        (cy - 40.0).rem_euclid(box_kpc),
+        (cz - 40.0).rem_euclid(box_kpc),
+        (cx + 40.0).rem_euclid(box_kpc),
+        (cy + 40.0).rem_euclid(box_kpc),
+        (cz + 40.0).rem_euclid(box_kpc),
+    ];
+    assert!(wrapped_bbox[0] > wrapped_bbox[3], "expected wrapped min > max bbox");
+    let (bbox_snap, _) =
+        load_multifile_subvolume_with_bbox(&path, &SubvolumeFilter::default(), Some(wrapped_bbox))
+            .expect("wrapped periodic bbox on HDF5 must succeed");
+    assert!(!bbox_snap.is_empty(), "wrapped periodic bbox must retain cells");
+
+    let _ = std::fs::remove_file(&idx_path);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn swift_native_direct_format_id_eeos_parity_and_virtual_shard_multifile() {
     use cgs_core::universal_import::{
         convert_to_gas_snapshot, inspect_parsed_dataset, load_native_snapshot_direct,
@@ -713,4 +783,179 @@ fn hdf5_bridge_fire2_isolated_and_fire3_15col_end_to_end() {
     assert_eq!(el.h_frac.len(), 64);
     assert!((el.c_frac[0] - 2e-3).abs() < 1e-6);
     assert!((el.fe_frac[0] - 1.2e-3).abs() < 1e-6);
+}
+
+#[test]
+fn hdf5_bridge_cgs_idx_culling_retains_stars_and_bhs_in_non_gas_shard() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_r33_cgs_idx_stars_bh_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let script = r#"
+import sys, numpy as np, h5py
+d = sys.argv[1]
+def write_hdr(f, n_this):
+    h = f.create_group("Header")
+    h.attrs["BoxSize"] = 200.0
+    h.attrs["Redshift"] = 0.0
+    h.attrs["Time"] = 1.0
+    h.attrs["HubbleParam"] = 1.0
+    h.attrs["Omega0"] = 0.3
+    h.attrs["OmegaLambda"] = 0.7
+    h.attrs["ComovingIntegrationOn"] = 0
+    h.attrs["NumFilesPerSnapshot"] = 2
+    h.attrs["NumPart_ThisFile"] = np.array(n_this, dtype=np.int64)
+    h.attrs["NumPart_Total"] = np.array([12, 0, 0, 0, 5, 2], dtype=np.int64)
+    h.attrs["UnitLength_in_cm"] = 3.085677581491367e21
+    h.attrs["UnitMass_in_g"] = 1.988409870698051e43
+    h.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+
+# Shard 0: PartType0 gas ONLY near (10, 10, 10)
+with h5py.File(f"{d}/snap_010.0.hdf5", "w") as f:
+    write_hdr(f, [12, 0, 0, 0, 0, 0])
+    pt0 = f.create_group("PartType0")
+    coords = np.array([[10.0 + 0.2 * i, 10.0, 10.0] for i in range(12)], dtype=np.float32)
+    pt0.create_dataset("Coordinates", data=coords)
+    pt0.create_dataset("Velocities", data=np.zeros((12, 3), dtype=np.float32))
+    pt0.create_dataset("Masses", data=np.full(12, 1e-4, dtype=np.float32))
+    pt0.create_dataset("Density", data=np.full(12, 1e-4, dtype=np.float32))
+    pt0.create_dataset("InternalEnergy", data=np.full(12, 100.0, dtype=np.float32))
+    pt0.create_dataset("SmoothingLength", data=np.full(12, 0.5, dtype=np.float32))
+
+# Shard 1: PartType4 stars + PartType5 BHs near (10, 10, 10), NO PartType0 at all!
+with h5py.File(f"{d}/snap_010.1.hdf5", "w") as f:
+    write_hdr(f, [0, 0, 0, 0, 5, 2])
+    pt4 = f.create_group("PartType4")
+    pt4.create_dataset("Coordinates", data=np.array([[10.5 + 0.1 * i, 10.0, 10.0] for i in range(5)], dtype=np.float32))
+    pt4.create_dataset("Velocities", data=np.zeros((5, 3), dtype=np.float32))
+    pt4.create_dataset("Masses", data=np.full(5, 1e-5, dtype=np.float32))
+    pt4.create_dataset("StellarFormationTime", data=np.full(5, 0.5, dtype=np.float32))
+    pt4.create_dataset("StellarHsml", data=np.full(5, 0.5, dtype=np.float32))
+    pt5 = f.create_group("PartType5")
+    pt5.create_dataset("Coordinates", data=np.array([[10.2, 10.0, 10.0], [10.4, 10.0, 10.0]], dtype=np.float32))
+    pt5.create_dataset("Velocities", data=np.zeros((2, 3), dtype=np.float32))
+    pt5.create_dataset("BH_Mass", data=np.full(2, 1e-3, dtype=np.float32))
+"#;
+    let out = Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&dir)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            if std::env::var_os("CGS_REQUIRE_H5").is_some() {
+                panic!("python3+h5py required when CGS_REQUIRE_H5 is set");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    // Build .cgs-idx sidecar on multi-shard HDF5 (only shard 0 has PartType0 bricks)
+    let (idx_path, bdir) = build_sidecar_index(&dir, 8).expect("build_sidecar_index on multi-shard HDF5");
+    assert!(idx_path.is_file());
+    assert_eq!(bdir.shard_count, 2);
+    assert_eq!(bdir.total_cells, 12);
+
+    // Sphere query triggers .cgs-idx culling to shard 0 for gas, yet must retain stars & BHs in shard 1!
+    let filter = SubvolumeFilter {
+        center_kpc: Some([10.0, 10.0, 10.0]),
+        radius_kpc: Some(15.0),
+        max_cells: None,
+    };
+    let (snap, stats) = load_hdf5_subvolume(&dir, &filter).expect("culled multi-shard load");
+    assert_eq!(snap.len(), 12);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 1);
+    assert_eq!(stats.shards_skipped, 1);
+    let stars = snap
+        .stars
+        .as_ref()
+        .expect("PartType4 stars in non-gas shard 1 must not be dropped by .cgs-idx culling");
+    assert_eq!(stars.len(), 5);
+    let bhs = snap
+        .black_holes
+        .as_ref()
+        .expect("PartType5 BHs in non-gas shard 1 must not be dropped by .cgs-idx culling");
+    assert_eq!(bhs.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hdf5_bridge_load_multifile_subvolume_with_bbox_culls_and_crops() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_r33_bbox_cull_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let script = r#"
+import sys, numpy as np, h5py
+d = sys.argv[1]
+for idx, base in [(0, 10.0), (1, 150.0)]:
+    with h5py.File(f"{d}/snap_020.{idx}.hdf5", "w") as f:
+        h = f.create_group("Header")
+        h.attrs["BoxSize"] = 200.0
+        h.attrs["Redshift"] = 0.0
+        h.attrs["Time"] = 1.0
+        h.attrs["HubbleParam"] = 1.0
+        h.attrs["ComovingIntegrationOn"] = 0
+        h.attrs["NumFilesPerSnapshot"] = 2
+        h.attrs["NumPart_ThisFile"] = np.array([10, 0, 0, 0, 0, 0], dtype=np.int64)
+        h.attrs["NumPart_Total"] = np.array([20, 0, 0, 0, 0, 0], dtype=np.int64)
+        h.attrs["UnitLength_in_cm"] = 3.085677581491367e21
+        h.attrs["UnitMass_in_g"] = 1.988409870698051e43
+        h.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+        pt0 = f.create_group("PartType0")
+        coords = np.array([[base + 0.5 * i, base, base] for i in range(10)], dtype=np.float32)
+        pt0.create_dataset("Coordinates", data=coords)
+        pt0.create_dataset("Velocities", data=np.zeros((10, 3), dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(10, 1e-4, dtype=np.float32))
+        pt0.create_dataset("Density", data=np.full(10, 1e-4, dtype=np.float32))
+        pt0.create_dataset("InternalEnergy", data=np.full(10, 100.0, dtype=np.float32))
+        pt0.create_dataset("SmoothingLength", data=np.full(10, 0.5, dtype=np.float32))
+"#;
+    let out = Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&dir)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            if std::env::var_os("CGS_REQUIRE_H5").is_some() {
+                panic!("python3+h5py required when CGS_REQUIRE_H5 is set");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    let (idx_path, bdir) = build_sidecar_index(&dir, 8).expect("build_sidecar_index");
+    assert!(idx_path.is_file());
+    assert_eq!(bdir.shard_count, 2);
+    assert_eq!(bdir.total_cells, 20);
+
+    // Bbox around shard 0 only: [5, 5, 5, 25, 25, 25] must cull shard 1 via .cgs-idx and crop via --bbox.
+    let (snap, stats) = load_multifile_subvolume_with_bbox(
+        &dir,
+        &SubvolumeFilter::default(),
+        Some([5.0, 5.0, 5.0, 25.0, 25.0, 25.0]),
+    )
+    .expect("load_multifile_subvolume_with_bbox");
+    assert_eq!(snap.len(), 10);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 1);
+    assert_eq!(stats.shards_skipped, 1);
+    assert!(stats.cropped_by_radius);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

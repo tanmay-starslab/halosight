@@ -429,6 +429,7 @@ export interface RealDataBridgeBarOptions {
   toolkitName: string;
   upstreamLabel: string;
   envGroup?: string | null;
+  binaryInstallHint?: string;
   externalInstallHint?: string;
   onUploadInspected?: (result: ToolkitUploadInspectResult) => void;
   onUploadCleared?: () => void;
@@ -507,11 +508,13 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   const handoffBtn = bar.querySelector<HTMLButtonElement>('[data-role="handoff-export-btn"]')!;
   const uploadSummary = bar.querySelector<HTMLElement>('[data-role="real-upload-summary"]')!;
 
+  const envGroupId = envGroupName;
+
   const renderProvenance = () => {
     currentProvenance = resolveHonestEngineProvenance({
       ...lastProvenanceInput,
       upstreamLabel: opts.upstreamLabel,
-      envGroup: opts.envGroup,
+      envGroup: envGroupId,
       envState: envGroupState?.state ?? null,
     });
     provPill.dataset.mode = currentProvenance.mode;
@@ -520,49 +523,54 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   };
 
   const renderEnvButton = () => {
-    if (!envGroupName) {
+    if (!envGroupId) {
       envBtn.style.display = 'none';
       envCancelBtn.style.display = 'none';
+      const hint = opts.binaryInstallHint ?? opts.externalInstallHint;
+      if (hint) {
+        envNote.textContent = hint;
+      }
       return;
     }
     if (activeOpId) {
       envBtn.disabled = true;
-      envBtn.textContent = `Installing ${envGroupName}...`;
+      envBtn.textContent = `Installing ${envGroupId}...`;
       envCancelBtn.style.display = '';
       return;
     }
     envCancelBtn.style.display = 'none';
     if (!envGroupState) {
       envBtn.disabled = false;
-      envBtn.textContent = `Install ${envGroupName} env`;
+      envBtn.textContent = `Install ${envGroupId} env`;
       return;
     }
     const action = primaryEnvAction(envGroupState);
     if (envGroupState.state === 'ready') {
       envBtn.disabled = true;
-      envBtn.textContent = `Managed ${envGroupName} env ready`;
+      envBtn.textContent = `Managed ${envGroupId} env ready`;
       envNote.textContent = `${envGroupState.locked_packages} locked pkgs`;
     } else if (action) {
       envBtn.disabled = !uvAvailable;
       const dl = formatBytes(envGroupState.download_estimate_bytes);
       const verb = action === 'install' ? 'Install' : action === 'update' ? 'Update' : 'Repair';
-      envBtn.textContent = dl ? `${verb} ${envGroupName} env (${dl})` : `${verb} ${envGroupName} env`;
+      envBtn.textContent = dl ? `${verb} ${envGroupId} env (${dl})` : `${verb} ${envGroupId} env`;
       envNote.textContent = uvAvailable ? '' : 'uv unavailable on server';
     } else if (envGroupState.state === 'installing') {
       envBtn.disabled = true;
-      envBtn.textContent = `Installing ${envGroupName}...`;
+      envBtn.textContent = `Installing ${envGroupId}...`;
     }
   };
 
   const refreshEnvStatus = async (): Promise<void> => {
-    if (!envGroupName) {
+    if (!envGroupId) {
+      renderEnvButton();
       renderProvenance();
       return;
     }
     try {
       const status = await fetchEnvs(false, { signal: abortCtrl.signal });
       uvAvailable = envsUvAvailable(status);
-      envGroupState = status.groups.find((g) => g.id === envGroupName) ?? null;
+      envGroupState = status.groups.find((g) => g.id === envGroupId) ?? null;
       if (envGroupState?.op?.id && !activeOpId) {
         activeOpId = envGroupState.op.id;
         void followActiveOp(activeOpId);
@@ -606,11 +614,11 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   };
 
   envBtn.addEventListener('click', () => {
-    if (!envGroupName || activeOpId) return;
+    if (activeOpId || !envGroupId) return;
     const action = envGroupState ? primaryEnvAction(envGroupState) ?? 'install' : 'install';
     envBtn.disabled = true;
     envNote.textContent = `Starting ${action}...`;
-    void startEnvAction(envGroupName, action, { signal: abortCtrl.signal }).then((res) => {
+    void startEnvAction(envGroupId, action, { signal: abortCtrl.signal }).then((res) => {
       if (res.error || !res.opId) {
         envNote.textContent = res.error ?? 'Could not start env install';
         renderEnvButton();

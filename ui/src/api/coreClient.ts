@@ -173,6 +173,7 @@ let desktopAuthToken = '';
 let desktopBackendError: string | null = null;
 let desktopBackendFailed = false;
 const wrappedFetchWindows = new WeakSet<object>();
+const linkRoutingWindows = new WeakSet<object>();
 
 /**
  * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
@@ -214,7 +215,12 @@ function installDesktopFetchAuth(): void {
             ? input.toString()
             : input.url;
       const isRootRelativeApi =
-        urlStr === '/api' || urlStr.startsWith('/api/') || urlStr.startsWith('/api?');
+        urlStr === '/api' ||
+        urlStr.startsWith('/api/') ||
+        urlStr.startsWith('/api?') ||
+        urlStr === '/live' ||
+        urlStr.startsWith('/live/') ||
+        urlStr.startsWith('/live?');
       if (isRootRelativeApi) {
         const target = `${base}${urlStr}`;
         const headers = new Headers(
@@ -262,7 +268,7 @@ function installDesktopFetchAuth(): void {
  */
 export function configureEmbeddedServer(baseUrl: string, token = ''): void {
   const cleanBase = baseUrl.trim().replace(/\/+$/, '');
-  configuredApiBase = cleanBase ? cleanBase : null;
+  configuredApiBase = cleanBase;
   API_BASE = cleanBase;
   desktopAuthToken = token.trim();
   desktopBackendError = null;
@@ -298,33 +304,56 @@ function tauriInvoke(): TauriInvoke | null {
   return typeof invoke === 'function' ? invoke : null;
 }
 
-export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+export interface InitDesktopBackendOptions {
+  maxWaitMs?: number;
+  initialDelayMs?: number;
+}
+
+export async function initDesktopBackend(
+  options: InitDesktopBackendOptions = {},
+): Promise<EmbeddedServerConfig | null> {
   desktopBackendError = null;
   desktopBackendFailed = false;
   const invoke = tauriInvoke();
   if (!invoke) return null;
-  try {
-    const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
-    if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
-      configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
-      return cfg;
+
+  const maxWaitMs = Math.max(0, options.maxWaitMs ?? 30_000);
+  let delayMs = Math.max(1, options.initialDelayMs ?? 50);
+  const startedAt = Date.now();
+
+  while (true) {
+    try {
+      const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
+      if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
+        configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
+        return cfg;
+      }
+      desktopBackendFailed = true;
+      desktopBackendError = 'Embedded server returned an empty configuration.';
+      configuredApiBase = '';
+      API_BASE = '';
+      desktopAuthToken = '';
+      return null;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || 'Embedded server failed to start.');
+      const elapsed = Date.now() - startedAt;
+      const retryable = /\bnot ready\b/i.test(msg);
+      if (retryable && elapsed < maxWaitMs) {
+        const waitMs = Math.min(delayMs, Math.max(1, maxWaitMs - elapsed));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        delayMs = Math.min(500, Math.round(delayMs * 1.5));
+        continue;
+      }
+      desktopBackendFailed = true;
+      desktopBackendError = msg;
+      // Never fall back to an unauthenticated hardcoded :8790 port inside Tauri,
+      // which could route desktop requests to an unrelated local process.
+      configuredApiBase = '';
+      API_BASE = '';
+      desktopAuthToken = '';
+      return null;
     }
-    desktopBackendFailed = true;
-    desktopBackendError = 'Embedded server returned an empty configuration.';
-    configuredApiBase = '';
-    API_BASE = '';
-    desktopAuthToken = '';
-    return null;
-  } catch (err) {
-    desktopBackendFailed = true;
-    desktopBackendError =
-      err instanceof Error ? err.message : String(err || 'Embedded server failed to start.');
-    // Never fall back to an unauthenticated hardcoded :8790 port inside Tauri,
-    // which could route desktop requests to an unrelated local process.
-    configuredApiBase = '';
-    API_BASE = '';
-    desktopAuthToken = '';
-    return null;
   }
 }
 
@@ -455,11 +484,61 @@ export async function desktopUpdateCheck(): Promise<DesktopUpdateStatus | null> 
   return status;
 }
 
+export interface DesktopUpdateProgress {
+  stage: 'downloading' | 'installing' | 'restarting';
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
+type TauriEventListen = <T>(
+  event: string,
+  handler: (ev: { payload?: T }) => void,
+) => Promise<() => void>;
+
 /** Download, verify, install and restart. Rejects with the host's error message on failure. */
-export async function desktopUpdateInstall(): Promise<void> {
+export async function desktopUpdateInstall(
+  expectedVersion?: string,
+  onProgress?: (progress: DesktopUpdateProgress) => void,
+): Promise<void> {
   const invoke = tauriInvoke();
   if (!invoke) throw new Error('In-app updates need the desktop app');
-  await invoke<void>('desktop_update_install');
+  let unlisten: (() => void) | null = null;
+  let cleanedUp = false;
+  if (onProgress && typeof window !== 'undefined') {
+    const listen = (window as unknown as { __TAURI__?: { event?: { listen?: TauriEventListen } } })
+      .__TAURI__?.event?.listen;
+    if (typeof listen === 'function') {
+      try {
+        const stop = await listen<DesktopUpdateProgress>('cgs-update-progress', (ev) => {
+          if (!cleanedUp && ev?.payload) {
+            onProgress(ev.payload);
+          }
+        });
+        if (cleanedUp) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      } catch {
+        // Ignore progress listener setup failures so the install itself can proceed
+      }
+    }
+  }
+  try {
+    await invoke<void>(
+      'desktop_update_install',
+      expectedVersion ? { expectedVersion } : undefined,
+    );
+  } finally {
+    cleanedUp = true;
+    if (unlisten) {
+      try {
+        unlisten();
+      } catch {
+        // ignore unlisten failures
+      }
+    }
+  }
 }
 
 export function hasTauriBridge(): boolean {
@@ -536,6 +615,7 @@ export function externalHttpsUrl(raw: string, base: string): string | null {
 export function installDesktopLinkRouting(win: Window = window): boolean {
   const invoke = tauriInvoke();
   if (!invoke) return false;
+  if (linkRoutingWindows.has(win)) return true;
   const openExternal = (url: string) => {
     invoke<void>('plugin:opener|open_url', { url }).catch((err) => console.warn('Could not open link', err));
   };
@@ -546,7 +626,7 @@ export function installDesktopLinkRouting(win: Window = window): boolean {
     openExternal(href);
     return null;
   };
-  win.document.addEventListener('click', (ev) => {
+  win.document?.addEventListener('click', (ev) => {
     if (ev.defaultPrevented || ev.button !== 0) return;
     const link = (ev.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
     if (!link || link.target.toLowerCase() !== '_blank' || link.hasAttribute('download')) return;
@@ -555,6 +635,7 @@ export function installDesktopLinkRouting(win: Window = window): boolean {
     ev.preventDefault();
     openExternal(href);
   });
+  linkRoutingWindows.add(win);
   return true;
 }
 
@@ -564,18 +645,27 @@ export function pickInstallerAsset(
   platform: string,
   arch: string,
 ): UpdateAsset | undefined {
-  const archTag = arch === 'aarch64' ? 'aarch64' : platform === 'linux' ? 'amd64' : 'x64';
+  const isArm64 = arch === 'aarch64' || arch === 'arm64';
+  const archTags = isArm64
+    ? platform === 'linux'
+      ? ['aarch64', 'arm64']
+      : ['aarch64']
+    : platform === 'linux'
+      ? ['amd64', 'x86_64', 'x64']
+      : ['x64'];
   const exts =
     platform === 'macos'
       ? ['.dmg']
       : platform === 'windows'
         ? ['-setup.exe', '.msi']
         : platform === 'linux'
-          ? ['.AppImage']
+          ? ['.AppImage', '.deb', '.rpm']
           : [];
   for (const ext of exts) {
-    const hit = assets.find((a) => a.name.endsWith(ext) && a.name.includes(archTag));
-    if (hit) return hit;
+    for (const tag of archTags) {
+      const hit = assets.find((a) => a.name.endsWith(ext) && a.name.includes(tag));
+      if (hit) return hit;
+    }
   }
   return undefined;
 }

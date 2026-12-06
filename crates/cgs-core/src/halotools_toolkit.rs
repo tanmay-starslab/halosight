@@ -180,29 +180,38 @@ pub struct HalotoolsRequest {
     pub sigma_8: f64,
     /// Cosmology: scalar spectral index $n_s$.
     pub n_s: f64,
+    /// Optional user-uploaded clustering or halo mass rows evaluated against the model.
+    #[serde(default)]
+    pub uploaded_rows: Vec<serde_json::Value>,
+}
+
+/// Build a [`HalotoolsRequest`] initialized from a literature survey preset.
+pub fn halotools_preset_request(preset: HodSurveyPreset) -> HalotoolsRequest {
+    let p = preset.meta();
+    HalotoolsRequest {
+        preset: Some(preset),
+        log_m_min: p.log_m_min,
+        sigma_log_m: p.sigma_log_m,
+        log_m0: p.log_m0,
+        log_m1: p.log_m1,
+        alpha: p.alpha,
+        modulate_with_cen: true,
+        redshift: p.redshift,
+        pi_max_mpc_h: p.pi_max_mpc_h,
+        sat_conc_ratio: 1.0,
+        halo_model: HaloModelFamily::Tinker10,
+        omega_m: DEFAULT_OMEGA_M,
+        omega_b: DEFAULT_OMEGA_B,
+        h: DEFAULT_H_LITTLE,
+        sigma_8: DEFAULT_SIGMA_8,
+        n_s: DEFAULT_N_S,
+        uploaded_rows: Vec::new(),
+    }
 }
 
 impl Default for HalotoolsRequest {
     fn default() -> Self {
-        let p = HodSurveyPreset::SdssMr21.meta();
-        Self {
-            preset: Some(HodSurveyPreset::SdssMr21),
-            log_m_min: p.log_m_min,
-            sigma_log_m: p.sigma_log_m,
-            log_m0: p.log_m0,
-            log_m1: p.log_m1,
-            alpha: p.alpha,
-            modulate_with_cen: true,
-            redshift: p.redshift,
-            pi_max_mpc_h: p.pi_max_mpc_h,
-            sat_conc_ratio: 1.0,
-            halo_model: HaloModelFamily::Tinker10,
-            omega_m: DEFAULT_OMEGA_M,
-            omega_b: DEFAULT_OMEGA_B,
-            h: DEFAULT_H_LITTLE,
-            sigma_8: DEFAULT_SIGMA_8,
-            n_s: DEFAULT_N_S,
-        }
+        halotools_preset_request(HodSurveyPreset::SdssMr21)
     }
 }
 
@@ -276,6 +285,12 @@ pub struct HalotoolsSummary {
     pub r0_mpc_h: f64,
     /// 1-halo / 2-halo crossover wavenumber $k_{\mathrm{cross}}$ in $h\,\mathrm{Mpc}^{-1}$.
     pub k_cross_h_mpc: f64,
+    /// Number of user-uploaded rows evaluated against the model.
+    #[serde(default)]
+    pub uploaded_evaluated: usize,
+    /// Total $\chi^2$ across uploaded rows with observed values and uncertainties.
+    #[serde(default)]
+    pub uploaded_chi2: Option<f64>,
 }
 
 /// Full response payload returned by `run_halotools_toolkit`.
@@ -283,10 +298,14 @@ pub struct HalotoolsSummary {
 pub struct HalotoolsResult {
     pub request: HalotoolsRequest,
     pub presets: Vec<HodPresetMeta>,
+    #[serde(default)]
+    pub engine_used: String,
     pub summary: HalotoolsSummary,
     pub hod_curve: Vec<HodMassPoint>,
     pub power_spectrum: Vec<PowerSpectrumPoint>,
     pub projected_corr: Vec<ProjectedCorrPoint>,
+    #[serde(default)]
+    pub uploaded_results: Vec<serde_json::Value>,
     pub run_halotools_py: String,
     pub bibtex: String,
 }
@@ -1578,6 +1597,13 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         });
     }
 
+    let (uploaded_results, uploaded_chi2) = evaluate_uploaded_rows(
+        &req.uploaded_rows,
+        &hod_curve,
+        &power_spectrum,
+        &projected_corr,
+    );
+
     let summary = HalotoolsSummary {
         n_gal_h3_mpc3: n_gal,
         n_cen_h3_mpc3: n_cen_tot,
@@ -1588,6 +1614,8 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         growth_factor_d_z: growth_d_z,
         r0_mpc_h,
         k_cross_h_mpc,
+        uploaded_evaluated: uploaded_results.len(),
+        uploaded_chi2,
     };
 
     let presets = HodSurveyPreset::ALL.iter().map(|p| p.meta()).collect();
@@ -1600,13 +1628,163 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     Ok(HalotoolsResult {
         request: req.clone(),
         presets,
+        engine_used: "native_rust (Analytical Preview)".to_string(),
         summary,
         hod_curve,
         power_spectrum,
         projected_corr,
+        uploaded_results,
         run_halotools_py,
         bibtex,
     })
+}
+
+fn pick_uploaded_f64(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+                return Some(f);
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn interp_sorted_xy(xs: &[f64], ys: &[f64], xq: f64) -> f64 {
+    if xs.is_empty() || ys.is_empty() {
+        return 0.0;
+    }
+    if xq <= xs[0] {
+        return ys[0];
+    }
+    let last = xs.len().min(ys.len()) - 1;
+    if xq >= xs[last] {
+        return ys[last];
+    }
+    let pos = xs.partition_point(|&v| v < xq);
+    let i1 = pos.clamp(1, last);
+    let i0 = i1 - 1;
+    let dx = (xs[i1] - xs[i0]).max(1e-12);
+    let frac = ((xq - xs[i0]) / dx).clamp(0.0, 1.0);
+    ys[i0] * (1.0 - frac) + ys[i1] * frac
+}
+
+fn evaluate_uploaded_rows(
+    rows: &[serde_json::Value],
+    hod_curve: &[HodMassPoint],
+    power_spectrum: &[PowerSpectrumPoint],
+    projected_corr: &[ProjectedCorrPoint],
+) -> (Vec<serde_json::Value>, Option<f64>) {
+    if rows.is_empty() {
+        return (Vec::new(), None);
+    }
+    let ln_rp: Vec<f64> = projected_corr.iter().map(|p| p.rp_mpc_h.ln()).collect();
+    let wp_vals: Vec<f64> = projected_corr.iter().map(|p| p.wp_tot).collect();
+    let xi_vals: Vec<f64> = projected_corr.iter().map(|p| p.xi_tot).collect();
+    let ln_k: Vec<f64> = power_spectrum.iter().map(|p| p.k_h_mpc.ln()).collect();
+    let ln_pgg: Vec<f64> = power_spectrum
+        .iter()
+        .map(|p| p.p_gg.max(1e-30).ln())
+        .collect();
+    let lm_grid: Vec<f64> = hod_curve.iter().map(|p| p.log_m_msun_h).collect();
+    let nc_grid: Vec<f64> = hod_curve.iter().map(|p| p.n_cen).collect();
+    let ns_grid: Vec<f64> = hod_curve.iter().map(|p| p.n_sat).collect();
+    let nt_grid: Vec<f64> = hod_curve.iter().map(|p| p.n_tot).collect();
+    let dn_grid: Vec<f64> = hod_curve.iter().map(|p| p.dndlnm).collect();
+    let bh_grid: Vec<f64> = hod_curve.iter().map(|p| p.halo_bias).collect();
+
+    let mut out = Vec::new();
+    let mut chi2_sum = 0.0_f64;
+    let mut chi2_count = 0usize;
+
+    for row in rows.iter().take(250) {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        if let Some(rp) = pick_uploaded_f64(obj, &["rp_mpc_h", "rp", "r_p", "rp_h_mpc"])
+            .filter(|&v| v > 0.0)
+        {
+            let lr = rp.ln();
+            let model_wp = interp_sorted_xy(&ln_rp, &wp_vals, lr);
+            let model_xi = interp_sorted_xy(&ln_rp, &xi_vals, lr);
+            let mut entry = serde_json::json!({
+                "kind": "projected_corr",
+                "rp_mpc_h": rp,
+                "model_wp": model_wp,
+                "model_xi": model_xi,
+            });
+            if let Some(obs_wp) = pick_uploaded_f64(obj, &["wp_tot", "wp", "w_p", "wp_obs"]) {
+                let resid = obs_wp - model_wp;
+                entry["observed_wp"] = serde_json::json!(obs_wp);
+                entry["residual_wp"] = serde_json::json!(resid);
+                if let Some(err) =
+                    pick_uploaded_f64(obj, &["wp_err", "err", "sigma_wp", "sigma"])
+                        .filter(|&e| e > 0.0)
+                {
+                    let c2 = (resid / err).powi(2);
+                    entry["chi2_contrib"] = serde_json::json!(c2);
+                    chi2_sum += c2;
+                    chi2_count += 1;
+                }
+            }
+            out.push(entry);
+        } else if let Some(k) =
+            pick_uploaded_f64(obj, &["k_h_mpc", "k", "k_mpc_h"]).filter(|&v| v > 0.0)
+        {
+            let model_pk = interp_sorted_xy(&ln_k, &ln_pgg, k.ln()).exp();
+            let mut entry = serde_json::json!({
+                "kind": "power_spectrum",
+                "k_h_mpc": k,
+                "model_p_gg": model_pk,
+            });
+            if let Some(obs_pk) = pick_uploaded_f64(obj, &["p_gg", "pk", "P_gg", "P_k"]) {
+                let resid = obs_pk - model_pk;
+                entry["observed_p_gg"] = serde_json::json!(obs_pk);
+                entry["residual_p_gg"] = serde_json::json!(resid);
+                if let Some(err) =
+                    pick_uploaded_f64(obj, &["pk_err", "p_err", "err", "sigma"])
+                        .filter(|&e| e > 0.0)
+                {
+                    let c2 = (resid / err).powi(2);
+                    entry["chi2_contrib"] = serde_json::json!(c2);
+                    chi2_sum += c2;
+                    chi2_count += 1;
+                }
+            }
+            out.push(entry);
+        } else if let Some(mut lm) = pick_uploaded_f64(
+            obj,
+            &["log_m_msun_h", "log10_mass", "log_m", "logM", "M_halo", "mass"],
+        ) {
+            if lm > 30.0 {
+                lm = lm.log10();
+            }
+            let model_nt = interp_sorted_xy(&lm_grid, &nt_grid, lm);
+            let mut entry = serde_json::json!({
+                "kind": "halo_mass",
+                "log_m_msun_h": lm,
+                "model_n_cen": interp_sorted_xy(&lm_grid, &nc_grid, lm),
+                "model_n_sat": interp_sorted_xy(&lm_grid, &ns_grid, lm),
+                "model_n_tot": model_nt,
+                "model_dndlnm": interp_sorted_xy(&lm_grid, &dn_grid, lm),
+                "model_halo_bias": interp_sorted_xy(&lm_grid, &bh_grid, lm),
+            });
+            if let Some(obs_nt) = pick_uploaded_f64(obj, &["n_tot", "N_tot", "n_gal"]) {
+                entry["observed_n_tot"] = serde_json::json!(obs_nt);
+                entry["residual_n_tot"] = serde_json::json!(obs_nt - model_nt);
+            }
+            out.push(entry);
+        }
+    }
+
+    (out, (chi2_count > 0).then_some(chi2_sum))
 }
 
 #[cfg(test)]
@@ -2361,5 +2539,72 @@ mod tests {
             assert!(res.summary.n_gal_h3_mpc3.is_finite() && res.summary.n_gal_h3_mpc3 > 0.0);
             assert!(res.summary.r0_mpc_h.is_finite() && res.summary.r0_mpc_h > 0.0);
         }
+    }
+
+    #[test]
+    fn generated_run_halotools_py_passes_python_ast_parse_across_models_and_presets() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let py_ok = Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !py_ok {
+            return;
+        }
+
+        for preset in [HodSurveyPreset::SdssMr20, HodSurveyPreset::DesiLrg] {
+            for halo_model in [HaloModelFamily::Tinker10, HaloModelFamily::ShethTormen] {
+                let mut req = halotools_preset_request(preset);
+                req.halo_model = halo_model;
+                req.modulate_with_cen = !matches!(halo_model, HaloModelFamily::ShethTormen);
+                let res = run_halotools_toolkit(&req).expect("halotools preset run");
+                assert!(res.summary.n_gal_h3_mpc3 > 0.0);
+                assert_eq!(res.engine_used, "native_rust (Analytical Preview)");
+
+                let mut child = Command::new("python3")
+                    .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn python3 ast.parse");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(res.run_halotools_py.as_bytes())
+                    .unwrap();
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "run_halotools.py for {:?}/{:?} failed ast.parse: {}",
+                    preset,
+                    halo_model,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uploaded_rows_are_evaluated_against_wp_pk_and_hod_curves() {
+        let mut req = halotools_preset_request(HodSurveyPreset::BossCmass);
+        req.uploaded_rows = vec![
+            serde_json::json!({ "rp_mpc_h": 1.0, "wp_tot": 120.0, "wp_err": 15.0 }),
+            serde_json::json!({ "k_h_mpc": 0.2, "p_gg": 4500.0, "pk_err": 500.0 }),
+            serde_json::json!({ "log_m_msun_h": 13.5, "n_tot": 1.1 }),
+        ];
+        let res = run_halotools_toolkit(&req).expect("uploaded rows run");
+        assert_eq!(res.summary.uploaded_evaluated, 3);
+        assert!(res.summary.uploaded_chi2.is_some_and(|c| c.is_finite() && c >= 0.0));
+        assert_eq!(res.uploaded_results.len(), 3);
+        assert_eq!(res.uploaded_results[0]["kind"], "projected_corr");
+        assert_eq!(res.uploaded_results[1]["kind"], "power_spectrum");
+        assert_eq!(res.uploaded_results[2]["kind"], "halo_mass");
     }
 }

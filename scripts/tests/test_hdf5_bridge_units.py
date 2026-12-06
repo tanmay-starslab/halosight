@@ -570,6 +570,52 @@ def test_swift_unit_fallbacks_and_missing_box_size_warn():
         assert meta["box_size_kpc"] <= 1.0
 
 
+def test_gfm_metals_nan_partial_and_missing_metallicity_fallback():
+    with tempfile.TemporaryDirectory() as d:
+        # 1. Partial 5-column GFM_Metals [H, He, C, N, O] with NaN and no GFM_Metallicity
+        p_partial = os.path.join(d, "gfm_partial.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}
+        pt0 = _gas()
+        n = pt0["Coordinates"].shape[0]
+        gfm5 = np.tile(np.array([0.75, 0.24, 0.003, 0.001, 0.006], dtype=np.float32), (n, 1))
+        gfm5[0, 2] = np.nan  # C fraction NaN in cell 0 must zero cleanly
+        gfm5[1, 3] = np.inf  # N fraction Inf in cell 1 must zero cleanly
+        pt0["GFM_Metals"] = gfm5
+        _write(p_partial, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0)
+
+        _meta, arr, stats = _load(p_partial)
+        assert "elem_c_frac" in arr
+        assert arr["elem_c_frac"][0] == 0.0
+        assert np.isclose(arr["elem_c_frac"][1], 0.003, rtol=1e-5)
+        assert arr["elem_n_frac"][1] == 0.0
+        assert np.isclose(arr["elem_o_frac"][0], 0.006, rtol=1e-5)
+        # Missing columns [Ne, Mg, Si, Fe] are zero-padded cleanly
+        for k in ("elem_ne_frac", "elem_mg_frac", "elem_si_frac", "elem_fe_frac"):
+            assert np.all(arr[k] == 0.0)
+        # Metallicity derived from 1 - H - He = 0.01 / Z_SOLAR (~0.787 Zsun), not 0.3 Zsun
+        expected_z = 0.01 / br.Z_SOLAR
+        np.testing.assert_allclose(arr["z_zsun"], expected_z, rtol=1e-4)
+        assert any("omitted metal species default to 0.0" in w for w in stats["unit_warnings"])
+        assert any("derived total Z from GFM_Metals" in w for w in stats["unit_warnings"])
+
+        # 2. Full 10-column GFM_Metals without GFM_Metallicity uses column 9 (Total)
+        p_col9 = os.path.join(d, "gfm_col9.hdf5")
+        pt0_10 = _gas()
+        gfm10 = np.tile(
+            np.array([0.74, 0.24, 0.002, 0.001, 0.005, 0.001, 0.001, 0.001, 0.001, 0.0254], dtype=np.float32),
+            (n, 1),
+        )
+        gfm10[0, 8] = np.nan  # Fe NaN
+        pt0_10["GFM_Metals"] = gfm10
+        _write(p_col9, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0_10)
+
+        _meta2, arr2, stats2 = _load(p_col9)
+        assert arr2["elem_fe_frac"][0] == 0.0
+        assert np.isclose(arr2["elem_fe_frac"][1], 0.001, rtol=1e-5)
+        np.testing.assert_allclose(arr2["z_zsun"], 0.0254 / br.Z_SOLAR, rtol=1e-4)
+        assert any("GFM_Metals[:, 9]" in w for w in stats2["unit_warnings"])
+
+
 def test_gadget4_with_parameters_config_and_smoothing_metallicity_is_not_misclassified_as_fire():
     # Gadget-4 HDF5 with Parameters, Config, Git_commit, Flag_Sfr, SmoothingLength, 1D Metallicity,
     # and MagneticField must classify as Gadget-4 (code_type == 1) and apply comoving code-unit
@@ -1224,6 +1270,95 @@ def test_write_cgs1_v4_elements_cosmology_periodic_vsys_and_basis():
         assert (vx, vy, vz) == (12.5, -6.25, 3.75)
         basis = struct.unpack_from("<9d", raw, len(raw) - 72)
         assert basis == (0.8, 0.6, 0.0, -0.6, 0.8, 0.0, 0.0, 0.0, 1.0)
+
+
+def test_multifile_rejects_mismatched_cross_shard_headers():
+    for bad_key, bad_val in [
+        ("Redshift", 1.5),
+        ("BoxSize", 500.0),
+        ("HubbleParam", 0.5),
+        ("NumFilesPerSnapshot", 4),
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            base_hdr = {
+                "BoxSize": 250.0,
+                "Redshift": 0.25,
+                "Time": 0.8,
+                "HubbleParam": 0.6774,
+                "Omega0": 0.3089,
+                "OmegaLambda": 0.6911,
+                "ComovingIntegrationOn": 1,
+                "NumFilesPerSnapshot": 2,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": br.UNIT_MASS_G,
+                "UnitVelocity_in_cm_per_s": 1.0e5,
+            }
+            bad_hdr = dict(base_hdr)
+            bad_hdr[bad_key] = bad_val
+            _write(os.path.join(d, "snap_010.0.hdf5"), base_hdr, pt0=_gas(n=4, coord=20.0))
+            _write(os.path.join(d, "snap_010.1.hdf5"), bad_hdr, pt0=_gas(n=4, coord=30.0))
+            try:
+                br.load_parttype0_multifile(d)
+                raise AssertionError(f"Expected ValueError for mismatched {bad_key}")
+            except ValueError as exc:
+                assert bad_key in str(exc), f"unexpected error: {exc}"
+
+
+def test_detection_shard_skips_empty_parttype0():
+    with tempfile.TemporaryDirectory() as d:
+        hdr = {
+            "BoxSize": 250.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 1,
+            "NumFilesPerSnapshot": 2,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        s0 = os.path.join(d, "snap_005.0.hdf5")
+        s1 = os.path.join(d, "snap_005.1.hdf5")
+        _write(s0, hdr, pt0={"Coordinates": np.zeros((0, 3), dtype=np.float32)})
+        _write(s1, hdr, pt0=_gas(n=4, coord=10.0))
+        assert br._detection_shard([s0, s1]) == s1
+
+
+def test_inspect_path_multishard_part_types_and_numpart_thisfile_consistency():
+    with tempfile.TemporaryDirectory() as d:
+        hdr0 = {
+            "BoxSize": 200.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 0,
+            "NumFilesPerSnapshot": 2,
+            "NumPart_ThisFile": np.array([4, 0, 0, 0, 0, 0], dtype=np.int64),
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        hdr1 = dict(hdr0)
+        hdr1["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 3, 2], dtype=np.int64)
+        _write(os.path.join(d, "snap_007.0.hdf5"), hdr0, pt0=_gas(n=4, coord=10.0))
+        with h5py.File(os.path.join(d, "snap_007.1.hdf5"), "w") as f:
+            hg = f.create_group("Header")
+            for k, v in hdr1.items():
+                hg.attrs[k] = v
+            g4 = f.create_group("PartType4")
+            g4.create_dataset("Coordinates", data=np.full((3, 3), 10.0, dtype=np.float32))
+            g4.create_dataset("Masses", data=np.full(3, 1e-5, dtype=np.float32))
+            g5 = f.create_group("PartType5")
+            g5.create_dataset("Coordinates", data=np.full((2, 3), 10.0, dtype=np.float32))
+            g5.create_dataset("BH_Mass", data=np.full(2, 1e-3, dtype=np.float32))
+
+        info = br.inspect_path(d)
+        assert "PartType0" in info["part_types_present"]
+        assert "PartType4" in info["part_types_present"]
+        assert "PartType5" in info["part_types_present"]
+        assert info["part_counts"]["PartType0"] == 4
+        assert info["part_counts"]["PartType4"] == 3
+        assert info["part_counts"]["PartType5"] == 2
 
 
 if __name__ == "__main__":

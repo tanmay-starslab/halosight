@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -14,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKIP_WALK_DIRS = {".git", "node_modules", "target", ".pytest_cache", "__pycache__", "dist"}
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _strip_ts_comments(source: str) -> str:
@@ -314,6 +317,13 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("7-Style live-switchable Icon System", citation)
 
+        catalog = json.loads((ROOT / "ui" / "src" / "data" / "catalog_901.json").read_text(encoding="utf-8"))
+        suite_count = len({entry["suite"] for entry in catalog if isinstance(entry, dict) and entry.get("suite")})
+        self.assertIn(f"{suite_count} hosted simulation suites ({len(catalog)} objects)", citation_norm)
+        self.assertNotIn("96 /api/toolkits/*", citation)
+        self.assertNotIn("30-subcommand", citation)
+        self.assertNotIn("11 hosted simulation suites", citation)
+
         zenodo = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
         self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
         self.assertIn(f"{len(cli_names)}-subcommand headless CLI (cgs-cli)", zenodo["description"])
@@ -375,10 +385,10 @@ class TestDocsAccuracy(unittest.TestCase):
 
         # 4. All mounted /api/toolkits/* routes and 6 upstream-capable toolkit endpoints
         tk_routes = _server_toolkit_routes()
-        self.assertEqual(len(tk_routes), 107)
+        self.assertEqual(len(tk_routes), 108)
         self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
         extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
-        self.assertEqual(len(extra_routes), 15)
+        self.assertEqual(len(extra_routes), 16)
         for route in extra_routes:
             self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
 
@@ -392,8 +402,81 @@ class TestDocsAccuracy(unittest.TestCase):
             ("docs-site/index.html", docs_html),
         ):
             self.assertNotIn("only pyneb and rbcodes", content.lower(), f"Stale upstream claim in {label}")
-            for tk in ("pyneb", "rbcodes", "lenstronomy", "ppxf", "radex", "phoebe"):
+            for tk in (
+                "camb-class",
+                "pyneb",
+                "rbcodes",
+                "lenstronomy",
+                "ppxf",
+                "radex",
+                "phoebe",
+                "pyigm",
+                "colossus",
+                "grizli",
+                "rebound",
+                "rockstar",
+            ):
                 self.assertIn(tk, content, f"Missing upstream-capable toolkit '{tk}' in {label}")
+
+        # 5. toolkit_upstream_matrix.render() produces up-to-date endpoint upstream coverage
+        import toolkit_upstream_matrix as tm
+
+        self.assertNotIn("?prefer_upstream=true", tm.ENDPOINT_UPSTREAM.get("pyigm", ""))
+        synthetic_obs = {
+            "python": "3.12.9",
+            "host": "test-host",
+            "installed": {},
+            "routes": {},
+            "endpoints": {},
+        }
+        rendered_matrix = tm.render(synthetic_obs, "2026-12-06")
+        self.assertNotIn("only pyneb and rbcodes", rendered_matrix.lower())
+        for tk in (
+            "camb-class",
+            "pyneb",
+            "rbcodes",
+            "lenstronomy",
+            "ppxf",
+            "radex",
+            "phoebe",
+            "pyigm",
+            "colossus",
+            "grizli",
+            "rebound",
+            "rockstar",
+        ):
+            self.assertIn(tk, tm.ENDPOINT_UPSTREAM)
+            self.assertIn(tk, rendered_matrix)
+
+        # All upstream-capable /api/toolkits/<slug>/run endpoints must be listed in docs/API.md & docs-site/index.html
+        upstream_run_toolkits = (
+            "pyneb",
+            "rbcodes",
+            "lenstronomy",
+            "ppxf",
+            "radex",
+            "phoebe",
+            "colossus",
+            "pyigm",
+            "rebound",
+            "grizli",
+            "powderday",
+            "camb-class",
+            "rockstar",
+            "rascas",
+        )
+        api_tk_block = api_md.split("## 3C. Dual-Engine Astronomy Toolkits", 1)[1].split("## 4.", 1)[0]
+        docs_tk_block = docs_html.split('id="dual-engine-toolkits"', 1)[1].split('<div class="table-wrap">', 1)[0]
+        for tk in upstream_run_toolkits:
+            self.assertIn(f"`{tk}`", api_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs/API.md 3C")
+            self.assertIn(f"<code>{tk}</code>", docs_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs-site")
+
+        # CLOUDY c17.03 / c23.01 model parameter parity in docs/API.md Section 2
+        self.assertNotIn("## 2. Physics, CLOUDY c17.03 & Kinematics Endpoints", api_md)
+        for endpoint in ("/api/cloudy/ion-fractions", "/api/cloudy/emissivities"):
+            row = next(l for l in api_md.splitlines() if f"`{endpoint}`" in l)
+            self.assertIn("model=c17-fg11", row, f"{endpoint} row in docs/API.md must document ?model=c17-fg11|c23-fg20")
+            self.assertIn("c23-fg20", row, f"{endpoint} row in docs/API.md must document c23-fg20")
 
     def test_render_studio_and_icon_styles_documented(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
@@ -506,6 +589,124 @@ class TestDocsAccuracy(unittest.TestCase):
             }
         """)
         self.assertEqual(_server_toolkit_slugs(fake_lib_rs), {"real-tk"})
+
+    def test_api_md_non_toolkit_routes_and_auth_physics_parity(self) -> None:
+        api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+        lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+        labs_rs = (ROOT / "crates" / "cgs-server" / "src" / "routes_labs.rs").read_text(encoding="utf-8")
+        server_routes = set(
+            re.findall(r'\.route\(\s*"(/(?:api|ws|auth)/[^"]+)"', lib_rs + "\n" + labs_rs)
+        )
+
+        # Every concrete API/WS path in docs/API.md must map to a mounted Axum route.
+        for path in sorted(set(re.findall(r"`(/(?:api|ws|auth)/[^`\s?]+)", api_md))):
+            if path.endswith("/") or any(ch in path for ch in ("<", "{", "|", "*")):
+                continue
+            self.assertIn(path, server_routes, f"Documented route '{path}' missing from cgs-server")
+
+        self.assertIn("CGS_CORS_ALLOW_LOCALHOST", api_md)
+        ion_frac_line = next(l for l in api_md.splitlines() if "`/api/cloudy/ion-fractions`" in l)
+        emiss_line = next(l for l in api_md.splitlines() if "`/api/cloudy/emissivities`" in l)
+        self.assertIn("c23-fg20", ion_frac_line)
+        self.assertIn("log_z", ion_frac_line)
+        self.assertIn("c23-fg20", emiss_line)
+        self.assertIn("redshift", emiss_line)
+
+        vox_line = next(l for l in api_md.splitlines() if "`/api/volume/voxelize`" in l)
+        self.assertIn("16 ion densities", vox_line)
+        self.assertNotIn("7 ion densities", vox_line)
+
+        for engine_name in (
+            "external_pyneb",
+            "python_rbcodes_bridge",
+            "upstream_pythonradex",
+            "upstream_phoebe",
+            "upstream_pyigm",
+            "upstream_colossus",
+            "native_rust",
+            "native_rust_rbcodes",
+            "native_rust_preview",
+            "builtin_rust",
+        ):
+            self.assertIn(engine_name, api_md, f"Missing engine_used '{engine_name}' in docs/API.md")
+
+        ws_live_sec = api_md.split("## 5. Live JSON-RPC 2.0 WebSocket Bridge", 1)[1].split("## 5B.", 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", ws_live_sec)
+        self.assertIn("cgs_token", ws_live_sec)
+
+    def test_deployment_md_docker_cors_and_env_parity(self) -> None:
+        deploy_md = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('CGS_BIND="0.0.0.0:8790"', dockerfile)
+
+        docker_block = deploy_md.split("## 1. Docker", 1)[1].split("## 2. Apptainer", 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("CGS_CORS_ALLOW_LOCALHOST=1", docker_block)
+        self.assertNotIn("starting it without `CGS_AUTH_TOKEN` logs a startup warning", deploy_md)
+
+        for env_var in (
+            "CGS_AUTH_TOKEN",
+            "CGS_ALLOW_UNAUTHENTICATED_REMOTE",
+            "CGS_LIVE_TOKEN",
+            "CGS_CORS_ORIGINS",
+            "CGS_CORS_ALLOW_LOCALHOST",
+            "CGS_TRUSTED_PROXIES",
+            "CGS_DATA_ROOTS",
+            "CGS_DATA_DIR",
+            "CGS_ENABLE_LOCAL_TERMINAL",
+        ):
+            self.assertIn(f"`{env_var}`", deploy_md, f"Missing env var '{env_var}' in docs/DEPLOYMENT.md")
+
+    def test_docs_index_completeness_and_guide_data_roots(self) -> None:
+        docs_readme = (ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+        docs_index = (ROOT / "docs" / "DOCUMENTATION.md").read_text(encoding="utf-8")
+        all_docs = sorted(
+            p.name for p in (ROOT / "docs").glob("*.md") if p.name not in ("README.md", "DOCUMENTATION.md")
+        )
+        for name in all_docs:
+            self.assertIn(name, docs_readme, f"docs/{name} missing from docs/README.md")
+            self.assertIn(name, docs_index, f"docs/{name} missing from docs/DOCUMENTATION.md")
+        for root_doc in ("CHANGELOG.md", "THIRD_PARTY_LICENSES.md"):
+            self.assertIn(root_doc, docs_readme, f"{root_doc} missing from docs/README.md")
+            self.assertIn(root_doc, docs_index, f"{root_doc} missing from docs/DOCUMENTATION.md")
+        for label, content in (("docs/README.md", docs_readme), ("docs/DOCUMENTATION.md", docs_index)):
+            self.assertIn("c17.03", content, f"Missing c17.03 in {label}")
+            self.assertIn("c23.01", content, f"Missing c23.01 in {label}")
+
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        self.assertIn("CGS_DATA_ROOTS", guide)
+        self.assertIn("CGS_DATA_DIR", guide)
+        self.assertIn("/scratch/$USER", guide)
+
+    def test_sph_deposition_and_validation_docs_match_rust(self) -> None:
+        sph_doc = (ROOT / "docs" / "SPH_DEPOSITION.md").read_text(encoding="utf-8")
+        sph_rs = (ROOT / "crates" / "cgs-core" / "src" / "sph_deposit.rs").read_text(encoding="utf-8")
+        self.assertIn("pub const DEFAULT_EXACT_2D_EVAL_BUDGET: u64 = 40_000_000;", sph_rs)
+        self.assertIn("pub const DEFAULT_EXACT_3D_EVAL_BUDGET: u64 = 6_000_000;", sph_rs)
+        self.assertIn("fn splash_style_comparison()", sph_rs)
+        for token in (
+            "DEFAULT_EXACT_2D_EVAL_BUDGET = 40_000_000",
+            "DEFAULT_EXACT_3D_EVAL_BUDGET = 6_000_000",
+            "splash_style_comparison",
+        ):
+            self.assertIn(token, sph_doc, f"Missing '{token}' in docs/SPH_DEPOSITION.md")
+
+        thor_doc = (ROOT / "docs" / "VALIDATION_THOR_SALSA.md").read_text(encoding="utf-8")
+        thor_rs = (ROOT / "crates" / "cgs-core" / "tests" / "thor_salsa_validation.rs").read_text(encoding="utf-8")
+        documented_thor_tests = re.findall(r"`(test_[a-z0-9_]+)`", thor_doc)
+        self.assertGreaterEqual(len(documented_thor_tests), 6)
+        for fn_name in documented_thor_tests:
+            self.assertIn(f"fn {fn_name}(", thor_rs, f"Missing test '{fn_name}' in thor_salsa_validation.rs")
+
+        sol_doc = (ROOT / "docs" / "VALIDATION_SOL_REAL_DATA.md").read_text(encoding="utf-8")
+        sol_rs = "\n".join(
+            (ROOT / "crates" / "cgs-core" / "tests" / p).read_text(encoding="utf-8")
+            for p in ("common/sol.rs", "sol_real_datasets.rs", "sol_cohesion_audit.rs")
+        )
+        sol_vars = sorted(set(re.findall(r"\b(CGS_SOL_DATA_DIR|HALOSIGHT_TEST_[A-Z0-9_]+)\b", sol_rs)))
+        self.assertGreaterEqual(len(sol_vars), 8)
+        for var in sol_vars:
+            self.assertIn(f"`{var}`", sol_doc, f"Missing '{var}' in docs/VALIDATION_SOL_REAL_DATA.md")
 
     def test_docs_site_completeness_and_zero_cdn(self) -> None:
         docs_dir = ROOT / "docs-site"
@@ -770,6 +971,49 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("payloadCrc32", manuscript)
         self.assertNotIn("payload CRC32 at header offset~32", manuscript)
         self.assertNotIn("pre-colored \\texttt{16 x f32}", manuscript)
+
+    def test_docs_site_docker_envs_voigtfit_c23_and_benchmark_counts(self) -> None:
+        index_html = (ROOT / "docs-site" / "index.html").read_text(encoding="utf-8")
+
+        # 1. Docker quickstart must not fail closed on CGS_BIND=0.0.0.0:8790 without CGS_AUTH_TOKEN
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('CGS_BIND="0.0.0.0:8790"', dockerfile)
+        docker_block = index_html.split('id="install-docker"', 1)[1].split('id="install-hpc"', 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("Authorization: Bearer $CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("CGS_ALLOW_UNAUTHENTICATED_REMOTE=1", docker_block)
+
+        # 2. Managed uv env groups + Analytical Preview fallback in docs-site
+        envs_dir = ROOT / "toolkits" / "envs"
+        env_groups = sorted(p.name for p in envs_dir.iterdir() if p.is_dir())
+        self.assertEqual(env_groups, ["cgm", "cigale", "dyn", "jax", "ppxf", "radex", "sed"])
+        tk_block = index_html.split('id="dual-engine-toolkits"', 1)[1].split('id="literature-cloudy-ifu"', 1)[0]
+        for grp in env_groups:
+            self.assertIn(f"<code>{grp}</code>", tk_block, f"Missing managed uv env '{grp}' in docs-site")
+        self.assertIn("Analytical Preview", tk_block)
+
+        # 3. Embedded CLOUDY c23.01 / FG20 LUT (not approximate)
+        cloudy_block = index_html.split('id="cloudy-c23-grid"', 1)[1].split('id="multi-instrument-ifu"', 1)[0]
+        self.assertNotIn("approximate", cloudy_block.lower())
+        self.assertIn("cloudy_ions_16_c23_fg20.bin", cloudy_block)
+        self.assertNotIn("civ_doublet", index_html)
+
+    def test_changelog_no_duplicate_bullets_or_1864_across_releases(self) -> None:
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        bullets = [line.strip() for line in changelog.splitlines() if line.strip().startswith("- **")]
+        dup_bullets = {b: c for b, c in Counter(bullets).items() if c > 1}
+        self.assertEqual(dup_bullets, {}, f"Duplicate CHANGELOG bullets found: {list(dup_bullets.keys())}")
+
+        sections = re.split(r"^##\s+\[([^\]]+)\]", changelog, flags=re.MULTILINE)
+        # sections = [preamble, heading1, body1, heading2, body2, ...]
+        sections_with_1864 = [
+            sections[i] for i in range(1, len(sections), 2) if "#1864" in sections[i + 1]
+        ]
+        self.assertEqual(
+            sections_with_1864,
+            ["Unreleased"],
+            f"PR #1864 should appear only under [Unreleased], found in: {sections_with_1864}",
+        )
 
 
 if __name__ == "__main__":
