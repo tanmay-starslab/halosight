@@ -36,6 +36,7 @@ class BackendSpec:
     mamba_cmd: str
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
+    env_var: str | None = None
     env_vars: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
     min_version: str = "0.1.0"
@@ -315,7 +316,25 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge skirt",
         kind="binary",
         binary_names=("skirt",),
+        env_var="SKIRT_EXE",
         min_version="9.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="radmc3d",
+        toolkit_id="skirt",
+        name="RADMC-3D",
+        category="Galaxy, ISM & Stars",
+        import_name="radmc3dPy",
+        pip_package="radmc3dPy",
+        install_cmd="mamba install -c conda-forge radmc3d",
+        upgrade_cmd="mamba update -c conda-forge radmc3d",
+        mamba_cmd="mamba install -c conda-forge radmc3d",
+        kind="binary",
+        binary_names=("radmc3d",),
+        env_var="RADMC3D_EXE",
+        dist_names=("radmc3dPy", "radmc3dpy"),
+        min_version="2.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -837,7 +856,8 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        for env_var in spec.env_vars:
+        env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
+        for env_var in env_candidates:
             env_val = os.environ.get(env_var, "").strip()
             if env_val:
                 resolved = env_val if os.path.isfile(env_val) else shutil.which(env_val)

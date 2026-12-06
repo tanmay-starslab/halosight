@@ -1288,11 +1288,69 @@ fn toolkit_19_galpy_gala_presets_conservation_and_staeckel_actions() {
 }
 
 // ============================================================================
-// 20. cloudy_toolkit — Photoionization, cooling balance & ion-sum bounds
+// 20. SKIRT / RADMC-3D — 3D Dust Radiative Transfer Energy Balance & Exporters
 // ============================================================================
 
 #[test]
-fn toolkit_20_cloudy_photoionization_cooling_and_conservation() {
+fn toolkit_20_skirt_3d_dust_rt_energy_balance_and_inclination_invariance() {
+    use cgs_core::skirt_toolkit::{builtin_skirt_presets, run_skirt_toolkit, SkirtToolkitRequest};
+
+    let presets = builtin_skirt_presets();
+    assert!(presets.len() >= 5, "Expected >= 5 built-in SKIRT presets");
+
+    for p in &presets {
+        let res = run_skirt_toolkit(&SkirtToolkitRequest {
+            preset: p.id.clone(),
+            inclination_deg: p.inclination_deg,
+            log10_mstar_msun: p.log10_mstar_msun,
+            sfr_msun_yr: p.sfr_msun_yr,
+            dust_to_metal_ratio: p.dust_to_metal_ratio,
+            log10_mdust_msun: Some(p.log10_mdust_msun),
+            scale_radius_kpc: p.scale_radius_kpc,
+            dust_scale_height_kpc: p.dust_scale_height_kpc,
+            stellar_scale_height_kpc: p.stellar_scale_height_kpc,
+            dust_mix: p.dust_mix.clone(),
+            dust_beta: p.dust_beta,
+            redshift: p.redshift,
+            alma_band_um: p.alma_band_um,
+            map_size: 24,
+            ..Default::default()
+        });
+        assert_finite("skirt t_dust_k", res.t_dust_k);
+        assert_finite("skirt energy_balance_ratio", res.energy_balance_ratio);
+        assert_finite("skirt alma_flux_mjy", res.alma_flux_mjy);
+        assert_rel_close("skirt energy balance", res.energy_balance_ratio, 1.0, 1e-4);
+        assert!(res.t_dust_k >= 14.0 && res.t_dust_k <= 75.0);
+        assert_eq!(res.sed.len(), 80);
+        assert_eq!(res.optical_map.len(), 24 * 24);
+        assert!(res.skirt_ski_xml.contains("<skirt-simulation-hierarchy"));
+        assert!(res.radmc3d_inp.contains("nphot ="));
+        assert!(res.run_radmc3d_py.contains("image_optical.out"));
+        assert!(res.run_radmc3d_py.contains("image_alma.out"));
+    }
+
+    // Inclination scaling: A_V(edge-on) > A_V(face-on), while intrinsic T_dust & sub-mm flux stay invariant.
+    let face = run_skirt_toolkit(&SkirtToolkitRequest {
+        inclination_deg: 0.0,
+        map_size: 16,
+        ..Default::default()
+    });
+    let edge = run_skirt_toolkit(&SkirtToolkitRequest {
+        inclination_deg: 89.0,
+        map_size: 16,
+        ..Default::default()
+    });
+    assert!(edge.a_v_mag > face.a_v_mag);
+    assert_rel_close("skirt T_dust inclination invariance", face.t_dust_k, edge.t_dust_k, 1e-9);
+    assert_rel_close("skirt ALMA flux inclination invariance", face.alma_flux_mjy, edge.alma_flux_mjy, 1e-3);
+}
+
+// ============================================================================
+// 21. cloudy_toolkit — Photoionization, cooling balance & ion-sum bounds
+// ============================================================================
+
+#[test]
+fn toolkit_21_cloudy_photoionization_cooling_and_conservation() {
     use cgs_core::cloudy_toolkit::{
         cloudy_presets, run_cloudy_toolkit, CloudySedKind, CloudyToolkitRequest,
     };

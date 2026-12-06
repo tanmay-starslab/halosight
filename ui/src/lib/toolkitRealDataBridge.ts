@@ -252,7 +252,7 @@ export interface ReproducibleHandoffSpec {
   toolkit: RtSimToolkitSlug;
   toolkitName: string;
   provenance: HonestProvenanceResult;
-  envGroup: string | null;
+  envGroup?: string | null;
   params: Record<string, unknown>;
   upload: ToolkitUploadInspectResult | null;
   scriptFilename: string;
@@ -276,7 +276,7 @@ export function buildReproducibleProvenanceBundle(spec: ReproducibleHandoffSpec)
       badge: spec.provenance.badgeText,
       detail: spec.provenance.detailText,
     },
-    managed_env_group: spec.envGroup,
+    managed_env_group: spec.envGroup ?? null,
     parameters: spec.params,
     uploaded_dataset: spec.upload
       ? {
@@ -428,6 +428,7 @@ export interface RealDataBridgeBarOptions {
   upstreamLabel: string;
   envGroup?: string | null;
   binaryInstallHint?: string;
+  externalInstallHint?: string;
   onUploadInspected?: (result: ToolkitUploadInspectResult) => void;
   onUploadCleared?: () => void;
   onEnvReady?: () => void;
@@ -473,15 +474,18 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
 
   const abortCtrl = new AbortController();
 
+  const hasManagedEnv = typeof opts.envGroup === 'string' && opts.envGroup.trim().length > 0;
+  const envGroupName = hasManagedEnv ? opts.envGroup!.trim() : null;
+
   const bar = document.createElement('div');
   bar.className = 'hs-real-bridge-bar';
   bar.dataset.realBridgeToolkit = opts.toolkit;
   bar.innerHTML = `
     <div class="hs-real-bridge-group">
       <span class="hs-real-prov-pill" data-role="honest-provenance" data-mode="analytical_preview" data-tooltip="Built-in Rust Analytical Preview active">Analytical Preview</span>
-      <button type="button" class="hs-real-bridge-btn hs-real-bridge-btn-install" data-role="env-install-btn" data-tooltip="Install or update the managed Python environment for upstream tools">Install ${opts.envGroup} env</button>
+      <button type="button" class="hs-real-bridge-btn hs-real-bridge-btn-install" data-role="env-install-btn"${envGroupName ? '' : ' style="display:none"'} data-tooltip="Install or update the managed Python environment for upstream tools">${envGroupName ? `Install ${envGroupName} env` : ''}</button>
       <button type="button" class="hs-real-bridge-btn" data-role="env-cancel-btn" style="display:none" data-tooltip="Cancel active managed environment install">Cancel</button>
-      <span class="hs-real-upload-summary" data-role="env-status-note" aria-live="polite"></span>
+      <span class="hs-real-upload-summary" data-role="env-status-note" aria-live="polite">${envGroupName ? '' : (opts.externalInstallHint ?? '')}</span>
     </div>
     <div class="hs-real-bridge-group">
       <input type="file" data-role="real-upload-input" accept="${TOOLKIT_UPLOAD_ACCEPT[opts.toolkit]}" hidden />
@@ -502,8 +506,7 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   const handoffBtn = bar.querySelector<HTMLButtonElement>('[data-role="handoff-export-btn"]')!;
   const uploadSummary = bar.querySelector<HTMLElement>('[data-role="real-upload-summary"]')!;
 
-  const hasManagedEnv = Boolean(opts.envGroup && opts.envGroup.trim().length > 0);
-  const envGroupId = hasManagedEnv ? opts.envGroup!.trim() : null;
+  const envGroupId = envGroupName;
 
   const renderProvenance = () => {
     currentProvenance = resolveHonestEngineProvenance({
@@ -521,8 +524,9 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
     if (!envGroupId) {
       envBtn.style.display = 'none';
       envCancelBtn.style.display = 'none';
-      if (opts.binaryInstallHint) {
-        envNote.textContent = opts.binaryInstallHint;
+      const hint = opts.binaryInstallHint ?? opts.externalInstallHint;
+      if (hint) {
+        envNote.textContent = hint;
       }
       return;
     }

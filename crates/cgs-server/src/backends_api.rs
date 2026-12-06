@@ -49,8 +49,8 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "phoebe",
     "rebound",
     "cloudy",
-    "cloudy",
     "pyneb",
+    "radmc3d",
     "radex",
     "agama",
     "gala",
@@ -107,6 +107,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "galapy",
     "powderday",
     "skirt",
+    "radmc3d",
     "radex",
     "galfit",
     "statmorph",
@@ -529,6 +530,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "prospector" => "prospect",
         "cigale" => "pcigale",
         "skirt" => "pts",
+        "radmc3d" => "radmc3dPy",
         "radex" => "spectralradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
@@ -552,6 +554,7 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
+        "radmc3d" => "radmc3dPy",
         "radex" => "spectralradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
@@ -632,7 +635,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             };
             let is_binary = matches!(
                 *id,
-                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas"
+                "cloudy" | "vpfit" | "skirt" | "radmc3d" | "galfit" | "xspec" | "rockstar" | "rascas"
             );
             let (binary_name, resolved_pip, install_cmd, upgrade_cmd, mamba_cmd) = if is_binary {
                 match *id {
@@ -643,19 +646,26 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                         "mamba update -c conda-forge cloudy".to_string(),
                         "mamba install -c conda-forge cloudy".to_string(),
                     ),
+                    "skirt" => (
+                        Some("skirt".to_string()),
+                        String::new(),
+                        "mamba install -c conda-forge skirt".to_string(),
+                        "mamba update -c conda-forge skirt".to_string(),
+                        "mamba install -c conda-forge skirt".to_string(),
+                    ),
+                    "radmc3d" => (
+                        Some("radmc3d".to_string()),
+                        String::new(),
+                        "mamba install -c conda-forge radmc3d".to_string(),
+                        "mamba update -c conda-forge radmc3d".to_string(),
+                        "mamba install -c conda-forge radmc3d".to_string(),
+                    ),
                     "vpfit" => (
                         Some("vpfit".to_string()),
                         String::new(),
                         "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                         "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                         "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
-                    ),
-                    "skirt" => (
-                        Some("skirt".to_string()),
-                        String::new(),
-                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
-                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
-                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
                     ),
                     "galfit" => (
                         Some("galfit".to_string()),
@@ -701,6 +711,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
