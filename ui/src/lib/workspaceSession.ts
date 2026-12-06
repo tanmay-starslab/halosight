@@ -55,6 +55,17 @@ export interface WorkspaceSessionSightlineSpec {
   inclinationDeg: number;
 }
 
+export interface WorkspaceSessionCameraSpec {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: 'persp' | 'ortho';
+  orthoZoom?: number;
+  orthoTop?: number;
+  autoOrbit?: boolean;
+}
+
 export interface WorkspaceSessionBundleV1 {
   schema: typeof WORKSPACE_SESSION_SCHEMA;
   schemaVersion: typeof WORKSPACE_SESSION_VERSION;
@@ -74,6 +85,7 @@ export interface WorkspaceSessionBundleV1 {
   activeField?: FieldId;
   transferFunction2dPreset?: TransferFunction2DPresetId | null;
   tfs?: Record<string, string>;
+  camera?: WorkspaceSessionCameraSpec;
   backendModeByToolkit: Record<string, BackendExecutionMode>;
 }
 
@@ -107,6 +119,7 @@ export interface WorkspaceSessionCaptureInput {
   activeField?: FieldId;
   transferFunction2dPreset?: TransferFunction2DPresetId | null;
   tfs?: Record<string, string>;
+  camera?: WorkspaceSessionCameraSpec;
   backendModeByToolkit: Record<string, BackendExecutionMode>;
 }
 
@@ -126,6 +139,7 @@ export interface WorkspaceSessionApplyAdapters {
   setColormap: (colormap: ColormapId, activeField?: FieldId) => void;
   setTransferFunction2dPreset?: (presetId: TransferFunction2DPresetId | null) => void;
   setTfs?: (tfs: Record<string, string>) => void;
+  setCamera?: (camera: WorkspaceSessionCameraSpec) => void;
   setBackendModeOverrides: (overrides: Record<string, BackendExecutionMode>) => void;
 }
 
@@ -348,6 +362,36 @@ export function canonicalizeWorkspaceSession(
           ),
         }
       : {}),
+    ...(bundle.camera
+      ? {
+          camera: {
+            position: [
+              roundFixed(bundle.camera.position[0], 4),
+              roundFixed(bundle.camera.position[1], 4),
+              roundFixed(bundle.camera.position[2], 4),
+            ],
+            target: [
+              roundFixed(bundle.camera.target[0], 4),
+              roundFixed(bundle.camera.target[1], 4),
+              roundFixed(bundle.camera.target[2], 4),
+            ],
+            up: [
+              roundFixed(bundle.camera.up[0], 4),
+              roundFixed(bundle.camera.up[1], 4),
+              roundFixed(bundle.camera.up[2], 4),
+            ],
+            fov: roundFixed(Math.max(15, Math.min(90, bundle.camera.fov)), 2),
+            projection: bundle.camera.projection === 'ortho' ? 'ortho' : 'persp',
+            ...(typeof bundle.camera.orthoZoom === 'number' && Number.isFinite(bundle.camera.orthoZoom) && bundle.camera.orthoZoom > 0
+              ? { orthoZoom: roundFixed(Math.max(0.05, Math.min(200, bundle.camera.orthoZoom)), 4) }
+              : {}),
+            ...(typeof bundle.camera.orthoTop === 'number' && Number.isFinite(bundle.camera.orthoTop) && bundle.camera.orthoTop > 0
+              ? { orthoTop: roundFixed(bundle.camera.orthoTop, 4) }
+              : {}),
+            ...(typeof bundle.camera.autoOrbit === 'boolean' ? { autoOrbit: bundle.camera.autoOrbit } : {}),
+          },
+        }
+      : {}),
     backendModeByToolkit: sortBackendModes(bundle.backendModeByToolkit),
   };
   return out;
@@ -401,6 +445,7 @@ export function captureWorkspaceSession(
       ? { transferFunction2dPreset: input.transferFunction2dPreset }
       : {}),
     ...(input.tfs && Object.keys(input.tfs).length > 0 ? { tfs: input.tfs } : {}),
+    ...(input.camera ? { camera: input.camera } : {}),
     backendModeByToolkit: cleanOverrides,
   });
 }
@@ -632,6 +677,64 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
     }
   }
 
+  // 7b. Optional 3D camera pose
+  let cleanCamera: WorkspaceSessionCameraSpec | undefined;
+  if (raw.camera !== undefined) {
+    if (!isPlainRecord(raw.camera)) {
+      return fail('INVALID_FIELD', 'Field "camera" must be a plain object.');
+    }
+    const isVec3 = (v: unknown): v is [number, number, number] =>
+      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+    if (!isVec3(raw.camera.position) || !isVec3(raw.camera.target) || !isVec3(raw.camera.up)) {
+      return fail('INVALID_FIELD', 'Field "camera" requires finite 3-element position, target, and up arrays.');
+    }
+    const dist = Math.hypot(
+      raw.camera.position[0] - raw.camera.target[0],
+      raw.camera.position[1] - raw.camera.target[1],
+      raw.camera.position[2] - raw.camera.target[2],
+    );
+    const upLen = Math.hypot(raw.camera.up[0], raw.camera.up[1], raw.camera.up[2]);
+    if (dist <= 1e-9 || upLen <= 1e-9) {
+      return fail('INVALID_FIELD', 'Field "camera" must have non-zero view distance and up vector.');
+    }
+    if (
+      typeof raw.camera.fov !== 'number' ||
+      !Number.isFinite(raw.camera.fov) ||
+      raw.camera.fov < 15 ||
+      raw.camera.fov > 90
+    ) {
+      return fail('INVALID_FIELD', 'Field "camera.fov" must be a finite number in [15, 90].');
+    }
+    if (raw.camera.projection !== 'persp' && raw.camera.projection !== 'ortho') {
+      return fail('INVALID_FIELD', 'Field "camera.projection" must be "persp" or "ortho".');
+    }
+    if (
+      raw.camera.orthoZoom !== undefined &&
+      (typeof raw.camera.orthoZoom !== 'number' || !Number.isFinite(raw.camera.orthoZoom) || raw.camera.orthoZoom <= 0)
+    ) {
+      return fail('INVALID_FIELD', 'Field "camera.orthoZoom" must be a positive finite number.');
+    }
+    if (
+      raw.camera.orthoTop !== undefined &&
+      (typeof raw.camera.orthoTop !== 'number' || !Number.isFinite(raw.camera.orthoTop) || raw.camera.orthoTop <= 0)
+    ) {
+      return fail('INVALID_FIELD', 'Field "camera.orthoTop" must be a positive finite number.');
+    }
+    if (raw.camera.autoOrbit !== undefined && typeof raw.camera.autoOrbit !== 'boolean') {
+      return fail('INVALID_FIELD', 'Field "camera.autoOrbit" must be a boolean.');
+    }
+    cleanCamera = {
+      position: [...raw.camera.position],
+      target: [...raw.camera.target],
+      up: [...raw.camera.up],
+      fov: raw.camera.fov,
+      projection: raw.camera.projection,
+      ...(raw.camera.orthoZoom !== undefined ? { orthoZoom: raw.camera.orthoZoom } : {}),
+      ...(raw.camera.orthoTop !== undefined ? { orthoTop: raw.camera.orthoTop } : {}),
+      ...(raw.camera.autoOrbit !== undefined ? { autoOrbit: raw.camera.autoOrbit } : {}),
+    };
+  }
+
   // 8. Backend mode overrides
   if (!isPlainRecord(raw.backendModeByToolkit)) {
     return fail('INVALID_FIELD', 'Field "backendModeByToolkit" must be a key-value object.');
@@ -694,6 +797,7 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
       ? { transferFunction2dPreset: raw.transferFunction2dPreset as TransferFunction2DPresetId | null }
       : {}),
     ...(cleanTfs && Object.keys(cleanTfs).length > 0 ? { tfs: cleanTfs } : {}),
+    ...(cleanCamera ? { camera: cleanCamera } : {}),
     backendModeByToolkit: cleanOverrides,
   });
 
@@ -819,8 +923,16 @@ export function applyWorkspaceSession(
     adapters.setTfs?.({ ...session.tfs });
   }
 
-  // 7. Active sightline
+  // 7. Active sightline & 3D camera
   adapters.setSightline({ ...session.sightline });
+  if (session.camera) {
+    adapters.setCamera?.({
+      ...session.camera,
+      position: [...session.camera.position],
+      target: [...session.camera.target],
+      up: [...session.camera.up],
+    });
+  }
 
   // 8. Backend mode overrides (replace cleanly)
   const normalizedOverrides: Record<string, BackendExecutionMode> = {};
