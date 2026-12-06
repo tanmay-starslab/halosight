@@ -163,9 +163,11 @@ pub struct SpatialIndex {
 
 /// Cell half-size used to pad the data support past the outermost seeds.
 /// Includes the Voronoi equivalent sphere radius `r_eq = 0.5 * gas_kernel_kpc(vol)` so
-/// diffuse outer cells whose `r_eq >> hsml_kpc` are not clipped prematurely.
+/// diffuse outer cells whose `r_eq >> hsml_kpc` are not clipped prematurely, capped at
+/// `max_r_eq_cap` (half the box size when known for multi-cell snapshots) so unphysical
+/// ultra-low-density dummy cells cannot inflate support past the entire domain.
 #[inline]
-fn support_pad(hsml: f32, vol_kpc3: f64) -> f64 {
+fn support_pad(hsml: f32, vol_kpc3: f64, max_r_eq_cap: f64) -> f64 {
     let h = if hsml.is_finite() {
         (hsml as f64).max(0.05)
     } else {
@@ -173,7 +175,7 @@ fn support_pad(hsml: f32, vol_kpc3: f64) -> f64 {
     };
     let r_eq = 0.5 * crate::clipmap::gas_kernel_kpc(vol_kpc3);
     if r_eq.is_finite() {
-        h.max(r_eq)
+        h.max(r_eq.min(max_r_eq_cap))
     } else {
         h
     }
@@ -201,6 +203,14 @@ impl SpatialIndex {
         let n = snapshot.len();
         let use_parallel =
             allow_parallel && n >= PARALLEL_KD_MIN_POINTS && n <= u32::MAX as usize;
+        let max_r_eq_cap = if n > 1
+            && snapshot.meta.box_size_kpc.is_finite()
+            && snapshot.meta.box_size_kpc > 0.0
+        {
+            0.5 * snapshot.meta.box_size_kpc
+        } else {
+            f64::INFINITY
+        };
 
         let (max_hsml, max_gas_vol, seed_min, seed_max, support_min, support_max) = if use_parallel {
             (0..n)
@@ -227,7 +237,7 @@ impl SpatialIndex {
                             snapshot.cell_x_h(i),
                         );
                         mv = mv.max(vol);
-                        let h = support_pad(snapshot.hsml_kpc[i], vol);
+                        let h = support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap);
                         for a in 0..3 {
                             let pa = p[a] as f64;
                             cmin[a] = cmin[a].min(pa);
@@ -278,7 +288,7 @@ impl SpatialIndex {
                     snapshot.cell_x_h(i),
                 );
                 mv = mv.max(vol);
-                let h = support_pad(snapshot.hsml_kpc[i], vol);
+                let h = support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap);
                 for a in 0..3 {
                     let pa = p[a] as f64;
                     cmin[a] = cmin[a].min(pa);
@@ -322,7 +332,7 @@ impl SpatialIndex {
                                 snapshot.cell_x_h(i),
                             );
                             (dx * dx + dy * dy + dz * dz).sqrt()
-                                + support_pad(snapshot.hsml_kpc[i], vol)
+                                + support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap)
                         })
                         .reduce(|| 0.0_f64, f64::max)
                 },
@@ -346,7 +356,7 @@ impl SpatialIndex {
                         snapshot.nh_cm3[i],
                         snapshot.cell_x_h(i),
                     );
-                    d2.sqrt() + support_pad(snapshot.hsml_kpc[i], vol)
+                    d2.sqrt() + support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap)
                 })
                 .fold(0.0_f64, f64::max);
             (sr, KdBackend::Single(ImmutableKdTree::new_from_slice(&points)))
