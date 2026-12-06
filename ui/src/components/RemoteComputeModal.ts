@@ -1,6 +1,10 @@
 import '../styles/remote-compute-modal.css';
 import { API_BASE } from '../api/client';
-import { queuedJobLabel, validateRemoteResources } from '../lib/remoteQueue';
+import {
+  parseSlurmGpuTypeFromGres,
+  queuedJobLabel,
+  validateRemoteResources,
+} from '../lib/remoteQueue';
 import { settingsStore } from '../state/settingsStore';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -366,6 +370,24 @@ export class RemoteComputeModal {
     this.el.remove();
   }
 
+  private ensureConnectPolling(): void {
+    if (this.destroyed || !this.openState || this.connectPollTimer !== null) return;
+    this.connectPollTimer = window.setInterval(() => {
+      if (this.destroyed || !this.openState) {
+        this.clearTimersAndAbort();
+        return;
+      }
+      void this.syncStatusSilently();
+    }, 3000);
+  }
+
+  private stopConnectPolling(): void {
+    if (this.connectPollTimer !== null) {
+      window.clearInterval(this.connectPollTimer);
+      this.connectPollTimer = null;
+    }
+  }
+
   /** Background status sync for TopHeader pill on startup. */
   async syncStatusSilently(): Promise<RemoteStatusResponse | null> {
     if (this.destroyed) return null;
@@ -378,7 +400,13 @@ export class RemoteComputeModal {
       this.localHardware = st.local_hardware;
       this.opts.onStatusChange?.(st);
       if (this.openState) {
+        if (st.state === 'connecting') {
+          this.ensureConnectPolling();
+        } else if (!this.connecting) {
+          this.stopConnectPolling();
+        }
         this.renderLocalHardware();
+        this.renderErrorBanner();
         this.syncHeaderAndFooter();
       }
       return st;
@@ -504,15 +532,15 @@ export class RemoteComputeModal {
                   <div class="rcm-slider-top">
                     <label class="rcm-label" for="rcm-cpus-num">CPU Cores</label>
                     <div class="rcm-num-wrap">
-                      <input id="rcm-cpus-num" type="number" class="rcm-num-input" data-field="cpus_num" min="1" max="256" step="1" aria-label="CPU Cores count" />
+                      <input id="rcm-cpus-num" type="number" class="rcm-num-input" data-field="cpus_num" min="1" max="1024" step="1" aria-label="CPU Cores count" />
                       <span class="rcm-unit">cores</span>
                     </div>
                   </div>
-                  <input type="range" class="rcm-range" data-field="cpus_range" min="1" max="256" step="1" aria-label="CPU Cores" />
+                  <input type="range" class="rcm-range" data-field="cpus_range" min="1" max="1024" step="1" aria-label="CPU Cores" />
                   <div class="rcm-slider-foot">
                     <span>1</span>
                     <span class="rcm-slider-meta">RAYON_NUM_THREADS</span>
-                    <span>256</span>
+                    <span>1024</span>
                   </div>
                 </div>
 
@@ -520,15 +548,15 @@ export class RemoteComputeModal {
                   <div class="rcm-slider-top">
                     <label class="rcm-label" for="rcm-ram-num">Memory</label>
                     <div class="rcm-num-wrap">
-                      <input id="rcm-ram-num" type="number" class="rcm-num-input" data-field="ram_num" min="4" max="1024" step="4" aria-label="Memory in GB" />
+                      <input id="rcm-ram-num" type="number" class="rcm-num-input" data-field="ram_num" min="1" max="8192" step="1" aria-label="Memory in GB" />
                       <span class="rcm-unit">GB</span>
                     </div>
                   </div>
-                  <input type="range" class="rcm-range" data-field="ram_range" min="4" max="1024" step="4" aria-label="Memory GB" />
+                  <input type="range" class="rcm-range" data-field="ram_range" min="1" max="8192" step="1" aria-label="Memory GB" />
                   <div class="rcm-slider-foot">
-                    <span>4 GB</span>
+                    <span>1 GB</span>
                     <span class="rcm-slider-meta">CGS_CACHE_MAX_MB</span>
-                    <span>1024 GB</span>
+                    <span>8192 GB</span>
                   </div>
                 </div>
 
@@ -536,15 +564,15 @@ export class RemoteComputeModal {
                   <div class="rcm-slider-top">
                     <label class="rcm-label" for="rcm-gpus-num">GPUs</label>
                     <div class="rcm-num-wrap">
-                      <input id="rcm-gpus-num" type="number" class="rcm-num-input" data-field="gpus_num" min="0" max="8" step="1" aria-label="GPU count" />
+                      <input id="rcm-gpus-num" type="number" class="rcm-num-input" data-field="gpus_num" min="0" max="16" step="1" aria-label="GPU count" />
                       <span class="rcm-unit">GPU</span>
                     </div>
                   </div>
-                  <input type="range" class="rcm-range" data-field="gpus_range" min="0" max="8" step="1" aria-label="GPUs" />
+                  <input type="range" class="rcm-range" data-field="gpus_range" min="0" max="16" step="1" aria-label="GPUs" />
                   <div class="rcm-slider-foot">
                     <span>0</span>
                     <input type="text" class="rcm-inline-input rcm-mono-input" data-field="gpu_type" placeholder="type: a100, h100" aria-label="GPU Type" />
-                    <span>8</span>
+                    <span>16</span>
                   </div>
                 </div>
               </div>
@@ -780,17 +808,33 @@ export class RemoteComputeModal {
         this.schedulePreview();
       });
       num.addEventListener('input', () => {
-        const val = clampInt(Number(num.value), min, max);
+        const raw = num.value.trim();
+        if (raw === '') return;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed < min || parsed > max) return;
+        const val = clampInt(parsed, min, max);
         this.draft[key] = val;
         range.value = String(val);
         this.renderEnforcementBox();
         this.schedulePreview();
       });
+      const commitNumeric = () => {
+        const raw = num.value.trim();
+        const parsed = raw === '' ? this.draft[key] : Number(raw);
+        const val = clampInt(Number.isFinite(parsed) ? parsed : this.draft[key], min, max);
+        this.draft[key] = val;
+        num.value = String(val);
+        range.value = String(val);
+        this.renderEnforcementBox();
+        this.schedulePreview();
+      };
+      num.addEventListener('change', commitNumeric);
+      num.addEventListener('blur', commitNumeric);
     };
 
-    bindSliderPair(this.cpusRange, this.cpusNum, 1, 256, 'cpus');
-    bindSliderPair(this.ramRange, this.ramNum, 4, 1024, 'ram_gb');
-    bindSliderPair(this.gpusRange, this.gpusNum, 0, 8, 'gpus');
+    bindSliderPair(this.cpusRange, this.cpusNum, 1, 1024, 'cpus');
+    bindSliderPair(this.ramRange, this.ramNum, 1, 8192, 'ram_gb');
+    bindSliderPair(this.gpusRange, this.gpusNum, 0, 16, 'gpus');
 
     this.probeBtn.addEventListener('click', () => void this.runProbe());
     this.saveBtn.addEventListener('click', () => void this.saveCurrentProfile());
@@ -842,6 +886,11 @@ export class RemoteComputeModal {
         this.status = st;
         this.localHardware = st.local_hardware ?? this.localHardware;
         this.opts.onStatusChange?.(st);
+        if (st.state === 'connecting' && this.openState) {
+          this.ensureConnectPolling();
+        } else if (!this.connecting) {
+          this.stopConnectPolling();
+        }
       }
     } catch {
       this.formError = 'Unable to reach local cgs-server remote connector API';
@@ -884,14 +933,20 @@ export class RemoteComputeModal {
     this.selectedProfileId = null;
     this.selectedSshAlias = host.alias;
     this.formError = null;
-    this.draft = {
-      ...this.draft,
+    this.draft = createDefaultDraft({
       id: '',
       name: host.alias.toUpperCase() === host.alias ? host.alias : `${host.alias} (SSH)`,
       ssh_host: host.alias,
       user: host.user ?? '',
       port: host.port ? String(host.port) : '',
-    };
+      scheduler: 'auto',
+      gpu_type: '',
+      partition: '',
+      account: '',
+      remote_binary: 'cgs-server',
+      remote_cache_dir: '',
+      remote_snapshot: '',
+    });
     this.syncFormToDom();
     this.renderRailLists();
     this.schedulePreview();
@@ -965,46 +1020,36 @@ export class RemoteComputeModal {
           const isSelected = this.selectedProfileId === p.id;
           const gpuBadge = p.gpus > 0 ? `<span class="rcm-stat-chip">${p.gpus} GPU</span>` : '';
           return `
-            <div class="rcm-rail-item ${isSelected ? 'active' : ''}" data-profile-id="${escHtml(p.id)}" role="button" tabindex="0">
-              <div class="rcm-rail-item-top">
-                <span class="rcm-rail-name">${escHtml(p.name)}</span>
-                <span class="rcm-sched-tag">${escHtml(SCHEDULER_LABELS[p.scheduler])}</span>
-              </div>
-              <div class="rcm-rail-sub">
-                <span class="rcm-rail-host">${escHtml(p.ssh_host)}</span>
-                <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" data-tooltip="Delete profile" aria-label="Delete ${escHtml(p.name)}">
-                  ${iconSvg('close', 11)}
-                </button>
-              </div>
-              <div class="rcm-hw-chips">
-                <span class="rcm-stat-chip">${p.cpus}c</span>
-                <span class="rcm-stat-chip">${p.ram_gb} GB</span>
-                ${gpuBadge}
-              </div>
+            <div class="rcm-rail-item ${isSelected ? 'active' : ''}">
+              <button type="button" class="rcm-rail-select" data-profile-id="${escHtml(p.id)}">
+                <div class="rcm-rail-item-top">
+                  <span class="rcm-rail-name">${escHtml(p.name)}</span>
+                  <span class="rcm-sched-tag">${escHtml(SCHEDULER_LABELS[p.scheduler])}</span>
+                </div>
+                <div class="rcm-rail-sub">
+                  <span class="rcm-rail-host">${escHtml(p.ssh_host)}</span>
+                </div>
+                <div class="rcm-hw-chips">
+                  <span class="rcm-stat-chip">${p.cpus}c</span>
+                  <span class="rcm-stat-chip">${p.ram_gb} GB</span>
+                  ${gpuBadge}
+                </div>
+              </button>
+              <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" data-tooltip="Delete profile" aria-label="Delete ${escHtml(p.name)}">
+                ${iconSvg('close', 11)}
+              </button>
             </div>
           `;
         })
         .join('');
 
-      this.profilesListEl.querySelectorAll<HTMLElement>('[data-profile-id]').forEach((row) => {
+      this.profilesListEl.querySelectorAll<HTMLButtonElement>('[data-profile-id]').forEach((row) => {
         const id = row.dataset.profileId!;
-        row.addEventListener('click', (e) => {
-          const target = e.target as HTMLElement;
-          if (target.closest('[data-delete-profile]')) return;
+        row.addEventListener('click', () => {
           const found = this.profiles.find((p) => p.id === id);
           if (found) {
             uisfx.play('select');
             this.applyProfileToDraft(found);
-          }
-        });
-        row.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            const found = this.profiles.find((p) => p.id === id);
-            if (found) {
-              uisfx.play('select');
-              this.applyProfileToDraft(found);
-            }
           }
         });
       });
@@ -1190,17 +1235,15 @@ export class RemoteComputeModal {
           const gres = (btn.dataset.partGres || '').toLowerCase();
           this.draft.partition = partName;
           if (partCpus > 0 && this.draft.cpus > partCpus) {
-            this.draft.cpus = clampInt(partCpus, 1, 256);
+            this.draft.cpus = clampInt(partCpus, 1, 1024);
           }
           if (partMemGb > 0 && this.draft.ram_gb > partMemGb) {
-            this.draft.ram_gb = clampInt(partMemGb, 4, 1024);
+            this.draft.ram_gb = clampInt(partMemGb, 1, 8192);
           }
           if (gres.includes('gpu')) {
             if (this.draft.gpus === 0) this.draft.gpus = 1;
-            const parts = gres.split(':');
-            if (parts.length >= 2 && parts[1] && !/^\d+$/.test(parts[1])) {
-              this.draft.gpu_type = parts[1];
-            }
+            const parsedGpuType = parseSlurmGpuTypeFromGres(btn.dataset.partGres || '');
+            this.draft.gpu_type = parsedGpuType ?? '';
           }
           this.syncFormToDom();
           this.renderProbeStrip();
@@ -1210,9 +1253,11 @@ export class RemoteComputeModal {
   }
 
   private renderErrorBanner(): void {
-    if (this.formError) {
+    const statusErr = this.status?.state === 'error' ? this.status.error || null : null;
+    const msg = this.formError || statusErr;
+    if (msg) {
       this.errorBannerEl.hidden = false;
-      this.errorBannerEl.textContent = this.formError;
+      this.errorBannerEl.textContent = msg;
     } else {
       this.errorBannerEl.hidden = true;
       this.errorBannerEl.textContent = '';
@@ -1248,16 +1293,26 @@ export class RemoteComputeModal {
           : 'Disconnect Tunnel';
       this.connectBtn.textContent = this.connecting ? 'Reconnecting…' : 'Reconnect & Forward';
     } else {
-      this.headerBadgeEl.textContent = 'Local Workstation';
+      this.headerBadgeEl.textContent =
+        st?.state === 'error' ? 'Connection Error' : 'Local Workstation';
       this.headerBadgeEl.classList.remove('is-remote');
       this.hudStripEl.hidden = true;
       this.hudStripEl.innerHTML = '';
-      // A queued batch job can be cancelled before it starts.
+      // A queued batch job, orphaned session, or errored session can be cancelled/cleaned up.
       const queued = queuedJobLabel(st);
-      this.disconnectBtn.hidden = !queued;
-      if (queued && st?.job_id) {
+      const hasCleanupSession = Boolean(st?.job_id || st?.tunnel_pid || st?.state === 'error');
+      this.disconnectBtn.hidden = !(queued || hasCleanupSession);
+      if (!this.disconnectBtn.hidden) {
         this.disconnectBtn.disabled = this.disconnecting;
-        this.disconnectBtn.textContent = this.disconnecting ? 'Cancelling…' : `Cancel Job ${st.job_id}`;
+        if (this.disconnecting) {
+          this.disconnectBtn.textContent = queued ? 'Cancelling…' : 'Disconnecting…';
+        } else if (queued && st?.job_id) {
+          this.disconnectBtn.textContent = `Cancel Job ${st.job_id}`;
+        } else if (st?.job_id) {
+          this.disconnectBtn.textContent = `Disconnect & Cancel Job ${st.job_id}`;
+        } else {
+          this.disconnectBtn.textContent = 'Disconnect & Clean Up';
+        }
       }
       this.connectBtn.textContent =
         queued ? `${queued}…` : this.connecting ? 'Connecting & Forwarding…' : 'Connect & Forward';
@@ -1273,7 +1328,7 @@ export class RemoteComputeModal {
     return {
       profile_id: this.draft.id.trim() || null,
       profile_name: this.draft.name.trim() || this.draft.ssh_host.trim() || 'cluster',
-      ssh_host: this.draft.ssh_host.trim() || 'cluster-login',
+      ssh_host: this.draft.ssh_host.trim(),
       user: this.draft.user.trim() || null,
       port: portNum && Number.isFinite(portNum) ? portNum : null,
       scheduler: this.draft.scheduler,
@@ -1305,6 +1360,14 @@ export class RemoteComputeModal {
 
   private async fetchPreview(): Promise<void> {
     const seq = ++this.previewSeq;
+    if (!this.draft.ssh_host.trim()) {
+      this.lastPreview = null;
+      this.scriptCodeEl.textContent = '';
+      this.tunnelCodeEl.textContent = '';
+      this.submitCodeEl.textContent = '';
+      this.previewMetaEl.textContent = 'Enter an SSH host or alias to preview launch script';
+      return;
+    }
     try {
       const res = await fetch(`${API_BASE}/api/remote/preview-script`, {
         method: 'POST',
@@ -1542,18 +1605,31 @@ export class RemoteComputeModal {
       }
       this.formError = 'Network error while launching remote compute tunnel';
     } finally {
-      window.clearInterval(poll);
-      if (this.connectPollTimer === poll) {
-        this.connectPollTimer = null;
-      }
       if (this.connectAbort === controller) {
         this.connectAbort = null;
       }
       this.connecting = false;
       if (!this.destroyed) {
-        if (!controller.signal.aborted && this.formError) void this.syncStatusSilently();
+        const shouldContinuePolling =
+          !controller.signal.aborted &&
+          this.openState &&
+          (this.status?.state === 'connecting' || Boolean(this.formError));
+        if (!shouldContinuePolling) {
+          window.clearInterval(poll);
+          if (this.connectPollTimer === poll) {
+            this.connectPollTimer = null;
+          }
+        }
+        if (!controller.signal.aborted && this.formError) {
+          void this.syncStatusSilently();
+        }
         this.renderErrorBanner();
         this.syncHeaderAndFooter();
+      } else {
+        window.clearInterval(poll);
+        if (this.connectPollTimer === poll) {
+          this.connectPollTimer = null;
+        }
       }
     }
   }

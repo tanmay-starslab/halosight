@@ -1082,7 +1082,114 @@ mod tests {
             );
         }
 
-        // 5. Invalid run-step payloads & out-of-coverage transition -> 400 BAD_REQUEST
+        // 5. Confined simulation snapshot_path / ray_path / ionization_table / ray_start / ray_end + linelist + salsa params -> 200 OK
+        let snap_file = tmp.join("dd0030");
+        let ray_file = tmp.join("ray0.h5");
+        let ion_file = tmp.join("hm2012.h5");
+        std::fs::write(&snap_file, b"placeholder").unwrap();
+        std::fs::write(&ray_file, b"placeholder").unwrap();
+        std::fs::write(&ion_file, b"placeholder").unwrap();
+
+        for (step, extra) in [
+            (
+                "line_id",
+                serde_json::json!({ "linelist": "HI", "snr_threshold": 2.5, "velocity_tol_kms": 120.0 }),
+            ),
+            (
+                "trident_ray",
+                serde_json::json!({
+                    "snapshot_path": snap_file.to_string_lossy(),
+                    "ionization_table": ion_file.to_string_lossy(),
+                    "ray_start": [0.1, 0.4, 0.5],
+                    "ray_end": [0.9, 0.6, 0.5],
+                    "dlambda_a": 0.05,
+                    "snr": 25.0,
+                    "log_n": 14.3,
+                    "b_kms": 25.0
+                }),
+            ),
+            (
+                "salsa_absorbers",
+                serde_json::json!({
+                    "ray_path": ray_file.to_string_lossy(),
+                    "velocity_res_kms": 12.0,
+                    "absorber_min_log_n": 12.5,
+                    "salsa_frac": 0.85
+                }),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "step": step,
+                "wave_a": spec["wave_a"],
+                "flux": spec["flux"],
+                "err": spec["err"],
+                "continuum": spec["continuum"],
+                "filename": "sample_qso_ovi.csv",
+                "z_abs": 0.226,
+                "ion_name": "O VI 1031.93",
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+                "gamma_s_inv": 4.149e8,
+                "v_min_kms": -150.0,
+                "v_max_kms": 150.0
+            });
+            if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/upstream-spec/run-step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "confined sim input failed for {step}");
+        }
+
+        // 6. ?refresh=true cache bypass on GET /api/upstream-spec/status
+        {
+            let mut guard = super::status_cache().lock().unwrap();
+            if let Some((_, _, ref mut val)) = *guard {
+                val["_test_cache_marker"] = serde_json::json!(true);
+            }
+        }
+        let cached_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/upstream-spec/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_resp.status(), StatusCode::OK);
+        let cached_val: serde_json::Value =
+            serde_json::from_slice(&cached_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cached_val["_test_cache_marker"], true);
+
+        let refresh_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/upstream-spec/status?refresh=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_val: serde_json::Value =
+            serde_json::from_slice(&refresh_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(refresh_val.get("_test_cache_marker").is_none());
+
+        // 7. Invalid run-step payloads & out-of-coverage transition -> 400 BAD_REQUEST
         for bad_step in [
             serde_json::json!({ "step": "unknown_step", "wave_a": [1,2,3,4], "flux": [1,1,1,1] }),
             serde_json::json!({ "step": "aodm", "wave_a": [1,2], "flux": [1,1] }),
@@ -1192,5 +1299,49 @@ mod tests {
         let mut bad_b = base.clone();
         bad_b.b_kms = Some(0.1);
         assert!(super::validate_run_step_request(&bad_b).is_err());
+    }
+
+    #[test]
+    fn upstream_spec_status_overlay_routes_cgm_packages_and_counts_installed() {
+        let mut base = serde_json::json!({
+            "packages": {
+                "trident": { "name": "trident", "installed": false, "version": null },
+                "linetools": { "name": "linetools", "installed": false, "version": null },
+                "VoigtFit": { "name": "VoigtFit", "installed": false, "version": null },
+                "rbcodes": { "name": "rbcodes", "installed": false, "version": null },
+                "pyigm": { "name": "pyigm", "installed": false, "version": null },
+                "specutils": { "name": "specutils", "installed": false, "version": null },
+                "salsa": { "name": "salsa", "installed": false, "version": null },
+                "astropy": { "name": "astropy", "installed": true, "version": "6.1.0" }
+            },
+            "native_packages_count": 1,
+            "total_packages_count": 8,
+            "any_upstream_available": true
+        });
+        let cgm_probe = Ok(serde_json::json!({
+            "packages": {
+                "trident": { "name": "trident", "installed": true, "version": "1.3.0" },
+                "linetools": { "name": "linetools", "installed": true, "version": "0.3.2" },
+                "VoigtFit": { "name": "VoigtFit", "installed": true, "version": "3.23.2" },
+                "rbcodes": { "name": "rbcodes", "installed": true, "version": "3.0.1" },
+                "pyigm": { "name": "pyigm", "installed": true, "version": "1.1.0" },
+                "specutils": { "name": "specutils", "installed": true, "version": "1.16.0" },
+                "salsa": { "name": "salsa", "installed": true, "version": "0.5.0" },
+                "astropy": { "name": "astropy", "installed": false, "version": null }
+            }
+        }));
+        crate::envs::overlay_status_rows(
+            &mut base,
+            &cgm_probe,
+            "cgm",
+            ("packages", "name", "installed"),
+            crate::envs::group_for_toolkit,
+        );
+        for pkg in super::STATUS_TOOLKITS {
+            assert_eq!(base["packages"][pkg]["installed"], true, "{pkg} must be overlaid from cgm");
+            assert_eq!(base["packages"][pkg]["env_group"], "cgm", "{pkg} must carry env_group=cgm");
+        }
+        assert_eq!(base["packages"]["astropy"]["installed"], true, "astropy stays on default env");
+        assert!(base["packages"]["astropy"].get("env_group").is_none());
     }
 }
