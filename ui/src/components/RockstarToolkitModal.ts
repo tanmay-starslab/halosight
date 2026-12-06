@@ -18,7 +18,6 @@ import {
   extractNumericPairs,
   formatEngineProvenance,
   parseUploadedToolkitFile,
-  probeToolkitEnvReady,
   triggerToolkitEnvInstall,
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
@@ -599,7 +598,6 @@ export class RockstarToolkitModal {
   private result: RockstarToolkitResponse | null = null;
   private status: RockstarEngineStatus | null = null;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
-  private envReady = false;
   private upstreamVersion: string | null = null;
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
@@ -1131,15 +1129,13 @@ export class RockstarToolkitModal {
       ? 'rockstar'
       : s?.ytree_available
         ? 'ytree'
-        : s?.halotools_available || this.envReady
-          ? 'halotools'
-          : 'rockstar / halotools';
-    const upstreamInstalled = Boolean(s?.external_bridge_ready || this.envReady);
-    const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.halotools_version ?? null;
+        : 'rockstar / ytree';
+    const upstreamInstalled = Boolean(s?.rockstar_available || s?.ytree_available);
+    const ver = this.upstreamVersion ?? s?.ytree_version ?? null;
     return formatEngineProvenance({
       toolkitName: 'ROCKSTAR',
       packageLabel: pkgLabel,
-      envGroup: 'dyn',
+      envGroup: null,
       activeMode: this.activeEngineMode,
       upstreamInstalled,
       upstreamVersion: ver,
@@ -1199,21 +1195,22 @@ export class RockstarToolkitModal {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (btn) btn.disabled = true;
     const res = await triggerToolkitEnvInstall({
-      envGroup: 'dyn',
+      envGroup: null,
+      backendId: 'rockstar',
       onProgress: (txt) => {
         if (statusLine) {
-          statusLine.innerHTML = `<span>Installing dyn env: ${escapeHtml(txt.slice(0, 72))}</span><span>Managed uv env</span>`;
+          statusLine.innerHTML = `<span>Installing ROCKSTAR bridge: ${escapeHtml(txt.slice(0, 72))}</span><span>External tool</span>`;
         }
       },
     });
     this.installBusy = false;
     if (btn) btn.disabled = false;
     if (res.ok) {
-      this.opts.onNotify?.('Managed dyn environment ready', 'halotools installed for halo cross-checks');
+      this.opts.onNotify?.('ROCKSTAR bridge updated', 'Re-probed local ROCKSTAR / ytree availability');
       await this.fetchStatus();
     } else {
       if (statusLine) {
-        statusLine.innerHTML = `<span>Managed env install failed: ${escapeHtml(res.error ?? 'Unknown error')}</span><span>Check server logs</span>`;
+        statusLine.innerHTML = `<span>ROCKSTAR install failed: ${escapeHtml(res.error ?? 'Unknown error')}</span><span>External binary</span>`;
       }
       this.renderEngineBadge();
     }
@@ -1222,40 +1219,9 @@ export class RockstarToolkitModal {
   private async runUpstreamModel(): Promise<void> {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (statusLine) {
-      statusLine.innerHTML = '<span>Running upstream halo verification...</span><span>Managed env</span>';
+      statusLine.innerHTML = '<span>Inspecting local ROCKSTAR / ytree installation...</span><span>External binary</span>';
     }
     try {
-      if (this.status?.halotools_available || this.envReady) {
-        const resp = await fetch(`${API_BASE}/api/toolkits/halotools/upstream`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            preset: 'planck18_z0',
-            redshift: this.params.redshift,
-            log_m_min: Math.max(9.0, this.params.log_host_mass - 3.0),
-            log_m_max: Math.min(16.0, this.params.log_host_mass + 0.5),
-            uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
-          }),
-        });
-        const data = (await resp.json()) as {
-          ok?: boolean;
-          engine_mode?: string;
-          package?: string;
-          version?: string | null;
-          error?: string;
-        };
-        this.upstreamResult = data as Record<string, unknown>;
-        if (resp.ok && data.ok && data.engine_mode === 'upstream') {
-          this.activeEngineMode = 'upstream';
-          this.upstreamVersion = data.version ?? this.status?.halotools_version ?? null;
-          this.renderEngineBadge();
-          if (statusLine) {
-            statusLine.innerHTML = `<span>Upstream ${escapeHtml(data.package ?? 'halotools')} v${escapeHtml(data.version ?? '')} completed</span><span>Behroozi et al. (2013a,b)</span>`;
-          }
-          return;
-        }
-      }
-
       const mod = this.status?.ytree_available ? 'ytree' : 'rockstar';
       const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(mod)}`);
       const data = (await resp.json()) as { ok?: boolean; installed?: boolean; version?: string | null; error?: string };
@@ -1346,12 +1312,8 @@ export class RockstarToolkitModal {
     const ctrl = new AbortController();
     this.statusAbortCtrl = ctrl;
     try {
-      const [resp, envReady] = await Promise.all([
-        fetch(`${API_BASE}/api/toolkits/rockstar/status`, { signal: ctrl.signal }),
-        probeToolkitEnvReady('dyn', { signal: ctrl.signal }),
-      ]);
+      const resp = await fetch(`${API_BASE}/api/toolkits/rockstar/status`, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
-      this.envReady = envReady;
       if (resp.ok) {
         this.status = (await resp.json()) as RockstarEngineStatus;
       }

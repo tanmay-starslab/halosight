@@ -1585,7 +1585,7 @@ export class VoigtfitToolkitModal {
         const bytes = new Uint8Array(buf);
         let bin = '';
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const res = await fetch(`${API_BASE}/api/voigt/import`, {
+        const res = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

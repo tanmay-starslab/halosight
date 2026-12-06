@@ -1066,7 +1066,7 @@ export class TridentYtToolkitModal {
       if (this.opts.onPopOut) {
         this.opts.onPopOut();
       } else {
-        workspaceRouter.popOutToolkit('trident');
+        workspaceRouter.popOutToolkit('trident-yt');
       }
     });
 

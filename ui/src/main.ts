@@ -1488,7 +1488,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
-        onPopOut: () => popOutToolkit('trident'),
+        onPopOut: () => popOutToolkit('trident-yt'),
       }),
     lazyModalBase,
   );

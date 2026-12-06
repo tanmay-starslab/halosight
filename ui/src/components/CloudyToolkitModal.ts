@@ -783,7 +783,8 @@ export class CloudyToolkitModal {
         toolkit: 'cloudy',
         toolkitName: 'CLOUDY Photoionization & Cooling Studio',
         upstreamLabel: 'CLOUDY c23/c25',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External binary: conda install -c conda-forge cloudy',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           this.applyUploadedCloudyParams(res);
         },
@@ -796,7 +797,7 @@ export class CloudyToolkitModal {
             toolkit: 'cloudy',
             toolkitName: 'CLOUDY Photoionization & Cooling Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.params },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_cloudy.sh',
@@ -1084,7 +1085,7 @@ export class CloudyToolkitModal {
         upstreamLabel: 'CLOUDY',
         upstreamExecuted: false,
         upstreamDetected: d.external_bridge.available,
-        envGroup: 'cgm',
+        envGroup: null,
       });
       this.engineBadgeEl.textContent = prov.badgeText;
       this.engineBadgeEl.dataset.tooltip = d.external_bridge.binary_path
