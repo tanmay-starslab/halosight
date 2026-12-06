@@ -9,13 +9,13 @@ flowchart LR
     subgraph Server["cgs-server (Axum 0.8 + Tokio)"]
         REST["REST API<br/>/api/ray/cast | /api/volume/*<br/>/api/cloudy/* | /api/kinematics/cog<br/>/api/simulation/* | /api/local-viz/*"]
         WS["WebSocket Plane<br/>/ws/telemetry (1 Hz)<br/>/ws/live (JSON-RPC 2.0)"]
-        Proxy["Local SSD HF Proxy<br/>/api/hf-cache | /api/hosted/*<br/>X-CGS-Cache: HIT (&lt; 2 ms)"]
+        Proxy["Local SSD HF Proxy<br/>/api/hf-cache | /api/hosted/*<br/>X-CGS-Cache: HIT (&lt; 1 ms)"]
     end
 
     subgraph Core["cgs-core (Pure Rust, No libhdf5-dev)"]
         SALSA["SALSA Voronoi Raycaster<br/>kiddo KD-tree + rayon"]
         Voigt["FP64 Weideman Voigt<br/>16-Ion LSF + Kinematics + CoG"]
-        CLOUDY["Embedded CLOUDY c17.03<br/>cloudy_ions_16.bin<br/>cloudy_emissivity_z0.bin"]
+        CLOUDY["Embedded CLOUDY + COS LSF<br/>c17.03 &amp; c23.01 ions | emiss_z0<br/>cos_lsf/ G130M &amp; G160M"]
         Voxel["N^3 TEMET/SB Voxelizer<br/>ROI 3D Histograms + Bundles"]
         IO["Multi-Format IO<br/>FITS 3D | NPZ | CGS1 | .cgs-idx"]
     end
