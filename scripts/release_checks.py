@@ -214,6 +214,51 @@ def max_glibc(objdump_text: str) -> tuple[int, ...] | None:
     return max(glibc_versions(objdump_text), default=None)
 
 
+def check_tauri_resources(tauri_conf_path: Path) -> str | None:
+    """Verify build.frontendDist and every bundle.resources path in tauri.conf.json exists."""
+    if not tauri_conf_path.is_file():
+        return f"missing Tauri config: {tauri_conf_path}"
+    try:
+        conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"invalid Tauri config {tauri_conf_path}: {exc}"
+    if not isinstance(conf, dict):
+        return f"Tauri config {tauri_conf_path} must be a JSON object"
+
+    base_dir = tauri_conf_path.resolve().parent
+    frontend_dist = conf.get("build", {}).get("frontendDist")
+    if not isinstance(frontend_dist, str) or not frontend_dist.strip():
+        return "tauri.conf.json is missing build.frontendDist"
+    dist_dir = (base_dir / frontend_dist).resolve()
+    if not (dist_dir / "index.html").is_file():
+        return f"build.frontendDist is missing index.html: {dist_dir}"
+
+    resources = conf.get("bundle", {}).get("resources")
+    if isinstance(resources, dict):
+        src_paths = list(resources.keys())
+    elif isinstance(resources, list):
+        src_paths = list(resources)
+    else:
+        return "tauri.conf.json bundle.resources must be an object or array"
+    if not src_paths:
+        return "tauri.conf.json bundle.resources is empty"
+
+    for raw in src_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            return f"invalid resource entry in tauri.conf.json: {raw!r}"
+        resolved = (base_dir / raw).resolve()
+        if resolved.is_dir():
+            if not any(resolved.iterdir()):
+                return f"bundled resource directory is empty: {raw} ({resolved})"
+        elif resolved.is_file():
+            if resolved.stat().st_size == 0:
+                return f"bundled resource file is empty: {raw} ({resolved})"
+        else:
+            return f"bundled resource path does not exist: {raw} ({resolved})"
+
+    return None
+
+
 def _fmt(v: tuple[int, ...]) -> str:
     return ".".join(map(str, v))
 
@@ -238,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument("--dir", type=Path, required=True)
     ra.add_argument("--version", default=None)
     ra.add_argument("--allow-unsigned", action="store_true")
+    tr = sub.add_parser("tauri-resources")
+    tr.add_argument("--conf", type=Path, default=Path("src-tauri/tauri.conf.json"))
     args = ap.parse_args(argv)
 
     if args.cmd == "ref":
@@ -276,6 +323,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::error::{err}", file=sys.stderr)
             return 1
         print(f"Verified release assets in {args.dir} (allow_unsigned={args.allow_unsigned}).")
+        return 0
+
+    if args.cmd == "tauri-resources":
+        err = check_tauri_resources(args.conf)
+        if err:
+            print(f"::error::{err}", file=sys.stderr)
+            return 1
+        print(f"Verified Tauri frontendDist and bundle.resources in {args.conf}.")
         return 0
 
     limit = tuple(int(p) for p in args.max.split("."))

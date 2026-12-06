@@ -27,7 +27,7 @@ jobs:
       allow_unsigned: ${{ steps.meta.outputs.allow_unsigned }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       # A tag push must match the manifest version, a manual run must start from main, and a
       # published release is never rebuilt in place: its assets would be replaced.
@@ -105,17 +105,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589664e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.rust_target }}
@@ -127,7 +127,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev xdg-utils
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
@@ -162,7 +162,7 @@ jobs:
         run: scripts/fetch_uv.sh --archive "${{ matrix.arch }}" toolkits/envs
 
       - name: Build & publish Tauri desktop installers
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           # Installers run on unknown hardware: keep each target's default CPU (x86-64, Penryn on
           # macOS Intel) instead of the x86-64-v2 default in .cargo/config.toml. Outputs are
@@ -206,7 +206,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify release assets and updater manifest
         env:
