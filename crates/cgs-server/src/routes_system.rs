@@ -23,7 +23,7 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -1205,7 +1205,7 @@ fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> 
 }
 
 /// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
-/// without opening any HDF5 files or stalling on massive non-simulation directories.
+/// without opening any HDF5 files, aligned with `resolve_directory_shards` in `cgs-core`.
 fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
     if matches!(
         dir_name,
@@ -1213,48 +1213,62 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
     ) {
         return None;
     }
+    let dir_canonical = std::fs::canonicalize(dir_path).ok();
     let rd = std::fs::read_dir(dir_path).ok()?;
-    let mut groups: HashMap<(String, &'static str), Vec<(u32, PathBuf)>> = HashMap::new();
-    let mut scanned = 0usize;
+    let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
 
     for item in rd {
-        scanned += 1;
-        if scanned > 4096 {
-            break;
-        }
         let Ok(ent) = item else { continue };
         let fname_os = ent.file_name();
         let fname = fname_os.to_string_lossy();
-        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
-            groups
-                .entry((prefix, ext))
-                .or_default()
-                .push((idx, ent.path()));
+        if fname.is_empty() || fname.starts_with('.') {
+            continue;
+        }
+        let ep = ent.path();
+        let Ok(sym_meta) = std::fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            let Some(root) = dir_canonical.as_deref() else {
+                continue;
+            };
+            let Ok(resolved) = std::fs::canonicalize(&ep) else {
+                continue;
+            };
+            if !resolved.starts_with(root) || !resolved.is_file() {
+                continue;
+            }
+        } else if !sym_meta.is_file() {
+            continue;
+        }
+        if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&fname) {
+            groups.entry(prefix).or_default().push((idx, ep));
         }
     }
 
-    let best = groups.into_values().max_by_key(|v| v.len())?;
-    let count = best.len();
-    let looks_like_snapdir = dir_name
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("snapdir"));
-    if count >= 2 || (looks_like_snapdir && count >= 1) {
-        let total_bytes = if count <= 32 {
-            best.iter()
-                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum()
-        } else {
-            let first_len = best
-                .iter()
-                .min_by_key(|(idx, _)| *idx)
-                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .unwrap_or(0);
-            first_len.saturating_mul(count as u64)
-        };
-        Some((count, total_bytes))
-    } else {
-        None
+    // Largest group with >= 2 shards; ties go to the lexicographically first prefix (BTreeMap order + strict `>`).
+    let mut best: Option<Vec<(u32, PathBuf)>> = None;
+    for (_prefix, entries) in groups {
+        if entries.len() < 2 || best.as_ref().is_some_and(|cur| entries.len() <= cur.len()) {
+            continue;
+        }
+        best = Some(entries);
     }
+    let best = best?;
+    let count = best.len();
+    let total_bytes = if count <= 32 {
+        best.iter()
+            .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
+    } else {
+        let first_len = best
+            .iter()
+            .min_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)))
+            .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        first_len.saturating_mul(count as u64)
+    };
+    Some((count, total_bytes))
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -1348,9 +1362,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
     let mut entries = Vec::with_capacity(64);
     // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
     // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
-    type ShardGroupKey = (String, &'static str);
     type ShardItem = (u32, String, String, u64);
-    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+    let mut shard_groups: BTreeMap<String, Vec<ShardItem>> = BTreeMap::new();
 
     for item in read_dir {
         let Ok(entry) = item else {
@@ -1433,8 +1446,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
         let is_hdf5 = fmt_badge == Some("hdf5");
         // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
         if is_hdf5 {
-            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
-                shard_groups.entry((prefix, ext)).or_default().push((
+            if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry(prefix).or_default().push((
                     idx,
                     name,
                     resolved_path.to_string_lossy().into_owned(),
@@ -1458,7 +1471,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
     }
 
     for (_group_key, mut shards) in shard_groups {
-        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        shards.sort_by(|(ia, na, _, _), (ib, nb, _, _)| ia.cmp(ib).then_with(|| na.cmp(nb)));
         let count = shards.len();
         let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
         let (_, first_name, first_path, _) = shards.remove(0);
@@ -2117,6 +2130,54 @@ mod bounded_http_tests {
             parse_dot_hdf5_shard("snapshot_099.0.H5"),
             Some(("snapshot_099".to_string(), 0, "h5"))
         );
+    }
+
+    #[test]
+    fn peek_snapshot_dir_deterministic_tie_break_dotfile_symlink_and_single_shard_snapdir() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-r33-peek-snapdir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tie_dir = base.join("snapdir_tie");
+        let single_dir = base.join("snapdir_single");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&tie_dir).unwrap();
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Two equal-size groups: "alpha" (2 x 100B, mixed .hdf5/.h5) vs "zeta" (2 x 500B).
+        // Deterministic BTreeMap tie-breaking must always pick "alpha" (200B total).
+        std::fs::write(tie_dir.join("alpha.0.hdf5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("alpha.1.h5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("zeta.0.hdf5"), vec![0u8; 500]).unwrap();
+        std::fs::write(tie_dir.join("zeta.1.hdf5"), vec![0u8; 500]).unwrap();
+        // Dotfiles must be ignored even if they form a larger group.
+        for i in 0..4 {
+            std::fs::write(tie_dir.join(format!(".hidden.{i}.hdf5")), vec![0u8; 64]).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let ext = outside_dir.join("ext.hdf5");
+            std::fs::write(&ext, vec![0u8; 999]).unwrap();
+            std::os::unix::fs::symlink(&ext, tie_dir.join("zeta.2.hdf5")).unwrap();
+        }
+
+        let peeked = peek_snapshot_dir(&tie_dir, "snapdir_tie")
+            .expect("should detect multi-file snapshot dir");
+        assert_eq!(peeked, (2, 200));
+
+        // A 1-file snapdir_* must NOT be tagged as hdf5-multifile.
+        std::fs::write(single_dir.join("snap_001.0.hdf5"), vec![0u8; 128]).unwrap();
+        assert_eq!(
+            peek_snapshot_dir(&single_dir, "snapdir_single"),
+            None,
+            "1-file snapdir_* must not be classified as hdf5-multifile"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
