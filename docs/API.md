@@ -169,7 +169,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **95 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **97 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
 ### MCP Server (`scripts/cgs_mcp_server.py`, 38 Tools)
 
