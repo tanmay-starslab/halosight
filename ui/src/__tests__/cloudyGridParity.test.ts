@@ -43,7 +43,7 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
     assert.equal(formatIon2DProvenanceTag('nH', 'c23-fg20', 'cloudy_table', false), '');
   });
 
-  it('fetchVolumeCube sends model to /api/volume/voxelize and labels hosted HF cubes as c17-fg11', async () => {
+  it('fetchVolumeCube sends model to /api/volume/voxelize, never hits dead /api/hf/volume/, and wires /api/packfile/entry', async () => {
     const origFetch = globalThis.fetch;
     const captured: Array<{ url: string; method?: string; body?: string }> = [];
     const dim = 16;
@@ -52,24 +52,50 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
 
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
         captured.push({
-          url: String(input),
+          url,
           method: init?.method,
           body: typeof init?.body === 'string' ? init.body : undefined,
         });
-        const isLocal = String(input).includes('/api/volume/voxelize');
-        return new Response(rawBuf, {
-          status: 200,
-          headers: isLocal
-            ? {
-                'content-type': 'application/octet-stream',
-                'x-cgs-ionization-model': 'c23-fg20',
-                'x-cgs-hi-source': 'cloudy_table',
-              }
-            : {
-                'content-type': 'application/octet-stream',
-              },
-        });
+        if (url.includes('/api/volume/voxelize')) {
+          return new Response(rawBuf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-ionization-model': 'c23-fg20',
+              'x-cgs-hi-source': 'cloudy_table',
+            },
+          });
+        }
+        if (url.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'local_256.cgs-pack',
+                  valid: true,
+                  entry_count: 1,
+                  entries: [{ object_id: obj.id, level: 2, field: 'SB_OVI', dims: [dim, dim, dim], dtype: 'f32' }],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/packfile/entry')) {
+          return new Response(rawBuf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': `${dim}x${dim}x${dim}`,
+              'x-cgs-pack-dtype': 'f32',
+              'x-cgs-pack-lookup-us': '420',
+            },
+          });
+        }
+        return new Response('not found', { status: 404 });
       }) as typeof fetch;
 
       const localCube = await fetchVolumeCube({
@@ -97,9 +123,17 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
         lodLevel: 2,
         model: 'c23-fg20',
       });
-      assert.equal(captured.length, 2);
-      assert.ok(captured[1].url.includes('/api/hf/volume/'));
+      assert.equal(
+        captured.some((c) => c.url.includes('/api/hf/volume/')),
+        false,
+        'fetchVolumeCube must never hit dead /api/hf/volume/ endpoint',
+      );
+      assert.ok(
+        captured.some((c) => c.url.includes('/api/packfile/entry')),
+        'fetchVolumeCube must wire /api/packfile/entry when local pack has matching entry',
+      );
       assert.equal(hostedCube.ionizationModel, 'c17-fg11');
+      assert.equal(hostedCube.dim, dim);
     } finally {
       globalThis.fetch = origFetch;
     }

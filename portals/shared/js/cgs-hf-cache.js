@@ -1,31 +1,72 @@
 /* HaloSight: Transparent Local SSD Hugging Face Cache Proxy & Cookie-Free API Auth Hook */
 (function () {
-  if (typeof window === "undefined" || window.__CGS_HF_CACHE_HOOKED__) return;
-  window.__CGS_HF_CACHE_HOOKED__ = true;
+  var root =
+    typeof window !== "undefined"
+      ? window
+      : typeof self !== "undefined"
+        ? self
+        : null;
+  if (!root || root.__CGS_HF_CACHE_HOOKED__) return;
+  root.__CGS_HF_CACHE_HOOKED__ = true;
 
   var HF_PREFIX = "https://huggingface.co/datasets/tanmay-starslab/";
+  var PREFER_LOCAL_KEY = "cgs.offline.preferLocalPacks";
   var authToken = "";
   try {
-    authToken = String(
-      window.__CGS_PORTAL_TOKEN__ ||
-        new URLSearchParams(window.location.search).get("token") ||
-        ""
-    ).trim();
+    var searchStr = (root.location && root.location.search) || "";
+    var params = new URLSearchParams(searchStr);
+    var urlToken = params.get("token") || "";
+    authToken = String(root.__CGS_PORTAL_TOKEN__ || urlToken || "").trim();
     if (authToken) {
-      window.__CGS_PORTAL_TOKEN__ = authToken;
-      window.__CGS_API_AUTH_HOOKED__ = true;
+      root.__CGS_PORTAL_TOKEN__ = authToken;
+      root.__CGS_API_AUTH_HOOKED__ = true;
+    }
+    if (
+      urlToken &&
+      typeof window !== "undefined" &&
+      window.history &&
+      typeof window.history.replaceState === "function" &&
+      window.location &&
+      typeof window.location.href === "string"
+    ) {
+      var cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete("token");
+      window.history.replaceState(
+        window.history.state,
+        "",
+        cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+      );
     }
   } catch (_e) {
     authToken = "";
   }
 
+  function preferLocalParam() {
+    try {
+      if (typeof localStorage !== "undefined") {
+        var raw = localStorage.getItem(PREFER_LOCAL_KEY);
+        if (raw !== null && raw !== "") {
+          var norm = String(raw).trim().toLowerCase();
+          if (norm === "false" || norm === "0" || norm === "off") return "0";
+          if (norm === "true" || norm === "1" || norm === "on") return "1";
+        }
+      }
+    } catch (_e) {
+      // Fall back to offline-first default when storage is restricted (e.g., worker or private mode)
+    }
+    return "1";
+  }
+
   function isSameOriginApiUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") return false;
     try {
-      var resolved = new URL(rawUrl, window.location.href);
+      var baseHref = (root.location && root.location.href) || "";
+      var origin = (root.location && root.location.origin) || "";
+      if (!baseHref || !origin) return false;
+      var resolved = new URL(rawUrl, baseHref);
       return (
         (resolved.protocol === "http:" || resolved.protocol === "https:") &&
-        resolved.origin === window.location.origin &&
+        resolved.origin === origin &&
         (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
       );
     } catch (_e) {
@@ -38,11 +79,17 @@
       rawUrl &&
       typeof rawUrl === "string" &&
       rawUrl.indexOf(HF_PREFIX) === 0 &&
-      window.location &&
-      window.location.origin &&
-      window.location.origin.indexOf("http") === 0
+      root.location &&
+      root.location.origin &&
+      root.location.origin.indexOf("http") === 0
     ) {
-      return window.location.origin + "/api/hf-cache?url=" + encodeURIComponent(rawUrl);
+      return (
+        root.location.origin +
+        "/api/hf-cache?url=" +
+        encodeURIComponent(rawUrl) +
+        "&prefer_local=" +
+        preferLocalParam()
+      );
     }
     return null;
   }
@@ -61,9 +108,9 @@
     return init ? Object.assign({}, init, { headers: headers }) : { headers: headers };
   }
 
-  if (typeof window.fetch === "function") {
-    var origFetch = window.fetch.bind(window);
-    window.fetch = function (input, init) {
+  if (typeof root.fetch === "function") {
+    var origFetch = root.fetch.bind(root);
+    root.fetch = function (input, init) {
       try {
         var url =
           typeof input === "string"
@@ -91,8 +138,8 @@
   }
 
   var XHR =
-    (window.XMLHttpRequest && window.XMLHttpRequest.prototype
-      ? window.XMLHttpRequest
+    (root.XMLHttpRequest && root.XMLHttpRequest.prototype
+      ? root.XMLHttpRequest
       : typeof XMLHttpRequest !== "undefined"
         ? XMLHttpRequest
         : null);
