@@ -2445,7 +2445,7 @@ export class CommandPalette {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
       this.input.removeAttribute('aria-activedescendant');
-      this.resultsEl.innerHTML = `<div class="palette-empty">No results</div>`;
+      this.resultsEl.innerHTML = `<div role="presentation" class="palette-empty">No results</div>`;
       return;
     }
 
@@ -2456,6 +2456,7 @@ export class CommandPalette {
         lastGroup = item.group;
         const header = document.createElement('div');
         header.className = 'palette-group-title';
+        header.setAttribute('role', 'presentation');
         header.textContent = item.group;
         frag.appendChild(header);
       }

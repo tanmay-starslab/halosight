@@ -193,6 +193,13 @@ def open_menu_cmd(page: Any, menu: Optional[str], cmd: str, timeout_ms: int) -> 
     item.click()
 
 
+def report_surface(label: str, cnt: int, issues: List[str], all_issues: List[str]) -> None:
+    all_issues.extend(issues)
+    print(f"[{'PASS' if not issues else 'FAIL'}] {label} (controls={cnt}, issues={len(issues)})", flush=True)
+    for item in issues:
+        print(f"    {item}", flush=True)
+
+
 def audit_surface(
     page: Any,
     axe_path: Path,
@@ -364,8 +371,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     set_theme(page, theme, timeout_ms)
                     cnt, issues = audit_surface(page, axe_path, f"workspace:{vp_name}:{theme}")
                     total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] workspace:{vp_name}:{theme} (controls={cnt}, issues={len(issues)})")
+                    report_surface(f"workspace:{vp_name}:{theme}", cnt, issues, all_issues)
 
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(150)
@@ -384,8 +390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     set_theme(page, theme, timeout_ms)
                     cnt, issues = audit_surface(page, axe_path, f"{name}:{theme}", scope_selector=sel)
                     total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] {name}:{theme} (controls={cnt}, issues={len(issues)})")
+                    report_surface(f"{name}:{theme}", cnt, issues, all_issues)
                 page.keyboard.press("Escape")
                 page.locator(sel).wait_for(state="hidden", timeout=timeout_ms)
 
@@ -397,8 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 set_theme(page, theme, timeout_ms)
                 cnt, issues = audit_surface(page, axe_path, f"command-palette:{theme}", scope_selector=".palette-backdrop.open")
                 total_controls += cnt
-                all_issues.extend(issues)
-                print(f"[{'PASS' if not issues else 'FAIL'}] command-palette:{theme} (controls={cnt}, issues={len(issues)})")
+                report_surface(f"command-palette:{theme}", cnt, issues, all_issues)
             page.keyboard.press("Escape")
             page.locator(".palette-backdrop.open").wait_for(state="hidden", timeout=timeout_ms)
 
@@ -417,8 +421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     set_theme(page, theme, timeout_ms)
                     cnt, issues = audit_surface(page, axe_path, f"{lab_name}:{theme}", scope_selector=lab_sel)
                     total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] {lab_name}:{theme} (controls={cnt}, issues={len(issues)})")
+                    report_surface(f"{lab_name}:{theme}", cnt, issues, all_issues)
                 page.keyboard.press("Escape")
                 page.locator(lab_sel).wait_for(state="hidden", timeout=timeout_ms)
 
@@ -430,23 +433,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                 page.wait_for_timeout(150)
                 cnt, issues = audit_surface(page, axe_path, "render-studio:dark", scope_selector=".cgs-rs-root[data-open='true']")
                 total_controls += cnt
-                all_issues.extend(issues)
-                print(f"[{'PASS' if not issues else 'FAIL'}] render-studio:dark (controls={cnt}, issues={len(issues)})")
+                report_surface("render-studio:dark", cnt, issues, all_issues)
                 page.locator(".cgs-rs-root [data-rs-toggle]").click()
 
-            # Spectra, Analysis, 2D Maps workspaces
-            for ws_id, ws_sel in (
-                ("spectra", "#cgs-ws-panel-spectra"),
-                ("analysis", "#cgs-ws-panel-analysis"),
-                ("fits", "#cgs-ws-panel-fits"),
-            ):
-                page.locator(f"button.cgs-ws-tab[data-workspace='{ws_id}']").click()
-                page.locator(ws_sel).wait_for(state="visible", timeout=timeout_ms)
+            # Spectra, Analysis (sub-tab of SpectraPane), 2D Maps, and Studio workspaces
+            page.locator("button.cgs-ws-tab[data-workspace='spectra']").click()
+            page.locator("#cgs-ws-panel-spectra").wait_for(state="visible", timeout=timeout_ms)
+            page.wait_for_timeout(200)
+            cnt, issues = audit_surface(page, axe_path, "workspace-spectra:dark", scope_selector="#cgs-ws-panel-spectra")
+            total_controls += cnt
+            report_surface("workspace-spectra:dark", cnt, issues, all_issues)
+
+            analysis_tab = page.locator("#cgs-ws-panel-spectra button.pane-tab[data-view='analysis']")
+            if analysis_tab.count() > 0:
+                analysis_tab.first.click()
                 page.wait_for_timeout(200)
-                cnt, issues = audit_surface(page, axe_path, f"workspace-{ws_id}:dark", scope_selector=ws_sel)
+                cnt, issues = audit_surface(page, axe_path, "workspace-analysis:dark", scope_selector="#cgs-ws-panel-spectra")
                 total_controls += cnt
-                all_issues.extend(issues)
-                print(f"[{'PASS' if not issues else 'FAIL'}] workspace-{ws_id}:dark (controls={cnt}, issues={len(issues)})")
+                report_surface("workspace-analysis:dark", cnt, issues, all_issues)
+
+            for ws_id, ws_sel in (
+                ("fits", "#cgs-ws-panel-fits"),
+                ("studio", "#cgs-ws-panel-studio"),
+            ):
+                ws_btn = page.locator(f"button.cgs-ws-tab[data-workspace='{ws_id}']")
+                if ws_btn.count() > 0:
+                    ws_btn.click()
+                    page.locator(ws_sel).wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(200)
+                    cnt, issues = audit_surface(page, axe_path, f"workspace-{ws_id}:dark", scope_selector=ws_sel)
+                    total_controls += cnt
+                    report_surface(f"workspace-{ws_id}:dark", cnt, issues, all_issues)
             page.locator("button.cgs-ws-tab[data-workspace='cgm']").click()
             page.wait_for_timeout(150)
 
@@ -457,15 +474,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 page.wait_for_timeout(100)
                 cnt, issues = audit_surface(page, axe_path, f"accent-solar:{theme}")
                 total_controls += cnt
-                all_issues.extend(issues)
-                print(f"[{'PASS' if not issues else 'FAIL'}] accent-solar:{theme} (controls={cnt}, issues={len(issues)})")
+                report_surface(f"accent-solar:{theme}", cnt, issues, all_issues)
             page.evaluate("() => document.documentElement.removeAttribute('data-accent-theme')")
 
             # Keyboard-only focus trap, lazy modal return, roving tablist, and Brightness popover checks
             set_theme(page, "dark", timeout_ms)
             kb_issues = run_keyboard_a11y_checks(page, timeout_ms)
             all_issues.extend(kb_issues)
-            print(f"[{'PASS' if not kb_issues else 'FAIL'}] keyboard-a11y (issues={len(kb_issues)})")
+            print(f"[{'PASS' if not kb_issues else 'FAIL'}] keyboard-a11y (issues={len(kb_issues)})", flush=True)
+            for item in kb_issues:
+                print(f"    {item}", flush=True)
 
             # Standalone portals/unified3d/index.html audit
             u3d_page = context.new_page()
@@ -479,8 +497,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     u3d_page.wait_for_timeout(100)
                     cnt, issues = audit_surface(u3d_page, axe_path, f"unified3d:{theme}")
                     total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] unified3d:{theme} (controls={cnt}, issues={len(issues)})")
+                    report_surface(f"unified3d:{theme}", cnt, issues, all_issues)
             finally:
                 u3d_page.close()
 

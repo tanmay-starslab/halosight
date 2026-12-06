@@ -613,8 +613,8 @@ export class BayesianAbsorberModal {
                     <th style="width:22%;">Ion</th>
                     <th style="width:22%;">${formatMathHtml('log N')}</th>
                     <th style="width:20%;">${formatMathHtml('σ')}</th>
-                    <th style="width:29%;">Flag</th>
-                    <th style="width:7%;"></th>
+                    <th style="width:27%;">Flag</th>
+                    <th style="width:28px;"><span class="sr-only">Remove</span></th>
                   </tr>
                 </thead>
                 <tbody data-slot="obs-tbody"></tbody>
