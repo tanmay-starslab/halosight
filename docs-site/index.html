@@ -858,9 +858,9 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     # Cast an exact 3D SALSA Voronoi sightline
     ray = cgs.cast_ray(object_id="cgm-488530", scale="CGM")
     # Invoke any of the 46 Dual-Engine Astronomy Toolkits
-    voigt = cgs.run_toolkit("voigtfit", {"preset": "civ_doublet"})
+    voigt = cgs.toolkit_run("voigtfit", {"preset": "civ_doublet"})
     # Embed live synchronized HaloSight viewport inside JupyterLab
-    widget = cgs.jupyter_widget(height=640)</code></pre>
+    widget = cgs.embed(height=640)</code></pre>
           </div>
 
           <h3 id="cgs-cli"><code>cgs-cli</code> (31 Subcommands &amp; Shell Completions)</h3>
