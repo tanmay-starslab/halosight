@@ -17,7 +17,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, VecDeque};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Maximum duration for any single external CLI/Python engine availability probe.
@@ -333,6 +332,8 @@ pub struct SextractorResult {
     pub sources: Vec<ExtractedSource>,
     pub n_detected: usize,
     pub n_deblended: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Combined request for the EAZY Photo-z & SExtractor/SEP Studio endpoint.
@@ -448,7 +449,7 @@ fn probe_cli_binary(name: &str, candidates: &[&str], arg: &str) -> EngineCapabil
 }
 
 /// Probe a fixed allowlisted Python package import for availability (no shell, no user input).
-fn probe_python_module(name: &str, module: &str) -> EngineCapability {
+fn probe_python_module(python_exe: &str, name: &str, module: &str) -> EngineCapability {
     let code = match module {
         "sep" => "import sep; print(getattr(sep, '__version__', 'installed'))",
         "eazy" => "import eazy; print(getattr(eazy, '__version__', 'installed'))",
@@ -459,7 +460,7 @@ fn probe_python_module(name: &str, module: &str) -> EngineCapability {
             version_hint: None,
         },
     };
-    if let Some(output) = run_command_with_timeout("python3", &["-c", code], PROBE_TIMEOUT) {
+    if let Some(output) = run_command_with_timeout(python_exe, &["-c", code], PROBE_TIMEOUT) {
         if output.status.success() {
             let ver = String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -482,22 +483,29 @@ fn probe_python_module(name: &str, module: &str) -> EngineCapability {
     }
 }
 
-/// Cached detection of optional local EAZY / SExtractor / SEP external engines.
+/// Dynamic detection of optional local EAZY / SExtractor / SEP external engines using a specific
+/// Python executable (e.g. from the managed `sed` environment) when provided.
+pub fn detect_external_engines_with_python(python_exe: Option<&str>) -> ExternalEngineProbe {
+    let py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3");
+    ExternalEngineProbe {
+        native_rust_ready: true,
+        eazy_cli: probe_cli_binary("EAZY CLI", &["eazy"], "-h"),
+        eazy_py: probe_python_module(py, "eazy-py", "eazy"),
+        sextractor_cli: probe_cli_binary(
+            "SExtractor",
+            &["source-extractor", "sex", "sextractor"],
+            "--version",
+        ),
+        sep_python: probe_python_module(py, "SEP (Python)", "sep"),
+    }
+}
+
+/// Dynamic detection of optional local EAZY / SExtractor / SEP external engines on `PATH`.
 pub fn detect_external_engines() -> ExternalEngineProbe {
-    static PROBE: OnceLock<ExternalEngineProbe> = OnceLock::new();
-    PROBE
-        .get_or_init(|| ExternalEngineProbe {
-            native_rust_ready: true,
-            eazy_cli: probe_cli_binary("EAZY CLI", &["eazy"], "-h"),
-            eazy_py: probe_python_module("eazy-py", "eazy"),
-            sextractor_cli: probe_cli_binary(
-                "SExtractor",
-                &["source-extractor", "sex", "sextractor"],
-                "--version",
-            ),
-            sep_python: probe_python_module("SEP (Python)", "sep"),
-        })
-        .clone()
+    detect_external_engines_with_python(None)
 }
 
 // ============================================================================
@@ -1660,6 +1668,53 @@ impl Ord for WatershedItem {
     }
 }
 
+/// Bilinearly resample a 2D image from `(src_w, src_h)` to `(dst_w, dst_h)`.
+fn resample_bilinear(
+    src: &[f64],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dst_w * dst_h];
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+    let sx = if dst_w > 1 {
+        (src_w as f64 - 1.0) / (dst_w as f64 - 1.0)
+    } else {
+        0.0
+    };
+    let sy = if dst_h > 1 {
+        (src_h as f64 - 1.0) / (dst_h as f64 - 1.0)
+    } else {
+        0.0
+    };
+    for y in 0..dst_h {
+        let fy = (y as f64) * sy;
+        let y0 = (fy.floor() as usize).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = fy - (y0 as f64);
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
+        let out_row = y * dst_w;
+        for x in 0..dst_w {
+            let fx = (x as f64) * sx;
+            let x0 = (fx.floor() as usize).min(src_w - 1);
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = fx - (x0 as f64);
+            let v00 = src[row0 + x0];
+            let v10 = src[row0 + x1];
+            let v01 = src[row1 + x0];
+            let v11 = src[row1 + x1];
+            let top = v00 + wx * (v10 - v00);
+            let bot = v01 + wx * (v11 - v01);
+            out[out_row + x] = top + wy * (bot - top);
+        }
+    }
+    out
+}
+
 /// Run the SExtractor / SEP 2D background, detection, watershed deblending, and Kron photometry engine.
 pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let width = req.width.clamp(32, 160);
@@ -1675,12 +1730,30 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let sky_rms = finite_clamp(req.sky_rms, 0.05, 1e4, default_sky_rms());
     let mag_zeropoint = finite_clamp(req.mag_zeropoint, -50.0, 50.0, default_mag_zeropoint());
 
-    let image = if req.image.len() == width * height {
-        req.image
+    let mut warnings: Vec<String> = Vec::new();
+    let expected_raw_len = req.width.checked_mul(req.height);
+    let image = if !req.image.is_empty() && expected_raw_len == Some(req.image.len()) {
+        let sanitized: Vec<f64> = req
+            .image
             .iter()
             .map(|&v| if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 })
-            .collect()
+            .collect();
+        if req.width == width && req.height == height {
+            sanitized
+        } else {
+            warnings.push(format!(
+                "Resampled custom image from {}x{} to {}x{} to fit native Rust SExtractor bounds [32, 160].",
+                req.width, req.height, width, height
+            ));
+            resample_bilinear(&sanitized, req.width, req.height, width, height)
+        }
     } else {
+        if !req.image.is_empty() {
+            warnings.push(format!(
+                "Custom image length ({}) did not match requested dimensions ({}x{}); falling back to synthetic preview field ({}x{}).",
+                req.image.len(), req.width, req.height, width, height
+            ));
+        }
         let srcs: Vec<SyntheticSourceSpec> = if req.synthetic_sources.is_empty() {
             default_synthetic_sources(width, height)
         } else {
@@ -2107,61 +2180,62 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         let mut var_auto = 0.0;
         radial_samples.clear();
         let mut flags = if *deblended { 2u32 } else { 0u32 };
+        if kron_a_px > auto_r as f64 {
+            flags |= 8; // Kron aperture capped at 32 px
+        }
 
         for dy in -auto_r..=auto_r {
             let py = cy_i + dy;
-            if py < 0 || py >= height as isize {
-                flags |= 8; // Aperture truncated by image boundary
-                continue;
-            }
             let ry = (py as f64) - yc;
             let ry_sin_ka = ry * sin_ka;
             let ry_cos_kb = ry * cos_kb;
-            let row = (py as usize) * width;
             for dx in -auto_r..=auto_r {
                 let px = cx_i + dx;
-                if px < 0 || px >= width as isize {
-                    flags |= 8;
+                let rx = (px as f64) - xc;
+                let u = rx * cos_ka + ry_sin_ka;
+                let v = rx * neg_sin_kb + ry_cos_kb;
+                if u * u + v * v > 1.0 {
                     continue;
                 }
-                let idx = row + (px as usize);
+                if py < 0 || py >= height as isize || px < 0 || px >= width as isize {
+                    flags |= 8; // Aperture truncated by image boundary
+                    continue;
+                }
+                let idx = (py as usize) * width + (px as usize);
                 if segmap[idx] != 0 && segmap[idx] != obj_id as u32 {
                     flags |= 1; // Bright neighbor within Kron aperture
                     continue;
                 }
-                let rx = (px as f64) - xc;
-                let u = rx * cos_ka + ry_sin_ka;
-                let v = rx * neg_sin_kb + ry_cos_kb;
-                if u * u + v * v <= 1.0 {
-                    let f = sub_image[idx];
-                    flux_auto += f;
-                    var_auto += rms_2d[idx] * rms_2d[idx];
-                    radial_samples.push(((rx * rx + ry * ry).sqrt(), f.max(0.0)));
-                }
+                let f = sub_image[idx];
+                flux_auto += f;
+                var_auto += rms_2d[idx] * rms_2d[idx];
+                radial_samples.push(((rx * rx + ry * ry).sqrt(), f));
             }
         }
 
         let fluxerr_auto = (var_auto + flux_auto.max(0.0) / gain).sqrt();
         let mag_auto = mag_zeropoint - 2.5 * flux_auto.max(1e-6).log10();
 
-        // Half-light radius r_50 inside the Kron aperture.
+        // Half-light radius r_50 inside the Kron aperture using signed radial flux
+        // normalized to unclamped flux_auto (matching sep.flux_radius(..., normflux=flux_auto)).
         radial_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total_pos: f64 = radial_samples.iter().map(|s| s.1).sum();
-        let half_target = 0.5 * total_pos;
+        let half_target = 0.5 * flux_auto;
         let mut half_light_radius_px = a_px;
         let mut acc = 0.0;
-        for (i, &(r, f)) in radial_samples.iter().enumerate() {
-            let prev = acc;
-            acc += f;
-            if acc >= half_target && total_pos > 1e-12 {
-                let r_prev = if i > 0 { radial_samples[i - 1].0 } else { 0.0 };
-                let frac = if f > 1e-12 {
-                    ((half_target - prev) / f).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                half_light_radius_px = r_prev + frac * (r - r_prev);
-                break;
+        if flux_auto > 1e-12 {
+            for (i, &(r, f)) in radial_samples.iter().enumerate() {
+                let prev = acc;
+                acc += f;
+                if acc >= half_target {
+                    let r_prev = if i > 0 { radial_samples[i - 1].0 } else { 0.0 };
+                    let frac = if f > 1e-12 {
+                        ((half_target - prev) / f).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    half_light_radius_px = r_prev + frac * (r - r_prev);
+                    break;
+                }
             }
         }
 
@@ -2224,6 +2298,7 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         sources,
         n_detected,
         n_deblended,
+        warnings,
     }
 }
 
@@ -2471,9 +2546,13 @@ pub fn export_eazy_sextractor_bibtex() -> String {
     .to_string()
 }
 
-/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline and assemble exports.
-pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextractorResponse {
-    let probe = detect_external_engines();
+/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline using an optional managed-env Python
+/// interpreter for engine probing and assemble exports.
+pub fn run_eazy_sextractor_toolkit_with_python(
+    req: &EazySextractorRequest,
+    python_exe: Option<&str>,
+) -> EazySextractorResponse {
+    let probe = detect_external_engines_with_python(python_exe);
     let requested = if req.engine_mode.trim().is_empty() {
         "native_rust".to_string()
     } else {
@@ -2486,12 +2565,12 @@ pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextracto
             || probe.sep_python.available;
         if any_ext {
             Some(
-                "Using native Rust engine for interactive latency; export scripts target local external binaries."
+                "Using native Rust Analytical Preview for interactive latency; use /api/mcmc-sim/upstream-run or Run Upstream in the modal to execute managed eazy/sep."
                     .to_string(),
             )
         } else {
             Some(
-                "No local eazy, SExtractor, or sep installation detected; running native Rust engine."
+                "No local eazy, SExtractor, or sep installation detected; running native Rust Analytical Preview."
                     .to_string(),
             )
         }
@@ -2520,6 +2599,11 @@ pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextracto
         sextractor,
         exports,
     }
+}
+
+/// Run the full EAZY Photo-z & SExtractor/SEP Studio pipeline and assemble exports.
+pub fn run_eazy_sextractor_toolkit(req: &EazySextractorRequest) -> EazySextractorResponse {
+    run_eazy_sextractor_toolkit_with_python(req, None)
 }
 
 #[cfg(test)]
@@ -3176,5 +3260,243 @@ mod tests {
         let sx = run_sextractor_sep(&SextractorRequest::default());
         assert!(sx.n_detected >= 5);
         assert!(sx.global_back.is_finite() && sx.global_rms > 0.0);
+    }
+
+    #[test]
+    fn test_half_light_radius_unbiased_on_low_snr_exponential_disk() {
+        // An exponential disk (Sersic n=1) with scale length a_px = 3.0 has true half-light
+        // radius r_e = 1.67835 * a_px (~3.0 px when parameterized by r_e in synthesize_2d_field).
+        // With sky_rms = 1.2 and low peak_flux = 18.0, positive-clamping sky noise used to
+        // bias r_50 strongly outward; signed flux accumulation normalized to flux_auto recovers
+        // r_50 close to the noiseless value.
+        let src = SyntheticSourceSpec {
+            x: 48.0,
+            y: 48.0,
+            peak_flux: 18.0,
+            a_px: 3.0,
+            b_px: 3.0,
+            theta_deg: 0.0,
+            sersic_n: 1.0,
+        };
+        let req_clean = SextractorRequest {
+            width: 96,
+            height: 96,
+            sky_rms: 0.05,
+            detect_thresh: 6.0,
+            min_area: 4,
+            synthetic_sources: vec![src.clone()],
+            noise_seed: 101,
+            ..Default::default()
+        };
+        let clean = run_sextractor_sep(&req_clean);
+        assert!(!clean.sources.is_empty());
+        let r50_clean = clean.sources[0].half_light_radius_px;
+
+        // Average over several noise seeds at sky_rms = 1.2 to verify unbiasedness.
+        let mut r50_vals = Vec::new();
+        for seed in 1u64..=8 {
+            let req_noisy = SextractorRequest {
+                width: 96,
+                height: 96,
+                sky_rms: 1.2,
+                detect_thresh: 2.0,
+                min_area: 4,
+                synthetic_sources: vec![src.clone()],
+                noise_seed: seed * 17,
+                ..Default::default()
+            };
+            let res = run_sextractor_sep(&req_noisy);
+            assert!(!res.sources.is_empty(), "Expected detection for seed {seed}");
+            r50_vals.push(res.sources[0].half_light_radius_px);
+        }
+        let r50_mean = r50_vals.iter().sum::<f64>() / (r50_vals.len() as f64);
+        assert!(
+            (r50_mean - r50_clean).abs() < 0.75,
+            "Expected unbiased r_50 near noiseless {r50_clean:.2} px, got mean {r50_mean:.2} px (vals={r50_vals:?})"
+        );
+    }
+
+    #[test]
+    fn test_elliptical_kron_flags_respect_ellipse_not_bounding_square() {
+        // Elongated horizontal source (theta = 0 deg, a_px = 5.0, b_px = 1.2) placed at y = 8.0
+        // (close to bottom edge y=0). Its bounding square [-auto_r..=auto_r]^2 extends past y=0
+        // because auto_r ~ kron_a_px > 8, yet the Kron ellipse's minor axis kron_b_px < 7 stays
+        // strictly inside the image (y >= 0). Thus flags must be 0 (not falsely flagged with 8).
+        let width = 96usize;
+        let height = 96usize;
+        let mut image = vec![0.0_f64; width * height];
+        let cx = 48.0_f64;
+        let cy = 8.0_f64;
+        let sx = 4.2_f64;
+        let sy = 1.0_f64;
+        for y in 0..height {
+            for x in 0..width {
+                let dx = (x as f64) - cx;
+                let dy = (y as f64) - cy;
+                let g = 180.0 * (-0.5 * ((dx / sx).powi(2) + (dy / sy).powi(2))).exp();
+                let ripple = if (x + y) % 2 == 0 { 0.05 } else { -0.05 };
+                image[y * width + x] = 100.0 + g + ripple;
+            }
+        }
+        let res = run_sextractor_sep(&SextractorRequest {
+            width,
+            height,
+            image,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(res.sources.len(), 1);
+        let s = &res.sources[0];
+        assert!(
+            s.kron_a_px > cy,
+            "Test precondition: kron_a_px ({:.2}) must exceed cy ({cy:.2}) so bounding square crosses edge",
+            s.kron_a_px
+        );
+        assert!(
+            s.kron_b_px < cy - 1.0,
+            "Test precondition: kron_b_px ({:.2}) must stay inside image boundary",
+            s.kron_b_px
+        );
+        assert_eq!(
+            s.flags & 8,
+            0,
+            "Elongated source whose Kron ellipse is fully in-bounds must not set boundary flag 8 (flags={})",
+            s.flags
+        );
+        assert_eq!(s.flags, 0, "Isolated in-bounds source should have flags == 0");
+
+        // Now place a source right at y = 2.0 so its Kron ellipse genuinely crosses y < 0.
+        let mut edge_img = vec![0.0_f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let dx = (x as f64) - 48.0;
+                let dy = (y as f64) - 2.0;
+                let g = 180.0 * (-0.5 * ((dx / 2.5).powi(2) + (dy / 2.5).powi(2))).exp();
+                let ripple = if (x + y) % 2 == 0 { 0.05 } else { -0.05 };
+                edge_img[y * width + x] = 100.0 + g + ripple;
+            }
+        }
+        let edge_res = run_sextractor_sep(&SextractorRequest {
+            width,
+            height,
+            image: edge_img,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(edge_res.sources.len(), 1);
+        assert_ne!(
+            edge_res.sources[0].flags & 8,
+            0,
+            "Source whose Kron ellipse genuinely crosses y < 0 must set boundary flag 8"
+        );
+    }
+
+    #[test]
+    fn test_out_of_range_custom_image_is_resampled_with_warning_not_discarded() {
+        // 200x200 image with a single bright source at center (100, 100).
+        let src_w = 200usize;
+        let src_h = 200usize;
+        let mut img = vec![50.0_f64; src_w * src_h];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let dx = (x as f64) - 100.0;
+                let dy = (y as f64) - 100.0;
+                let ripple = if (x + y) % 2 == 0 { 0.1 } else { -0.1 };
+                img[y * src_w + x] += 400.0 * (-0.5 * (dx * dx + dy * dy) / 16.0).exp() + ripple;
+            }
+        }
+        let res = run_sextractor_sep(&SextractorRequest {
+            width: src_w,
+            height: src_h,
+            image: img,
+            detect_thresh: 5.0,
+            min_area: 4,
+            back_size: 32,
+            ..Default::default()
+        });
+        assert_eq!(res.width, 160);
+        assert_eq!(res.height, 160);
+        assert!(
+            res.warnings.iter().any(|w| w.contains("Resampled custom image from 200x200 to 160x160")),
+            "Expected explicit resampling warning, got {:?}",
+            res.warnings
+        );
+        // Must detect the single central source near (80, 80), NOT the 6 default synthetic sources.
+        assert_eq!(res.sources.len(), 1, "Custom image should not be replaced with synthetic field");
+        assert!((res.sources[0].x - 80.0).abs() < 2.0);
+        assert!((res.sources[0].y - 80.0).abs() < 2.0);
+
+        // Mismatched length must emit an explicit warning rather than silently falling back.
+        let mismatch = run_sextractor_sep(&SextractorRequest {
+            width: 64,
+            height: 64,
+            image: vec![1.0; 100],
+            ..Default::default()
+        });
+        assert!(
+            mismatch.warnings.iter().any(|w| w.contains("did not match requested dimensions")),
+            "Expected explicit mismatch warning, got {:?}",
+            mismatch.warnings
+        );
+    }
+
+    #[test]
+    fn test_custom_bands_photoz_recovery_and_magnitude_prior() {
+        // Generate noiseless photometry from template 0 (star-forming) at z_true = 2.4
+        let z_true = 2.4_f64;
+        let bands: Vec<PhotometryBand> = STANDARD_FILTERS
+            .iter()
+            .map(|&(name, lam_um)| {
+                let lam_rest = lam_um / (1.0 + z_true);
+                let flux = evaluate_rest_template_fnu(0, lam_rest) * igm_transmission(lam_rest, z_true);
+                PhotometryBand {
+                    band: name.to_string(),
+                    lambda_um: lam_um,
+                    flux_ujy: flux,
+                    flux_err_ujy: (flux * 0.05).max(1e-3),
+                }
+            })
+            .collect();
+        let req_no_prior = EazyRequest {
+            preset: "custom".to_string(),
+            bands: bands.clone(),
+            z_min: 0.0,
+            z_max: 6.0,
+            z_step: 0.05,
+            sys_err: 0.02,
+            apply_prior: false,
+            odds_dz: 0.1,
+        };
+        let res_no_prior = run_eazy_photoz(&req_no_prior);
+        assert!(
+            (res_no_prior.z_peak - z_true).abs() < 0.15,
+            "Expected custom bands z_peak near {z_true}, got {}",
+            res_no_prior.z_peak
+        );
+        assert_eq!(res_no_prior.band_fits.len(), STANDARD_FILTERS.len());
+
+        let mut req_prior = req_no_prior;
+        req_prior.apply_prior = true;
+        let res_prior = run_eazy_photoz(&req_prior);
+        assert!(res_prior.z_peak.is_finite());
+        assert!((res_prior.pz_integral - 1.0).abs() < 1e-3);
+        assert!(
+            (res_prior.z_peak - z_true).abs() < 0.25,
+            "Expected custom bands with prior z_peak near {z_true}, got {}",
+            res_prior.z_peak
+        );
+    }
+
+    #[test]
+    fn test_detect_external_engines_with_python_is_dynamic_not_cached() {
+        // Pointing at a non-existent interpreter must report eazy_py and sep_python unavailable.
+        let p_missing = detect_external_engines_with_python(Some("/nonexistent/cgs/python3"));
+        assert!(p_missing.native_rust_ready);
+        assert!(!p_missing.eazy_py.available);
+        assert!(!p_missing.sep_python.available);
     }
 }

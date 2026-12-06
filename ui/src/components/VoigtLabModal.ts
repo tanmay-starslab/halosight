@@ -117,6 +117,7 @@ interface LoadedSpectrumData {
   flux_raw: number[];
   flux_norm: number[];
   flux_err: number[];
+  flux_err_raw?: number[];
   continuum: number[];
   default_continuum_nodes: ContinuumNode[];
   doublet_partner: DoubletPartnerData | null;
@@ -1091,6 +1092,7 @@ export class VoigtLabModal {
       flux_raw: flux,
       flux_norm: flux,
       flux_err: err,
+      flux_err_raw: err.slice(),
       continuum: new Array<number>(n).fill(1.0),
       default_continuum_nodes: [
         { x: vel[0] ?? -300, y: 1.0 },
@@ -1105,6 +1107,13 @@ export class VoigtLabModal {
   }
 
   private applyLoadedSpectrum(data: LoadedSpectrumData): void {
+    if (!data.flux_err_raw || data.flux_err_raw.length !== data.flux_err.length) {
+      data.flux_err_raw = data.flux_err.map((e, i) => {
+        if (!Number.isFinite(e) || e >= 5e5) return e;
+        const c = data.continuum[i];
+        return Number.isFinite(c) && c > 0 ? e * c : e;
+      });
+    }
     this.spectrum = data;
     this.fitResult = null;
     this.aodResult = null;
@@ -1248,6 +1257,7 @@ export class VoigtLabModal {
 
     const payload = {
       resolving_power: this.resolvingPower,
+      redshift: this.spectrum.redshift,
       object_name: this.spectrum.object_name,
       transitions,
       initial_components: this.components.map((c) => ({
@@ -1282,7 +1292,9 @@ export class VoigtLabModal {
       }));
       const ms = fit.elapsed_ms ? ` (${fit.elapsed_ms.toFixed(1)} ms)` : '';
       this.setStatus(
-        `Converged in ${fit.iterations} iters${ms}`,
+        fit.converged
+          ? `Converged in ${fit.iterations} iters${ms}`
+          : `Did not converge after ${fit.iterations} iters${ms}`,
         fit.converged ? 'ok' : 'warn',
       );
       uisfx.play('select');
@@ -1524,7 +1536,7 @@ export class VoigtLabModal {
         body: JSON.stringify({
           vel_kms: targetSpectrum.vel_kms,
           flux_raw: targetSpectrum.flux_raw,
-          flux_err: targetSpectrum.flux_err,
+          flux_err: targetSpectrum.flux_err_raw ?? targetSpectrum.flux_err,
           continuum_nodes: nodes,
         }),
         signal: ctrl.signal,
@@ -2213,7 +2225,7 @@ export class VoigtLabModal {
           drawMathText(ctx, `C${ci + 1}`, cx, panel.y + 10, {
             align: 'center',
             baseline: 'middle',
-            color: '#ffffff',
+            color: badgeForegroundForHex(col),
             size: 9.5,
             weight: 700,
             family: UI_SANS,
