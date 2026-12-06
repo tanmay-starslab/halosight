@@ -16,6 +16,13 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
 export type RascasIfuInstrument = 'muse_wide' | 'muse_deep' | 'kcwi_medium' | 'kcwi_small';
 
@@ -685,6 +692,7 @@ export class RascasToolkitModal {
   private statusController: AbortController | null = null;
   private runRequestGen = 0;
   private statusRequestGen = 0;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && this.openState) {
       consumeEscapeEvent(e);
@@ -755,6 +763,8 @@ export class RascasToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.close();
     this.backdrop?.remove();
     this.backdrop = null;
@@ -793,7 +803,7 @@ export class RascasToolkitModal {
             </div>
           </div>
           <div class="rascas-tk-header-actions">
-            <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Native Rust MCRT engine readiness and optional local RASCAS/COLT bridge">Rust MCRT Ready</span>
+            <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Built-in Rust Analytical Preview readiness and optional local RASCAS/COLT bridge">Analytical Preview</span>
             <button type="button" class="rascas-tk-btn" data-action="popout" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
             <button type="button" class="rascas-tk-btn" data-action="close" aria-label="Close RASCAS/COLT Studio" data-tooltip="Close modal (Esc)">Close</button>
           </div>
@@ -969,6 +979,60 @@ export class RascasToolkitModal {
 
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
+    const dialogEl = backdrop.querySelector<HTMLElement>('.rascas-tk-dialog');
+    const bodyEl = backdrop.querySelector<HTMLElement>('.rascas-tk-body');
+    if (dialogEl && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'rascas',
+        toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
+        upstreamLabel: 'RASCAS / COLT',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.req.redshift = Math.max(0.05, Math.min(10, dp.redshift));
+            changed = true;
+          }
+          if (typeof dp.tau_dust === 'number' && Number.isFinite(dp.tau_dust)) {
+            this.req.tau_dust = Math.max(0, Math.min(5, dp.tau_dust));
+            changed = true;
+          }
+          if (typeof dp.v_exp_kms === 'number' && Number.isFinite(dp.v_exp_kms)) {
+            this.req.v_exp_kms = Math.max(-500, Math.min(500, dp.v_exp_kms));
+            changed = true;
+          }
+          if (changed) {
+            this.syncControlsFromRequest();
+            void this.runSimulation();
+          }
+        },
+        onEnvReady: () => {
+          void this.fetchStatus();
+        },
+        onExportHandoff: () => {
+          if (!this.result) return null;
+          return {
+            toolkit: 'rascas',
+            toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.req },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_rascas_colt.py',
+            scriptContent: augmentScriptWithUpload(
+              this.result.run_rascas_colt_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.result.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.options.onNotify?.(title, subtitle),
+      });
+      dialogEl.insertBefore(this.realBridge.element, bodyEl);
+    }
     this.syncControlsFromRequest();
   }
 
@@ -1015,14 +1079,32 @@ export class RascasToolkitModal {
       this.bridgeStatus = (await resp.json()) as RascasBridgeStatus;
       const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
       if (badge && this.bridgeStatus) {
+        const anyUpstream =
+          this.bridgeStatus.rascas_binary_available ||
+          this.bridgeStatus.colt_binary_available ||
+          this.bridgeStatus.python_bridge_available;
+        const prov = resolveHonestEngineProvenance({
+          upstreamLabel: 'RASCAS / COLT',
+          upstreamExecuted: false,
+          upstreamDetected: anyUpstream,
+          envGroup: 'cgm',
+        });
         if (this.bridgeStatus.rascas_binary_available) {
           setDetectedOnlyBadge(badge, 'RASCAS');
+          badge.textContent = prov.badgeText;
         } else if (this.bridgeStatus.python_bridge_available) {
           setDetectedOnlyBadge(badge, 'RASCAS Python tools');
+          badge.textContent = prov.badgeText;
         } else {
-          badge.textContent = 'Rust MCRT Ready';
+          badge.textContent = prov.badgeText;
+          badge.dataset.tooltip = prov.tooltip;
         }
+        this.realBridge?.setProvenance({
+          upstreamExecuted: false,
+          upstreamDetected: anyUpstream,
+        });
       }
+      void this.realBridge?.refreshEnvStatus();
     } catch {
       // Ignore abort / network errors on passive status probe
     }
@@ -1339,7 +1421,11 @@ export class RascasToolkitModal {
       filename = `rascas_${this.result.preset_id}.json`;
       mime = 'application/json;charset=utf-8';
     } else if (kind === 'python') {
-      content = this.result.run_rascas_colt_py;
+      content = augmentScriptWithUpload(
+        this.result.run_rascas_colt_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
       filename = 'run_rascas_colt.py';
     } else if (kind === 'cfg') {
       content = this.result.rascas_params_cfg;

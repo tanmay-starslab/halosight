@@ -742,6 +742,33 @@ struct GalaxArgs {
     /// Override NFW halo scale radius R_s in kpc.
     #[arg(long, allow_negative_numbers = true)]
     r_s: Option<f64>,
+    /// Override NFW halo concentration c_vir.
+    #[arg(long, allow_negative_numbers = true)]
+    c_vir: Option<f64>,
+    /// Override NFW halo triaxial flattening q_y.
+    #[arg(long, allow_negative_numbers = true)]
+    qy: Option<f64>,
+    /// Override NFW halo triaxial flattening q_z.
+    #[arg(long, allow_negative_numbers = true)]
+    qz: Option<f64>,
+    /// Override Hernquist bulge scale radius a_b in kpc.
+    #[arg(long, allow_negative_numbers = true)]
+    bulge_a: Option<f64>,
+    /// Override Miyamoto-Nagai disk scale length a_d in kpc.
+    #[arg(long, allow_negative_numbers = true)]
+    disk_a: Option<f64>,
+    /// Override Miyamoto-Nagai disk scale height b_d in kpc.
+    #[arg(long, allow_negative_numbers = true)]
+    disk_b: Option<f64>,
+    /// Custom 6D Galactocentric initial condition: x,y,z,vx,vy,vz (kpc, km/s).
+    #[arg(long, allow_hyphen_values = true)]
+    ic: Option<String>,
+    /// Load 6D initial condition from a CSV, TSV, or JSON file (first row/object).
+    #[arg(long)]
+    ic_file: Option<PathBuf>,
+    /// Deterministic PRNG seed for mock tidal stream spray.
+    #[arg(long)]
+    seed: Option<u64>,
     /// Mock tidal stream spray method (chen25 or fardal15).
     #[arg(long)]
     stream_method: Option<String>,
@@ -3963,27 +3990,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         }
         Commands::Galax(args) => {
-            let GalaxArgs {
-                preset,
-                integrator,
-                t_total,
-                n_steps,
-                m_vir,
-                r_s,
-                stream_method,
-                no_stream,
-                status,
-                json,
-                python,
-            } = *args;
-            use cgs_core::galax_toolkit::{
-                detect_local_galax_bridge, run_galax_toolkit, try_preset_request,
-                GalaxIntegratorKind, StreamSprayMethod, GALAX_PRESET_IDS,
-            };
+            use cgs_core::galax_toolkit::{detect_local_galax_bridge, run_galax_toolkit};
 
-            if status {
+            if args.status {
                 let bridge = detect_local_galax_bridge();
-                if json {
+                if args.json {
                     println!("{}", serde_json::to_string_pretty(&bridge)?);
                 } else {
                     println!(
@@ -3994,55 +4005,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 return Ok(());
             }
 
-            let mut req = try_preset_request(&preset).ok_or_else(|| {
-                CliError::Usage(format!(
-                    "Invalid --preset '{preset}': expected one of {}",
-                    GALAX_PRESET_IDS.join(", ")
-                ))
-            })?;
-            if let Some(integ) = integrator {
-                req.integrator = match integ.trim().to_ascii_lowercase().as_str() {
-                    "leapfrog" => GalaxIntegratorKind::Leapfrog,
-                    "yoshida4" => GalaxIntegratorKind::Yoshida4,
-                    other => {
-                        return Err(CliError::Usage(format!(
-                            "Invalid --integrator '{other}': expected 'yoshida4' or 'leapfrog'"
-                        )));
-                    }
-                };
-            }
-            if let Some(t) = t_total {
-                req.t_total_gyr = t;
-            }
-            if let Some(n) = n_steps {
-                req.n_steps = n;
-            }
-            if let Some(m) = m_vir {
-                req.potential.halo_mvir_1e12 = m;
-            }
-            if let Some(r) = r_s {
-                req.potential.halo_rs_kpc = r;
-            }
-            if let Some(sm) = stream_method {
-                req.stream.method = match sm.trim().to_ascii_lowercase().as_str() {
-                    "chen25" => StreamSprayMethod::Chen25,
-                    "fardal15" => StreamSprayMethod::Fardal15,
-                    other => {
-                        return Err(CliError::Usage(format!(
-                            "Invalid --stream-method '{other}': expected 'chen25' or 'fardal15'"
-                        )));
-                    }
-                };
-            }
-            if no_stream {
-                req.stream.enabled = false;
-            }
+            let req = build_galax_request_from_args(&args)?;
 
             let res = run_galax_toolkit(&req)
                 .map_err(|e| classify_toolkit_error(Some("galax run failed"), e))?;
-            if json {
+            if args.json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if python {
+            } else if args.python {
                 print_with_single_trailing_newline(&res.run_galax_py);
             } else {
                 println!(
@@ -7137,6 +7106,208 @@ fn generate_shell_completions(shell: CompletionShell) -> String {
     }
 }
 
+fn parse_galax_ic_csv6(raw: &str) -> Result<cgs_core::galax_toolkit::GalaxInitialPhaseSpace, CliError> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .parse::<f64>()
+                .map_err(|_| CliError::Usage(format!("Invalid float in --ic '{raw}': '{s}'")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.len() != 6 || parts.iter().any(|v| !v.is_finite()) {
+        return Err(CliError::Usage(
+            "--ic requires 6 finite comma-separated numbers: x,y,z,vx,vy,vz".to_string(),
+        ));
+    }
+    Ok(cgs_core::galax_toolkit::GalaxInitialPhaseSpace {
+        x_kpc: parts[0],
+        y_kpc: parts[1],
+        z_kpc: parts[2],
+        vx_kms: parts[3],
+        vy_kms: parts[4],
+        vz_kms: parts[5],
+    })
+}
+
+fn parse_galax_ic_file(path: &std::path::Path) -> Result<cgs_core::galax_toolkit::GalaxInitialPhaseSpace, CliError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| CliError::Usage(format!("Failed to read --ic-file '{}': {e}", path.display())))?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| CliError::Usage(format!("Invalid JSON in --ic-file: {e}")))?;
+        let obj = if let Some(arr) = val.as_array() {
+            arr.first()
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| CliError::Usage("JSON --ic-file array is empty".to_string()))?
+        } else {
+            val.as_object()
+                .ok_or_else(|| CliError::Usage("JSON --ic-file must be an object or array".to_string()))?
+        };
+        let get = |keys: &[&str]| -> Result<f64, CliError> {
+            for k in keys {
+                if let Some(v) = obj.get(*k).and_then(|v| v.as_f64()) {
+                    if v.is_finite() {
+                        return Ok(v);
+                    }
+                }
+            }
+            Err(CliError::Usage(format!(
+                "Missing finite numeric key {:?} in JSON --ic-file",
+                keys[0]
+            )))
+        };
+        return Ok(cgs_core::galax_toolkit::GalaxInitialPhaseSpace {
+            x_kpc: get(&["x_kpc", "x"])?,
+            y_kpc: get(&["y_kpc", "y"])?,
+            z_kpc: get(&["z_kpc", "z"])?,
+            vx_kms: get(&["vx_kms", "vx"])?,
+            vy_kms: get(&["vy_kms", "vy"])?,
+            vz_kms: get(&["vz_kms", "vz"])?,
+        });
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let header_line = lines
+        .next()
+        .ok_or_else(|| CliError::Usage("--ic-file is empty".to_string()))?;
+    let delim = if header_line.contains('\t') { '\t' } else { ',' };
+    let cols: Vec<String> = header_line
+        .split(delim)
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let find_col = |names: &[&str]| cols.iter().position(|c| names.iter().any(|n| c == n));
+    if let (Some(ix), Some(iy), Some(iz), Some(ivx), Some(ivy), Some(ivz)) = (
+        find_col(&["x_kpc", "x"]),
+        find_col(&["y_kpc", "y"]),
+        find_col(&["z_kpc", "z"]),
+        find_col(&["vx_kms", "vx"]),
+        find_col(&["vy_kms", "vy"]),
+        find_col(&["vz_kms", "vz"]),
+    ) {
+        let row_line = lines
+            .next()
+            .ok_or_else(|| CliError::Usage("--ic-file has header but no data rows".to_string()))?;
+        let vals: Vec<&str> = row_line.split(delim).map(|s| s.trim().trim_matches('"')).collect();
+        let parse_at = |i: usize| -> Result<f64, CliError> {
+            let s = vals
+                .get(i)
+                .ok_or_else(|| CliError::Usage("Row in --ic-file has too few columns".to_string()))?;
+            let v = s
+                .parse::<f64>()
+                .map_err(|_| CliError::Usage(format!("Invalid float '{s}' in --ic-file")))?;
+            if !v.is_finite() {
+                return Err(CliError::Usage("Non-finite float in --ic-file".to_string()));
+            }
+            Ok(v)
+        };
+        return Ok(cgs_core::galax_toolkit::GalaxInitialPhaseSpace {
+            x_kpc: parse_at(ix)?,
+            y_kpc: parse_at(iy)?,
+            z_kpc: parse_at(iz)?,
+            vx_kms: parse_at(ivx)?,
+            vy_kms: parse_at(ivy)?,
+            vz_kms: parse_at(ivz)?,
+        });
+    }
+    parse_galax_ic_csv6(header_line)
+}
+
+fn build_galax_request_from_args(
+    args: &GalaxArgs,
+) -> Result<cgs_core::galax_toolkit::GalaxToolkitRequest, CliError> {
+    use cgs_core::galax_toolkit::{
+        try_preset_request, GalaxIntegratorKind, StreamSprayMethod, GALAX_PRESET_IDS,
+    };
+
+    let mut req = try_preset_request(&args.preset).ok_or_else(|| {
+        CliError::Usage(format!(
+            "Invalid --preset '{}': expected one of {}",
+            args.preset,
+            GALAX_PRESET_IDS.join(", ")
+        ))
+    })?;
+    let mut customized = false;
+    if let Some(ref integ) = args.integrator {
+        req.integrator = match integ.trim().to_ascii_lowercase().as_str() {
+            "leapfrog" => GalaxIntegratorKind::Leapfrog,
+            "yoshida4" => GalaxIntegratorKind::Yoshida4,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "Invalid --integrator '{other}': expected 'yoshida4' or 'leapfrog'"
+                )));
+            }
+        };
+    }
+    if let Some(t) = args.t_total {
+        req.t_total_gyr = t;
+    }
+    if let Some(n) = args.n_steps {
+        req.n_steps = n;
+    }
+    if let Some(m) = args.m_vir {
+        req.potential.halo_mvir_1e12 = m;
+        customized = true;
+    }
+    if let Some(r) = args.r_s {
+        req.potential.halo_rs_kpc = r;
+        customized = true;
+    }
+    if let Some(c) = args.c_vir {
+        req.potential.halo_c_vir = c;
+        customized = true;
+    }
+    if let Some(qy) = args.qy {
+        req.potential.halo_qy = qy;
+        customized = true;
+    }
+    if let Some(qz) = args.qz {
+        req.potential.halo_qz = qz;
+        customized = true;
+    }
+    if let Some(ba) = args.bulge_a {
+        req.potential.bulge_a_kpc = ba;
+        customized = true;
+    }
+    if let Some(da) = args.disk_a {
+        req.potential.disk_a_kpc = da;
+        customized = true;
+    }
+    if let Some(db) = args.disk_b {
+        req.potential.disk_b_kpc = db;
+        customized = true;
+    }
+    if let Some(ref ic_path) = args.ic_file {
+        req.initial = parse_galax_ic_file(ic_path)?;
+        customized = true;
+    }
+    if let Some(ref ic_raw) = args.ic {
+        req.initial = parse_galax_ic_csv6(ic_raw)?;
+        customized = true;
+    }
+    if let Some(seed) = args.seed {
+        req.stream.seed = seed;
+    }
+    if let Some(ref sm) = args.stream_method {
+        req.stream.method = match sm.trim().to_ascii_lowercase().as_str() {
+            "chen25" => StreamSprayMethod::Chen25,
+            "fardal15" => StreamSprayMethod::Fardal15,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "Invalid --stream-method '{other}': expected 'chen25' or 'fardal15'"
+                )));
+            }
+        };
+    }
+    if args.no_stream {
+        req.stream.enabled = false;
+    }
+    if customized {
+        req.preset_id = "custom".to_string();
+    }
+    Ok(req)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8671,5 +8842,59 @@ mod tests {
         assert_eq!(parse_lab_opt_value("false"), serde_json::json!(false));
         assert_eq!(parse_lab_opt_value("10"), serde_json::json!(10));
         assert_eq!(parse_lab_opt_value("2.86"), serde_json::json!(2.86));
+    }
+
+    #[test]
+    fn test_galax_cli_custom_ic_and_component_flags_round_trip() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "galax",
+            "--preset",
+            "solar_circle",
+            "--ic",
+            "-12.5,3.0,4.5,15.0,-210.0,35.0",
+            "--bulge-a",
+            "0.75",
+            "--disk-a",
+            "3.4",
+            "--disk-b",
+            "0.32",
+            "--c-vir",
+            "11.5",
+            "--qy",
+            "0.95",
+            "--qz",
+            "0.88",
+            "--seed",
+            "1234",
+            "--n-steps",
+            "80",
+            "--t-total",
+            "0.25",
+            "--no-stream",
+        ])
+        .expect("parse galax custom flags");
+        let Commands::Galax(args) = cli.command else {
+            panic!("expected Galax command");
+        };
+        let req = build_galax_request_from_args(&args).expect("build galax request");
+        assert_eq!(req.preset_id, "custom");
+        assert!((req.initial.x_kpc - (-12.5)).abs() < 1e-12);
+        assert!((req.initial.y_kpc - 3.0).abs() < 1e-12);
+        assert!((req.initial.z_kpc - 4.5).abs() < 1e-12);
+        assert!((req.initial.vx_kms - 15.0).abs() < 1e-12);
+        assert!((req.initial.vy_kms - (-210.0)).abs() < 1e-12);
+        assert!((req.initial.vz_kms - 35.0).abs() < 1e-12);
+        assert!((req.potential.bulge_a_kpc - 0.75).abs() < 1e-12);
+        assert!((req.potential.disk_a_kpc - 3.4).abs() < 1e-12);
+        assert!((req.potential.disk_b_kpc - 0.32).abs() < 1e-12);
+        assert!((req.potential.halo_c_vir - 11.5).abs() < 1e-12);
+        assert!((req.potential.halo_qy - 0.95).abs() < 1e-12);
+        assert!((req.potential.halo_qz - 0.88).abs() < 1e-12);
+        assert_eq!(req.stream.seed, 1234);
+
+        let res = cgs_core::galax_toolkit::run_galax_toolkit(&req).expect("run galax");
+        assert!((res.initial.x_kpc - (-12.5)).abs() < 1e-12);
+        assert!(res.orbit.len() >= 10);
     }
 }

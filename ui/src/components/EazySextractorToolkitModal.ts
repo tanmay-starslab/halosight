@@ -11,6 +11,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
   | 'jwst_highz_dropout'
@@ -572,6 +573,7 @@ export class EazySextractorToolkitModal {
   private sedCanvas: HTMLCanvasElement | null = null;
   private fieldCanvas: HTMLCanvasElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
   private unsubStore: (() => void) | null = null;
   private readonly onWindowResize = (): void => {
     this.redrawCanvases();
@@ -617,10 +619,70 @@ export class EazySextractorToolkitModal {
         </div>
       </div>
       <div class="ezs-engine-notice" data-ezs-fallback-banner role="status" hidden></div>
+      <div data-ezs-realtools-slot></div>
       <div class="ezs-body"></div>
     `;
     this.el.appendChild(dialog);
     this.bodyEl = dialog.querySelector('.ezs-body') as HTMLDivElement;
+    const rtSlot = dialog.querySelector<HTMLElement>('[data-ezs-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'eazy-sextractor',
+        envGroup: 'sed',
+        upstreamLabel: 'eazy + sep',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv', '.cat'],
+        uploadHint: 'FITS / Catalog CSV',
+        getParams: () => ({
+          preset: this.preset,
+          z_max: this.zMax,
+          z_step: this.zStep,
+          sys_err: this.sysErr,
+          apply_prior: this.applyPrior,
+          detect_thresh: this.detectThresh,
+          min_area: this.minArea,
+          back_size: this.backSize,
+          deblend_mincont: this.deblendMincont,
+          kron_k: this.kronK,
+        }),
+        getScriptExport: () =>
+          this.data
+            ? { filename: 'run_sep.py', content: this.data.exports.run_sep_py }
+            : null,
+        getJsonExport: () =>
+          this.data
+            ? { filename: `eazy_sextractor_${this.preset}.json`, data: this.data }
+            : null,
+        getCsvExport: () => {
+          if (!this.data) return null;
+          return {
+            filename: `sextractor_sources_${this.preset}.csv`,
+            headers: ['id', 'x', 'y', 'a_px', 'b_px', 'ellipticity', 'kron_radius', 'flux_auto', 'mag_auto', 'peak_snr', 'flags'],
+            rows: this.data.sextractor.sources.map((s) => [
+              s.id,
+              s.x,
+              s.y,
+              s.a_px,
+              s.b_px,
+              s.ellipticity,
+              s.kron_radius,
+              s.flux_auto,
+              s.mag_auto,
+              s.peak_snr,
+              s.flags,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.el.querySelector<HTMLElement>('[data-ezs-engine-badge]');
+          if (badge && mode === 'upstream') {
+            badge.textContent = label;
+            badge.classList.remove('is-fallback');
+          }
+        },
+        onNotify: (msg, detail) => this.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     dialog.querySelectorAll<HTMLButtonElement>('.ezs-tab').forEach((btn) => {
       const tab = btn.dataset.tab as EazySepTabId;
@@ -673,6 +735,7 @@ export class EazySextractorToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawCanvases());
     }
+    void this.realToolsBar?.refreshEnvStatus();
       this._bindRovingTablists();
   }
 
@@ -707,6 +770,8 @@ export class EazySextractorToolkitModal {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     if (this.unsubStore) {
       this.unsubStore();
       this.unsubStore = null;

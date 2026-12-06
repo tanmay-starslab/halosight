@@ -1223,21 +1223,78 @@ pub(crate) async fn lab_job_file_handler(
         .into_response()
 }
 
+/// Maximum cumulative uncompressed input bytes buffered by [`build_export_zip`] (128 MiB).
+pub const MAX_LAB_EXPORT_ZIP_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// `.hslab.zip`: inputs, artifacts, run.py, provenance, events, log and a citation note.
 pub fn build_export_zip(
     dir: &Path,
     manifest: Option<&LabManifest>,
     session: Option<&Value>,
 ) -> std::io::Result<Vec<u8>> {
+    build_export_zip_with_limit(dir, manifest, session, MAX_LAB_EXPORT_ZIP_INPUT_BYTES)
+}
+
+fn build_export_zip_with_limit(
+    dir: &Path,
+    manifest: Option<&LabManifest>,
+    session: Option<&Value>,
+    max_input_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut total_bytes: u64 = 0;
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        let mut add = |name: &str, data: &[u8]| -> std::io::Result<()> {
+        let mut add = |total: &mut u64, name: &str, data: &[u8]| -> std::io::Result<()> {
+            let next_total = total.saturating_add(data.len() as u64);
+            if next_total > max_input_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "lab export exceeds maximum allowed size ({max_input_bytes} bytes)"
+                    ),
+                ));
+            }
+            *total = next_total;
             zip.start_file(name, opts).map_err(std::io::Error::other)?;
             zip.write_all(data)
         };
+        let read_bounded = |p: &Path, budget: u64| -> std::io::Result<Option<Vec<u8>>> {
+            let meta = match std::fs::symlink_metadata(p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Ok(None),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(None);
+            }
+            if meta.len() > budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "lab export exceeds maximum allowed size ({max_input_bytes} bytes)"
+                    ),
+                ));
+            }
+            let file = std::fs::File::open(p)?;
+            let mut data = Vec::with_capacity(meta.len().min(budget) as usize);
+            let limit = budget.saturating_add(1);
+            file.take(limit).read_to_end(&mut data)?;
+            if data.len() as u64 > budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "lab export exceeds maximum allowed size ({max_input_bytes} bytes)"
+                    ),
+                ));
+            }
+            Ok(Some(data))
+        };
+
         for name in [
             "run.py",
             "provenance.json",
@@ -1245,8 +1302,9 @@ pub fn build_export_zip(
             "log.txt",
             "state.json",
         ] {
-            if let Ok(data) = std::fs::read(dir.join(name)) {
-                add(name, &data)?;
+            let remaining = max_input_bytes.saturating_sub(total_bytes);
+            if let Some(data) = read_bounded(&dir.join(name), remaining)? {
+                add(&mut total_bytes, name, &data)?;
             }
         }
         for sub in ["inputs", "artifacts"] {
@@ -1256,17 +1314,16 @@ pub fn build_export_zip(
                 .flatten()
             {
                 let p = e.path();
-                if p.is_file() && !p.is_symlink() {
-                    if let (Some(n), Ok(data)) =
-                        (p.file_name().and_then(|n| n.to_str()), std::fs::read(&p))
-                    {
-                        add(&format!("{sub}/{n}"), &data)?;
+                if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                    let remaining = max_input_bytes.saturating_sub(total_bytes);
+                    if let Some(data) = read_bounded(&p, remaining)? {
+                        add(&mut total_bytes, &format!("{sub}/{n}"), &data)?;
                     }
                 }
             }
         }
         if let Some(s) = session {
-            add("session.json", s.to_string().as_bytes())?;
+            add(&mut total_bytes, "session.json", s.to_string().as_bytes())?;
         }
         if let Some(m) = manifest {
             let u = &m.upstream;
@@ -1276,7 +1333,7 @@ pub fn build_export_zip(
                 u.citation.as_deref().unwrap_or(""),
                 u.bibcode.as_deref().unwrap_or("").replace('&', "%26")
             );
-            add("CITATION.txt", note.as_bytes())?;
+            add(&mut total_bytes, "CITATION.txt", note.as_bytes())?;
         }
         zip.finish().map_err(std::io::Error::other)?;
     }
@@ -1325,6 +1382,10 @@ pub(crate) async fn lab_job_export_handler(
             bytes,
         )
             .into_response(),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "lab export exceeds maximum allowed size",
+        ),
         _ => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not build the export",
@@ -1878,5 +1939,27 @@ def run_script(action, inputs, options):
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_build_export_zip_enforces_cumulative_byte_cap() {
+        let dir = tmp_dir("zip-cap");
+        std::fs::create_dir_all(dir.join("artifacts")).unwrap();
+        std::fs::write(dir.join("log.txt"), vec![b'a'; 512]).unwrap();
+        std::fs::write(dir.join("artifacts/result.bin"), vec![b'b'; 1024]).unwrap();
+
+        // Within cap succeeds
+        let ok = build_export_zip_with_limit(&dir, None, None, 2048);
+        assert!(ok.is_ok(), "export within byte cap must succeed: {ok:?}");
+
+        // Exceeding cumulative cap fails with InvalidData before unbounded buffering
+        let err = build_export_zip_with_limit(&dir, None, None, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("maximum allowed size"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

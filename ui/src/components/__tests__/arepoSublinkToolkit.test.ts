@@ -70,6 +70,10 @@ describe('ArepoSublinkToolkitModal presets, formatting, WCAG, and registration',
     assert.match(modalSrc, /this\.params\.preset = null/);
     assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
     assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
+    assert.match(modalSrc, /createRealDataBridgeBar/);
+    assert.match(modalSrc, /resolveHonestEngineProvenance/);
+    assert.match(modalSrc, /augmentScriptWithUpload/);
+    assert.match(modalSrc, /Analytical Preview/);
   });
 
   it('is registered in LABS_HUB_CATALOG, toolkitRegistry (?toolkit=arepo-sublink), and main.ts deep links', () => {
