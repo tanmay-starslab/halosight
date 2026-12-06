@@ -213,7 +213,7 @@ export function createGate(host, opts = {}) {
   el.innerHTML =
     `<div class="sg-art" aria-hidden="true">${P ? `<picture><source media="(orientation: portrait)" srcset="${esc(P.portrait)}"><img alt="" src="${esc(P.landscape)}" decoding="async" fetchpriority="high"></picture>` : ""}</div>` +
     `<div class="sg-scrim" aria-hidden="true"></div>` +
-    `<a class="sg-back" href="${esc(opts.backHref || "../../")}" data-g1="gate.back" data-testid="gate-back" aria-label="Back to the explorer" title="Back to the explorer">` +
+    `<a class="sg-back" href="${esc(opts.backHref || "../../")}" data-g1="gate.back" data-testid="gate-back" aria-label="Back to the explorer" data-tooltip="Back to the explorer">` +
       `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg><span>Explorer</span></a>` +
     `<div class="sg-in">` +
       `<h1 class="sg-t" id="sg-t" data-g1="gate.title">${esc(title)}</h1>` +
