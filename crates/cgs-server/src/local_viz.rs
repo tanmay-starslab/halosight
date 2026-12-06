@@ -20,8 +20,8 @@ use cgs_core::{
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        voxelize_single_level_with_stretch, MultilevelVolumeRequest, VolumeField,
-        MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
+        evaluate_cell_linear_snapshot_with_lut, voxelize_single_level_with_stretch_and_bounds,
+        MultilevelVolumeRequest, VolumeField, MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
 use flate2::{write::GzEncoder, Compression};
@@ -844,28 +844,14 @@ pub async fn manifest_v2_handler(
     });
 
     // Compute representative log10(nH) stretch limits for manifest x-cgs-z1/z2 headers
-    let nh_spec = &GAS_FIELD_SPECS[0];
-    let (z1, z2) = if stretch_mode == StretchMode::Manifest {
-        (nh_spec.vmin as f32, nh_spec.vmax as f32)
-    } else {
-        let log_nh: Vec<f32> = loaded
-            .snapshot
-            .nh_cm3
-            .iter()
-            .filter_map(|&v| {
-                if v.is_finite() && v > 0.0 {
-                    Some(v.log10())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        compute_stretch_limits(
-            &log_nh,
-            stretch_mode,
-            Some((nh_spec.vmin as f32, nh_spec.vmax as f32)),
-        )
-    };
+    let (z1, z2) = compute_local_viz_stretch_bounds(
+        &loaded.snapshot,
+        VolumeField::NH,
+        "nH",
+        stretch_mode,
+        model,
+    )
+    .unwrap_or((GAS_FIELD_SPECS[0].vmin as f32, GAS_FIELD_SPECS[0].vmax as f32));
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -902,6 +888,73 @@ fn build_cache_field_key(
     key
 }
 
+fn compute_local_viz_stretch_bounds(
+    snapshot: &GasSnapshot,
+    field: VolumeField,
+    canonical_key: &str,
+    stretch: StretchMode,
+    model: IonizationModel,
+) -> Option<(f32, f32)> {
+    if field == VolumeField::StarsGri {
+        return None;
+    }
+    if field.is_linear_velocity() {
+        return Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32));
+    }
+    let manifest_bounds =
+        field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32));
+    if stretch == StretchMode::Manifest {
+        return manifest_bounds;
+    }
+    let n_cells = snapshot.len();
+    if n_cells == 0 {
+        return manifest_bounds;
+    }
+    let max_samples = 200_000usize;
+    let stride = (n_cells / max_samples).max(1);
+    let mut values = Vec::with_capacity(n_cells.min(max_samples));
+    if field == VolumeField::NH {
+        for idx in (0..n_cells).step_by(stride) {
+            let v = snapshot.nh_cm3[idx];
+            if v.is_finite() && v > 0.0 {
+                values.push(v.log10());
+            }
+        }
+    } else {
+        let z_red = snapshot.meta.redshift;
+        let cloudy_lut = match field {
+            VolumeField::Ion(ion) => Some(cgs_core::ionization::FixedRedshiftCloudyLut::new(
+                z_red,
+                model,
+                &[ion],
+            )),
+            _ => None,
+        };
+        for idx in (0..n_cells).step_by(stride) {
+            let lin = evaluate_cell_linear_snapshot_with_lut(
+                field,
+                snapshot,
+                idx,
+                z_red,
+                cloudy_lut.as_ref(),
+            );
+            let val = if lin > 1e-55 && lin.is_finite() {
+                lin.log10()
+            } else {
+                continue;
+            };
+            if val.is_finite() {
+                values.push(val as f32);
+            }
+        }
+    }
+    if values.is_empty() {
+        manifest_bounds
+    } else {
+        Some(compute_stretch_limits(&values, stretch, manifest_bounds))
+    }
+}
+
 fn compute_single_level_gz(
     loaded: &crate::LoadedSnapshot,
     field: VolumeField,
@@ -913,13 +966,23 @@ fn compute_single_level_gz(
 ) -> Result<(CachedLocalVizLevel, f64), String> {
     let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
-    let is_vel = matches!(field, VolumeField::Vx | VolumeField::Vy | VolumeField::Vz);
+    let is_vel = field.is_linear_velocity();
+    let effective_stretch = if is_stars || is_vel {
+        StretchMode::Manifest
+    } else {
+        stretch
+    };
     let fixed_gas_bounds = if is_stars {
         None
     } else if is_vel {
         Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32))
     } else {
         field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32))
+    };
+    let global_stretch_bounds = if effective_stretch != StretchMode::Manifest {
+        compute_local_viz_stretch_bounds(&loaded.snapshot, field, canonical_key, effective_stretch, model)
+    } else {
+        None
     };
     let fixed_star_bounds = if is_stars {
         Some(&STARS_LEVEL_BOUNDS)
@@ -935,14 +998,15 @@ fn compute_single_level_gz(
         redshift: None,
         model,
     };
-    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch(
+    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch_and_bounds(
         &loaded.snapshot,
         &loaded.index,
         &ml_req,
         level_idx,
         fixed_gas_bounds,
         fixed_star_bounds,
-        stretch,
+        effective_stretch,
+        global_stretch_bounds,
     )
     .ok_or_else(|| format!("Invalid voxel level index {level_idx}"))?;
     let gz = Bytes::from(gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?);
@@ -951,7 +1015,7 @@ fn compute_single_level_gz(
             gz,
             z1: lvl.lo,
             z2: lvl.hi,
-            stretch,
+            stretch: effective_stretch,
         },
         elapsed_ms,
     ))
@@ -1405,11 +1469,16 @@ pub async fn gas_cube_handler(
 
     let hi_source = loaded.snapshot.hi_source();
     let n = clamp_n(q.n);
-    let stretch_mode = q
+    let requested_stretch = q
         .stretch
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
+    let stretch_mode = if field == VolumeField::StarsGri || field.is_linear_velocity() {
+        StretchMode::Manifest
+    } else {
+        requested_stretch
+    };
     let canonical = field_spec_by_key(field_name)
         .map(|s| s.key.to_string())
         .unwrap_or_else(|| field.canonical_name());

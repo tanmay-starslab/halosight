@@ -389,3 +389,222 @@ def test_cli_demo_verify_particles_and_cube(
     cube_out = json.loads(capsys.readouterr().out)
     assert cube_out["header"]["splat_count"] == 64
     assert math.isclose(cube_out["header"]["total_weight"], 1.0e4 * (40.0**3), rel_tol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# 5. Permutation Invariance, f32 Bounds, Zero-Splat & Rust <-> Python Parity
+# ---------------------------------------------------------------------------
+
+
+def test_permutation_invariance_across_all_tiebreaker_fields() -> None:
+    """Permuting splats tied on (importance_score, |weight|, position) must yield
+    byte-for-byte identical CGSSPLT1 payloads and payload_crc32."""
+    # All splats share position (1, -2, 0.5), |weight|=100, and scale volume 2*1*0.5 = 1.0
+    # so importance_score == 100.0 for every splat.
+    base_splats = [
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.2,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.1,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.25,
+            opacity_kappa=0.2,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=5.0e3,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.2,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 1.0, 0.0, 0.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.2,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(1.0, 2.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.0,
+            phase=bsp.SplatPhase.GAS,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=-100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.0,
+            phase=bsp.SplatPhase.GAS,
+        ),
+    ]
+
+    hdr_ref, raw_ref = bsp.write_splat_pack_bytes(base_splats)
+    rng = np.random.default_rng(12345)
+    for _ in range(12):
+        perm = [base_splats[i] for i in rng.permutation(len(base_splats))]
+        hdr_p, raw_p = bsp.write_splat_pack_bytes(perm)
+        assert raw_p == raw_ref
+        assert hdr_p.payload_crc32 == hdr_ref.payload_crc32
+        assert hdr_p.header_crc32 == hdr_ref.header_crc32
+
+    # Signed weight +100.0 must precede -100.0 (matching Rust compare_splat_importance_desc)
+    _, decoded = bsp.read_splat_pack(raw_ref)
+    assert decoded[-1].weight == -100.0
+    assert decoded[0].phase == bsp.SplatPhase.GAS
+    assert decoded[0].weight == 100.0
+
+
+def test_f32_underflow_and_overflow_raise_splat_format_error() -> None:
+    """Sub-f32 positive scale_kpc and > f32::MAX fields must raise SplatFormatError."""
+    # Positive in float64 but flushes to 0.0 in IEEE-754 f32 (< 1.4013e-45)
+    underflow_scale = bsp.AstroGaussianSplat.isotropic(
+        (0.0, 0.0, 0.0), 1.0e-50, 10.0, 1.0e4, 0.5
+    )
+    with pytest.raises(bsp.SplatFormatError):
+        underflow_scale.validate()
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.encode_splat_record(underflow_scale)
+
+    # Overflow > f32::MAX (~3.4028235e38) in each f32-packed field
+    overflow_cases = [
+        bsp.AstroGaussianSplat.isotropic((1.0e39, 0.0, 0.0), 1.0, 10.0, 1.0e4, 0.5),
+        bsp.AstroGaussianSplat.isotropic((0.0, 0.0, 0.0), 1.0e39, 10.0, 1.0e4, 0.5),
+        bsp.AstroGaussianSplat(
+            position_kpc=(0.0, 0.0, 0.0),
+            scale_kpc=(1.0, 1.0, 1.0),
+            quat=(1.0e39, 0.0, 0.0, 1.0),
+            weight=10.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+        ),
+        bsp.AstroGaussianSplat.isotropic((0.0, 0.0, 0.0), 1.0, 10.0, 1.0e39, 0.5),
+        bsp.AstroGaussianSplat.isotropic((0.0, 0.0, 0.0), 1.0, 10.0, 1.0e4, 1.0e39),
+        bsp.AstroGaussianSplat.isotropic((0.0, 0.0, 0.0), 1.0, 10.0, 1.0e4, 0.5, opacity_kappa=1.0e39),
+    ]
+    for bad in overflow_cases:
+        with pytest.raises(bsp.SplatFormatError):
+            bad.validate()
+        with pytest.raises(bsp.SplatFormatError):
+            bsp.encode_splat_record(bad)
+
+
+def test_zero_splat_pack_roundtrip() -> None:
+    hdr_w, raw = bsp.write_splat_pack_bytes([])
+    assert hdr_w.splat_count == 0
+    assert hdr_w.total_weight == 0.0
+    assert hdr_w.bounding_radius_kpc == 0.0
+    assert len(raw) == bsp.SPLAT_PACK_HEADER_SIZE
+
+    hdr_r, loaded = bsp.read_splat_pack(raw)
+    assert hdr_r == hdr_w
+    assert loaded == []
+
+    hdr_p, prefix = bsp.read_splat_pack_prefix(raw, 0)
+    assert hdr_p == hdr_w
+    assert prefix == []
+
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.read_splat_pack_prefix(raw + b"\x00", 0)
+
+
+def test_rust_python_cgssplt1_byte_exact_parity() -> None:
+    """Verify byte-exact CGSSPLT1 parity with Rust
+    `cgs_core::gaussian_splat::tests::test_cross_language_rust_python_golden_tiebreaker_parity`."""
+    splats = [
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.2,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.1,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(1.0, 2.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.0,
+            phase=bsp.SplatPhase.GAS,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(1.0, -2.0, 0.5),
+            scale_kpc=(2.0, 1.0, 0.5),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=-100.0,
+            temperature_k=1.0e4,
+            metallicity_zsun=0.5,
+            opacity_kappa=0.0,
+            phase=bsp.SplatPhase.GAS,
+        ),
+    ]
+    hdr_fwd, raw_fwd = bsp.write_splat_pack_bytes(splats)
+    hdr_rev, raw_rev = bsp.write_splat_pack_bytes(list(reversed(splats)))
+    assert raw_fwd == raw_rev
+    assert hdr_fwd == hdr_rev
+    # Exact wire CRCs pinned in Rust test_cross_language_rust_python_golden_tiebreaker_parity
+    assert len(raw_fwd) == 296
+    assert hdr_fwd.payload_crc32 == 0x42A5DF8F
+    assert hdr_fwd.header_crc32 == 0xBC551498
+
+    _, decoded = bsp.read_splat_pack(raw_fwd)
+    assert [s.phase for s in decoded] == [
+        bsp.SplatPhase.GAS,
+        bsp.SplatPhase.DUST,
+        bsp.SplatPhase.DUST,
+        bsp.SplatPhase.GAS,
+    ]
+    assert decoded[0].weight == 100.0
+    assert math.isclose(decoded[1].opacity_kappa, 0.1, rel_tol=1e-6)
+    assert math.isclose(decoded[2].opacity_kappa, 0.2, rel_tol=1e-6)
+    assert decoded[3].weight == -100.0

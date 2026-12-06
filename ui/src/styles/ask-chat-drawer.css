@@ -11,6 +11,10 @@
   font-family: var(--font-sans);
 }
 
+#ask-chat-drawer.open {
+  z-index: calc(var(--z-floating-dock) + 5);
+}
+
 [data-theme='light'] #ask-chat-drawer {
   background: rgba(252, 252, 249, 0.94);
   border-color: rgba(17, 19, 24, 0.20);

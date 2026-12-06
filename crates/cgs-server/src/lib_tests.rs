@@ -3338,6 +3338,193 @@ use std::io::Read;
         assert_eq!(raw.len(), 24 * 24 * 4);
     }
 
+    #[tokio::test]
+    async fn test_api_local_viz_superres_client_abort_cancels_worker() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-abort-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(512, 7777);
+        let _ = state.load_snapshot_blocking(snap, "abort-test-cgm".to_string());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(tokio::sync::Notify::new());
+        let render_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        *state.superres_test_gate.lock().unwrap() = Some(routes_volume::SuperresTestGate {
+            entered_before_render: Arc::clone(&entered),
+            release_rx: std::sync::Mutex::new(Some(rx)),
+            worker_done: Arc::clone(&done),
+            render_reached: Arc::clone(&render_reached),
+        });
+
+        let app = build_router(state.clone());
+        let req_handle = tokio::spawn(async move {
+            let _ = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/superres")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "eye_kpc": [0.0, 0.0, 260.0],
+                                "target_kpc": [0.0, 0.0, 0.0],
+                                "width": 64,
+                                "height": 64,
+                                "stride": 1,
+                                "field": "nH",
+                                "client_id": "tab-abort"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+        });
+
+        // Wait until the blocking worker is parked right before render_voronoi_frame.
+        entered.notified().await;
+        // Abort the HTTP handler future (simulating client TCP disconnect / fetch abort).
+        req_handle.abort();
+        let _ = req_handle.await;
+        // Release the worker and verify it sees the CancelSuperresOnDrop token and exits without rendering.
+        let _ = tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("aborted superres worker must exit promptly");
+        assert!(
+            !render_reached.load(Ordering::SeqCst),
+            "client-aborted superres worker must cancel before rendering"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_validation_400_412_and_cache_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-valid-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        let seq0 = state.current_superres_seq();
+        // 1. Invalid half_extent_kpc <= 0 returns 400 and does NOT advance superres_seq.
+        let resp_bad_ext = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "half_extent_kpc": -5.0,
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_ext.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 2. width == 0 returns 400 and does NOT advance superres_seq.
+        let resp_bad_w = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 0,
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_w.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 3. Unloaded snapshot (412) does NOT advance superres_seq.
+        let resp_412 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 32,
+                            "height": 32,
+                            "stride": 2,
+                            "field": "nH"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_412.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 4. Load snapshot, run a superres request to populate voronoi_index_cache,
+        //    verify newer seq in cache is preserved, and verify snapshot replacement clears cache.
+        let snap1 = GasSnapshot::generate_synthetic_cgm(256, 1001);
+        let _ = state.load_snapshot_blocking(snap1, "snap-1".to_string());
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 260.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "width": 32,
+                            "height": 32,
+                            "stride": 2,
+                            "field": "Bmag",
+                            "client_id": "tab-a"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert!(
+            state.voronoi_index_cache.read().unwrap().is_some(),
+            "voronoi_index_cache should be populated for local snapshot"
+        );
+
+        // Per-client stream isolation: tab-a and tab-b get independent tokens.
+        let tok_a = state.superres_stream_token("tab-a:local");
+        let tok_b = state.superres_stream_token("tab-b:local");
+        assert!(!Arc::ptr_eq(&tok_a, &tok_b));
+
+        // Replacing the snapshot must clear voronoi_index_cache.
+        let snap2 = GasSnapshot::generate_synthetic_cgm(256, 2002);
+        let _ = state.load_snapshot_blocking(snap2, "snap-2".to_string());
+        assert!(
+            state.voronoi_index_cache.read().unwrap().is_none(),
+            "replacing snapshot must clear voronoi_index_cache"
+        );
+    }
+
     fn build_test_fits_cube_3d(
         nx: usize,
         ny: usize,
@@ -4923,6 +5110,7 @@ with h5py.File(path, "w") as f:
         assert!(resp_m.headers().get("x-cgs-z2").is_some());
 
         let resp_g = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
@@ -4941,6 +5129,106 @@ with h5py.File(path, "w") as f:
         );
         assert!(resp_g.headers().get("x-cgs-z1").is_some());
         assert!(resp_g.headers().get("x-cgs-z2").is_some());
+
+        // Cross-level local-viz z1/z2 consistency under zscale stretch (L0, L1, and manifest_v2.json must match)
+        let resp_lv_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_m.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l0.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l1.status(), StatusCode::OK);
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z1"), resp_lv_l0.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z2"), resp_lv_l0.headers().get("x-cgs-z2"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z1"), resp_lv_l1.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z2"), resp_lv_l1.headers().get("x-cgs-z2"));
+
+        // Linear velocity fields ignore non-manifest stretch and must report x-cgs-stretch: manifest
+        let resp_ml_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=vx&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        let resp_lv_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_lv_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        // Linear SbLine emissivity cube (< 1e-6) must quantize across 1..=255 rather than collapsing to 0/1
+        let resp_sb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume?object_id=cgm-488530&field=SB_Ha_6563&resolution=16&encoding=u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sb.status(), StatusCode::OK);
+        let sb_bytes = axum::body::to_bytes(resp_sb.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let max_u8 = sb_bytes.iter().copied().max().unwrap_or(0);
+        let distinct: std::collections::HashSet<u8> = sb_bytes.iter().copied().filter(|&b| b > 0).collect();
+        assert!(
+            max_u8 == 255 && distinct.len() >= 10,
+            "SB_Ha_6563 u8 cube must span 1..=255 (max_u8={max_u8}, distinct={})",
+            distinct.len()
+        );
     }
 
     #[tokio::test]

@@ -128,7 +128,15 @@ describe('w71d 6-style icon system, cohesion, responsive modals, tooltips & typo
     assert.ok(toolkitFiles.length >= 40, `Expected at least 40 toolkit modals, found ${toolkitFiles.length}`);
     for (const file of toolkitFiles) {
       const src = readComponent(file);
-      assert.ok(src.includes('@media'), `${file} is missing a responsive @media breakpoint`);
+      let hasMedia = src.includes('@media');
+      if (!hasMedia) {
+        const cssImport = src.match(/import\s+['"]\.\.\/styles\/([^'"]+\.css)['"]/);
+        if (cssImport) {
+          const cssSrc = readFileSync(resolve(COMPONENTS_DIR, '..', 'styles', cssImport[1]), 'utf8');
+          hasMedia = cssSrc.includes('@media');
+        }
+      }
+      assert.ok(hasMedia, `${file} is missing a responsive @media breakpoint`);
     }
   });
 

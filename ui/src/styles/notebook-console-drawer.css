@@ -23,6 +23,10 @@
   display: none !important;
 }
 
+.nb-drawer.open {
+  z-index: calc(var(--z-floating-dock) + 5);
+}
+
 .nb-drawer.nb-dock-side {
   top: 48px;
   right: 0;
