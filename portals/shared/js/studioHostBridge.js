@@ -22,6 +22,123 @@ export function createStudioHostBridge(opts = {}) {
   let telemetryInitialEmitted = false;
   let parkedGasMix = null;
   let lastNonNoneLines = "all";
+  let pendingHandsFreeConfig = null;
+  let handsFreeStartGen = 0;
+  let hfListenersBound = false;
+
+  const onHeadCtlState = (ev) => {
+    if (isCancelled()) return;
+    const detail = ev?.detail;
+    if (!detail || typeof detail !== "object") return;
+    if (detail.active && pendingHandsFreeConfig) {
+      const cfg = pendingHandsFreeConfig;
+      pendingHandsFreeConfig = null;
+      window.__cgsHeadCtl?.configure?.(cfg);
+    }
+    postToParent({
+      type: "cgs-handsfree-state",
+      active: Boolean(detail.active),
+      starting: Boolean(detail.starting),
+      status: typeof detail.status === "string" ? detail.status : "",
+      ctrl: typeof detail.ctrl === "string" ? detail.ctrl : "",
+      error: typeof detail.error === "string" ? detail.error : null,
+      sensitivity: Number.isFinite(Number(detail.sensitivity)) ? Number(detail.sensitivity) : undefined,
+      mode: detail.mode === "window" || detail.mode === "orbit" ? detail.mode : undefined,
+      invert: typeof detail.invert === "boolean" ? detail.invert : undefined,
+      hands: typeof detail.hands === "boolean" ? detail.hands : undefined,
+      preview: typeof detail.preview === "boolean" ? detail.preview : undefined,
+    });
+  };
+
+  const onHeadCtlAction = (ev) => {
+    if (isCancelled()) return;
+    const action = ev?.detail?.action;
+    if (action === "next" || action === "prev") {
+      ev.preventDefault();
+      postToParent({ type: "cgs-step-sightline", delta: action === "next" ? 1 : -1 });
+    }
+  };
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    hfListenersBound = true;
+    document.addEventListener("cgs:headctl-state", onHeadCtlState);
+    document.addEventListener("cgs:headctl-action", onHeadCtlAction);
+  }
+
+  function stopHandsFreeInternal() {
+    handsFreeStartGen++;
+    pendingHandsFreeConfig = null;
+    if (typeof window !== "undefined") {
+      window.__cgsHeadCtl?.stop?.();
+    }
+    if (typeof document !== "undefined") {
+      const headBtn = document.getElementById("v3-head");
+      if (headBtn?.getAttribute("aria-pressed") === "true") {
+        headBtn.setAttribute("aria-pressed", "false");
+      }
+    }
+  }
+
+  function disposeHandsFree() {
+    stopHandsFreeInternal();
+    if (hfListenersBound && typeof document !== "undefined") {
+      hfListenersBound = false;
+      document.removeEventListener("cgs:headctl-state", onHeadCtlState);
+      document.removeEventListener("cgs:headctl-action", onHeadCtlAction);
+    }
+  }
+
+  async function triggerHandsFree() {
+    if (typeof document === "undefined") return;
+    const headBtn = document.getElementById("v3-head");
+    if (!getViewer() || !headBtn) {
+      postToParent({
+        type: "cgs-handsfree-state",
+        active: false,
+        starting: false,
+        status: "3D stage is still initializing — try Hands-Free in a moment.",
+        error: "3D stage is still initializing — try Hands-Free in a moment.",
+      });
+      return;
+    }
+    const wasActive = headBtn.getAttribute("aria-pressed") === "true";
+    if (wasActive) {
+      handsFreeStartGen++;
+      window.__cgsHeadCtl?.stop?.();
+      if (headBtn.getAttribute("aria-pressed") === "true") headBtn.click();
+      return;
+    }
+    const gen = ++handsFreeStartGen;
+    const isTouchOnly =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches &&
+      !window.matchMedia("(any-pointer: fine)").matches;
+    if (!isTouchOnly) {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
+        const msg = "Hands-Free requires webcam access (unavailable in this browser context).";
+        postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+        return;
+      }
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (isCancelled() || gen !== handsFreeStartGen) return;
+        const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
+        if (!hasCam) {
+          const msg = "No webcam detected — connect a camera to use Hands-Free head and hand tracking.";
+          postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+          return;
+        }
+      } catch {
+        if (isCancelled() || gen !== handsFreeStartGen) return;
+        const msg = "Camera access unavailable — allow webcam permissions for Hands-Free tracking.";
+        postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+        return;
+      }
+    }
+    if (isCancelled() || gen !== handsFreeStartGen) return;
+    headBtn.click();
+  }
 
   function queryGpuRenderer() {
     if (telemetryCachedRenderer) return telemetryCachedRenderer;
@@ -583,8 +700,37 @@ export function createStudioHostBridge(opts = {}) {
       setTelemetrySubscribed(Boolean(msg.enabled));
       return true;
     }
+    if (msg.type === "cgs-toggle-handsfree") {
+      void triggerHandsFree();
+      return true;
+    }
+    if (msg.type === "cgs-handsfree-config") {
+      const cfg = msg.config || msg;
+      if (cfg && typeof cfg === "object") {
+        pendingHandsFreeConfig = { ...(pendingHandsFreeConfig || {}), ...cfg };
+        if (typeof window !== "undefined") {
+          window.__cgsHeadCtl?.configure?.(pendingHandsFreeConfig);
+        }
+      }
+      return true;
+    }
+    if (msg.type === "cgs-handsfree-recenter") {
+      if (typeof window !== "undefined") {
+        window.__cgsHeadCtl?.recenter?.();
+      }
+      viewer?.setPreset?.("reset");
+      return true;
+    }
+    if (msg.type === "cgs-handsfree-stop") {
+      stopHandsFreeInternal();
+      postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
+      return true;
+    }
     if (msg.type === "cgs:set-render-paused") {
       hostRenderPaused = Boolean(msg.paused);
+      if (hostRenderPaused) {
+        stopHandsFreeInternal();
+      }
       try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
       if (!hostRenderPaused && telemetryEnabled && !isCancelled() && (typeof document === "undefined" || !document.hidden) && !telemetryInitialEmitted) {
         telemetryInitialEmitted = true;
@@ -622,5 +768,6 @@ export function createStudioHostBridge(opts = {}) {
     capture3dFrameToParent,
     renderMovieFrameToParent,
     emitTelemetrySample,
+    disposeHandsFree,
   };
 }

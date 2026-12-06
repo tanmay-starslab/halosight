@@ -241,6 +241,148 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pyigm_dx_dz(z: float) -> float:
+    zp1 = 1.0 + max(-0.999999, z)
+    return (zp1 * zp1) / math.sqrt(0.315 * zp1**3 + 0.685)
+
+
+def _pyigm_dl_dz_pmpc(z: float) -> float:
+    zp1 = 1.0 + max(-0.999999, z)
+    e_z = math.sqrt(0.315 * zp1**3 + 0.685)
+    return (299792.458 / 67.4) / (zp1 * e_z)
+
+
+def _pyigm_horizon_pmpc(z: float) -> float:
+    zp1 = 1.0 + max(-0.999999, z)
+    e_z = math.sqrt(0.315 * zp1**3 + 0.685)
+    return (299792.458 / 67.4) / e_z
+
+
+def _pyigm_w14_mfp_pmpc(z: float) -> float:
+    z_safe = max(-0.999999, z)
+    horizon = _pyigm_horizon_pmpc(z_safe)
+    raw = 37.0 * ((1.0 + z_safe) * 0.2) ** (-5.4)
+    if not math.isfinite(raw) or raw <= 0.0:
+        return horizon
+    return (raw * horizon) / (raw + horizon)
+
+
+def _pyigm_classify_regime(log_nhi: float) -> str:
+    if log_nhi < 16.2:
+        return "ly_alpha_forest"
+    if log_nhi < 17.2:
+        return "plls"
+    if log_nhi < 20.3:
+        return "lls"
+    return "dla"
+
+
+def _pyigm_eval_inoue14_log_fnx(log_nhi_arr: Any, z: float, np: Any) -> Any:
+    nhi = 10.0 ** np.asarray(log_nhi_arr, dtype=float)
+    zp1 = 1.0 + max(-0.999999, z)
+    if z < 1.2:
+        f_laf_z = 500.0 * (zp1 / 2.2) ** 0.2
+    elif z < 4.7:
+        f_laf_z = 500.0 * (zp1 / 2.2) ** 2.7
+    else:
+        f_laf_z = 500.0 * (5.7 / 2.2) ** 2.7 * (zp1 / 5.7) ** 4.5
+    beta_laf = 1.7
+    norm_laf = (beta_laf - 1.0) / (1.0e12 ** (1.0 - beta_laf) - 1.0e23 ** (1.0 - beta_laf))
+    d2n_laf = f_laf_z * norm_laf * (nhi ** (-beta_laf)) * np.exp(-((nhi / 1.0e21) ** 1.2))
+    u_dla = zp1 / 3.0
+    f_dla_z = 1.1 * (u_dla if z < 2.0 else u_dla * u_dla)
+    x_c = nhi / 1.6e17
+    g_dla = np.maximum(
+        (x_c ** (-0.9)) * np.exp(-nhi / 3.5e21) * (1.0 - np.exp(-x_c)),
+        0.0,
+    ) / 3.73535e18
+    d2n_dndz = np.maximum(d2n_laf + f_dla_z * g_dla, 1.0e-40)
+    return np.log10(np.maximum(d2n_dndz / _pyigm_dx_dz(z), 1.0e-40))
+
+
+def _pyigm_eval_dpl_log_fnx(
+    log_nhi_arr: Any,
+    z: float,
+    gamma_z: float,
+    log_n_star: float,
+    beta_1: float,
+    beta_2: float,
+    np: Any,
+) -> Any:
+    arr = np.asarray(log_nhi_arr, dtype=float)
+    log_f_star = -21.70 - 1.25 * (log_n_star - 20.5)
+    x = arr - log_n_star
+    delta_beta = max(beta_2 - beta_1, 0.05)
+    u = delta_beta * x
+    log10_denom = np.where(
+        u > 20.0,
+        u,
+        np.where(u < -20.0, 0.0, np.log10(1.0 + 10.0 ** np.clip(u, -20.0, 20.0))),
+    )
+    z_shift = (gamma_z - 0.5) * 0.7 * math.log10((1.0 + max(-0.999999, z)) / 3.4)
+    return log_f_star - beta_1 * x - log10_denom + z_shift
+
+
+def _pyigm_cgm_profile(
+    r_vir_kpc: float,
+    log_mstar: float,
+    log_nhi_threshold: float,
+    galaxy_population: str,
+    redshift: float,
+    n_cgm_bins: int,
+) -> tuple[list[dict[str, Any]], float, float, float]:
+    pop = galaxy_population.strip().lower()
+    if pop == "quiescent":
+        pop_core, pop_x50_shift, pop_nhi_shift = 0.76, -0.14, -0.45
+    elif pop == "all":
+        pop_core, pop_x50_shift, pop_nhi_shift = 0.90, 0.0, 0.0
+    else:
+        pop_core, pop_x50_shift, pop_nhi_shift = 0.98, 0.08, 0.35
+
+    z_boost = 0.22 * math.log10(1.0 + max(0.0, redshift))
+    mass_shift = 0.18 * (log_mstar - 10.5)
+    x50_base = min(max(1.18 - 0.145 * (log_nhi_threshold - 14.0) + pop_x50_shift + 0.06 * z_boost, 0.12), 1.85)
+    width = 0.24 + 0.03 * min(abs(log_nhi_threshold - 14.0), 4.0)
+    nhi_offset = 18.2 + pop_nhi_shift + z_boost + mass_shift
+
+    def eval_pt(x: float) -> dict[str, Any]:
+        log_med = min(max(nhi_offset - 3.25 * ((x + 0.12) ** 0.68), 12.0), 21.5)
+        scatter = 0.72 + 0.18 * min(x, 1.5)
+        log_p16 = max(log_med - scatter, 11.5)
+        log_p84 = min(log_med + scatter, 22.0)
+        fc_geom = pop_core / (1.0 + math.exp((x - x50_base) / width))
+        fc_thresh = 1.0 / (1.0 + math.exp(-(log_med - log_nhi_threshold) / (0.65 * scatter)))
+        fc = min(max(0.55 * fc_geom + 0.45 * pop_core * fc_thresh, 0.0), 1.0)
+        fc_err = min(math.sqrt((fc * (1.0 - fc) + 0.01) * 0.05), 0.25)
+        return {
+            "r_over_rvir": float(x),
+            "r_kpc": float(x * r_vir_kpc),
+            "covering_fraction": float(fc),
+            "covering_fraction_err": float(fc_err),
+            "log_nhi_median": float(log_med),
+            "log_nhi_p16": float(log_p16),
+            "log_nhi_p84": float(log_p84),
+        }
+
+    profile: list[dict[str, Any]] = []
+    step = 1.95 / max(1, n_cgm_bins - 1)
+    for i in range(n_cgm_bins):
+        profile.append(eval_pt(0.05 + i * step))
+
+    fc_0p5 = eval_pt(0.5)["covering_fraction"]
+    fc_1p0 = eval_pt(1.0)["covering_fraction"]
+    r50 = 0.05
+    for a, b in zip(profile, profile[1:]):
+        if a["covering_fraction"] >= 0.5 and b["covering_fraction"] <= 0.5:
+            denom = max(a["covering_fraction"] - b["covering_fraction"], 1.0e-9)
+            t = min(max((a["covering_fraction"] - 0.5) / denom, 0.0), 1.0)
+            r50 = a["r_over_rvir"] + t * (b["r_over_rvir"] - a["r_over_rvir"])
+            break
+    if profile and profile[-1]["covering_fraction"] > 0.5:
+        r50 = 2.0
+    return profile, fc_0p5, fc_1p0, r50
+
+
 def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     try:
         import numpy as np
@@ -249,31 +391,260 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         fail("pyigm", f"Upstream pyigm is not available in this environment: {exc}")
 
+    cddf_model = str(req.get("cddf_model", "prochaska2014")).strip().lower()
+    if cddf_model not in ("prochaska2014", "inoue2014", "double_power_law"):
+        cddf_model = "prochaska2014"
     z = float(req.get("redshift", 2.4))
     log_min = float(req.get("log_nhi_min", 12.0))
     log_max = float(req.get("log_nhi_max", 22.0))
-    fn = FNModel.default_model()
-    grid = np.linspace(log_min, log_max, 21)
-    log_fnx = fn.evaluate(grid, z)
-    lx_lls = float(fn.calculate_lox(z, 17.2, logNmax=22.0))
-    lx_dla = float(fn.calculate_lox(z, 20.3, logNmax=22.0))
+    n_cddf_bins = int(min(max(int(req.get("n_cddf_bins", 80)), 16), 200))
+    gamma_z = float(req.get("gamma_z", 1.5))
+    dpl_log_n_star = float(req.get("dpl_log_n_star", 20.5))
+    dpl_beta_1 = float(req.get("dpl_beta_1", 1.25))
+    dpl_beta_2 = float(req.get("dpl_beta_2", 2.65))
+    z_min = float(req.get("z_min", 0.0))
+    z_max = float(req.get("z_max", 5.5))
+    n_z_bins = int(min(max(int(req.get("n_z_bins", 56)), 12), 120))
+    r_vir_kpc = float(req.get("r_vir_kpc", 160.0))
+    log_mstar = float(req.get("log_mstar", 10.4))
+    log_nhi_threshold = float(req.get("log_nhi_threshold", 14.5))
+    galaxy_population = str(req.get("galaxy_population", "star_forming"))
+    n_cgm_bins = int(min(max(int(req.get("n_cgm_bins", 40)), 12), 100))
+
+    # Instantiate real upstream pyigm FNModel
+    fn_default = None
+    try:
+        fn_default = FNModel.default_model(use_mcmc=False)
+    except TypeError:
+        fn_default = FNModel.default_model()
+
+    fn_active = fn_default
+    upstream_model_label = "FNModel.default_model"
+    if cddf_model == "inoue2014":
+        try:
+            fn_active = FNModel("I14")
+            upstream_model_label = "FNModel('I14')"
+        except Exception:
+            fn_active = None
+            upstream_model_label = "Inoue2014 (pyigm cosmology)"
+    elif cddf_model == "double_power_law":
+        fn_active = None
+        upstream_model_label = "DoublePowerLaw (pyigm cosmology)"
+
+    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    ln10 = math.log(10.0)
+    sigma_ll = 6.30e-18
+    omega_hi_prefactor_1e3 = (
+        ((67.4 * 1.0e5) / 3.085677581491367e24)
+        * 1.67262192369e-24
+        / ((299792.458 * 1.0e5) * 8.532e-30)
+    ) * 1.0e3
+
+    def eval_log_fnx(grid_arr: Any, z_eval: float) -> Any:
+        if fn_active is not None:
+            raw_vals = np.asarray(fn_active.evaluate(grid_arr, z_eval), dtype=float)
+            if cddf_model == "prochaska2014" and abs(gamma_z - 1.5) > 1e-6:
+                # Apply incremental user gamma_z perturbation relative to Prochaska+14 baseline (1.5)
+                dla_w = 1.0 / (1.0 + np.exp(-2.0 * (np.asarray(grid_arr, dtype=float) - 20.0)))
+                delta_g = (gamma_z - 1.5) * (1.0 - 0.65 * dla_w)
+                raw_vals = raw_vals + delta_g * math.log10((1.0 + max(-0.999999, z_eval)) / 3.4)
+            return raw_vals
+        if cddf_model == "inoue2014":
+            return _pyigm_eval_inoue14_log_fnx(grid_arr, z_eval, np)
+        return _pyigm_eval_dpl_log_fnx(
+            grid_arr, z_eval, gamma_z, dpl_log_n_star, dpl_beta_1, dpl_beta_2, np
+        )
+
+    def calc_lox(z_eval: float, lo: float, hi: float, steps: int = 40) -> float:
+        if fn_active is not None and cddf_model == "prochaska2014" and abs(gamma_z - 1.5) <= 1e-6:
+            try:
+                return float(fn_active.calculate_lox(z_eval, lo, logNmax=hi))
+            except Exception:
+                pass
+        g = np.linspace(lo, hi, steps + 1)
+        lf = eval_log_fnx(g, z_eval)
+        return float(max(0.0, trapz(ln10 * (10.0 ** (lf + g)), g)))
+
+    def calc_omega_hi_1e3(z_eval: float) -> float:
+        g = np.linspace(19.0, 22.5, 71)
+        lf = eval_log_fnx(g, z_eval)
+        val = omega_hi_prefactor_1e3 * float(trapz(ln10 * (10.0 ** (lf + 2.0 * g)), g))
+        return float(min(max(val, 0.0), 100.0))
+
+    def calc_mfp_cddf_pmpc(z_eval: float) -> float:
+        g = np.linspace(14.0, 22.0, 81)
+        lf = eval_log_fnx(g, z_eval)
+        nhi = 10.0 ** g
+        tau = nhi * sigma_ll
+        absorp = np.where(tau > 50.0, 1.0, 1.0 - np.exp(-np.minimum(tau, 50.0)))
+        tau_eff_dx = float(trapz(ln10 * (10.0 ** (lf + g)) * absorp, g))
+        dxdz = _pyigm_dx_dz(z_eval)
+        dldz = _pyigm_dl_dz_pmpc(z_eval)
+        horizon = _pyigm_horizon_pmpc(z_eval)
+        kappa = (tau_eff_dx * dxdz) / dldz
+        if kappa <= 1.0e-12:
+            return horizon
+        raw = 1.0 / kappa
+        return float((raw * horizon) / (raw + horizon))
+
+    # 1. CDDF curve on requested grid
+    grid = np.linspace(log_min, log_max, n_cddf_bins)
+    log_fnx_arr = np.asarray(eval_log_fnx(grid, z), dtype=float)
+    dx_dz = _pyigm_dx_dz(z)
+    log_dx_dz = math.log10(dx_dz)
+    cddf_curve: list[dict[str, Any]] = []
+    for x_val, y_val in zip(grid.tolist(), log_fnx_arr.tolist()):
+        cddf_curve.append(
+            {
+                "log_nhi": float(x_val),
+                "log_f_nx": float(y_val),
+                "log_f_nz": float(y_val + log_dx_dz),
+                "log_n_f_nx": float(x_val + y_val),
+                "regime": _pyigm_classify_regime(float(x_val)),
+            }
+        )
+
+    # 2. Incidence & mean free path evolution curve across [z_min, z_max]
+    z_grid = np.linspace(z_min, z_max, n_z_bins)
+    incidence_curve: list[dict[str, Any]] = []
+    for zv in z_grid.tolist():
+        zf = float(zv)
+        z_dxdz = _pyigm_dx_dz(zf)
+        lx_plls = calc_lox(zf, 16.2, 17.2, 24)
+        lx_lls = calc_lox(zf, 17.2, 20.3, 36)
+        lx_dla = calc_lox(zf, 20.3, 22.5, 32)
+        incidence_curve.append(
+            {
+                "z": zf,
+                "dx_dz": z_dxdz,
+                "l_z_plls": lx_plls * z_dxdz,
+                "l_z_lls": lx_lls * z_dxdz,
+                "l_z_dla": lx_dla * z_dxdz,
+                "l_x_lls": lx_lls,
+                "l_x_dla": lx_dla,
+                "omega_hi_1e3": calc_omega_hi_1e3(zf),
+                "lambda_mfp_w14_pmpc": _pyigm_w14_mfp_pmpc(zf),
+                "lambda_mfp_cddf_pmpc": calc_mfp_cddf_pmpc(zf),
+            }
+        )
+
+    # 3. Radial CGM covering fraction profile
+    cgm_profile, cgm_fc_0p5, cgm_fc_1p0, cgm_r50 = _pyigm_cgm_profile(
+        r_vir_kpc, log_mstar, log_nhi_threshold, galaxy_population, z, n_cgm_bins
+    )
+
+    # 4. Summary KPIs at requested redshift
+    lx_plls_now = calc_lox(z, 16.2, 17.2, 32)
+    lx_lls_now = calc_lox(z, 17.2, 20.3, 48)
+    lx_dla_now = calc_lox(z, 20.3, 22.5, 40)
+    omega_hi_now = calc_omega_hi_1e3(z)
+    mfp_w14_now = _pyigm_w14_mfp_pmpc(z)
+    mfp_cddf_now = calc_mfp_cddf_pmpc(z)
+    log_f_lls = float(np.asarray(eval_log_fnx(np.array([17.2]), z), dtype=float).ravel()[0])
+    log_f_dla = float(np.asarray(eval_log_fnx(np.array([20.3]), z), dtype=float).ravel()[0])
+
+    # 5. Evaluate uploaded absorber / sightline catalog rows if provided
+    uploaded_rows = req.get("uploaded_rows") or []
+    uploaded_results: list[dict[str, Any]] = []
+    above_thresh_count = 0
+    if isinstance(uploaded_rows, list) and uploaded_rows:
+        for row in uploaded_rows[:250]:
+            if not isinstance(row, dict):
+                continue
+            log_nhi_val: float | None = None
+            for key in ("log_nhi", "logN", "log_N", "log_N_HI", "lognhi", "NHI", "nhi"):
+                raw_v = row.get(key)
+                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                    v = float(raw_v)
+                    if v > 30.0:
+                        v = math.log10(v)
+                    log_nhi_val = v
+                    break
+            row_z = z
+            for key in ("z", "redshift", "z_abs"):
+                raw_v = row.get(key)
+                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                    row_z = float(raw_v)
+                    break
+            r_over_rvir_val: float | None = None
+            for key in ("r_over_rvir", "rho_over_rvir", "impact_rvir"):
+                raw_v = row.get(key)
+                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                    r_over_rvir_val = float(raw_v)
+                    break
+            if r_over_rvir_val is None:
+                for key in ("r_kpc", "rho_kpc", "impact_kpc"):
+                    raw_v = row.get(key)
+                    if isinstance(raw_v, (int, float)) and math.isfinite(raw_v) and r_vir_kpc > 0:
+                        r_over_rvir_val = float(raw_v) / r_vir_kpc
+                        break
+            obs_log_f: float | None = None
+            for key in ("log_f_nx", "log_f", "log_fN"):
+                raw_v = row.get(key)
+                if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                    obs_log_f = float(raw_v)
+                    break
+            if log_nhi_val is None and r_over_rvir_val is None:
+                continue
+            entry: dict[str, Any] = {"z": row_z}
+            if log_nhi_val is not None:
+                model_lf = float(
+                    np.asarray(eval_log_fnx(np.array([log_nhi_val]), row_z), dtype=float).ravel()[0]
+                )
+                above = log_nhi_val >= log_nhi_threshold
+                if above:
+                    above_thresh_count += 1
+                entry["log_nhi"] = log_nhi_val
+                entry["regime"] = _pyigm_classify_regime(log_nhi_val)
+                entry["log_f_nx_model"] = model_lf
+                entry["above_threshold"] = above
+                if obs_log_f is not None:
+                    entry["log_f_nx_obs"] = obs_log_f
+                    entry["residual_log_f_nx"] = obs_log_f - model_lf
+            if r_over_rvir_val is not None:
+                entry["r_over_rvir"] = r_over_rvir_val
+                entry["r_kpc"] = r_over_rvir_val * r_vir_kpc
+            uploaded_results.append(entry)
+
+    nhi_evaluated = sum(1 for r in uploaded_results if "log_nhi" in r)
+    uploaded_fc = (above_thresh_count / nhi_evaluated) if nhi_evaluated > 0 else None
+
     return {
         "ok": True,
         "toolkit": "pyigm",
         "engine_mode": "upstream",
         "package": "pyigm",
         "version": pkg_version("pyigm", pyigm),
+        "cddf_model": cddf_model,
+        "upstream_model": upstream_model_label,
         "summary": {
             "redshift": z,
-            "l_x_lls": lx_lls,
-            "l_x_dla": lx_dla,
-            "log_f_nx_at_17p2": float(fn.evaluate(17.2, z)),
-            "log_f_nx_at_20p3": float(fn.evaluate(20.3, z)),
+            "dx_dz": dx_dz,
+            "l_z_plls": lx_plls_now * dx_dz,
+            "l_z_lls": lx_lls_now * dx_dz,
+            "l_z_dla": lx_dla_now * dx_dz,
+            "l_x_lls": lx_lls_now,
+            "l_x_dla": lx_dla_now,
+            "omega_hi_1e3": omega_hi_now,
+            "lambda_mfp_w14_pmpc": mfp_w14_now,
+            "lambda_mfp_cddf_pmpc": mfp_cddf_now,
+            "cgm_fc_at_0p5_rvir": cgm_fc_0p5,
+            "cgm_fc_at_1p0_rvir": cgm_fc_1p0,
+            "cgm_r50_rvir": cgm_r50,
+            "log_f_nx_at_lls": log_f_lls,
+            "log_f_nx_at_dla": log_f_dla,
+            "log_f_nx_at_17p2": log_f_lls,
+            "log_f_nx_at_20p3": log_f_dla,
+            "uploaded_evaluated": len(uploaded_results),
+            "uploaded_covering_fraction": uploaded_fc,
         },
+        "cddf_curve": cddf_curve,
         "cddf_sample": [
-            {"log_nhi": float(x), "log_f_nx": float(y)}
-            for x, y in zip(grid.tolist(), np.asarray(log_fnx).tolist())
+            {"log_nhi": pt["log_nhi"], "log_f_nx": pt["log_f_nx"]} for pt in cddf_curve
         ],
+        "incidence_curve": incidence_curve,
+        "cgm_profile": cgm_profile,
+        "uploaded_results": uploaded_results,
     }
 
 

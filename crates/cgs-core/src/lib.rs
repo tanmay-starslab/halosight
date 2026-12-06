@@ -319,8 +319,9 @@ pub use derived_cache::{
     sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
-    flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
-    SightlineDiagnostics,
+    flag_compound_ray_anomalies, flag_compound_ray_anomalies_with_model, flag_sightline_anomalies,
+    flag_sightline_anomalies_with_model, AnomalyFlag, AnomalyKind, AnomalySeverity,
+    ProvenanceCapsule, SightlineDiagnostics,
 };
 pub use dm_halos::{
     analyze_dm_halos, bic_evidence_label, build_di_cintio14_curve, build_dutton_maccio14_curve,
@@ -412,7 +413,8 @@ pub use galaxy_props::{
 };
 pub use galfit_toolkit::{
     add_exp_disk_component, add_sersic_component, build_gaussian_psf_1d, compute_radial_profile,
-    compute_statmorph_diagnostics, convolve_gaussian_psf, detect_external_galfit_bridge,
+    classify_lotz08_morphology, compute_statmorph_diagnostics, convolve_gaussian_psf,
+    detect_external_galfit_bridge, detect_external_galfit_bridge_with_python,
     estimate_border_sky, estimate_initial_sersic, fit_galfit_2d_lm, flux_to_mag,
     galfit_statmorph_bibtex, generate_galfit_feedme, generate_run_statmorph_py,
     ln_gamma as galfit_ln_gamma, mag_to_flux, render_galfit_model, run_galfit_toolkit,
@@ -881,9 +883,9 @@ pub use sed_fitter::{
     SedPriorBounds,
 };
 pub use xray::{
-    extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
-    XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
-    XraySynthesisConfig,
+    extract_beam_cells, extract_beam_cells_with_options, synthesize_xray_microcalorimeter,
+    XrayBeamCell, XrayBeamExtraction, XrayInstrument, XrayLineComplex, XrayLineComponent,
+    XrayLineMarker, XrayMicrocalorimeterSpectrum, XraySynthesisConfig,
 };
 pub use xray_binary::{
     analyze_xray_binary, bhxrb_eddington_lum_erg_s, bhxrb_kerr_efficiency, bhxrb_kerr_horizon_rg,

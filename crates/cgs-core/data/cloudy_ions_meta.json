@@ -1,6 +1,7 @@
 {
   "source": "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)",
   "units": "log10(ion_fraction)",
+  "encoding": "u8, q = round(255 * (log10 f - logf_min) / (logf_max - logf_min)), q = 0 at or below the floor",
   "logf_min": -12.0,
   "logf_max": 0.0,
   "shape": [
@@ -43,5 +44,12 @@
     "OVII",
     "OVIII",
     "FeXVII"
-  ]
+  ],
+  "raw_sha256": "60543f8319078f2118eeb18b479e5c4c53365e62836f86c9eaed2985460de0a4",
+  "provenance": {
+    "cloudy_version": "c17.03",
+    "uvb_file": "fg_uvb_dec11_z_*.dat (Faucher-Giguere et al. 2009, ApJ 703, 1416; Dec 2011 update)",
+    "deck_reference": "temet cosmo/cloudyGrid.py (GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)",
+    "cloudy_trim": "CLOUDY default (trimhi 1e-6, trimlo 1e-10): trimmed stages are stored as q = 0, so q = 0 in an upper ion stage can mean anything below about 1e-6"
+  }
 }
