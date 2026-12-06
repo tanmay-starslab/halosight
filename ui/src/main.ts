@@ -6839,13 +6839,15 @@ function bootstrap(): () => void {
                 spectrumTableToIonSpectrum,
               }) => {
                 if (file.size > MAX_DROPPED_TEXT_BYTES) {
-                  const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
-                  showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+                  activateWorkspace('cgm');
+                  void universalImporterModal.openWith((m) => m.openWithFile(file));
+                  showToast('Opened Universal Importer', file.name);
                   return;
                 }
                 const text = await file.text();
                 const parsed = parseSpectrumTableText(text, file.name);
                 if (parsed) {
+                  activateWorkspace('spectra');
                   const spec = spectrumTableToIonSpectrum(parsed);
                   spectra.loadImportedSpectrumTable(parsed, spec);
                   showToast(
@@ -6853,6 +6855,7 @@ function bootstrap(): () => void {
                     `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
                   );
                 } else {
+                  activateWorkspace('cgm');
                   void universalImporterModal.openWith((m) => m.openWithFile(file));
                   showToast('Opened Universal Importer', file.name);
                 }
