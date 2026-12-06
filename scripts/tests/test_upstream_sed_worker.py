@@ -228,6 +228,7 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
         assert "10.1093/mnras/stad2597" in data["bibtex"]
         assert "Cappellari2017MNRAS.466..798C" in data["bibtex"]
         assert "10.1093/mnras/stw3020" in data["bibtex"]
+        assert "ppxf_util.log_rebin" in data["reproducible_script"]
 
 
 def test_run_rejects_lenstronomy_in_sed_workbench() -> None:
@@ -244,7 +245,6 @@ def test_run_rejects_lenstronomy_in_sed_workbench() -> None:
     )
     assert rc != 0
     assert "Unsupported" in err or "lenstronomy" in err
-        assert "ppxf_util.log_rebin" in data["reproducible_script"]
 
 
 @pytest.mark.parametrize("sampler", ["emcee", "dynesty"])
