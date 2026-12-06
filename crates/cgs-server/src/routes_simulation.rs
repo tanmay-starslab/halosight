@@ -319,11 +319,13 @@ fn run_command_bounded_with_timeout(
     max_stderr_bytes: usize,
     label: &str,
 ) -> Result<BoundedCommandOutput, String> {
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch {label}: {e}"))?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(Some(child.id()));
     let stdout_pipe = child
         .stdout
         .take()
@@ -347,6 +349,7 @@ fn run_command_bounded_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if stdout_exceeded.load(Ordering::Acquire) {
+                    pg_guard.kill_now();
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -356,6 +359,7 @@ fn run_command_bounded_with_timeout(
                     ));
                 }
                 if started.elapsed() >= timeout {
+                    pg_guard.kill_now();
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -368,6 +372,7 @@ fn run_command_bounded_with_timeout(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                pg_guard.kill_now();
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();
@@ -376,6 +381,7 @@ fn run_command_bounded_with_timeout(
             }
         }
     };
+    pg_guard.disarm();
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
@@ -394,6 +400,7 @@ fn run_command_bounded_with_timeout(
 
 struct InspectDaemon {
     child: Arc<Mutex<std::process::Child>>,
+    pg_guard: Arc<crate::security::ChildProcessGroupGuard>,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
@@ -412,14 +419,17 @@ enum InspectDaemonError {
 impl InspectDaemon {
     fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
         let python = resolve_python_executable();
-        let mut child = std::process::Command::new(&python)
-            .arg(bridge)
+        let mut cmd = std::process::Command::new(&python);
+        cmd.arg(bridge)
             .arg("--inspect-daemon")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::security::prepare_isolated_std_subprocess(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn {python} inspect daemon: {e}"))?;
+        let pg_guard = Arc::new(crate::security::ChildProcessGroupGuard::new(Some(child.id())));
         let stdin = child
             .stdin
             .take()
@@ -430,6 +440,7 @@ impl InspectDaemon {
             .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
+            pg_guard,
             stdin: std::io::BufWriter::new(stdin),
             stdout: std::io::BufReader::new(stdout),
         })
@@ -458,6 +469,7 @@ impl InspectDaemon {
         let done_watchdog = Arc::clone(&done);
         let timed_out_watchdog = Arc::clone(&timed_out);
         let child_watchdog = Arc::clone(&self.child);
+        let pg_guard_watchdog = Arc::clone(&self.pg_guard);
         let watchdog = std::thread::spawn(move || {
             let (lock, cvar) = &*done_watchdog;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,6 +478,7 @@ impl InspectDaemon {
                 .unwrap_or_else(|e| e.into_inner());
             if !*guard && wait_res.timed_out() {
                 timed_out_watchdog.store(true, Ordering::Release);
+                pg_guard_watchdog.kill_now();
                 if let Ok(mut child) = child_watchdog.lock() {
                     let _ = child.kill();
                 }
@@ -492,6 +505,7 @@ impl InspectDaemon {
         let line = match line_res {
             Ok(l) => l,
             Err(err) => {
+                self.pg_guard.kill_now();
                 if let Ok(mut child) = self.child.lock() {
                     let _ = child.kill();
                 }
@@ -523,6 +537,7 @@ impl InspectDaemon {
 
 impl Drop for InspectDaemon {
     fn drop(&mut self) {
+        self.pg_guard.kill_now();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -831,6 +846,7 @@ fn load_hdf5_via_bridge_generalized(
     let t0 = Instant::now();
     let clean = subvolume.sanitized();
     let mut cmd = std::process::Command::new(resolve_python_executable());
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.arg(&bridge).arg("--emit-stats");
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
@@ -2157,6 +2173,64 @@ mod bridge_guard_tests {
             err.contains("exceeded 256 byte limit"),
             "unexpected error: {err}"
         );
+
+        // Secret env scrubbing & process-group descendant termination
+        const TEST_KEY: &str = "CGS_R5_SIM_SECRET_TOKEN";
+        assert!(crate::terminal_api::should_redact_env_key(TEST_KEY));
+        std::env::set_var(TEST_KEY, "sim-bridge-secret");
+        let mut env_cmd = std::process::Command::new("sh");
+        env_cmd.arg("-c").arg(
+            "printf '%s|%s|%s' \"${CGS_R5_SIM_SECRET_TOKEN:-unset}\" \"${CGS_AUTH_TOKEN:-unset}\" \"${ANTHROPIC_API_KEY:-unset}\"",
+        );
+        let env_out = run_command_bounded_with_timeout(
+            env_cmd,
+            Duration::from_secs(5),
+            1024,
+            1024,
+            "test-env",
+        )
+        .expect("env check should succeed");
+        std::env::remove_var(TEST_KEY);
+        assert_eq!(
+            String::from_utf8_lossy(&env_out.stdout),
+            "unset|unset|unset"
+        );
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-sim-pg-kill");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pid_file = tmp.join("grandchild.pid");
+        let mut pg_cmd = std::process::Command::new("sh");
+        pg_cmd.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.to_string_lossy()
+        ));
+        let err = run_command_bounded_with_timeout(
+            pg_cmd,
+            Duration::from_millis(250),
+            1024,
+            1024,
+            "test-pg-kill",
+        )
+        .err()
+        .expect("sleeping process tree must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<i32>() {
+                extern "C" {
+                    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+                }
+                let mut alive = true;
+                for _ in 0..20 {
+                    if unsafe { kill(gpid, 0) } != 0 {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(!alive, "grandchild pid {gpid} must be terminated on timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]

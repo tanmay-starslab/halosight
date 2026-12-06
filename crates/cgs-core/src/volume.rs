@@ -289,12 +289,22 @@ impl VolumeCube {
     }
 
     /// Quantize to `u8` (0..255) for compact WebGL/WebGPU 3D textures.
+    ///
+    /// Reserves `0` for non-finite (empty) voxels and maps finite values in
+    /// `[min_val, max_val]` onto `1..=255` so empty void never collides with
+    /// valid `min_val` voxels.
     pub fn to_u8_quantized(&self) -> Vec<u8> {
         let span = (self.max_val - self.min_val).max(1e-6);
-        let inv = 255.0 / span;
+        let inv = 254.0 / span;
         self.data
             .iter()
-            .map(|&v| ((v - self.min_val) * inv).clamp(0.0, 255.0) as u8)
+            .map(|&v| {
+                if !v.is_finite() {
+                    0u8
+                } else {
+                    (1.0 + ((v - self.min_val) * inv).clamp(0.0, 254.0)).round() as u8
+                }
+            })
             .collect()
     }
 
@@ -1018,6 +1028,18 @@ impl MultilevelVolume {
         let mut out = Vec::with_capacity(total);
         for lvl in &self.levels {
             out.extend_from_slice(&lvl.data);
+        }
+        out
+    }
+
+    /// Consume each level's byte buffer while concatenating `[L0 | L1 | L2 | L3 | L4]`,
+    /// freeing per-level buffers incrementally to reduce peak memory on high-res requests.
+    pub fn take_concatenated_bytes(&mut self) -> Vec<u8> {
+        let total: usize = self.levels.iter().map(|l| l.data.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for lvl in &mut self.levels {
+            let data = std::mem::take(&mut lvl.data);
+            out.extend_from_slice(&data);
         }
         out
     }
@@ -3963,5 +3985,71 @@ mod tests {
         for iz in 0..16 {
             assert_eq!(&indices[offsets[iz]..offsets[iz + 1]], &ref_buckets[iz][..]);
         }
+    }
+
+    #[test]
+    fn to_u8_quantized_reserves_zero_for_non_finite_and_separates_min_val() {
+        let cube = VolumeCube {
+            resolution: 2,
+            center_kpc: [0.0; 3],
+            half_width_kpc: 10.0,
+            field: VolumeField::NH,
+            units: "log10(cm^-3)".to_string(),
+            min_val: -6.0,
+            max_val: 2.0,
+            active_cells_used: 5,
+            elapsed_ms: 0.1,
+            data: vec![
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -6.0,
+                -2.0,
+                2.0,
+                -4.0,
+                0.0,
+            ],
+        };
+        let q = cube.to_u8_quantized();
+        assert_eq!(q[0], 0, "NaN must map to empty sentinel 0");
+        assert_eq!(q[1], 0, "+Inf must map to empty sentinel 0");
+        assert_eq!(q[2], 0, "-Inf must map to empty sentinel 0");
+        assert_eq!(q[3], 1, "min_val must map to 1 and never collide with empty 0");
+        assert_eq!(q[5], 255, "max_val must map to 255");
+        assert!(q[4] > 1 && q[4] < 255, "mid-range value must map strictly inside (1, 255)");
+    }
+
+    #[test]
+    fn take_concatenated_bytes_matches_clone_and_frees_level_buffers() {
+        let mut mv = MultilevelVolume {
+            resolution: 2,
+            center_kpc: [0.0; 3],
+            half_width_kpc: 100.0,
+            field: VolumeField::NH,
+            field_name: "nH".to_string(),
+            units: "log10(cm^-3)".to_string(),
+            channels: 1,
+            lo: -6.0,
+            hi: 0.0,
+            elapsed_ms: 1.0,
+            levels: (0..2)
+                .map(|li| MultilevelLevel {
+                    level_index: li,
+                    label: format!("L{li}"),
+                    half_width_kpc: 100.0 / (1 << li) as f64,
+                    voxel_kpc: 1.0,
+                    lo: -6.0,
+                    hi: 0.0,
+                    active_cells_used: 4,
+                    non_empty_voxels: 4,
+                    byte_length: 8,
+                    data: vec![(li as u8 + 1) * 10; 8],
+                })
+                .collect(),
+        };
+        let expected = mv.to_concatenated_bytes();
+        let taken = mv.take_concatenated_bytes();
+        assert_eq!(taken, expected);
+        assert!(mv.levels.iter().all(|l| l.data.is_empty()));
     }
 }

@@ -211,6 +211,7 @@ export class DmHaloLabModal {
   private viewMode: DmLabViewMode = 'overview';
   private densitySubMode: DmDensitySubMode = 'density';
   private activeModelId: DmModelSelectorId = 'best';
+  private macroRMaxKpc: number | null = null;
   private upsilonDisk = 0.5;
   private upsilonBulge = 0.7;
   private uploadedTableText: string | null = null;
@@ -666,6 +667,31 @@ export class DmHaloLabModal {
     void this.fetchAnalysis();
   }
 
+  /** Apply recorded macro parameters (profile_model, r_max_kpc) and recompute. */
+  public applyMacroParams(params: { profileModel?: string; rMaxKpc?: number }): void {
+    if (typeof params.profileModel === 'string' && params.profileModel.trim()) {
+      const norm = params.profileModel.trim().toLowerCase();
+      const mapped: DmModelSelectorId =
+        norm === 'nfw'
+          ? 'nfw'
+          : norm === 'einasto'
+            ? 'einasto'
+            : norm === 'core_nfw' || norm === 'cored' || norm === 'dc14'
+              ? 'core_nfw'
+              : norm === 'burkert'
+                ? 'burkert'
+                : 'best';
+      this.activeModelId = mapped;
+      this.syncModelButtons();
+    }
+    if (typeof params.rMaxKpc === 'number' && Number.isFinite(params.rMaxKpc) && params.rMaxKpc > 0) {
+      this.macroRMaxKpc = params.rMaxKpc;
+    }
+    if (this.openState) {
+      void this.fetchAnalysis();
+    }
+  }
+
   public close(opts?: { silent?: boolean }): void {
     if (this.mlDebounceTimer !== null) {
       window.clearTimeout(this.mlDebounceTimer);
@@ -774,6 +800,7 @@ export class DmHaloLabModal {
       source: this.source,
       upsilon_disk: this.upsilonDisk,
       upsilon_bulge: this.upsilonBulge,
+      ...(this.macroRMaxKpc !== null ? { r_max_kpc: this.macroRMaxKpc } : {}),
     };
     if (this.source === 'uploaded' && this.uploadedTableText) {
       payload.sparc_table_text = this.uploadedTableText;

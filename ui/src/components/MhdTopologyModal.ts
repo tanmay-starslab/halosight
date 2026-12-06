@@ -261,6 +261,7 @@ export class MhdTopologyModal {
   private rmBand: MhdRmBandId = 'vla_ls';
   private panel4Mode: MhdPanel4Mode = 'radial';
   private showLicLines = true;
+  private gridSize = 32;
 
   private sightlineNx = 0.56;
   private sightlineNy = 0.54;
@@ -620,6 +621,45 @@ export class MhdTopologyModal {
     }
   }
 
+  /** Apply recorded macro parameters (field, grid_size, compute_rm) and recompute. */
+  applyMacroParams(params: {
+    field?: string;
+    gridSize?: number;
+    computeRm?: boolean;
+  }): void {
+    if (typeof params.field === 'string' && params.field.trim()) {
+      const f = params.field.trim().toLowerCase();
+      const mapped: MhdOverlayId =
+        f === 'plasma_beta' || f === 'beta'
+          ? 'plasma_beta'
+          : f === 'alfven_mach' || f === 'mach'
+            ? 'alfven_mach'
+            : f === 'current_density' || f === 'j'
+              ? 'current_density'
+              : 'b_mag';
+      this.overlay = mapped;
+      this.licCacheKey = '';
+      this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-overlay]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mhdOverlay === mapped);
+      });
+    }
+    if (typeof params.gridSize === 'number' && Number.isFinite(params.gridSize) && params.gridSize > 0) {
+      this.gridSize = Math.max(16, Math.min(128, Math.round(params.gridSize)));
+    }
+    if (params.computeRm) {
+      this.panel4Mode = 'radial';
+      this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-p4]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mhdP4 === 'radial');
+      });
+    }
+    if (this.openState) {
+      void this.fetchAll();
+      if (params.computeRm) {
+        void this.fetchRmOnly();
+      }
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -657,7 +697,7 @@ export class MhdTopologyModal {
           axis: this.axis,
           lic_size: 128,
           lic_kernel_len: 14,
-          grid_n: 32,
+          grid_n: this.gridSize,
           num_streamlines: 28,
           rm_band: this.rmBand,
           sightline_nx: this.sightlineNx,
@@ -696,7 +736,7 @@ export class MhdTopologyModal {
           source: this.source,
           axis: this.axis,
           rm_band: this.rmBand,
-          grid_n: 32,
+          grid_n: this.gridSize,
           sightline_nx: this.sightlineNx,
           sightline_ny: this.sightlineNy,
         }),
