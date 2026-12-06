@@ -17,13 +17,18 @@ import {
 import {
   buildTangentWcs,
   computeAperturePhotometry,
+  computeLocalSkyJacobian,
+  computeWcsCompassVectors,
   computeWcsGridLines,
   computeZScale,
   exportDs9Regions,
   formatDecSexagesimal,
   formatRaSexagesimal,
+  invert2x2,
   pixelToSky,
   skyToPixel,
+  transformBox2x2,
+  transformEllipse2x2,
   wcsPixelScaleArcsec,
   type AperturePhotometryResult,
   type Ds9CoordFrame,
@@ -1422,34 +1427,41 @@ export class Observatory2DInspector {
       lastDecY = b.y;
     }
 
-    // Crisp N / E astronomical compass in top-right corner
-    const compX = x + w - 16;
-    const compY = y + 30;
+    // Crisp N / E astronomical compass derived from full WCS Jacobian in top-right corner
     const arm = 12;
+    const compX = x + w - arm - 14;
+    const compY = y + arm + 16;
+    const compass = computeWcsCompassVectors(
+      wcs,
+      (map.width - 1) * 0.5,
+      (map.height - 1) * 0.5,
+      map.yUp,
+    );
+    const [nxU, nyU] = compass.north;
+    const [exU, eyU] = compass.east;
+
     ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
     ctx.beginPath();
-    ctx.roundRect(compX - arm - 10, compY - arm - 10, arm + 18, arm + 18, 4);
+    ctx.roundRect(compX - arm - 10, compY - arm - 10, 2 * arm + 20, 2 * arm + 20, 4);
     ctx.fill();
 
     ctx.strokeStyle = isLight ? '#171717' : '#ececec';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
-    // North (up)
+    // North vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX, compY - arm);
-    // East (left, IAU standard)
+    ctx.lineTo(compX + nxU * arm, compY + nyU * arm);
+    // East vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX - arm, compY);
+    ctx.lineTo(compX + exU * arm, compY + eyU * arm);
     ctx.stroke();
 
     ctx.fillStyle = isLight ? '#855505' : '#f2cf80';
     ctx.font = `700 8.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('N', compX, compY - arm - 1);
-    ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText('E', compX - arm - 2, compY);
+    ctx.fillText('N', compX + nxU * (arm + 5.5), compY + nyU * (arm + 5.5));
+    ctx.fillText('E', compX + exU * (arm + 5.5), compY + eyU * (arm + 5.5));
 
     // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with bottom-left kpc scalebar)
     const fovKpc = 2 * halfKpc;
@@ -3008,8 +3020,19 @@ export class Observatory2DInspector {
     return arcsec / arcsecPerPx;
   }
 
+  private ds9ItemLengthToArcsec(
+    value: number,
+    unit: Ds9LengthUnit | undefined,
+    frame: Ds9RegionFrame,
+  ): number | null {
+    const resolvedUnit = unit ?? (frame === 'fk5' || frame === 'icrs' ? 'deg' : 'px');
+    if (resolvedUnit === 'px') return null;
+    return resolvedUnit === 'arcsec' ? value : resolvedUnit === 'arcmin' ? value * 60 : value * 3600;
+  }
+
   private fromDs9RegionItem(item: Ds9RegionItem, wcs?: WcsParams): Region2D | null {
     const frame: Ds9RegionFrame = item.frame ?? 'image';
+    const isSky = frame === 'fk5' || frame === 'icrs';
     const meta: Region2DMeta = {
       ...(item.text ? { label: item.text } : {}),
       ...(item.color ? { color: item.color } : {}),
@@ -3018,8 +3041,29 @@ export class Observatory2DInspector {
 
     if (item.shape === 'circle') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rArcsec = this.ds9ItemLengthToArcsec(item.radius, item.unit, frame);
+      if (isSky && wcs && rArcsec !== null) {
+        if (rArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rArcsec, rArcsec, 0);
+        if (t.isCircular) {
+          return { kind: 'circle', cx: pt[0], cy: pt[1], r: 0.5 * (t.rx + t.ry), ...meta };
+        }
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const r = this.ds9ItemLengthToPx(item.radius, item.unit, frame, wcs);
-      if (!pt || r === null || r <= 0) return null;
+      if (r === null || r <= 0) return null;
       return { kind: 'circle', cx: pt[0], cy: pt[1], r, ...meta };
     }
     if (item.shape === 'annulus') {
@@ -3031,16 +3075,68 @@ export class Observatory2DInspector {
     }
     if (item.shape === 'box') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const wArcsec = this.ds9ItemLengthToArcsec(item.width, item.unit, frame);
+      const hArcsec = this.ds9ItemLengthToArcsec(item.height, item.unit, frame);
+      if (isSky && wcs && wArcsec !== null && hArcsec !== null) {
+        if (wArcsec <= 0 || hArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformBox2x2(inv, wArcsec, hArcsec, item.angleDeg);
+        if (t.isBox) {
+          return {
+            kind: 'box',
+            cx: pt[0],
+            cy: pt[1],
+            width: t.width,
+            height: t.height,
+            angle_deg: t.angleDeg,
+            ...meta,
+          };
+        }
+        const [ux, uy] = t.u;
+        const [vx, vy] = t.v;
+        return {
+          kind: 'polygon',
+          vertices: [
+            [pt[0] - ux - vx, pt[1] - uy - vy],
+            [pt[0] + ux - vx, pt[1] + uy - vy],
+            [pt[0] + ux + vx, pt[1] + uy + vy],
+            [pt[0] - ux + vx, pt[1] - uy + vy],
+          ],
+          ...meta,
+        };
+      }
       const w = this.ds9ItemLengthToPx(item.width, item.unit, frame, wcs);
       const h = this.ds9ItemLengthToPx(item.height, item.unit, frame, wcs);
-      if (!pt || w === null || h === null || w <= 0 || h <= 0) return null;
+      if (w === null || h === null || w <= 0 || h <= 0) return null;
       return { kind: 'box', cx: pt[0], cy: pt[1], width: w, height: h, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'ellipse') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rxArcsec = this.ds9ItemLengthToArcsec(item.rx, item.unit, frame);
+      const ryArcsec = this.ds9ItemLengthToArcsec(item.ry, item.unit, frame);
+      if (isSky && wcs && rxArcsec !== null && ryArcsec !== null) {
+        if (rxArcsec <= 0 || ryArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rxArcsec, ryArcsec, item.angleDeg);
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const rx = this.ds9ItemLengthToPx(item.rx, item.unit, frame, wcs);
       const ry = this.ds9ItemLengthToPx(item.ry, item.unit, frame, wcs);
-      if (!pt || rx === null || ry === null || rx <= 0 || ry <= 0) return null;
+      if (rx === null || ry === null || rx <= 0 || ry <= 0) return null;
       return { kind: 'ellipse', cx: pt[0], cy: pt[1], rx, ry, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'polygon') {
