@@ -794,7 +794,7 @@ export class CloudyToolkitModal {
         toolkitName: 'CLOUDY Photoionization & Cooling Studio',
         upstreamLabel: 'CLOUDY c23/c25',
         envGroup: null,
-        binaryInstallHint: 'Install CLOUDY binary: mamba install -c conda-forge cloudy',
+        externalInstallHint: 'Install CLOUDY binary: mamba install -c conda-forge cloudy',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           this.applyUploadedCloudyParams(res);
         },

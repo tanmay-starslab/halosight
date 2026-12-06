@@ -829,6 +829,93 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       dom.cleanup();
     }
   });
+
+  it('rejects orthographic poses in addCameraKey and cancels/cleans up active movie renders on dispose()', async () => {
+    const dom = installFakeDom();
+    const prevFetch = globalThis.fetch;
+    try {
+      let mode: 'ortho' | 'persp' = 'ortho';
+      let resolveSecondFrame: ((v: Record<string, unknown>) => void) | null = null;
+      let frameCall = 0;
+      const viewerCalls: string[] = [];
+      const fetchCalls: Array<{ url: string; method: string }> = [];
+
+      const host: RenderStudioHost = {
+        ...createMockHost().host,
+        requestViewer: async (type) => {
+          viewerCalls.push(type);
+          if (type === 'cgs:camera-pose') {
+            return {
+              pose: {
+                position: [200, 0, 0],
+                target: [0, 0, 0],
+                up: [0, 0, 1],
+                fov: 40,
+                projection: mode,
+              },
+            };
+          }
+          if (type === 'cgs:movie-frame') {
+            frameCall += 1;
+            if (frameCall === 1) return { png: new ArrayBuffer(8), dropped: [] };
+            return new Promise((resolve) => {
+              resolveSecondFrame = resolve;
+            });
+          }
+          return {};
+        },
+      };
+
+      globalThis.fetch = (async (url: string, init?: { method?: string }) => {
+        fetchCalls.push({ url: String(url), method: init?.method ?? 'GET' });
+        return new Response('{"ok":true}', { status: 200 });
+      }) as typeof fetch;
+
+      const panel = new RenderStudioPanel(host, { storage: null, initialOpen: true });
+      const el = panel.el as unknown as FakeElement;
+      const add = el.querySelector('[data-rs-campath-add]')!;
+
+      // Orthographic pose must be rejected immediately at Add Key time
+      add.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(panel.getCameraKeys().length, 0);
+      const statusText = el.querySelectorAll('[data-rs-export-status]').map((s) => s.textContent).join(' ');
+      assert.match(statusText, /perspective/i);
+
+      // Perspective poses succeed
+      mode = 'persp';
+      add.click();
+      await new Promise((r) => setTimeout(r, 0));
+      add.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(panel.getCameraKeys().length, 2);
+
+      // Start rendering, then dispose() while frame 2 is pending
+      el.querySelector('[data-rs-movie-fps]')!.value = '24';
+      el.querySelector('[data-rs-movie-size]')!.value = '1080p';
+      el.querySelector('[data-rs-movie-render]')!.click();
+      for (let i = 0; i < 200 && !resolveSecondFrame; i++) await new Promise((r) => setTimeout(r, 2));
+      assert.ok(resolveSecondFrame, 'expected frame 2 viewer request to be pending');
+
+      panel.dispose();
+      resolveSecondFrame!({ png: new ArrayBuffer(8), dropped: [] });
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(
+        fetchCalls.filter((c) => c.url.includes('/api/movie/frame')).length,
+        1,
+        'dispose() must prevent posting subsequent frames after cancellation',
+      );
+      assert.ok(
+        fetchCalls.some((c) => c.url.includes('/api/movie/job') && c.method === 'DELETE'),
+        'dispose() cancellation must clean up server job via DELETE /api/movie/job',
+      );
+      assert.equal(viewerCalls.at(-1), 'cgs:movie-end');
+    } finally {
+      globalThis.fetch = prevFetch;
+      dom.cleanup();
+    }
+  });
 });
 
 describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/js/view3d_rules.js)', () => {
