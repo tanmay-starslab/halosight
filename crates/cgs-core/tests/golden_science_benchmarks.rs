@@ -688,6 +688,55 @@ fn golden_18_astropy_planck18_rho_crit_z0() {
     assert_rel_close("Astropy rho_crit(z=0) [Msun/kpc^3]", rho_crit, 125.92886, 1.0e-4);
 }
 
+#[test]
+fn golden_18b_non_planck18_and_bryan_norman98_virial_benchmarks() {
+    // Non-Planck18 flat LCDM reference checks: CONCORDANCE_H70, TNG/Planck15, and EdS (H0=70).
+    let tng = FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911).unwrap();
+    let eds = FlatLcdmCosmology {
+        h0_kms_mpc: 70.0,
+        omega_m: 1.0,
+        omega_l: 0.0,
+    };
+
+    // CONCORDANCE_H70 (H0=70, Om=0.3, Ol=0.7)
+    let h70 = FlatLcdmCosmology::CONCORDANCE_H70;
+    assert_rel_close("H70 D_L(z=1)", h70.luminosity_distance_mpc(1.0), 6607.6576, 1.0e-4);
+    assert_rel_close("H70 age(z=0)", h70.cosmic_age_gyr(0.0), 13.46698, 1.0e-4);
+    assert_rel_close("H70 rho_crit(z=0)", h70.rho_crit_msun_kpc3(0.0), 135.99295, 1.0e-4);
+
+    // TNG / Planck 2015 (H0=67.74, Om=0.3089, Ol=0.6911)
+    assert_rel_close("TNG D_L(z=1)", tng.luminosity_distance_mpc(1.0), 6792.4219, 1.0e-4);
+    assert_rel_close("TNG age(z=0)", tng.cosmic_age_gyr(0.0), 13.80272, 1.0e-4);
+    assert_rel_close("TNG rho_crit(z=0)", tng.rho_crit_msun_kpc3(0.0), 127.35344, 1.0e-4);
+
+    // Bryan & Norman (1998) Delta_vir, R_vir, T_200c, T_vir across cosmologies and redshifts
+    let m12 = 1.0e12;
+    let p18 = FlatLcdmCosmology::PLANCK18;
+    assert_rel_close("Planck18 BN Delta_vir(z=0)", p18.bryan_norman_delta_vir(0.0), 103.2237, 1.0e-4);
+    assert_rel_close("Planck18 BN Delta_vir(z=1)", p18.bryan_norman_delta_vir(1.0), 158.3687, 1.0e-4);
+    assert_rel_close("Planck18 R_vir(1e12, z=0)", p18.r_vir_bryan_norman_kpc(m12, 0.0), 263.8371, 1.0e-4);
+    assert_rel_close("Planck18 T_200c(1e12, z=0)", p18.t200c_k(m12, 0.0), 726_293.2, 1.0e-4);
+    assert_rel_close("Planck18 T_vir(1e12, z=0)", p18.t_vir_bryan_norman_k(m12, 0.0), 582_588.4, 1.0e-4);
+
+    assert_rel_close("H70 BN Delta_vir(z=0)", h70.bryan_norman_delta_vir(0.0), 101.1429, 1.0e-4);
+    assert_rel_close("TNG BN Delta_vir(z=0)", tng.bryan_norman_delta_vir(0.0), 102.3555, 1.0e-4);
+    assert_rel_close("TNG R_vir(1e12, z=1)", tng.r_vir_bryan_norman_kpc(m12, 1.0), 155.4293, 1.0e-4);
+    assert_rel_close("TNG T_vir(1e12, z=1)", tng.t_vir_bryan_norman_k(m12, 1.0), 988_927.8, 1.0e-4);
+
+    // Einstein-de Sitter exact analytic limit: Delta_vir(z) = 18 * pi^2 at all redshifts
+    let eighteen_pi2 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+    for z in [0.0, 0.5, 1.0, 2.0, 6.0] {
+        assert_rel_close(
+            &format!("EdS BN Delta_vir(z={z}) == 18*pi^2"),
+            eds.bryan_norman_delta_vir(z),
+            eighteen_pi2,
+            1.0e-12,
+        );
+    }
+    assert_rel_close("EdS R_vir(1e12, z=0)", eds.r_vir_bryan_norman_kpc(m12, 0.0), 214.5891, 1.0e-4);
+    assert_rel_close("EdS T_vir(1e12, z=0)", eds.t_vir_bryan_norman_k(m12, 0.0), 716_291.9, 1.0e-4);
+}
+
 // ============================================================================
 // 5. Colossus (Diemer 2018; Tinker+08; Dutton+14; More+15)
 // ============================================================================

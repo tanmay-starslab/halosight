@@ -1999,6 +1999,9 @@ pub struct RamsesInfoHeader {
     pub h0: f64,
     pub omega_m: f64,
     pub omega_l: f64,
+    pub parsed_h0: Option<f64>,
+    pub parsed_omega_m: Option<f64>,
+    pub parsed_omega_l: Option<f64>,
     pub unit_l: f64,
     pub unit_d: f64,
     pub unit_t: f64,
@@ -2017,6 +2020,9 @@ impl Default for RamsesInfoHeader {
             h0: 67.74,
             omega_m: 0.3089,
             omega_l: 0.6911,
+            parsed_h0: None,
+            parsed_omega_m: None,
+            parsed_omega_l: None,
             unit_l: 100.0 * KPC_CM,
             unit_d: 1.0e-24,
             unit_t: 100.0 * KPC_CM / 1.0e7,
@@ -2027,9 +2033,6 @@ impl Default for RamsesInfoHeader {
 #[derive(Debug, Default, Clone, Copy)]
 struct RamsesHeaderPresence {
     has_info_keys: bool,
-    has_h0: bool,
-    has_omega_m: bool,
-    has_omega_l: bool,
 }
 
 fn parse_ramses_info_inner(
@@ -2110,19 +2113,19 @@ fn parse_ramses_info_inner(
                 "h0" => {
                     if let Some(x) = parse_pos(&key, &val_str)? {
                         hdr.h0 = x;
-                        pres.has_h0 = true;
+                        hdr.parsed_h0 = Some(x);
                     }
                 }
                 "omega_m" => {
                     if let Some(x) = parse_nonneg(&key, &val_str)? {
                         hdr.omega_m = x;
-                        pres.has_omega_m = true;
+                        hdr.parsed_omega_m = Some(x);
                     }
                 }
                 "omega_l" => {
                     if let Some(x) = parse_nonneg(&key, &val_str)? {
                         hdr.omega_l = x;
-                        pres.has_omega_l = true;
+                        hdr.parsed_omega_l = Some(x);
                     }
                 }
                 "unit_l" => {
@@ -2176,7 +2179,7 @@ pub fn parse_ramses_dataset(
         }
     };
 
-    let (hdr, pres) = parse_ramses_info_inner(header_part, true)?;
+    let (hdr, _pres) = parse_ramses_info_inner(header_part, true)?;
     let unit_v = hdr.unit_l / hdr.unit_t;
     let unit_m = hdr.unit_d * hdr.unit_l.powi(3);
     let redshift = if hdr.aexp > 0.0 && hdr.aexp <= 1.0 {
@@ -2193,12 +2196,15 @@ pub fn parse_ramses_dataset(
     units.unit_mass_g = unit_m;
     units.scale_factor_a = hdr.aexp;
     units.hubble_h = if hdr.h0 > 1.0 { hdr.h0 / 100.0 } else { hdr.h0 };
+    units.cosmology = match (hdr.parsed_h0, hdr.parsed_omega_m, hdr.parsed_omega_l) {
+        (Some(h0), Some(om), Some(ol)) if hdr.aexp < 1.0 || om > 0.0 => {
+            let h_little = if h0 > 1.0 { h0 / 100.0 } else { h0 };
+            crate::cosmology::FlatLcdmCosmology::from_header(h_little, om, ol)
+        }
+        _ => None,
+    };
     units.comoving_a_scaling = false; // RAMSES unit_l, unit_d, unit_t are already physical CGS at aexp!
     units.little_h_scaling = false;
-    if pres.has_h0 && pres.has_omega_m && pres.has_omega_l && (hdr.aexp < 1.0 || hdr.omega_m > 0.0) {
-        units.cosmology =
-            crate::cosmology::FlatLcdmCosmology::from_header(units.hubble_h, hdr.omega_m, hdr.omega_l);
-    }
 
     let (mut columns, mut column_units, column_dtypes) = if !table_part.trim().is_empty() {
         parse_raw_delimited_columns(table_part, None)?
@@ -2519,6 +2525,17 @@ pub fn parse_enzo_dataset(
         1.0
     };
     units.hubble_h = hubble;
+    units.cosmology = if is_cosmological {
+        match (header_h, header_omega_m, header_omega_l) {
+            (Some(h), Some(om), Some(ol)) => {
+                let h_little = if h > 1.0 { h / 100.0 } else { h };
+                crate::cosmology::FlatLcdmCosmology::from_header(h_little, om, ol)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     units.comoving_a_scaling = false; // Enzo LengthUnits/DensityUnits are physical CGS at current z
     units.little_h_scaling = false;
     units.cosmology = if is_cosmological {
@@ -8309,6 +8326,94 @@ label,x,y,z,n_H,T_K
         .unwrap();
         assert!(!is_native_snapshot_path(&info_path));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r23_ramses_and_enzo_header_cosmology_reaches_gas_snapshot() {
+        // RAMSES with explicit H0 / omega_m / omega_l (non-Planck18, physical CGS units at aexp)
+        let ramses_with_cosmo = "\
+ncpu        =      1
+ndim        =      3
+levelmin    =      6
+levelmax    =     12
+boxlen      =  1.000000000000000E+00
+time        =  0.000000000000000E+00
+aexp        =  5.000000000000000E-01
+H0          =  7.020000000000000E+01
+omega_m     =  2.720000000000000E-01
+omega_l     =  7.280000000000000E-01
+unit_l      =  3.085677581491367E+23
+unit_d      =  1.000000000000000E-24
+unit_t      =  3.085677581491367E+16
+# HYDRO_TABLE
+x,y,z,density,temperature,dx
+0.5,0.5,0.5,1.0,1.0e5,0.01
+";
+        let raw_r = parse_ramses_dataset(ramses_with_cosmo, "ramses_cosmo").unwrap();
+        assert!(!raw_r.inferred_units.comoving_a_scaling);
+        let c_r = raw_r
+            .inferred_units
+            .cosmology
+            .expect("RAMSES header cosmology must be parsed");
+        assert!((c_r.h0_kms_mpc - 70.2).abs() < 1e-12);
+        assert!((c_r.omega_m - 0.272).abs() < 1e-12);
+        assert!((c_r.omega_l - 0.728).abs() < 1e-12);
+        let rep_r = inspect_parsed_dataset(&raw_r, None, None).unwrap();
+        let (snap_r, _) =
+            convert_to_gas_snapshot(&raw_r, &rep_r.suggested_mapping, &rep_r.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap_r.meta.cosmology, Some(c_r));
+
+        // RAMSES omitting H0/omega_m/omega_l must NOT fabricate default TNG cosmology
+        let ramses_no_cosmo = "\
+ncpu        =      1
+ndim        =      3
+boxlen      =  1.0
+aexp        =  1.0
+unit_l      =  3.085677581491367E+23
+unit_d      =  1.000000000000000E-24
+unit_t      =  3.085677581491367E+16
+# HYDRO_TABLE
+x,y,z,density,temperature,dx
+0.5,0.5,0.5,1.0,1.0e5,0.01
+";
+        let raw_r_none = parse_ramses_dataset(ramses_no_cosmo, "ramses_no_cosmo").unwrap();
+        assert_eq!(raw_r_none.inferred_units.cosmology, None);
+
+        // Enzo cosmological run with explicit OmegaMatterNow / OmegaLambdaNow
+        let enzo_cosmo = "\
+ComovingCoordinates = 1
+CosmologyCurrentRedshift = 0.5
+CosmologyHubbleConstantNow = 0.695
+CosmologyOmegaMatterNow = 0.285
+CosmologyOmegaLambdaNow = 0.715
+LengthUnits = 3.085677581491367e23
+DensityUnits = 1.0e-27
+TimeUnits = 1.0e15
+DomainRightEdge = 1.0 1.0 1.0
+# ENZO_GRIDS
+x,y,z,Density,Temperature,dx
+0.5,0.5,0.5,1.0,1.0e5,0.01
+";
+        let raw_e = parse_enzo_dataset(enzo_cosmo, "enzo_cosmo").unwrap();
+        assert!(!raw_e.inferred_units.comoving_a_scaling);
+        let c_e = raw_e
+            .inferred_units
+            .cosmology
+            .expect("Enzo header cosmology must be parsed");
+        assert!((c_e.h0_kms_mpc - 69.5).abs() < 1e-12);
+        assert!((c_e.omega_m - 0.285).abs() < 1e-12);
+        assert!((c_e.omega_l - 0.715).abs() < 1e-12);
+        let rep_e = inspect_parsed_dataset(&raw_e, None, None).unwrap();
+        let (snap_e, _) =
+            convert_to_gas_snapshot(&raw_e, &rep_e.suggested_mapping, &rep_e.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap_e.meta.cosmology, Some(c_e));
+
+        // Enzo isolated run (ComovingCoordinates = 0) must leave cosmology = None
+        let enzo_iso = enzo_cosmo.replace("ComovingCoordinates = 1", "ComovingCoordinates = 0");
+        let raw_e_iso = parse_enzo_dataset(&enzo_iso, "enzo_iso").unwrap();
+        assert_eq!(raw_e_iso.inferred_units.cosmology, None);
     }
 
     #[test]

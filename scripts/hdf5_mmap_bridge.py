@@ -867,13 +867,37 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     }
 
 
+def _flat_cosmology_tuple(
+    hubble_h: Optional[float],
+    omega_m: Optional[float],
+    omega_lambda: Optional[float],
+) -> Optional[tuple[float, float, float]]:
+    """Return `(H0_kms_Mpc, omega_m, omega_l)` matching Rust `FlatLcdmCosmology::from_header`."""
+    if hubble_h is None or omega_m is None or omega_lambda is None:
+        return None
+    try:
+        h = float(hubble_h)
+        om = float(omega_m)
+        ol = float(omega_lambda)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(h) and math.isfinite(om) and math.isfinite(ol)):
+        return None
+    if not (0.0 < h < 2.0 and 0.0 < om <= 1.0 and ol >= 0.0):
+        return None
+    if abs(om + ol - 1.0) > 1.0e-3:
+        return None
+    return (100.0 * h, om, 1.0 - om)
+
+
 def _extract_cosmology_and_box(
     f,
     sim_code: str,
     units: Optional[dict[str, Any]] = None,
 ) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
-    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Cosmology/hydro."""
+    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Parameters/Cosmology/hydro."""
     header = f["Header"].attrs if "Header" in f else {}
+    params = f["Parameters"].attrs if "Parameters" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
     hydro_attrs = f["hydro"].attrs if (sim_code == "RAMSES" and "hydro" in f) else {}
     if units is None:
@@ -882,21 +906,29 @@ def _extract_cosmology_and_box(
     # Non-comoving (isolated) runs and RAMSES physical CGS /hydro runs use no a or 1/h length scaling.
     a_s, h_s = (a, h) if (units["comoving"] and not units.get("units_from_hydro")) else (1.0, 1.0)
 
-    omega_m = None
-    if "Omega0" in header:
-        omega_m = _attr_float(header["Omega0"], 0.3)
-    elif "Omega_m" in cosmo:
-        omega_m = _attr_float(cosmo["Omega_m"], 0.3)
-    elif "omega_m" in hydro_attrs:
-        omega_m = _attr_float(hydro_attrs["omega_m"], 0.3)
+    def _first_finite(*candidates: tuple[Any, str]) -> Optional[float]:
+        for grp, key in candidates:
+            if key in grp:
+                val = _attr_float(grp[key], None)
+                if val is not None:
+                    return val
+        return None
 
-    omega_lambda = None
-    if "OmegaLambda" in header:
-        omega_lambda = _attr_float(header["OmegaLambda"], 0.7)
-    elif "Omega_lambda" in cosmo:
-        omega_lambda = _attr_float(cosmo["Omega_lambda"], 0.7)
-    elif "omega_l" in hydro_attrs:
-        omega_lambda = _attr_float(hydro_attrs["omega_l"], 0.7)
+    om_cands: list[tuple[Any, str]] = [
+        (header, "Omega0"),
+        (params, "Omega0"),
+        (cosmo, "Omega_m"),
+    ]
+    ol_cands: list[tuple[Any, str]] = [
+        (header, "OmegaLambda"),
+        (params, "OmegaLambda"),
+        (cosmo, "Omega_lambda"),
+    ]
+    if hydro_attrs:
+        om_cands.append((hydro_attrs, "omega_m"))
+        ol_cands.append((hydro_attrs, "omega_l"))
+    omega_m = _first_finite(*om_cands)
+    omega_lambda = _first_finite(*ol_cands)
 
     if "BoxSize" in header:
         box_raw = _attr_float(header["BoxSize"], 1000.0)
@@ -3019,6 +3051,11 @@ def load_parttype0_multifile(
         (float(yhat[0]), float(yhat[1]), float(yhat[2])),
         (float(lhat[0]), float(lhat[1]), float(lhat[2])),
     )
+    cosmology = (
+        _flat_cosmology_tuple(h, omega_m, omega_lambda)
+        if units_info["comoving"] and units_info["h_from_header"]
+        else None
+    )
     meta = {
         "num_cells": n,
         "redshift": z,
@@ -3029,6 +3066,7 @@ def load_parttype0_multifile(
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
         "lhat": (0.0, 0.0, 1.0),
+        "cosmology": cosmology,
         "vsys_kms": (0.0, 0.0, 0.0),
         "file_to_local_basis": file_to_local_basis,
     }
@@ -3092,7 +3130,7 @@ def load_parttype0_multifile(
         "sampling": "blocks" if block_sampled else ("stride" if strided_by_budget else "full"),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
-        # Header cosmology for z(s), dX and the Hubble flow on the Rust side (CGS1 has no slot).
+        # Header cosmology for z(s), dX and the Hubble flow (also encoded in the CGS1 v4 trailer).
         "hubble": float(h) if units_info["h_from_header"] else None,
         "omega_m": None if omega_m is None else float(omega_m),
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
@@ -3668,11 +3706,17 @@ def amr_cells_from_yt(
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
+        h_yt = float(ds.hubble_constant)
+        om_yt = float(ds.omega_matter)
+        ol_yt = float(ds.omega_lambda)
+        cosmo_yt = _flat_cosmology_tuple(h_yt, om_yt, ol_yt)
+        if cosmo_yt is not None:
+            meta["cosmology"] = cosmo_yt
         stats.update(
             comoving=True,
-            hubble=float(ds.hubble_constant),
-            omega_m=float(ds.omega_matter),
-            omega_lambda=float(ds.omega_lambda),
+            hubble=h_yt,
+            omega_m=om_yt,
+            omega_lambda=ol_yt,
         )
     return meta, arrays, None, stats
 
@@ -3709,6 +3753,24 @@ def write_cgs1(
         flags |= CGS1_FLAG_BLACK_HOLES
     if meta.get("periodic"):
         flags |= CGS1_FLAG_PERIODIC
+    cosmology: Optional[tuple[float, float, float]] = None
+    raw_cosmo = meta.get("cosmology")
+    if raw_cosmo is not None and len(raw_cosmo) == 3:
+        try:
+            h0_c, om_c, ol_c = float(raw_cosmo[0]), float(raw_cosmo[1]), float(raw_cosmo[2])
+        except (TypeError, ValueError):
+            h0_c = om_c = ol_c = float("nan")
+        if (
+            math.isfinite(h0_c)
+            and 0.0 < h0_c < 200.0
+            and math.isfinite(om_c)
+            and 0.0 < om_c <= 1.0
+            and math.isfinite(ol_c)
+            and ol_c >= 0.0
+            and abs(om_c + ol_c - 1.0) <= 1.0e-3
+        ):
+            cosmology = (h0_c, om_c, 1.0 - om_c)
+            flags |= CGS1_FLAG_COSMOLOGY
     if meta.get("vsys_kms") is not None:
         flags |= CGS1_FLAG_VSYS
     if meta.get("file_to_local_basis") is not None:
@@ -3803,7 +3865,9 @@ def write_cgs1(
             ):
                 stream.write(memoryview(black_holes[key]).tobytes())
 
-    # Optional CGS1 v4 metadata trailers
+    # Optional CGS1 v4 metadata trailers (must match crates/cgs-core/src/snapshot.rs order)
+    if flags & CGS1_FLAG_COSMOLOGY and cosmology is not None:
+        stream.write(struct.pack("<3d", cosmology[0], cosmology[1], cosmology[2]))
     if flags & CGS1_FLAG_VSYS:
         vs = meta["vsys_kms"]
         stream.write(struct.pack("<3d", float(vs[0]), float(vs[1]), float(vs[2])))
