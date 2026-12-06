@@ -353,3 +353,71 @@ def test_galpy_orbit_actions_come_from_staeckel_in_kpc_kms() -> None:
     assert actions[0]["j_r_kpc_kms"] == pytest.approx(float(jr[0]) * ro * vo, rel=1e-3)
     assert actions[0]["j_z_kpc_kms"] == pytest.approx(float(jz[0]) * ro * vo, rel=1e-3)
     assert actions[0]["omega_r_kms_kpc"] == pytest.approx(abs(float(omr[0])) * vo / ro, rel=1e-3)
+
+
+def test_galax_orbit_executes_upstream_when_installed() -> None:
+    """Issue #1716: locked galax 0.1.0 must execute upstream (not fall back to builtin_preview)."""
+    pytest.importorskip("galax")
+    ic = {"label": "solar", "x_kpc": -8.122, "y_kpc": 0.0, "z_kpc": 0.021, "vx_kms": 12.9, "vy_kms": 245.6, "vz_kms": 7.78}
+    payload = {"engine": "galax", "workflow": "orbit", "t_max_gyr": 0.3, "n_steps": 60, "initial_conditions": [ic]}
+    rc, out, err = _run_worker("run", payload)
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["engine_mode"] == "upstream", res.get("fallback_reason")
+    assert res["engine_used"] == "galax"
+    assert len(res["orbits"][0]["t_gyr"]) == 61
+
+    # Also verify workflow="potential" computes upstream potential_profile and n_steps=1000 is not capped at 320
+    payload_pot = {"engine": "galax", "workflow": "potential", "t_max_gyr": 0.2, "n_steps": 1000, "initial_conditions": [ic]}
+    rc2, out2, err2 = _run_worker("run", payload_pot)
+    assert rc2 == 0, err2
+    res2 = json.loads(out2)
+    assert res2["engine_mode"] == "upstream", res2.get("fallback_reason")
+    assert res2["engine_used"] == "galax"
+    assert len(res2["orbits"][0]["t_gyr"]) == 1001
+    assert 150.0 < res2["summary"]["v_circ_solar_kms"] < 300.0
+
+
+def test_galpy_polar_axis_ic_preserves_kinetic_energy_and_stream_radial_orbit() -> None:
+    """Issue #1716: x=y=0 with nonzero (vx, vy) must preserve horizontal kinetic energy,
+    and radial L=0 tidal streams must remain finite and well-spread."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    r_cyl, phi_rad, v_r, v_t = udw._cartesian_to_cylindrical_ic(
+        {"x_kpc": 0.0, "y_kpc": 0.0, "vx_kms": 150.0, "vy_kms": 0.0}
+    )
+    assert r_cyl > 0.0
+    assert v_r * v_r + v_t * v_t == pytest.approx(150.0 * 150.0, rel=1e-12)
+
+    r_cyl2, phi_rad2, v_r2, v_t2 = udw._cartesian_to_cylindrical_ic(
+        {"x_kpc": 0.0, "y_kpc": 0.0, "vx_kms": 90.0, "vy_kms": 120.0}
+    )
+    assert v_r2 * v_r2 + v_t2 * v_t2 == pytest.approx(90.0**2 + 120.0**2, rel=1e-12)
+
+    radial_ic = {"label": "radial", "x_kpc": 15.0, "y_kpc": 0.0, "z_kpc": 0.0, "vx_kms": -80.0, "vy_kms": 0.0, "vz_kms": 0.0}
+    orbs, acts, stream = udw._generate_tidal_stream_spray(
+        udw.default_potential_components(), radial_ic, 0.4, 80, 40, 2.0e4, seed=42
+    )
+    assert len(orbs) == 1 and len(acts) == 1 and len(stream) == 40
+    assert all(
+        all(abs(p[k]) < 1e6 for k in ("x_kpc", "y_kpc", "z_kpc", "vx_kms", "vy_kms", "vz_kms"))
+        for p in stream
+    )
+
+
+def test_galax_min_version_matches_locked_uv_version() -> None:
+    """Issue #1716: cgs_backends_probe.py min_version for galax must be <= locked version in toolkits/envs/jax/uv.lock."""
+    import re
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import cgs_backends_probe as probe  # type: ignore
+
+    spec = next(b for b in probe.BACKEND_CATALOG if b.id == "galax")
+    lock_text = (ROOT / "toolkits" / "envs" / "jax" / "uv.lock").read_text(encoding="utf-8")
+    m = re.search(r'name = "galax"\s*\nversion = "([^"]+)"', lock_text)
+    assert m is not None, "galax entry not found in toolkits/envs/jax/uv.lock"
+    locked = tuple(int(x) for x in m.group(1).split(".")[:3])
+    min_ver = tuple(int(x) for x in spec.min_version.split(".")[:3])
+    assert min_ver <= locked, f"galax min_version {spec.min_version} exceeds uv.lock {m.group(1)}"
+

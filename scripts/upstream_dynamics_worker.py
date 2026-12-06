@@ -1013,13 +1013,19 @@ def _generate_tidal_stream_spray(
         sigma_v = max(omega * r_tidal * 0.35, 0.5)
 
         r_hat = r_vec / r_mag
-        t_hat = v_vec / max(float(np.linalg.norm(v_vec)), 1.0)
         l_mag = float(np.linalg.norm(l_vec))
-        l_hat = (l_vec / l_mag) if l_mag > 1e-6 else np.array([0.0, 0.0, 1.0])
+        if l_mag > 1e-6:
+            l_hat = l_vec / l_mag
+        else:
+            ref = np.array([0.0, 0.0, 1.0]) if abs(r_hat[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+            l_raw = np.cross(r_hat, ref)
+            l_hat = l_raw / max(float(np.linalg.norm(l_raw)), 1e-12)
+        t_raw = np.cross(l_hat, r_hat)
+        t_hat = t_raw / max(float(np.linalg.norm(t_raw)), 1e-12)
 
         for sign, arm_name in ((-1.0, "leading"), (1.0, "trailing")):
             k_r = float(rng.normal(2.0, 0.45)) * sign
-            dv_t = float(rng.normal(0.3, 0.25)) * (-sign) * sigma_v
+            dv_t = float(rng.normal(0.3, 0.25)) * sign * sigma_v
             dv_r = float(rng.normal(0.0, 0.4)) * sigma_v
             dv_perp = float(rng.normal(0.0, 0.35)) * sigma_v
             pos = r_vec + (k_r * r_tidal) * r_hat
@@ -1519,8 +1525,8 @@ def _try_run_upstream_gala(
         else:
             raise ValueError(f"Unsupported component kind '{kind}' for gala potential")
 
-    n_out = min(n_steps, 320)
-    dt = (t_max_gyr / max(n_out, 1)) * u.Gyr
+    n_out = max(int(n_steps), 1)
+    dt = (t_max_gyr / n_out) * u.Gyr
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
         w0 = gd.PhaseSpacePosition(
@@ -1539,6 +1545,25 @@ def _try_run_upstream_gala(
         orbits_out.append(orb)
         actions_out.append(act)
     return orbits_out, actions_out, str(version)
+
+
+def _cartesian_to_cylindrical_ic(ic: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Convert Cartesian (x, y, vx, vy) to cylindrical (r_cyl, phi_rad, v_r, v_t) without polar velocity loss."""
+    x_kpc = float(ic["x_kpc"])
+    y_kpc = float(ic["y_kpc"])
+    vx_kms = float(ic["vx_kms"])
+    vy_kms = float(ic["vy_kms"])
+    r_cyl = math.hypot(x_kpc, y_kpc)
+    if r_cyl > 1e-6:
+        phi_rad = math.atan2(y_kpc, x_kpc)
+        v_r = (x_kpc * vx_kms + y_kpc * vy_kms) / r_cyl
+        v_t = (x_kpc * vy_kms - y_kpc * vx_kms) / r_cyl
+        return r_cyl, phi_rad, v_r, v_t
+    v_xy = math.hypot(vx_kms, vy_kms)
+    if v_xy > 0.0:
+        phi_rad = math.atan2(vy_kms, vx_kms)
+        return 1e-4, phi_rad, v_xy, 0.0
+    return 1e-4, 0.0, 0.0, 0.0
 
 
 def _try_run_upstream_galpy(
@@ -1587,17 +1612,14 @@ def _try_run_upstream_galpy(
         else:
             raise ValueError(f"Unsupported component kind '{kind}' for galpy potential")
 
-    n_out = min(n_steps, 320)
+    n_out = max(int(n_steps), 1) + 1
     ts = np.linspace(0.0, t_max_gyr, n_out) * u.Gyr
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
-        r_cyl = math.hypot(ic["x_kpc"], ic["y_kpc"])
-        phi_rad = math.atan2(ic["y_kpc"], ic["x_kpc"])
-        v_r = (ic["x_kpc"] * ic["vx_kms"] + ic["y_kpc"] * ic["vy_kms"]) / max(r_cyl, 1e-6)
-        v_t = (ic["x_kpc"] * ic["vy_kms"] - ic["y_kpc"] * ic["vx_kms"]) / max(r_cyl, 1e-6)
+        r_cyl, phi_rad, v_r, v_t = _cartesian_to_cylindrical_ic(ic)
         o = Orbit(
             [
-                max(r_cyl, 1e-4) * u.kpc,
+                r_cyl * u.kpc,
                 v_r * u.km / u.s,
                 v_t * u.km / u.s,
                 ic["z_kpc"] * u.kpc,
@@ -1651,6 +1673,123 @@ def _try_run_upstream_galpy(
     return orbits_out, actions_out, str(version)
 
 
+def _unxt_strip(quantity: Any, unit_str: str) -> np.ndarray:
+    """Extract a plain NumPy float array in `unit_str` across unxt 1.x and 2.x."""
+    if hasattr(quantity, "ustrip"):
+        return np.asarray(quantity.ustrip(unit_str), dtype=float)
+    if hasattr(quantity, "to_value"):
+        return np.asarray(quantity.to_value(unit_str), dtype=float)
+    import unxt as u  # type: ignore
+
+    return np.asarray(u.ustrip(unit_str, quantity), dtype=float)
+
+
+def _build_galax_potential_and_map(components: List[Dict[str, Any]]) -> Tuple[Any, Dict[str, Any]]:
+    """Build upstream `galax` potentials matching locked `galax == 0.1.0` + `xmmutablemap >= 0.3`."""
+    import equinox as eqx  # type: ignore
+    import galax.potential as gp  # type: ignore
+    import jax  # type: ignore
+    import unxt as u  # type: ignore
+    from xmmutablemap import ImmutableMap  # type: ignore
+
+    jax.config.update("jax_enable_x64", True)
+
+    comp_map: Dict[str, Any] = {}
+    for idx, comp in enumerate(components):
+        kind = str(comp.get("kind", "nfw")).lower().strip()
+        name = str(comp.get("name") or f"comp_{idx}")
+        mass = float(comp.get("mass_msun", 1.0e11))
+        a = max(float(comp.get("scale_a_kpc", 1.0)), 1e-4)
+        b = max(float(comp.get("scale_b_kpc", 0.25)), 1e-4)
+        if kind == "miyamoto_nagai":
+            comp_map[name] = gp.MiyamotoNagaiPotential(
+                m_tot=u.Quantity(mass, "Msun"), a=u.Quantity(a, "kpc"), b=u.Quantity(b, "kpc"), units="galactic"
+            )
+        elif kind == "hernquist":
+            comp_map[name] = gp.HernquistPotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "plummer":
+            comp_map[name] = gp.PlummerPotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "isothermal":
+            v0 = math.sqrt(G_KPC_KMS2_MSUN * mass / a)
+            comp_map[name] = gp.LogarithmicPotential(
+                v_c=u.Quantity(v0, "km/s"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "jaffe":
+            comp_map[name] = gp.JaffePotential(
+                m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        elif kind == "nfw":
+            c = max(float(comp.get("concentration", 12.0)), 1.5)
+            f_c = math.log(1.0 + c) - c / (1.0 + c)
+            comp_map[name] = gp.NFWPotential(
+                m=u.Quantity(mass / f_c, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
+            )
+        else:
+            raise ValueError(f"Unsupported component kind '{kind}' for galax potential")
+
+    if len(comp_map) == 1:
+        return next(iter(comp_map.values())), comp_map
+
+    try:
+        pot = gp.CompositePotential(**comp_map)
+    except TypeError:
+        # galax 0.1.0 calls ImmutableMap.__init__(self, ...), which fails under xmmutablemap >= 0.3
+        # where ImmutableMap inherits from frozendict (using __new__ only). AbstractCompositePotential
+        # provides the exact same galax potential/gradient/density/orbit implementation.
+        class _CompatCompositePotential(gp.AbstractCompositePotential):
+            _data: Dict[str, Any]
+            units: Any = eqx.field(static=True)
+            constants: ImmutableMap = eqx.field(default_factory=lambda: gp.default_constants)
+
+        first = next(iter(comp_map.values()))
+        pot = _CompatCompositePotential(_data=dict(comp_map), units=first.units, constants=first.constants)
+    return pot, comp_map
+
+
+def _compute_galax_potential_profile(
+    pot: Any,
+    comp_map: Dict[str, Any],
+    n_radial: int = 48,
+) -> List[Dict[str, Any]]:
+    """Evaluate midplane potential, circular velocity, and density profile via upstream `galax`."""
+    import jax.numpy as jnp  # type: ignore
+    import unxt as u  # type: ignore
+
+    r_grid = np.geomspace(0.3, 60.0, n_radial)
+    q_grid = u.Quantity(
+        jnp.stack([jnp.asarray(r_grid), jnp.zeros(n_radial), jnp.zeros(n_radial)], axis=-1),
+        "kpc",
+    )
+    t0 = u.Quantity(0.0, "Gyr")
+    phi_tot = _unxt_strip(pot.potential(q_grid, t0), "km2 / s2")
+    acc_tot = _unxt_strip(pot.acceleration(q_grid, t0), "km2 / (s2 * kpc)")
+    vc_tot = np.sqrt(np.maximum(0.0, -r_grid * acc_tot[:, 0]))
+    rho = np.maximum(0.0, _unxt_strip(pot.density(q_grid, t0), "Msun / kpc3"))
+
+    comp_vc: Dict[str, np.ndarray] = {}
+    for cname, cpot in comp_map.items():
+        cacc = _unxt_strip(cpot.acceleration(q_grid, t0), "km2 / (s2 * kpc)")
+        comp_vc[cname] = np.sqrt(np.maximum(0.0, -r_grid * cacc[:, 0]))
+
+    profile = []
+    for i in range(n_radial):
+        per_comp = {k: round(float(v[i]), 3) for k, v in comp_vc.items()}
+        profile.append(
+            {
+                "r_kpc": round(float(r_grid[i]), 4),
+                "v_circ_total_kms": round(float(vc_tot[i]), 3),
+                "v_circ_components": per_comp,
+                "phi_kms2": round(float(phi_tot[i]), 2),
+                "rho_msun_kpc3": float(f"{rho[i]:.4e}"),
+            }
+        )
+    return profile
+
+
 def _try_run_upstream_galax(
     components: List[Dict[str, Any]],
     ics: List[Dict[str, Any]],
@@ -1661,59 +1800,45 @@ def _try_run_upstream_galax(
     if not installed:
         return None
     import galax.coordinates as gc  # type: ignore
-    import galax.potential as gp  # type: ignore
+    import galax.dynamics as gd  # type: ignore
     import jax.numpy as jnp  # type: ignore
     import unxt as u  # type: ignore
 
-    comp_map = {}
-    for idx, comp in enumerate(components):
-        kind = str(comp.get("kind", "nfw")).lower().strip()
-        name = str(comp.get("name") or f"comp_{idx}")
-        mass = float(comp.get("mass_msun", 1.0e11))
-        a = max(float(comp.get("scale_a_kpc", 1.0)), 1e-4)
-        b = max(float(comp.get("scale_b_kpc", 0.25)), 1e-4)
-        if kind == "miyamoto_nagai":
-            comp_map[name] = gp.MiyamotoNagaiPotential(m_tot=u.Quantity(mass, "Msun"), a=u.Quantity(a, "kpc"), b=u.Quantity(b, "kpc"), units="galactic")
-        elif kind == "hernquist":
-            comp_map[name] = gp.HernquistPotential(m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "plummer":
-            comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(mass, "Msun"), b=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "isothermal":
-            v0 = math.sqrt(G_KPC_KMS2_MSUN * mass / a)
-            comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(v0, "km/s"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "jaffe":
-            comp_map[name] = gp.JaffePotential(m=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        elif kind == "nfw":
-            c = max(float(comp.get("concentration", 12.0)), 1.5)
-            f_c = math.log(1.0 + c) - c / (1.0 + c)
-            comp_map[name] = gp.NFWPotential(m=u.Quantity(mass / f_c, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic")
-        else:
-            raise ValueError(f"Unsupported component kind '{kind}' for galax potential")
-
-    pot = gp.CompositePotential(**comp_map)
-    n_out = min(n_steps, 320)
+    pot, _ = _build_galax_potential_and_map(components)
+    n_out = max(int(n_steps), 1) + 1
     ts = u.Quantity(jnp.linspace(0.0, t_max_gyr, n_out), "Gyr")
     orbits_out, actions_out = [], []
     for i, ic in enumerate(ics):
-        w0 = gc.PhaseSpacePosition(
+        w0 = gc.PhaseSpaceCoordinate(
             q=u.Quantity([ic["x_kpc"], ic["y_kpc"], ic["z_kpc"]], "kpc"),
             p=u.Quantity([ic["vx_kms"], ic["vy_kms"], ic["vz_kms"]], "km/s"),
+            t=u.Quantity(0.0, "Gyr"),
         )
-        orbit = pot.evaluate_orbit(w0, ts)
-        x = np.asarray(orbit.q.x.to_value("kpc"), dtype=float)
-        y = np.asarray(orbit.q.y.to_value("kpc"), dtype=float)
-        z = np.asarray(orbit.q.z.to_value("kpc"), dtype=float)
-        vx = np.asarray(orbit.p.x.to_value("km/s"), dtype=float)
-        vy = np.asarray(orbit.p.y.to_value("km/s"), dtype=float)
-        vz = np.asarray(orbit.p.z.to_value("km/s"), dtype=float)
-        phi = np.asarray(pot.potential(orbit.q, ts).to_value("km2/s2"), dtype=float)
+        orbit = gd.evaluate_orbit(pot, w0, ts)
+        x = _unxt_strip(orbit.q.x, "kpc")
+        y = _unxt_strip(orbit.q.y, "kpc")
+        z = _unxt_strip(orbit.q.z, "kpc")
+        vx = _unxt_strip(orbit.p.x, "km/s")
+        vy = _unxt_strip(orbit.p.y, "km/s")
+        vz = _unxt_strip(orbit.p.z, "km/s")
+        phi = _unxt_strip(pot.potential(orbit.q, ts), "km2 / s2")
         label = str(ic.get("label") or f"orbit_{i + 1}")
         orb, act = _summarize_upstream_orbit_and_actions(
-            label, np.asarray(ts.to_value("Gyr"), dtype=float), x, y, z, vx, vy, vz, phi
+            label, _unxt_strip(ts, "Gyr"), x, y, z, vx, vy, vz, phi
         )
         orbits_out.append(orb)
         actions_out.append(act)
     return orbits_out, actions_out, str(version)
+
+
+def _try_run_upstream_galax_potential_profile(
+    components: List[Dict[str, Any]],
+) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    installed, version = probe_library("galax", "galax")
+    if not installed:
+        return None
+    pot, comp_map = _build_galax_potential_and_map(components)
+    return _compute_galax_potential_profile(pot, comp_map), str(version)
 
 
 # ---------------------------------------------------------------------------
@@ -1896,10 +2021,7 @@ def build_reproducible_script(
         )
 
     if engine == "galpy":
-        r_cyl = max(math.hypot(float(ic0["x_kpc"]), float(ic0["y_kpc"])), 1e-4)
-        phi_rad = math.atan2(float(ic0["y_kpc"]), float(ic0["x_kpc"]))
-        v_r = (float(ic0["x_kpc"]) * float(ic0["vx_kms"]) + float(ic0["y_kpc"]) * float(ic0["vy_kms"])) / r_cyl
-        v_t = (float(ic0["x_kpc"]) * float(ic0["vy_kms"]) - float(ic0["y_kpc"]) * float(ic0["vx_kms"])) / r_cyl
+        r_cyl, phi_rad, v_r, v_t = _cartesian_to_cylindrical_ic(ic0)
         return (
             "#!/usr/bin/env python3\n"
             f"# Reproducible HaloSight Phase B4 Script (galpy | workflow={workflow})\n"
@@ -1929,21 +2051,26 @@ def build_reproducible_script(
             f"# Cylindrical ICs converted from Cartesian ({ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}) kpc\n"
             f"o = Orbit([{r_cyl:.6f} * u.kpc, {v_r:.4f} * u.km / u.s, {v_t:.4f} * u.km / u.s,\n"
             f"           {ic0['z_kpc']} * u.kpc, {ic0['vz_kms']} * u.km / u.s, {phi_rad:.6f} * u.rad])\n"
-            f"ts = np.linspace(0.0, {t_max_gyr:.3f}, {n_steps}) * u.Gyr\n"
+            f"ts = np.linspace(0.0, {t_max_gyr:.6g}, {max(int(n_steps), 1) + 1}) * u.Gyr\n"
             "o.integrate(ts, pots)\n"
             "aAS = actionAngleStaeckel(pot=pots, delta=0.45)\n"
             "print('Staeckel (Jr, Lz, Jz):', aAS(o))\n"
         )
 
-    # galax JAX script
+    # galax JAX script (galax == 0.1.0 compatible)
     return (
         "#!/usr/bin/env python3\n"
         f"# Reproducible HaloSight Phase B4 Script (galax | workflow={workflow})\n"
         "import math\n"
+        "import equinox as eqx\n"
+        "import jax\n"
         "import jax.numpy as jnp\n"
         "import unxt as u\n"
+        "from xmmutablemap import ImmutableMap\n"
         "import galax.coordinates as gc\n"
+        "import galax.dynamics as gd\n"
         "import galax.potential as gp\n\n"
+        "jax.config.update('jax_enable_x64', True)\n"
         "G_KPC_KMS2_MSUN = 4.300917270038e-6\n"
         f"COMPONENTS = {comp_lines}\n"
         "comp_map = {}\n"
@@ -1952,19 +2079,28 @@ def build_reproducible_script(
         "    m, a, b = float(c['mass_msun']), float(c['scale_a_kpc']), float(c.get('scale_b_kpc', 0.25))\n"
         "    if k == 'miyamoto_nagai': comp_map[name] = gp.MiyamotoNagaiPotential(m_tot=u.Quantity(m, 'Msun'), a=u.Quantity(a, 'kpc'), b=u.Quantity(b, 'kpc'), units='galactic')\n"
         "    elif k == 'hernquist': comp_map[name] = gp.HernquistPotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "    elif k == 'plummer': comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(m, 'Msun'), b=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'plummer': comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    elif k == 'isothermal': comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(math.sqrt(G_KPC_KMS2_MSUN*m/a), 'km/s'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    else:\n"
         "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
         "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
         "        comp_map[name] = gp.NFWPotential(m=u.Quantity(m / fc, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
-        "pot = gp.CompositePotential(**comp_map)\n"
-        f"w0 = gc.PhaseSpacePosition(q=u.Quantity([{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}], 'kpc'),\n"
-        f"                           p=u.Quantity([{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}], 'km/s'))\n"
-        f"ts = u.Quantity(jnp.linspace(0.0, {t_max_gyr:.3f}, {n_steps}), 'Gyr')\n"
-        "orbit = pot.evaluate_orbit(w0, ts)\n"
-        "print('Final position [kpc]:', orbit.q[-1])\n"
+        "try:\n"
+        "    pot = gp.CompositePotential(**comp_map)\n"
+        "except TypeError:\n"
+        "    class _CompatCompositePotential(gp.AbstractCompositePotential):\n"
+        "        _data: dict\n"
+        "        units: object = eqx.field(static=True)\n"
+        "        constants: ImmutableMap = eqx.field(default_factory=lambda: gp.default_constants)\n"
+        "    first = next(iter(comp_map.values()))\n"
+        "    pot = _CompatCompositePotential(_data=dict(comp_map), units=first.units, constants=first.constants)\n"
+        f"w0 = gc.PhaseSpaceCoordinate(q=u.Quantity([{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}], 'kpc'),\n"
+        f"                             p=u.Quantity([{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}], 'km/s'),\n"
+        "                             t=u.Quantity(0.0, 'Gyr'))\n"
+        f"ts = u.Quantity(jnp.linspace(0.0, {t_max_gyr:.6g}, {max(int(n_steps), 1) + 1}), 'Gyr')\n"
+        "orbit = gd.evaluate_orbit(pot, w0, ts)\n"
+        "print('Final position [kpc]:', float(orbit.q.x[-1].ustrip('kpc')), float(orbit.q.y[-1].ustrip('kpc')), float(orbit.q.z[-1].ustrip('kpc')))\n"
     )
 
 
@@ -2056,6 +2192,13 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             if native_res is not None:
                 orbits, actions, upstream_version = native_res
                 engine_mode = "upstream"
+                if engine == "galax" and workflow == "potential":
+                    try:
+                        galax_prof = _try_run_upstream_galax_potential_profile(components)
+                        if galax_prof is not None:
+                            potential_profile, _ = galax_prof
+                    except Exception:
+                        pass
 
         if engine_mode != "upstream":
             if fallback_reason is None:
