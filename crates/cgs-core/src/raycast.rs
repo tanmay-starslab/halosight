@@ -92,8 +92,11 @@ impl SpatialIndex {
             if snapshot.hsml_kpc[i] > max_hsml {
                 max_hsml = snapshot.hsml_kpc[i];
             }
-            max_gas_vol = max_gas_vol
-                .max(crate::clipmap::cell_gas_volume_kpc3(snapshot.mass_msun[i], snapshot.nh_cm3[i]));
+            max_gas_vol = max_gas_vol.max(crate::clipmap::cell_gas_volume_kpc3(
+                snapshot.mass_msun[i],
+                snapshot.nh_cm3[i],
+                snapshot.cell_x_h(i),
+            ));
             let h = support_pad(snapshot.hsml_kpc[i]);
             for a in 0..3 {
                 support_min[a] = support_min[a].min(p[a] as f64 - h);
