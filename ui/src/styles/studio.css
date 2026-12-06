@@ -3952,6 +3952,24 @@ input[type='range']::-webkit-slider-thumb:hover {
     cursor: row-resize;
   }
 
+  .split-divider::after {
+    top: 4px;
+    bottom: auto;
+    left: 0;
+    right: 0;
+    width: auto;
+    height: 1px;
+    transition: background-color 160ms var(--ease-flow), height 160ms var(--ease-flow);
+  }
+
+  .split-divider:hover::after,
+  .split-divider.dragging::after {
+    width: auto;
+    height: 2px;
+    top: 3.5px;
+    left: 0;
+  }
+
   .split-pane {
     width: 100%;
     min-height: 110px;
