@@ -682,6 +682,7 @@ pub fn compute_radial_profiles(
     let n_cells = snap.len();
     let redshift = snap.meta.redshift.max(0.0);
     let center = snap.effective_center_kpc();
+    let v_bulk = snap.bulk_velocity_kms();
     let lhat = normalize_axis(snap.meta.lhat);
 
     // Determine R200c, R500c, M200c
@@ -802,9 +803,10 @@ pub fn compute_radial_profiles(
                 let start = chunk_idx * CHUNK;
                 let end = (start + CHUNK).min(n_cells);
                 for i in start..end {
-                    let dx = x_slice[i] as f64 - center[0];
-                    let dy = y_slice[i] as f64 - center[1];
-                    let dz = z_slice[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [x_slice[i] as f64, y_slice[i] as f64, z_slice[i] as f64],
+                        center,
+                    );
                     let r2 = dx * dx + dy * dy + dz * dz;
                     if !r2.is_finite() || r2 <= 0.0 || r2 > r_active_max_sq {
                         continue;
@@ -953,10 +955,10 @@ pub fn compute_radial_profiles(
                     sh.ne_samples.push(ne as f32);
                     sh.k_samples.push(k_cell as f32);
 
-                    // Radial velocity & multi-phase mass flux
-                    let vx = vx_slice[i] as f64;
-                    let vy = vy_slice[i] as f64;
-                    let vz = vz_slice[i] as f64;
+                    // Radial velocity & multi-phase mass flux (halo rest frame)
+                    let vx = vx_slice[i] as f64 - v_bulk[0];
+                    let vy = vy_slice[i] as f64 - v_bulk[1];
+                    let vz = vz_slice[i] as f64 - v_bulk[2];
                     let v_rad = (dx * vx + dy * vy + dz * vz) / r2.sqrt();
                     if v_rad.is_finite() {
                         let mv = mass * v_rad;
@@ -2044,6 +2046,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc: Vec::new(),
@@ -2129,6 +2133,7 @@ mod tests {
             }
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let req = RadialProfileRequest {
             n_bins: 24,
@@ -2214,6 +2219,7 @@ mod tests {
             snap.x_hi.push(0.0);
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let res = compute_radial_profiles(
             &snap,
@@ -2272,6 +2278,7 @@ mod tests {
             snap.x_hi.push(0.0);
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let res = compute_radial_profiles(
             &snap,
@@ -3084,6 +3091,56 @@ mod tests {
             assert!(b.ne_cm3.is_finite() && b.ne_cm3 > 0.0);
             assert!(b.t_mw_k.is_finite() && b.t_mw_k > 0.0);
             assert!(b.tcool_gyr.is_finite() && b.tff_gyr.is_finite());
+        }
+    }
+
+    #[test]
+    fn radial_profiles_invariant_under_bulk_velocity_boost() {
+        let mut base = make_empty_snapshot("vbulk-base", 200.0);
+        // Symmetric 6-axis shell at r = 50 kpc with pure radial outflow (+120 km/s)
+        for &(pos, vel) in &[
+            ([50.0_f32, 0.0, 0.0], [120.0_f32, 0.0, 0.0]),
+            ([-50.0, 0.0, 0.0], [-120.0, 0.0, 0.0]),
+            ([0.0, 50.0, 0.0], [0.0, 120.0, 0.0]),
+            ([0.0, -50.0, 0.0], [0.0, -120.0, 0.0]),
+            ([0.0, 0.0, 50.0], [0.0, 0.0, 120.0]),
+            ([0.0, 0.0, -50.0], [0.0, 0.0, -120.0]),
+        ] {
+            base.x_kpc.push(pos[0]);
+            base.y_kpc.push(pos[1]);
+            base.z_kpc.push(pos[2]);
+            base.vx_kms.push(vel[0]);
+            base.vy_kms.push(vel[1]);
+            base.vz_kms.push(vel[2]);
+            base.nh_cm3.push(1.0e-3);
+            base.temp_k.push(1.0e6);
+            base.metallicity_zsun.push(0.3);
+            base.hsml_kpc.push(2.0);
+            base.mass_msun.push(1.0e7);
+            base.x_hi.push(0.0);
+        }
+        base.meta.num_cells = base.len();
+
+        let mut boosted = base.clone();
+        let v_bulk = [250.0_f32, -150.0, 80.0];
+        for i in 0..boosted.len() {
+            boosted.vx_kms[i] += v_bulk[0];
+            boosted.vy_kms[i] += v_bulk[1];
+            boosted.vz_kms[i] += v_bulk[2];
+        }
+
+        let req = RadialProfileRequest {
+            n_bins: 8,
+            r_min_kpc: Some(10.0),
+            r_max_kpc: Some(200.0),
+            ..Default::default()
+        };
+        let r0 = compute_radial_profiles(&base, &req);
+        let r1 = compute_radial_profiles(&boosted, &req);
+        for (b0, b1) in r0.bins.iter().zip(r1.bins.iter()) {
+            assert!((b0.mdot_in_hot - b1.mdot_in_hot).abs() < 1e-6);
+            assert!((b0.mdot_out_hot - b1.mdot_out_hot).abs() < 1e-6);
+            assert!((b0.mdot_net_msun_yr - b1.mdot_net_msun_yr).abs() < 1e-6);
         }
     }
 }

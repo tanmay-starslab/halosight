@@ -2586,6 +2586,34 @@ use std::io::Read;
         assert_eq!(hist.log_t.counts.len(), 24);
         assert_eq!(hist.log_z.counts.len(), 24);
 
+        // 1b. POST /api/roi/histogram rejects degenerate zero-area (x0 == x1) ROI with 400
+        let bad_hist_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": 10.0,
+                "y0_kpc": -60.0,
+                "x1_kpc": 10.0,
+                "y1_kpc": 60.0,
+                "depth_start_frac": 0.0,
+                "depth_end_frac": 1.0
+            },
+            "n_bins": 24,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_bad_hist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/roi/histogram")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_hist_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_hist.status(), StatusCode::BAD_REQUEST);
+
         // 2. POST /api/ray/bundle returns HTTP 200 with n x n ion absorption summary
         let bundle_body = serde_json::json!({
             "roi": {

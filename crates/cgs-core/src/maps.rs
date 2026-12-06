@@ -308,59 +308,11 @@ struct Grids {
     stencil: Vec<(usize, f64)>,
 }
 
-/// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside).
+/// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside),
+/// or `meta.vsys_kms` when explicitly stored.
 /// Loaders keep box-frame velocities, so kinematic maps subtract this to work in the halo frame.
 pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
-    let c = snap.effective_center_kpc();
-    let r2_max = if snap.meta.rvir_kpc > 0.0 {
-        snap.meta.rvir_kpc.powi(2)
-    } else {
-        f64::INFINITY
-    };
-    let sum = |r2_max: f64| {
-        (0..snap.len())
-            .into_par_iter()
-            .fold(
-                || [0.0_f64; 4],
-                |mut a, i| {
-                    let m = snap.mass_msun[i] as f64;
-                    let (dx, dy, dz) = (
-                        snap.x_kpc[i] as f64 - c[0],
-                        snap.y_kpc[i] as f64 - c[1],
-                        snap.z_kpc[i] as f64 - c[2],
-                    );
-                    let v = [
-                        snap.vx_kms[i] as f64,
-                        snap.vy_kms[i] as f64,
-                        snap.vz_kms[i] as f64,
-                    ];
-                    if m > 0.0
-                        && m.is_finite()
-                        && v.iter().all(|x| x.is_finite())
-                        && dx * dx + dy * dy + dz * dz <= r2_max
-                    {
-                        for k in 0..3 {
-                            a[k] += m * v[k];
-                        }
-                        a[3] += m;
-                    }
-                    a
-                },
-            )
-            .reduce(
-                || [0.0; 4],
-                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-            )
-    };
-    let mut a = sum(r2_max);
-    if a[3] <= 0.0 {
-        a = sum(f64::INFINITY);
-    }
-    if a[3] > 0.0 {
-        [a[0] / a[3], a[1] / a[3], a[2] / a[3]]
-    } else {
-        [0.0; 3]
-    }
+    snap.bulk_velocity_kms()
 }
 
 /// Render one map. Errors describe invalid field/method combinations.
@@ -2678,6 +2630,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc: x,

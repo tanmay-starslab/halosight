@@ -201,7 +201,7 @@ impl GalaxyKinematicsResult {
 #[inline]
 pub fn orthonormal_disk_basis(l_hat: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let ln = norm3(l_hat);
-    let lh = if ln > 1e-12 {
+    let lh = if ln.is_finite() && ln > 1e-12 {
         [l_hat[0] / ln, l_hat[1] / ln, l_hat[2] / ln]
     } else {
         [0.0, 0.0, 1.0]
@@ -212,8 +212,12 @@ pub fn orthonormal_disk_basis(l_hat: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3])
         [1.0, 0.0, 0.0]
     };
     let x_raw = cross3(ref_vec, lh);
-    let xn = norm3(x_raw).max(1e-15);
-    let xh = [x_raw[0] / xn, x_raw[1] / xn, x_raw[2] / xn];
+    let xn = norm3(x_raw);
+    let xh = if xn.is_finite() && xn > 1e-15 {
+        [x_raw[0] / xn, x_raw[1] / xn, x_raw[2] / xn]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
     let yh = cross3(lh, xh);
     (xh, yh, lh)
 }
@@ -481,53 +485,85 @@ pub fn synthesize_demo_disk_bulge_stars(
 }
 
 /// Infer an analytic NFW dark-matter halo mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and $z$
-/// using canonical Planck 2018 cosmology ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3153$).
-pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
+/// using the supplied flat $\Lambda$CDM cosmology.
+pub fn infer_m200c_from_rvir_cosmo(
+    rvir_kpc: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
     if !rvir_kpc.is_finite() || rvir_kpc <= 0.0 {
         return 0.0;
     }
-    let z = redshift.max(0.0);
-    const H0_KMS_KPC_SQ: f64 =
-        (crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3)
-            * (crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3);
-    // (4/3 pi * 200) * (3 / (8 pi G)) = 100 / G
-    const COEFF: f64 = (100.0 * H0_KMS_KPC_SQ) / G_KPC_KMS2_PER_MSUN;
+    let z = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+    let h0_kms_kpc = cosmo.h0_kms_mpc * 1.0e-3;
+    let coeff = (100.0 * h0_kms_kpc * h0_kms_kpc) / G_KPC_KMS2_PER_MSUN;
     let zp1 = 1.0 + z;
-    let ez2 =
-        crate::cosmology::PLANCK18_OMEGA_M * (zp1 * zp1 * zp1) + crate::cosmology::PLANCK18_OMEGA_L;
-    COEFF * ez2 * (rvir_kpc * rvir_kpc * rvir_kpc)
+    let ez2 = cosmo.omega_m * (zp1 * zp1 * zp1) + cosmo.omega_l;
+    coeff * ez2 * (rvir_kpc * rvir_kpc * rvir_kpc)
+}
+
+/// Infer an analytic NFW dark-matter halo mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and $z$
+/// using canonical Planck 2018 cosmology ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3153$).
+pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
+    infer_m200c_from_rvir_cosmo(rvir_kpc, redshift, crate::cosmology::FlatLcdmCosmology::PLANCK18)
+}
+
+/// Invert `infer_m200c_from_rvir_cosmo`: compute $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and $z$
+/// using the supplied flat $\Lambda$CDM cosmology.
+pub fn infer_rvir_from_m200c_cosmo(
+    m200c_msun: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
+    if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
+        return 0.0;
+    }
+    let z = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+    let h0_kms_kpc = cosmo.h0_kms_mpc * 1.0e-3;
+    let inv_coeff = G_KPC_KMS2_PER_MSUN / (100.0 * h0_kms_kpc * h0_kms_kpc);
+    let zp1 = 1.0 + z;
+    let ez2 = cosmo.omega_m * (zp1 * zp1 * zp1) + cosmo.omega_l;
+    (m200c_msun * inv_coeff / ez2).cbrt()
 }
 
 /// Invert `infer_m200c_from_rvir`: compute $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and $z$
 /// using canonical Planck 2018 cosmology ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3153$).
 pub fn infer_rvir_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
-    if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
-        return 0.0;
+    infer_rvir_from_m200c_cosmo(m200c_msun, redshift, crate::cosmology::FlatLcdmCosmology::PLANCK18)
+}
+
+/// Numerically stable NFW enclosed mass profile kernel $f(u) = \ln(1+u) - u/(1+u)$.
+/// Uses the exact Taylor series $u^2(\tfrac{1}{2} - \tfrac{2}{3}u + \tfrac{3}{4}u^2)$ for $u < 10^{-4}$
+/// to avoid catastrophic cancellation.
+#[inline]
+fn nfw_f(u: f64) -> f64 {
+    if !u.is_finite() || u <= 0.0 {
+        0.0
+    } else if u < 1.0e-4 {
+        u * u * (0.5 - (2.0 / 3.0) * u + 0.75 * u * u)
+    } else {
+        u.ln_1p() - u / (1.0 + u)
     }
-    let z = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
-    const H0_KMS_KPC_SQ: f64 =
-        (crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3)
-            * (crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3);
-    const INV_COEFF: f64 = G_KPC_KMS2_PER_MSUN / (100.0 * H0_KMS_KPC_SQ);
-    let zp1 = 1.0 + z;
-    let ez2 =
-        crate::cosmology::PLANCK18_OMEGA_M * (zp1 * zp1 * zp1) + crate::cosmology::PLANCK18_OMEGA_L;
-    (m200c_msun * INV_COEFF / ez2).cbrt()
 }
 
 /// Analytic NFW dark-matter enclosed mass $M_{\rm NFW}(<r)$ [$M_\odot$].
 #[inline]
 pub fn nfw_enclosed_mass(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
-    if m200c_msun <= 0.0 || r200c_kpc <= 0.0 || r_kpc <= 0.0 {
+    if !m200c_msun.is_finite()
+        || !r200c_kpc.is_finite()
+        || !r_kpc.is_finite()
+        || m200c_msun <= 0.0
+        || r200c_kpc <= 0.0
+        || r_kpc <= 0.0
+    {
         return 0.0;
     }
     // Dutton & Maccio (2014) concentration-mass relation at z=0
     let c200 = (10.0 * (m200c_msun / 1.0e12).max(1e-4).powf(-0.097)).clamp(3.0, 20.0);
     let rs = r200c_kpc / c200;
     let x = r_kpc / rs;
-    let f = |u: f64| u.ln_1p() - u / (1.0 + u);
-    let norm = f(c200).max(1e-12);
-    m200c_msun * (f(x) / norm)
+    let norm = nfw_f(c200).max(1e-12);
+    m200c_msun * (nfw_f(x) / norm)
 }
 
 /// Cumulative mass profile from discrete baryon particles (gas + stars + BH) + optional NFW DM halo.
@@ -562,9 +598,14 @@ impl EnclosedMassProfile {
             .filter_map(|i| {
                 let m = snap.mass_msun[i] as f64;
                 if m > 0.0 && m.is_finite() {
-                    let dx = snap.x_kpc[i] as f64 - center[0];
-                    let dy = snap.y_kpc[i] as f64 - center[1];
-                    let dz = snap.z_kpc[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            snap.x_kpc[i] as f64,
+                            snap.y_kpc[i] as f64,
+                            snap.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
                     let r2 = dx * dx + dy * dy + dz * dz;
                     if r2.is_finite() && r2 <= r_max_sq {
                         return Some((r2.sqrt(), m));
@@ -584,9 +625,14 @@ impl EnclosedMassProfile {
                     1.0e5
                 };
                 if m > 0.0 && m.is_finite() {
-                    let dx = stars.x_kpc[i] as f64 - center[0];
-                    let dy = stars.y_kpc[i] as f64 - center[1];
-                    let dz = stars.z_kpc[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            stars.x_kpc[i] as f64,
+                            stars.y_kpc[i] as f64,
+                            stars.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
                     let r2 = dx * dx + dy * dy + dz * dz;
                     if r2.is_finite() && r2 <= r_max_sq {
                         return Some((r2.sqrt(), m));
@@ -601,9 +647,14 @@ impl EnclosedMassProfile {
             for i in 0..bhs.len() {
                 let m = bhs.mass_msun[i] as f64;
                 if m > 0.0 && m.is_finite() {
-                    let dx = bhs.x_kpc[i] as f64 - center[0];
-                    let dy = bhs.y_kpc[i] as f64 - center[1];
-                    let dz = bhs.z_kpc[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            bhs.x_kpc[i] as f64,
+                            bhs.y_kpc[i] as f64,
+                            bhs.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
                     let r2 = dx * dx + dy * dy + dz * dz;
                     if r2.is_finite() && r2 <= r_max_sq {
                         pairs.push((r2.sqrt(), m));
@@ -623,12 +674,12 @@ impl EnclosedMassProfile {
             cum_baryon_msun.push(acc);
         }
 
-        let dm_m200c = dm_m200c_msun.max(0.0);
-        let dm_r200c = dm_r200c_kpc.max(1.0);
+        let dm_m200c = if dm_m200c_msun.is_finite() { dm_m200c_msun.max(0.0) } else { 0.0 };
+        let dm_r200c = if dm_r200c_kpc.is_finite() { dm_r200c_kpc.max(1.0) } else { 1.0 };
         let (dm_inv_rs, dm_scale) = if dm_m200c > 0.0 {
             let c200 = (10.0 * (dm_m200c / 1.0e12).max(1e-4).powf(-0.097)).clamp(3.0, 20.0);
             let rs = dm_r200c / c200;
-            let f_c = c200.ln_1p() - c200 / (1.0 + c200);
+            let f_c = nfw_f(c200);
             (1.0 / rs, dm_m200c / f_c.max(1e-12))
         } else {
             (0.0, 0.0)
@@ -656,7 +707,7 @@ impl EnclosedMassProfile {
         };
         let m_dm = if self.dm_scale > 0.0 && r_kpc > 0.0 {
             let x = r_kpc * self.dm_inv_rs;
-            self.dm_scale * (x.ln_1p() - x / (1.0 + x))
+            self.dm_scale * nfw_f(x)
         } else {
             0.0
         };
@@ -679,15 +730,27 @@ pub fn compute_galaxy_kinematics(
 ) -> GalaxyKinematicsResult {
     let t0 = Instant::now();
 
-    // Resolve real PartType4 star particles or synthesize realistic disk+bulge kinematics for demos
+    let safe_rvir = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
+        snap.meta.rvir_kpc
+    } else {
+        200.0
+    };
+    let safe_box = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
+        snap.meta.box_size_kpc
+    } else {
+        2.0 * safe_rvir
+    };
+
+    // Resolve real PartType4 star particles (phase-space kinematics suffice even without ages/Z)
+    // or synthesize realistic disk+bulge kinematics for demos lacking star kinematics.
     let (stars_owned, stars_synthesized): (Option<StarParticles>, bool) = match &snap.stars {
-        Some(s) if s.has_kinematics() => (None, false),
+        Some(s) if s.has_phase_space_kinematics() => (None, false),
         _ => {
-            let is_ism_box = snap.meta.box_size_kpc <= 5.0;
+            let is_ism_box = safe_box <= 5.0;
             let (rd, v_flat, m_star) = if is_ism_box {
-                (0.18 * snap.meta.box_size_kpc.max(0.5), 110.0, 2.5e8)
+                (0.18 * safe_box.max(0.5), 110.0, 2.5e8)
             } else {
-                let rvir = snap.meta.rvir_kpc.clamp(40.0, 400.0);
+                let rvir = safe_rvir.clamp(40.0, 400.0);
                 let rd = (0.018 * rvir).clamp(1.8, 6.0);
                 let v_flat = (195.0 * (rvir / 200.0)).clamp(90.0, 320.0);
                 let m_star = 4.5e10 * (rvir / 220.0).powi(3);
@@ -715,27 +778,31 @@ pub fn compute_galaxy_kinematics(
     // 1. Stellar center of mass (2-pass shrinking sphere around the effective cell-frame center;
     //    on bridge snapshots `effective_center_kpc()` resolves to `[0, 0, 0]` while `meta.center_kpc`
     //    records the original cosmological box coordinates for provenance).
+    let period = snap.periodic_box_kpc();
     let mut center = snap.effective_center_kpc();
-    let init_r = (0.25 * snap.meta.box_size_kpc).clamp(1.0, 40.0);
+    let init_r = (0.25 * safe_box).clamp(1.0, 40.0);
     for r_shrink in [init_r, (0.35 * init_r).max(0.5)] {
         let r2_max = r_shrink * r_shrink;
-        let (sx, sy, sz, sm) = (0..n_stars)
+        let (sdx, sdy, sdz, sm) = (0..n_stars)
             .into_par_iter()
             .fold(
                 || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
                 |mut acc, i| {
-                    let x = stars.x_kpc[i] as f64;
-                    let y = stars.y_kpc[i] as f64;
-                    let z = stars.z_kpc[i] as f64;
                     let m = stars.mass_msun[i] as f64;
                     if m > 0.0 && m.is_finite() {
-                        let dx = x - center[0];
-                        let dy = y - center[1];
-                        let dz = z - center[2];
-                        if dx * dx + dy * dy + dz * dz <= r2_max {
-                            acc.0 += m * x;
-                            acc.1 += m * y;
-                            acc.2 += m * z;
+                        let [dx, dy, dz] = snap.delta_kpc(
+                            [
+                                stars.x_kpc[i] as f64,
+                                stars.y_kpc[i] as f64,
+                                stars.z_kpc[i] as f64,
+                            ],
+                            center,
+                        );
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        if r2.is_finite() && r2 <= r2_max {
+                            acc.0 += m * dx;
+                            acc.1 += m * dy;
+                            acc.2 += m * dz;
                             acc.3 += m;
                         }
                     }
@@ -747,14 +814,27 @@ pub fn compute_galaxy_kinematics(
                 |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
             );
         if sm > 0.0 {
-            center = [sx / sm, sy / sm, sz / sm];
+            let raw = [
+                center[0] + sdx / sm,
+                center[1] + sdy / sm,
+                center[2] + sdz / sm,
+            ];
+            center = if let Some(l) = period {
+                [
+                    raw[0].rem_euclid(l),
+                    raw[1].rem_euclid(l),
+                    raw[2].rem_euclid(l),
+                ]
+            } else {
+                raw
+            };
         }
     }
 
     // 2. Compute stellar half-mass radius R_{1/2,*} within galaxy bound radius
     //    using r^2 filtering and O(N) weighted quickselect (single sqrt on final result).
-    let r_bound = (0.35 * snap.meta.rvir_kpc)
-        .max(0.45 * snap.meta.box_size_kpc.min(100.0))
+    let r_bound = (0.35 * safe_rvir)
+        .max(0.45 * safe_box.min(100.0))
         .clamp(0.4, 120.0);
     let r_bound2 = r_bound * r_bound;
     let mut star_rm2: Vec<(f64, f64)> = (0..n_stars)
@@ -764,9 +844,14 @@ pub fn compute_galaxy_kinematics(
             if !m.is_finite() || m <= 0.0 {
                 return None;
             }
-            let dx = stars.x_kpc[i] as f64 - center[0];
-            let dy = stars.y_kpc[i] as f64 - center[1];
-            let dz = stars.z_kpc[i] as f64 - center[2];
+            let [dx, dy, dz] = snap.delta_kpc(
+                [
+                    stars.x_kpc[i] as f64,
+                    stars.y_kpc[i] as f64,
+                    stars.z_kpc[i] as f64,
+                ],
+                center,
+            );
             let r2 = dx * dx + dy * dy + dz * dz;
             if r2.is_finite() && r2 <= r_bound2 {
                 Some((r2, m))
@@ -783,9 +868,14 @@ pub fn compute_galaxy_kinematics(
                 if !m.is_finite() || m <= 0.0 {
                     return None;
                 }
-                let dx = stars.x_kpc[i] as f64 - center[0];
-                let dy = stars.y_kpc[i] as f64 - center[1];
-                let dz = stars.z_kpc[i] as f64 - center[2];
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        stars.x_kpc[i] as f64,
+                        stars.y_kpc[i] as f64,
+                        stars.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
                 let r2 = dx * dx + dy * dy + dz * dz;
                 if r2.is_finite() { Some((r2, m)) } else { None }
             })
@@ -809,9 +899,14 @@ pub fn compute_galaxy_kinematics(
             |mut acc, i| {
                 let m = stars.mass_msun[i] as f64;
                 if m > 0.0 && m.is_finite() {
-                    let dx = stars.x_kpc[i] as f64 - center[0];
-                    let dy = stars.y_kpc[i] as f64 - center[1];
-                    let dz = stars.z_kpc[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            stars.x_kpc[i] as f64,
+                            stars.y_kpc[i] as f64,
+                            stars.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
                     if dx * dx + dy * dy + dz * dz <= ap2 {
                         let vx = stars.vx_kms[i] as f64;
                         let vy = stars.vy_kms[i] as f64;
@@ -845,9 +940,14 @@ pub fn compute_galaxy_kinematics(
             |mut acc, i| {
                 let m = stars.mass_msun[i] as f64;
                 if m > 0.0 && m.is_finite() {
-                    let rx = stars.x_kpc[i] as f64 - center[0];
-                    let ry = stars.y_kpc[i] as f64 - center[1];
-                    let rz = stars.z_kpc[i] as f64 - center[2];
+                    let [rx, ry, rz] = snap.delta_kpc(
+                        [
+                            stars.x_kpc[i] as f64,
+                            stars.y_kpc[i] as f64,
+                            stars.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
                     if rx * rx + ry * ry + rz * rz <= ap2 {
                         let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
                         let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
@@ -873,7 +973,7 @@ pub fn compute_galaxy_kinematics(
     } else {
         0.0
     };
-    let l_raw = if l_mag > 1e-12 {
+    let l_raw = if l_mag.is_finite() && l_mag > 1e-12 {
         [lx / l_mag, ly / l_mag, lz / l_mag]
     } else {
         [0.0, 0.0, 1.0]
@@ -881,23 +981,30 @@ pub fn compute_galaxy_kinematics(
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(l_raw);
 
     // 5. Enclosed total mass profile M_enc(<r) = M_baryons(<r) + M_DM_NFW(<r)
+    let cosmo = snap.meta.cosmology_or_planck18();
     let (dm_m200c_used_msun, dm_r200c_kpc) = match req.m200c_msun {
-        Some(m) if m.is_finite() && m > 0.0 => (m, infer_rvir_from_m200c(m, snap.meta.redshift)),
-        Some(m) if m.is_finite() && m == 0.0 => (0.0, snap.meta.rvir_kpc.max(50.0)),
+        Some(m) if m.is_finite() && m > 0.0 => {
+            (m, infer_rvir_from_m200c_cosmo(m, snap.meta.redshift, cosmo))
+        }
+        Some(m) if m.is_finite() && m == 0.0 => (0.0, safe_rvir.max(50.0)),
         _ => {
-            if snap.meta.rvir_kpc > 15.0 && !snap.is_empty() {
+            if snap.meta.rvir_kpc.is_finite()
+                && snap.meta.rvir_kpc > 15.0
+                && (!snap.is_empty() || !stars.is_empty())
+            {
                 // Infer halo virial mass from R200c minus baryonic fraction (f_b = 0.157)
                 (
-                    infer_m200c_from_rvir(snap.meta.rvir_kpc, snap.meta.redshift) * (1.0 - 0.157),
+                    infer_m200c_from_rvir_cosmo(snap.meta.rvir_kpc, snap.meta.redshift, cosmo)
+                        * (1.0 - 0.157),
                     snap.meta.rvir_kpc.max(50.0),
                 )
             } else {
-                (0.0, snap.meta.rvir_kpc.max(50.0))
+                (0.0, safe_rvir.max(50.0))
             }
         }
     };
-    let r_max_rot = if snap.meta.box_size_kpc <= 5.0 {
-        0.5 * snap.meta.box_size_kpc.max(0.4)
+    let r_max_rot = if safe_box <= 5.0 {
+        0.5 * safe_box.max(0.4)
     } else {
         (2.5 * r_half_star_kpc).clamp(15.0, 30.0)
     };
@@ -1043,9 +1150,14 @@ pub fn compute_galaxy_kinematics(
             if !m.is_finite() || m <= 0.0 {
                 return a;
             }
-            let rx = stars.x_kpc[i] as f64 - center[0];
-            let ry = stars.y_kpc[i] as f64 - center[1];
-            let rz = stars.z_kpc[i] as f64 - center[2];
+            let [rx, ry, rz] = snap.delta_kpc(
+                [
+                    stars.x_kpc[i] as f64,
+                    stars.y_kpc[i] as f64,
+                    stars.z_kpc[i] as f64,
+                ],
+                center,
+            );
             let r2 = rx * rx + ry * ry + rz * rz;
             let in_ap = r2 <= ap2 && r2 > 1e-12;
 
@@ -1227,9 +1339,14 @@ pub fn compute_galaxy_kinematics(
                 if !m.is_finite() || m <= 0.0 {
                     return bins;
                 }
-                let rx = snap.x_kpc[i] as f64 - center[0];
-                let ry = snap.y_kpc[i] as f64 - center[1];
-                let rz = snap.z_kpc[i] as f64 - center[2];
+                let [rx, ry, rz] = snap.delta_kpc(
+                    [
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
                 let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
                 if !zd.is_finite() || zd.abs() > z_disk_cut {
                     return bins;
@@ -1435,6 +1552,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc: Vec::new(),
@@ -1872,5 +1991,54 @@ mod tests {
         // Verify circularity histogram sums to 1.0 within 1e-12
         let hist_sum: f64 = res.circularity_hist.iter().map(|b| b.mass_frac).sum();
         assert!((hist_sum - 1.0).abs() <= 1.0e-12);
+    }
+
+    #[test]
+    fn orthonormal_disk_basis_handles_inf_and_nan() {
+        for bad in [[f64::INFINITY, 0.0, 0.0], [f64::NAN, 1.0, 0.0], [0.0, 0.0, 0.0]] {
+            let (xh, yh, lh) = orthonormal_disk_basis(bad);
+            assert!(xh.iter().chain(&yh).chain(&lh).all(|v| v.is_finite()));
+            let det = xh[0] * (yh[1] * lh[2] - yh[2] * lh[1])
+                - xh[1] * (yh[0] * lh[2] - yh[2] * lh[0])
+                + xh[2] * (yh[0] * lh[1] - yh[1] * lh[0]);
+            assert!((det - 1.0).abs() < 1e-12, "det must be +1, got {det}");
+        }
+    }
+
+    #[test]
+    fn real_stars_without_age_metallicity_and_nan_rvir_not_synthesized() {
+        let mut stars = synthesize_demo_disk_bulge_stars(600, 3.0, 180.0, 0.8, 3.0e10, 0xCAFE);
+        // Strip age_gyr and metallicity_zsun while keeping phase-space kinematics
+        stars.age_gyr.clear();
+        stars.metallicity_zsun.clear();
+        assert!(stars.has_phase_space_kinematics());
+        assert!(!stars.has_stellar_pops());
+
+        let mut snap = make_empty_gas_snap(stars, 200.0);
+        snap.meta.rvir_kpc = f64::NAN;
+        snap.meta.redshift = f64::NAN;
+
+        let res = compute_galaxy_kinematics(&snap, &GalaxyKinematicsRequest::default());
+        assert!(
+            !res.stars_synthesized,
+            "real stars with (x,y,z,vx,vy,vz,mass) must not be silently replaced by synthetic disk"
+        );
+        assert!(res.r_half_star_kpc.is_finite() && res.r_half_star_kpc > 0.0);
+        assert!(res.kappa_rot.is_finite());
+        assert!(res.circ_above_07_frac.is_finite());
+        assert!(res.j_star_kpc_kms.is_finite());
+    }
+
+    #[test]
+    fn nfw_enclosed_mass_small_u_stability() {
+        let m200 = 1.0e12;
+        let r200 = 200.0;
+        let m_tiny = nfw_enclosed_mass(1.0e-6, m200, r200);
+        assert!(m_tiny.is_finite() && m_tiny > 0.0);
+        let c200 = 10.0_f64;
+        let x = 1.0e-6 / (r200 / c200);
+        let expected = m200 * (0.5 * x * x) / (c200.ln_1p() - c200 / (1.0 + c200));
+        let rel = (m_tiny - expected).abs() / expected;
+        assert!(rel < 1.0e-4, "small-u NFW mass rel err {rel}");
     }
 }
