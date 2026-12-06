@@ -7,7 +7,6 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -107,7 +106,7 @@ export const ATHENA_PRESETS: Record<AthenaPresetId, AthenaPresetSpec> = {
     t_end: 0.8,
     b0: 0.0,
     perturbation: 0.05,
-    max_steps: 500,
+    max_steps: 1000,
     summary: '2D magnetized shear-layer instability with optional guide-field stabilization.',
   },
 };
@@ -200,8 +199,23 @@ interface AthenaBridgeStatus {
   athena_version: string | null;
   pluto_available: boolean;
   pluto_version: string | null;
+  athena_read_available?: boolean;
+  athena_read_version?: string | null;
+  pypluto_available?: boolean;
+  pypluto_version?: string | null;
+  yt_available?: boolean;
+  yt_version?: string | null;
+  yt_env_group?: string | null;
   external_bridge_ready: boolean;
   install_hint: string;
+}
+
+interface AthenaUploadInspectResult {
+  upload_ref?: string;
+  summary?: string;
+  h5_groups?: string[];
+  h5_datasets?: Array<{ path: string; shape: number[]; dtype: string }>;
+  detected_params?: Record<string, unknown>;
 }
 
 export interface AthenaToolkitModalOptions {
@@ -283,18 +297,21 @@ export class AthenaToolkitModal {
   private bridgeStatus: AthenaBridgeStatus | null = null;
   private bridgeProbed = false;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private activeUpstreamEngine: string | null = null;
   private envReady = false;
   private upstreamVersion: string | null = null;
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadInspectResult: AthenaUploadInspectResult | null = null;
+  private upstreamDatasetPath = '';
   private installBusy = false;
   private unsubTheme: (() => void) | null = null;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
   private bridgeAbortController: AbortController | null = null;
+  private upstreamAbortController: AbortController | null = null;
   private runRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
-  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
 
   private config: AthenaRunConfig = {
     preset: 'brio_wu_mhd',
@@ -340,8 +357,9 @@ export class AthenaToolkitModal {
   }
 
   public open(options?: { popout?: boolean; preset?: string | null; presetId?: string | null }): void {
+    const active = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement && active !== document.body ? active : null;
     this.popoutMode = Boolean(options?.popout);
     const requestedPreset = resolvePresetAlias(options?.presetId ?? options?.preset);
     if (requestedPreset) {
@@ -350,11 +368,18 @@ export class AthenaToolkitModal {
     this.ensureDom();
     this.syncControlsFromConfig();
     this.el.hidden = false;
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        // Handle Escape key dismissal unless running in pop-out window mode
+        if (!this.popoutMode) {
+          this.close();
+        }
+      },
+    })).activate();
     const dialog = this.el.querySelector<HTMLElement>('.athena-modal-card, .modal-card') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     const firstFocusable = dialog.querySelector<HTMLElement>(
@@ -367,12 +392,11 @@ export class AthenaToolkitModal {
       void this.probeBridgeStatus();
     }
     void this.runSimulation();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -381,11 +405,20 @@ export class AthenaToolkitModal {
     this.runAbortController = null;
     this.bridgeAbortController?.abort();
     this.bridgeAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
     this.openState = false;
     this.el.hidden = true;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+    if (this.focusTrap) {
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
+    } else if (
+      !opts?.silent &&
+      this.previouslyFocused &&
+      this.previouslyFocused !== document.body &&
+      document.contains(this.previouslyFocused)
+    ) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;
@@ -393,8 +426,8 @@ export class AthenaToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
-    this.focusTrap?.destroy();
     this.close();
+    this.focusTrap?.destroy();
     if (this.unsubTheme) {
       this.unsubTheme();
       this.unsubTheme = null;
@@ -402,10 +435,6 @@ export class AthenaToolkitModal {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
-    }
-    if (this.keydownHandler) {
-      window.removeEventListener('keydown', this.keydownHandler);
-      this.keydownHandler = null;
     }
     this.el.remove();
   }
@@ -445,13 +474,14 @@ export class AthenaToolkitModal {
     }, 160);
   }
 
-  private async probeBridgeStatus(): Promise<void> {
+  private async probeBridgeStatus(refresh = false): Promise<void> {
     this.bridgeAbortController?.abort();
     const controller = new AbortController();
     this.bridgeAbortController = controller;
     try {
+      const qs = refresh ? '?refresh=1' : '';
       const [resp, envReady] = await Promise.all([
-        fetch(`${API_BASE}/api/toolkits/athena/status`, {
+        fetch(`${API_BASE}/api/toolkits/athena/status${qs}`, {
           signal: controller.signal,
         }),
         probeToolkitEnvReady('cgm', { signal: controller.signal }),
@@ -501,6 +531,7 @@ export class AthenaToolkitModal {
       if (reqGen !== this.runRequestGen) return;
       this.result = data;
       this.activeEngineMode = 'analytical_preview';
+      this.activeUpstreamEngine = null;
       this.renderBridgeBadge();
       this.loading = false;
       this.errorMsg = null;
@@ -546,8 +577,8 @@ export class AthenaToolkitModal {
           </div>
           <div class="athena-header-actions">
             <span class="athena-bridge-badge" data-role="bridge-badge">Analytical Preview</span>
-            <button type="button" class="btn-secondary" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt for Athena++ HDF5 outputs">Install Managed Env (cgm)</button>
-            <button type="button" class="btn-secondary" data-action="run-upstream" style="display:none;" data-tooltip="Verify local Athena++ / yt upstream reader readiness">Run Upstream</button>
+            <button type="button" class="btn-secondary" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt for .athdf post-processing (Athena++ C++ and athena_read require separate local install)">Install Managed Env (cgm)</button>
+            <button type="button" class="btn-secondary" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Athena++/PLUTO binary or .athdf reader (athena_read / yt)">Run Upstream</button>
             <button type="button" class="btn-secondary" data-action="export-csv" data-tooltip="Export MHD profile or 2D grid as CSV">Export CSV</button>
             <button type="button" class="btn-secondary" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
             <button type="button" class="btn-secondary athena-popout-btn" data-action="popout" aria-label="Open in pop-out window">Pop Out</button>
@@ -566,6 +597,11 @@ export class AthenaToolkitModal {
 
             <section class="athena-section">
               <h3 class="athena-section-title">Solver and Grid</h3>
+
+              <div class="athena-field-row">
+                <label for="athena-run-name-input">Run Identifier</label>
+                <input id="athena-run-name-input" type="text" maxlength="64" value="brio_wu_mhd" data-ctrl="run_name" />
+              </div>
 
               <div class="athena-field-row">
                 <label for="athena-solver-select">Riemann Solver</label>
@@ -592,12 +628,20 @@ export class AthenaToolkitModal {
                 <input id="athena-nx-range" type="range" min="32" max="512" step="8" value="200" data-ctrl="nx" />
               </div>
 
+              <div class="athena-slider-row" data-role="ny-row" hidden>
+                <div class="athena-slider-head">
+                  <label for="athena-ny-range">Grid Cells (Ny)</label>
+                  <span class="athena-slider-val" data-val="ny">48</span>
+                </div>
+                <input id="athena-ny-range" type="range" min="16" max="96" step="8" value="48" data-ctrl="ny" />
+              </div>
+
               <div class="athena-slider-row">
                 <div class="athena-slider-head">
                   <label for="athena-gamma-range">Adiabatic Index (&gamma;)</label>
-                  <span class="athena-slider-val" data-val="gamma">2.00</span>
+                  <span class="athena-slider-val" data-val="gamma">2.000</span>
                 </div>
-                <input id="athena-gamma-range" type="range" min="1.10" max="2.20" step="0.05" value="2.0" data-ctrl="gamma" />
+                <input id="athena-gamma-range" type="range" min="1.05" max="2.50" step="0.0001" value="2.0" data-ctrl="gamma" />
               </div>
 
               <div class="athena-slider-row">
@@ -605,15 +649,15 @@ export class AthenaToolkitModal {
                   <label for="athena-cfl-range">CFL Number</label>
                   <span class="athena-slider-val" data-val="cfl">0.40</span>
                 </div>
-                <input id="athena-cfl-range" type="range" min="0.10" max="0.80" step="0.05" value="0.40" data-ctrl="cfl" />
+                <input id="athena-cfl-range" type="range" min="0.05" max="0.80" step="0.05" value="0.40" data-ctrl="cfl" />
               </div>
 
               <div class="athena-slider-row">
                 <div class="athena-slider-head">
                   <label for="athena-tend-range">Stop Time (t<sub>end</sub>)</label>
-                  <span class="athena-slider-val" data-val="t_end">0.10</span>
+                  <span class="athena-slider-val" data-val="t_end">0.100</span>
                 </div>
-                <input id="athena-tend-range" type="range" min="0.02" max="1.20" step="0.02" value="0.10" data-ctrl="t_end" />
+                <input id="athena-tend-range" type="range" min="0.005" max="2.50" step="0.005" value="0.10" data-ctrl="t_end" />
               </div>
 
               <div class="athena-slider-row">
@@ -621,25 +665,38 @@ export class AthenaToolkitModal {
                   <label for="athena-b0-range">Guide Field (B<sub>0</sub>)</label>
                   <span class="athena-slider-val" data-val="b0">0.75</span>
                 </div>
-                <input id="athena-b0-range" type="range" min="0.00" max="2.00" step="0.05" value="0.75" data-ctrl="b0" />
+                <input id="athena-b0-range" type="range" min="-5.00" max="5.00" step="0.05" value="0.75" data-ctrl="b0" />
               </div>
 
               <div class="athena-slider-row">
                 <div class="athena-slider-head">
                   <label for="athena-pert-range">Blast Energy / Perturbation</label>
-                  <span class="athena-slider-val" data-val="perturbation">0.00</span>
+                  <span class="athena-slider-val" data-val="perturbation">0.000</span>
                 </div>
-                <input id="athena-pert-range" type="range" min="0.00" max="2.00" step="0.05" value="0.00" data-ctrl="perturbation" />
+                <input id="athena-pert-range" type="range" min="0.00" max="5.00" step="0.005" value="0.00" data-ctrl="perturbation" />
+              </div>
+
+              <div class="athena-slider-row">
+                <div class="athena-slider-head">
+                  <label for="athena-max-steps-range">Max Steps</label>
+                  <span class="athena-slider-val" data-val="max_steps">600</span>
+                </div>
+                <input id="athena-max-steps-range" type="range" min="50" max="2000" step="50" value="600" data-ctrl="max_steps" />
               </div>
 
               <div class="athena-field-row">
-                <label for="athena-upload-input">User MHD / HDF5 / Profile Data</label>
-                <input id="athena-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
+                <label for="athena-upload-input">User MHD / .athdf / Deck Data</label>
+                <input id="athena-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT},.ini,.mhd" data-ctrl="upload-file" style="display:none;" />
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="btn-secondary" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                  <button type="button" class="btn-secondary" data-action="upload-file" style="flex:1;">Upload .athdf / CSV / FITS / Deck</button>
                   <button type="button" class="btn-secondary" data-action="clear-upload" style="display:none;">Clear</button>
                 </div>
                 <span class="athena-slider-val" data-role="upload-status" style="font-size:11px;white-space:normal;">No user dataset loaded</span>
+              </div>
+
+              <div class="athena-field-row">
+                <label for="athena-upstream-dataset-input">Local .athdf Dataset Path (optional)</label>
+                <input id="athena-upstream-dataset-input" type="text" placeholder="/path/to/blast.out1.00010.athdf" data-ctrl="upstream_dataset_path" />
               </div>
 
               <div class="athena-run-actions">
@@ -662,10 +719,10 @@ export class AthenaToolkitModal {
             <section id="athena-panel-field" role="tabpanel" aria-labelledby="athena-tab-field" class="athena-panel" data-panel="field">
               <div class="athena-field2d-bar" data-role="field2d-bar" hidden>
                 <span class="athena-field2d-label">2D Field:</span>
-                <button type="button" class="athena-chip is-active" data-field2d="rho">Density (&rho;)</button>
-                <button type="button" class="athena-chip" data-field2d="pressure">Pressure (P)</button>
-                <button type="button" class="athena-chip" data-field2d="speed">Speed (|v|)</button>
-                <button type="button" class="athena-chip" data-field2d="b_mag">Magnetic (|B|)</button>
+                <button type="button" class="athena-chip is-active" aria-pressed="true" data-field2d="rho">Density (&rho;)</button>
+                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="pressure">Pressure (P)</button>
+                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="speed">Speed (|v|)</button>
+                <button type="button" class="athena-chip" aria-pressed="false" data-field2d="b_mag">Magnetic (|B|)</button>
               </div>
               <div class="athena-canvas-wrap">
                 <canvas class="athena-canvas" data-role="field-canvas" aria-label="MHD simulation field plot"></canvas>
@@ -773,6 +830,7 @@ export class AthenaToolkitModal {
           this.el.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]')?.click();
         } else if (action === 'clear-upload') {
           this.uploadedDataset = null;
+          this.uploadInspectResult = null;
           this.syncUploadUi();
           if (this.result) this.drawFieldCanvas();
         } else if (action === 'export-csv') {
@@ -783,6 +841,7 @@ export class AthenaToolkitModal {
           const url = new URL(window.location.href);
           url.searchParams.delete('workspace');
           url.searchParams.set('toolkit', 'athena');
+          url.searchParams.set('popout', '1');
           const win = window.open(url.toString(), '_blank', 'noopener,noreferrer');
           if (win) win.opener = null;
         }
@@ -805,7 +864,9 @@ export class AthenaToolkitModal {
       if (fieldBtn?.dataset.field2d) {
         this.activeField2D = fieldBtn.dataset.field2d as AthenaField2DKey;
         this.el.querySelectorAll<HTMLElement>('[data-field2d]').forEach((b) => {
-          b.classList.toggle('is-active', b.dataset.field2d === this.activeField2D);
+          const active = b.dataset.field2d === this.activeField2D;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
         this.drawFieldCanvas();
         return;
@@ -860,15 +921,24 @@ export class AthenaToolkitModal {
     this.el.addEventListener('input', (e) => {
       const target = e.target as HTMLInputElement | null;
       const ctrl = target?.dataset.ctrl;
-      if (!ctrl || target.type !== 'range') return;
+      if (!ctrl) return;
+      if (ctrl === 'run_name') {
+        this.config.run_name = target.value.trim() || this.activePreset;
+        this.scheduleDebouncedRun();
+        return;
+      }
+      if (ctrl === 'upstream_dataset_path') {
+        this.upstreamDatasetPath = target.value.trim();
+        return;
+      }
+      if (target.type !== 'range') return;
       const val = Number(target.value);
       if (!Number.isFinite(val)) return;
 
       if (ctrl === 'nx') {
         this.config.nx = Math.round(val);
-        if (ATHENA_PRESETS[this.activePreset].dimensions === 2) {
-          this.config.ny = Math.round(val);
-        }
+      } else if (ctrl === 'ny') {
+        this.config.ny = Math.round(val);
       } else if (ctrl === 'gamma') {
         this.config.gamma = val;
       } else if (ctrl === 'cfl') {
@@ -879,21 +949,12 @@ export class AthenaToolkitModal {
         this.config.b0 = val;
       } else if (ctrl === 'perturbation') {
         this.config.perturbation = val;
+      } else if (ctrl === 'max_steps') {
+        this.config.max_steps = Math.round(val);
       }
       this.updateSliderLabels();
       this.scheduleDebouncedRun();
     });
-
-    this.keydownHandler = (e: KeyboardEvent) => {
-      if (!e.defaultPrevented && this.openState && !this.popoutMode && e.key === 'Escape') {
-        consumeEscapeEvent(e);
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        this.close();
-      }
-    };
-    window.addEventListener('keydown', this.keydownHandler);
   }
 
   private switchTab(tab: AthenaTabId): void {
@@ -915,6 +976,11 @@ export class AthenaToolkitModal {
       btn.classList.toggle('is-active', btn.dataset.preset === this.activePreset);
     });
 
+    const runNameInput = this.el.querySelector<HTMLInputElement>('[data-ctrl="run_name"]');
+    if (runNameInput && runNameInput.value !== this.config.run_name) {
+      runNameInput.value = this.config.run_name;
+    }
+
     const solverSel = this.el.querySelector<HTMLSelectElement>('[data-ctrl="riemann_solver"]');
     if (solverSel) solverSel.value = this.config.riemann_solver;
 
@@ -925,14 +991,35 @@ export class AthenaToolkitModal {
     if (nxRange) {
       nxRange.min = dim === 1 ? '32' : '16';
       nxRange.max = dim === 1 ? '512' : '96';
-      nxRange.step = dim === 1 ? '8' : '8';
+      nxRange.step = '8';
       nxRange.value = String(this.config.nx);
+    }
+
+    const nyRow = this.el.querySelector<HTMLElement>('[data-role="ny-row"]');
+    if (nyRow) {
+      nyRow.hidden = dim !== 2;
+    }
+    const nyRange = this.el.querySelector<HTMLInputElement>('[data-ctrl="ny"]');
+    if (nyRange) {
+      nyRange.disabled = dim !== 2;
+      nyRange.value = String(this.config.ny);
     }
 
     const cflRange = this.el.querySelector<HTMLInputElement>('[data-ctrl="cfl"]');
     if (cflRange) {
       cflRange.max = dim === 1 ? '0.80' : '0.45';
       cflRange.value = String(this.config.cfl);
+    }
+
+    const pertRange = this.el.querySelector<HTMLInputElement>('[data-ctrl="perturbation"]');
+    if (pertRange) {
+      pertRange.min =
+        this.activePreset === 'sedov_taylor_blast'
+          ? '0.1'
+          : this.activePreset === 'kelvin_helmholtz'
+            ? '0.005'
+            : '0.00';
+      pertRange.value = String(this.config.perturbation);
     }
 
     const setRange = (key: string, val: number) => {
@@ -942,7 +1029,7 @@ export class AthenaToolkitModal {
     setRange('gamma', this.config.gamma);
     setRange('t_end', this.config.t_end);
     setRange('b0', this.config.b0);
-    setRange('perturbation', this.config.perturbation);
+    setRange('max_steps', this.config.max_steps);
     this.updateSliderLabels();
   }
 
@@ -952,29 +1039,60 @@ export class AthenaToolkitModal {
       if (el) el.textContent = txt;
     };
     const dim = ATHENA_PRESETS[this.activePreset].dimensions;
-    setVal('nx', dim === 2 ? `${this.config.nx}x${this.config.ny}` : String(this.config.nx));
-    setVal('gamma', formatFinite(this.config.gamma, 2));
+    setVal('nx', String(this.config.nx));
+    setVal('ny', dim === 2 ? String(this.config.ny) : '1');
+    setVal('gamma', formatFinite(this.config.gamma, 3));
     setVal('cfl', formatFinite(this.config.cfl, 2));
-    setVal('t_end', formatFinite(this.config.t_end, 2));
+    setVal('t_end', formatFinite(this.config.t_end, 3));
     setVal('b0', formatFinite(this.config.b0, 2));
-    setVal('perturbation', formatFinite(this.config.perturbation, 2));
+    setVal('perturbation', formatFinite(this.config.perturbation, 3));
+    setVal('max_steps', String(this.config.max_steps));
   }
 
   private currentProvenance() {
     const s = this.bridgeStatus;
-    const pkgLabel = s?.athena_available
-      ? 'athena_read'
-      : s?.pluto_available
-        ? 'pyPLUTO'
-        : this.envReady
-          ? 'yt (athdf)'
-          : 'athena_read / yt';
-    const upstreamInstalled = Boolean(s?.athena_available || s?.pluto_available || this.envReady);
-    const ver = this.upstreamVersion ?? s?.athena_version ?? s?.pluto_version ?? null;
+    let packageLabel = 'yt (.athdf)';
+    let envGroup: string | null = 'cgm';
+    let upstreamInstalled = false;
+    let ver: string | null = this.upstreamVersion;
+
+    if (this.activeEngineMode === 'upstream' && this.activeUpstreamEngine) {
+      packageLabel = this.activeUpstreamEngine;
+      envGroup = this.activeUpstreamEngine.startsWith('yt')
+        ? (s?.yt_env_group ?? 'cgm')
+        : null;
+      upstreamInstalled = true;
+    } else if (s?.athena_available) {
+      packageLabel = 'Athena++ binary';
+      envGroup = null;
+      upstreamInstalled = true;
+      ver ??= s.athena_version;
+    } else if (s?.pluto_available) {
+      packageLabel = 'PLUTO binary';
+      envGroup = null;
+      upstreamInstalled = true;
+      ver ??= s.pluto_version;
+    } else if (s?.athena_read_available) {
+      packageLabel = 'athena_read';
+      envGroup = null;
+      upstreamInstalled = true;
+      ver ??= s.athena_read_version ?? null;
+    } else if (s?.pypluto_available) {
+      packageLabel = 'pyPLUTO';
+      envGroup = null;
+      upstreamInstalled = true;
+      ver ??= s.pypluto_version ?? null;
+    } else if (s?.yt_available || this.envReady) {
+      packageLabel = 'yt (.athdf)';
+      envGroup = s?.yt_env_group ?? 'cgm';
+      upstreamInstalled = true;
+      ver ??= s?.yt_version ?? null;
+    }
+
     return formatEngineProvenance({
       toolkitName: 'Athena++ / PLUTO',
-      packageLabel: pkgLabel,
-      envGroup: 'cgm',
+      packageLabel,
+      envGroup,
       activeMode: this.activeEngineMode,
       upstreamInstalled,
       upstreamVersion: ver,
@@ -1001,17 +1119,129 @@ export class AthenaToolkitModal {
 
   private async handleUploadedFile(file: File): Promise<void> {
     const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const lower = file.name.trim().toLowerCase();
+    const isDeckFile =
+      lower.endsWith('.ini') ||
+      lower.endsWith('.mhd') ||
+      lower.startsWith('athinput');
     try {
-      const ds = await parseUploadedToolkitFile(file);
+      let ds: UploadedToolkitDataset;
+      if (isDeckFile) {
+        const text = await file.text();
+        const lineCount = text.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+        ds = {
+          filename: file.name,
+          format: 'csv',
+          columns: [],
+          numericColumns: [],
+          rows: [],
+          rowCount: lineCount,
+          metadata: { deck_file: true },
+          summary: `${file.name} (Parameter deck): ${lineCount} lines`,
+        };
+      } else {
+        ds = await parseUploadedToolkitFile(file);
+      }
       this.uploadedDataset = ds;
+      this.uploadInspectResult = null;
+
+      if (ds.format === 'hdf5' || isDeckFile) {
+        const uploadName =
+          isDeckFile && !lower.includes('.') ? `${file.name}.mhd` : file.name;
+        try {
+          const buf = await file.arrayBuffer();
+          const resp = await fetch(
+            `${API_BASE}/api/toolkit-upload/inspect?toolkit=athena&filename=${encodeURIComponent(uploadName)}`,
+            {
+              method: 'POST',
+              body: buf,
+            },
+          );
+          if (resp.ok) {
+            const inspected = (await resp.json()) as AthenaUploadInspectResult;
+            this.uploadInspectResult = inspected;
+            const summaryText = inspected.summary
+              ? `${file.name}: ${inspected.summary}`
+              : ds.summary;
+            this.uploadedDataset = { ...ds, summary: summaryText };
+            this.applyInspectedParams(inspected.detected_params);
+          }
+        } catch {
+          // Offline / test fallback retains local parsed summary
+        }
+      }
+
       this.syncUploadUi();
-      if (this.statusEl) this.statusEl.textContent = `Loaded ${ds.summary}`;
-      this.opts.onNotify?.('Loaded user dataset', ds.summary);
+      if (this.statusEl) {
+        this.statusEl.textContent = `Loaded ${this.uploadedDataset.summary}`;
+      }
+      this.opts.onNotify?.('Loaded user dataset', this.uploadedDataset.summary);
       if (this.result) this.drawFieldCanvas();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (st) st.textContent = `Upload error: ${msg}`;
       this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private applyInspectedParams(dp: Record<string, unknown> | undefined): void {
+    if (!dp) return;
+    let changed = false;
+    const presetAlias =
+      typeof dp.preset === 'string' ? resolvePresetAlias(dp.preset) : null;
+    if (presetAlias) {
+      this.applyPreset(presetAlias, false);
+      changed = true;
+    }
+    const num = (k: string): number | null => {
+      const v = dp[k];
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    };
+    const nx1 = num('nx1');
+    if (nx1 !== null && nx1 >= 16) {
+      const dim = ATHENA_PRESETS[this.activePreset].dimensions;
+      this.config.nx = Math.min(dim === 1 ? 512 : 96, Math.round(nx1));
+      changed = true;
+    }
+    const nx2 = num('nx2');
+    if (nx2 !== null && nx2 > 1 && ATHENA_PRESETS[this.activePreset].dimensions === 2) {
+      this.config.ny = Math.max(16, Math.min(96, Math.round(nx2)));
+      changed = true;
+    }
+    const gamma = num('gamma');
+    if (gamma !== null && gamma >= 1.05 && gamma <= 2.5) {
+      this.config.gamma = gamma;
+      changed = true;
+    }
+    const cfl = num('cfl');
+    if (cfl !== null && cfl >= 0.05 && cfl <= 0.8) {
+      const cflMax = ATHENA_PRESETS[this.activePreset].dimensions === 1 ? 0.8 : 0.45;
+      this.config.cfl = Math.min(cflMax, cfl);
+      changed = true;
+    }
+    const tEnd = num('t_end');
+    if (tEnd !== null && tEnd >= 0.005 && tEnd <= 2.5) {
+      this.config.t_end = tEnd;
+      changed = true;
+    }
+    const maxSteps = num('max_steps');
+    if (maxSteps !== null && maxSteps >= 1) {
+      this.config.max_steps = Math.min(2000, Math.round(maxSteps));
+      changed = true;
+    }
+    const b0 = num('b0');
+    if (b0 !== null && b0 >= -5.0 && b0 <= 5.0) {
+      this.config.b0 = b0;
+      changed = true;
+    }
+    const pert = num('perturbation');
+    if (pert !== null && pert >= 0.0 && pert <= 5.0) {
+      this.config.perturbation = pert;
+      changed = true;
+    }
+    if (changed) {
+      this.syncControlsFromConfig();
+      void this.runSimulation();
     }
   }
 
@@ -1030,14 +1260,14 @@ export class AthenaToolkitModal {
     const res = await triggerToolkitEnvInstall({
       envGroup: 'cgm',
       onProgress: (txt) => {
-        if (this.statusEl) this.statusEl.textContent = `Installing cgm env: ${txt.slice(0, 80)}`;
+        if (this.statusEl) this.statusEl.textContent = `Installing cgm env (yt): ${txt.slice(0, 80)}`;
       },
     });
     this.installBusy = false;
     if (btn) btn.disabled = false;
     if (res.ok) {
-      this.opts.onNotify?.('Managed cgm environment ready', 'yt installed for Athena++ HDF5 outputs');
-      await this.probeBridgeStatus();
+      this.opts.onNotify?.('Managed cgm environment ready', 'yt installed for .athdf post-processing');
+      await this.probeBridgeStatus(true);
     } else {
       if (this.statusEl) this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
       this.renderBridgeBadge();
@@ -1045,38 +1275,83 @@ export class AthenaToolkitModal {
   }
 
   private async runUpstreamCheck(): Promise<void> {
-    const moduleName = this.bridgeStatus?.athena_available
-      ? 'athena_read'
-      : this.bridgeStatus?.pluto_available
-        ? 'pyPLUTO'
-        : 'yt';
-    if (this.statusEl) this.statusEl.textContent = `Probing upstream ${moduleName} reader...`;
+    this.upstreamAbortController?.abort();
+    const controller = new AbortController();
+    this.upstreamAbortController = controller;
+    if (this.statusEl) {
+      this.statusEl.textContent = 'Running upstream Athena++ / .athdf execution...';
+      this.statusEl.classList.remove('is-error', 'is-warning');
+    }
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(moduleName)}`);
+      const payload: Record<string, unknown> = {
+        field: this.activeField2D,
+        run_config: this.config,
+      };
+      if (this.uploadInspectResult?.upload_ref) {
+        payload.upload_ref = this.uploadInspectResult.upload_ref;
+      } else if (this.upstreamDatasetPath) {
+        payload.dataset_path = this.upstreamDatasetPath;
+      }
+
+      const resp = await fetch(`${API_BASE}/api/toolkits/athena/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
       const data = (await resp.json()) as {
         ok?: boolean;
-        installed?: boolean;
-        version?: string | null;
+        engine_mode?: string;
+        engine_used?: string;
+        upstream_version?: string | null;
+        message?: string;
         error?: string;
+        summary?: string;
+        profile_1d?: Profile1DSample[];
+        grid_2d?: Grid2DSnapshot | null;
       };
       this.upstreamResult = data as Record<string, unknown>;
-      // Interactive MHD time integration runs in HaloSight's built-in Rust FV-MHD solver;
-      // Python athena_read / yt are post-processing readers, so provenance stays Analytical Preview.
-      this.activeEngineMode = 'analytical_preview';
-      if (data.version) this.upstreamVersion = data.version;
-      this.renderBridgeBadge();
-      if (resp.ok && data.ok && data.installed) {
-        const ver = data.version ? ` v${data.version}` : '';
+
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.activeEngineMode = 'upstream';
+        this.activeUpstreamEngine =
+          data.engine_used === 'yt' ? 'yt (.athdf)' : String(data.engine_used ?? 'upstream');
+        if (data.upstream_version) this.upstreamVersion = data.upstream_version;
+        if (
+          this.result &&
+          ((Array.isArray(data.profile_1d) && data.profile_1d.length >= 2) || data.grid_2d)
+        ) {
+          const has2d = Boolean(data.grid_2d);
+          this.result = {
+            ...this.result,
+            engine_mode: `Real Upstream (${this.activeUpstreamEngine})`,
+            dimensions: has2d ? 2 : 1,
+            profile_1d: Array.isArray(data.profile_1d) ? data.profile_1d : this.result.profile_1d,
+            grid_2d: data.grid_2d ?? null,
+          };
+          this.renderAllOutputs();
+        }
+        this.renderBridgeBadge();
         if (this.statusEl) {
-          this.statusEl.textContent = `Analytical Preview active (${moduleName}${ver} verified for .athdf / deck post-processing)`;
+          const ver = this.upstreamVersion ? ` v${this.upstreamVersion}` : '';
+          this.statusEl.textContent =
+            data.summary ?? `Real Upstream active (${this.activeUpstreamEngine}${ver})`;
         }
       } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.activeUpstreamEngine = null;
+        this.renderBridgeBadge();
         if (this.statusEl) {
-          this.statusEl.textContent = data.error ?? `Analytical Preview active (${moduleName} not installed)`;
+          this.statusEl.textContent =
+            data.message ?? data.error ?? 'Analytical Preview active (no local binary or .athdf dataset executed)';
         }
       }
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       this.activeEngineMode = 'analytical_preview';
+      this.activeUpstreamEngine = null;
       this.renderBridgeBadge();
       if (this.statusEl) {
         this.statusEl.textContent = `Upstream check unavailable: ${err instanceof Error ? err.message : String(err)}`;
@@ -1115,7 +1390,7 @@ export class AthenaToolkitModal {
         toolkit: 'athena',
         engine_mode: prov.mode,
         engine_label: prov.badgeText,
-        env_group: 'cgm',
+        env_group: this.activeUpstreamEngine?.startsWith('yt') ? (this.bridgeStatus?.yt_env_group ?? 'cgm') : null,
         upstream_version: this.upstreamVersion ?? this.bridgeStatus?.athena_version ?? null,
         uploaded_file: this.uploadedDataset?.filename ?? null,
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
@@ -1133,13 +1408,21 @@ export class AthenaToolkitModal {
     if (!this.statusEl) return;
     if (this.loading) {
       this.statusEl.textContent = 'Integrating finite-volume MHD equations...';
-      this.statusEl.classList.remove('is-error');
+      this.statusEl.classList.remove('is-error', 'is-warning');
     } else if (this.errorMsg) {
       this.statusEl.textContent = `Error: ${this.errorMsg}`;
       this.statusEl.classList.add('is-error');
+      this.statusEl.classList.remove('is-warning');
     } else if (this.result) {
       const d = this.result.diagnostics;
-      this.statusEl.textContent = `${this.result.engine_mode} | ${d.steps_taken} steps | t = ${formatFinite(d.time_reached, 4)} | dt = ${formatSciFinite(d.last_dt, 2)}`;
+      const base = `${this.result.engine_mode} | ${d.steps_taken} steps | t = ${formatFinite(d.time_reached, 4)} | dt = ${formatSciFinite(d.last_dt, 2)}`;
+      if (!d.reached_t_end) {
+        this.statusEl.textContent = `${base} | Warning: stopped at max_steps (${d.steps_taken}/${this.config.max_steps}) before t_end = ${formatFinite(this.config.t_end, 3)}`;
+        this.statusEl.classList.add('is-warning');
+      } else {
+        this.statusEl.textContent = base;
+        this.statusEl.classList.remove('is-warning');
+      }
       this.statusEl.classList.remove('is-error');
     }
   }
@@ -1191,6 +1474,8 @@ export class AthenaToolkitModal {
             <tr><td>Thermal / Kinetic / Magnetic Energy</td><td>${escapeHtml(formatFinite(d.thermal_energy, 4))} / ${escapeHtml(formatFinite(d.kinetic_energy, 4))} / ${escapeHtml(formatFinite(d.magnetic_energy, 4))}</td></tr>
             <tr><td>Density Range (min / peak)</td><td>${escapeHtml(formatFinite(d.min_density, 4))} / ${escapeHtml(formatFinite(d.peak_density, 4))}</td></tr>
             <tr><td>Min Plasma Beta</td><td>${escapeHtml(d.min_plasma_beta >= 1e5 ? 'Hydro (no B)' : formatFinite(d.min_plasma_beta, 3))}</td></tr>
+            <tr><td>Steps / Max Steps</td><td>${escapeHtml(String(d.steps_taken))} / ${escapeHtml(String(this.config.max_steps))}</td></tr>
+            <tr><td>Reached Target Time (t_end)</td><td>${escapeHtml(d.reached_t_end ? `Yes (t = ${formatFinite(d.time_reached, 4)})` : `No - truncated at max_steps before t_end = ${formatFinite(this.config.t_end, 3)}`)}</td></tr>
             <tr><td>Boundary Condition</td><td>${escapeHtml(d.boundary_condition)}</td></tr>
           </tbody>
         </table>
@@ -1244,12 +1529,6 @@ export class AthenaToolkitModal {
     gridColor: string,
   ): void {
     if (samples.length < 2) return;
-    const padL = 54;
-    const padR = 20;
-    const padT = 30;
-    const padB = 36;
-    const plotW = width - padL - padR;
-    const plotH = height - padT - padB;
 
     const series = [
       { label: 'Density (rho)', color: '#38bdf8', get: (s: Profile1DSample) => s.rho },
@@ -1257,6 +1536,57 @@ export class AthenaToolkitModal {
       { label: 'Velocity (vx)', color: '#4ade80', get: (s: Profile1DSample) => s.vx },
       { label: 'Magnetic (By)', color: '#c084fc', get: (s: Profile1DSample) => s.by },
     ];
+
+    const pairs =
+      this.uploadedDataset && this.uploadedDataset.rows.length > 0
+        ? extractNumericPairs(
+            this.uploadedDataset,
+            ['x', 'pos', 'r', 'r_kpc'],
+            ['rho', 'density', 'pressure', 'p', 'vx', 'by'],
+          )
+        : null;
+
+    const legendItems: Array<{ label: string; color: string }> = series.map((s) => ({
+      label: s.label,
+      color: s.color,
+    }));
+    if (pairs) {
+      legendItems.push({ label: `Upload (${pairs.yCol})`, color: '#fbbf24' });
+    }
+
+    const padL = 56;
+    const padR = 20;
+    const maxLegendX = width - padR;
+    ctx.font = `11px ${UI_SANS}`;
+    let lxMeasure = padL;
+    let legendRows = 1;
+    for (const item of legendItems) {
+      const itemW = Math.ceil(ctx.measureText(item.label).width) + 26;
+      if (lxMeasure > padL && lxMeasure + itemW > maxLegendX) {
+        legendRows += 1;
+        lxMeasure = padL;
+      }
+      lxMeasure += itemW;
+    }
+
+    const padT = Math.max(30, legendRows * 16 + 14);
+    const padB = 42;
+    const plotW = width - padL - padR;
+    const plotH = Math.max(80, height - padT - padB);
+
+    let simXMin = Infinity;
+    let simXMax = -Infinity;
+    for (const s of samples) {
+      if (Number.isFinite(s.x)) {
+        if (s.x < simXMin) simXMin = s.x;
+        if (s.x > simXMax) simXMax = s.x;
+      }
+    }
+    if (!Number.isFinite(simXMin) || !Number.isFinite(simXMax) || simXMax <= simXMin) {
+      simXMin = 0;
+      simXMax = 1;
+    }
+    const simXSpan = simXMax - simXMin;
 
     let minY = Infinity;
     let maxY = -Infinity;
@@ -1266,6 +1596,14 @@ export class AthenaToolkitModal {
         if (Number.isFinite(v)) {
           if (v < minY) minY = v;
           if (v > maxY) maxY = v;
+        }
+      }
+    }
+    if (pairs) {
+      for (const yv of pairs.ys) {
+        if (Number.isFinite(yv)) {
+          if (yv < minY) minY = yv;
+          if (yv > maxY) maxY = yv;
         }
       }
     }
@@ -1293,6 +1631,22 @@ export class AthenaToolkitModal {
       ctx.fillText(val.toFixed(2), padL - 6, yy + 4);
     }
 
+    // Numeric X-axis ticks
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const xx = padL + frac * plotW;
+      const xVal = simXMin + frac * simXSpan;
+      ctx.strokeStyle = gridColor;
+      ctx.beginPath();
+      ctx.moveTo(xx, padT);
+      ctx.lineTo(xx, padT + plotH + 4);
+      ctx.stroke();
+      ctx.fillStyle = mutedColor;
+      ctx.font = `11px ${UI_MONO}`;
+      ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
+      ctx.fillText(xVal.toFixed(2), xx, padT + plotH + 16);
+    }
+
     ctx.strokeStyle = mutedColor;
     ctx.strokeRect(padL, padT, plotW, plotH);
 
@@ -1301,7 +1655,7 @@ export class AthenaToolkitModal {
       ctx.lineWidth = 2;
       ctx.beginPath();
       samples.forEach((s, idx) => {
-        const px = padL + s.x * plotW;
+        const px = padL + ((s.x - simXMin) / simXSpan) * plotW;
         const py = padT + ((yHi - line.get(s)) / (yHi - yLo)) * plotH;
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
@@ -1309,43 +1663,58 @@ export class AthenaToolkitModal {
       ctx.stroke();
     }
 
-    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
-      const pairs = extractNumericPairs(
-        this.uploadedDataset,
-        ['x', 'pos', 'r', 'r_kpc'],
-        ['rho', 'density', 'pressure', 'p', 'vx', 'by'],
-      );
-      if (pairs) {
-        const xMaxUp = Math.max(1, ...pairs.xs);
-        ctx.fillStyle = '#fbbf24';
-        for (let i = 0; i < pairs.xs.length; i += 1) {
-          const xn = xMaxUp > 1 ? pairs.xs[i] / xMaxUp : pairs.xs[i];
-          const yv = pairs.ys[i];
-          if (xn < 0 || xn > 1 || yv < yLo || yv > yHi) continue;
-          const px = padL + xn * plotW;
-          const py = padT + ((yHi - yv) / (yHi - yLo)) * plotH;
-          ctx.beginPath();
-          ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-          ctx.fill();
+    if (pairs && pairs.xs.length > 0) {
+      let upXMin = Infinity;
+      let upXMax = -Infinity;
+      for (const x of pairs.xs) {
+        if (Number.isFinite(x)) {
+          if (x < upXMin) upXMin = x;
+          if (x > upXMax) upXMax = x;
         }
+      }
+      const fitsSimDomain = upXMin >= simXMin - 1e-6 && upXMax <= simXMax + 1e-6;
+      const upSpan = upXMax - upXMin;
+      ctx.fillStyle = '#fbbf24';
+      for (let i = 0; i < pairs.xs.length; i += 1) {
+        const xv = pairs.xs[i];
+        const yv = pairs.ys[i];
+        if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+        const frac = fitsSimDomain
+          ? (xv - simXMin) / simXSpan
+          : upSpan > 0
+            ? (xv - upXMin) / upSpan
+            : 0.5;
+        if (frac < 0 || frac > 1 || yv < yLo || yv > yHi) continue;
+        const px = padL + frac * plotW;
+        const py = padT + ((yHi - yv) / (yHi - yLo)) * plotH;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
 
-    // Legend
+    // Adaptive wrapping legend
     let lx = padL;
+    let ly = 10;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    for (const line of series) {
-      ctx.fillStyle = line.color;
-      ctx.fillRect(lx, 10, 10, 10);
+    for (const item of legendItems) {
+      const itemW = Math.ceil(ctx.measureText(item.label).width) + 26;
+      if (lx > padL && lx + itemW > maxLegendX) {
+        lx = padL;
+        ly += 16;
+      }
+      ctx.fillStyle = item.color;
+      ctx.fillRect(lx, ly, 10, 10);
       ctx.fillStyle = textColor;
-      ctx.fillText(line.label, lx + 14, 19);
-      lx += 112;
+      ctx.fillText(item.label, lx + 14, ly + 9);
+      lx += itemW;
     }
 
     ctx.fillStyle = mutedColor;
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Position x (code units)', padL + plotW / 2, height - 10);
+    ctx.fillText('Position x (code units)', padL + plotW / 2, height - 6);
   }
 
   private draw2DHeatmap(
@@ -1372,11 +1741,14 @@ export class AthenaToolkitModal {
       vmax = 1;
     }
 
-    const pad = 28;
+    const padL = 56;
+    const padR = 88;
+    const padT = 28;
+    const padB = 42;
     const barW = 14;
-    const size = Math.min(width - pad * 2 - barW - 44, height - pad * 2);
-    const ox = Math.max(pad, Math.floor((width - size - barW - 44) / 2));
-    const oy = Math.max(pad, Math.floor((height - size) / 2));
+    const size = Math.max(80, Math.min(width - padL - padR - barW, height - padT - padB));
+    const ox = Math.max(padL, Math.floor((width - size - barW - 76) / 2));
+    const oy = Math.max(padT, Math.floor((height - size - 12) / 2));
 
     const cellW = size / snap.nx;
     const cellH = size / snap.ny;
@@ -1395,6 +1767,45 @@ export class AthenaToolkitModal {
     ctx.strokeStyle = mutedColor;
     ctx.strokeRect(ox, oy, size, size);
 
+    const xMin = Number.isFinite(snap.x_min) ? snap.x_min : 0;
+    const xMax = Number.isFinite(snap.x_max) ? snap.x_max : 1;
+    const yMin = Number.isFinite(snap.y_min) ? snap.y_min : 0;
+    const yMax = Number.isFinite(snap.y_max) ? snap.y_max : 1;
+
+    ctx.font = `11px ${UI_MONO}`;
+    ctx.fillStyle = mutedColor;
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const xx = ox + frac * size;
+      const xVal = xMin + frac * (xMax - xMin);
+      ctx.beginPath();
+      ctx.moveTo(xx, oy + size);
+      ctx.lineTo(xx, oy + size + 4);
+      ctx.stroke();
+      ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
+      ctx.fillText(xVal.toFixed(2), xx, oy + size + 16);
+
+      const yy = oy + size - frac * size;
+      const yVal = yMin + frac * (yMax - yMin);
+      ctx.beginPath();
+      ctx.moveTo(ox - 4, yy);
+      ctx.lineTo(ox, yy);
+      ctx.stroke();
+      ctx.textAlign = 'right';
+      ctx.fillText(yVal.toFixed(2), ox - 7, yy + 4);
+    }
+
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('x (code units)', ox + size / 2, oy + size + 32);
+
+    ctx.save();
+    ctx.translate(14, oy + size / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('y (code units)', 0, 0);
+    ctx.restore();
+
     // Colorbar
     const bx = ox + size + 14;
     for (let k = 0; k < size; k++) {
@@ -1406,6 +1817,17 @@ export class AthenaToolkitModal {
     ctx.strokeStyle = mutedColor;
     ctx.strokeRect(bx, oy, barW, size);
 
+    const fieldLabelMap: Record<AthenaField2DKey, string> = {
+      rho: 'Density',
+      pressure: 'Pressure',
+      speed: 'Speed |v|',
+      b_mag: 'Magnetic |B|',
+    };
+    ctx.fillStyle = mutedColor;
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(fieldLabelMap[this.activeField2D], bx, oy - 8);
+
     ctx.fillStyle = textColor;
     ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'left';
@@ -1413,9 +1835,11 @@ export class AthenaToolkitModal {
     ctx.fillText(vmin.toFixed(3), bx + barW + 6, oy + size);
 
     ctx.fillStyle = mutedColor;
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
+    const uploadNote = this.uploadedDataset ? ` | Upload: ${this.uploadedDataset.filename}` : '';
     ctx.fillText(
-      `2D ${this.activeField2D} (${snap.nx}x${snap.ny})`,
+      `2D ${fieldLabelMap[this.activeField2D]} (${snap.nx}x${snap.ny})${uploadNote}`,
       ox + size / 2,
       oy - 8,
     );

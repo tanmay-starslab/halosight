@@ -55,6 +55,9 @@
 use std::collections::BTreeMap;
 
 use cgs_core::agama_toolkit::{agama_presets, run_agama_toolkit};
+use cgs_core::athena_toolkit::{
+    run_athena_studio, AthenaProblemPreset, AthenaRunRequest, RiemannSolverKind, SlopeLimiterKind,
+};
 use cgs_core::cigale_toolkit::{
     run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
 };
@@ -1595,13 +1598,11 @@ fn toolkit_25_rockstar_presets_virial_comoving_and_mass_scaling() {
 }
 
 // ============================================================================
-// 26. ATHENA / PLUTO — MHD/Hydro Conservation & Grid Convergence
+// 26. ATHENA / PLUTO — MHD/Hydro Conservation, Riemann Parity & Sedov Scaling
 // ============================================================================
 
 #[test]
 fn toolkit_26_athena_conservation_and_resolution_scaling() {
-    use cgs_core::athena_toolkit::{run_athena_studio, AthenaProblemPreset, AthenaRunRequest};
-
     let mut req_lo = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
     req_lo.nx = 64;
     let res_lo = run_athena_studio(&req_lo).expect("athena sod nx=64");
@@ -1621,6 +1622,63 @@ fn toolkit_26_athena_conservation_and_resolution_scaling() {
         .expect("athena brio-wu");
     assert!(brio.diagnostics.magnetic_energy > 0.0);
     assert!(brio.diagnostics.mass_rel_error < 1e-4);
+
+    // Exact Riemann plateau parity on 1D Sod Shock Tube (gamma = 1.4, t = 0.20)
+    let mut sod_req = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+    sod_req.nx = 400;
+    sod_req.riemann_solver = RiemannSolverKind::Hlld;
+    sod_req.slope_limiter = SlopeLimiterKind::Mc;
+    let sod = run_athena_studio(&sod_req).expect("Sod shock tube benchmark should succeed");
+    assert!(sod.diagnostics.reached_t_end);
+    assert!(sod.diagnostics.mass_rel_error < 1e-10);
+    assert!(sod.diagnostics.energy_rel_error < 1e-10);
+    assert!(sod.diagnostics.momentum_x_abs_error < 1e-10);
+
+    let left_star: Vec<_> = sod
+        .profile_1d
+        .iter()
+        .filter(|s| (0.54..=0.63).contains(&s.x))
+        .collect();
+    let right_star: Vec<_> = sod
+        .profile_1d
+        .iter()
+        .filter(|s| (0.73..=0.80).contains(&s.x))
+        .collect();
+    assert!(!left_star.is_empty() && !right_star.is_empty());
+
+    let mean = |xs: &[&cgs_core::athena_toolkit::Profile1DSample], f: fn(&cgs_core::athena_toolkit::Profile1DSample) -> f64| {
+        xs.iter().map(|s| f(s)).sum::<f64>() / (xs.len() as f64)
+    };
+    assert_rel_close("Sod rho_*L", mean(&left_star, |s| s.rho), 0.42632, 0.03);
+    assert_rel_close("Sod p_*L", mean(&left_star, |s| s.pressure), 0.30313, 0.03);
+    assert_rel_close("Sod u_*L", mean(&left_star, |s| s.vx), 0.92745, 0.03);
+    assert_rel_close("Sod rho_*R", mean(&right_star, |s| s.rho), 0.26557, 0.03);
+    assert_rel_close("Sod p_*R", mean(&right_star, |s| s.pressure), 0.30313, 0.03);
+    assert_rel_close("Sod u_*R", mean(&right_star, |s| s.vx), 0.92745, 0.03);
+
+    // 2D Sedov-Taylor blast energy scaling
+    let mut sedov_lo = AthenaRunRequest::from_preset(AthenaProblemPreset::SedovTaylorBlast);
+    sedov_lo.nx = 32;
+    sedov_lo.ny = 32;
+    sedov_lo.t_end = 0.05;
+    sedov_lo.perturbation = 0.5;
+    let mut sedov_hi = sedov_lo.clone();
+    sedov_hi.perturbation = 2.0;
+
+    let r_lo = run_athena_studio(&sedov_lo).expect("Sedov low energy should succeed");
+    let r_hi = run_athena_studio(&sedov_hi).expect("Sedov high energy should succeed");
+    assert!(r_lo.diagnostics.reached_t_end);
+    assert!(r_hi.diagnostics.reached_t_end);
+    assert!(r_lo.diagnostics.energy_rel_error < 1e-10);
+    assert!(r_hi.diagnostics.energy_rel_error < 1e-10);
+    assert!(
+        r_hi.diagnostics.final_total_energy > r_lo.diagnostics.final_total_energy + 1.4,
+        "Higher blast energy must deposit higher total energy"
+    );
+    assert!(
+        r_hi.diagnostics.kinetic_energy > r_lo.diagnostics.kinetic_energy * 2.5,
+        "Higher blast energy must drive stronger blast kinetic energy"
+    );
 }
 
 // ============================================================================

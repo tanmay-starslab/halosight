@@ -364,7 +364,7 @@ def test_yt_workbench_worker_e2e_hdf5_and_confinement(e2e_workspace: Dict[str, P
             "op": "execute",
             "params": {
                 "dataset_id": ds_id,
-                "container": {"type": "all_data"},
+                "container": {"kind": "all_data"},
                 "plot": {
                     "mode": "slice",
                     "axis": "z",
@@ -378,7 +378,7 @@ def test_yt_workbench_worker_e2e_hdf5_and_confinement(e2e_workspace: Dict[str, P
             "op": "execute",
             "params": {
                 "dataset_id": ds_id,
-                "container": {"type": "all_data"},
+                "container": {"kind": "all_data"},
                 "plot": {
                     "mode": "volume_stats",
                     "field": ["gas", "density"],

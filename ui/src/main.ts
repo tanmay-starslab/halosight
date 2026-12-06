@@ -2889,9 +2889,14 @@ function bootstrap(): () => void {
       case 'athena':
       case 'athena-toolkit':
       case 'athena-pluto':
-      case 'pluto':
-        openAthenaToolkit({ presetId: presetId ?? null });
+      case 'pluto': {
+        const params = new URLSearchParams(window.location.search);
+        openAthenaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'phoebe':
       case 'phoebe-toolkit':
         openPhoebeToolkit({ presetId: presetId ?? null });
@@ -5743,7 +5748,9 @@ function bootstrap(): () => void {
   disposers.push(() => unifiedTooltip.dispose());
   disposers.push(installModalFocusTrap());
   disposers.push(installDelegatedRovingTablist());
-  disposers.push(initLiveRpcSync());
+  if (!isTauriRuntime() || (!getDesktopBackendError() && Boolean(API_BASE))) {
+    disposers.push(initLiveRpcSync());
+  }
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||
