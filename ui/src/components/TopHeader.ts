@@ -1,7 +1,7 @@
 import { APP_VERSION } from '../data/catalog';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
-import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import {
   isSplitViewActive,
@@ -407,6 +407,7 @@ export class TopHeader {
             <img
               class="brand-logo-img"
               src="${initialLogo.faviconSrc}"
+              srcset="${getBrandLogoSrcSet(initialLogo)}"
               alt="HaloSight (${initialLogo.label})"
               width="22"
               height="22"
@@ -1067,10 +1068,14 @@ export class TopHeader {
       ?.setAttribute('aria-checked', String(showStatus));
 
     const logoOpt = getBrandLogoOption(s.brandLogo);
+    const desiredSrcSet = getBrandLogoSrcSet(logoOpt);
     const logoImg = this.el.querySelector<HTMLImageElement>('.brand-logo-img');
     if (logoImg) {
       if (logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
         logoImg.src = logoOpt.faviconSrc;
+      }
+      if (logoImg.srcset !== desiredSrcSet) {
+        logoImg.srcset = desiredSrcSet;
       }
       logoImg.alt = `HaloSight (${logoOpt.label})`;
     }

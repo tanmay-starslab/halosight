@@ -538,6 +538,88 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ezsRatio >= 4.5,
       `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1 against --accent-primary, got ${ezsRatio.toFixed(2)}:1`,
     );
+
+    // Foreground --accent-primary-text must achieve >= 4.5:1 on all Dark & Light surfaces
+    const calmGraphiteCss = readFileSync(resolve(process.cwd(), 'src/styles/home-calm-graphite.css'), 'utf8');
+    const calmDarkBlock = extractRuleBody(calmGraphiteCss, ":root,\n[data-theme='dark']");
+    const darkAccentText = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary-text'));
+    const lightAccentText = parseHexRgb(getVarValue(lightThemeBlock, '--accent-primary-text'));
+
+    for (const [label, bgHex] of [
+      ['--bg-card', getVarValue(darkThemeBlock, '--bg-card')],
+      ['--bg-surface', getVarValue(darkThemeBlock, '--bg-surface')],
+      ['--bg-rail', getVarValue(darkThemeBlock, '--bg-rail')],
+      ['--calm-surface', getVarValue(calmDarkBlock, '--calm-surface')],
+    ] as const) {
+      const ratio = contrastRatio(darkAccentText, parseHexRgb(bgHex));
+      assert.ok(
+        ratio >= 4.5,
+        `Expected Dark Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    for (const [label, bgHex] of [
+      ['--bg-card', getVarValue(lightThemeBlock, '--bg-card')],
+      ['--bg-surface', getVarValue(lightThemeBlock, '--bg-surface')],
+      ['--bg-rail', getVarValue(lightThemeBlock, '--bg-rail')],
+    ] as const) {
+      const ratio = contrastRatio(lightAccentText, parseHexRgb(bgHex));
+      assert.ok(
+        ratio >= 4.5,
+        `Expected Light Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    // Ensure no foreground color: or outline: uses --accent-primary directly across styles/components
+    const cssSources = [
+      allModalCss,
+      readFileSync(resolve(process.cwd(), 'src/components/LocalDataBrowserModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/HalotoolsToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/LabView.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/PynebToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/ReboundToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/YtWorkbenchModal.ts'), 'utf8'),
+    ].join('\n');
+    assert.doesNotMatch(
+      cssSources,
+      /(?:^|[{;\s])color:\s*var\(--accent-primary(?:,|\))/m,
+      'Foreground color: must use --accent-primary-text (not --accent-primary) for Dark Mode WCAG AA >= 4.5:1',
+    );
+    assert.doesNotMatch(
+      cssSources,
+      /outline:\s*[^;]*var\(--accent-primary(?:,|\))/,
+      'Focus outline: must use --accent-primary-text or --focus-ring (not --accent-primary)',
+    );
+
+    // Complete [data-cvd='true'] Okabe-Ito overrides in both Dark and Light modes
+    const darkCvdBlock = extractRuleBody(studioCss, "[data-cvd='true']");
+    const lightCvdBlock = extractRuleBody(studioCss, "[data-theme='light'][data-cvd='true']");
+    for (const [label, block] of [
+      ['dark CVD', darkCvdBlock],
+      ['light CVD', lightCvdBlock],
+    ] as const) {
+      for (const token of [
+        '--gold',
+        '--accent',
+        '--accent-primary',
+        '--accent-primary-text',
+        '--accent-text',
+        '--accent-border',
+        '--accent-soft',
+        '--emerald',
+        '--focus-ring',
+        '--focus-ring-soft',
+      ]) {
+        assert.ok(block.includes(`${token}:`), `Expected ${token} in ${label} block`);
+      }
+      const cvdBtnRatio = contrastRatio(white, parseHexRgb(getVarValue(block, '--accent-primary')));
+      assert.ok(cvdBtnRatio >= 4.5, `Expected ${label} --accent-primary white text >= 4.5:1, got ${cvdBtnRatio.toFixed(2)}:1`);
+    }
+    const darkCvdFgRatio = contrastRatio(
+      parseHexRgb(getVarValue(darkCvdBlock, '--accent-primary-text')),
+      parseHexRgb(getVarValue(darkThemeBlock, '--bg-card')),
+    );
+    assert.ok(darkCvdFgRatio >= 4.5, `Expected dark CVD --accent-primary-text >= 4.5:1 on --bg-card, got ${darkCvdFgRatio.toFixed(2)}:1`);
   });
 
   it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
