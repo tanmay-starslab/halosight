@@ -11844,5 +11844,199 @@ with h5py.File(path, "w") as f:
         );
     }
 
+    #[tokio::test]
+    async fn root_query_token_handoff_sets_cookie_and_docker_remote_bind_cors_flow() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r32_token_handoff");
+        let ui_dir = tmp_cache.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
+
+        let token = "hpc-session-tok-42";
+
+        // 1. Non-loopback bind (0.0.0.0:8790) WITHOUT CGS_CORS_ALLOW_LOCALHOST or CGS_CORS_ORIGINS:
+        //    - GET /?token=<valid> still exchanges into an HttpOnly cookie + 303 redirect to /.
+        //    - GET /?workspace=spectra&token=<valid> preserves non-token query parameters.
+        //    - Wrong token on GET /?token=wrong returns 401 without Set-Cookie.
+        //    - Browser POST from Origin: http://127.0.0.1:8790 is rejected with 403.
+        let mut state_no_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_no_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        state_no_cors.trusted_proxies = Arc::new(parse_trusted_proxies_env("127.0.0.1"));
+        let app_no_cors = build_router(state_no_cors);
+
+        let handoff = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let set_cookie = handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /?token=<valid> must set cgs_token cookie");
+        assert!(set_cookie.starts_with(&format!("cgs_token={token};")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(!set_cookie.contains("Secure"));
+
+        // Preserves extra query parameters when stripping token
+        let handoff_with_extra = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?workspace=spectra&token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff_with_extra.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff_with_extra
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?workspace=spectra")
+        );
+
+        // Over trusted HTTPS reverse proxy, cookie carries Secure
+        let mut https_req = Request::builder()
+            .uri(format!("/?token={token}"))
+            .header(header::HOST, "halosight.example.org")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        https_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let https_handoff = app_no_cors.clone().oneshot(https_req).await.unwrap();
+        assert_eq!(https_handoff.status(), StatusCode::SEE_OTHER);
+        let https_cookie = https_handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(https_cookie.contains("; Secure"));
+
+        // Wrong token on GET /?token=wrong must return 401 without Set-Cookie
+        let wrong = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(wrong.headers().get(header::SET_COOKIE).is_none());
+
+        // /api/* still strictly rejects ?token=
+        let api_qtok = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/health?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_qtok.status(), StatusCode::UNAUTHORIZED);
+
+        // Browser POST from http://127.0.0.1:8790 against 0.0.0.0:8790 without CORS opt-in -> 403
+        let post_blocked = app_no_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_blocked.status(), StatusCode::FORBIDDEN);
+
+        // 2. With CGS_CORS_ALLOW_LOCALHOST=1 on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_allow_local = AppState::new(&ui_dir, &tmp_cache)
+            .with_auth_token(token)
+            .with_allow_localhost_cors_remote(true);
+        state_allow_local.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_allow_local = build_router(state_allow_local);
+        let post_ok_local = app_allow_local
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_local.status(), StatusCode::OK);
+
+        // 3. With explicit CGS_CORS_ORIGINS on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_explicit_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_explicit_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_explicit_cors = build_router_with_cors_origins(
+            state_explicit_cors,
+            parse_cors_origins_env("http://127.0.0.1:8790"),
+        );
+        let post_ok_explicit = app_explicit_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_explicit.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
 
 
