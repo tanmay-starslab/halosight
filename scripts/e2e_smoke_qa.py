@@ -341,14 +341,12 @@ def check_4_theme_toggle(
     page: Page, tracker: RuntimeErrorTracker, timeout_ms: int
 ) -> str:
     before = tracker.snapshot()
-    toggle_btn = page.locator('header.top-header button[data-action="toggle-theme"]')
-    toggle_btn.wait_for(state="visible", timeout=timeout_ms)
 
     initial_theme = page.evaluate(
         "() => document.documentElement.getAttribute('data-theme') || 'dark'"
     )
 
-    toggle_btn.click()
+    open_header_menu_item(page, "view", "toggle-theme", timeout_ms)
     page.wait_for_function(
         "(prev) => (document.documentElement.getAttribute('data-theme') || 'dark') !== prev",
         arg=initial_theme,
@@ -358,7 +356,7 @@ def check_4_theme_toggle(
         "() => document.documentElement.getAttribute('data-theme') || 'dark'"
     )
 
-    toggle_btn.click()
+    open_header_menu_item(page, "view", "toggle-theme", timeout_ms)
     page.wait_for_function(
         "(orig) => (document.documentElement.getAttribute('data-theme') || 'dark') === orig",
         arg=initial_theme,

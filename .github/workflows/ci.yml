@@ -170,6 +170,71 @@ jobs:
           print("OK: docs-site/{index.html,styles.css,docs.js} exist and have zero external CDN/asset references")
           PY
 
+      - name: Upload built UI bundle & axe-core for browser smoke
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-e2e-bundle
+          path: |
+            ui/dist
+            ui/node_modules/axe-core/axe.min.js
+          retention-days: 1
+
+  ui-e2e:
+    name: UI Browser Smoke & A11y
+    needs: [ui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Download built UI bundle & axe-core
+        uses: actions/download-artifact@v7
+        with:
+          name: ui-e2e-bundle
+          path: ui
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build cgs-server (debug)
+        run: cargo build --bin cgs-server
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install Playwright & headless Chromium
+        run: |
+          python -m pip install playwright pytest
+          python -m playwright install --with-deps chromium-headless-shell
+
+      - name: Run Playwright script unit tests
+        run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py
+
+      - name: Run headless Playwright E2E, a11y/contrast & tooltip smoke
+        run: |
+          set -euo pipefail
+          CGS_BIND=127.0.0.1:8790 CGS_UI_DIR=ui/dist CGS_PORTALS_DIR=portals CGS_SNAPSHOT=demo-cgm ./target/debug/cgs-server >/tmp/cgs-server-e2e.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8790/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          python3 scripts/verify_live_e2e.py --url http://127.0.0.1:8790
+          python3 scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790
+          python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790
+          python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "tab:|menu:|settings:appearance|labs-hub"
+
   tauri:
     name: Tauri Desktop Check & Tests
     runs-on: ubuntu-22.04
