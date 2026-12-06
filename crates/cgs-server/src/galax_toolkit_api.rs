@@ -1,21 +1,24 @@
-//! Axum HTTP handlers for the Dual-Engine galax (GalacticDynamics/galax) Differentiable
-//! Galactic Dynamics Studio:
-//! - `GET /api/toolkits/galax/status`: Dual-Engine local bridge probe reporting native
-//!   Rust symplectic dual-number engine readiness and optional local Python/JAX `galax`
-//!   availability (via bounded-timeout `subprocess_probe`).
+//! Axum HTTP handlers for the Native Rust Symplectic Analytical Preview & Upstream `galax`
+//! (GalacticDynamics/galax) Script Export + Managed-Env Probe:
+//! - `GET /api/toolkits/galax/status`: Reports native Rust symplectic analytical preview
+//!   readiness and probes HaloSight's managed `jax` uv environment (falling back to local
+//!   `python3`/`python` via bounded-timeout `subprocess_probe`) for upstream `galax` + `jax`.
 //! - `POST /api/toolkits/galax/run`: Integrates 3D orbits (Leapfrog / Yoshida4) in a
 //!   composite Milky Way potential (Miyamoto-Nagai disk + Hernquist bulge + spherical/triaxial
-//!   NFW halo), computes mock tidal stellar streams (Chen+25 / Fardal+15), and evaluates
-//!   exact forward-mode analytic parameter gradients `d(orbit)/d(M_vir, R_s)` mirroring `jax.jacfwd`.
+//!   NFW halo), computes mock tidal stellar streams (Chen+25 / Fardal+15), evaluates exact
+//!   forward-mode analytic parameter gradients `d(orbit)/d(M_vir, R_s)`, and exports a
+//!   runnable `galax 0.1.0` + `jax.jacfwd` Python reproduction script.
 
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::galax_toolkit::{
-    detect_local_galax_bridge, run_galax_toolkit, try_preset_request, GalaxToolkitRequest,
-    GalaxToolkitResult,
+    probe_local_galax_bridge_for_python, run_galax_toolkit, try_preset_request,
+    GalaxToolkitRequest, GalaxToolkitResult,
 };
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
@@ -56,8 +59,15 @@ fn resolve_galax_request(raw: serde_json::Value) -> Result<GalaxToolkitRequest, 
 }
 
 /// `GET /api/toolkits/galax/status`
-pub async fn galax_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_galax_bridge).await;
+pub async fn galax_status_handler(State(state): State<AppState>) -> Response {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("galax")
+        .map(|(_, p)| p);
+    let res = tokio::task::spawn_blocking(move || {
+        probe_local_galax_bridge_for_python(managed_py.as_deref())
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -251,6 +261,53 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("galax"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_galax_status_probes_managed_jax_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galax-managed-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let venv_bin = envs_root.join("envs").join("jax").join("mock-jax").join("venv").join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::write(envs_root.join("envs").join("jax").join("current"), "mock-jax\n").unwrap();
+        let mock_py = venv_bin.join("python");
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.9\",\"galax\":\"0.1.0\",\"jax\":\"0.12.1\",\"diffrax\":\"0.7.2\",\"unxt\":\"2.2.0\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvManager::new(envs_root));
+        let app = build_router(state);
+
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/galax/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["galax_installed"], true);
+        assert_eq!(status_val["galax_version"], "0.1.0");
+        assert_eq!(status_val["jax_installed"], true);
+        assert!(status_val.get("python_executable").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
