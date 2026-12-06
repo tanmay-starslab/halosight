@@ -432,7 +432,7 @@ impl UnitConversionSpec {
                 density_unit: DensityUnit::CodeUnit,
                 thermal_unit: ThermalUnit::CodeUnit,
                 metallicity_unit: MetallicityUnit::MassFraction,
-                bfield_unit: BFieldUnit::MicroGauss,
+                bfield_unit: BFieldUnit::CodeUnit,
                 unit_length_cm: KPC_CM,
                 unit_mass_g: 1.0e10 * MSUN_G,
                 unit_velocity_cms: 1.0e5,
@@ -532,7 +532,7 @@ impl UnitConversionSpec {
                 density_unit: DensityUnit::GPerCm3,
                 thermal_unit: ThermalUnit::Kelvin,
                 metallicity_unit: MetallicityUnit::MassFraction,
-                bfield_unit: BFieldUnit::MicroGauss,
+                bfield_unit: BFieldUnit::CodeUnit,
                 unit_length_cm: KPC_CM,
                 unit_mass_g: MSUN_G,
                 unit_velocity_cms: 1.0e5,
@@ -2965,31 +2965,69 @@ pub fn parse_gadget_swift_json(
             }
         })
     };
-    let unit_attr = |keys: &[&str]| -> Option<f64> {
-        ["Units", "Header", "Parameters"].iter().find_map(|g| {
-            let obj = val.get(*g)?;
-            keys.iter().find_map(|k| obj.get(*k).and_then(json_scalar_f64))
-        })
+    let parse_positive_unit = |keys: &[&str]| -> Result<Option<f64>, UniversalImportError> {
+        for g in ["Units", "Header", "Parameters"] {
+            let Some(obj) = val.get(g).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for k in keys {
+                if let Some(raw_v) = obj.get(*k) {
+                    let parsed = json_scalar_f64(raw_v).filter(|x| *x > 0.0);
+                    return match parsed {
+                        Some(v) => Ok(Some(v)),
+                        None => Err(UniversalImportError::InvalidFormat(format!(
+                            "Snapshot unit attribute '{k}' must be a finite positive number, got {raw_v}"
+                        ))),
+                    };
+                }
+            }
+        }
+        Ok(None)
     };
     let flag_attr = |v: &serde_json::Value| -> Option<bool> {
         v.as_bool()
             .or_else(|| json_scalar_f64(v).map(|x| x != 0.0))
     };
 
-    if let Some(ul) = unit_attr(&["UnitLength_in_cm", "Unit length in cgs (U_L)"]) {
+    if let Some(ul) = parse_positive_unit(&["UnitLength_in_cm", "Unit length in cgs (U_L)"])? {
         units.unit_length_cm = ul;
     }
-    if let Some(um) = unit_attr(&["UnitMass_in_g", "Unit mass in cgs (U_M)"]) {
+    if let Some(um) = parse_positive_unit(&["UnitMass_in_g", "Unit mass in cgs (U_M)"])? {
         units.unit_mass_g = um;
     }
-    if let Some(ut) = unit_attr(&["Unit time in cgs (U_t)"]).filter(|t| *t > 0.0) {
+    if let Some(ut) = parse_positive_unit(&["Unit time in cgs (U_t)"])? {
         units.unit_time_s = Some(ut);
     }
-    if let Some(uv) = unit_attr(&["UnitVelocity_in_cm_per_s", "Unit velocity in cgs (U_V)"]) {
+    if let Some(uv) = parse_positive_unit(&["UnitVelocity_in_cm_per_s", "Unit velocity in cgs (U_V)"])? {
         units.unit_velocity_cms = uv;
-    } else if let Some(ut) = units.unit_time_s.filter(|t| *t > 0.0) {
+    } else if let Some(ut) = units.unit_time_s {
         // SWIFT writes no velocity unit: U_V = U_L / U_t.
         units.unit_velocity_cms = units.unit_length_cm / ut;
+    }
+    let bfield_unit_hint = [
+        Some(&val),
+        val.get("Header"),
+        val.get("Units"),
+        val.get("Parameters"),
+        val.get("PartType0_units"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|obj| {
+        obj.get("MagneticField_unit")
+            .or_else(|| obj.get("MagneticFieldUnit"))
+            .or_else(|| obj.get("MagneticField_units"))
+            .and_then(|v| v.as_str())
+    })
+    .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(hint) = bfield_unit_hint.as_deref() {
+        units.bfield_unit = if hint == "ug" || hint == "microgauss" || hint == "micro_gauss" {
+            BFieldUnit::MicroGauss
+        } else if hint == "g" || hint == "gauss" {
+            BFieldUnit::Gauss
+        } else {
+            BFieldUnit::CodeUnit
+        };
     }
     let header_h = cobj
         .get("HubbleParam")
@@ -3178,7 +3216,12 @@ pub fn parse_gadget_swift_json(
                 if is_swift || !comoving { "1e10 Msun".into() } else { "1e10 Msun/h".into() },
             );
         } else if kl.contains("magnetic") {
-            column_units.insert(k.clone(), "uG".into());
+            let b_hint = match units.bfield_unit {
+                BFieldUnit::MicroGauss => "uG",
+                BFieldUnit::Gauss => "G",
+                BFieldUnit::CodeUnit => "code_bfield",
+            };
+            column_units.insert(k.clone(), b_hint.into());
         } else if kl.contains("starformation") {
             column_units.insert(k.clone(), if is_swift { "U_M / U_t" } else { "Msun/yr" }.into());
         }
@@ -3257,39 +3300,62 @@ pub fn parse_gadget_swift_json(
     })
 }
 
-/// Detect a legacy Gadget-2 Type-1 Fortran unformatted binary snapshot by checking
-/// matching 256-byte leading and trailing record markers for the header block.
-/// Returns `Some(true)` for big-endian, `Some(false)` for little-endian, or `None`.
-pub fn is_gadget2_fortran_binary(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 264 {
-        return None;
+/// Detect a legacy Gadget-2 Type-1 or Type-2 Fortran unformatted binary snapshot.
+/// Returns `Some((is_big_endian, is_type2))` or `None`.
+fn detect_gadget2_binary(bytes: &[u8]) -> Option<(bool, bool)> {
+    // Type-1: 256-byte header block directly at offset 0 with matching LE/BE markers.
+    if bytes.len() >= 264 {
+        let le_lead = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let le_trail = u32::from_le_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
+        if le_lead == 256 && le_trail == 256 {
+            return Some((false, false));
+        }
+        let be_lead = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let be_trail = u32::from_be_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
+        if be_lead == 256 && be_trail == 256 {
+            return Some((true, false));
+        }
     }
-    let le_lead = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let le_trail = u32::from_le_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
-    if le_lead == 256 && le_trail == 256 {
-        return Some(false);
-    }
-    let be_lead = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let be_trail = u32::from_be_bytes([bytes[260], bytes[261], bytes[262], bytes[263]]);
-    if be_lead == 256 && be_trail == 256 {
-        return Some(true);
+    // Type-2: 8-byte label block [u32(8), 4-char "HEAD", u32 next_size, u32(8)] followed by 256-byte header.
+    if bytes.len() >= 280 && bytes[4..8].eq_ignore_ascii_case(b"HEAD") {
+        let le_tag_lead = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let le_tag_trail = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let le_hdr_lead = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let le_hdr_trail = u32::from_le_bytes([bytes[276], bytes[277], bytes[278], bytes[279]]);
+        if le_tag_lead == 8 && le_tag_trail == 8 && le_hdr_lead == 256 && le_hdr_trail == 256 {
+            return Some((false, true));
+        }
+        let be_tag_lead = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let be_tag_trail = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let be_hdr_lead = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let be_hdr_trail = u32::from_be_bytes([bytes[276], bytes[277], bytes[278], bytes[279]]);
+        if be_tag_lead == 8 && be_tag_trail == 8 && be_hdr_lead == 256 && be_hdr_trail == 256 {
+            return Some((true, true));
+        }
     }
     None
 }
 
-/// Parse a legacy Gadget-2 Type-1 Fortran unformatted binary snapshot (`.snap`)
+/// Detect a legacy Gadget-2 Type-1 or Type-2 Fortran unformatted binary snapshot.
+/// Returns `Some(true)` for big-endian, `Some(false)` for little-endian, or `None`.
+pub fn is_gadget2_fortran_binary(bytes: &[u8]) -> Option<bool> {
+    detect_gadget2_binary(bytes).map(|(is_be, _)| is_be)
+}
+
+/// Parse a legacy Gadget-2 Type-1 or Type-2 Fortran unformatted binary snapshot (`.snap` / extensionless)
 /// containing a 256-byte header followed by POS, VEL, ID, optional MASS, U, and optional
-/// RHO / NE / NH / HSML / SFR gas blocks (little-endian or big-endian, f32 or f64).
+/// RHO / NE / NH / HSML / SFR / AGE / Z / BFLD gas blocks (little-endian or big-endian, f32 or f64).
 pub fn parse_gadget2_binary(
     bytes: &[u8],
     name: &str,
 ) -> Result<ParsedRawDataset, UniversalImportError> {
-    let is_be = is_gadget2_fortran_binary(bytes).ok_or_else(|| {
+    let (is_be, is_type2) = detect_gadget2_binary(bytes).ok_or_else(|| {
         UniversalImportError::InvalidFormat(
             "Invalid Gadget-2 binary: missing 256-byte Fortran header block markers".into(),
         )
     })?;
     let bo = if is_be { "big_endian" } else { "little_endian" };
+    let fmt_tag = if is_type2 { "Type-2" } else { "Type-1" };
 
     let read_u32 = |buf: &[u8], off: usize| -> u32 {
         let arr = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
@@ -3346,19 +3412,19 @@ pub fn parse_gadget2_binary(
         Ok(&bytes[payload_start..payload_end])
     };
 
-    let read_floats = |buf: &[u8], expected_count: usize, label: &str| -> Result<Vec<f64>, UniversalImportError> {
+    let read_floats = |buf: &[u8], expected_count: usize, label: &str| -> Result<(Vec<f64>, &'static str), UniversalImportError> {
         if buf.len() == expected_count.saturating_mul(4) {
             let mut out = Vec::with_capacity(expected_count);
             for i in 0..expected_count {
                 out.push(read_f32(buf, i * 4) as f64);
             }
-            Ok(out)
+            Ok((out, "float32"))
         } else if buf.len() == expected_count.saturating_mul(8) {
             let mut out = Vec::with_capacity(expected_count);
             for i in 0..expected_count {
                 out.push(read_f64(buf, i * 8));
             }
-            Ok(out)
+            Ok((out, "float64"))
         } else {
             Err(UniversalImportError::InvalidFormat(format!(
                 "Unexpected Gadget-2 {label} block size: {} bytes for {expected_count} floats",
@@ -3367,7 +3433,35 @@ pub fn parse_gadget2_binary(
         }
     };
 
+    let parse_z_block = |buf: &[u8], n_gas: usize, n_stars: usize, flag_metals: i32| -> Result<(Vec<f64>, &'static str), UniversalImportError> {
+        let n_z_particles = n_gas.saturating_add(n_stars);
+        let n_cols = flag_metals.max(1) as usize;
+        let matches_count = |count: usize| -> bool {
+            buf.len() == count.saturating_mul(4) || buf.len() == count.saturating_mul(8)
+        };
+        if n_cols > 1 && matches_count(n_z_particles.saturating_mul(n_cols)) {
+            let (vals, dt) = read_floats(buf, n_z_particles * n_cols, "Z")?;
+            Ok(((0..n_gas).map(|i| vals[i * n_cols]).collect(), dt))
+        } else if matches_count(n_z_particles) {
+            let (vals, dt) = read_floats(buf, n_z_particles, "Z")?;
+            Ok((vals[..n_gas].to_vec(), dt))
+        } else if n_cols > 1 && matches_count(n_gas.saturating_mul(n_cols)) {
+            let (vals, dt) = read_floats(buf, n_gas * n_cols, "Z")?;
+            Ok(((0..n_gas).map(|i| vals[i * n_cols]).collect(), dt))
+        } else {
+            read_floats(buf, n_gas, "Z")
+        }
+    };
+
     let mut pos = 0usize;
+    if is_type2 {
+        let tag_rec = read_record(&mut pos, "HEAD tag")?;
+        if tag_rec.len() != 8 || !tag_rec[0..4].eq_ignore_ascii_case(b"HEAD") {
+            return Err(UniversalImportError::InvalidFormat(
+                "Invalid Gadget-2 Type-2 binary: expected 8-byte HEAD label record".into(),
+            ));
+        }
+    }
     let hdr = read_record(&mut pos, "HEADER")?;
     if hdr.len() != 256 {
         return Err(UniversalImportError::InvalidFormat(format!(
@@ -3387,11 +3481,28 @@ pub fn parse_gadget2_binary(
     let time = read_f64(hdr, 72);
     let hdr_redshift = read_f64(hdr, 80);
     let flag_sfr = read_i32(hdr, 88);
+    let mut npart_total_lo = [0u32; 6];
+    for (i, slot) in npart_total_lo.iter_mut().enumerate() {
+        *slot = read_u32(hdr, 96 + i * 4);
+    }
     let flag_cooling = read_i32(hdr, 120);
+    let num_files = read_i32(hdr, 124);
     let box_size = read_f64(hdr, 128);
     let omega0 = read_f64(hdr, 136);
     let omega_lambda = read_f64(hdr, 144);
     let hubble_param = read_f64(hdr, 152);
+    let flag_stellarage = read_i32(hdr, 160);
+    let flag_metals = read_i32(hdr, 164);
+    let mut npart_total_hw = [0u32; 6];
+    for (i, slot) in npart_total_hw.iter_mut().enumerate() {
+        *slot = read_u32(hdr, 168 + i * 4);
+    }
+    let flag_entropy_instead_u = read_i32(hdr, 192);
+
+    let mut npart_total = [0u64; 6];
+    for i in 0..6 {
+        npart_total[i] = ((npart_total_hw[i] as u64) << 32) | (npart_total_lo[i] as u64);
+    }
 
     let n_gas = npart[0] as usize;
     if n_gas == 0 {
@@ -3399,6 +3510,7 @@ pub fn parse_gadget2_binary(
             "Gadget-2 binary snapshot contains 0 PartType0 gas particles".into(),
         ));
     }
+    let n_stars = npart[4] as usize;
     let n_tot: usize = npart
         .iter()
         .try_fold(0usize, |acc, &c| acc.checked_add(c as usize))
@@ -3409,140 +3521,207 @@ pub fn parse_gadget2_binary(
         )));
     }
 
-    // POS (3 * n_tot)
-    let pos_rec = read_record(&mut pos, "POS")?;
-    let pos_vals = read_floats(pos_rec, n_tot * 3, "POS")?;
-    // VEL (3 * n_tot)
-    let vel_rec = read_record(&mut pos, "VEL")?;
-    let vel_vals = read_floats(vel_rec, n_tot * 3, "VEL")?;
-    // ID (n_tot u32 or u64)
-    let id_rec = read_record(&mut pos, "ID")?;
-    if id_rec.len() != n_tot.saturating_mul(4) && id_rec.len() != n_tot.saturating_mul(8) {
-        return Err(UniversalImportError::InvalidFormat(format!(
-            "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
-            id_rec.len()
-        )));
-    }
-
-    // Optional MASS block for particle types with mass_table[t] == 0.0
     let mut n_var_mass = 0usize;
     for t in 0..6 {
         if npart[t] > 0 && mass_table[t] == 0.0 {
             n_var_mass = n_var_mass.saturating_add(npart[t] as usize);
         }
     }
-    let gas_masses = if n_var_mass > 0 {
-        let mass_rec = read_record(&mut pos, "MASS")?;
-        let mass_vals = read_floats(mass_rec, n_var_mass, "MASS")?;
-        if mass_table[0] > 0.0 {
-            vec![mass_table[0]; n_gas]
-        } else {
-            mass_vals[..n_gas].to_vec()
+
+    let (
+        pos_vals,
+        pos_dtype,
+        vel_vals,
+        vel_dtype,
+        gas_masses,
+        mass_dtype,
+        mut gas_u,
+        u_dtype,
+        gas_rho,
+        gas_ne,
+        gas_nh,
+        gas_hsml,
+        gas_sfr,
+        gas_metals,
+        gas_bfield,
+    ) = if is_type2 {
+        let mut pos_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut vel_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut has_id = false;
+        let mut mass_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut u_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut rho_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut ne_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut nh_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut hsml_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut sfr_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut z_opt: Option<(Vec<f64>, &'static str)> = None;
+        let mut b_opt: Option<(Vec<f64>, &'static str)> = None;
+
+        while pos < bytes.len() {
+            let tag_rec = read_record(&mut pos, "TAG")?;
+            if tag_rec.len() != 8 {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Invalid Gadget-2 Type-2 tag record length: expected 8 bytes, got {}",
+                    tag_rec.len()
+                )));
+            }
+            let tag_str = String::from_utf8_lossy(&tag_rec[0..4])
+                .trim()
+                .to_ascii_uppercase();
+            let rec = read_record(&mut pos, &tag_str)?;
+            match tag_str.as_str() {
+                "POS" => pos_opt = Some(read_floats(rec, n_tot * 3, "POS")?),
+                "VEL" => vel_opt = Some(read_floats(rec, n_tot * 3, "VEL")?),
+                "ID" => {
+                    if rec.len() != n_tot.saturating_mul(4) && rec.len() != n_tot.saturating_mul(8) {
+                        return Err(UniversalImportError::InvalidFormat(format!(
+                            "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
+                            rec.len()
+                        )));
+                    }
+                    has_id = true;
+                }
+                "MASS" if n_var_mass > 0 => {
+                    let (mass_vals, dt) = read_floats(rec, n_var_mass, "MASS")?;
+                    let gm = if mass_table[0] > 0.0 {
+                        vec![mass_table[0]; n_gas]
+                    } else {
+                        mass_vals[..n_gas].to_vec()
+                    };
+                    mass_opt = Some((gm, dt));
+                }
+                "U" => u_opt = Some(read_floats(rec, n_gas, "U")?),
+                "RHO" => rho_opt = Some(read_floats(rec, n_gas, "RHO")?),
+                "NE" => ne_opt = Some(read_floats(rec, n_gas, "NE")?),
+                "NH" => nh_opt = Some(read_floats(rec, n_gas, "NH")?),
+                "HSML" => hsml_opt = Some(read_floats(rec, n_gas, "HSML")?),
+                "SFR" => sfr_opt = Some(read_floats(rec, n_gas, "SFR")?),
+                "Z" => z_opt = Some(parse_z_block(rec, n_gas, n_stars, flag_metals)?),
+                "BFLD" | "MGFL"
+                    if rec.len() == n_gas.saturating_mul(12)
+                        || rec.len() == n_gas.saturating_mul(24) =>
+                {
+                    b_opt = Some(read_floats(rec, n_gas * 3, "BFLD")?);
+                }
+                _ => {}
+            }
         }
+        let (pv, pdt) = pos_opt.ok_or_else(|| {
+            UniversalImportError::InvalidFormat("Gadget-2 Type-2 binary missing POS block".into())
+        })?;
+        let (vv, vdt) = vel_opt.ok_or_else(|| {
+            UniversalImportError::InvalidFormat("Gadget-2 Type-2 binary missing VEL block".into())
+        })?;
+        if !has_id {
+            return Err(UniversalImportError::InvalidFormat(
+                "Gadget-2 Type-2 binary missing ID block".into(),
+            ));
+        }
+        let (gm, mdt) = if n_var_mass > 0 {
+            mass_opt.ok_or_else(|| {
+                UniversalImportError::InvalidFormat("Gadget-2 Type-2 binary missing MASS block".into())
+            })?
+        } else {
+            (vec![mass_table[0]; n_gas], "float64")
+        };
+        let (gu, udt) = u_opt.ok_or_else(|| {
+            UniversalImportError::InvalidFormat("Gadget-2 Type-2 binary missing U block".into())
+        })?;
+        (
+            pv, pdt, vv, vdt, gm, mdt, gu, udt, rho_opt, ne_opt, nh_opt, hsml_opt, sfr_opt, z_opt,
+            b_opt,
+        )
     } else {
-        vec![mass_table[0]; n_gas]
-    };
+        // Type-1 sequential blocks: POS, VEL, ID, optional MASS, U, optional RHO, NE/NH, HSML, SFR, AGE, Z
+        let pos_rec = read_record(&mut pos, "POS")?;
+        let (pos_vals, pos_dtype) = read_floats(pos_rec, n_tot * 3, "POS")?;
+        let vel_rec = read_record(&mut pos, "VEL")?;
+        let (vel_vals, vel_dtype) = read_floats(vel_rec, n_tot * 3, "VEL")?;
+        let id_rec = read_record(&mut pos, "ID")?;
+        if id_rec.len() != n_tot.saturating_mul(4) && id_rec.len() != n_tot.saturating_mul(8) {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
+                id_rec.len()
+            )));
+        }
+        let (gas_masses, mass_dtype) = if n_var_mass > 0 {
+            let mass_rec = read_record(&mut pos, "MASS")?;
+            let (mass_vals, dt) = read_floats(mass_rec, n_var_mass, "MASS")?;
+            let gm = if mass_table[0] > 0.0 {
+                vec![mass_table[0]; n_gas]
+            } else {
+                mass_vals[..n_gas].to_vec()
+            };
+            (gm, dt)
+        } else {
+            (vec![mass_table[0]; n_gas], "float64")
+        };
+        let u_rec = read_record(&mut pos, "U")?;
+        let (gas_u, u_dtype) = read_floats(u_rec, n_gas, "U")?;
 
-    // Gas-only blocks: U (required), then optional RHO, [NE, NH if flag_cooling], HSML, [SFR if flag_sfr]
-    let u_rec = read_record(&mut pos, "U")?;
-    let gas_u = read_floats(u_rec, n_gas, "U")?;
-
-    let gas_rho = if pos < bytes.len() {
-        let rec = read_record(&mut pos, "RHO")?;
-        Some(read_floats(rec, n_gas, "RHO")?)
-    } else {
-        None
-    };
-    let (gas_ne, gas_nh) = if flag_cooling != 0 && pos < bytes.len() {
-        let ne_rec = read_record(&mut pos, "NE")?;
-        let ne = Some(read_floats(ne_rec, n_gas, "NE")?);
-        let nh = if pos < bytes.len() {
-            let nh_rec = read_record(&mut pos, "NH")?;
-            Some(read_floats(nh_rec, n_gas, "NH")?)
+        let gas_rho = if pos < bytes.len() {
+            let rec = read_record(&mut pos, "RHO")?;
+            Some(read_floats(rec, n_gas, "RHO")?)
         } else {
             None
         };
-        (ne, nh)
-    } else {
-        (None, None)
-    };
-    let gas_hsml = if pos < bytes.len() {
-        let rec = read_record(&mut pos, "HSML")?;
-        Some(read_floats(rec, n_gas, "HSML")?)
-    } else {
-        None
-    };
-    let gas_sfr = if flag_sfr != 0 && pos < bytes.len() {
-        let rec = read_record(&mut pos, "SFR")?;
-        Some(read_floats(rec, n_gas, "SFR")?)
-    } else {
-        None
+        let (gas_ne, gas_nh) = if flag_cooling != 0 && pos < bytes.len() {
+            let ne_rec = read_record(&mut pos, "NE")?;
+            let ne = Some(read_floats(ne_rec, n_gas, "NE")?);
+            let nh = if pos < bytes.len() {
+                let nh_rec = read_record(&mut pos, "NH")?;
+                Some(read_floats(nh_rec, n_gas, "NH")?)
+            } else {
+                None
+            };
+            (ne, nh)
+        } else {
+            (None, None)
+        };
+        let gas_hsml = if pos < bytes.len() {
+            let rec = read_record(&mut pos, "HSML")?;
+            Some(read_floats(rec, n_gas, "HSML")?)
+        } else {
+            None
+        };
+        let gas_sfr = if flag_sfr != 0 && pos < bytes.len() {
+            let rec = read_record(&mut pos, "SFR")?;
+            Some(read_floats(rec, n_gas, "SFR")?)
+        } else {
+            None
+        };
+        if flag_stellarage != 0 && n_stars > 0 && pos < bytes.len() {
+            let _age_rec = read_record(&mut pos, "AGE")?;
+        }
+        let gas_metals = if flag_metals != 0 && pos < bytes.len() {
+            let z_rec = read_record(&mut pos, "Z")?;
+            Some(parse_z_block(z_rec, n_gas, n_stars, flag_metals)?)
+        } else {
+            None
+        };
+        (
+            pos_vals,
+            pos_dtype,
+            vel_vals,
+            vel_dtype,
+            gas_masses,
+            mass_dtype,
+            gas_u,
+            u_dtype,
+            gas_rho,
+            gas_ne,
+            gas_nh,
+            gas_hsml,
+            gas_sfr,
+            gas_metals,
+            None,
+        )
     };
 
-    let mut x = Vec::with_capacity(n_gas);
-    let mut y = Vec::with_capacity(n_gas);
-    let mut z = Vec::with_capacity(n_gas);
-    let mut vx = Vec::with_capacity(n_gas);
-    let mut vy = Vec::with_capacity(n_gas);
-    let mut vz = Vec::with_capacity(n_gas);
-    for i in 0..n_gas {
-        x.push(pos_vals[i * 3]);
-        y.push(pos_vals[i * 3 + 1]);
-        z.push(pos_vals[i * 3 + 2]);
-        vx.push(vel_vals[i * 3]);
-        vy.push(vel_vals[i * 3 + 1]);
-        vz.push(vel_vals[i * 3 + 2]);
-    }
-
-    let mut columns = BTreeMap::new();
-    let mut column_units = BTreeMap::new();
-    let mut column_dtypes = BTreeMap::new();
     let comoving = (omega0.is_finite() && omega0 > 0.0)
         || (omega_lambda.is_finite() && omega_lambda > 0.0)
         || (hdr_redshift.is_finite() && hdr_redshift > 0.0);
-    let len_unit_hint = if comoving { "ckpc/h" } else { "kpc" };
-    let mass_unit_hint = if comoving { "1e10 Msun/h" } else { "1e10 Msun" };
-
-    for (cname, vec_data, unit_str) in [
-        ("PartType0/Coordinates[x]", x, len_unit_hint),
-        ("PartType0/Coordinates[y]", y, len_unit_hint),
-        ("PartType0/Coordinates[z]", z, len_unit_hint),
-        ("PartType0/Velocities[x]", vx, "km/s"),
-        ("PartType0/Velocities[y]", vy, "km/s"),
-        ("PartType0/Velocities[z]", vz, "km/s"),
-        ("PartType0/Masses", gas_masses, mass_unit_hint),
-        ("PartType0/InternalEnergy", gas_u, "(km/s)^2"),
-    ] {
-        columns.insert(cname.into(), vec_data);
-        column_units.insert(cname.into(), unit_str.into());
-        column_dtypes.insert(cname.into(), "float32".into());
-    }
-    if let Some(rho) = gas_rho {
-        columns.insert("PartType0/Density".into(), rho);
-        column_units.insert("PartType0/Density".into(), "code_density".into());
-        column_dtypes.insert("PartType0/Density".into(), "float32".into());
-    }
-    if let Some(ne) = gas_ne {
-        columns.insert("PartType0/ElectronAbundance".into(), ne);
-        column_units.insert("PartType0/ElectronAbundance".into(), "dimensionless".into());
-        column_dtypes.insert("PartType0/ElectronAbundance".into(), "float32".into());
-    }
-    if let Some(nh) = gas_nh {
-        columns.insert("PartType0/NeutralHydrogenAbundance".into(), nh);
-        column_units.insert("PartType0/NeutralHydrogenAbundance".into(), "dimensionless".into());
-        column_dtypes.insert("PartType0/NeutralHydrogenAbundance".into(), "float32".into());
-    }
-    if let Some(hsml) = gas_hsml {
-        columns.insert("PartType0/SmoothingLength".into(), hsml);
-        column_units.insert("PartType0/SmoothingLength".into(), len_unit_hint.into());
-        column_dtypes.insert("PartType0/SmoothingLength".into(), "float32".into());
-    }
-    if let Some(sfr) = gas_sfr {
-        columns.insert("PartType0/StarFormationRate".into(), sfr);
-        column_units.insert("PartType0/StarFormationRate".into(), "Msun/yr".into());
-        column_dtypes.insert("PartType0/StarFormationRate".into(), "float32".into());
-    }
-
     let mut units = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
     units.comoving_a_scaling = comoving;
     units.little_h_scaling = comoving;
@@ -3570,6 +3749,125 @@ pub fn parse_gadget2_binary(
         None
     };
 
+    let mut notes = vec![format!(
+        "Decoded legacy Gadget-2 {fmt_tag} Fortran binary ({bo}, {n_gas} PartType0 gas particles)."
+    )];
+
+    if flag_entropy_instead_u != 0 {
+        let Some((ref rho_vals, _)) = gas_rho else {
+            return Err(UniversalImportError::InvalidFormat(
+                "Gadget-2 binary sets flag_entropy_instead_u != 0 but is missing the RHO density block required to convert entropy A to internal energy u".into(),
+            ));
+        };
+        let a3 = if comoving {
+            let a = units.safe_a();
+            a * a * a
+        } else {
+            1.0
+        };
+        for (u_slot, &rho_val) in gas_u.iter_mut().zip(rho_vals.iter()) {
+            let rho_phys_code = (rho_val / a3).max(0.0);
+            *u_slot = *u_slot * rho_phys_code.powf(DEFAULT_GAMMA - 1.0) / (DEFAULT_GAMMA - 1.0);
+        }
+        notes.push(format!(
+            "Converted Gadget-2 entropic function A to specific internal energy u (flag_entropy_instead_u={flag_entropy_instead_u})."
+        ));
+    }
+
+    let incomplete_shard = num_files > 1
+        || (0..6).any(|t| (npart[t] as u64) < npart_total[t] && npart_total[t] > 0);
+    if incomplete_shard {
+        notes.push(format!(
+            "Warning: Gadget-2 binary header specifies num_files={num_files} (PartType0 has {n_gas} of {} total gas particles); only this single shard was loaded from bytes.",
+            npart_total[0].max(n_gas as u64)
+        ));
+    }
+
+    let mut x = Vec::with_capacity(n_gas);
+    let mut y = Vec::with_capacity(n_gas);
+    let mut z = Vec::with_capacity(n_gas);
+    let mut vx = Vec::with_capacity(n_gas);
+    let mut vy = Vec::with_capacity(n_gas);
+    let mut vz = Vec::with_capacity(n_gas);
+    for i in 0..n_gas {
+        x.push(pos_vals[i * 3]);
+        y.push(pos_vals[i * 3 + 1]);
+        z.push(pos_vals[i * 3 + 2]);
+        vx.push(vel_vals[i * 3]);
+        vy.push(vel_vals[i * 3 + 1]);
+        vz.push(vel_vals[i * 3 + 2]);
+    }
+
+    let mut columns = BTreeMap::new();
+    let mut column_units = BTreeMap::new();
+    let mut column_dtypes = BTreeMap::new();
+    let len_unit_hint = if comoving { "ckpc/h" } else { "kpc" };
+    let mass_unit_hint = if comoving { "1e10 Msun/h" } else { "1e10 Msun" };
+
+    for (cname, vec_data, unit_str, dtype_str) in [
+        ("PartType0/Coordinates[x]", x, len_unit_hint, pos_dtype),
+        ("PartType0/Coordinates[y]", y, len_unit_hint, pos_dtype),
+        ("PartType0/Coordinates[z]", z, len_unit_hint, pos_dtype),
+        ("PartType0/Velocities[x]", vx, "km/s", vel_dtype),
+        ("PartType0/Velocities[y]", vy, "km/s", vel_dtype),
+        ("PartType0/Velocities[z]", vz, "km/s", vel_dtype),
+        ("PartType0/Masses", gas_masses, mass_unit_hint, mass_dtype),
+        ("PartType0/InternalEnergy", gas_u, "(km/s)^2", u_dtype),
+    ] {
+        columns.insert(cname.into(), vec_data);
+        column_units.insert(cname.into(), unit_str.into());
+        column_dtypes.insert(cname.into(), dtype_str.into());
+    }
+    if let Some((rho, dt)) = gas_rho {
+        columns.insert("PartType0/Density".into(), rho);
+        column_units.insert("PartType0/Density".into(), "code_density".into());
+        column_dtypes.insert("PartType0/Density".into(), dt.into());
+    }
+    if let Some((ne, dt)) = gas_ne {
+        columns.insert("PartType0/ElectronAbundance".into(), ne);
+        column_units.insert("PartType0/ElectronAbundance".into(), "dimensionless".into());
+        column_dtypes.insert("PartType0/ElectronAbundance".into(), dt.into());
+    }
+    if let Some((nh, dt)) = gas_nh {
+        columns.insert("PartType0/NeutralHydrogenAbundance".into(), nh);
+        column_units.insert("PartType0/NeutralHydrogenAbundance".into(), "dimensionless".into());
+        column_dtypes.insert("PartType0/NeutralHydrogenAbundance".into(), dt.into());
+    }
+    if let Some((hsml, dt)) = gas_hsml {
+        columns.insert("PartType0/SmoothingLength".into(), hsml);
+        column_units.insert("PartType0/SmoothingLength".into(), len_unit_hint.into());
+        column_dtypes.insert("PartType0/SmoothingLength".into(), dt.into());
+    }
+    if let Some((sfr, dt)) = gas_sfr {
+        columns.insert("PartType0/StarFormationRate".into(), sfr);
+        column_units.insert("PartType0/StarFormationRate".into(), "Msun/yr".into());
+        column_dtypes.insert("PartType0/StarFormationRate".into(), dt.into());
+    }
+    if let Some((metals, dt)) = gas_metals {
+        columns.insert("PartType0/Metallicity".into(), metals);
+        column_units.insert("PartType0/Metallicity".into(), "mass_fraction".into());
+        column_dtypes.insert("PartType0/Metallicity".into(), dt.into());
+    }
+    if let Some((bfield, dt)) = gas_bfield {
+        let mut bx = Vec::with_capacity(n_gas);
+        let mut by = Vec::with_capacity(n_gas);
+        let mut bz = Vec::with_capacity(n_gas);
+        for i in 0..n_gas {
+            bx.push(bfield[i * 3]);
+            by.push(bfield[i * 3 + 1]);
+            bz.push(bfield[i * 3 + 2]);
+        }
+        for (cname, vec_data) in [
+            ("PartType0/MagneticField[x]", bx),
+            ("PartType0/MagneticField[y]", by),
+            ("PartType0/MagneticField[z]", bz),
+        ] {
+            columns.insert(cname.into(), vec_data);
+            column_units.insert(cname.into(), "code_bfield".into());
+            column_dtypes.insert(cname.into(), dt.into());
+        }
+    }
+
     let box_hint = if box_size.is_finite() && box_size > 0.0 {
         Some(units.length_to_kpc(box_size))
     } else {
@@ -3584,7 +3882,7 @@ pub fn parse_gadget2_binary(
             display_name: DatasetFormat::Gadget4Arepo.display_name().into(),
             confidence: 0.96,
             evidence: vec![
-                format!("Gadget-2 Type-1 Fortran binary ({bo}): {n_gas} gas, {} DM, {} stars", npart[1], npart[4]),
+                format!("Gadget-2 {fmt_tag} Fortran binary ({bo}): {n_gas} gas, {} DM, {} stars", npart[1], npart[4]),
                 format!("Header: comoving={comoving}, z={redshift:.3}, a={:.4}, h={:.4}", units.scale_factor_a, units.hubble_h),
             ],
             byte_order: Some(bo.into()),
@@ -3598,14 +3896,12 @@ pub fn parse_gadget2_binary(
         rvir_kpc_hint: box_hint.map(|b| b * 0.42),
         periodic_hint: box_hint.is_some(),
         num_dm_particles: npart[1] as usize,
-        num_star_particles: npart[4] as usize,
+        num_star_particles: n_stars,
         stars: None,
         native_snapshot: None,
         inferred_units: units,
         units_locked: false,
-        notes: vec![format!(
-            "Decoded legacy Gadget-2 Type-1 Fortran binary ({bo}, {n_gas} PartType0 gas particles)."
-        )],
+        notes,
     })
 }
 
@@ -4576,7 +4872,7 @@ impl HoistedUnitFactors {
             let ut_s = u
                 .unit_time_s
                 .filter(|t| t.is_finite() && *t > 0.0)
-                .unwrap_or_else(|| u.unit_length_cm / u.effective_unit_velocity_cms());
+                .unwrap_or_else(|| u.safe_unit_length_cm() / u.effective_unit_velocity_cms());
             let time_yr = (ut_s / crate::reionization::YR_TO_S).max(1.0e-30);
             mass_base / time_yr
         } else {
@@ -5467,9 +5763,34 @@ fn is_cgs1_bin_file(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"CGS1"
 }
 
+/// Returns `true` when `path` is a regular file beginning with a valid Gadget-2 Type-1 or Type-2
+/// Fortran binary header block.
+pub fn is_gadget2_binary_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 280];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return false,
+        }
+    }
+    is_gadget2_fortran_binary(&buf[..n]).is_some()
+}
+
+/// Returns `true` when `ext` is a purely numeric shard extension (e.g. `0`, `1` for `snapshot_000.0`).
+pub fn is_numeric_shard_extension(ext: &str) -> bool {
+    !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Returns `true` when `path` refers to a native snapshot format handled by the streaming
 /// multi-file/native loader (`.cgs-snap`, `.npz`, `.hdf5`, `.h5`, `.athdf`, CGS1 `.bin`,
-/// native Enzo parameter / `.hierarchy` outputs, or a multi-file `snapdir_*` / AMR directory).
+/// multi-file Gadget binary shard `snapshot_000.0`, native Enzo parameter / `.hierarchy` outputs,
+/// or a multi-file `snapdir_*` / `AmrYt` directory).
 pub fn is_native_snapshot_path(path: &Path) -> bool {
     if path.is_dir() {
         return crate::io::resolve_snapshot_shards(path).is_ok();
@@ -5482,6 +5803,7 @@ pub fn is_native_snapshot_path(path: &Path) -> bool {
     match ext.as_str() {
         "cgs-snap" | "npz" | "hdf5" | "h5" | "athdf" => true,
         "bin" => is_cgs1_bin_file(path),
+        _ if is_numeric_shard_extension(&ext) => is_gadget2_binary_file(path),
         _ => crate::io::detect_enzo_param_file(path).is_some(),
     }
 }
@@ -6152,7 +6474,10 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         metals.push(z_sol * DEFAULT_SOLAR_Z);
         hsmls.push((1.2 + 0.03 * r_phys) * h / a);
 
-        let b_mag = (6.5 * (nh_phys * 10.0).sqrt()).clamp(0.05, 18.0);
+        // Gadget-4 comoving code B-field: B_phys_uG = B_code * (h / a^2) * sqrt(u_rho) * u_v * 1e6
+        let b_code_to_ug = (h / (a * a)) * u_rho.sqrt() * u_v * 1.0e6;
+        let b_mag_ug = (6.5 * (nh_phys * 10.0).sqrt()).clamp(0.05, 18.0);
+        let b_mag = b_mag_ug / b_code_to_ug;
         bfield.push([-b_mag * phi.sin(), b_mag * phi.cos(), 0.25 * b_mag * rng.next_normal()]);
     }
 
@@ -8301,6 +8626,277 @@ label,x,y,z,n_H,T_K
         assert_eq!(raw_csv.columns["z"], vec![7.0]);
         assert_eq!(raw_csv.columns["n_H"], vec![0.03]);
         assert_eq!(raw_csv.columns["T_K"], vec![25000.0]);
+    }
+
+    #[test]
+    fn test_gadget2_binary_entropy_multifile_metals_f64_and_type2() {
+        let push_u32 = |v: &mut Vec<u8>, x: u32, is_be: bool| {
+            v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+        };
+        let push_i32 = |v: &mut Vec<u8>, x: i32, is_be: bool| {
+            v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+        };
+        let push_f64 = |v: &mut Vec<u8>, x: f64, is_be: bool| {
+            v.extend_from_slice(&if is_be { x.to_be_bytes() } else { x.to_le_bytes() });
+        };
+        let push_record = |dst: &mut Vec<u8>, payload: &[u8], is_be: bool| {
+            push_u32(dst, payload.len() as u32, is_be);
+            dst.extend_from_slice(payload);
+            push_u32(dst, payload.len() as u32, is_be);
+        };
+        let push_type2_block = |dst: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8], is_be: bool| {
+            let mut tag_blk = Vec::with_capacity(8);
+            tag_blk.extend_from_slice(tag);
+            push_u32(&mut tag_blk, (payload.len() + 8) as u32, is_be);
+            push_record(dst, &tag_blk, is_be);
+            push_record(dst, payload, is_be);
+        };
+
+        let make_header = |n_gas: u32,
+                           n_star: u32,
+                           n_tot_gas: u32,
+                           num_files: i32,
+                           flag_age: i32,
+                           flag_metals: i32,
+                           flag_entropy: i32,
+                           a_val: f64,
+                           is_be: bool| {
+            let mut hdr = Vec::with_capacity(256);
+            for c in [n_gas, 0, 0, 0, n_star, 0] {
+                push_u32(&mut hdr, c, is_be);
+            }
+            for m in [1e-5f64, 0.0, 0.0, 0.0, 1e-5, 0.0] {
+                push_f64(&mut hdr, m, is_be);
+            }
+            push_f64(&mut hdr, a_val, is_be); // time
+            push_f64(&mut hdr, 1.0 / a_val - 1.0, is_be); // redshift
+            push_i32(&mut hdr, 0, is_be); // flag_sfr
+            push_i32(&mut hdr, 0, is_be); // flag_feedback
+            for c in [n_tot_gas, 0, 0, 0, n_star, 0] {
+                push_u32(&mut hdr, c, is_be);
+            }
+            push_i32(&mut hdr, 0, is_be); // flag_cooling
+            push_i32(&mut hdr, num_files, is_be);
+            push_f64(&mut hdr, 1000.0, is_be); // box_size
+            push_f64(&mut hdr, 0.3089, is_be); // omega0
+            push_f64(&mut hdr, 0.6911, is_be); // omega_lambda
+            push_f64(&mut hdr, 0.6774, is_be); // hubble_param
+            push_i32(&mut hdr, flag_age, is_be); // 160..164
+            push_i32(&mut hdr, flag_metals, is_be); // 164..168
+            for _ in 0..6 {
+                push_u32(&mut hdr, 0, is_be); // npartTotalHighWord 168..192
+            }
+            push_i32(&mut hdr, flag_entropy, is_be); // 192..196
+            hdr.resize(256, 0);
+            hdr
+        };
+
+        // 1. Type-1 f64 binary with flag_entropy_instead_u=1, num_files=4, flag_stellarage=1, flag_metals=2
+        let a_val = 0.5_f64;
+        let rho_code = 1.2e-4_f64;
+        let target_u = 650.0_f64;
+        let rho_phys_code = rho_code / a_val.powi(3);
+        let entropy_a = (DEFAULT_GAMMA - 1.0) * target_u / rho_phys_code.powf(DEFAULT_GAMMA - 1.0);
+
+        let mut t1 = Vec::new();
+        let hdr1 = make_header(2, 1, 8, 4, 1, 2, 1, a_val, false);
+        push_record(&mut t1, &hdr1, false);
+        let mut pos_blk = Vec::new();
+        for v in [10.0f64, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0] {
+            push_f64(&mut pos_blk, v, false);
+        }
+        push_record(&mut t1, &pos_blk, false);
+        let mut vel_blk = Vec::new();
+        for _ in 0..9 {
+            push_f64(&mut vel_blk, 0.0, false);
+        }
+        push_record(&mut t1, &vel_blk, false);
+        let mut id_blk = Vec::new();
+        for id in [1u32, 2, 3] {
+            push_u32(&mut id_blk, id, false);
+        }
+        push_record(&mut t1, &id_blk, false);
+        // U (entropy A), RHO, HSML, AGE (1 star), Z ((2 gas + 1 star) * 2 cols)
+        let mut u_blk = Vec::new();
+        for _ in 0..2 {
+            push_f64(&mut u_blk, entropy_a, false);
+        }
+        push_record(&mut t1, &u_blk, false);
+        let mut rho_blk = Vec::new();
+        for _ in 0..2 {
+            push_f64(&mut rho_blk, rho_code, false);
+        }
+        push_record(&mut t1, &rho_blk, false);
+        let mut hsml_blk = Vec::new();
+        for v in [3.0f64, 4.0] {
+            push_f64(&mut hsml_blk, v, false);
+        }
+        push_record(&mut t1, &hsml_blk, false);
+        let mut age_blk = Vec::new();
+        push_f64(&mut age_blk, 0.4, false);
+        push_record(&mut t1, &age_blk, false);
+        let mut z_blk = Vec::new();
+        // gas 0, gas 1, star 0; 2 cols each (col 0 = total Z)
+        for v in [0.0127f64, 0.25, 0.0254, 0.25, 0.005, 0.24] {
+            push_f64(&mut z_blk, v, false);
+        }
+        push_record(&mut t1, &z_blk, false);
+
+        let raw1 = parse_gadget2_binary(&t1, "t1_f64.snap").unwrap();
+        assert_eq!(raw1.column_dtypes.get("PartType0/InternalEnergy").map(String::as_str), Some("float64"));
+        assert_eq!(raw1.column_dtypes.get("PartType0/Metallicity").map(String::as_str), Some("float64"));
+        assert_rel_close(raw1.columns["PartType0/InternalEnergy"][0], target_u, 1e-10, "entropy->u");
+        assert_rel_close(raw1.columns["PartType0/Metallicity"][0], 0.0127, 1e-12, "gas 0 Z");
+        assert_rel_close(raw1.columns["PartType0/Metallicity"][1], 0.0254, 1e-12, "gas 1 Z");
+        assert!(
+            raw1.notes.iter().any(|n| n.contains("num_files=4")),
+            "expected multi-file shard warning, got {:?}",
+            raw1.notes
+        );
+        assert!(
+            raw1.notes.iter().any(|n| n.contains("flag_entropy_instead_u=1")),
+            "expected entropy conversion note, got {:?}",
+            raw1.notes
+        );
+
+        // 2. flag_entropy_instead_u=1 without RHO must return an explicit error
+        let mut t1_norho = Vec::new();
+        let hdr_norho = make_header(2, 0, 2, 1, 0, 0, 1, 1.0, false);
+        push_record(&mut t1_norho, &hdr_norho, false);
+        push_record(&mut t1_norho, &pos_blk[..6 * 8], false);
+        push_record(&mut t1_norho, &vel_blk[..6 * 8], false);
+        push_record(&mut t1_norho, &id_blk[..2 * 4], false);
+        push_record(&mut t1_norho, &u_blk, false);
+        let err = parse_gadget2_binary(&t1_norho, "norho.snap").unwrap_err();
+        assert!(err.to_string().contains("RHO"), "{err}");
+
+        // 3. Type-2 ("HEAD" 8-byte label records, big-endian) with an unknown "POT " block and "Z   " block
+        let mut t2 = Vec::new();
+        let hdr2 = make_header(2, 0, 2, 1, 0, 1, 0, 1.0, true);
+        push_type2_block(&mut t2, b"HEAD", &hdr2, true);
+        let mut pos2 = Vec::new();
+        for v in [10.0f64, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            push_f64(&mut pos2, v, true);
+        }
+        push_type2_block(&mut t2, b"POS ", &pos2, true);
+        let mut vel2 = Vec::new();
+        for _ in 0..6 {
+            push_f64(&mut vel2, 5.0, true);
+        }
+        push_type2_block(&mut t2, b"VEL ", &vel2, true);
+        let mut id2 = Vec::new();
+        for id in [10u32, 20] {
+            push_u32(&mut id2, id, true);
+        }
+        push_type2_block(&mut t2, b"ID  ", &id2, true);
+        let mut u2 = Vec::new();
+        for v in [300.0f64, 400.0] {
+            push_f64(&mut u2, v, true);
+        }
+        push_type2_block(&mut t2, b"U   ", &u2, true);
+        let mut pot2 = Vec::new();
+        for v in [-1.0f64, -2.0] {
+            push_f64(&mut pot2, v, true);
+        }
+        push_type2_block(&mut t2, b"POT ", &pot2, true);
+        let mut z2 = Vec::new();
+        for v in [0.00635f64, 0.01905] {
+            push_f64(&mut z2, v, true);
+        }
+        push_type2_block(&mut t2, b"Z   ", &z2, true);
+
+        let det2 = detect_dataset_format(Some("snapshot_050"), &t2);
+        assert_eq!(det2.format, DatasetFormat::Gadget4Arepo);
+        assert_eq!(det2.byte_order.as_deref(), Some("big_endian"));
+        let raw2 = parse_dataset_bytes(&t2, Some("snapshot_050")).unwrap();
+        assert!(raw2.notes.iter().any(|n| n.contains("Type-2")));
+        assert_rel_close(raw2.columns["PartType0/InternalEnergy"][1], 400.0, 1e-12, "type2 u");
+        assert_rel_close(raw2.columns["PartType0/Metallicity"][0], 0.00635, 1e-12, "type2 Z");
+    }
+
+    #[test]
+    fn test_gadget_json_positive_units_and_bfield_code_unit_defaults() {
+        // 1. Non-positive or non-finite Unit* attributes in JSON must be rejected.
+        for bad in ["0.0", "-1.0", "null"] {
+            let payload = format!(
+                r#"{{"Header":{{"UnitLength_in_cm":{bad}}},"PartType0":{{"Coordinates":[[1,2,3]],"Density":[1e-5],"InternalEnergy":[100]}}}}"#
+            );
+            let err = parse_gadget_swift_json(&payload, "bad_unit.json").unwrap_err();
+            assert!(err.to_string().contains("UnitLength_in_cm"), "{err}");
+        }
+
+        // 2. UnitPreset::Gadget4 and parse_gadget_swift_json default MagneticField to CodeUnit,
+        // while explicit MagneticField_unit="uG" preserves physical uG.
+        let a = 0.5_f64;
+        let h = 0.7_f64;
+        let u_l = KPC_CM;
+        let u_m = 1.0e10 * MSUN_G;
+        let u_v = 1.0e5;
+        let b_code = 1.5e-6_f64;
+        let expected_ug = b_code * (h / (a * a)) * (u_m / u_l.powi(3)).sqrt() * u_v * 1.0e6;
+
+        let code_payload = serde_json::json!({
+            "sim_code": "Gadget-4",
+            "Header": {
+                "Redshift": 1.0,
+                "Time": a,
+                "HubbleParam": h,
+                "Omega0": 0.3,
+                "OmegaLambda": 0.7,
+                "ComovingIntegrationOn": 1,
+                "UnitLength_in_cm": u_l,
+                "UnitMass_in_g": u_m,
+                "UnitVelocity_in_cm_per_s": u_v
+            },
+            "PartType0": {
+                "Coordinates": [[10.0, 20.0, 30.0]],
+                "Density": [1.0e-5],
+                "InternalEnergy": [500.0],
+                "MagneticField": [[b_code, 0.0, 0.0]]
+            }
+        })
+        .to_string();
+        let raw_code = parse_gadget_swift_json(&code_payload, "g4_code_b.json").unwrap();
+        assert_eq!(raw_code.inferred_units.bfield_unit, BFieldUnit::CodeUnit);
+        assert_eq!(raw_code.column_units.get("PartType0/MagneticField[x]").map(String::as_str), Some("code_bfield"));
+        let rep_code = inspect_parsed_dataset(&raw_code, None, None).unwrap();
+        let (snap_code, _) = convert_to_gas_snapshot(&raw_code, &rep_code.suggested_mapping, &rep_code.suggested_units, None).unwrap();
+        assert_rel_close(snap_code.bx_ug[0] as f64, expected_ug, 1e-5, "Gadget4 CodeUnit bfield");
+
+        let ug_payload = serde_json::json!({
+            "sim_code": "Gadget-4",
+            "MagneticField_unit": "uG",
+            "Header": {
+                "Redshift": 1.0,
+                "Time": a,
+                "HubbleParam": h,
+                "ComovingIntegrationOn": 1,
+                "UnitLength_in_cm": u_l,
+                "UnitMass_in_g": u_m,
+                "UnitVelocity_in_cm_per_s": u_v
+            },
+            "PartType0": {
+                "Coordinates": [[10.0, 20.0, 30.0]],
+                "Density": [1.0e-5],
+                "InternalEnergy": [500.0],
+                "MagneticField": [[4.25, 0.0, 0.0]]
+            }
+        })
+        .to_string();
+        let raw_ug = parse_gadget_swift_json(&ug_payload, "g4_ug_b.json").unwrap();
+        assert_eq!(raw_ug.inferred_units.bfield_unit, BFieldUnit::MicroGauss);
+        assert_eq!(raw_ug.column_units.get("PartType0/MagneticField[x]").map(String::as_str), Some("uG"));
+        let rep_ug = inspect_parsed_dataset(&raw_ug, None, None).unwrap();
+        let (snap_ug, _) = convert_to_gas_snapshot(&raw_ug, &rep_ug.suggested_mapping, &rep_ug.suggested_units, None).unwrap();
+        assert_rel_close(snap_ug.bx_ug[0] as f64, 4.25, 1e-5, "explicit uG bfield");
+
+        // 3. HoistedUnitFactors::from_spec guards non-positive unit_length_cm / unit_mass_g.
+        let mut bad_spec = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+        bad_spec.unit_length_cm = 0.0;
+        bad_spec.unit_mass_g = -5.0;
+        let hoisted = HoistedUnitFactors::from_spec(&bad_spec);
+        assert!(hoisted.length_scale.is_finite() && hoisted.length_scale > 0.0);
+        assert!(hoisted.mass_scale.is_finite() && hoisted.mass_scale > 0.0);
     }
 
     #[test]

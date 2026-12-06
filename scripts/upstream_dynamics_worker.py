@@ -108,7 +108,7 @@ LIBRARY_CATALOG: List[Dict[str, Any]] = [
         "import_name": "colossus",
         "dist_name": "colossus",
         "role": "Cosmology, halo mass functions (Tinker08/Sheth99), concentration-mass c(M)",
-        "capabilities": ["hmf", "potential"],
+        "capabilities": ["hmf"],
         "install_hint": "pip install colossus",
     },
     {
@@ -189,11 +189,11 @@ BIBTEX_BY_ENGINE: Dict[str, str] = {
         "}"
     ),
     "halox": (
-        "@SOFTWARE{HaloX2024,\n"
-        "  author = {{HaloX Contributors}},\n"
-        "  title = \"{halox: JAX-accelerated Dark Matter Halo Profiles and Cosmology}\",\n"
+        "@SOFTWARE{KeruzoreHalox,\n"
+        "  author = {{Keruzore}, Florian},\n"
+        "  title = \"{halox: Differentiable Halo Model in JAX}\",\n"
         "  year = 2024,\n"
-        "  url = {https://github.com/GalacticDynamics/halox}\n"
+        "  url = {https://github.com/fkeruzore/halox}\n"
         "}"
     ),
     "colossus": (
@@ -1218,24 +1218,26 @@ def _generate_tidal_stream_spray(
 # ---------------------------------------------------------------------------
 
 def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Planck18-calibrated Tinker08 / Sheth99 / Watson13 / Press74 HMF + c(M) honoring mdef."""
+    """Cosmology-aware Tinker08/10, Sheth99, Watson13, Press74 HMF + c(M) honoring mdef."""
     z = float(cosmo_cfg.get("z", 0.0))
     log10_m_min = float(cosmo_cfg.get("log10_m_min", 10.0))
     log10_m_max = float(cosmo_cfg.get("log10_m_max", 15.2))
     n_bins = int(cosmo_cfg.get("n_mass_bins", 40))
     model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
     mdef = str(cosmo_cfg.get("mdef", "200m")).lower().strip()
-    if model not in ("tinker08", "sheth99", "watson13", "press74"):
+    if model not in ("tinker08", "tinker10", "sheth99", "watson13", "press74"):
         raise ValueError(f"Unsupported hmf_model '{model}'")
-    if mdef not in ("200m", "200c", "vir"):
+    if mdef not in ("200m", "200c", "500c", "vir"):
         raise ValueError(f"Unsupported mdef '{mdef}'")
 
-    # Planck 2018 flat LCDM parameters
-    omega_m0 = 0.3153
+    omega_m0 = float(cosmo_cfg.get("omega_m", 0.3153))
     omega_l0 = 1.0 - omega_m0
-    h = 0.6736
-    rho_crit0 = 2.77536627e11 * h * h  # M_sun / Mpc^3
-    rho_m0 = omega_m0 * rho_crit0
+    h = float(cosmo_cfg.get("h", 0.6736))
+    sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+    mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+    rho_crit0_h2 = 2.77536627e11  # h^2 M_sun / Mpc^3
+    rho_m0_h2 = omega_m0 * rho_crit0_h2
+    rho_m0 = rho_m0_h2 * h * h  # M_sun / Mpc^3
     delta_c = 1.686
 
     # Carroll, Press & Turner (1992) linear growth factor D(z)
@@ -1255,18 +1257,27 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         delta_m = 200.0
     elif mdef == "200c":
         delta_m = 200.0 / om_z
+    elif mdef == "500c":
+        delta_m = 500.0 / om_z
     else:  # vir
         delta_m = delta_vir_m
 
-    log10_m = np.linspace(log10_m_min, log10_m_max, n_bins)
-    m_arr = 10.0 ** log10_m
+    log10_m_grid = np.linspace(log10_m_min, log10_m_max, n_bins)
+    if mass_unit == "msun_h":
+        log10_m_h = log10_m_grid
+        log10_m_msun = log10_m_grid - math.log10(h)
+        m_arr = (10.0 ** log10_m_h) / h
+    else:
+        log10_m_msun = log10_m_grid
+        log10_m_h = log10_m_grid + math.log10(h)
+        m_arr = 10.0 ** log10_m_msun
 
     # Smooth Eisenstein-Hu-calibrated sigma(M) approximation normalized at M_8 ~ 6e14 M_sun
-    m_star0 = 1.5e13
+    m_star0 = 1.5e13 * (omega_m0 / 0.3153)
 
     def _sigma_of_m(mass_vals: np.ndarray) -> np.ndarray:
         x_m = mass_vals / m_star0
-        sigma0 = 1.65 / (1.0 + 0.42 * (x_m ** 0.24) + 0.14 * (x_m ** 0.55))
+        sigma0 = 1.65 * (sigma8 / 0.8111) / (1.0 + 0.42 * (x_m ** 0.24) + 0.14 * (x_m ** 0.55))
         return sigma0 * d_z
 
     if model in ("press74", "sheth99"):
@@ -1305,6 +1316,27 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         q_so = 2.130
         gamma_so = c_so * (d_ratio ** d_so) * np.exp(p_so * (1.0 - d_ratio) / (sigma ** q_so))
         f_sigma = f_178 * gamma_so
+    elif model == "tinker10":
+        # Tinker et al. (2010, ApJ 724, 878) Table 4 interpolated in log10(Delta_m)
+        log_deltas = np.log10(np.array([200.0, 300.0, 400.0, 600.0, 800.0, 1200.0, 1600.0, 2400.0, 3200.0]))
+        alpha10_tab = np.array([0.368, 0.363, 0.385, 0.389, 0.393, 0.365, 0.379, 0.355, 0.327])
+        beta0_tab = np.array([0.589, 0.585, 0.544, 0.543, 0.564, 0.623, 0.637, 0.673, 0.702])
+        gamma0_tab = np.array([0.864, 0.922, 0.987, 1.090, 1.200, 1.340, 1.500, 1.680, 1.810])
+        phi0_tab = np.array([-0.729, -0.789, -0.910, -1.050, -1.200, -1.260, -1.450, -1.500, -1.490])
+        eta0_tab = np.array([-0.243, -0.261, -0.261, -0.273, -0.278, -0.301, -0.301, -0.319, -0.336])
+        ld = float(np.clip(math.log10(max(delta_m, 200.0)), log_deltas[0], log_deltas[-1]))
+        alpha10 = float(np.interp(ld, log_deltas, alpha10_tab))
+        beta0 = float(np.interp(ld, log_deltas, beta0_tab))
+        gamma0 = float(np.interp(ld, log_deltas, gamma0_tab))
+        phi0 = float(np.interp(ld, log_deltas, phi0_tab))
+        eta0 = float(np.interp(ld, log_deltas, eta0_tab))
+        zp1_10 = 1.0 + min(z, 3.0)
+        beta = beta0 * (zp1_10 ** 0.20)
+        phi = phi0 * (zp1_10 ** (-0.08))
+        eta = eta0 * (zp1_10 ** 0.27)
+        gamma = gamma0 * (zp1_10 ** (-0.01))
+        g_nu = alpha10 * (1.0 + (beta * nu) ** (-2.0 * phi)) * (nu ** (2.0 * eta)) * np.exp(-0.5 * gamma * nu * nu)
+        f_sigma = nu * g_nu
     else:
         # Tinker et al. (2008, ApJ 688, 709) Table 2 interpolated in log10(Delta_m)
         log_deltas = np.log10(np.array([200.0, 300.0, 400.0, 600.0, 800.0, 1200.0, 1600.0, 2400.0, 3200.0]))
@@ -1324,7 +1356,9 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         f_sigma = cap_a * ((sigma / b_t) ** (-a_t) + 1.0) * np.exp(-c_t / (sigma * sigma))
 
     # dn / dlog10(M) = ln(10) * (rho_m0 / M) * f(sigma) * |d ln(1/sigma) / d ln M|
-    dn_dlog10m = math.log(10.0) * (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
+    dn_dlnm_mpc3 = (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
+    dn_dlog10m = math.log(10.0) * dn_dlnm_mpc3
+    dn_dlnm_h3 = dn_dlnm_mpc3 / (h ** 3)
 
     # Concentration-mass relation c_200c(M, z) with high-z Diemer & Joyce (2019)-style upturn.
     # Kept consistently at 200c to match the response/CSV `c_200` label and native Colossus path.
@@ -1348,9 +1382,12 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     for i in range(n_bins):
         rows.append(
             {
-                "log10_m_msun": round(float(log10_m[i]), 4),
+                "log10_m_msun": round(float(log10_m_msun[i]), 4),
+                "log10_mass": round(float(log10_m_h[i]), 4),
                 "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
+                "dn_dlnm_h3_mpc3": float(f"{max(float(dn_dlnm_h3[i]), 1e-30):.4e}"),
                 "sigma_m": round(float(sigma[i]), 5),
+                "nu": round(float(nu[i]), 5),
                 "c_200": round(float(c_200[i]), 3),
                 "bias": round(float(bias[i]), 3),
             }
@@ -1401,95 +1438,210 @@ def _try_run_upstream_colossus_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[
 
 
 def _try_run_upstream_halox_hmf(cosmo_cfg: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, Any]], str, List[Dict[str, Any]]]]:
-    """Run native halox HMF computation via halox.hmf.tinker08_mass_function when installed."""
+    """Run native halox 2.1.1 HMF, sigma(M), Tinker+10 bias, concentration, and JAX sensitivities."""
     installed, version = probe_library("halox", "halox")
     if not installed:
         return None
     import halox  # type: ignore
 
-    z = float(cosmo_cfg.get("z", 0.0))
-    log10_m = np.linspace(
-        float(cosmo_cfg.get("log10_m_min", 10.0)),
-        float(cosmo_cfg.get("log10_m_max", 15.2)),
-        int(cosmo_cfg.get("n_mass_bins", 40)),
-    )
-    m_arr = 10.0 ** log10_m
-
-    hmf_mod = getattr(halox, "hmf", None)
-    if hmf_mod is None:
-        try:
-            hmf_mod = importlib.import_module("halox.hmf")
-        except Exception:
-            hmf_mod = None
-
-    dn_dlog10m: Optional[np.ndarray] = None
-    sigma_up: Optional[np.ndarray] = None
-    bias_up: Optional[np.ndarray] = None
-
-    tinker_fn = getattr(hmf_mod, "tinker08_mass_function", None) if hmf_mod is not None else None
-    if tinker_fn is not None:
-        cosmo = None
-        cosmo_mod = getattr(halox, "cosmology", None)
-        if cosmo_mod is None:
-            try:
-                cosmo_mod = importlib.import_module("halox.cosmology")
-            except Exception:
-                cosmo_mod = None
-        if cosmo_mod is not None:
-            cosmo = getattr(cosmo_mod, "Planck18", None)
-            if callable(cosmo):
-                cosmo = cosmo()
-        if cosmo is None:
-            try:
-                import jax_cosmo as jc  # type: ignore
-
-                cosmo = jc.Planck18()
-            except Exception:
-                cosmo = None
-        if cosmo is not None:
-            dn_dlnm = np.asarray(tinker_fn(m_arr, z, cosmo), dtype=float)
-            dn_dlog10m = dn_dlnm * math.log(10.0)
-            sigma_fn = getattr(hmf_mod, "sigma", None) or getattr(hmf_mod, "sigma_m", None)
-            if callable(sigma_fn):
-                try:
-                    sigma_up = np.asarray(sigma_fn(m_arr, z, cosmo), dtype=float)
-                except Exception:
-                    sigma_up = None
-            bias_fn = getattr(hmf_mod, "tinker10_bias", None) or getattr(hmf_mod, "halo_bias", None)
-            if callable(bias_fn):
-                try:
-                    bias_up = np.asarray(bias_fn(m_arr, z, cosmo), dtype=float)
-                except Exception:
-                    bias_up = None
-    else:
-        hmf_fn = getattr(halox, "mass_function", None) or (
-            getattr(hmf_mod, "mass_function", None) if hmf_mod is not None else None
-        )
-        if hmf_fn is not None:
-            dn_dlog10m = np.asarray(hmf_fn(m_arr, z=z), dtype=float)
-
-    if dn_dlog10m is None or not np.all(np.isfinite(dn_dlog10m)):
+    model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
+    if model != "tinker08":
+        # halox 2.1.1 only implements tinker08_mass_function; never mislabel tinker08 as another model.
         return None
 
+    z = float(cosmo_cfg.get("z", 0.0))
+    log10_m_min = float(cosmo_cfg.get("log10_m_min", 10.0))
+    log10_m_max = float(cosmo_cfg.get("log10_m_max", 15.2))
+    n_bins = int(cosmo_cfg.get("n_mass_bins", 40))
+    mdef = str(cosmo_cfg.get("mdef", "200m")).lower().strip()
+    omega_m = float(cosmo_cfg.get("omega_m", 0.3153))
+    omega_b = float(cosmo_cfg.get("omega_b", 0.0493))
+    h = float(cosmo_cfg.get("h", 0.6736))
+    sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+    n_s = float(cosmo_cfg.get("n_s", 0.9649))
+    mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+
+    log10_m_grid = np.linspace(log10_m_min, log10_m_max, n_bins)
+    if mass_unit == "msun_h":
+        log10_m_h = log10_m_grid
+        log10_m_msun = log10_m_grid - math.log10(h)
+    else:
+        log10_m_msun = log10_m_grid
+        log10_m_h = log10_m_grid + math.log10(h)
+    m_h = 10.0 ** log10_m_h
+    m_msun_arr = m_h / h
+
+    def _import_sub(attr: str, mod_name: str):
+        sub = getattr(halox, attr, None)
+        if sub is None:
+            try:
+                sub = importlib.import_module(mod_name)
+            except Exception:
+                sub = None
+        return sub
+
+    hmf_mod = _import_sub("hmf", "halox.hmf")
+    lss_mod = _import_sub("lss", "halox.lss")
+    bias_mod = _import_sub("bias", "halox.bias")
+    cm_mod = _import_sub("cm", "halox.cm")
+    cosmo_mod = _import_sub("cosmology", "halox.cosmology")
+
+    tinker_fn = getattr(hmf_mod, "tinker08_mass_function", None) if hmf_mod is not None else None
+    if tinker_fn is None:
+        return None
+
+    try:
+        import jax  # type: ignore
+        import jax.numpy as jnp  # type: ignore
+        import jax_cosmo as jc  # type: ignore
+        has_jax_cosmo = True
+    except Exception:
+        jax = None  # type: ignore
+        jnp = None  # type: ignore
+        jc = None  # type: ignore
+        has_jax_cosmo = False
+
+    def _make_cosmo(s8_val: float, om_val: float):
+        if jc is not None and hasattr(jc, "Cosmology"):
+            return jc.Cosmology(
+                Omega_c=om_val - omega_b,
+                Omega_b=omega_b,
+                Omega_k=0.0,
+                h=h,
+                n_s=n_s,
+                sigma8=s8_val,
+                w0=-1.0,
+                wa=0.0,
+            )
+        p18 = getattr(cosmo_mod, "Planck18", None) if cosmo_mod is not None else None
+        return p18() if callable(p18) else p18
+
+    cosmo0 = _make_cosmo(sigma8, omega_m)
+    if cosmo0 is None:
+        return None
+
+    # Resolve critical overdensity delta_c expected by halox.hmf & halox.bias
+    if mdef == "200c":
+        delta_c = 200.0
+    elif mdef == "500c":
+        delta_c = 500.0
+    elif mdef == "vir":
+        a_val = 1.0 / (1.0 + z)
+        if jc is not None and hasattr(jc, "background") and hasattr(jc.background, "Omega_m_a"):
+            om_z = float(jc.background.Omega_m_a(cosmo0, a_val))
+        else:
+            ez2 = omega_m * (1.0 + z) ** 3 + (1.0 - omega_m)
+            om_z = omega_m * (1.0 + z) ** 3 / ez2
+        x_bn = om_z - 1.0
+        delta_c = float(18.0 * (math.pi ** 2) + 82.0 * x_bn - 39.0 * (x_bn ** 2))
+    else:  # 200m
+        m_to_c = getattr(lss_mod, "overdensity_m_to_c", None) if lss_mod is not None else None
+        if callable(m_to_c):
+            delta_c = float(m_to_c(200.0, z, cosmo0))
+        else:
+            ez2 = omega_m * (1.0 + z) ** 3 + (1.0 - omega_m)
+            om_z = omega_m * (1.0 + z) ** 3 / ez2
+            delta_c = 200.0 * om_z
+
+    sigma_fn = getattr(lss_mod, "sigma_M", None) if lss_mod is not None else None
+    bias_fn = getattr(bias_mod, "tinker10_bias", None) if bias_mod is not None else None
+    duffy_cls = getattr(cm_mod, "duffy08", None) if cm_mod is not None else None
+
+    dn_dlnm_h3: Optional[np.ndarray] = None
+    sigma_up: Optional[np.ndarray] = None
+    bias_up: Optional[np.ndarray] = None
+    c200_up: Optional[np.ndarray] = None
+    jac_s8_up: Optional[np.ndarray] = None
+    jac_om_up: Optional[np.ndarray] = None
+
+    if has_jax_cosmo and callable(sigma_fn) and callable(bias_fn):
+        try:
+            m_h_j = jnp.asarray(m_h)
+            n_k_int = 512
+
+            @jax.jit
+            def _eval_halox_jitted(m_arr_j, s8_v, om_v):
+                c0 = _make_cosmo(s8_v, om_v)
+                dn = tinker_fn(m_arr_j, z, c0, delta_c=delta_c, n_k_int=n_k_int)
+                sig = sigma_fn(m_arr_j, z, c0, n_k_int=n_k_int)
+                b_arr = bias_fn(m_arr_j, z, c0, delta_c=delta_c, n_k_int=n_k_int)
+
+                def _log_hmf(s8_ad, om_ad):
+                    c_ad = _make_cosmo(s8_ad, om_ad)
+                    return jnp.log(
+                        jnp.maximum(
+                            tinker_fn(m_arr_j, z, c_ad, delta_c=delta_c, n_k_int=n_k_int),
+                            1e-35,
+                        )
+                    )
+
+                js8, jom = jax.jacfwd(_log_hmf, argnums=(0, 1))(s8_v, om_v)
+                return dn, sig, b_arr, js8, jom
+
+            dn_j, sig_j, b_j, js8_j, jom_j = _eval_halox_jitted(m_h_j, sigma8, omega_m)
+            dn_dlnm_h3 = np.asarray(dn_j, dtype=float)
+            sigma_up = np.asarray(sig_j, dtype=float)
+            bias_up = np.asarray(b_j, dtype=float)
+            jac_s8_up = np.asarray(js8_j, dtype=float)
+            jac_om_up = np.asarray(jom_j, dtype=float)
+        except Exception:
+            dn_dlnm_h3 = None
+
+    if dn_dlnm_h3 is None:
+        try:
+            dn_dlnm_h3 = np.asarray(tinker_fn(m_h, z, cosmo0, delta_c=delta_c), dtype=float)
+        except TypeError:
+            dn_dlnm_h3 = np.asarray(tinker_fn(m_h, z, cosmo0), dtype=float)
+        if callable(sigma_fn):
+            try:
+                sigma_up = np.asarray(sigma_fn(m_h, z, cosmo0), dtype=float)
+            except Exception:
+                sigma_up = None
+        if callable(bias_fn):
+            try:
+                bias_up = np.asarray(bias_fn(m_h, z, cosmo0, delta_c=delta_c), dtype=float)
+            except Exception:
+                bias_up = None
+
+    if callable(duffy_cls):
+        try:
+            c200_up = np.asarray(duffy_cls()(m_msun_arr, z), dtype=float)
+        except Exception:
+            c200_up = None
+
+    if dn_dlnm_h3 is None or not np.all(np.isfinite(dn_dlnm_h3)):
+        return None
+
+    dn_dlog10m = dn_dlnm_h3 * math.log(10.0) * (h ** 3)
     preview = _compute_hmf_preview(cosmo_cfg)
     rows = []
-    for i in range(len(log10_m)):
-        rows.append(
-            {
-                "log10_m_msun": round(float(log10_m[i]), 4),
-                "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
-                "sigma_m": round(float(sigma_up[i]), 5) if sigma_up is not None else preview[i]["sigma_m"],
-                "c_200": preview[i]["c_200"],
-                "bias": round(float(bias_up[i]), 3) if bias_up is not None else preview[i]["bias"],
-            }
-        )
+    for i in range(len(log10_m_h)):
+        sig_val = float(sigma_up[i]) if sigma_up is not None else float(preview[i]["sigma_m"])
+        nu_val = 1.686 / max(sig_val, 1e-12)
+        row: Dict[str, Any] = {
+            "log10_m_msun": round(float(log10_m_msun[i]), 4),
+            "log10_mass": round(float(log10_m_h[i]), 4),
+            "dn_dlog10m_mpc3": float(f"{max(float(dn_dlog10m[i]), 1e-30):.4e}"),
+            "dn_dlnm_h3_mpc3": float(f"{max(float(dn_dlnm_h3[i]), 1e-30):.4e}"),
+            "sigma_m": round(sig_val, 5),
+            "nu": round(nu_val, 5),
+            "c_200": round(float(c200_up[i]), 3) if c200_up is not None else preview[i]["c_200"],
+            "bias": round(float(bias_up[i]), 3) if bias_up is not None else preview[i]["bias"],
+        }
+        if jac_s8_up is not None and np.isfinite(jac_s8_up[i]):
+            row["dln_hmf_dsigma8"] = round(float(jac_s8_up[i]), 5)
+        if jac_om_up is not None and np.isfinite(jac_om_up[i]):
+            row["dln_hmf_domega_m"] = round(float(jac_om_up[i]), 5)
+        rows.append(row)
+
+    all_up = sigma_up is not None and bias_up is not None and c200_up is not None
     steps = [
         {"step": "hmf_dn_dlog10m", "engine_mode": "upstream", "package": "halox", "version": str(version)},
         {
             "step": "hmf_sigma_bias_c200",
-            "engine_mode": "upstream" if (sigma_up is not None and bias_up is not None) else "builtin_preview",
-            "package": "halox" if (sigma_up is not None and bias_up is not None) else "halosight_preview",
-            "version": str(version) if (sigma_up is not None and bias_up is not None) else None,
+            "engine_mode": "upstream" if all_up else "builtin_preview",
+            "package": "halox" if all_up else "halosight_preview",
+            "version": str(version) if all_up else None,
         },
     ]
     return rows, str(version), steps
@@ -2579,18 +2731,30 @@ def build_reproducible_script(
                 "print('Computed HMF bins:', len(log10_m), 'median c200:', float(np.median(c200)))\n"
             )
         if engine == "halox":
+            omega_m = float(cosmo_cfg.get("omega_m", 0.3153))
+            omega_b = float(cosmo_cfg.get("omega_b", 0.0493))
+            h_val = float(cosmo_cfg.get("h", 0.6736))
+            sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
+            n_s = float(cosmo_cfg.get("n_s", 0.9649))
+            mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+            m_expr = "10.0 ** log10_m" if mass_unit == "msun_h" else f"(10.0 ** log10_m) * {h_val}"
             return (
                 "#!/usr/bin/env python3\n"
-                f"# Reproducible HaloSight Phase B4 Script (halox | workflow=hmf)\n"
+                f"# Reproducible HaloSight Phase B4 Script (halox | workflow=hmf | model={model} | mdef={mdef})\n"
                 "import jax.numpy as jnp\n"
+                "import jax_cosmo as jc\n"
                 "import halox\n"
+                "from halox import bias as halox_bias\n"
                 "from halox import hmf as halox_hmf\n"
-                "from halox.cosmology import Planck18\n\n"
+                "from halox import lss as halox_lss\n\n"
+                f"cosmo = jc.Cosmology(Omega_c={omega_m - omega_b:.6f}, Omega_b={omega_b:.6f}, Omega_k=0.0, h={h_val:.5f}, n_s={n_s:.5f}, sigma8={sigma8:.5f}, w0=-1.0, wa=0.0)\n"
                 f"log10_m = jnp.linspace({m_min}, {m_max}, {n_bins})\n"
-                "masses_msun = 10.0 ** log10_m\n"
-                f"dn_dlnm = halox_hmf.tinker08_mass_function(masses_msun, {z}, Planck18)\n"
-                f"# Cosmology: Planck18 | z={z}, model='{model}', mdef='{mdef}'\n"
-                "print('halox version:', getattr(halox, '__version__', 'installed'), 'bins:', len(dn_dlnm))\n"
+                f"masses_h = {m_expr}  # [h^-1 Msun]\n"
+                f"mdef = '{mdef}'\n"
+                f"delta_c = 200.0 if mdef == '200c' else (500.0 if mdef == '500c' else float(halox_lss.overdensity_m_to_c(200.0, {z}, cosmo)))\n"
+                f"dn_dlnm = halox_hmf.tinker08_mass_function(masses_h, {z}, cosmo, delta_c=delta_c)\n"
+                f"bias = halox_bias.tinker10_bias(masses_h, {z}, cosmo, delta_c=delta_c)\n"
+                "print('halox version:', getattr(halox, '__version__', 'installed'), 'bins:', len(dn_dlnm), 'median bias:', float(jnp.median(bias)))\n"
             )
         return (
             "#!/usr/bin/env python3\n"
@@ -2929,13 +3093,19 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 engine_mode = "upstream"
                 engine_steps.extend(hx_steps)
             elif fallback_reason is None:
-                if engine_installed:
+                req_model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
+                if engine_installed and req_model != "tinker08":
+                    fallback_reason = (
+                        f"halox ({detected_version}) upstream HMF only supports 'tinker08' "
+                        f"(requested '{req_model}'); using HaloSight Analytical Preview"
+                    )
+                elif engine_installed:
                     fallback_reason = (
                         f"halox ({detected_version}) does not expose a compatible HMF entrypoint in this build; "
-                        "using Planck18 analytical preview"
+                        "using Analytical Preview"
                     )
                 else:
-                    fallback_reason = "halox is not installed in this Python environment; using Planck18 analytical preview"
+                    fallback_reason = "halox is not installed in this Python environment; using Analytical Preview"
         else:
             fallback_reason = (
                 f"{engine} does not natively compute cosmological halo mass functions; "

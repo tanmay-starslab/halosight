@@ -169,7 +169,6 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
       'SpectrumExplainerModal.ts',
       'IonZoomModal.ts',
       'GalapyToolkitModal.ts',
-      'HaloxToolkitModal.ts',
       'LinetoolsToolkitModal.ts',
       'MsaexpToolkitModal.ts',
       'PianistpyToolkitModal.ts',

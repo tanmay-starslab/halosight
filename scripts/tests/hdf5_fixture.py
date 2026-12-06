@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a tiny synthetic simulation gas cutout for bridge tests.
 
-Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba|eagle|swift|ramses] [N_STARS]
+Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba|eagle|swift|ramses|gadget4] [N_STARS]
 
 Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i so the Python
 and Rust tests can recompute the expected physical values by hand:
@@ -64,7 +64,7 @@ EAGLE_ELEMENTS = (
 SIMBA_DUST_CODE = 1e-7
 GIZMO_DEFAULT_UNITS = (3.0856775814913673e21, 1.988409870698051e43, 1.0e5)  # cm, g, cm/s
 SWIFT_KERNEL_GAMMA_M4 = math.sqrt(10.0 / 3.0)  # SWIFT src/kernel_hydro.h Cubic spline (M4)
-FLAVORS = ("tng", "fire", "simba", "eagle", "swift", "ramses")
+FLAVORS = ("tng", "fire", "simba", "eagle", "swift", "ramses", "gadget4")
 _M_P_G = 1.67262192369e-24
 _K_B_ERG = 1.380649e-16
 _MSUN_G = 1.98847e33
@@ -268,6 +268,24 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
             hydro.attrs["unit_t"] = UNIT_LENGTH_CM / UNIT_VEL_CMS
             for key in ("Coordinates", "Density", "InternalEnergy", "Masses", "Metallicity"):
                 pt0.create_dataset(key, data=fields[key].astype(np.float32))
+        elif flavor == "gadget4":
+            # Gadget-4 HDF5 layout: /Parameters + /Config groups, Git_commit + Flag_Sfr on /Header,
+            # SmoothingLength + 1D Metallicity + ElectronAbundance + comoving code-unit MagneticField.
+            hdr.attrs["Git_commit"] = b"deadbeef-gadget4"
+            hdr.attrs["Flag_Sfr"] = 1
+            hdr.attrs["Flag_Metals"] = 1
+            params = f.create_group("Parameters")
+            params.attrs["ComovingIntegrationOn"] = 1
+            params.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+            params.attrs["UnitMass_in_g"] = UNIT_MASS_G
+            params.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+            cfg = f.create_group("Config")
+            cfg.attrs["GADGET4_VERSION"] = b"4.0"
+            for key in ("Coordinates", "Density", "InternalEnergy", "ElectronAbundance", "Masses", "Metallicity"):
+                pt0.create_dataset(key, data=fields[key].astype(np.float32))
+            pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
+            b_code = np.tile(np.array([3.0e-6, 4.0e-6, 0.0], dtype=np.float32), (N_CELLS, 1))
+            pt0.create_dataset("MagneticField", data=b_code)
 
         if n_stars > 0:
             rng = np.random.default_rng(7)
