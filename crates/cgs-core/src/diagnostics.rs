@@ -18,7 +18,308 @@ use std::time::Instant;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
 
-/// Typed scientific provenance capsule attached to `/api/ray/cast` and `/api/spectrum` responses.
+/// Per-axis path-weighted fractions of evaluated gas cells whose `(z, n_H, T, Z)` lay outside
+/// the CLOUDY ionization LUT bounds and were clamped to the table edge (no extrapolation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LutOutOfRange {
+    /// True when any evaluated UV-background redshift lay outside `REDSHIFT_GRID`.
+    #[serde(default)]
+    pub z_clamped: bool,
+    /// Path-weighted fraction of cells clamped on redshift (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z: f32,
+    /// Path-weighted fraction of cells with `n_H < 10^NH_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_nh_low: f32,
+    /// Path-weighted fraction of cells with `n_H > 10^NH_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_nh_high: f32,
+    /// Path-weighted fraction of cells with `T < 10^T_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_t_low: f32,
+    /// Path-weighted fraction of cells with `T > 10^T_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_t_high: f32,
+    /// Path-weighted fraction of cells with `Z < 10^Z_MIN` or non-finite/non-positive (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z_met_low: f32,
+    /// Path-weighted fraction of cells with `Z > 10^Z_MAX` (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_z_met_high: f32,
+    /// Path-weighted fraction of cells clamped on at least one axis (`0.0..=1.0`).
+    #[serde(default)]
+    pub frac_path_any: f32,
+}
+
+impl LutOutOfRange {
+    /// Returns `true` if any axis had non-zero clamping or `z_clamped` is set.
+    #[inline]
+    pub fn any_clamped(&self) -> bool {
+        self.z_clamped || self.frac_path_any > 0.0
+    }
+}
+
+/// Reusable, Rayon-mergeable accumulator for per-axis path-weighted CLOUDY LUT clamping.
+///
+/// Hoists linear LUT bounds once so inner per-cell loops perform pure floating-point comparisons
+/// with zero `log10()` calls. Falls back to uniform cell weights if all pushed weights are zero.
+#[derive(Debug, Clone, Copy)]
+pub struct LutOutOfRangeAcc {
+    z_min: f64,
+    z_max: f64,
+    nh_lin_min: f64,
+    nh_lin_max: f64,
+    t_lin_min: f64,
+    t_lin_max: f64,
+    z_lin_min: f64,
+    z_lin_max: f64,
+    z_clamped: bool,
+    w_total: f64,
+    w_z: f64,
+    w_nh_low: f64,
+    w_nh_high: f64,
+    w_t_low: f64,
+    w_t_high: f64,
+    w_z_met_low: f64,
+    w_z_met_high: f64,
+    w_any: f64,
+    n_cells: usize,
+    c_z: usize,
+    c_nh_low: usize,
+    c_nh_high: usize,
+    c_t_low: usize,
+    c_t_high: usize,
+    c_z_met_low: usize,
+    c_z_met_high: usize,
+    c_any: usize,
+}
+
+impl Default for LutOutOfRangeAcc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LutOutOfRangeAcc {
+    pub fn new() -> Self {
+        Self {
+            z_min: REDSHIFT_GRID[0],
+            z_max: REDSHIFT_GRID[REDSHIFT_GRID.len() - 1],
+            nh_lin_min: 10.0_f64.powf(NH_MIN),
+            nh_lin_max: 10.0_f64.powf(NH_MAX),
+            t_lin_min: 10.0_f64.powf(T_MIN),
+            t_lin_max: 10.0_f64.powf(T_MAX),
+            z_lin_min: 10.0_f64.powf(Z_MIN),
+            z_lin_max: 10.0_f64.powf(Z_MAX),
+            z_clamped: false,
+            w_total: 0.0,
+            w_z: 0.0,
+            w_nh_low: 0.0,
+            w_nh_high: 0.0,
+            w_t_low: 0.0,
+            w_t_high: 0.0,
+            w_z_met_low: 0.0,
+            w_z_met_high: 0.0,
+            w_any: 0.0,
+            n_cells: 0,
+            c_z: 0,
+            c_nh_low: 0,
+            c_nh_high: 0,
+            c_t_low: 0,
+            c_t_high: 0,
+            c_z_met_low: 0,
+            c_z_met_high: 0,
+            c_any: 0,
+        }
+    }
+
+    /// Returns `true` if `z` lies outside `REDSHIFT_GRID`.
+    #[inline]
+    pub fn is_z_outside(&self, z: f64) -> bool {
+        !z.is_finite() || z < self.z_min - 1e-6 || z > self.z_max + 1e-6
+    }
+
+    /// Record one cell with path weight `weight` (e.g. `dl_kpc` for rays, `hsml_kpc` for maps).
+    /// Returns `true` if the cell was clamped on any axis.
+    #[inline]
+    pub fn push(&mut self, weight: f64, z: f64, nh: f64, temp: f64, z_met: f64) -> bool {
+        let w = if weight.is_finite() && weight > 0.0 {
+            weight
+        } else {
+            0.0
+        };
+        self.n_cells += 1;
+        self.w_total += w;
+
+        let z_c = self.is_z_outside(z);
+        let nh_low = !nh.is_finite() || nh <= 0.0 || nh < self.nh_lin_min;
+        let nh_high = nh.is_finite() && nh > self.nh_lin_max;
+        let t_low = !temp.is_finite() || temp <= 0.0 || temp < self.t_lin_min;
+        let t_high = temp.is_finite() && temp > self.t_lin_max;
+        let z_met_low = !z_met.is_finite() || z_met <= 0.0 || z_met < self.z_lin_min;
+        let z_met_high = z_met.is_finite() && z_met > self.z_lin_max;
+
+        let any = z_c || nh_low || nh_high || t_low || t_high || z_met_low || z_met_high;
+
+        if z_c {
+            self.z_clamped = true;
+            self.w_z += w;
+            self.c_z += 1;
+        }
+        if nh_low {
+            self.w_nh_low += w;
+            self.c_nh_low += 1;
+        }
+        if nh_high {
+            self.w_nh_high += w;
+            self.c_nh_high += 1;
+        }
+        if t_low {
+            self.w_t_low += w;
+            self.c_t_low += 1;
+        }
+        if t_high {
+            self.w_t_high += w;
+            self.c_t_high += 1;
+        }
+        if z_met_low {
+            self.w_z_met_low += w;
+            self.c_z_met_low += 1;
+        }
+        if z_met_high {
+            self.w_z_met_high += w;
+            self.c_z_met_high += 1;
+        }
+        if any {
+            self.w_any += w;
+            self.c_any += 1;
+        }
+        any
+    }
+
+    /// Merge another accumulator (e.g. from a parallel Rayon worker or another survey ray).
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.z_clamped |= other.z_clamped;
+        self.w_total += other.w_total;
+        self.w_z += other.w_z;
+        self.w_nh_low += other.w_nh_low;
+        self.w_nh_high += other.w_nh_high;
+        self.w_t_low += other.w_t_low;
+        self.w_t_high += other.w_t_high;
+        self.w_z_met_low += other.w_z_met_low;
+        self.w_z_met_high += other.w_z_met_high;
+        self.w_any += other.w_any;
+        self.n_cells += other.n_cells;
+        self.c_z += other.c_z;
+        self.c_nh_low += other.c_nh_low;
+        self.c_nh_high += other.c_nh_high;
+        self.c_t_low += other.c_t_low;
+        self.c_t_high += other.c_t_high;
+        self.c_z_met_low += other.c_z_met_low;
+        self.c_z_met_high += other.c_z_met_high;
+        self.c_any += other.c_any;
+    }
+
+    /// Cell-count clamped fraction (`0.0..=1.0`), matching legacy `lut_clamped_fraction`.
+    #[inline]
+    pub fn cell_clamped_fraction(&self, fallback_z_clamped: bool) -> f32 {
+        if self.n_cells > 0 {
+            (self.c_any as f32) / (self.n_cells as f32)
+        } else if fallback_z_clamped {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Finalize into path-weighted per-axis fractions.
+    pub fn finish(&self, fallback_z_clamped: bool) -> LutOutOfRange {
+        if self.n_cells == 0 {
+            return LutOutOfRange {
+                z_clamped: fallback_z_clamped,
+                frac_path_z: if fallback_z_clamped { 1.0 } else { 0.0 },
+                frac_path_any: if fallback_z_clamped { 1.0 } else { 0.0 },
+                ..LutOutOfRange::default()
+            };
+        }
+        let ratio = |w: f64, c: usize| -> f32 {
+            let v = if self.w_total > 0.0 {
+                (w / self.w_total) as f32
+            } else {
+                (c as f32) / (self.n_cells as f32)
+            };
+            v.clamp(0.0, 1.0)
+        };
+        LutOutOfRange {
+            z_clamped: self.z_clamped,
+            frac_path_z: ratio(self.w_z, self.c_z),
+            frac_path_nh_low: ratio(self.w_nh_low, self.c_nh_low),
+            frac_path_nh_high: ratio(self.w_nh_high, self.c_nh_high),
+            frac_path_t_low: ratio(self.w_t_low, self.c_t_low),
+            frac_path_t_high: ratio(self.w_t_high, self.c_t_high),
+            frac_path_z_met_low: ratio(self.w_z_met_low, self.c_z_met_low),
+            frac_path_z_met_high: ratio(self.w_z_met_high, self.c_z_met_high),
+            frac_path_any: ratio(self.w_any, self.c_any),
+        }
+    }
+}
+
+/// Compute path-weighted per-axis CLOUDY LUT clamping for a slice of ray cell samples
+/// (used by single rays, compound rays, and Trident LightRay imports).
+pub fn compute_ray_lut_out_of_range(
+    samples: &[RayCellSample],
+    sample_redshifts: Option<&[f64]>,
+    redshift: f64,
+) -> LutOutOfRange {
+    let mut acc = LutOutOfRangeAcc::new();
+    let fallback_z = acc.is_z_outside(redshift);
+    for (i, cell) in samples.iter().enumerate() {
+        let z_i = sample_redshifts
+            .and_then(|zs| zs.get(i).copied())
+            .unwrap_or(redshift);
+        acc.push(cell.dl_kpc, z_i, cell.nh_cm3, cell.temp_k, cell.z_zsun);
+    }
+    acc.finish(fallback_z)
+}
+
+/// Build a [`AnomalyFlag`] of kind [`AnomalyKind::LutBoundaryClamped`] from a [`LutOutOfRange`]
+/// summary (and optional cell-count fraction) when clamping exceeds the 5% threshold or `z` is
+/// clamped.
+pub fn lut_boundary_anomaly(
+    lut: &LutOutOfRange,
+    cell_clamped_fraction: f32,
+    model: IonizationModel,
+) -> Option<AnomalyFlag> {
+    let eff_frac = lut.frac_path_any.max(cell_clamped_fraction);
+    if eff_frac <= 0.05 && !lut.z_clamped {
+        return None;
+    }
+    let z_min = REDSHIFT_GRID[0];
+    let z_max = REDSHIFT_GRID[REDSHIFT_GRID.len() - 1];
+    let pct = (eff_frac as f64) * 100.0;
+    let model_label = model.label();
+    Some(AnomalyFlag {
+        kind: AnomalyKind::LutBoundaryClamped,
+        severity: if eff_frac > 0.25 || lut.z_clamped {
+            AnomalySeverity::Warning
+        } else {
+            AnomalySeverity::Info
+        },
+        ion: None,
+        metric_value: Some(pct),
+        summary: if lut.z_clamped {
+            format!(
+                "{pct:.0}% of sightline path clamped at {model_label} LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
+            )
+        } else {
+            format!("{pct:.0}% of sightline path clamped at {model_label} LUT boundary")
+        },
+    })
+}
+
+/// Typed scientific provenance capsule attached to `/api/ray/cast`, `/api/spectrum`, and
+/// `/api/raycast/compound` responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceCapsule {
     pub cloudy_table: String,
@@ -34,6 +335,9 @@ pub struct ProvenanceCapsule {
     /// and was clamped to its edge (no extrapolation).
     #[serde(default)]
     pub lut_z_clamped: bool,
+    /// Path-weighted per-axis CLOUDY LUT out-of-range breakdown (`z`, `n_H` low/high, `T` low/high, `Z` low/high).
+    #[serde(default)]
+    pub lut_out_of_range: LutOutOfRange,
     /// Median `log10(n_H / cm^-3)` along the sightline (`None` if no valid gas cells intersected).
     pub median_log_nh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,11 +562,8 @@ fn flag_anomalies_impl(
 ) -> SightlineDiagnostics {
     let t0 = Instant::now();
     let z_eval = redshift_override.unwrap_or(snapshot.meta.redshift);
-    let z_min = REDSHIFT_GRID[0];
-    let z_max = REDSHIFT_GRID[REDSHIFT_GRID.len() - 1];
-    let z_outside = |z: f64| z < z_min - 1e-6 || z > z_max + 1e-6;
-    let z_clamped = z_outside(z_eval);
-    let mut lut_z_clamped = samples.is_empty() && z_clamped;
+    let mut lut_acc = LutOutOfRangeAcc::new();
+    let z_clamped = lut_acc.is_z_outside(z_eval);
 
     let stars_source = if snapshot.stars.as_ref().is_some_and(|s| !s.is_empty()) {
         "parttype4".to_string()
@@ -277,33 +578,23 @@ fn flag_anomalies_impl(
     let eeos_nh_thresh = EEOS_NH_THRESHOLD_CM3 as f64;
     let eeos_tcold_thresh = (EEOS_TCOLD_K as f64) + 5.0;
 
-    // Hoist linear CLOUDY LUT bounds so the per-cell loop avoids 3x log10() calls per cell.
-    let nh_lin_min = 10.0_f64.powf(NH_MIN);
-    let nh_lin_max = 10.0_f64.powf(NH_MAX);
-    let t_lin_min = 10.0_f64.powf(T_MIN);
-    let t_lin_max = 10.0_f64.powf(T_MAX);
-    let z_lin_min = 10.0_f64.powf(Z_MIN);
-    let z_lin_max = 10.0_f64.powf(Z_MAX);
-
     let mut nh_vals = Vec::with_capacity(samples.len());
     let mut t_vals = Vec::with_capacity(samples.len());
     let mut total_nh_cm2 = 0.0_f64;
     let mut eeos_nh_cm2 = 0.0_f64;
     let mut eeos_cells = 0usize;
-    let mut lut_clamped_cells = 0usize;
     let mut max_hvc_cell_v = 0.0_f64;
 
     for (i, cell) in samples.iter().enumerate() {
-        let z_cell_clamped = sample_redshifts
-            .and_then(|zs| zs.get(i))
-            .map_or(z_clamped, |&z| z_outside(z));
-        lut_z_clamped |= z_cell_clamped;
+        let z_i = sample_redshifts
+            .and_then(|zs| zs.get(i).copied())
+            .unwrap_or(z_eval);
         let dl_cm = cell.dl_kpc.max(0.0) * KPC_TO_CM;
         let nh = cell.nh_cm3;
         let temp = cell.temp_k;
         let z_met = cell.z_zsun;
 
-        let nh_clamped = if nh.is_finite() && nh > 0.0 {
+        if nh.is_finite() && nh > 0.0 {
             nh_vals.push(nh);
             let cell_col = nh * dl_cm;
             total_nh_cm2 += cell_col;
@@ -328,26 +619,13 @@ fn flag_anomalies_impl(
             if cell_col >= 1e18 && cell.v_los_kms.is_finite() {
                 max_hvc_cell_v = max_hvc_cell_v.max(cell.v_los_kms.abs());
             }
-            !(nh_lin_min..=nh_lin_max).contains(&nh)
-        } else {
-            true
-        };
-
-        let t_clamped = if temp.is_finite() && temp > 0.0 {
-            t_vals.push(temp);
-            !(t_lin_min..=t_lin_max).contains(&temp)
-        } else {
-            true
-        };
-
-        if z_cell_clamped
-            || nh_clamped
-            || t_clamped
-            || !z_met.is_finite()
-            || !(z_lin_min..=z_lin_max).contains(&z_met)
-        {
-            lut_clamped_cells += 1;
         }
+
+        if temp.is_finite() && temp > 0.0 {
+            t_vals.push(temp);
+        }
+
+        lut_acc.push(cell.dl_kpc, z_i, nh, temp, z_met);
     }
 
     let n_cells = samples.len();
@@ -358,13 +636,9 @@ fn flag_anomalies_impl(
     } else {
         0.0
     };
-    let lut_clamped_fraction = if n_cells > 0 {
-        (lut_clamped_cells as f32) / (n_cells as f32)
-    } else if lut_z_clamped {
-        1.0
-    } else {
-        0.0
-    };
+    let lut_clamped_fraction = lut_acc.cell_clamped_fraction(z_clamped);
+    let lut_out_of_range = lut_acc.finish(z_clamped);
+    let lut_z_clamped = lut_out_of_range.z_clamped;
 
     let median_log_nh = median_log10_of_positive(&mut nh_vals);
     let median_log_nh_reason = if median_log_nh.is_none() {
@@ -396,6 +670,7 @@ fn flag_anomalies_impl(
         eeos_sightline_fraction,
         lut_clamped_fraction,
         lut_z_clamped,
+        lut_out_of_range,
         median_log_nh,
         median_log_nh_reason,
         median_log_t,
@@ -432,28 +707,10 @@ fn flag_anomalies_impl(
         });
     }
 
-    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY LUT grid, or any cell
-    //    whose UV background was taken at the table's edge redshift.
-    if lut_clamped_fraction > 0.05 || lut_z_clamped {
-        let pct = (lut_clamped_fraction as f64) * 100.0;
-        let model_label = model.label();
-        anomalies.push(AnomalyFlag {
-            kind: AnomalyKind::LutBoundaryClamped,
-            severity: if lut_clamped_fraction > 0.25 || lut_z_clamped {
-                AnomalySeverity::Warning
-            } else {
-                AnomalySeverity::Info
-            },
-            ion: None,
-            metric_value: Some(pct),
-            summary: if lut_z_clamped {
-                format!(
-                    "{pct:.0}% of sightline cells clamped at {model_label} LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
-                )
-            } else {
-                format!("{pct:.0}% of sightline cells clamped at {model_label} LUT boundary")
-            },
-        });
+    // 2. LutBoundaryClamped: > 5% of sightline path (or cells) outside CLOUDY LUT grid, or any
+    //    cell whose UV background was taken at the table's edge redshift.
+    if let Some(flag) = lut_boundary_anomaly(&lut_out_of_range, lut_clamped_fraction, model) {
+        anomalies.push(flag);
     }
 
     // 3-6. Per-spectrum anomaly checks (borrow ion names to avoid per-update String clones)
@@ -1146,5 +1403,71 @@ mod tests {
             .expect("expected LutBoundaryClamped flag for compound ray");
         assert!(comp_lut.summary.contains("c23.01"));
         assert!(!comp_lut.summary.contains("c17.03"));
+    }
+
+    #[test]
+    fn test_lut_out_of_range_path_weighted_per_axis_and_merge() {
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 7);
+        let mk = |i: usize, dl: f64, nh: f64, temp: f64, z_met: f64| RayCellSample {
+            s_kpc: i as f64,
+            dl_kpc: dl,
+            v_los_kms: 0.0,
+            nh_cm3: nh,
+            temp_k: temp,
+            z_zsun: z_met,
+            cell_index: i,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        // Total path = 100 kpc:
+        // - 50 kpc clean
+        // - 20 kpc n_H low (< 1e-7)
+        // - 10 kpc n_H high (> 1e4) + T low (< 10^1)
+        // - 10 kpc T high (> 10^9) + Z high (> 10^1)
+        // - 10 kpc Z low (< 10^-4) + z out of range (3.5)
+        let samples = vec![
+            mk(0, 50.0, 1e-3, 1e5, 0.3),
+            mk(1, 20.0, 1e-9, 1e5, 0.3),
+            mk(2, 10.0, 1e5, 5.0, 0.3),
+            mk(3, 10.0, 1e-3, 1e10, 25.0),
+            mk(4, 10.0, 1e-3, 1e5, 1e-6),
+        ];
+        let zs = vec![0.5, 0.5, 0.5, 0.5, 3.5];
+
+        let diag = flag_compound_ray_anomalies(&snap, &samples, &zs, &[], None, 0.5);
+        let oor = diag.provenance.lut_out_of_range;
+        assert!(oor.z_clamped);
+        assert!((oor.frac_path_z - 0.10).abs() < 1e-6, "frac_path_z={}", oor.frac_path_z);
+        assert!((oor.frac_path_nh_low - 0.20).abs() < 1e-6);
+        assert!((oor.frac_path_nh_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_t_low - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_t_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_z_met_low - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_z_met_high - 0.10).abs() < 1e-6);
+        assert!((oor.frac_path_any - 0.50).abs() < 1e-6);
+        // Cell count fraction is 4/5 = 0.80, distinct from path-weighted 0.50
+        assert!((diag.provenance.lut_clamped_fraction - 0.80).abs() < 1e-6);
+
+        // Verify LutOutOfRangeAcc::merge reproduces identical fractions
+        let mut left = LutOutOfRangeAcc::new();
+        let mut right = LutOutOfRangeAcc::new();
+        for (idx, (s, &z)) in samples.iter().zip(zs.iter()).enumerate() {
+            if idx < 2 {
+                left.push(s.dl_kpc, z, s.nh_cm3, s.temp_k, s.z_zsun);
+            } else {
+                right.push(s.dl_kpc, z, s.nh_cm3, s.temp_k, s.z_zsun);
+            }
+        }
+        left.merge(right);
+        assert_eq!(left.finish(false), oor);
+
+        // Zero-dl fallback must still report uniform cell weights without NaN
+        let zero_dl = vec![
+            mk(0, 0.0, 1e-3, 1e5, 0.3),
+            mk(1, 0.0, 1e-9, 1e5, 0.3),
+        ];
+        let z_oor = compute_ray_lut_out_of_range(&zero_dl, None, 0.5);
+        assert!(!z_oor.z_clamped);
+        assert!((z_oor.frac_path_nh_low - 0.5).abs() < 1e-6);
+        assert!((z_oor.frac_path_any - 0.5).abs() < 1e-6);
     }
 }

@@ -228,6 +228,8 @@ pub struct ProjectionMapResponse {
     pub t_sl_global_kev: f64,
     pub maps: Vec<ProjectedMap>,
     pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_out_of_range: Option<cgs_core::LutOutOfRange>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,6 +430,7 @@ pub async fn projections_map_handler(
                 t_sl_global_kev: bundle.t_sl_global_kev,
                 maps: bundle.maps,
                 elapsed_ms: bundle.elapsed_ms,
+                lut_out_of_range: bundle.lut_out_of_range,
             },
         ),
         Ok(Err(msg)) => (

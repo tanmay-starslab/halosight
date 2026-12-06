@@ -295,6 +295,11 @@ pub struct FieldMap {
     /// FG11 UVB CLOUDY emissivity table at `z > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uvb_warning: Option<String>,
+    /// Per-axis path-weighted CLOUDY LUT out-of-range clamp fractions for ion maps that query the
+    /// CLOUDY ionization table (`None` for pure hydrodynamic/stellar fields or HI maps using
+    /// snapshot `x_HI` directly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -309,6 +314,7 @@ struct Grids {
     b: Vec<f64>,
     c: Vec<f64>,
     cells: usize,
+    lut_acc: crate::diagnostics::LutOutOfRangeAcc,
     stencil: Vec<(usize, f64)>,
 }
 
@@ -421,10 +427,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
         c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
         cells: 0,
+        lut_acc: crate::diagnostics::LutOutOfRangeAcc::new(),
         stencil: Vec::with_capacity(128),
     };
     // Pre-slice 4D CLOUDY LUT once at snapshot redshift if field or weight queries a non-HI ion
-    let cloudy_lut = {
+    let (cloudy_lut, uses_cloudy_lut) = {
         let mut ions = Vec::with_capacity(2);
         if let MapField::Cell(VolumeField::Ion(ion)) = field {
             ions.push(ion);
@@ -436,10 +443,16 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
             }
         }
+        let uses = !ions.is_empty()
+            && !(ions.as_slice() == [crate::ionization::IonId::HI]
+                && snap.hi_source() == "snapshot_x_HI");
         if ions.is_empty() {
-            None
+            (None, false)
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
+            (
+                Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions)),
+                uses,
+            )
         }
     };
 
@@ -636,6 +649,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     return g;
                 }
                 g.cells += 1;
+                if uses_cloudy_lut {
+                    g.lut_acc.push(
+                        h_kpc,
+                        z,
+                        snap.nh_cm3[i] as f64,
+                        snap.temp_k[i] as f64,
+                        snap.metallicity_zsun[i] as f64,
+                    );
+                }
                 let y0 = (cy - r_pix).max(0);
                 let y1 = (cy + r_pix).min(last);
                 let x_min = (cx - r_pix).max(0);
@@ -717,6 +739,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let num_s = num * inv_w_sum;
             let den_s = den * inv_w_sum;
             g.cells += 1;
+            if uses_cloudy_lut {
+                g.lut_acc.push(
+                    h_kpc,
+                    z,
+                    snap.nh_cm3[i] as f64,
+                    snap.temp_k[i] as f64,
+                    snap.metallicity_zsun[i] as f64,
+                );
+            }
 
             if column.is_some() {
                 for &(p, k) in &g.stencil {
@@ -761,6 +792,9 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
             }
             x.cells += y.cells;
+            if uses_cloudy_lut {
+                x.lut_acc.merge(y.lut_acc);
+            }
             x
         })
         .unwrap_or_else(make);
@@ -868,6 +902,8 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         } else {
             None
         },
+        lut_out_of_range: uses_cloudy_lut
+            .then(|| g.lut_acc.finish(g.lut_acc.is_z_outside(z))),
     })
 }
 
@@ -1810,6 +1846,24 @@ pub fn render_panel_grid(
         }
     };
 
+    let mut panel_uses_cloudy_lut = [false; MAX_PANEL_GRID_PANELS];
+    for (f_idx, fp) in field_plans.iter().enumerate() {
+        let mut panel_ions = Vec::with_capacity(2);
+        if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
+            panel_ions.push(ion);
+        }
+        if fp.acc == Acc::Sum && fp.column.is_none() {
+            if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
+                if !panel_ions.contains(&ion) {
+                    panel_ions.push(ion);
+                }
+            }
+        }
+        panel_uses_cloudy_lut[f_idx] = !panel_ions.is_empty()
+            && !(panel_ions.as_slice() == [crate::ionization::IonId::HI]
+                && snap.hi_source() == "snapshot_x_HI");
+    }
+
     // Pass A: single fused Rayon pass over gas cells for all Field panels + optional dust screen.
     struct FusedGasAcc {
         sum_grids: Vec<f64>,
@@ -1819,6 +1873,7 @@ pub fn render_panel_grid(
         ext_a: Vec<f64>,
         ext_b: Vec<f64>,
         cells_used: [usize; MAX_PANEL_GRID_PANELS],
+        lut_acc: [crate::diagnostics::LutOutOfRangeAcc; MAX_PANEL_GRID_PANELS],
         stencil: Vec<(usize, f64)>,
     }
 
@@ -1851,6 +1906,7 @@ pub fn render_panel_grid(
                 ext_a,
                 ext_b: vec![0.0_f64; n_ext * n_pix],
                 cells_used: [0; MAX_PANEL_GRID_PANELS],
+                lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
                 stencil: Vec::with_capacity(256),
             }
         };
@@ -2215,6 +2271,15 @@ pub fn render_panel_grid(
                 for (f_idx, count) in g.cells_used.iter_mut().enumerate().take(field_plans.len()) {
                     if (active_field_mask & (1u8 << f_idx)) != 0 {
                         *count += 1;
+                        if panel_uses_cloudy_lut[f_idx] {
+                            g.lut_acc[f_idx].push(
+                                h_kpc,
+                                z,
+                                snap.nh_cm3[i] as f64,
+                                snap.temp_k[i] as f64,
+                                snap.metallicity_zsun[i] as f64,
+                            );
+                        }
                     }
                 }
 
@@ -2305,6 +2370,9 @@ pub fn render_panel_grid(
                 }
                 for k in 0..field_plans.len() {
                     x.cells_used[k] += y.cells_used[k];
+                    if panel_uses_cloudy_lut[k] {
+                        x.lut_acc[k].merge(y.lut_acc[k]);
+                    }
                 }
                 x
             })
@@ -2318,6 +2386,7 @@ pub fn render_panel_grid(
             ext_a: Vec::new(),
             ext_b: Vec::new(),
             cells_used: [0; MAX_PANEL_GRID_PANELS],
+            lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
             stencil: Vec::new(),
         }
     };
@@ -2571,6 +2640,8 @@ pub fn render_panel_grid(
                     } else {
                         None
                     },
+                    lut_out_of_range: panel_uses_cloudy_lut[f_idx]
+                        .then(|| gas_acc.lut_acc[f_idx].finish(gas_acc.lut_acc[f_idx].is_z_outside(z))),
                 }));
             }
             PanelKind::StarsGri {
@@ -4529,5 +4600,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_maps_and_panel_grid_report_lut_out_of_range_for_ion_fields() {
+        let mut snap = slab(8, 4, 40.0, 20.0, |_| 1e5);
+        snap.metallicity_zsun.fill(0.3);
+        snap.meta.redshift = 3.5; // above REDSHIFT_GRID max (3.0) -> z_clamped
+        // Set half of cells to n_H below NH_MIN (1e-7), scaling mass_msun so all cells keep
+        // identical volume/h_kpc and path-weighted fraction equals 0.5.
+        let half_n = snap.len() / 2;
+        for i in 0..half_n {
+            let ratio = 1e-9_f32 / snap.nh_cm3[i].max(1e-30);
+            snap.nh_cm3[i] = 1e-9;
+            snap.mass_msun[i] *= ratio;
+        }
+
+        // Pure hydro map must not report CLOUDY LUT clamping
+        let hydro = render_field_map(&snap, &req(&snap, "nh", MapMethod::Column)).unwrap();
+        assert!(hydro.lut_out_of_range.is_none());
+
+        // Ion map must report per-axis path-weighted LUT clamping
+        let ovi = render_field_map(&snap, &req(&snap, "ovi", MapMethod::Column)).unwrap();
+        let oor = ovi.lut_out_of_range.expect("ion map must carry lut_out_of_range");
+        assert!(oor.z_clamped);
+        assert!((oor.frac_path_z - 1.0).abs() < 1e-5);
+        assert!(
+            (oor.frac_path_nh_low - 0.5).abs() < 0.05,
+            "expected ~0.5, got {}",
+            oor.frac_path_nh_low
+        );
+        assert!((oor.frac_path_any - 1.0).abs() < 1e-5);
+
+        // Panel grid must match single-map lut_out_of_range for ion panels and None for hydro
+        let grid = render_panel_grid(
+            &snap,
+            &PanelGridRequest {
+                panels: vec![
+                    PanelKind::Field {
+                        field: MapField::Cell(VolumeField::NH),
+                        method: MapMethod::Column,
+                        weight: MapWeight::Mass,
+                    },
+                    PanelKind::Field {
+                        field: MapField::Cell(VolumeField::Ion(crate::ionization::IonId::OVI)),
+                        method: MapMethod::Column,
+                        weight: MapWeight::Mass,
+                    },
+                ],
+                camera: ProjectionCamera::from_view_name(&snap, "xy"),
+                half_extent_kpc: 40.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 32,
+                deposition: Deposition::Fast,
+                model: Default::default(),
+            },
+        )
+        .unwrap();
+        let PanelGridItem::Field(p_hydro) = &grid.panels[0] else { panic!() };
+        let PanelGridItem::Field(p_ovi) = &grid.panels[1] else { panic!() };
+        assert!(p_hydro.lut_out_of_range.is_none());
+        let p_oor = p_ovi.lut_out_of_range.expect("ion panel must carry lut_out_of_range");
+        assert!(p_oor.z_clamped);
+        assert!((p_oor.frac_path_nh_low - oor.frac_path_nh_low).abs() < 1e-5);
     }
 }

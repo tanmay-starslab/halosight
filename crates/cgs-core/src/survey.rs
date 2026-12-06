@@ -118,6 +118,9 @@ pub struct SurveyResult {
     pub disk_frame: [[f64; 3]; 3],
     /// Effective halo center in snapshot coordinates [kpc].
     pub center_kpc: [f64; 3],
+    /// Path-weighted per-axis CLOUDY LUT out-of-range clamp fractions aggregated across all rays.
+    #[serde(default)]
+    pub lut_out_of_range: crate::diagnostics::LutOutOfRange,
 }
 
 use crate::math_util::SplitMix64;
@@ -562,6 +565,9 @@ pub struct SurveyAbsorberCatalogResult {
     /// Co-spatial multi-ion kinematic alignments ($|\Delta v|$ median & IQR for $\Delta s \le 20$ kpc).
     #[serde(default)]
     pub kinematic_alignments: Vec<IonPairAlignment>,
+    /// Path-weighted per-axis CLOUDY LUT out-of-range clamp fractions aggregated across all rays.
+    #[serde(default)]
+    pub lut_out_of_range: crate::diagnostics::LutOutOfRange,
 }
 
 /// Precomputed `ln(k!)` for `k = 0..=301`, used to evaluate exact Poisson upper tails
@@ -1224,6 +1230,8 @@ pub fn cast_sightline_survey(
     let plan = plan_survey_rays(snapshot, index, cfg, MIN_SURVEY_RAYS);
 
     if snapshot.is_empty() {
+        let empty_acc = crate::diagnostics::LutOutOfRangeAcc::new();
+        let z_clamped = empty_acc.is_z_outside(snapshot.meta.redshift);
         return SurveyResult {
             entries: Vec::new(),
             n_rays: 0,
@@ -1235,6 +1243,7 @@ pub fn cast_sightline_survey(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             disk_frame: plan.disk_frame,
             center_kpc: plan.center_kpc,
+            lut_out_of_range: empty_acc.finish(z_clamped),
         };
     }
 
@@ -1246,7 +1255,7 @@ pub fn cast_sightline_survey(
     let periodic_box = plan.periodic_box;
 
     // Parallelize across sightlines via Rayon with zero nested thread contention
-    let entries: Vec<SurveyRayEntry> = plan
+    let per_ray: Vec<(SurveyRayEntry, crate::diagnostics::LutOutOfRangeAcc)> = plan
         .ray_plans
         .into_par_iter()
         .map(|rp| {
@@ -1269,10 +1278,12 @@ pub fn cast_sightline_survey(
             let mut peak_nh_cm3 = 0.0_f64;
             let mut peak_temp_k = 0.0_f64;
             let mut covered_path_kpc = 0.0_f64;
+            let mut lut_acc = crate::diagnostics::LutOutOfRangeAcc::new();
 
             for &(cell_idx, _s_mid, dl_kpc) in &segments {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
                 let temp = snapshot.temp_k[cell_idx] as f64;
+                let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
                 if nh.is_finite() && nh > peak_nh_cm3 {
                     peak_nh_cm3 = nh;
                 }
@@ -1280,6 +1291,7 @@ pub fn cast_sightline_survey(
                     peak_temp_k = temp;
                 }
                 covered_path_kpc += dl_kpc;
+                lut_acc.push(dl_kpc, z_red, nh, temp, z_met);
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
                 let dens = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
@@ -1292,25 +1304,36 @@ pub fn cast_sightline_survey(
             let (log_n, censored_ions) = build_log_n_map(&col_cm2, has_gas_coverage);
             let id = format_ray_id(idx, b_kpc, az_deg);
 
-            SurveyRayEntry {
-                id,
-                b_kpc,
-                az_deg,
-                inclination_deg: 90.0,
-                orientation: "edge-on".to_string(),
-                p0_kpc,
-                p1_kpc,
-                log_n,
-                total_nh_cm2,
-                peak_nh_cm3,
-                peak_temp_k,
-                num_cells: segments.len(),
-                covered_path_kpc,
-                has_gas_coverage,
-                censored_ions,
-            }
+            (
+                SurveyRayEntry {
+                    id,
+                    b_kpc,
+                    az_deg,
+                    inclination_deg: 90.0,
+                    orientation: "edge-on".to_string(),
+                    p0_kpc,
+                    p1_kpc,
+                    log_n,
+                    total_nh_cm2,
+                    peak_nh_cm3,
+                    peak_temp_k,
+                    num_cells: segments.len(),
+                    covered_path_kpc,
+                    has_gas_coverage,
+                    censored_ions,
+                },
+                lut_acc,
+            )
         })
         .collect();
+
+    let mut entries = Vec::with_capacity(per_ray.len());
+    let mut survey_lut_acc = crate::diagnostics::LutOutOfRangeAcc::new();
+    for (entry, acc) in per_ray {
+        entries.push(entry);
+        survey_lut_acc.merge(acc);
+    }
+    let lut_out_of_range = survey_lut_acc.finish(survey_lut_acc.is_z_outside(z_red));
 
     SurveyResult {
         n_rays: entries.len(),
@@ -1323,6 +1346,7 @@ pub fn cast_sightline_survey(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         disk_frame: plan.disk_frame,
         center_kpc: plan.center_kpc,
+        lut_out_of_range,
     }
 }
 
@@ -1378,6 +1402,8 @@ pub fn cast_survey_absorber_catalog(
                 }
             })
             .collect();
+        let empty_acc = crate::diagnostics::LutOutOfRangeAcc::new();
+        let z_clamped = empty_acc.is_z_outside(snapshot.meta.redshift);
         return SurveyAbsorberCatalogResult {
             rays: Vec::new(),
             catalog: Vec::new(),
@@ -1396,6 +1422,7 @@ pub fn cast_survey_absorber_catalog(
             center_kpc: plan.center_kpc,
             delta_x_total: 0.0,
             kinematic_alignments: Vec::new(),
+            lut_out_of_range: empty_acc.finish(z_clamped),
         };
     }
 
@@ -1407,7 +1434,7 @@ pub fn cast_survey_absorber_catalog(
 
     // Parallelize across sightlines via Rayon; extract SPICE absorbers per ion inside each ray
     // to preserve deterministic ordering with zero nested thread contention.
-    let rays: Vec<SurveyRayAbsorbers> = plan
+    let per_ray_abs: Vec<(SurveyRayAbsorbers, crate::diagnostics::LutOutOfRangeAcc)> = plan
         .ray_plans
         .into_par_iter()
         .map(|rp| {
@@ -1431,6 +1458,7 @@ pub fn cast_survey_absorber_catalog(
             let mut peak_nh_cm3 = 0.0_f64;
             let mut peak_temp_k = 0.0_f64;
             let mut covered_path_kpc = 0.0_f64;
+            let mut lut_acc = crate::diagnostics::LutOutOfRangeAcc::new();
 
             for &(cell_idx, s_mid, dl_kpc) in &segments {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
@@ -1448,6 +1476,7 @@ pub fn cast_survey_absorber_catalog(
                 }
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 covered_path_kpc += dl_kpc;
+                lut_acc.push(dl_kpc, z_red, nh, temp, z_met);
                 total_nh_cm2 += nh * dl_cm;
                 let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, Some(&cloudy_lut));
                 for k in 0..NUM_IONS {
@@ -1474,26 +1503,37 @@ pub fn cast_survey_absorber_catalog(
             let (log_n, censored_ions) = build_log_n_map(&col_cm2, has_gas_coverage);
             let ray_id = format_ray_id(idx, b_kpc, az_deg);
 
-            SurveyRayAbsorbers {
-                ray_id,
-                b_kpc,
-                azimuth_deg: az_deg,
-                inclination_deg: 90.0,
-                orientation: "edge-on".to_string(),
-                p0_kpc,
-                p1_kpc,
-                log_n,
-                total_nh_cm2,
-                peak_nh_cm3,
-                peak_temp_k,
-                num_cells: samples.len(),
-                covered_path_kpc,
-                has_gas_coverage,
-                censored_ions,
-                absorbers,
-            }
+            (
+                SurveyRayAbsorbers {
+                    ray_id,
+                    b_kpc,
+                    azimuth_deg: az_deg,
+                    inclination_deg: 90.0,
+                    orientation: "edge-on".to_string(),
+                    p0_kpc,
+                    p1_kpc,
+                    log_n,
+                    total_nh_cm2,
+                    peak_nh_cm3,
+                    peak_temp_k,
+                    num_cells: samples.len(),
+                    covered_path_kpc,
+                    has_gas_coverage,
+                    censored_ions,
+                    absorbers,
+                },
+                lut_acc,
+            )
         })
         .collect();
+
+    let mut rays = Vec::with_capacity(per_ray_abs.len());
+    let mut survey_lut_acc = crate::diagnostics::LutOutOfRangeAcc::new();
+    for (r, acc) in per_ray_abs {
+        rays.push(r);
+        survey_lut_acc.merge(acc);
+    }
+    let lut_out_of_range = survey_lut_acc.finish(survey_lut_acc.is_z_outside(z_red));
 
     // Build flat deterministic catalog table
     let total_abs: usize = rays.iter().map(|r| r.absorbers.len()).sum();
@@ -1692,6 +1732,7 @@ pub fn cast_survey_absorber_catalog(
         center_kpc: plan.center_kpc,
         delta_x_total,
         kinematic_alignments,
+        lut_out_of_range,
     }
 }
 
@@ -3130,5 +3171,35 @@ mod tests {
             data_line.contains(",\"O, \"\"VI\"\"\","),
             "Unexpected escaped ion: {data_line}"
         );
+    }
+
+    #[test]
+    fn test_survey_and_absorber_catalog_report_lut_out_of_range() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(256, 17);
+        snap.meta.redshift = 3.5;
+        snap.nh_cm3.fill(1e-9);
+        let index = SpatialIndex::build(&snap);
+        let survey_cfg = SurveyConfig {
+            n_rays: 4,
+            b_min_kpc: 5.0,
+            b_max_kpc: 40.0,
+            seed: 42,
+            ionization_model: IonizationModel::Cloudy17Fg11,
+        };
+        let survey = cast_sightline_survey(&snap, &index, &survey_cfg);
+        assert!(survey.lut_out_of_range.z_clamped);
+        assert!((survey.lut_out_of_range.frac_path_nh_low - 1.0).abs() < 1e-5);
+        assert!((survey.lut_out_of_range.frac_path_any - 1.0).abs() < 1e-5);
+
+        let cat_cfg = SurveyAbsorberCatalogConfig {
+            survey: survey_cfg,
+            spice: SpiceConfig::default(),
+            ions: vec![IonId::HI, IonId::OVI],
+            radial_bins: 2,
+        };
+        let cat = cast_survey_absorber_catalog(&snap, &index, &cat_cfg);
+        assert!(cat.lut_out_of_range.z_clamped);
+        assert!((cat.lut_out_of_range.frac_path_nh_low - 1.0).abs() < 1e-5);
+        assert!((cat.lut_out_of_range.frac_path_any - 1.0).abs() < 1e-5);
     }
 }
