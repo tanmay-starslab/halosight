@@ -425,18 +425,34 @@ export interface DesktopUpdateStatus {
   notes: string | null;
 }
 
+export interface DesktopUpdateCheckOutcome {
+  status: DesktopUpdateStatus | null;
+  error: string | null;
+}
+
+/**
+ * Ask the desktop shell's signed updater (`desktop_update_check`), preserving any
+ * invocation/manifest error so UI callers can distinguish failed checks from unsigned builds.
+ */
+export async function desktopUpdateCheckDetailed(): Promise<DesktopUpdateCheckOutcome> {
+  const invoke = tauriInvoke();
+  if (!invoke) return { status: null, error: null };
+  try {
+    const status = await invoke<DesktopUpdateStatus>('desktop_update_check');
+    return { status, error: null };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err || 'Desktop updater check failed');
+    return { status: null, error };
+  }
+}
+
 /**
  * Ask the desktop shell's signed updater (`desktop_update_check`). Returns null in the browser,
  * in older shells, or when the check fails, so callers fall back to download links.
  */
 export async function desktopUpdateCheck(): Promise<DesktopUpdateStatus | null> {
-  const invoke = tauriInvoke();
-  if (!invoke) return null;
-  try {
-    return await invoke<DesktopUpdateStatus>('desktop_update_check');
-  } catch {
-    return null;
-  }
+  const { status } = await desktopUpdateCheckDetailed();
+  return status;
 }
 
 /** Download, verify, install and restart. Rejects with the host's error message on failure. */

@@ -1816,6 +1816,16 @@ mod bounded_http_tests {
         assert!(!oversized.update_available);
         assert_eq!(oversized.status, "releases_page");
 
+        // 3. Non-2xx (e.g. 403 rate limit / unconfigured endpoint) falls back to releases_page
+        let missing_route = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/nonexistent"),
+            1024,
+        )
+        .await;
+        assert!(!missing_route.update_available);
+        assert_eq!(missing_route.status, "releases_page");
+
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
