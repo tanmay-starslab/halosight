@@ -45,9 +45,100 @@ pub struct MultiMessengerIntegrals {
     pub covered_path_kpc: f64,
 }
 
+/// Minimum cell count before switching from a single serial `ImmutableKdTree` to a
+/// rayon-parallel spatially partitioned KD-tree forest.
+const PARALLEL_KD_MIN_POINTS: usize = 16_384;
+/// Maximum number of spatial KD shards (power of 2; keeps build parallel while
+/// minimizing shard-boundary overlap during ray-casting).
+const MAX_KD_SHARDS: usize = 8;
+
+struct KdShard {
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    tree: ImmutableKdTree<f32, 3>,
+    /// Original snapshot cell index for each local index inside `tree`.
+    orig_ids: Vec<u32>,
+}
+
+enum KdBackend {
+    Single(ImmutableKdTree<f32, 3>),
+    Partitioned(Vec<KdShard>),
+}
+
+#[inline]
+fn aabb_dist2(q: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let mut d2 = 0.0_f32;
+    for a in 0..3 {
+        let d = if q[a] < min[a] {
+            min[a] - q[a]
+        } else if q[a] > max[a] {
+            q[a] - max[a]
+        } else {
+            0.0
+        };
+        d2 += d * d;
+    }
+    d2
+}
+
+/// Recursively partition `entries` along the longest AABB axis into `2^depth` balanced
+/// spatial shards and build each shard's `ImmutableKdTree` in parallel via `rayon::join`.
+fn build_kd_shards(entries: &mut [([f32; 3], u32)], depth: u32) -> Vec<KdShard> {
+    if depth == 0 || entries.len() <= 1 {
+        let mut aabb_min = [f32::INFINITY; 3];
+        let mut aabb_max = [f32::NEG_INFINITY; 3];
+        let mut pts = Vec::with_capacity(entries.len());
+        let mut orig_ids = Vec::with_capacity(entries.len());
+        for &(p, id) in entries.iter() {
+            for a in 0..3 {
+                aabb_min[a] = aabb_min[a].min(p[a]);
+                aabb_max[a] = aabb_max[a].max(p[a]);
+            }
+            pts.push(p);
+            orig_ids.push(id);
+        }
+        let tree = ImmutableKdTree::new_from_slice(&pts);
+        return vec![KdShard {
+            aabb_min,
+            aabb_max,
+            tree,
+            orig_ids,
+        }];
+    }
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &(p, _) in entries.iter() {
+        for a in 0..3 {
+            min[a] = min[a].min(p[a]);
+            max[a] = max[a].max(p[a]);
+        }
+    }
+    let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
+        1
+    } else if ext[2] > ext[0] && ext[2] > ext[1] {
+        2
+    } else {
+        0
+    };
+
+    let mid = entries.len() / 2;
+    entries.select_nth_unstable_by(mid, |a, b| {
+        a.0[axis].total_cmp(&b.0[axis]).then_with(|| a.1.cmp(&b.1))
+    });
+    let (left, right) = entries.split_at_mut(mid);
+    let (mut l_shards, r_shards) = rayon::join(
+        || build_kd_shards(left, depth - 1),
+        || build_kd_shards(right, depth - 1),
+    );
+    l_shards.extend(r_shards);
+    l_shards
+}
+
 /// Spatial KD-tree index over all unstructured gas cell centroids in a [`GasSnapshot`].
 pub struct SpatialIndex {
-    tree: ImmutableKdTree<f32, 3>,
+    tree: KdBackend,
     pub max_hsml_kpc: f32,
     /// Upper bound on the clipmap/volume deposit kernel radius `max(2 r_eq, hsml)` over all cells [kpc].
     /// Culling with `max_hsml_kpc` alone drops large diffuse cells whose `2 r_eq` exceeds `hsml`.
@@ -77,45 +168,148 @@ fn support_pad(hsml: f32) -> f64 {
 }
 
 impl SpatialIndex {
-    /// Build an immutable flat-array KD-tree over all cells in the snapshot.
+    /// Build an immutable KD-tree over all cells in the snapshot.
+    ///
+    /// For snapshots with at least `PARALLEL_KD_MIN_POINTS` cells, recursively partitions
+    /// cells along the longest AABB axis into balanced spatial shards and builds each
+    /// shard's `ImmutableKdTree` in parallel with `rayon`.
     pub fn build(snapshot: &GasSnapshot) -> Self {
+        Self::build_inner(snapshot, true)
+    }
+
+    /// Build a single-tree serial `ImmutableKdTree` (used by parity and benchmark tests
+    /// to compare against the parallel partitioned build).
+    #[doc(hidden)]
+    pub fn build_serial_for_parity(snapshot: &GasSnapshot) -> Self {
+        Self::build_inner(snapshot, false)
+    }
+
+    fn build_inner(snapshot: &GasSnapshot, allow_parallel: bool) -> Self {
         let t0 = Instant::now();
         let n = snapshot.len();
-        let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
-        let mut max_hsml = 0.0_f32;
-        let mut max_gas_vol = 0.0_f64;
-        let mut support_min = [f64::INFINITY; 3];
-        let mut support_max = [f64::NEG_INFINITY; 3];
-        for i in 0..n {
-            let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
-            points.push(p);
-            if snapshot.hsml_kpc[i] > max_hsml {
-                max_hsml = snapshot.hsml_kpc[i];
+        let use_parallel =
+            allow_parallel && n >= PARALLEL_KD_MIN_POINTS && n <= u32::MAX as usize;
+
+        let (max_hsml, max_gas_vol, support_min, support_max) = if use_parallel {
+            (0..n)
+                .into_par_iter()
+                .fold(
+                    || {
+                        (
+                            0.0_f32,
+                            0.0_f64,
+                            [f64::INFINITY; 3],
+                            [f64::NEG_INFINITY; 3],
+                        )
+                    },
+                    |(mut mh, mut mv, mut smin, mut smax), i| {
+                        let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
+                        if snapshot.hsml_kpc[i] > mh {
+                            mh = snapshot.hsml_kpc[i];
+                        }
+                        mv = mv.max(crate::clipmap::cell_gas_volume_kpc3(
+                            snapshot.mass_msun[i],
+                            snapshot.nh_cm3[i],
+                            snapshot.cell_x_h(i),
+                        ));
+                        let h = support_pad(snapshot.hsml_kpc[i]);
+                        for a in 0..3 {
+                            smin[a] = smin[a].min(p[a] as f64 - h);
+                            smax[a] = smax[a].max(p[a] as f64 + h);
+                        }
+                        (mh, mv, smin, smax)
+                    },
+                )
+                .reduce(
+                    || {
+                        (
+                            0.0_f32,
+                            0.0_f64,
+                            [f64::INFINITY; 3],
+                            [f64::NEG_INFINITY; 3],
+                        )
+                    },
+                    |a, b| {
+                        (
+                            a.0.max(b.0),
+                            a.1.max(b.1),
+                            [a.2[0].min(b.2[0]), a.2[1].min(b.2[1]), a.2[2].min(b.2[2])],
+                            [a.3[0].max(b.3[0]), a.3[1].max(b.3[1]), a.3[2].max(b.3[2])],
+                        )
+                    },
+                )
+        } else {
+            let mut mh = 0.0_f32;
+            let mut mv = 0.0_f64;
+            let mut smin = [f64::INFINITY; 3];
+            let mut smax = [f64::NEG_INFINITY; 3];
+            for i in 0..n {
+                let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
+                if snapshot.hsml_kpc[i] > mh {
+                    mh = snapshot.hsml_kpc[i];
+                }
+                mv = mv.max(crate::clipmap::cell_gas_volume_kpc3(
+                    snapshot.mass_msun[i],
+                    snapshot.nh_cm3[i],
+                    snapshot.cell_x_h(i),
+                ));
+                let h = support_pad(snapshot.hsml_kpc[i]);
+                for a in 0..3 {
+                    smin[a] = smin[a].min(p[a] as f64 - h);
+                    smax[a] = smax[a].max(p[a] as f64 + h);
+                }
             }
-            max_gas_vol = max_gas_vol.max(crate::clipmap::cell_gas_volume_kpc3(
-                snapshot.mass_msun[i],
-                snapshot.nh_cm3[i],
-                snapshot.cell_x_h(i),
-            ));
-            let h = support_pad(snapshot.hsml_kpc[i]);
-            for a in 0..3 {
-                support_min[a] = support_min[a].min(p[a] as f64 - h);
-                support_max[a] = support_max[a].max(p[a] as f64 + h);
-            }
-        }
+            (mh, mv, smin, smax)
+        };
+
         let support_center: [f64; 3] =
             std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]));
-        let support_radius = points
-            .iter()
-            .zip(&snapshot.hsml_kpc)
-            .map(|(p, &h)| {
-                let d2: f64 = (0..3)
-                    .map(|a| (p[a] as f64 - support_center[a]).powi(2))
-                    .sum();
-                d2.sqrt() + support_pad(h)
-            })
-            .fold(0.0_f64, f64::max);
-        let tree = ImmutableKdTree::new_from_slice(&points);
+
+        let (support_radius, tree) = if use_parallel {
+            let target_shards = (n / PARALLEL_KD_MIN_POINTS).clamp(2, MAX_KD_SHARDS);
+            let depth = target_shards.ilog2().min(3);
+            let mut entries: Vec<([f32; 3], u32)> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    (
+                        [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]],
+                        i as u32,
+                    )
+                })
+                .collect();
+            let (sr, shards) = rayon::join(
+                || {
+                    (0..n)
+                        .into_par_iter()
+                        .map(|i| {
+                            let dx = snapshot.x_kpc[i] as f64 - support_center[0];
+                            let dy = snapshot.y_kpc[i] as f64 - support_center[1];
+                            let dz = snapshot.z_kpc[i] as f64 - support_center[2];
+                            (dx * dx + dy * dy + dz * dz).sqrt() + support_pad(snapshot.hsml_kpc[i])
+                        })
+                        .reduce(|| 0.0_f64, f64::max)
+                },
+                || build_kd_shards(&mut entries, depth),
+            );
+            (sr, KdBackend::Partitioned(shards))
+        } else {
+            let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
+            for i in 0..n {
+                points.push([snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]]);
+            }
+            let sr = points
+                .iter()
+                .zip(&snapshot.hsml_kpc)
+                .map(|(p, &h)| {
+                    let d2: f64 = (0..3)
+                        .map(|a| (p[a] as f64 - support_center[a]).powi(2))
+                        .sum();
+                    d2.sqrt() + support_pad(h)
+                })
+                .fold(0.0_f64, f64::max);
+            (sr, KdBackend::Single(ImmutableKdTree::new_from_slice(&points)))
+        };
+
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Self {
             tree,
@@ -128,6 +322,15 @@ impl SpatialIndex {
             support_center,
             support_radius,
             center_kpc: snapshot.effective_center_kpc(),
+        }
+    }
+
+    /// Number of spatial KD shards in this index (1 for single-tree builds).
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        match &self.tree {
+            KdBackend::Single(_) => 1,
+            KdBackend::Partitioned(shards) => shards.len(),
         }
     }
 
@@ -179,8 +382,44 @@ impl SpatialIndex {
     /// Find the nearest Voronoi/gas cell index to a 3D point `[x, y, z]` in kpc.
     #[inline]
     pub fn nearest_cell(&self, point_kpc: [f32; 3]) -> (usize, f32) {
-        let nn = self.tree.nearest_one::<SquaredEuclidean>(&point_kpc);
-        (nn.item as usize, nn.distance.sqrt())
+        match &self.tree {
+            KdBackend::Single(tree) => {
+                let nn = tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                (nn.item as usize, nn.distance.sqrt())
+            }
+            KdBackend::Partitioned(shards) => {
+                let ns = shards.len();
+                let mut dists = [0.0_f32; MAX_KD_SHARDS];
+                let mut closest_idx = 0usize;
+                let mut closest_d2 = f32::INFINITY;
+                for (i, s) in shards.iter().enumerate() {
+                    let d2 = aabb_dist2(point_kpc, s.aabb_min, s.aabb_max);
+                    dists[i] = d2;
+                    if d2 < closest_d2 {
+                        closest_d2 = d2;
+                        closest_idx = i;
+                    }
+                }
+                let first = &shards[closest_idx];
+                let nn0 = first.tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                let mut best_dist2 = nn0.distance;
+                let mut best_id = first.orig_ids[nn0.item as usize] as usize;
+
+                for i in 0..ns {
+                    if i == closest_idx || dists[i] > best_dist2 {
+                        continue;
+                    }
+                    let shard = &shards[i];
+                    let nn = shard.tree.nearest_one::<SquaredEuclidean>(&point_kpc);
+                    let orig = shard.orig_ids[nn.item as usize] as usize;
+                    if nn.distance < best_dist2 || (nn.distance == best_dist2 && orig < best_id) {
+                        best_dist2 = nn.distance;
+                        best_id = orig;
+                    }
+                }
+                (best_id, best_dist2.sqrt())
+            }
+        }
     }
 
     /// Find the `k` nearest Voronoi/gas cells `(index, distance_kpc)` to `point_kpc`.
@@ -205,23 +444,85 @@ impl SpatialIndex {
         let Some(nz) = std::num::NonZeroUsize::new(qty) else {
             return;
         };
-        out.extend(
-            self.tree
-                .nearest_n::<SquaredEuclidean>(&point_kpc, nz)
-                .into_iter()
-                .map(|nn| (nn.item as usize, nn.distance.sqrt())),
-        );
+        match &self.tree {
+            KdBackend::Single(tree) => {
+                out.extend(
+                    tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz)
+                        .into_iter()
+                        .map(|nn| (nn.item as usize, nn.distance.sqrt())),
+                );
+            }
+            KdBackend::Partitioned(shards) => {
+                let ns = shards.len();
+                let mut order = [(0.0_f32, 0usize); MAX_KD_SHARDS];
+                for (i, s) in shards.iter().enumerate() {
+                    order[i] = (aabb_dist2(point_kpc, s.aabb_min, s.aabb_max), i);
+                }
+                order[..ns].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+                let mut best: Vec<(f32, usize)> = Vec::with_capacity(qty * 2);
+                let mut threshold = f32::INFINITY;
+                for &(shard_d2, si) in &order[..ns] {
+                    if shard_d2 > threshold {
+                        break;
+                    }
+                    let shard = &shards[si];
+                    let Some(nz_shard) = std::num::NonZeroUsize::new(qty.min(shard.orig_ids.len()))
+                    else {
+                        continue;
+                    };
+                    for nn in shard.tree.nearest_n::<SquaredEuclidean>(&point_kpc, nz_shard) {
+                        let orig = shard.orig_ids[nn.item as usize] as usize;
+                        if best.len() < qty || nn.distance <= threshold {
+                            best.push((nn.distance, orig));
+                        }
+                    }
+                    if best.len() > qty {
+                        best.sort_unstable_by(|a, b| {
+                            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                        });
+                        best.truncate(qty);
+                    }
+                    if best.len() == qty {
+                        best.sort_unstable_by(|a, b| {
+                            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                        });
+                        threshold = best[qty - 1].0;
+                    }
+                }
+                best.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                out.extend(best.into_iter().map(|(d2, id)| (id, d2.sqrt())));
+            }
+        }
     }
 
     /// Return all cell indices within `radius_kpc` of `center_kpc`.
     #[inline]
     pub fn within_radius(&self, center_kpc: [f32; 3], radius_kpc: f32) -> Vec<usize> {
         let r2 = radius_kpc * radius_kpc;
-        self.tree
-            .within_unsorted::<SquaredEuclidean>(&center_kpc, r2)
-            .into_iter()
-            .map(|nn| nn.item as usize)
-            .collect()
+        match &self.tree {
+            KdBackend::Single(tree) => tree
+                .within_unsorted::<SquaredEuclidean>(&center_kpc, r2)
+                .into_iter()
+                .map(|nn| nn.item as usize)
+                .collect(),
+            KdBackend::Partitioned(shards) => {
+                let mut out = Vec::new();
+                for shard in shards {
+                    if aabb_dist2(center_kpc, shard.aabb_min, shard.aabb_max) > r2 {
+                        continue;
+                    }
+                    out.extend(
+                        shard
+                            .tree
+                            .within_unsorted::<SquaredEuclidean>(&center_kpc, r2)
+                            .into_iter()
+                            .map(|nn| shard.orig_ids[nn.item as usize] as usize),
+                    );
+                }
+                out
+            }
+        }
     }
 }
 
@@ -2096,6 +2397,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2320,6 +2622,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2501,6 +2804,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2610,6 +2914,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -2733,6 +3038,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -2862,6 +3168,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -3325,6 +3632,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc: vec![0.0_f32; n_cells],
@@ -3468,6 +3776,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc: vec![0.0_f32; n_cells],
