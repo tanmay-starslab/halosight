@@ -41,6 +41,9 @@ use cgs_core::galfit_toolkit::{
     classify_lotz08_morphology, run_galfit_toolkit, GalfitToolkitRequest,
 };
 use cgs_core::galpy_toolkit::{builtin_presets as galpy_presets, run_galpy_toolkit};
+use cgs_core::gizmo_fire_toolkit::{
+    compute_fire2_loading_factors, gizmo_fire_presets, run_gizmo_fire_toolkit, GizmoFireRequest,
+};
 use cgs_core::grizli_toolkit::{grizli_presets, run_grizli_toolkit};
 use cgs_core::halox_toolkit::{halox_presets, run_halox_toolkit};
 use cgs_core::linetools_toolkit::{
@@ -1434,6 +1437,7 @@ fn toolkit_22_swift_baryon_conservation_scaling_and_exports() {
 }
 
 // ============================================================================
+// ============================================================================
 // 23. CAMB / CLASS — Boltzmann Cosmology, Neutrino Suppression & CPL Growth
 // ============================================================================
 
@@ -1562,11 +1566,84 @@ fn toolkit_24_rockstar_presets_virial_comoving_and_mass_scaling() {
 }
 
 // ============================================================================
-// 25. HALOTOOLS / HALOMOD — Zheng+07 HOD, 1h+2h P_gg(k) & w_p(r_p) Scaling
+// 25. GIZMO / FIRE-2 — Bursty SFH Mass Conservation, Muratov+15 Loading & KS
 // ============================================================================
 
 #[test]
-fn toolkit_25_halotools_presets_hod_clustering_and_scaling() {
+fn toolkit_25_gizmo_fire_presets_conservation_and_scaling() {
+    let presets = gizmo_fire_presets();
+    assert_eq!(presets.len(), 5, "gizmo-fire must expose all 5 presets");
+
+    let mut eta_m_by_id = BTreeMap::new();
+    for preset in &presets {
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some(preset.id.to_string()),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("gizmo-fire preset '{}' failed: {e}", preset.id));
+
+        assert_eq!(res.toolkit_id, "gizmo-fire");
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert!(!res.upstream_executed);
+        assert_finite("r_vir_kpc", res.summary.r_vir_kpc);
+        assert_finite("v_vir_kms", res.summary.v_vir_kms);
+        assert_finite("eta_m_025rvir", res.summary.eta_m_025rvir);
+        assert_finite("eta_e_025rvir", res.summary.eta_e_025rvir);
+        assert_finite("eta_z_025rvir", res.summary.eta_z_025rvir);
+        assert_finite("t_dep_gyr", res.summary.t_dep_gyr);
+
+        // Energy and metal loading conservation bounds: (0, 1]
+        assert!(res.summary.eta_e_025rvir > 0.0 && res.summary.eta_e_025rvir <= 1.0);
+        assert!(res.summary.eta_z_025rvir > 0.0 && res.summary.eta_z_025rvir <= 1.0);
+
+        // Exact SFH discrete mass conservation: sum(SFR_10 * dt) == stellar_mass_formed_msun
+        let dt_yr = (res.config.sfh_window_gyr / (res.sfh_timeline.len() as f64)) * 1.0e9;
+        let m_int: f64 = res.sfh_timeline.iter().map(|p| p.sfr_10myr_msun_yr * dt_yr).sum();
+        assert_rel_close(
+            "sfh_stellar_mass_conservation",
+            m_int,
+            res.summary.stellar_mass_formed_msun,
+            1e-10,
+        );
+
+        // Exact KS unit identity: t_dep [Gyr] == 1e-3 * Sigma_gas / Sigma_SFR
+        assert_rel_close(
+            "ks_depletion_time_identity",
+            res.summary.t_dep_gyr,
+            1.0e-3 * res.config.sigma_gas_msun_pc2 / res.summary.sigma_sfr_msun_yr_kpc2,
+            1e-10,
+        );
+
+        // Multiphase velocity ordering across CGM radial profile
+        for pt in &res.radial_profile {
+            assert!(pt.v_out_hot_kms >= pt.v_out_warm_kms);
+            assert!(pt.v_out_warm_kms >= pt.v_out_cool_kms);
+        }
+
+        assert!(res.run_gizmo_analysis_py.contains("gizmo.io.Read.read_snapshots"));
+        assert!(res.run_fire_studio_py.contains("GasStudio("));
+        assert!(res.bibtex.contains("Hopkins2015GIZMO"));
+        eta_m_by_id.insert(preset.id, res.summary.eta_m_025rvir);
+    }
+
+    // Muratov+15 scaling across z=0 presets: isolated dwarf m10q > bright dwarf m11q > Latte MW m12i
+    assert!(eta_m_by_id["m10q_isolated_dwarf"] > eta_m_by_id["m11q_dwarf_starburst"]);
+    assert!(eta_m_by_id["m11q_dwarf_starburst"] > eta_m_by_id["m12i_latte_mw"]);
+
+    // Fixed (z=0, Z=1, boost=1, cr=false) monotonic Muratov+15 mass-loading scaling with v_circ
+    let (eta_40, _, _) = compute_fire2_loading_factors(40.0, 0.0, 1.0, 1.0, false);
+    let (eta_120, _, _) = compute_fire2_loading_factors(120.0, 0.0, 1.0, 1.0, false);
+    let (eta_220, _, _) = compute_fire2_loading_factors(220.0, 0.0, 1.0, 1.0, false);
+    let (eta_320, _, _) = compute_fire2_loading_factors(320.0, 0.0, 1.0, 1.0, false);
+    assert!(eta_40 > eta_120 && eta_120 > eta_220 && eta_220 > eta_320);
+}
+
+// ============================================================================
+// 26. HALOTOOLS / HALOMOD — Zheng+07 HOD, 1h+2h P_gg(k) & w_p(r_p) Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_26_halotools_presets_hod_clustering_and_scaling() {
     use cgs_core::halotools_toolkit::{
         halotools_preset_request, run_halotools_toolkit, HaloModelFamily, HodSurveyPreset,
     };
