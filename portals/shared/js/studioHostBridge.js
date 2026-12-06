@@ -1,0 +1,498 @@
+// Shared Render Studio, offline movie, cube export, frame capture, and telemetry
+// postMessage bridge for hosted 3D iframe shells (portals/local3d/index.html).
+
+export function createStudioHostBridge(opts = {}) {
+  const {
+    getViewer = () => null,
+    getStageEl = () => null,
+    postToParent = () => {},
+    isCancelled = () => false,
+    beforeCapture = null,
+    onCameraPreset = null,
+    exportPrefix = "halosight-3d",
+  } = opts;
+
+  let telemetryEnabled = false;
+  let telemetryDeltas = [];
+  let telemetryRenderDurations = [];
+  let telemetryLastFrameTs = 0;
+  let telemetryLastEmitTs = 0;
+  let telemetryCachedRenderer = "";
+  let telemetryInitialEmitted = false;
+  let parkedGasMix = null;
+  let lastNonNoneLines = "all";
+
+  function queryGpuRenderer() {
+    if (telemetryCachedRenderer) return telemetryCachedRenderer;
+    try {
+      const gl = getViewer()?.renderer?.getContext?.();
+      if (!gl) return "WebGL2";
+      let name = "";
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+        if (typeof unmasked === "string" && unmasked.trim()) {
+          name = unmasked.trim();
+        }
+      }
+      if (!name) {
+        const fallback = gl.getParameter(gl.RENDERER);
+        if (typeof fallback === "string" && fallback.trim()) {
+          name = fallback.trim();
+        }
+      }
+      if (name) {
+        telemetryCachedRenderer = name;
+        return name;
+      }
+    } catch {
+      // ignore WebGL renderer query error
+    }
+    return "WebGL2";
+  }
+
+  function emitTelemetrySample() {
+    if (isCancelled() || !telemetryEnabled || (typeof document !== "undefined" && document.hidden)) return;
+    const viewer = getViewer();
+    const stageEl = getStageEl();
+    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    let frameMs = 0;
+    let fps = 0;
+    if (telemetryRenderDurations.length > 0) {
+      let sumMs = 0;
+      for (let i = 0; i < telemetryRenderDurations.length; i++) sumMs += telemetryRenderDurations[i];
+      frameMs = Math.round((sumMs / telemetryRenderDurations.length) * 10) / 10;
+    }
+    if (telemetryDeltas.length > 0) {
+      let sumDt = 0;
+      for (let i = 0; i < telemetryDeltas.length; i++) sumDt += telemetryDeltas[i];
+      const avgDt = sumDt / telemetryDeltas.length;
+      if (frameMs === 0) frameMs = Math.round(avgDt * 10) / 10;
+      fps = avgDt > 0 ? Math.min(240, Math.round(1000 / avgDt)) : 0;
+    } else if (frameMs > 0) {
+      fps = Math.min(240, Math.round(1000 / Math.max(frameMs, 16.67)));
+    }
+    postToParent({
+      type: "cgs:telemetry",
+      fps,
+      frameMs,
+      renderer: queryGpuRenderer(),
+      width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
+      height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
+    });
+  }
+
+  function recordTelemetryFrame(renderMs = 0) {
+    if (isCancelled() || !telemetryEnabled || (typeof document !== "undefined" && document.hidden)) return;
+    const now = performance.now();
+    if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
+      telemetryRenderDurations.push(renderMs);
+      if (telemetryRenderDurations.length > 30) telemetryRenderDurations.shift();
+    }
+    if (telemetryLastFrameTs > 0) {
+      const dt = now - telemetryLastFrameTs;
+      if (dt > 0.25 && dt < 500) {
+        telemetryDeltas.push(dt);
+        if (telemetryDeltas.length > 30) telemetryDeltas.shift();
+      }
+    }
+    telemetryLastFrameTs = now;
+
+    if (!telemetryInitialEmitted) {
+      telemetryInitialEmitted = true;
+      telemetryLastEmitTs = now;
+      emitTelemetrySample();
+    } else if (now - telemetryLastEmitTs >= 750) {
+      telemetryLastEmitTs = now;
+      emitTelemetrySample();
+    }
+  }
+
+  function setTelemetrySubscribed(enabled) {
+    const next = Boolean(enabled);
+    if (next === telemetryEnabled) return;
+    telemetryEnabled = next;
+    telemetryDeltas = [];
+    telemetryRenderDurations = [];
+    telemetryLastFrameTs = 0;
+    telemetryLastEmitTs = performance.now();
+    telemetryInitialEmitted = false;
+    if (telemetryEnabled && !isCancelled() && (typeof document === "undefined" || !document.hidden)) {
+      telemetryInitialEmitted = true;
+      emitTelemetrySample();
+    }
+  }
+
+  function onVisibilityChange() {
+    if (typeof document !== "undefined" && document.hidden) {
+      telemetryLastFrameTs = 0;
+    }
+  }
+
+  async function renderMovieFrameToParent(msg) {
+    const requestId = msg.requestId ?? null;
+    try {
+      const viewer = getViewer();
+      if (!viewer?.renderMovieFrame) throw new Error("Not available for this scale");
+      const w = Math.round(Number(msg.width));
+      const h = Math.round(Number(msg.height));
+      if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) {
+        throw new Error("Frame size must be within 3840x2160");
+      }
+      const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
+      const blob = await new Promise((resolve, reject) => {
+        out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+      });
+      postToParent({
+        type: "cgs:movie-frame-result",
+        requestId,
+        png: await blob.arrayBuffer(),
+        width: w,
+        height: h,
+        dropped,
+      });
+    } catch (err) {
+      postToParent({
+        type: "cgs:movie-frame-result",
+        requestId,
+        error: String(err?.message || err),
+      });
+    }
+  }
+
+  function capture3dFrameToParent(requestId) {
+    if (isCancelled()) return;
+    const runCapture = () => {
+      if (isCancelled()) return;
+      const viewer = getViewer();
+      const stageEl = getStageEl();
+      const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+      if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+        postToParent({
+          type: "cgs:capture-frame-result",
+          requestId,
+          dataUrl: null,
+          width: 0,
+          height: 0,
+        });
+        return;
+      }
+      try {
+        const bakedCanvas = () =>
+          typeof viewer?.compositePostFxToCanvas === "function"
+            ? viewer.compositePostFxToCanvas(canvas)
+            : canvas;
+        let capCanvas = bakedCanvas();
+        let dataUrl = capCanvas.toDataURL("image/png");
+        if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
+          viewer.drawNow();
+          capCanvas = bakedCanvas();
+          dataUrl = capCanvas.toDataURL("image/png");
+        }
+        if (typeof beforeCapture === "function") {
+          const override = beforeCapture(capCanvas, dataUrl);
+          if (typeof override === "string" && override.length > 0) dataUrl = override;
+        }
+        const uWin = viewer?.uniforms?.uWin?.value;
+        const fieldRange =
+          uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
+            ? [Number(uWin.x), Number(uWin.y)]
+            : undefined;
+        postToParent({
+          type: "cgs:capture-frame-result",
+          requestId,
+          dataUrl,
+          width: canvas.width,
+          height: canvas.height,
+          fieldRange,
+        });
+      } catch (err) {
+        console.warn("[studioHostBridge] cgs:capture-frame failed:", err);
+        postToParent({
+          type: "cgs:capture-frame-result",
+          requestId,
+          dataUrl: null,
+          width: 0,
+          height: 0,
+        });
+      }
+    };
+    if (typeof setTimeout === "function") setTimeout(runCapture, 0);
+    else runCapture();
+  }
+
+  function finiteStarNum(v) {
+    return (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v)))
+      ? Number(v)
+      : null;
+  }
+
+  function applyStudioCameraPreset(rawPreset) {
+    const viewer = getViewer();
+    if (!viewer) return false;
+    const p = String(rawPreset || "").trim().toLowerCase();
+    if (!p) return false;
+    if (p === "face-on" || p === "edge-on" || p === "sightline" || p === "reset") {
+      viewer.setPreset?.(p);
+      postToParent({ type: "cgs:camera-preset-applied", preset: p });
+      return true;
+    }
+    const T = viewer.THREE;
+    const cam = viewer.camera;
+    const ctrl = viewer.controls;
+    if (!T || !cam || !ctrl) return false;
+    const lvArr = viewer.frame?.Lhat || viewer.manifest?.galaxy?.Lhat || [0, 0, 1];
+    const xvArr = viewer.frame?.xhat || viewer.manifest?.galaxy?.xhat || [1, 0, 0];
+    const yvArr = viewer.frame?.yhat || viewer.manifest?.galaxy?.yhat || [0, 1, 0];
+    const Lv = new T.Vector3(...lvArr).normalize();
+    const Xv = new T.Vector3(...xvArr).normalize();
+    const Yv = new T.Vector3(...yvArr).normalize();
+    const c0 = ctrl.target.clone();
+    const h0 = viewer.manifest?.levels?.L0?.half_kpc || 400;
+    const r200c = viewer.frame?.R200c || viewer.manifest?.galaxy?.R200c_kpc || h0 * 0.5;
+    let dir = cam.position.clone().sub(c0);
+    if (dir.lengthSq() < 1e-6) dir.set(0.3, 0.3, 0.9).normalize();
+    else dir.normalize();
+    let dist = cam.position.distanceTo(c0);
+    let up = cam.up.clone().normalize();
+    if (p === "iso") {
+      const elev = (35.264 * Math.PI) / 180;
+      const az = (45 * Math.PI) / 180;
+      dir = Lv.clone().multiplyScalar(Math.sin(elev))
+        .addScaledVector(Xv, Math.cos(elev) * Math.cos(az))
+        .addScaledVector(Yv, Math.cos(elev) * Math.sin(az)).normalize();
+      up = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
+      up = up.lengthSq() > 1e-8 ? up.normalize() : Yv.clone();
+    } else if (p === "zoom-core") {
+      dist = Math.max(20, (viewer.manifest?.levels?.L2?.half_kpc || h0 * 0.0625) * 2.2);
+    } else if (p === "virial-r200c") {
+      dist = Math.max(40, r200c * 2.4);
+    } else if (p === "wide-halo") {
+      dist = Math.max(80, h0 * 2.6);
+    } else {
+      return false;
+    }
+    cam.position.copy(c0).addScaledVector(dir, dist);
+    cam.up.copy(up);
+    cam.lookAt(c0);
+    ctrl.update();
+    viewer.render?.();
+    postToParent({ type: "cgs:camera-preset-applied", preset: p });
+    return true;
+  }
+
+  function handleStudioMessage(msg) {
+    if (!msg || typeof msg !== "object" || isCancelled()) return false;
+    const viewer = getViewer();
+
+    if (msg.type === "cgs:renderStudio" || msg.type === "cgs:render-studio") {
+      if (msg.state && typeof msg.state === "object") {
+        viewer?.applyRenderStudio?.(msg.state);
+      }
+      return true;
+    }
+    if (msg.type === "cgs:set-transfer-function-2d" || msg.type === "cgs:tf2d") {
+      viewer?.setTransferFunction2D?.(msg);
+      return true;
+    }
+    if (msg.type === "cgs:postfx" || msg.type === "cgs-unified3d-postfx") {
+      viewer?.setPostFx?.(msg);
+      return true;
+    }
+    if (msg.type === "cgs:clip") {
+      viewer?.setClipPlanes?.(msg);
+      return true;
+    }
+    if (msg.type === "cgs:camera") {
+      viewer?.setCameraControls?.(msg);
+      if (msg.reset) {
+        if (onCameraPreset) onCameraPreset("reset");
+        else applyStudioCameraPreset("reset");
+      } else if (typeof msg.bookmark === "string" && msg.bookmark) {
+        if (onCameraPreset) onCameraPreset(msg.bookmark);
+        else applyStudioCameraPreset(msg.bookmark);
+      }
+      return true;
+    }
+    if (msg.type === "cgs:camera-preset") {
+      if (onCameraPreset) onCameraPreset(msg.preset, msg);
+      else applyStudioCameraPreset(msg.preset);
+      return true;
+    }
+    if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
+      const sp = msg.species.trim();
+      if (sp && viewer?.setSpecies) void viewer.setSpecies(sp, { nonBlocking: true });
+      return true;
+    }
+    if (msg.type === "cgs:set-star-render") {
+      const patch = {};
+      if (typeof msg.on === "boolean") patch.on = msg.on;
+      if (typeof msg.dust === "boolean") patch.dust = msg.dust;
+      if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
+      const dustStrength = finiteStarNum(msg.dustStrength ?? msg.dustOpacity);
+      if (dustStrength !== null) patch.dustStrength = dustStrength;
+      const mix = finiteStarNum(msg.mix ?? msg.starMix);
+      if (mix !== null) patch.mix = mix;
+      const gasMix = finiteStarNum(msg.gasMix);
+      if (gasMix !== null) patch.gasMix = gasMix;
+      const mu0 = finiteStarNum(msg.mu0 ?? msg.starMu0);
+      if (mu0 !== null) patch.mu0 = mu0;
+      const qVal = finiteStarNum(msg.Q);
+      if (qVal !== null) patch.Q = qVal;
+      const satVal = finiteStarNum(msg.sat);
+      if (satVal !== null) patch.sat = satVal;
+      const crispness = finiteStarNum(msg.crispness ?? msg.starCrispness);
+      if (crispness !== null) patch.crispness = crispness;
+      const pointSize = finiteStarNum(msg.pointSize ?? msg.starPointSize);
+      if (pointSize !== null) patch.pointSize = pointSize;
+      const bloomStrength = finiteStarNum(msg.bloomStrength ?? msg.starBloom);
+      if (bloomStrength !== null) patch.bloomStrength = bloomStrength;
+      if (Object.keys(patch).length > 0) viewer?.setStars?.(patch);
+      return true;
+    }
+    if (msg.type === "cgs:set-depth-bounds") {
+      const s = Number.isFinite(Number(msg.startFrac)) ? Number(msg.startFrac)
+        : Number.isFinite(Number(msg.near)) ? Number(msg.near)
+        : Array.isArray(msg.bounds) ? Number(msg.bounds[0]) : 0;
+      const e = Number.isFinite(Number(msg.endFrac)) ? Number(msg.endFrac)
+        : Number.isFinite(Number(msg.far)) ? Number(msg.far)
+        : Array.isArray(msg.bounds) ? Number(msg.bounds[1]) : 1;
+      viewer?.setDepthBounds?.(s, e);
+      return true;
+    }
+    if (msg.type === "cgs:set-projection") {
+      if (typeof msg.mode === "string") viewer?.setProjectionMode?.(msg.mode);
+      if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+      return true;
+    }
+    if (msg.type === "cgs:set-fov") {
+      if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+      return true;
+    }
+    if (msg.type === "cgs:colorbar-autorange") {
+      viewer?.setColorbarAutoRange?.({
+        auto: msg.auto,
+        sigmaClip: msg.sigmaClip,
+        smooth: msg.smooth,
+        snap: msg.snap,
+      });
+      return true;
+    }
+    if (msg.type === "cgs-set-orbit" && typeof msg.value === "boolean") {
+      if (typeof viewer?.setOrbit === "function") {
+        viewer.setOrbit(msg.value);
+      } else {
+        const orbBtn = typeof document !== "undefined" ? document.getElementById("v3-orbit") : null;
+        if (orbBtn && (orbBtn.getAttribute("aria-pressed") === "true") !== msg.value) orbBtn.click();
+      }
+      return true;
+    }
+    if (msg.type === "cgs-toggle-layer") {
+      if (msg.layer === "gas" && typeof msg.value === "boolean") {
+        if (msg.value) {
+          const restoreMix = parkedGasMix !== null && parkedGasMix > 0 ? parkedGasMix : 0.85;
+          parkedGasMix = null;
+          viewer?.setStars?.({ gasMix: restoreMix });
+        } else {
+          const curMix = viewer?.getSceneSnapshot?.()?.layers?.gasMix;
+          if (Number.isFinite(curMix) && curMix > 0) parkedGasMix = curMix;
+          viewer?.setStars?.({ gasMix: 0 });
+        }
+      } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
+        viewer?.setStars?.({ on: msg.value });
+      } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
+        viewer?.setStars?.({ dust: msg.value });
+      } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
+        viewer?.setStars?.({ dustLaw: msg.value });
+      } else if (msg.layer === "dustOpacity" || msg.layer === "dustStrength") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ dustStrength: val });
+      } else if (msg.layer === "starMix") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ mix: val });
+      } else if (msg.layer === "starMu0") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ mu0: val });
+      } else if (msg.layer === "starCrispness") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ crispness: val });
+      } else if (msg.layer === "starPointSize") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ pointSize: val });
+      } else if (msg.layer === "starBloom") {
+        const val = finiteStarNum(msg.value);
+        if (val !== null) viewer?.setStars?.({ bloomStrength: val });
+      } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
+        viewer?.setGuides?.({ ring: msg.value });
+      } else if (msg.layer === "sightline" && typeof msg.value === "boolean") {
+        if (viewer?.linesMode && viewer.linesMode !== "none") lastNonNoneLines = viewer.linesMode;
+        viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
+      }
+      return true;
+    }
+    if (msg.type === "cgs:export-cube") {
+      let cube = null;
+      try {
+        cube = !viewer ? { error: "The 3D view is still loading" }
+          : typeof viewer.getExportCube === "function" ? viewer.getExportCube() : { error: "Not available for this scale" };
+      } catch (err) {
+        cube = { error: String(err?.message || err) };
+      }
+      postToParent({ type: "cgs:export-cube-result", requestId: msg.requestId ?? null, cube });
+      return true;
+    }
+    if (msg.type === "cgs:camera-pose") {
+      let pose = null;
+      try { pose = viewer?.getCameraPose ? viewer.getCameraPose() : null; } catch { pose = null; }
+      postToParent({ type: "cgs:camera-pose-result", requestId: msg.requestId ?? null, pose });
+      return true;
+    }
+    if (msg.type === "cgs:movie-frame") {
+      void renderMovieFrameToParent(msg);
+      return true;
+    }
+    if (msg.type === "cgs:movie-end") {
+      try { viewer?.endMovie?.(); } catch (err) { console.warn("[studioHostBridge] cgs:movie-end failed:", err); }
+      postToParent({ type: "cgs:movie-end-result", requestId: msg.requestId ?? null });
+      return true;
+    }
+    if (msg.type === "cgs:capture-frame") {
+      capture3dFrameToParent(msg.requestId ?? null);
+      return true;
+    }
+    if (msg.type === "cgs:telemetry-subscribe") {
+      setTelemetrySubscribed(Boolean(msg.enabled));
+      return true;
+    }
+    if (msg.type === "cgs-export-png") {
+      const canvas = viewer?.canvas;
+      if (canvas) {
+        try {
+          viewer.drawNow?.();
+          const exportSrc =
+            typeof viewer.compositePostFxToCanvas === "function"
+              ? viewer.compositePostFxToCanvas(canvas)
+              : canvas;
+          const a = document.createElement("a");
+          a.href = exportSrc.toDataURL("image/png");
+          a.download = `${exportPrefix}-${Date.now()}.png`;
+          a.click();
+        } catch (e) {
+          console.warn("PNG export failed:", e);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  return {
+    handleStudioMessage,
+    recordTelemetryFrame,
+    setTelemetrySubscribed,
+    onVisibilityChange,
+    capture3dFrameToParent,
+    renderMovieFrameToParent,
+    emitTelemetrySample,
+  };
+}

@@ -72,7 +72,7 @@ describe('88B offline HTML export of the 3D view', () => {
   });
 
   it('decodes codes and composites exactly like the live raymarcher', () => {
-    const rm = read('../portals/cgm/js/raymarch.js');
+    const rm = read('../portals/shared/js/raymarch.js');
     assert.ok(rm.includes('(r.x + (q - 1.0) * (r.y - r.x) / 254.0)'), 'raymarch.js byte decoding changed: update the offline shader');
     assert.ok(rm.includes('exp(-kappa * x * x * hw)') && rm.includes('kappa = uVolK * uOpacity * uOpacity'), 'raymarch.js ramp changed');
     const cube = parseExportCube(rawCube());
@@ -107,7 +107,7 @@ describe('88B offline HTML export of the 3D view', () => {
     const html = buildOfflineVolumeHtml(cube);
     assert.ok(html.includes('*uN-uO;') && html.includes('gl.uniform1f(U("uO"), 0.5 / M.stride)'));
     assert.ok(html.includes('if(uM>0.0&&length(p)>uM)return 0.0;'), 'gas beyond the L0 mask sphere is zero, as gasVal');
-    const rm = read('../portals/cgm/js/raymarch.js');
+    const rm = read('../portals/shared/js/raymarch.js');
     assert.ok(rm.includes('if (l == 0 && length(p) > uMask0) return 0.0;'), 'raymarch.js mask changed');
     assert.ok(rm.includes('smoothstep(0.75 * uMask0, uMask0, bimp)') && html.includes('smoothstep(0.75*uM,uM,length(cross(uEye,rd)))'));
     assert.ok(rm.includes('(clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0') && html.includes('(x*255.0+0.5)/256.0'), 'LUT texel centres as lutc');
