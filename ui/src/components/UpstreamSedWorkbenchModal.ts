@@ -511,6 +511,10 @@ export class UpstreamSedWorkbenchModal {
     return this.isOpen;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public open(options?: { skipAutoRun?: boolean }): void {
     if (this.isOpen) return;
     this.isOpen = true;

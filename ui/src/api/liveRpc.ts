@@ -3,7 +3,7 @@
  * between external Python / Jupyter / MCP controllers and the open HaloSight UI.
  */
 
-import { API_BASE, getDesktopAuthToken } from './client';
+import { API_BASE, getDesktopAuthToken, getDesktopBackendError, isTauriRuntime } from './client';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
@@ -92,6 +92,9 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
   if (typeof window === 'undefined') {
     return 'ws://127.0.0.1:8790/ws/live';
   }
+  if (!API_BASE && isTauriRuntime()) {
+    return '';
+  }
   const base = API_BASE
     ? API_BASE.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
@@ -163,6 +166,7 @@ export class LiveRpcClient {
   private isReconnectAttempt = false;
   private consecutiveHandshakeFailures = 0;
   private lastState: LiveSessionState | null = null;
+  private applyingRemoteStateDepth = 0;
   private listeners = new Set<StateUpdateListener>();
   private pending = new Map<
     number,
@@ -175,6 +179,10 @@ export class LiveRpcClient {
 
   connect(token?: string): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    if (isTauriRuntime() && (getDesktopBackendError() || !API_BASE)) {
+      this.stopped = true;
+      return;
+    }
     if (token !== undefined) {
       const trimmed = token.trim();
       this.token = trimmed || undefined;
@@ -208,6 +216,10 @@ export class LiveRpcClient {
 
   isConnected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  isApplyingRemoteState(): boolean {
+    return this.applyingRemoteStateDepth > 0;
   }
 
   getLastState(): LiveSessionState | null {
@@ -327,6 +339,10 @@ export class LiveRpcClient {
     // On reconnect, prefer the current rotated desktop launch token over a previously pinned token.
     const effectiveToken = this.isReconnectAttempt && desktopTok ? desktopTok : this.token;
     const url = resolveLiveWsUrl(effectiveToken);
+    if (!url) {
+      this.stopped = true;
+      return;
+    }
     let sock: WebSocket;
     try {
       sock = new WebSocket(url);
@@ -473,7 +489,12 @@ export class LiveRpcClient {
       const change = typeof params.change === 'string' ? params.change : 'unknown';
       const nextState = params.state as LiveSessionState;
       this.lastState = nextState;
-      this.applyStateToStudio(change, nextState);
+      this.applyingRemoteStateDepth += 1;
+      try {
+        this.applyStateToStudio(change, nextState);
+      } finally {
+        this.applyingRemoteStateDepth -= 1;
+      }
       for (const listener of this.listeners) {
         try {
           listener(change, nextState);
@@ -621,8 +642,12 @@ export const liveRpcClient = new LiveRpcClient();
  * Returns a teardown callback.
  */
 export function initLiveRpcSync(token?: string): () => void {
+  if (isTauriRuntime() && (getDesktopBackendError() || !API_BASE)) {
+    return () => {};
+  }
   liveRpcClient.connect(token);
   const unsub = store.subscribe((state, changed) => {
+    if (liveRpcClient.isApplyingRemoteState()) return;
     if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
       liveRpcClient.pushUiState({
         scale: state.activeScale,

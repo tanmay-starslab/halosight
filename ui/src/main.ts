@@ -5743,7 +5743,9 @@ function bootstrap(): () => void {
   disposers.push(() => unifiedTooltip.dispose());
   disposers.push(installModalFocusTrap());
   disposers.push(installDelegatedRovingTablist());
-  disposers.push(initLiveRpcSync());
+  if (!isTauriRuntime() || (!getDesktopBackendError() && Boolean(API_BASE))) {
+    disposers.push(initLiveRpcSync());
+  }
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||

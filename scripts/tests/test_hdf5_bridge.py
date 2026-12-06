@@ -404,3 +404,57 @@ def test_xh_validity_floor_matches_rust_0_1(tmp_path: Path) -> None:
     rho1 = fields["Density"][1] * u_mass / (u_len**3) * (h**2) / (a**3)
     np.testing.assert_allclose(arrays["nh_cm3"][0], rho0 * 0.25 / br.PROTON_MASS_G, rtol=1e-5)
     np.testing.assert_allclose(arrays["nh_cm3"][1], rho1 * br.XH_DEFAULT / br.PROTON_MASS_G, rtol=1e-5)
+
+
+def test_discover_hdf5_shards_rejects_gaps_duplicates_and_matches_rust_rules(tmp_path: Path) -> None:
+    """discover_hdf5_shards enforces missing/duplicate shard checks, merges .hdf5/.h5, and confines symlinks."""
+    import os
+    import pytest
+
+    br = _load_bridge()
+
+    # 1. Interior missing shard [0, 1, 3] rejected for both directory and file path
+    gappy = tmp_path / "gappy"
+    gappy.mkdir()
+    for idx in (0, 1, 3):
+        (gappy / f"snap_099.{idx}.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(gappy))
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(gappy / "snap_099.0.hdf5"))
+
+    # 2. Duplicate shard index (.1.hdf5 + .01.hdf5) rejected
+    duped = tmp_path / "duped"
+    duped.mkdir()
+    for name in ("snap_099.0.hdf5", "snap_099.1.hdf5", "snap_099.01.hdf5"):
+        (duped / name).write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="two files for shard 1"):
+        br.discover_hdf5_shards(str(duped))
+
+    # 3. Leading missing shard [1, 2] rejected
+    no_zero = tmp_path / "no_zero"
+    no_zero.mkdir()
+    for idx in (1, 2):
+        (no_zero / f"snap_099.{idx}.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(no_zero))
+
+    # 4. Mixed .hdf5/.h5 merged, dotfiles and escaping symlinks ignored
+    mixed = tmp_path / "mixed"
+    outside = tmp_path / "outside"
+    mixed.mkdir()
+    outside.mkdir()
+    s0 = mixed / "snap_050.0.hdf5"
+    s1 = mixed / "snap_050.1.h5"
+    s0.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    s1.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    (mixed / ".hidden.0.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    (mixed / ".hidden.1.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    ext = outside / "secret.hdf5"
+    ext.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    os.symlink(ext, mixed / "snap_050.2.hdf5")
+
+    shards_dir, _ = br.discover_hdf5_shards(str(mixed))
+    shards_file, _ = br.discover_hdf5_shards(str(s0))
+    assert shards_dir == [str(s0), str(s1)]
+    assert shards_file == [str(s0), str(s1)]

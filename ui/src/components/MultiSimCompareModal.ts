@@ -1133,6 +1133,9 @@ export class MultiSimCompareModal {
 
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.reqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1180,12 +1183,13 @@ export class MultiSimCompareModal {
           phase_bins: 48,
         }),
       });
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         const text = await resp.text();
         throw new Error(`HTTP ${resp.status}: ${text.slice(0, 140)}`);
       }
       const payload = (await resp.json()) as MultiSimCompareResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = payload;
       this.offscreenKey = '';
       this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size} | ${payload.elapsed_ms.toFixed(0)} ms`;
@@ -1193,7 +1197,8 @@ export class MultiSimCompareModal {
       this.updateHoverReadout();
       this.drawAllCanvases();
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
+      if (seq !== this.reqSeq || !this.openState) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Multi-Sim Comparison failed', String(err));
     }

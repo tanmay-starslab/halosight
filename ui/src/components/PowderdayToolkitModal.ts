@@ -1153,7 +1153,11 @@ export class PowderdayToolkitModal {
     void this.runSolver();
   }
 
-  public close(): void {
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  public close(opts?: { silent?: boolean }): void {
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -1166,7 +1170,7 @@ export class PowderdayToolkitModal {
     this.isOpen = false;
     this.backdrop.hidden = true;
     this.backdrop.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
   }
 
   public destroy(): void {
