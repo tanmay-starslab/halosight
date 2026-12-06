@@ -469,6 +469,7 @@ pub struct AppState {
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
+    pub catalog_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_ifu_gen: Arc<AtomicU64>,
@@ -630,6 +631,7 @@ impl AppState {
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
+            catalog_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
             active_ifu_gen: Arc::new(AtomicU64::new(0)),
@@ -2325,6 +2327,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/radex/status",
             get(radex_toolkit_api::radex_status_handler),
+        )
+        .route(
+            "/api/toolkits/radex/upload",
+            post(radex_toolkit_api::radex_upload_handler),
         )
         // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
         .route(

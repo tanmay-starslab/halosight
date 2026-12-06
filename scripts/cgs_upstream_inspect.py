@@ -69,6 +69,7 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     "despotic": "radex",
     "spectralradex": "radex",
     "pyradex": "radex",
+    "pythonradex": "radex",
     # 12. phoebe
     "phoebe": "phoebe",
     # 13. skirt

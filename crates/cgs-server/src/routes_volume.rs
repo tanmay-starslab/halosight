@@ -1022,9 +1022,10 @@ async fn execute_multilevel_volume_request(
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
-    // `voxelize_multilevel_with_stretch` uses manifest/fixed-log quantization for `StarsGri`,
-    // so report `manifest` rather than echoing an unapplied stretch mode.
-    let effective_stretch = if field == VolumeField::StarsGri {
+    // `voxelize_multilevel_with_stretch` uses manifest/fixed quantization for `StarsGri`
+    // and linear velocity components (`vx`/`vy`/`vz`/`Ksz`), so report `manifest` rather
+    // than echoing an unapplied stretch mode.
+    let effective_stretch = if field == VolumeField::StarsGri || field.is_linear_velocity() {
         StretchMode::Manifest
     } else {
         stretch_mode

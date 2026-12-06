@@ -110,6 +110,18 @@ enum Commands {
         #[arg(long)]
         cache_dir: Option<PathBuf>,
     },
+    /// Build a `.cgs-idx` Morton spatial brick sidecar alongside an HDF5, `.cgs-snap`, or `.npz` snapshot.
+    BuildIndex {
+        /// Path to HDF5 file, snapdir_* directory, `.cgs-snap`, or `.npz` snapshot.
+        #[arg(short, long)]
+        snapshot: PathBuf,
+        /// Target gas cells per spatial brick (default: 65536).
+        #[arg(long, default_value_t = 65_536)]
+        brick_cells: usize,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run performance benchmarks for KD-tree build, native raycast + 16-ion Voigt, N^3 M4 voxelization, and derived cache.
     Bench {
         /// Number of unstructured gas cells in synthetic CGM halo.
@@ -2072,6 +2084,7 @@ impl Cli {
         match &self.command {
             Commands::Serve { .. } | Commands::Completions { .. } => false,
             Commands::Bench { json, .. }
+            | Commands::BuildIndex { json, .. }
             | Commands::Raycast { json, .. }
             | Commands::RadialStats { json, .. }
             | Commands::Grizli { json, .. }
@@ -3255,6 +3268,38 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
+        Commands::BuildIndex {
+            snapshot,
+            brick_cells,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let (out_path, dir) = cgs_core::io::build_sidecar_index(&snapshot, brick_cells)
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if json {
+                let payload = serde_json::json!({
+                    "index_path": out_path,
+                    "version": dir.version,
+                    "shard_count": dir.shard_count,
+                    "brick_count": dir.len(),
+                    "total_cells": dir.total_cells,
+                    "domain_min": dir.domain_min,
+                    "domain_max": dir.domain_max,
+                    "elapsed_ms": elapsed_ms,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Wrote {} ({} bricks across {} shard(s), {} cells, {:.1} ms)",
+                    out_path.display(),
+                    dir.len(),
+                    dir.shard_count,
+                    dir.total_cells,
+                    elapsed_ms
+                );
+            }
+        }
         Commands::Serve {
             host,
             port,
