@@ -780,9 +780,11 @@ export class AgamaToolkitModal {
     await this.runModel();
   }
 
-  close(opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate({ restoreFocus: false });
+    const shouldRestoreFocus = opts?.restoreFocus !== false;
+    const hadFocusTrap = Boolean(this.focusTrap);
+    this.focusTrap?.deactivate({ restoreFocus: shouldRestoreFocus });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.el.hidden = true;
@@ -793,6 +795,9 @@ export class AgamaToolkitModal {
     const prev = this.previousFocus;
     this.previousFocus = null;
     if (
+      !hadFocusTrap &&
+      shouldRestoreFocus &&
+      !opts?.silent &&
       prev &&
       prev !== document.body &&
       prev !== document.documentElement &&
@@ -808,7 +813,7 @@ export class AgamaToolkitModal {
   dispose(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.el.remove();
@@ -987,7 +992,7 @@ export class AgamaToolkitModal {
                 </div>
               </div>
               <div class="hs-agama-canvas-wrap" data-slot="canvas-wrap">
-                <canvas class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
+                <canvas role="img" class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
               </div>
             </div>
             <footer class="hs-agama-footer">

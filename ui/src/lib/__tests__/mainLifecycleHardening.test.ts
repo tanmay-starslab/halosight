@@ -24,6 +24,7 @@ import {
 import { ModalManager } from '../../state/modalManager';
 
 const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+const modalFocusTrapSrc = readFileSync(resolve(process.cwd(), 'src', 'lib', 'modalFocusTrap.ts'), 'utf8');
 
 describe('main.ts security, shortcuts, deep-link, modal & lifecycle hardening', () => {
   it('Finding 1: strictly verifies mounted iframe source and exact origin for cgs:keydown postMessage', () => {
@@ -466,10 +467,11 @@ describe('main.ts security, shortcuts, deep-link, modal & lifecycle hardening', 
       true,
     );
 
-    // Verify main.ts coalesces via rAF and skips non-Tab/Escape keydown reflows
-    assert.match(mainSrc, /const scheduleSyncOpenModals\s*=/);
-    assert.match(mainSrc, /if\s*\(e\.key !== 'Tab' && e\.key !== 'Escape'\)\s*return;/);
-    assert.match(mainSrc, /if\s*\(stack\.length === 0 && !hasAnyPotentialOpenModal\(\)\)\s*return;/);
-    assert.match(mainSrc, /hasModalRelevantMutation\s*\(/);
+    // Verify main.ts delegates document modal focus trap and modalFocusTrap coalesces via rAF and skips non-Tab/Escape keydown reflows
+    assert.match(mainSrc, /installModalFocusTrap[\s\S]*?installDocumentModalFocusTrap\s*\(/);
+    assert.match(modalFocusTrapSrc, /const scheduleSyncOpenModals\s*=/);
+    assert.match(modalFocusTrapSrc, /if\s*\(e\.key !== 'Tab' && e\.key !== 'Escape'\)\s*return;/);
+    assert.match(modalFocusTrapSrc, /if\s*\(stack\.length === 0 && !hasAnyPotentialOpenModal\(\)\)\s*return;/);
+    assert.match(modalFocusTrapSrc, /hasModalRelevantMutation\s*\(/);
   });
 });

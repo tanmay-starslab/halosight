@@ -5,24 +5,21 @@ import {
   setCachedBackendsStatus,
 } from '../../lib/backendProvenance';
 import { createToolkitPopoutActivator } from '../../lib/toolkitPopoutActivator';
-import { getToolkitById } from '../../lib/toolkitRegistry';
+import { getToolkitById, sanitizeDownloadBasename } from '../../lib/toolkitRegistry';
 import { settingsStore } from '../../state/settings';
 import { store } from '../../state/store';
-import { workspaceRouter } from '../../state/workspaceRouter';
+import { workspaceRouter, type BroadcastChannelLike } from '../../state/workspaceRouter';
 import { withDom } from '../../test/domHarness';
-import type { BackendsStatusPayload } from '../SettingsModal';
+import { FloatingWindowManager } from '../FloatingWindowManager';
 import { ToolkitPopoutView } from '../ToolkitPopoutView';
 
 describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concurrency', () => {
   it('mounts toolkit companion, updates dynamic slots in-place, routes actions, and cleans up on destroy', async () => {
     const prevState = store.get();
     await withDom(async ({ document }) => {
-      resetBackendsStatusCacheForTests();
-      settingsStore.reset();
       const launchedLabs: string[] = [];
       const selectedToolkits: string[] = [];
       const copied: Array<{ text: string; label: string }> = [];
-      const settingsOpenedFor: string[] = [];
       let exitCalls = 0;
       let themeToggles = 0;
 
@@ -36,7 +33,6 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
           themeToggles += 1;
         },
         onCopyText: (text, label) => copied.push({ text, label }),
-        onOpenBackendSettings: (id) => settingsOpenedFor.push(id),
       });
       document.body.appendChild(view.el);
 
@@ -44,51 +40,6 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
       assert.equal(view.el.classList.contains('active'), true);
       assert.equal(view.el.dataset.toolkitId, 'cloudy');
       assert.equal(view.getActiveToolkit()?.id, 'cloudy');
-
-      const provBtn = view.el.querySelector<HTMLButtonElement>('[data-slot="provenance-pill"]')!;
-      const provLabel = view.el.querySelector('[data-slot="provenance-label"]')!;
-      assert.ok(provBtn, 'ToolkitPopoutView must render live backend provenance pill');
-      assert.equal(provBtn.dataset.provenance, 'preview');
-      assert.equal(provLabel.textContent, 'Built-in Preview');
-
-      // Live backend probe updates provenance in-place (preserving button node identity)
-      const mockBackends: BackendsStatusPayload = {
-        ok: true,
-        python_version: '3.12.0',
-        python_executable: 'python3',
-        env_type: 'venv',
-        env_name: 'cgs',
-        total_packages: 1,
-        installed_packages: 1,
-        modes: {},
-        packages: [
-          {
-            id: 'cloudy',
-            toolkit_id: 'cloudy',
-            name: 'CLOUDY',
-            category: 'Photoionization',
-            kind: 'binary',
-            import_name: 'cloudy',
-            pip_package: 'cloudy',
-            installed: true,
-            version: '23.01',
-            mode: 'auto',
-            install_cmd: 'conda install -c conda-forge cloudy',
-          },
-        ],
-      };
-      setCachedBackendsStatus(mockBackends);
-      assert.equal(view.el.querySelector('[data-slot="provenance-pill"]'), provBtn);
-      assert.equal(provBtn.dataset.provenance, 'native');
-      assert.equal(provLabel.textContent, 'Native Upstream');
-
-      // Settings backend mode change updates provenance live
-      settingsStore.setBackendMode('cloudy', 'preview');
-      assert.equal(provBtn.dataset.provenance, 'preview');
-      assert.equal(provLabel.textContent, 'Built-in Preview');
-
-      provBtn.click();
-      assert.deepEqual(settingsOpenedFor, ['cloudy']);
 
       const targetSlot = view.el.querySelector('[data-slot="kv-target"]')!;
       const scaleSlot = view.el.querySelector('[data-slot="kv-scale"]')!;
@@ -141,9 +92,6 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
 
       // Store update after destroy must not throw
       store.patch({ activeScale: prevState.activeScale, theme: prevState.theme, ray: prevState.ray });
-      setCachedBackendsStatus(null);
-      resetBackendsStatusCacheForTests();
-      settingsStore.reset();
     });
     workspaceRouter.setActiveToolkit(null, { updateUrl: false });
   });
@@ -224,5 +172,243 @@ describe('ToolkitPopoutView DOM lifecycle and createToolkitPopoutActivator concu
     assert.equal(shellVisible, true);
     assert.equal(datasetToolkit, null);
     assert.ok(resolveSecond === undefined);
+  });
+
+  it('injects #cgs-toolkit-popout-styles into every fresh document and after removal', async () => {
+    await withDom(async ({ document }) => {
+      const view1 = new ToolkitPopoutView();
+      document.body.appendChild(view1.el);
+      const style1 = document.getElementById('cgs-toolkit-popout-styles');
+      assert.ok(style1, 'first document must receive #cgs-toolkit-popout-styles');
+      style1.remove();
+      assert.equal(document.getElementById('cgs-toolkit-popout-styles'), null);
+
+      const view1b = new ToolkitPopoutView();
+      assert.ok(
+        document.getElementById('cgs-toolkit-popout-styles'),
+        'removing stylesheet and re-instantiating must re-inject #cgs-toolkit-popout-styles',
+      );
+      view1.destroy();
+      view1b.destroy();
+    });
+
+    await withDom(async ({ document }) => {
+      assert.equal(document.getElementById('cgs-toolkit-popout-styles'), null);
+      const view2 = new ToolkitPopoutView();
+      document.body.appendChild(view2.el);
+      assert.ok(
+        document.getElementById('cgs-toolkit-popout-styles'),
+        'second fresh document must also receive #cgs-toolkit-popout-styles',
+      );
+      view2.destroy();
+    });
+  });
+
+  it('supports download-deck via Blob download and falls back to clipboard when download throws', async () => {
+    await withDom(async ({ document }) => {
+      const copied: Array<{ text: string; label: string }> = [];
+      const view = new ToolkitPopoutView({
+        onCopyText: (text, label) => copied.push({ text, label }),
+      });
+      document.body.appendChild(view.el);
+      assert.equal(view.setToolkit('cloudy'), true);
+      const spec = getToolkitById('cloudy')!;
+      const expectedName = sanitizeDownloadBasename(spec.canonicalDeckFilename);
+
+      const origCreateObjectURL = URL.createObjectURL;
+      const origRevokeObjectURL = URL.revokeObjectURL;
+      const origCreateElement = document.createElement.bind(document);
+      const createdAnchors: Array<{ download: string; href: string; clicked: boolean }> = [];
+      const capturedBlobs: Blob[] = [];
+
+      URL.createObjectURL = ((obj: Blob | MediaSource) => {
+        capturedBlobs.push(obj as Blob);
+        return 'blob:halosight-test-1';
+      }) as typeof URL.createObjectURL;
+      URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+      document.createElement = ((tagName: string, options?: ElementCreationOptions) => {
+        const el = origCreateElement(tagName, options);
+        if (tagName.toLowerCase() === 'a') {
+          const record = { download: '', href: '', clicked: false };
+          el.click = () => {
+            record.download = (el as HTMLAnchorElement).download;
+            record.href = (el as HTMLAnchorElement).href;
+            record.clicked = true;
+          };
+          createdAnchors.push(record);
+        }
+        return el;
+      }) as typeof document.createElement;
+
+      try {
+        view.el.querySelector<HTMLButtonElement>('[data-action="download-deck"]')?.click();
+        assert.equal(capturedBlobs.length, 1);
+        assert.equal(createdAnchors.length, 1);
+        assert.equal(createdAnchors[0].clicked, true);
+        assert.equal(createdAnchors[0].download, expectedName);
+        assert.equal(createdAnchors[0].href, 'blob:halosight-test-1');
+        const downloadedText = await capturedBlobs[0].text();
+        assert.equal(downloadedText, view.el.querySelector('[data-slot="deck-preview"]')?.textContent);
+
+        // Clipboard fallback when Blob download throws
+        URL.createObjectURL = (() => {
+          throw new Error('blob urls disabled');
+        }) as typeof URL.createObjectURL;
+        view.el.querySelector<HTMLButtonElement>('[data-action="download-deck"]')?.click();
+        assert.equal(copied.length, 1);
+        assert.equal(copied[0].label, expectedName);
+        assert.equal(copied[0].text, downloadedText);
+      } finally {
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
+        document.createElement = origCreateElement;
+        view.destroy();
+      }
+    });
+  });
+
+  it('renders live backend provenance, updates in-place on cache/settings changes, and routes settings action', async () => {
+    resetBackendsStatusCacheForTests();
+    settingsStore.reset();
+    await withDom(async ({ document }) => {
+      const openedSettingsFor: string[] = [];
+      const view = new ToolkitPopoutView({
+        onOpenBackendSettings: (id) => openedSettingsFor.push(id),
+      });
+      document.body.appendChild(view.el);
+      assert.equal(view.setToolkit('cloudy'), true);
+
+      const provBtn = view.el.querySelector<HTMLButtonElement>('[data-slot="backend-provenance"]');
+      assert.ok(provBtn, 'ToolkitPopoutView must render backend provenance pill');
+      assert.equal(provBtn.dataset.provenance, 'preview');
+      assert.equal(provBtn.textContent, 'Built-in Preview');
+
+      provBtn.focus();
+      assert.equal(document.activeElement, provBtn);
+
+      setCachedBackendsStatus({
+        ok: true,
+        env_type: 'system',
+        total_packages: 1,
+        installed_packages: 1,
+        python_executable: '/usr/bin/python3',
+        python_version: '3.12.0',
+        modes: {},
+        packages: [
+          {
+            id: 'cloudy',
+            name: 'CLOUDY',
+            toolkit_id: 'cloudy',
+            category: 'Photoionization',
+            kind: 'cli',
+            import_name: 'cloudy',
+            pip_package: 'cloudy',
+            installed: true,
+            version: '23.01',
+            install_cmd: 'conda install cloudy',
+            mode: 'auto',
+            effective_mode: 'upstream',
+          },
+        ],
+      });
+
+      const provBtnAfter = view.el.querySelector<HTMLButtonElement>('[data-slot="backend-provenance"]');
+      assert.equal(provBtnAfter, provBtn, 'provenance update must preserve DOM node identity');
+      assert.equal(document.activeElement, provBtn, 'provenance update must preserve focus');
+      assert.equal(provBtn.dataset.provenance, 'native');
+      assert.equal(provBtn.textContent, 'Native Upstream');
+
+      settingsStore.setBackendMode('cloudy', 'preview');
+      assert.equal(provBtn.dataset.provenance, 'preview');
+      assert.equal(provBtn.textContent, 'Built-in Preview');
+
+      provBtn.click();
+      assert.deepEqual(openedSettingsFor, ['cloudy']);
+
+      view.destroy();
+    });
+    resetBackendsStatusCacheForTests();
+    settingsStore.reset();
+  });
+
+  it('synchronizes ToolkitPopoutView live across two BroadcastChannel peers', async () => {
+    const prevState = store.get();
+    const channels = new Map<string, Set<BroadcastChannelLike & { closed?: boolean }>>();
+    const factory = (name: string): BroadcastChannelLike => {
+      let set = channels.get(name);
+      if (!set) {
+        set = new Set();
+        channels.set(name, set);
+      }
+      const ch: BroadcastChannelLike & { closed?: boolean } = {
+        onmessage: null,
+        closed: false,
+        postMessage(message: unknown) {
+          for (const peer of set!) {
+            if (peer !== ch && !peer.closed && peer.onmessage) {
+              peer.onmessage({ data: message });
+            }
+          }
+        },
+        close() {
+          ch.closed = true;
+          set!.delete(ch);
+        },
+      };
+      set.add(ch);
+      return ch;
+    };
+
+    const prevWsFactory = workspaceRouter;
+    await withDom(async ({ document }) => {
+      const hostRouter = new (workspaceRouter.constructor as typeof import('../../state/workspaceRouter').WorkspaceRouter)({
+        initialWorkspace: 'cgm',
+        senderId: 'host-window',
+        channelFactory: factory,
+      });
+      prevWsFactory.connectChannel(factory);
+      prevWsFactory.announcePresence();
+
+      const hostMgr = new FloatingWindowManager({
+        broadcastChannelFactory: factory,
+        syncStore: false,
+      });
+      const popoutMgr = new FloatingWindowManager({
+        broadcastChannelFactory: factory,
+        syncStore: true,
+      });
+      hostMgr.startSync();
+      popoutMgr.startSync();
+
+      const view = new ToolkitPopoutView();
+      document.body.appendChild(view.el);
+      assert.equal(view.setToolkit('cloudy'), true);
+      assert.equal(view.el.querySelector('[data-slot="sync-label"]')?.textContent, 'Synced (1 window)');
+
+      hostRouter.broadcastState({
+        fitsPath: '/tmp/synced_map.fits',
+      });
+      hostMgr.broadcastSyncState({
+        scale: 'ICM',
+        sightline: { impactB: 0.77, azimuthDeg: 90, inclinationDeg: 45 },
+      });
+
+      assert.equal(view.el.querySelector('[data-slot="kv-scale"]')?.textContent, 'ICM');
+      assert.equal(view.el.querySelector('[data-slot="kv-impact"]')?.textContent, '0.77');
+      assert.ok(view.el.querySelector('[data-slot="deck-preview"]')?.textContent?.includes('cloudy'));
+
+      hostMgr.dispose();
+      popoutMgr.dispose();
+      hostRouter.disconnectChannel();
+      prevWsFactory.disconnectChannel();
+      view.destroy();
+    });
+    store.selectObject(prevState.activeObject);
+    store.patch({
+      nativeSnapshots: prevState.nativeSnapshots,
+      activeScale: prevState.activeScale,
+      theme: prevState.theme,
+      ray: prevState.ray,
+    });
   });
 });

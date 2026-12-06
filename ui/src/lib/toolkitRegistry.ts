@@ -35,7 +35,7 @@ export type ToolkitDomain =
 export type FlagshipToolkitId =
   | 'prospector'
   | 'cloudy'
-  | 'trident'
+  | 'trident-yt'
   | 'yt-workbench'
   | 'galfit'
   | 'voigtfit'
@@ -149,7 +149,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['photoionization', 'ionization', 'metallicity', 'nebular', 'uvb', 'mcmc'],
   },
   {
-    id: 'trident',
+    id: 'trident-yt',
     name: 'Trident',
     domain: 'synthetic-spectra',
     domainLabel: 'Synthetic Absorption Spectra',
@@ -1865,6 +1865,7 @@ export function generateCanonicalDeckPreview(
         `save ionization means "${targetStem}.ion" last`,
       ].join('\n');
 
+    case 'trident-yt':
     case 'trident':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,

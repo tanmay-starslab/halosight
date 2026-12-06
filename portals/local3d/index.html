@@ -280,11 +280,15 @@ function resolveParentTargetOrigin() {
   return null;
 }
 
-function postToParent(payload) {
+function postToParent(payload, transfer) {
   if (!window.parent || window.parent === window) return;
   const targetOrigin = resolveParentTargetOrigin();
   if (!targetOrigin) return;
-  window.parent.postMessage(payload, targetOrigin);
+  if (Array.isArray(transfer) && transfer.length > 0) {
+    window.parent.postMessage(payload, targetOrigin, transfer);
+  } else {
+    window.parent.postMessage(payload, targetOrigin);
+  }
 }
 
 const manifestParams = new URLSearchParams();

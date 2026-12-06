@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
 export type ReionizationPresetId =
   | 'fiducial_jwst_planck'
@@ -454,16 +454,16 @@ export class ReionizationModal {
         </header>
 
         <nav class="reion-tabs" role="tablist" aria-label="Cosmic Dawn and Reionization Views">
-          <button type="button" class="reion-tab-btn active" role="tab" aria-selected="true" data-tab="history">
+          <button type="button" class="reion-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="history">
             1. Reionization&nbsp;<i>x</i><sub>HI</sub>(<i>z</i>)&nbsp;&amp; Planck&nbsp;<i>τ</i><sub>e</sub>
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="uvlf">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="uvlf">
             2. JWST High-<i>z</i>&nbsp;UV Luminosity Function
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="signal21">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="signal21">
             3. 21 cm Global Signal&nbsp;<i>δT</i><sub>b</sub>(<i>ν</i>)
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. Survey Benchmarks &amp; Model Budget
           </button>
         </nav>
@@ -576,7 +576,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-xhi">z = 4.5–16</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas class="reion-canvas" data-canvas="xhi"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="xhi" aria-label="Reionization xhi plot"></canvas>
                   </div>
                 </div>
 
@@ -587,7 +587,7 @@ export class ReionizationModal {
                       <span class="reion-badge mono" data-slot="badge-budget">Madau+99 ODE</span>
                     </div>
                     <div class="reion-canvas-wrap reion-half-wrap">
-                      <canvas class="reion-canvas" data-canvas="budget"></canvas>
+                      <canvas role="img" class="reion-canvas" data-canvas="budget" aria-label="Reionization budget plot"></canvas>
                     </div>
                   </div>
 
@@ -597,7 +597,7 @@ export class ReionizationModal {
                       <span class="reion-badge mono" data-slot="badge-tau">τ = 0.054 ± 0.007</span>
                     </div>
                     <div class="reion-canvas-wrap reion-half-wrap">
-                      <canvas class="reion-canvas" data-canvas="tau"></canvas>
+                      <canvas role="img" class="reion-canvas" data-canvas="tau" aria-label="Reionization tau plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -613,7 +613,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-uvlf">z = 6, 8, 10, 12</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas class="reion-canvas" data-canvas="uvlf"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="uvlf" aria-label="Reionization uvlf plot"></canvas>
                   </div>
                 </div>
 
@@ -623,7 +623,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-rhouv">Madau &amp; Dickinson 14</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas class="reion-canvas" data-canvas="rhouv"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="rhouv" aria-label="Reionization rhouv plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -638,7 +638,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-21cm">40–220 MHz</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas class="reion-canvas" data-canvas="signal21"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="signal21" aria-label="Reionization signal21 plot"></canvas>
                   </div>
                 </div>
 
@@ -648,7 +648,7 @@ export class ReionizationModal {
                     <span class="reion-badge mono" data-slot="badge-thermal">Wouthuysen–Field + X-Ray</span>
                   </div>
                   <div class="reion-canvas-wrap reion-tall-wrap">
-                    <canvas class="reion-canvas" data-canvas="thermal"></canvas>
+                    <canvas role="img" class="reion-canvas" data-canvas="thermal" aria-label="Reionization thermal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -855,11 +855,7 @@ export class ReionizationModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

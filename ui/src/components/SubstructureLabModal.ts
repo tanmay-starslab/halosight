@@ -468,7 +468,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="shmf-readout">Aquarius / ELVIS / TNG50</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="shmf-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="shmf-canvas" aria-label="Substructure Lab shmf plot"></canvas>
             </div>
           </section>
 
@@ -485,7 +485,7 @@ export class SubstructureLabModal {
               <span class="sub-tbtf-badge mono" data-slot="tbtf-badge">Failures: --</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="tbtf-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="tbtf-canvas" aria-label="Substructure Lab tbtf plot"></canvas>
             </div>
           </section>
 
@@ -503,7 +503,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="plane-readout">Drag to rotate 3D plane</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas sub-canvas-grab" data-slot="plane-canvas"></canvas>
+              <canvas role="img" class="sub-canvas sub-canvas-grab" data-slot="plane-canvas" aria-label="Substructure Lab plane plot"></canvas>
             </div>
           </section>
 
@@ -520,7 +520,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="radial-readout">Disk stripping &amp; quenching</span>
             </div>
             <div class="sub-canvas-wrap" data-slot="radial-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="radial-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="radial-canvas" aria-label="Substructure Lab radial profile plot"></canvas>
             </div>
             <div class="sub-table-scroll" data-slot="sat-table-wrap" hidden>
               <table class="sub-sat-table">

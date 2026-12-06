@@ -8,7 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -1104,10 +1104,10 @@ export class GalapyToolkitModal {
 
             <div class="gp-tk-tabs">
               <div class="gp-tk-tablist" role="tablist" aria-label="GalaPy output views">
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="sed" aria-selected="true">Panchromatic SED</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="sfh" aria-selected="false">SFH &amp; Energy Balance</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="photometry" aria-selected="false">Photometry (25 Bands)</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" aria-selected="true">Panchromatic SED</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" aria-selected="false">SFH &amp; Energy Balance</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" aria-selected="false">Photometry (25 Bands)</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
               </div>
               <div class="gp-tk-header-actions">
                 <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
@@ -1214,9 +1214,7 @@ export class GalapyToolkitModal {
         const nextTab = btn.dataset.tab as ActiveTab;
         if (!nextTab || nextTab === this.activeTab) return;
         this.activeTab = nextTab;
-        this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', String(b.dataset.tab === nextTab));
-        });
+        syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === nextTab);
         this.renderActivePanel();
       });
     });
@@ -1422,9 +1420,9 @@ export class GalapyToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.backdrop.classList.remove('open');
@@ -1685,7 +1683,7 @@ export class GalapyToolkitModal {
     if (!panel || !this.result) return;
 
     if (this.activeTab === 'sed') {
-      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas class="gp-tk-canvas" data-canvas="sed"></canvas></div>`;
+      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sed" aria-label="Galapy SED plot"></canvas></div>`;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sed"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');
       if (canvas && box) {
@@ -1716,7 +1714,7 @@ export class GalapyToolkitModal {
             <span class="gp-tk-subtitle">T_BC,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_bc_eff_k, 1))} K | T_ISM,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_ism_eff_k, 1))} K | MW Age = ${escapeHtml(fmtGalapyFinite(s.mass_weighted_age_gyr, 2))} Gyr</span>
           </div>
         </div>
-        <div class="gp-tk-canvas-box"><canvas class="gp-tk-canvas" data-canvas="sfh"></canvas></div>
+        <div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sfh" aria-label="Galapy star formation history plot"></canvas></div>
       `;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sfh"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');

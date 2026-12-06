@@ -394,7 +394,7 @@ function ensureAnalysisStyles(): void {
         font-size: 9.5px;
       }
       .analysis-root .analysis-chip {
-        height: 22px;
+        height: 24px;
         padding: 0 4.5px;
         font-size: 9.5px;
         gap: 2.5px;
@@ -1807,8 +1807,11 @@ export class AnalysisView {
             data-slot="radial-canvas"
             data-panel="radial"
             data-chart="radial-profile"
+            role="img"
             aria-label="Radial N_ion(b) Profile"
+            aria-describedby="cgs-analysis-radial-summary"
           ></canvas>
+          <p id="cgs-analysis-radial-summary" class="sr-only" data-slot="radial-summary">Radial column density profile chart across impact parameter b.</p>
           <div
             class="obs-scorecard-pill"
             data-slot="obs-scorecard"
@@ -1822,8 +1825,11 @@ export class AnalysisView {
             data-slot="phase-canvas"
             data-panel="phase"
             data-chart="phase-diagram"
+            role="img"
             aria-label="Sightline T-n_H Phase Diagram"
+            aria-describedby="cgs-analysis-phase-summary"
           ></canvas>
+          <p id="cgs-analysis-phase-summary" class="sr-only" data-slot="phase-summary">Temperature versus hydrogen number density phase diagram chart.</p>
         </section>
         <div
           data-slot="analysis-tooltip"
@@ -2106,6 +2112,17 @@ export class AnalysisView {
             ? 'Radial Covering Fraction f_c(b; > N_thresh)'
             : 'Radial N_ion(b) Profile',
     );
+    const radialSummaryEl = this.el.querySelector<HTMLElement>('[data-slot="radial-summary"]');
+    if (radialSummaryEl) {
+      const nPts = this.radialPoints.length;
+      radialSummaryEl.textContent = isAz
+        ? `2D polar sky-projection map for ${this.selectedIon} across ${nPts} sightlines.`
+        : isLos
+          ? `1D line-of-sight gas density and temperature profile along path length s.`
+          : isFc
+            ? `Radial covering fraction f_c(b) above threshold for ${this.selectedIon} across ${nPts} sightlines.`
+            : `Radial column density profile N(b) for ${this.selectedIon} across ${nPts} sightlines.`;
+    }
     this.phaseCanvas.dataset.chart = isAz
       ? 'azimuthal-profile'
       : isLos
@@ -2123,6 +2140,17 @@ export class AnalysisView {
             ? 'Ion-to-Ion Column Density Diagnostic'
             : 'Sightline T-n_H Phase Diagram',
     );
+    const phaseSummaryEl = this.el.querySelector<HTMLElement>('[data-slot="phase-summary"]');
+    if (phaseSummaryEl) {
+      const nPts = this.radialPoints.length;
+      phaseSummaryEl.textContent = isAz
+        ? `Azimuthal column density and covering fraction bimodality profile for ${this.selectedIon}.`
+        : isLos
+          ? `1D line-of-sight velocity and metallicity profile along path length s.`
+          : isFc
+            ? `Ion-to-ion column density correlation diagnostic across ${nPts} sightlines.`
+            : `Gas temperature versus hydrogen density phase diagram for active sightline.`;
+    }
     this.syncLosToolbarMeta();
   }
 
