@@ -493,8 +493,16 @@ def check_6_scale_ladder_and_exoplanet_launch(
     exo_modal = page.locator(".exospec-backdrop.open")
     exo_modal.wait_for(state="visible", timeout=timeout_ms)
     exo_title = (exo_modal.locator(".exospec-title").inner_text() or "").strip()
+    page.wait_for_function(
+        """() => {
+            const st = document.querySelector('.exospec-backdrop.open [data-slot="status"]');
+            return Boolean(st && st.textContent && st.textContent.includes('|'));
+        }""",
+        polling=100,
+        timeout=timeout_ms,
+    )
 
-    # Close ExoplanetSpecModal cleanly.
+    # Close ExoplanetSpecModal cleanly after initial RT fetch finishes.
     page.keyboard.press("Escape")
     exo_modal.wait_for(state="hidden", timeout=timeout_ms)
 
