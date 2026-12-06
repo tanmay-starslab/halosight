@@ -186,7 +186,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`) — 28 Subcommands
+## 6. Headless CLI (`cgs`) — 29 Subcommands
 
 `crates/cgs-cli` (`cgs`) provides **13 core/workflow commands** (`serve`, `build-index`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
