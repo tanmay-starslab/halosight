@@ -5,6 +5,9 @@ fn main() {
                 "get_embedded_server_config",
                 "desktop_update_check",
                 "desktop_update_install",
+                "start_openrouter_oauth_listener",
+                "await_openrouter_oauth_callback",
+                "cancel_openrouter_oauth_listener",
             ]),
         ),
     )

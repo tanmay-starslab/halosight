@@ -238,12 +238,12 @@ class TestDocsAccuracy(unittest.TestCase):
         for tool in mcp_tools:
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
 
-        # 4. All mounted /api/toolkits/* routes and 5 upstream-capable toolkit endpoints
+        # 4. All mounted /api/toolkits/* routes and 6 upstream-capable toolkit endpoints
         tk_routes = _server_toolkit_routes()
-        self.assertEqual(len(tk_routes), 105)
+        self.assertEqual(len(tk_routes), 106)
         self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
         extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
-        self.assertEqual(len(extra_routes), 13)
+        self.assertEqual(len(extra_routes), 14)
         for route in extra_routes:
             self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
 
@@ -257,7 +257,7 @@ class TestDocsAccuracy(unittest.TestCase):
             ("docs-site/index.html", docs_html),
         ):
             self.assertNotIn("only pyneb and rbcodes", content.lower(), f"Stale upstream claim in {label}")
-            for tk in ("pyneb", "rbcodes", "lenstronomy", "ppxf", "radex"):
+            for tk in ("pyneb", "rbcodes", "lenstronomy", "ppxf", "radex", "phoebe"):
                 self.assertIn(tk, content, f"Missing upstream-capable toolkit '{tk}' in {label}")
 
     def test_render_studio_and_icon_styles_documented(self) -> None:

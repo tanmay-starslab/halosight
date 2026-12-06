@@ -1052,6 +1052,53 @@ export function getAiKeyStorageMode(provider: AiProviderId): AiKeyStorageMode {
   return 'session';
 }
 
+export type EffectiveAiKeyStorageMode = 'device' | 'session' | 'memory' | 'none';
+
+/**
+ * Report where a provider's active API key is actually persisted:
+ * `'device'` (`localStorage`), `'session'` (`sessionStorage`), `'memory'` (in-memory only),
+ * or `'none'` when no key is configured.
+ */
+export function getEffectiveAiKeyStorageMode(provider: AiProviderId): EffectiveAiKeyStorageMode {
+  const activeKey = getAiProviderApiKey(provider);
+  if (!activeKey) return 'none';
+
+  const providerKey = memoryProviderKeys[provider];
+  if (providerKey && providerKey.length > 0) {
+    const mode = getAiKeyStorageMode(provider);
+    if (mode === 'device') {
+      try {
+        if (localStorage.getItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`)) {
+          return 'device';
+        }
+      } catch {
+        // localStorage unavailable
+      }
+      return 'memory';
+    }
+    try {
+      if (sessionStorage.getItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`)) {
+        return 'session';
+      }
+    } catch {
+      // sessionStorage unavailable
+    }
+    return 'memory';
+  }
+
+  // Legacy global fallback (`memoryAiApiKey`)
+  if (isAiSessionStorageOptIn()) {
+    try {
+      if (sessionStorage.getItem(AI_SESSION_KEY_STORAGE)) {
+        return 'session';
+      }
+    } catch {
+      // sessionStorage unavailable
+    }
+  }
+  return 'memory';
+}
+
 function hydrateProviderKeyOnce(provider: AiProviderId): void {
   if (providerKeyHydrated.has(provider)) return;
   providerKeyHydrated.add(provider);
@@ -1079,22 +1126,34 @@ function hydrateProviderKeyOnce(provider: AiProviderId): void {
 export function setAiKeyStorageMode(provider: AiProviderId, mode: AiKeyStorageMode): void {
   hydrateProviderKeyOnce(provider);
   const existing = memoryProviderKeys[provider] ?? '';
-  try {
-    if (mode === 'device') {
+  if (mode === 'device') {
+    try {
       localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
-      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       if (existing) {
         localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, existing);
       }
-    } else {
+    } catch {
+      // localStorage unavailable
+    }
+    try {
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    } catch {
+      // sessionStorage unavailable
+    }
+  } else {
+    try {
       localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
       localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+    } catch {
+      // localStorage unavailable
+    }
+    try {
       if (existing) {
         sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, existing);
       }
+    } catch {
+      // sessionStorage unavailable
     }
-  } catch {
-    // storage unavailable
   }
 }
 
@@ -1122,26 +1181,38 @@ export function setAiProviderApiKey(
   } else {
     delete memoryProviderKeys[provider];
   }
-  try {
-    if (effectiveMode === 'device') {
+  if (effectiveMode === 'device') {
+    try {
       localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
-      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       if (cleaned) {
         localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, cleaned);
       } else {
         localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
       }
-    } else {
+    } catch {
+      // localStorage unavailable
+    }
+    try {
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    } catch {
+      // sessionStorage unavailable
+    }
+  } else {
+    try {
       localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
       localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+    } catch {
+      // localStorage unavailable
+    }
+    try {
       if (cleaned) {
         sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, cleaned);
       } else {
         sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       }
+    } catch {
+      // sessionStorage unavailable
     }
-  } catch {
-    // storage unavailable
   }
   return cleaned.length > 0;
 }
@@ -1151,9 +1222,13 @@ export function clearAiProviderApiKey(provider: AiProviderId): void {
   providerKeyHydrated.add(provider);
   try {
     sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+  } catch {
+    // sessionStorage unavailable
+  }
+  try {
     localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
   } catch {
-    // storage unavailable
+    // localStorage unavailable
   }
   if (provider === 'openrouter' || provider === getActiveAiProviderSafe()) {
     clearAiSessionApiKey();

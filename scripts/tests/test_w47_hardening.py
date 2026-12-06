@@ -265,3 +265,40 @@ def test_paper_branding_and_reconciled_metrics() -> None:
     assert f"{pub_mod_count} public scientific modules" in paper_md
     assert f"{pub_mod_count} public modules" in paper_md
     assert f"{speedup_x}` NN speedup" in paper_md
+
+
+def test_inspect_npz_or_npy_handles_3n_coordinates_and_single_npy(tmp_path: Path) -> None:
+    import time
+    import zipfile
+    import numpy as np
+
+    def _save_npy(arr: np.ndarray) -> bytes:
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        return buf.getvalue()
+
+    # 1. (3, N) Coordinates in .npz must report gas_count == N (not 3)
+    npz_3n = tmp_path / "planar_3n.npz"
+    with zipfile.ZipFile(npz_3n, "w") as zf:
+        zf.writestr("Coordinates.npy", _save_npy(np.zeros((3, 17), dtype=np.float32)))
+        zf.writestr("nh_cm3.npy", _save_npy(np.ones(17, dtype=np.float32)))
+    res_3n = hdf5_mmap_bridge.inspect_npz_or_npy(str(npz_3n), time.perf_counter())
+    assert res_3n["format"] == "npz"
+    assert res_3n["gas_count"] == 17
+    assert res_3n["part_counts"]["PartType0"] == 17
+    assert res_3n["arrays"]["Coordinates"]["shape"] == [3, 17]
+
+    # 2. (N, 3) Coordinates in .npz must report gas_count == N
+    npz_n3 = tmp_path / "interleaved_n3.npz"
+    with zipfile.ZipFile(npz_n3, "w") as zf:
+        zf.writestr("Coordinates.npy", _save_npy(np.zeros((11, 3), dtype=np.float32)))
+    res_n3 = hdf5_mmap_bridge.inspect_npz_or_npy(str(npz_n3), time.perf_counter())
+    assert res_n3["gas_count"] == 11
+
+    # 3. Standalone .npy inspection reports format == "npy" and shape
+    npy_single = tmp_path / "nh_cm3.npy"
+    npy_single.write_bytes(_save_npy(np.ones(9, dtype=np.float32)))
+    res_npy = hdf5_mmap_bridge.inspect_npz_or_npy(str(npy_single), time.perf_counter())
+    assert res_npy["format"] == "npy"
+    assert res_npy["gas_count"] == 9
+    assert res_npy["arrays"]["nh_cm3"]["shape"] == [9]
