@@ -8550,11 +8550,38 @@ mod tests {
         );
 
         let (backends_code, backends_body) =
-            invoke_local_api_json(state, "GET", "/api/backends/status", None)
+            invoke_local_api_json(state.clone(), "GET", "/api/backends/status", None)
                 .await
                 .expect("backends status invoke");
         assert_eq!(backends_code, 200);
         assert!(backends_body.get("packages").and_then(|v| v.as_array()).is_some());
+
+        let (tyt_status_code, tyt_status_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/toolkits/trident-yt/status", None)
+                .await
+                .expect("trident-yt status invoke");
+        assert_eq!(tyt_status_code, 200);
+        assert_eq!(tyt_status_body["native_available"], true);
+
+        let (tyt_run_code, tyt_run_body) = invoke_local_api_json(
+            state,
+            "POST",
+            "/api/toolkits/trident-yt/run",
+            Some(serde_json::json!({
+                "sim_code": "IllustrisTNG",
+                "instrument": "COS-G130M",
+                "redshift": 0.1,
+                "ions": ["H I", "Mg II"]
+            })),
+        )
+        .await
+        .expect("trident-yt run invoke");
+        assert_eq!(tyt_run_code, 200);
+        assert_eq!(tyt_run_body["sim_meta"]["code"], "IllustrisTNG");
+        assert!(tyt_run_body["run_yt_trident_py"]
+            .as_str()
+            .unwrap()
+            .contains("ds.domain_width"));
     }
 
     #[tokio::test]
