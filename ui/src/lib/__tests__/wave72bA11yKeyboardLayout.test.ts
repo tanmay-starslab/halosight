@@ -177,8 +177,13 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
       'ThorToolkitModal.ts',
       'VoigtfitToolkitModal.ts',
     ];
+    const focusTrapSrc = uiSrc('lib', 'modalFocusTrap.ts');
+    assert.match(focusTrapSrc, /consumeEscapeEvent/, 'ModalFocusTrap must call consumeEscapeEvent');
+    assert.match(focusTrapSrc, /defaultPrevented/, 'ModalFocusTrap must guard against defaultPrevented');
+
     for (const file of modalEscapeFiles) {
       const src = uiSrc('components', file);
+      if (/ModalFocusTrap[\s\S]*onEscape\s*:/.test(src)) continue;
       assert.match(src, /consumeEscapeEvent/, `${file} must import/call consumeEscapeEvent`);
       assert.match(src, /defaultPrevented/, `${file} must guard against defaultPrevented`);
     }
