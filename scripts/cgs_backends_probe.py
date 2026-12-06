@@ -38,6 +38,7 @@ class BackendSpec:
     binary_names: tuple[str, ...] = ()
     env_var: str | None = None
     dist_names: tuple[str, ...] = ()
+    alt_import_names: tuple[str, ...] = ()
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
 
@@ -563,6 +564,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install camb classy",
         upgrade_cmd="pip install --upgrade camb classy",
         mamba_cmd="mamba install -c conda-forge camb classy",
+        dist_names=("camb", "classy"),
+        alt_import_names=("classy",),
         min_version="1.5.0",
         supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
@@ -878,10 +881,16 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
             except Exception:
                 pass
     else:
-        try:
-            found_spec = importlib.util.find_spec(spec.import_name)
-        except Exception:
-            found_spec = None
+        found_spec = None
+        for mod_name in (spec.import_name, *spec.alt_import_names):
+            if not mod_name:
+                continue
+            try:
+                found_spec = importlib.util.find_spec(mod_name)
+            except Exception:
+                found_spec = None
+            if found_spec is not None:
+                break
         if found_spec is not None:
             installed = True
             version = _lookup_dist_version(spec) or "installed"
