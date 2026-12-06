@@ -14,8 +14,7 @@ export type UpstreamSedEngineId =
   | 'dsps'
   | 'prospector'
   | 'bagpipes'
-  | 'ppxf'
-  | 'lenstronomy';
+  | 'ppxf';
 
 export type UpstreamSedSamplerId = 'auto' | 'emcee' | 'dynesty' | 'nautilus' | 'builtin_affine_mcmc';
 export type UpstreamSedDataKind = 'photometry' | 'spectrum_1d';
@@ -215,12 +214,6 @@ export const UPSTREAM_SED_ENGINES: readonly UpstreamSedEngineMeta[] = [
     label: 'pPXF',
     domain: 'Full-Spectrum Fit',
     tooltip: 'Penalized pixel-fitting for stellar kinematics and joint photometry-spectra',
-  },
-  {
-    id: 'lenstronomy',
-    label: 'lenstronomy',
-    domain: 'Cosmology & Lensing',
-    tooltip: 'Strong gravitational lensing source reconstruction and time-delay cosmography',
   },
 ];
 
