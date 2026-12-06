@@ -992,7 +992,7 @@ impl GasSnapshot {
     #[inline]
     fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
         let nh = (self.nh_cm3[i] as f64).max(0.0);
-        nh * (1.0 - x_hi).max(1.0e-4) * 1.16
+        nh * (1.0 - x_hi).max(1.0e-4) * crate::profiles::NE_OVER_NH_IONIZED
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).
@@ -3321,7 +3321,7 @@ mod tests {
         // Verify graceful n_e fallback when ne_cm3 is empty
         let expected_ne = (dec_v1.nh_cm3[5] as f64)
             * (1.0 - (dec_v1.x_hi[5] as f64).clamp(0.0, 1.0)).max(1e-4)
-            * 1.16;
+            * crate::profiles::NE_OVER_NH_IONIZED;
         assert!((dec_v1.electron_density(5) - expected_ne).abs() < 1e-12);
 
         // 2. Construct a legacy CGS1 v2 stream (with disk frame + 7-column stars) and decode it

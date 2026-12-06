@@ -10,7 +10,21 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  isManagedEnvReady,
+  runUpstreamPianistpyProfile,
+  type UpstreamPianistpyResult,
+} from '../lib/sedSpectraRealTools';
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
 export type PianistpyAnisotropyModel = 'isotropic' | 'osipkov_merritt' | 'cuddeford';
 export type PianistpyTabId = 'density' | 'df' | 'los' | 'particles';
@@ -577,6 +591,13 @@ export class PianistpyToolkitModal {
   private focusTrap: ModalFocusTrap | null = null;
   private req: PianistpyToolkitRequest = defaultPianistpyRequest();
   private lastResult: PianistpyToolkitResponse | null = null;
+  private bridgeStatus: PianistpyBridgeStatus | null = null;
+  private jaxEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: UpstreamPianistpyResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPairs: { xCol: string; yCol: string; xs: number[]; ys: number[] } | null = null;
+  private installBusy = false;
   private activeTab: PianistpyTabId = 'density';
   private isOpen = false;
   private requestSeq = 0;
@@ -634,7 +655,9 @@ export class PianistpyToolkitModal {
             </div>
           </div>
           <div class="hs-pianistpy-header-actions">
-            <span class="hs-pianistpy-badge" data-role="bridge-badge" data-tooltip="Local Rust native solver and optional Python/JAX PIANISTpy bridge">Rust Native Ready</span>
+            <span class="hs-pianistpy-badge" data-role="bridge-badge" data-tooltip="HaloSight Analytical Preview Jeans/DF solver; install managed jax env for real upstream pianistpy">Analytical Preview</span>
+            <button type="button" class="hs-pianistpy-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with PIANISTpy and JAX">Install Managed Env (jax)</button>
+            <button type="button" class="hs-pianistpy-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream Python/JAX PIANISTpy via HaloSight upstream runner">Run Upstream</button>
             <button type="button" class="hs-pianistpy-btn" data-action="popout" data-tooltip="Open PIANISTpy in a dedicated window">Pop Out</button>
             <button type="button" class="hs-pianistpy-btn" data-action="close" data-tooltip="Close PIANISTpy Studio">Close</button>
           </div>
@@ -703,9 +726,19 @@ export class PianistpyToolkitModal {
               <label for="pianistpy-seed"><span>PRNG Seed</span></label>
               <input id="pianistpy-seed" type="number" min="0" max="9999999" step="1" value="42" data-input="seed">
             </div>
+            <div class="hs-pianistpy-field">
+              <label for="pianistpy-upload-input"><span>User Halo Profile / ICs</span></label>
+              <input id="pianistpy-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user halo profile or particle IC file">
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="hs-pianistpy-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="hs-pianistpy-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div data-role="upload-status" style="font-size:11px;opacity:0.85;">No user dataset loaded</div>
+            </div>
             <div class="hs-pianistpy-btn-row">
               <button type="button" class="hs-pianistpy-btn hs-pianistpy-btn-primary" data-action="run" data-tooltip="Solve equilibrium halo and resample N-body ICs">Solve &amp; Sample</button>
               <button type="button" class="hs-pianistpy-btn" data-action="export-csv" data-tooltip="Download 6D particle ICs as CSV">CSV</button>
+              <button type="button" class="hs-pianistpy-btn" data-action="export-json" data-tooltip="Download full PIANISTpy equilibrium and IC payload with provenance as JSON">JSON</button>
               <button type="button" class="hs-pianistpy-btn" data-action="export-gadget" data-tooltip="Download particles as an ASCII table (kpc, km/s, 10¹⁰ M☉)">ASCII</button>
               <button type="button" class="hs-pianistpy-btn" data-action="export-py" data-tooltip="Download canonical run_pianistpy.py script">Python</button>
               <button type="button" class="hs-pianistpy-btn" data-action="copy-bibtex" data-tooltip="Copy PIANISTpy BibTeX citations">BibTeX</button>
@@ -773,6 +806,26 @@ export class PianistpyToolkitModal {
         case 'close':
           this.close();
           break;
+        case 'install-env':
+          void this.installManagedEnv();
+          break;
+        case 'run-upstream':
+          void this.runUpstreamModel();
+          break;
+        case 'upload-file': {
+          const inp = this.el.querySelector<HTMLInputElement>('[data-input="upload-file"]');
+          if (inp) {
+            inp.value = '';
+            inp.click();
+          }
+          break;
+        }
+        case 'clear-upload':
+          this.uploadedDataset = null;
+          this.uploadedPairs = null;
+          this.syncUploadUi();
+          this.drawCanvas();
+          break;
         case 'popout':
           if (this.onPopOut) {
             this.onPopOut();
@@ -785,6 +838,9 @@ export class PianistpyToolkitModal {
           break;
         case 'export-csv':
           this.exportCsv();
+          break;
+        case 'export-json':
+          this.exportJson();
           break;
         case 'export-gadget':
           this.exportGadget();
@@ -801,6 +857,11 @@ export class PianistpyToolkitModal {
     this.el.addEventListener('change', (ev) => {
       const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
       if (!target || !target.dataset.input) return;
+      if (target.dataset.input === 'upload-file') {
+        const file = (target as HTMLInputElement).files?.[0];
+        if (file) void this.handleFileUpload(file);
+        return;
+      }
       this.handleInputChange(target);
     });
 
@@ -1014,18 +1075,120 @@ export class PianistpyToolkitModal {
     return this.isOpen;
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.external_bridge_ready || this.jaxEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'PIANISTpy',
+      packageLabel: 'pianistpy',
+      envGroup: 'jax',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.bridgeStatus?.pianistpy_version ?? null,
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    this.bridgeBadgeEl.textContent = prov.badgeText;
+    this.bridgeBadgeEl.dataset.tooltip = prov.tooltip;
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const clr = this.el.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) {
+      if (this.uploadedDataset) {
+        const pairNote = this.uploadedPairs
+          ? ` (${this.uploadedPairs.xs.length} pts: ${this.uploadedPairs.xCol} vs ${this.uploadedPairs.yCol})`
+          : '';
+        st.textContent = `${this.uploadedDataset.summary}${pairNote}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedPairs = extractNumericPairs(
+        ds,
+        ['r_kpc', 'r_proj_kpc', 'r', 'radius', 'log10_r'],
+        ['rho_msun_kpc3', 'rho', 'log10_rho', 'sigma_los_kms', 'sigma_r_kms', 'v_circ_kms'],
+      );
+      this.syncUploadUi();
+      this.statusEl.textContent = `Loaded ${ds.summary}`;
+      this.drawCanvas();
+    } catch (err) {
+      this.statusEl.textContent = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.renderEngineBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'jax',
+      backendId: 'pianistpy',
+      onProgress: (txt) => {
+        this.statusEl.textContent = `Installing jax env: ${txt.slice(0, 64)}`;
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      this.statusEl.textContent = 'Managed jax environment installed. Re-probing PIANISTpy...';
+      await this.fetchBridgeStatus();
+    } else {
+      this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    this.statusEl.textContent = 'Running real upstream PIANISTpy in managed jax env...';
+    const res = await runUpstreamPianistpyProfile({
+      profile: this.req.profile,
+      dehnenGamma: this.req.dehnen_gamma,
+    });
+    this.upstreamResult = res;
+    if (res.ok && res.engine_mode === 'upstream') {
+      this.activeEngineMode = 'upstream';
+      this.renderEngineBadge();
+      const tail = res.stdout_tail.trim().split('\n').pop() ?? 'OK';
+      this.statusEl.textContent = `Upstream PIANISTpy executed (${res.elapsed_ms?.toFixed(0) ?? '--'} ms): ${tail.slice(0, 96)}`;
+    } else {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      this.statusEl.textContent = `Upstream unavailable (${res.error ?? 'not ready'}); Analytical Preview active`;
+    }
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/pianistpy/status`);
-      if (!resp.ok) return;
-      const st = (await resp.json()) as PianistpyBridgeStatus;
-      if (st.external_bridge_ready) {
-        setDetectedOnlyBadge(this.bridgeBadgeEl, `PIANISTpy ${st.pianistpy_version ?? ''}`);
-      } else {
-        this.bridgeBadgeEl.textContent = 'Rust Native Engine Active';
+      const [resp, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/pianistpy/status`),
+        isManagedEnvReady('jax'),
+      ]);
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as PianistpyBridgeStatus;
       }
+      this.jaxEnvReady = envReady;
+      this.renderEngineBadge();
     } catch {
-      this.bridgeBadgeEl.textContent = 'Rust Native Engine Active';
+      this.renderEngineBadge();
     }
   }
 
@@ -1058,6 +1221,8 @@ export class PianistpyToolkitModal {
       const data = (await resp.json()) as PianistpyToolkitResponse;
       if (seq !== this.requestSeq) return;
       this.lastResult = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.updateKpis(data);
       this.drawCanvas();
       this.statusEl.textContent = `Solved ${data.profile.toUpperCase()} (${data.anisotropy.replace('_', ' ')}) with N = ${data.particles.length} particles in ${data.elapsed_ms.toFixed(1)} ms`;
@@ -1083,6 +1248,28 @@ export class PianistpyToolkitModal {
     if (!this.lastResult) return;
     const csv = formatParticlesCsv(this.lastResult.particles);
     triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `pianistpy_${this.lastResult.profile}_ic.csv`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `pianistpy_${this.lastResult.profile}_equilibrium.json`,
+      {
+        toolkit: 'pianistpy',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'jax',
+        upstream_version: this.bridgeStatus?.pianistpy_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
   }
 
   private exportGadget(): void {
@@ -1207,6 +1394,22 @@ export class PianistpyToolkitModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    // Uploaded user radial density overlay when numeric (r, rho) columns match
+    if (this.uploadedPairs && this.uploadedPairs.yCol.toLowerCase().includes('rho')) {
+      const yIsLog = this.uploadedPairs.yCol.toLowerCase().includes('log');
+      const xIsLog = this.uploadedPairs.xCol.toLowerCase().includes('log');
+      ctx.fillStyle = light ? '#059669' : '#34d399';
+      for (let i = 0; i < this.uploadedPairs.xs.length; i += 1) {
+        const xv = this.uploadedPairs.xs[i];
+        const yv = this.uploadedPairs.ys[i];
+        const lx = xIsLog ? xv : xv > 0 ? Math.log10(xv) : Number.NaN;
+        const ly = yIsLog ? yv : yv > 0 ? Math.log10(yv) : Number.NaN;
+        if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
+        if (lx < minLogR || lx > maxLogR || ly < minY1 || ly > maxY1) continue;
+        ctx.fillRect(xMap(lx) - 3, yMap1(ly) - 3, 6, 6);
+      }
+    }
 
     ctx.fillStyle = fg;
     ctx.font = `600 12px ${UI_SANS}`;

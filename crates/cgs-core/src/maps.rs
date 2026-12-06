@@ -291,6 +291,10 @@ pub struct FieldMap {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
     pub hi_source: &'static str,
+    /// Explicit warning when an emission-line surface brightness map uses the embedded `z = 0`
+    /// FG11 UVB CLOUDY emissivity table at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -824,6 +828,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         model: req.model.id(),
         model_label: req.model.label(),
         hi_source: snap.hi_source(),
+        uvb_warning: if is_sb {
+            crate::emissivity::uvb_redshift_warning(z)
+        } else {
+            None
+        },
     })
 }
 
@@ -2373,6 +2382,11 @@ pub fn render_panel_grid(
                     model: req.model.id(),
                     model_label: req.model.label(),
                     hi_source,
+                    uvb_warning: if is_sb {
+                        crate::emissivity::uvb_redshift_warning(z)
+                    } else {
+                        None
+                    },
                 }));
             }
             PanelKind::StarsGri {
