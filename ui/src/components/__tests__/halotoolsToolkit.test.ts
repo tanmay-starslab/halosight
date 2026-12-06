@@ -78,4 +78,20 @@ describe('HalotoolsToolkitModal configuration, registration, and UI invariants',
     assert.doesNotMatch(mainSrc, /dlToolkit === 'halotools'/);
     assert.match(mainSrc, /onOpenHalotoolsToolkit:/);
   });
+
+  it('supports user CSV/FITS/JSON upload, honest provenance with 1-click install, and script/JSON/CSV export', () => {
+    const modalSrc = src('components/HalotoolsToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /id="ht-upload-btn"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /\/api\/toolkits\/halotools\/upstream/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /id="ht-install-env-btn"/);
+    assert.match(modalSrc, /id="ht-export-json-btn"/);
+    assert.match(modalSrc, /id="ht-export-csv-btn"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+  });
 });
