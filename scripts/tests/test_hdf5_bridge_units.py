@@ -754,6 +754,50 @@ def test_gadget4_multifile_hdf5_and_parameters_missing_isolated_run():
         np.testing.assert_allclose(arr_iso["mass_msun"], 1e-4 * 1.989e43 / br.MSUN_G, rtol=1e-5)
 
 
+def test_gadget4_parameters_cosmology_and_invalid_omega_no_fabrication():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g4_params_cosmo.hdf5")
+        _write(
+            p,
+            {"BoxSize": 10000.0, "Redshift": 0.25, "Time": 0.8},
+            params={
+                "HubbleParam": 0.73,
+                "Omega0": 0.25,
+                "OmegaLambda": 0.75,
+                "ComovingIntegrationOn": 1,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": 1e10 * 1.988409870698051e33,
+                "UnitVelocity_in_cm_per_s": 1e5,
+            },
+            pt0=_gas(),
+        )
+        meta, _arr, stats = _load(p)
+        assert abs(stats["hubble"] - 0.73) < 1e-12
+        assert abs(stats["omega_m"] - 0.25) < 1e-12
+        assert abs(stats["omega_lambda"] - 0.75) < 1e-12
+        assert meta["cosmology"] is not None
+        assert abs(meta["cosmology"][0] - 73.0) < 1e-12
+
+        p_nan = os.path.join(d, "nan_omega.hdf5")
+        _write(
+            p_nan,
+            {
+                "BoxSize": 10000.0,
+                "Redshift": 0.0,
+                "Time": 1.0,
+                "HubbleParam": 0.7,
+                "Omega0": float("nan"),
+                "OmegaLambda": "bad",
+            },
+            params={"ComovingIntegrationOn": 1},
+            pt0=_gas(),
+        )
+        meta_nan, _arr, stats_nan = _load(p_nan)
+        assert stats_nan["omega_m"] is None
+        assert stats_nan["omega_lambda"] is None
+        assert meta_nan["cosmology"] is None
+
+
 def test_swift_sfr_1gyr_cgs_attrs_and_physical_aexp_zero():
     # Verify SWIFT U_t = 1 Gyr -> 1e10 Msun / Gyr = 10 Msun/yr, plus SWIFT's per-dataset
     # "Conversion factor to CGS (not including cosmological corrections)", "a-scale exponent" = 0,
