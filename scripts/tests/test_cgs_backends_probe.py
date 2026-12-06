@@ -86,6 +86,10 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
     assert cloudy_spec.kind == "binary"
     assert "cloudy" in cloudy_spec.binary_names
 
+    rascas_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "rascas")
+    assert rascas_spec.kind == "binary"
+    assert "rascas" in rascas_spec.binary_names
+
 
 def test_probe_all_contract_and_filtering() -> None:
     result = probe.probe_all()

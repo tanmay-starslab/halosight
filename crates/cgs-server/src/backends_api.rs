@@ -46,7 +46,9 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
+    "cloudy",
     "cloudy",
     "pyneb",
     "radex",
@@ -630,7 +632,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             };
             let is_binary = matches!(
                 *id,
-                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas"
             );
             let (binary_name, resolved_pip, install_cmd, upgrade_cmd, mamba_cmd) = if is_binary {
                 match *id {
@@ -668,6 +670,13 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                         "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
                         "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
                         "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
+                    ),
+                    "rascas" => (
+                        Some("rascas".to_string()),
+                        String::new(),
+                        "No pip package: build RASCAS from source".to_string(),
+                        "No pip package: build RASCAS from source".to_string(),
+                        "No pip package: build RASCAS from source".to_string(),
                     ),
                     _ => (
                         Some((*id).to_string()),

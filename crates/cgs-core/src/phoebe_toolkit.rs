@@ -105,6 +105,71 @@ impl PhoebePassband {
     }
 }
 
+/// Observed photometric light-curve measurement supplied by the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLcPoint {
+    pub phase: f64,
+    pub flux: f64,
+    pub err: f64,
+}
+
+/// Observed radial velocity measurement supplied by the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedRvPoint {
+    pub phase: f64,
+    #[serde(default)]
+    pub rv1_kms: Option<f64>,
+    #[serde(default)]
+    pub rv2_kms: Option<f64>,
+    pub err_kms: f64,
+}
+
+/// Model-vs-observation residual for a single light-curve point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLcResidual {
+    pub phase: f64,
+    pub obs_flux: f64,
+    pub model_flux: f64,
+    pub residual: f64,
+    pub err: f64,
+}
+
+/// Model-vs-observation residual for a single radial-velocity epoch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedRvResidual {
+    pub phase: f64,
+    pub obs_rv1_kms: Option<f64>,
+    pub model_rv1_kms: f64,
+    pub residual1_kms: Option<f64>,
+    pub obs_rv2_kms: Option<f64>,
+    pub model_rv2_kms: f64,
+    pub residual2_kms: Option<f64>,
+    pub err_kms: f64,
+}
+
+/// Summary of model-vs-uploaded observed LC/RV data comparison.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoebeObservedComparison {
+    pub dataset_name: String,
+    pub n_lc_points: usize,
+    pub n_rv_points: usize,
+    pub lc_rms: Option<f64>,
+    pub lc_reduced_chi2: Option<f64>,
+    pub rv_rms_kms: Option<f64>,
+    pub rv_reduced_chi2: Option<f64>,
+    pub lc_residuals: Vec<ObservedLcResidual>,
+    pub rv_residuals: Vec<ObservedRvResidual>,
+}
+
+/// Parsed observed LC/RV upload payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedObservedPhoebeData {
+    pub dataset_name: String,
+    pub observed_lc: Vec<ObservedLcPoint>,
+    pub observed_rv: Vec<ObservedRvPoint>,
+    pub warnings: Vec<String>,
+}
+
 /// Input configuration for the PHOEBE Eclipsing Binary Studio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,6 +177,9 @@ pub struct PhoebeRunRequest {
     /// Optional preset identifier (`detached_kepler`, `semi_detached_algol`,
     /// `contact_wuma`, `eccentric_eb`).
     pub preset: Option<String>,
+    /// Execution mode: `"auto"` (default: upstream PHOEBE if available, else native preview),
+    /// `"upstream"` (require Python `phoebe`), or `"preview"` / `"native"` (native Rust preview).
+    pub engine_mode: Option<String>,
     /// Target system identifier (sanitized to `[A-Za-z0-9_-]` for script export).
     pub target_name: String,
     /// Binary Roche morphology.
@@ -164,6 +232,15 @@ pub struct PhoebeRunRequest {
     pub rv_noise_kms: f64,
     /// Deterministic PRNG seed for synthetic observations.
     pub seed: u64,
+    /// Optional user-uploaded observed light curve points for real residual/chi2 evaluation.
+    #[serde(default)]
+    pub observed_lc: Option<Vec<ObservedLcPoint>>,
+    /// Optional user-uploaded observed radial velocity points for real residual/chi2 evaluation.
+    #[serde(default)]
+    pub observed_rv: Option<Vec<ObservedRvPoint>>,
+    /// Optional display name for uploaded observed dataset.
+    #[serde(default)]
+    pub observed_dataset_name: Option<String>,
 }
 
 impl Default for PhoebeRunRequest {
@@ -187,6 +264,7 @@ impl PhoebeRunRequest {
         match preset.trim().to_ascii_lowercase().as_str() {
             "semi_detached_algol" | "algol" => Some(Self {
                 preset: Some("semi_detached_algol".to_string()),
+                engine_mode: Some("auto".to_string()),
                 target_name: "Algol_Beta_Per".to_string(),
                 morphology: BinaryMorphology::SemiDetached,
                 passband: PhoebePassband::JohnsonV,
@@ -216,9 +294,13 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1800.0,
                 rv_noise_kms: 2.5,
                 seed: 2024,
+                observed_lc: None,
+                observed_rv: None,
+                observed_dataset_name: None,
             }),
             "contact_wuma" | "wuma" => Some(Self {
                 preset: Some("contact_wuma".to_string()),
+                engine_mode: Some("auto".to_string()),
                 target_name: "W_UMa_Contact".to_string(),
                 morphology: BinaryMorphology::Contact,
                 passband: PhoebePassband::Tess,
@@ -248,9 +330,13 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 2500.0,
                 rv_noise_kms: 4.0,
                 seed: 3030,
+                observed_lc: None,
+                observed_rv: None,
+                observed_dataset_name: None,
             }),
             "eccentric_eb" | "eccentric" => Some(Self {
                 preset: Some("eccentric_eb".to_string()),
+                engine_mode: Some("auto".to_string()),
                 target_name: "DI_Her_Eccentric".to_string(),
                 morphology: BinaryMorphology::Detached,
                 passband: PhoebePassband::Kepler,
@@ -280,9 +366,13 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1200.0,
                 rv_noise_kms: 1.8,
                 seed: 4040,
+                observed_lc: None,
+                observed_rv: None,
+                observed_dataset_name: None,
             }),
             "detached_kepler" | "detached" => Some(Self {
                 preset: Some("detached_kepler".to_string()),
+                engine_mode: Some("auto".to_string()),
                 target_name: "Kepler_Detached_EB".to_string(),
                 morphology: BinaryMorphology::Detached,
                 passband: PhoebePassband::Kepler,
@@ -312,6 +402,9 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1000.0,
                 rv_noise_kms: 1.5,
                 seed: 1010,
+                observed_lc: None,
+                observed_rv: None,
+                observed_dataset_name: None,
             }),
             _ => None,
         }
@@ -417,11 +510,17 @@ pub struct PhoebeDerivedMetrics {
 pub struct PhoebeRunResponse {
     pub toolkit_id: String,
     pub engine_mode: String,
+    pub engine_used: String,
+    pub engine_label: String,
+    pub upstream_version: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub env_group: Option<String>,
     pub config: PhoebeRunRequest,
     pub roche: PhoebeRocheGeometry,
     pub derived: PhoebeDerivedMetrics,
     pub light_curve: Vec<PhoebeLightCurvePoint>,
     pub rv_curve: Vec<PhoebeRvPoint>,
+    pub observed_comparison: Option<PhoebeObservedComparison>,
     pub run_phoebe_py: String,
     pub bibtex: String,
 }
@@ -438,6 +537,9 @@ pub struct PhoebeBridgeStatus {
     pub phoebe_version: Option<String>,
     pub scipy_available: bool,
     pub emcee_available: bool,
+    pub env_group: Option<String>,
+    pub mode: String,
+    pub message: String,
     pub install_command: String,
     pub probe_cached: bool,
 }
@@ -470,7 +572,19 @@ fn check_finite(name: &str, val: f64) -> Result<f64, String> {
     Ok(val)
 }
 
-fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest, String> {
+const MAX_OBSERVED_POINTS: usize = 10_000;
+
+fn wrap_phase_signed(phase: f64) -> f64 {
+    let mut p = (phase + 0.5).rem_euclid(1.0) - 0.5;
+    if (p + 0.5).abs() < 1e-12 && phase > 0.0 {
+        p = 0.5;
+    }
+    p
+}
+
+/// Validate and normalize a `PhoebeRunRequest`, returning an error on non-finite values
+/// or invalid `engine_mode` / observed table entries.
+pub fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest, String> {
     let period_days = check_finite("period_days", req.period_days)?.clamp(0.15, 500.0);
     let m1_msun = check_finite("m1_msun", req.m1_msun)?.clamp(0.1, 60.0);
     let mass_ratio_q = check_finite("mass_ratio_q", req.mass_ratio_q)?.clamp(0.05, 5.0);
@@ -481,7 +595,7 @@ fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest
     let teff2_k = check_finite("teff2_k", req.teff2_k)?.clamp(2_500.0, 45_000.0);
     let inclination_deg = check_finite("inclination_deg", req.inclination_deg)?.clamp(5.0, 90.0);
     let raw_ecc = check_finite("eccentricity", req.eccentricity)?.clamp(0.0, 0.85);
-    // Contact and semi-detached systems circularize rapidly; enforce e = 0 for Contact
+    // Contact systems circularize rapidly; enforce e = 0 for Contact
     let eccentricity = match req.morphology {
         BinaryMorphology::Contact => 0.0,
         _ => raw_ecc,
@@ -501,11 +615,105 @@ fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest
     let n_phases = req.n_phases.clamp(MIN_PHASE_POINTS, MAX_PHASE_POINTS);
     let target_name = sanitize_identifier(&req.target_name, "PHOEBE_Binary");
 
+    let engine_mode = match req.engine_mode.as_deref().map(str::trim) {
+        None | Some("") | Some("auto") => Some("auto".to_string()),
+        Some("upstream") | Some("upstream_phoebe") => Some("upstream".to_string()),
+        Some("preview") | Some("native") | Some("analytical_preview") | Some("native_rust_phoebe") => {
+            Some("preview".to_string())
+        }
+        Some(other) => {
+            return Err(format!(
+                "Invalid engine_mode '{other}': expected 'auto', 'upstream', or 'preview'"
+            ));
+        }
+    };
+
+    let observed_lc = match &req.observed_lc {
+        None => None,
+        Some(pts) => {
+            if pts.len() > MAX_OBSERVED_POINTS {
+                return Err(format!(
+                    "observed_lc exceeds maximum of {MAX_OBSERVED_POINTS} points"
+                ));
+            }
+            let mut out = Vec::with_capacity(pts.len());
+            for (idx, p) in pts.iter().enumerate() {
+                let phase = wrap_phase_signed(check_finite(
+                    &format!("observed_lc[{idx}].phase"),
+                    p.phase,
+                )?);
+                let flux = check_finite(&format!("observed_lc[{idx}].flux"), p.flux)?;
+                let err = check_finite(&format!("observed_lc[{idx}].err"), p.err)?;
+                if err <= 0.0 {
+                    return Err(format!("observed_lc[{idx}].err must be > 0"));
+                }
+                out.push(ObservedLcPoint { phase, flux, err });
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+    };
+
+    let observed_rv = match &req.observed_rv {
+        None => None,
+        Some(pts) => {
+            if pts.len() > MAX_OBSERVED_POINTS {
+                return Err(format!(
+                    "observed_rv exceeds maximum of {MAX_OBSERVED_POINTS} points"
+                ));
+            }
+            let mut out = Vec::with_capacity(pts.len());
+            for (idx, p) in pts.iter().enumerate() {
+                let phase = wrap_phase_signed(check_finite(
+                    &format!("observed_rv[{idx}].phase"),
+                    p.phase,
+                )?);
+                let rv1_kms = match p.rv1_kms {
+                    Some(v) => Some(check_finite(&format!("observed_rv[{idx}].rv1_kms"), v)?),
+                    None => None,
+                };
+                let rv2_kms = match p.rv2_kms {
+                    Some(v) => Some(check_finite(&format!("observed_rv[{idx}].rv2_kms"), v)?),
+                    None => None,
+                };
+                if rv1_kms.is_none() && rv2_kms.is_none() {
+                    return Err(format!(
+                        "observed_rv[{idx}] must include at least one of rv1_kms or rv2_kms"
+                    ));
+                }
+                let err_kms = check_finite(&format!("observed_rv[{idx}].err_kms"), p.err_kms)?;
+                if err_kms <= 0.0 {
+                    return Err(format!("observed_rv[{idx}].err_kms must be > 0"));
+                }
+                out.push(ObservedRvPoint {
+                    phase,
+                    rv1_kms,
+                    rv2_kms,
+                    err_kms,
+                });
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+    };
+
+    let observed_dataset_name = req
+        .observed_dataset_name
+        .as_deref()
+        .map(|s| sanitize_identifier(s, "uploaded_dataset"));
+
     Ok(PhoebeRunRequest {
         preset: req
             .preset
             .as_ref()
             .map(|p| sanitize_identifier(p, "detached_kepler")),
+        engine_mode,
         target_name,
         morphology: req.morphology,
         passband: req.passband,
@@ -535,6 +743,9 @@ fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest
         lc_noise_ppm,
         rv_noise_kms,
         seed: req.seed,
+        observed_lc,
+        observed_rv,
+        observed_dataset_name,
     })
 }
 
@@ -605,6 +816,37 @@ pub fn solve_x_l2(q: f64) -> f64 {
     }
 }
 
+/// Solve for outer Lagrange point x_L3 (beyond the more massive star).
+pub fn solve_x_l3(q: f64) -> f64 {
+    if q <= 1.0 {
+        // Beyond primary (x < 0)
+        let mut lo = -3.0_f64;
+        let mut hi = -1e-5_f64;
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if d_omega_dx(mid, q) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    } else {
+        // Beyond secondary (x > 1)
+        let mut lo = 1.0 + 1e-5_f64;
+        let mut hi = 3.0_f64;
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if d_omega_dx(mid, q) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+}
+
 /// Eggleton (1983, ApJ 268, 368) volume-equivalent Roche lobe radius R_L / a.
 pub fn eggleton_roche_radius(q_star: f64) -> f64 {
     let q13 = q_star.cbrt();
@@ -613,27 +855,37 @@ pub fn eggleton_roche_radius(q_star: f64) -> f64 {
 }
 
 /// Trace a 2D equatorial equipotential contour around `center_x` (0.0 for primary, 1.0 for secondary)
-/// at target potential `omega_target` with radial upper bound `r_max`.
-fn trace_roche_contour(
+/// at target potential `omega_target`, bounded toward L1 by `r_inner_max` and away from L1 by
+/// `r_outer_max` (the L2/L3 saddle distance) so outer lobes are never truncated at `q != 1`.
+fn trace_roche_contour_bounded(
     center_x: f64,
     omega_target: f64,
     q: f64,
-    r_max: f64,
+    r_inner_max: f64,
+    r_outer_max: f64,
     n_angles: usize,
 ) -> Vec<RocheContourPoint> {
     let mut pts = Vec::with_capacity(n_angles + 1);
     let dtheta = 2.0 * PI / (n_angles as f64);
     let half_one_plus_q = 0.5 * (1.0 + q);
-    let r_hi_init = r_max.max(2e-4);
+    let r_inner = r_inner_max.max(2e-4);
+    let r_outer = r_outer_max.max(r_inner);
     let at_primary = center_x == 0.0;
     let at_secondary = center_x == 1.0;
 
     for i in 0..=n_angles {
         let (st, ct) = (dtheta * (i as f64)).sin_cos();
         let mut lo = 1e-4_f64;
-        let mut hi = r_hi_init;
+        let mut hi = if at_primary && ct > 0.0 {
+            r_outer.min(r_inner / ct)
+        } else if at_secondary && ct < 0.0 {
+            r_outer.min(r_inner / (-ct))
+        } else {
+            r_outer
+        }
+        .max(2e-4);
         // Omega decreases monotonically outward from star center until saddle point
-        for _ in 0..42 {
+        for _ in 0..46 {
             let mid = 0.5 * (lo + hi);
             let x = center_x + mid * ct;
             let y = mid * st;
@@ -665,10 +917,22 @@ fn trace_roche_contour(
     pts
 }
 
+#[cfg(test)]
+fn trace_roche_contour(
+    center_x: f64,
+    omega_target: f64,
+    q: f64,
+    r_max: f64,
+    n_angles: usize,
+) -> Vec<RocheContourPoint> {
+    trace_roche_contour_bounded(center_x, omega_target, q, r_max, r_max, n_angles)
+}
+
 fn solve_roche_geometry(cfg: &PhoebeRunRequest, a_rsun: f64) -> PhoebeRocheGeometry {
     let q = cfg.mass_ratio_q;
     let x_l1 = solve_x_l1(q);
     let x_l2 = solve_x_l2(q);
+    let x_l3 = solve_x_l3(q);
     let omega_l1 = roche_potential(x_l1, 0.0, 0.0, q);
     let omega_l2 = roche_potential(x_l2, 0.0, 0.0, q);
 
@@ -706,23 +970,18 @@ fn solve_roche_geometry(cfg: &PhoebeRunRequest, a_rsun: f64) -> PhoebeRocheGeome
     };
 
     let n_ang = 72;
-    let lobe1_contour = trace_roche_contour(0.0, omega_l1, q, x_l1, n_ang);
-    let lobe2_contour = trace_roche_contour(1.0, omega_l1, q, 1.0 - x_l1, n_ang);
+    // Outer saddle distance for primary (x < 0) and secondary (x > 1)
+    let r1_outer_max = if q <= 1.0 { x_l3.abs() } else { x_l2.abs() };
+    let r2_outer_max = if q <= 1.0 { x_l2 - 1.0 } else { x_l3 - 1.0 };
 
-    let (primary_contour, secondary_contour) = match cfg.morphology {
-        BinaryMorphology::Contact => {
-            let r1_max = (x_l1 * 1.08).min(0.95);
-            let r2_max = ((1.0 - x_l1) * 1.08).min(0.95);
-            (
-                trace_roche_contour(0.0, omega1, q, r1_max, n_ang),
-                trace_roche_contour(1.0, omega2, q, r2_max, n_ang),
-            )
-        }
-        _ => (
-            trace_roche_contour(0.0, omega1, q, (r1_eff_rsun / a_rsun) * 1.25, n_ang),
-            trace_roche_contour(1.0, omega2, q, (r2_eff_rsun / a_rsun) * 1.25, n_ang),
-        ),
-    };
+    let lobe1_contour = trace_roche_contour_bounded(0.0, omega_l1, q, x_l1, r1_outer_max, n_ang);
+    let lobe2_contour =
+        trace_roche_contour_bounded(1.0, omega_l1, q, 1.0 - x_l1, r2_outer_max, n_ang);
+
+    let (primary_contour, secondary_contour) = (
+        trace_roche_contour_bounded(0.0, omega1, q, x_l1, r1_outer_max, n_ang),
+        trace_roche_contour_bounded(1.0, omega2, q, 1.0 - x_l1, r2_outer_max, n_ang),
+    );
 
     PhoebeRocheGeometry {
         morphology: cfg.morphology,
@@ -1331,7 +1590,26 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let primary_eclipse_mag = -2.5 * pri_min.max(1e-6).log10();
     let secondary_eclipse_mag = -2.5 * sec_min.max(1e-6).log10();
 
+    let observed_comparison = compute_observed_comparison(
+        &light_curve,
+        &rv_curve,
+        cfg.observed_lc.as_deref(),
+        cfg.observed_rv.as_deref(),
+        cfg.observed_dataset_name.as_deref(),
+    );
+
     let n_pts = cfg.n_phases as f64;
+    let synthetic_lc_chi2 = if lc_sigma > 0.0 {
+        lc_chi2 / (n_pts - 6.0).max(1.0)
+    } else {
+        0.0
+    };
+    let synthetic_rv_chi2 = if cfg.rv_noise_kms > 0.0 {
+        rv_chi2 / (2.0 * n_pts - 4.0).max(1.0)
+    } else {
+        0.0
+    };
+
     let derived = PhoebeDerivedMetrics {
         semi_major_axis_rsun: a_rsun,
         semi_major_axis_au: a_au,
@@ -1356,16 +1634,14 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
         beaming_amp_ppm: (max_beam_abs / norm_flux) * 1e6,
         is_eclipsing: any_eclipse,
         is_total_eclipse: any_total_eclipse,
-        lc_reduced_chi2: if lc_sigma > 0.0 {
-            lc_chi2 / (n_pts - 6.0).max(1.0)
-        } else {
-            0.0
-        },
-        rv_reduced_chi2: if cfg.rv_noise_kms > 0.0 {
-            rv_chi2 / (2.0 * n_pts - 4.0).max(1.0)
-        } else {
-            0.0
-        },
+        lc_reduced_chi2: observed_comparison
+            .as_ref()
+            .and_then(|c| c.lc_reduced_chi2)
+            .unwrap_or(synthetic_lc_chi2),
+        rv_reduced_chi2: observed_comparison
+            .as_ref()
+            .and_then(|c| c.rv_reduced_chi2)
+            .unwrap_or(synthetic_rv_chi2),
     };
 
     let run_phoebe_py = generate_run_phoebe_py(&cfg, &roche, &derived);
@@ -1373,14 +1649,515 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
 
     Ok(PhoebeRunResponse {
         toolkit_id: "phoebe".to_string(),
-        engine_mode: "native_rust_phoebe".to_string(),
+        engine_mode: "analytical_preview".to_string(),
+        engine_used: "native_rust_preview".to_string(),
+        engine_label: "Analytical Preview (Native Rust)".to_string(),
+        upstream_version: None,
+        fallback_reason: None,
+        env_group: None,
         config: cfg,
         roche,
         derived,
         light_curve,
         rv_curve,
+        observed_comparison,
         run_phoebe_py,
         bibtex,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Observed LC/RV Upload Parser & Model-vs-Data Comparison
+// ---------------------------------------------------------------------------
+
+fn interp_periodic_phase(phases: &[f64], values: &[f64], target_phase: f64) -> f64 {
+    if phases.is_empty() || values.is_empty() {
+        return 0.0;
+    }
+    if phases.len() == 1 {
+        return values[0];
+    }
+    let p = wrap_phase_signed(target_phase);
+    let n = phases.len();
+    // Binary search for insertion point in sorted phases on [-0.5, 0.5]
+    let idx = phases.partition_point(|&x| x < p);
+    if idx == 0 {
+        // Wrap between last point (near +0.5) and first point (near -0.5)
+        let p0 = phases[n - 1] - 1.0;
+        let p1 = phases[0];
+        let denom = (p1 - p0).max(1e-12);
+        let t = ((p - p0) / denom).clamp(0.0, 1.0);
+        return values[n - 1] + t * (values[0] - values[n - 1]);
+    }
+    if idx >= n {
+        let p0 = phases[n - 1];
+        let p1 = phases[0] + 1.0;
+        let denom = (p1 - p0).max(1e-12);
+        let t = ((p - p0) / denom).clamp(0.0, 1.0);
+        return values[n - 1] + t * (values[0] - values[n - 1]);
+    }
+    let p0 = phases[idx - 1];
+    let p1 = phases[idx];
+    let denom = (p1 - p0).max(1e-12);
+    let t = ((p - p0) / denom).clamp(0.0, 1.0);
+    values[idx - 1] + t * (values[idx] - values[idx - 1])
+}
+
+/// Evaluate real model-vs-observed residuals, RMS, and reduced chi2 against uploaded LC/RV data.
+pub fn compute_observed_comparison(
+    light_curve: &[PhoebeLightCurvePoint],
+    rv_curve: &[PhoebeRvPoint],
+    observed_lc: Option<&[ObservedLcPoint]>,
+    observed_rv: Option<&[ObservedRvPoint]>,
+    dataset_name: Option<&str>,
+) -> Option<PhoebeObservedComparison> {
+    let lc_in = observed_lc.unwrap_or(&[]);
+    let rv_in = observed_rv.unwrap_or(&[]);
+    if lc_in.is_empty() && rv_in.is_empty() {
+        return None;
+    }
+
+    let lc_phases: Vec<f64> = light_curve.iter().map(|p| p.phase).collect();
+    let lc_fluxes: Vec<f64> = light_curve.iter().map(|p| p.flux_norm).collect();
+    let rv_phases: Vec<f64> = rv_curve.iter().map(|p| p.phase).collect();
+    let rv1_vals: Vec<f64> = rv_curve.iter().map(|p| p.rv1_kms).collect();
+    let rv2_vals: Vec<f64> = rv_curve.iter().map(|p| p.rv2_kms).collect();
+
+    let mut lc_residuals = Vec::with_capacity(lc_in.len());
+    let mut lc_sq_sum = 0.0_f64;
+    let mut lc_chi2_sum = 0.0_f64;
+    for pt in lc_in {
+        let model_flux = interp_periodic_phase(&lc_phases, &lc_fluxes, pt.phase);
+        let residual = pt.flux - model_flux;
+        lc_sq_sum += residual * residual;
+        if pt.err > 0.0 {
+            let z = residual / pt.err;
+            lc_chi2_sum += z * z;
+        }
+        lc_residuals.push(ObservedLcResidual {
+            phase: pt.phase,
+            obs_flux: pt.flux,
+            model_flux,
+            residual,
+            err: pt.err,
+        });
+    }
+
+    let mut rv_residuals = Vec::with_capacity(rv_in.len());
+    let mut rv_sq_sum = 0.0_f64;
+    let mut rv_chi2_sum = 0.0_f64;
+    let mut rv_meas_count = 0usize;
+    for pt in rv_in {
+        let model_rv1 = interp_periodic_phase(&rv_phases, &rv1_vals, pt.phase);
+        let model_rv2 = interp_periodic_phase(&rv_phases, &rv2_vals, pt.phase);
+        let residual1 = pt.rv1_kms.map(|v| {
+            let r = v - model_rv1;
+            rv_sq_sum += r * r;
+            if pt.err_kms > 0.0 {
+                let z = r / pt.err_kms;
+                rv_chi2_sum += z * z;
+            }
+            rv_meas_count += 1;
+            r
+        });
+        let residual2 = pt.rv2_kms.map(|v| {
+            let r = v - model_rv2;
+            rv_sq_sum += r * r;
+            if pt.err_kms > 0.0 {
+                let z = r / pt.err_kms;
+                rv_chi2_sum += z * z;
+            }
+            rv_meas_count += 1;
+            r
+        });
+        rv_residuals.push(ObservedRvResidual {
+            phase: pt.phase,
+            obs_rv1_kms: pt.rv1_kms,
+            model_rv1_kms: model_rv1,
+            residual1_kms: residual1,
+            obs_rv2_kms: pt.rv2_kms,
+            model_rv2_kms: model_rv2,
+            residual2_kms: residual2,
+            err_kms: pt.err_kms,
+        });
+    }
+
+    let lc_rms = if !lc_residuals.is_empty() {
+        Some((lc_sq_sum / lc_residuals.len() as f64).sqrt())
+    } else {
+        None
+    };
+    let lc_reduced_chi2 = if !lc_residuals.is_empty() {
+        let dof = (lc_residuals.len() as f64 - 6.0).max(1.0);
+        Some(lc_chi2_sum / dof)
+    } else {
+        None
+    };
+
+    let rv_rms_kms = if rv_meas_count > 0 {
+        Some((rv_sq_sum / rv_meas_count as f64).sqrt())
+    } else {
+        None
+    };
+    let rv_reduced_chi2 = if rv_meas_count > 0 {
+        let dof = (rv_meas_count as f64 - 4.0).max(1.0);
+        Some(rv_chi2_sum / dof)
+    } else {
+        None
+    };
+
+    Some(PhoebeObservedComparison {
+        dataset_name: sanitize_identifier(
+            dataset_name.unwrap_or("uploaded_dataset"),
+            "uploaded_dataset",
+        ),
+        n_lc_points: lc_residuals.len(),
+        n_rv_points: rv_residuals.len(),
+        lc_rms,
+        lc_reduced_chi2,
+        rv_rms_kms,
+        rv_reduced_chi2,
+        lc_residuals,
+        rv_residuals,
+    })
+}
+
+/// Parse user-uploaded CSV/TSV/whitespace or JSON observed LC/RV data.
+///
+/// Supports:
+/// - JSON: `{ "observed_lc": [...], "observed_rv": [...] }` (or `light_curve`/`lc`, `rv_curve`/`rv`),
+///   or a top-level array of row objects with `phase`/`time`, `flux`/`mag`, `err`, `rv1`/`rv2`, `rv_err`.
+/// - Delimited text (`.csv`, `.tsv`, `.dat`, `.txt`): header-driven or positional `(phase, flux, [err])`
+///   or `(phase, rv1, [rv2], [rv_err])`. If a `time`/`bjd`/`mjd`/`hjd` column is given instead of `phase`,
+///   folds with `period_days` and `t0_days` (default 0.0).
+pub fn parse_observed_phoebe_table(
+    filename: &str,
+    text: &str,
+    period_days: Option<f64>,
+    t0_days: Option<f64>,
+) -> Result<ParsedObservedPhoebeData, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Uploaded file is empty".to_string());
+    }
+    let dataset_name = sanitize_identifier(
+        filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(filename)
+            .split('.')
+            .next()
+            .unwrap_or("uploaded_dataset"),
+        "uploaded_dataset",
+    );
+    let mut warnings = Vec::new();
+    let fold_time = |t: f64| -> Result<f64, String> {
+        let p = period_days.unwrap_or(0.0);
+        if !p.is_finite() || p <= 0.0 {
+            return Err("Time column requires a positive period_days to fold into phase".to_string());
+        }
+        let t0 = t0_days.unwrap_or(0.0);
+        Ok(wrap_phase_signed((t - t0) / p))
+    };
+
+    // JSON path
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let val: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON upload: {e}"))?;
+        let mut observed_lc = Vec::new();
+        let mut observed_rv = Vec::new();
+
+        let read_phase_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> Result<f64, String> {
+            if let Some(p) = obj.get("phase").or_else(|| obj.get("phi")).and_then(|v| v.as_f64()) {
+                if !p.is_finite() {
+                    return Err("Non-finite phase value in JSON".to_string());
+                }
+                Ok(wrap_phase_signed(p))
+            } else if let Some(t) = obj
+                .get("time")
+                .or_else(|| obj.get("bjd"))
+                .or_else(|| obj.get("hjd"))
+                .or_else(|| obj.get("mjd"))
+                .and_then(|v| v.as_f64())
+            {
+                if !t.is_finite() {
+                    return Err("Non-finite time value in JSON".to_string());
+                }
+                fold_time(t)
+            } else {
+                Err("JSON row missing 'phase' or 'time' field".to_string())
+            }
+        };
+
+        let parse_lc_arr = |arr: &[serde_json::Value], out: &mut Vec<ObservedLcPoint>| -> Result<(), String> {
+            for item in arr.iter().take(MAX_OBSERVED_POINTS) {
+                let Some(obj) = item.as_object() else { continue };
+                let phase = read_phase_obj(obj)?;
+                let flux_opt = obj
+                    .get("flux")
+                    .or_else(|| obj.get("obs_flux"))
+                    .or_else(|| obj.get("flux_norm"))
+                    .and_then(|v| v.as_f64());
+                let mag_opt = obj
+                    .get("mag")
+                    .or_else(|| obj.get("delta_mag"))
+                    .and_then(|v| v.as_f64());
+                let flux = if let Some(f) = flux_opt {
+                    if !f.is_finite() {
+                        return Err("Non-finite flux value in JSON".to_string());
+                    }
+                    f
+                } else if let Some(m) = mag_opt {
+                    if !m.is_finite() {
+                        return Err("Non-finite mag value in JSON".to_string());
+                    }
+                    10.0_f64.powf(-0.4 * m)
+                } else {
+                    continue;
+                };
+                let err = obj
+                    .get("err")
+                    .or_else(|| obj.get("flux_err"))
+                    .or_else(|| obj.get("obs_err"))
+                    .or_else(|| obj.get("sigma"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|e| e.is_finite() && *e > 0.0)
+                    .unwrap_or(0.01);
+                out.push(ObservedLcPoint { phase, flux, err });
+            }
+            Ok(())
+        };
+
+        let parse_rv_arr = |arr: &[serde_json::Value], out: &mut Vec<ObservedRvPoint>| -> Result<(), String> {
+            for item in arr.iter().take(MAX_OBSERVED_POINTS) {
+                let Some(obj) = item.as_object() else { continue };
+                let phase = read_phase_obj(obj)?;
+                let rv1 = obj
+                    .get("rv1_kms")
+                    .or_else(|| obj.get("rv1"))
+                    .or_else(|| obj.get("obs_rv1_kms"))
+                    .or_else(|| obj.get("rv"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                let rv2 = obj
+                    .get("rv2_kms")
+                    .or_else(|| obj.get("rv2"))
+                    .or_else(|| obj.get("obs_rv2_kms"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite());
+                if rv1.is_none() && rv2.is_none() {
+                    continue;
+                }
+                let err_kms = obj
+                    .get("err_kms")
+                    .or_else(|| obj.get("rv_err_kms"))
+                    .or_else(|| obj.get("rv_err"))
+                    .or_else(|| obj.get("err"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|e| e.is_finite() && *e > 0.0)
+                    .unwrap_or(2.0);
+                out.push(ObservedRvPoint {
+                    phase,
+                    rv1_kms: rv1,
+                    rv2_kms: rv2,
+                    err_kms,
+                });
+            }
+            Ok(())
+        };
+
+        if let Some(obj) = val.as_object() {
+            if let Some(arr) = obj
+                .get("observed_lc")
+                .or_else(|| obj.get("light_curve"))
+                .or_else(|| obj.get("lc"))
+                .and_then(|v| v.as_array())
+            {
+                parse_lc_arr(arr, &mut observed_lc)?;
+            }
+            if let Some(arr) = obj
+                .get("observed_rv")
+                .or_else(|| obj.get("rv_curve"))
+                .or_else(|| obj.get("rv"))
+                .and_then(|v| v.as_array())
+            {
+                parse_rv_arr(arr, &mut observed_rv)?;
+            }
+        } else if let Some(arr) = val.as_array() {
+            parse_lc_arr(arr, &mut observed_lc)?;
+            parse_rv_arr(arr, &mut observed_rv)?;
+        }
+
+        if observed_lc.is_empty() && observed_rv.is_empty() {
+            return Err("No valid LC or RV rows found in JSON upload".to_string());
+        }
+        return Ok(ParsedObservedPhoebeData {
+            dataset_name,
+            observed_lc,
+            observed_rv,
+            warnings,
+        });
+    }
+
+    // Delimited text (CSV / TSV / whitespace)
+    let split_line = |line: &str| -> Vec<String> {
+        if line.contains(',') {
+            line.split(',').map(|s| s.trim().to_string()).collect()
+        } else if line.contains('\t') {
+            line.split('\t').map(|s| s.trim().to_string()).collect()
+        } else {
+            line.split_whitespace().map(|s| s.to_string()).collect()
+        }
+    };
+
+    let data_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if data_lines.is_empty() {
+        return Err("No data rows found in uploaded table".to_string());
+    }
+
+    let first_cols = split_line(data_lines[0]);
+    let has_header = first_cols
+        .iter()
+        .any(|c| c.parse::<f64>().is_err());
+
+    let mut phase_col: Option<usize> = None;
+    let mut time_col: Option<usize> = None;
+    let mut flux_col: Option<usize> = None;
+    let mut mag_col: Option<usize> = None;
+    let mut err_col: Option<usize> = None;
+    let mut rv1_col: Option<usize> = None;
+    let mut rv2_col: Option<usize> = None;
+    let mut rv_err_col: Option<usize> = None;
+
+    let start_row = if has_header {
+        for (i, raw) in first_cols.iter().enumerate() {
+            let k = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            match k.as_str() {
+                "phase" | "phi" | "orbital_phase" => phase_col = Some(i),
+                "time" | "t" | "bjd" | "hjd" | "mjd" | "jd" => time_col = Some(i),
+                "flux" | "flux_norm" | "obs_flux" | "norm_flux" => flux_col = Some(i),
+                "mag" | "delta_mag" | "dmag" => mag_col = Some(i),
+                "err" | "flux_err" | "obs_err" | "sigma" | "eflux" | "mag_err" => err_col = Some(i),
+                "rv1" | "rv1_kms" | "obs_rv1_kms" | "rv" | "rv_pri" => rv1_col = Some(i),
+                "rv2" | "rv2_kms" | "obs_rv2_kms" | "rv_sec" => rv2_col = Some(i),
+                "rv_err" | "rv_err_kms" | "err_kms" | "erv" => rv_err_col = Some(i),
+                _ => {}
+            }
+        }
+        1
+    } else {
+        // Positional fallback: col0 = phase, col1 = flux, col2 = err
+        phase_col = Some(0);
+        flux_col = Some(1);
+        if first_cols.len() >= 3 {
+            err_col = Some(2);
+        }
+        warnings.push("No header detected; parsed columns as (phase, flux, [err]).".to_string());
+        0
+    };
+
+    if phase_col.is_none() && time_col.is_none() {
+        return Err("Table must include a 'phase' or 'time'/'bjd'/'mjd' column".to_string());
+    }
+    if flux_col.is_none() && mag_col.is_none() && rv1_col.is_none() && rv2_col.is_none() {
+        return Err("Table must include at least one of flux, mag, rv1, or rv2 columns".to_string());
+    }
+
+    let mut observed_lc = Vec::new();
+    let mut observed_rv = Vec::new();
+    let mut raw_mags: Vec<(f64, f64, f64)> = Vec::new();
+
+    for line in data_lines.iter().skip(start_row).take(MAX_OBSERVED_POINTS) {
+        let cols = split_line(line);
+        let phase = if let Some(idx) = phase_col {
+            let Some(v) = cols.get(idx).and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            if !v.is_finite() {
+                continue;
+            }
+            wrap_phase_signed(v)
+        } else if let Some(idx) = time_col {
+            let Some(v) = cols.get(idx).and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            if !v.is_finite() {
+                continue;
+            }
+            fold_time(v)?
+        } else {
+            continue;
+        };
+
+        if let Some(f_idx) = flux_col {
+            if let Some(f) = cols.get(f_idx).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                let err = err_col
+                    .and_then(|i| cols.get(i))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|e| e.is_finite() && *e > 0.0)
+                    .unwrap_or(0.01);
+                observed_lc.push(ObservedLcPoint { phase, flux: f, err });
+            }
+        } else if let Some(m_idx) = mag_col {
+            if let Some(m) = cols.get(m_idx).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                let err_m = err_col
+                    .and_then(|i| cols.get(i))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|e| e.is_finite() && *e > 0.0)
+                    .unwrap_or(0.01);
+                raw_mags.push((phase, m, err_m));
+            }
+        }
+
+        let rv1 = rv1_col
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let rv2 = rv2_col
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        if rv1.is_some() || rv2.is_some() {
+            let err_kms = rv_err_col
+                .or(err_col)
+                .and_then(|i| cols.get(i))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|e| e.is_finite() && *e > 0.0)
+                .unwrap_or(2.0);
+            observed_rv.push(ObservedRvPoint {
+                phase,
+                rv1_kms: rv1,
+                rv2_kms: rv2,
+                err_kms,
+            });
+        }
+    }
+
+    if !raw_mags.is_empty() {
+        let mut sorted_m: Vec<f64> = raw_mags.iter().map(|t| t.1).collect();
+        sorted_m.sort_by(f64::total_cmp);
+        let med_m = sorted_m[sorted_m.len() / 2];
+        for (phase, m, err_m) in raw_mags {
+            let flux = 10.0_f64.powf(-0.4 * (m - med_m));
+            let err = (flux * 0.921_034 * err_m).max(1e-5);
+            observed_lc.push(ObservedLcPoint { phase, flux, err });
+        }
+        warnings.push("Converted magnitude column to normalized flux relative to median magnitude.".to_string());
+    }
+
+    if observed_lc.is_empty() && observed_rv.is_empty() {
+        return Err("No valid numeric LC or RV rows could be parsed".to_string());
+    }
+
+    Ok(ParsedObservedPhoebeData {
+        dataset_name,
+        observed_lc,
+        observed_rv,
+        warnings,
     })
 }
 
@@ -1543,25 +2320,34 @@ struct RawPyProbe {
     emcee: Option<bool>,
 }
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PhoebeBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheEntry = (String, Option<String>, Instant, PhoebeBridgeStatus);
+static BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
-fn native_only_bridge_status(cached: bool) -> PhoebeBridgeStatus {
+fn native_only_bridge_status(cached: bool, env_group: Option<String>) -> PhoebeBridgeStatus {
     PhoebeBridgeStatus {
         toolkit_id: "phoebe".to_string(),
-        native_engine: "cgs-core::phoebe_toolkit (Rust)".to_string(),
+        native_engine: "Analytical Preview (cgs-core::phoebe_toolkit Rust)".to_string(),
         native_available: true,
         external_available: false,
         phoebe_available: false,
         phoebe_version: None,
         scipy_available: false,
         emcee_available: false,
+        env_group,
+        mode: "analytical_preview".to_string(),
+        message: "Upstream PHOEBE not installed in managed dyn env; running Analytical Preview (Native Rust) with run_phoebe.py export.".to_string(),
         install_command: "pip install phoebe".to_string(),
         probe_cached: cached,
     }
 }
 
-/// Run a bounded-timeout (`<= 3s`) read-only subprocess probe, killing and reaping on timeout.
-fn run_bounded_python_probe(timeout: Duration) -> Option<RawPyProbe> {
+/// Run a bounded-timeout (`<= 3s`) read-only subprocess probe against the resolved
+/// Python interpreter, killing and reaping on timeout.
+fn run_bounded_python_probe(
+    python_exe: &str,
+    env_group: Option<&str>,
+    timeout: Duration,
+) -> Option<RawPyProbe> {
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def pkg_ver(name):
     if iu.find_spec(name) is None:
@@ -1576,7 +2362,18 @@ print(json.dumps({
     "emcee": iu.find_spec("emcee") is not None,
 }))"#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
+    if env_group.is_some() {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     cmd.args(["-I", "-c", PROBE_CODE]);
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
@@ -1592,13 +2389,23 @@ print(json.dumps({
     serde_json::from_str::<RawPyProbe>(stdout_buf.trim()).ok()
 }
 
-/// Detect optional local Python `phoebe` installation with a 60s TTL cache and `<= 3s` timeout.
+/// Detect optional local Python `phoebe` installation using a resolved/managed Python
+/// interpreter with a 60s TTL cache (keyed by interpreter + env_group) and `<= 3s` timeout.
 /// Never exposes `sys.executable` or any host filesystem paths.
-pub fn detect_phoebe_bridge() -> PhoebeBridgeStatus {
+pub fn detect_phoebe_bridge_with_python(
+    python_exe: Option<&str>,
+    env_group: Option<&str>,
+) -> PhoebeBridgeStatus {
+    let exe = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3");
+    let group_owned = env_group.map(str::to_string);
+
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached_status)) = *guard {
-            if ts.elapsed() < PROBE_CACHE_TTL {
+        if let Some((ref cached_exe, ref cached_grp, ts, ref cached_status)) = *guard {
+            if cached_exe == exe && cached_grp == &group_owned && ts.elapsed() < PROBE_CACHE_TTL {
                 let mut out = cached_status.clone();
                 out.probe_cached = true;
                 return out;
@@ -1606,30 +2413,51 @@ pub fn detect_phoebe_bridge() -> PhoebeBridgeStatus {
         }
     }
 
-    let status = match run_bounded_python_probe(PROBE_TIMEOUT) {
+    let status = match run_bounded_python_probe(exe, env_group, PROBE_TIMEOUT) {
         Some(raw) => {
             let phoebe_version = sanitize_version_string(raw.phoebe);
             let phoebe_available = phoebe_version.is_some();
+            let message = if phoebe_available {
+                format!(
+                    "Upstream PHOEBE {} ready; /api/toolkits/phoebe/run executes real upstream PHOEBE.",
+                    phoebe_version.as_deref().unwrap_or("detected")
+                )
+            } else {
+                "Upstream PHOEBE not installed in managed dyn env; running Analytical Preview (Native Rust) with run_phoebe.py export.".to_string()
+            };
             PhoebeBridgeStatus {
                 toolkit_id: "phoebe".to_string(),
-                native_engine: "cgs-core::phoebe_toolkit (Rust)".to_string(),
+                native_engine: "Analytical Preview (cgs-core::phoebe_toolkit Rust)".to_string(),
                 native_available: true,
                 external_available: phoebe_available,
                 phoebe_available,
                 phoebe_version,
                 scipy_available: raw.scipy.unwrap_or(false),
                 emcee_available: raw.emcee.unwrap_or(false),
+                env_group: group_owned.clone(),
+                mode: if phoebe_available {
+                    "upstream".to_string()
+                } else {
+                    "analytical_preview".to_string()
+                },
+                message,
                 install_command: "pip install phoebe".to_string(),
                 probe_cached: false,
             }
         }
-        None => native_only_bridge_status(false),
+        None => native_only_bridge_status(false, group_owned.clone()),
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((exe.to_string(), group_owned, Instant::now(), status.clone()));
     }
     status
+}
+
+/// Detect optional local Python `phoebe` installation using the default `python3` interpreter.
+/// Prefer `detect_phoebe_bridge_with_python` when a managed env interpreter is known.
+pub fn detect_phoebe_bridge() -> PhoebeBridgeStatus {
+    detect_phoebe_bridge_with_python(None, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,5 +2908,162 @@ mod tests {
             res.derived.mass_function_msun,
             ref_mf
         );
+    }
+
+    #[test]
+    fn test_outer_roche_lobe_reaches_l2_without_truncation_at_low_and_high_q() {
+        // At q = 0.1, 1 - x_l1 ~ 0.2825 while x_l2 - 1 ~ 0.325.
+        // Previously r_max = 1 - x_l1 truncated lobe2_contour and Contact secondary_contour.
+        for &q in &[0.1_f64, 0.25, 1.0, 2.5] {
+            let x_l1 = solve_x_l1(q);
+            let x_l2 = solve_x_l2(q);
+            let x_l3 = solve_x_l3(q);
+            if q <= 1.0 {
+                assert!(x_l2 > 1.0 && x_l3 < 0.0, "q={q}: x_l2={x_l2}, x_l3={x_l3}");
+            } else {
+                assert!(x_l2 < 0.0 && x_l3 > 1.0, "q={q}: x_l2={x_l2}, x_l3={x_l3}");
+            }
+
+            // Detached/critical lobe: verify potential accuracy on ALL contour points
+            let mut det = PhoebeRunRequest::from_preset("detached_kepler");
+            det.mass_ratio_q = q;
+            det.eccentricity = 0.0;
+            let det_res = run_phoebe_toolkit(&det).expect("detached run");
+            for pt in &det_res.roche.lobe1_contour {
+                let om = roche_potential(pt.x, pt.y, 0.0, q);
+                let rel = (om - det_res.roche.omega_l1).abs() / det_res.roche.omega_l1.abs();
+                assert!(rel < 1e-5, "q={q} lobe1 potential drift {rel} at ({}, {})", pt.x, pt.y);
+            }
+            for pt in &det_res.roche.lobe2_contour {
+                let om = roche_potential(pt.x, pt.y, 0.0, q);
+                let rel = (om - det_res.roche.omega_l1).abs() / det_res.roche.omega_l1.abs();
+                assert!(rel < 1e-5, "q={q} lobe2 potential drift {rel} at ({}, {})", pt.x, pt.y);
+            }
+
+            // High-fillout contact binary (f = 0.95): outer contour must exceed old (1 - x_l1) cap
+            // and satisfy the exact Kopal equipotential omega_common.
+            let mut contact = PhoebeRunRequest::from_preset("contact_wuma");
+            contact.mass_ratio_q = q;
+            contact.fillout_factor = 0.95;
+            let c_res = run_phoebe_toolkit(&contact).expect("contact run");
+            if q < 1.0 {
+                let max_x = c_res
+                    .roche
+                    .secondary_contour
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    max_x > 1.0 + (1.0 - x_l1),
+                    "q={q}: contact secondary outer x={max_x} was truncated at 1+(1-x_l1)={}",
+                    1.0 + (1.0 - x_l1)
+                );
+                let om_at_max = roche_potential(max_x, 0.0, 0.0, q);
+                let rel = (om_at_max - c_res.roche.omega2).abs() / c_res.roche.omega2.abs();
+                assert!(
+                    rel < 1e-6,
+                    "q={q}: outer contact secondary point ({max_x}) potential drift {rel}"
+                );
+                // Critical L2 equipotential itself reaches x_l2 within 1e-4
+                let l2_outer = trace_roche_contour_bounded(
+                    1.0,
+                    c_res.roche.omega_l2,
+                    q,
+                    1.0 - x_l1,
+                    x_l2 - 1.0,
+                    72,
+                );
+                let l2_max_x = l2_outer
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    (x_l2 - l2_max_x).abs() < 1e-3,
+                    "q={q}: L2 contour outer x={l2_max_x} did not reach x_l2={x_l2}"
+                );
+            } else if q > 1.0 {
+                let min_x = c_res
+                    .roche
+                    .primary_contour
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    min_x < -x_l1,
+                    "q={q}: contact primary outer x={min_x} was truncated at -x_l1={}",
+                    -x_l1
+                );
+                let om_at_min = roche_potential(min_x, 0.0, 0.0, q);
+                let rel = (om_at_min - c_res.roche.omega1).abs() / c_res.roche.omega1.abs();
+                assert!(
+                    rel < 1e-6,
+                    "q={q}: outer contact primary point ({min_x}) potential drift {rel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_observed_lc_rv_upload_and_real_chi2_evaluation() {
+        let base_req = PhoebeRunRequest::from_preset("detached_kepler");
+        let base_res = run_phoebe_toolkit(&base_req).expect("base run");
+        assert_eq!(base_res.engine_mode, "analytical_preview");
+        assert_eq!(base_res.engine_used, "native_rust_preview");
+        assert!(base_res.observed_comparison.is_none());
+
+        // Build a CSV matching the model at 10 phases, then another with a +0.10 flux offset
+        let mut csv_match = String::from("phase,flux,err,rv1_kms,rv2_kms,rv_err\n");
+        let mut csv_bad = String::from("phase,flux,err,rv1_kms,rv2_kms,rv_err\n");
+        for i in (0..base_res.light_curve.len()).step_by(20) {
+            let lc = &base_res.light_curve[i];
+            let rv = &base_res.rv_curve[i];
+            csv_match.push_str(&format!(
+                "{:.6},{:.6},0.01,{:.4},{:.4},2.0\n",
+                lc.phase, lc.flux_norm, rv.rv1_kms, rv.rv2_kms
+            ));
+            csv_bad.push_str(&format!(
+                "{:.6},{:.6},0.01,{:.4},{:.4},2.0\n",
+                lc.phase,
+                lc.flux_norm + 0.10,
+                rv.rv1_kms + 25.0,
+                rv.rv2_kms - 25.0
+            ));
+        }
+
+        let parsed_match =
+            parse_observed_phoebe_table("good.csv", &csv_match, Some(base_req.period_days), None)
+                .expect("parse good csv");
+        assert!(parsed_match.observed_lc.len() >= 10);
+        assert!(parsed_match.observed_rv.len() >= 10);
+
+        let mut req_good = base_req.clone();
+        req_good.observed_lc = Some(parsed_match.observed_lc);
+        req_good.observed_rv = Some(parsed_match.observed_rv);
+        req_good.observed_dataset_name = Some("good".to_string());
+        let res_good = run_phoebe_toolkit(&req_good).expect("good obs run");
+        let cmp_good = res_good.observed_comparison.as_ref().expect("comparison");
+        assert!(cmp_good.lc_reduced_chi2.unwrap() < 1e-6);
+        assert!(cmp_good.rv_reduced_chi2.unwrap() < 1e-6);
+
+        let parsed_bad =
+            parse_observed_phoebe_table("bad.csv", &csv_bad, Some(base_req.period_days), None)
+                .expect("parse bad csv");
+        let mut req_bad = base_req.clone();
+        req_bad.observed_lc = Some(parsed_bad.observed_lc);
+        req_bad.observed_rv = Some(parsed_bad.observed_rv);
+        req_bad.observed_dataset_name = Some("bad".to_string());
+        let res_bad = run_phoebe_toolkit(&req_bad).expect("bad obs run");
+        let cmp_bad = res_bad.observed_comparison.as_ref().expect("comparison");
+        assert!(
+            cmp_bad.lc_reduced_chi2.unwrap() > 100.0,
+            "expected large chi2 for shifted flux, got {:?}",
+            cmp_bad.lc_reduced_chi2
+        );
+        assert!(
+            cmp_bad.rv_reduced_chi2.unwrap() > 100.0,
+            "expected large rv chi2 for shifted RVs, got {:?}",
+            cmp_bad.rv_reduced_chi2
+        );
+        assert!((res_bad.derived.lc_reduced_chi2 - cmp_bad.lc_reduced_chi2.unwrap()).abs() < 1e-12);
     }
 }
