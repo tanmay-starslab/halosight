@@ -82,7 +82,6 @@
 .modal-backdrop > [class$='-card'] > .of-grid,
 .modal-backdrop > .labs-hub-window > .labs-hub-body,
 .arch-backdrop > .arch-card > .arch-body,
-.ion-zoom-backdrop > .ion-zoom-card > .ion-zoom-body,
 .vo-backdrop > .vo-card > .vo-body {
   flex: 1 1 auto;
   min-height: 0;

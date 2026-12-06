@@ -7735,6 +7735,7 @@ with h5py.File(path, "w") as f:
             "observed_counts_per_s_kev": [1.0, 2.0, 3.0]
         });
         let resp_bad = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7746,6 +7747,39 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Valid custom observed_counts_per_s_kev fitting with chi2 and galaxy_cluster preset
+        let obs_rates: Vec<f64> = (0..60).map(|i| 0.5 / (0.3 + 0.15 * i as f64)).collect();
+        let custom_payload = serde_json::json!({
+            "preset": "galaxy_cluster",
+            "instrument": "xrism_resolve",
+            "statistic": "chi2",
+            "exposure_ks": 80.0,
+            "num_bins": 60,
+            "run_fit": true,
+            "observed_counts_per_s_kev": obs_rates
+        });
+        let resp_custom = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/xspec/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(custom_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_custom.status(), StatusCode::OK);
+        let body_custom = resp_custom.into_body().collect().await.unwrap().to_bytes();
+        let jc: serde_json::Value = serde_json::from_slice(&body_custom).unwrap();
+        assert_eq!(jc["preset"], "galaxy_cluster");
+        assert_eq!(jc["statistic"], "chi2");
+        assert_eq!(jc["spectrum"].as_array().unwrap().len(), 60);
+        // Inactive power-law gamma must not be perturbed on galaxy_cluster
+        assert!((jc["fitted_params"]["pl_gamma"].as_f64().unwrap() - 1.8).abs() < 1e-12);
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("abund angr"));
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("xsect bcmc"));
     }
 
     #[tokio::test]
@@ -9982,6 +10016,7 @@ with h5py.File(path, "w") as f:
             .with_live_token("separate-live-tok");
         let split_app = build_router(split_state);
         let ws_split_rejected = split_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/ws/live")
@@ -9996,6 +10031,73 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(ws_split_rejected.status(), StatusCode::UNAUTHORIZED);
+
+        // Distinct live_token MUST succeed on /ws/live via ?token= and Authorization: Bearer
+        // without deadlocking against auth_token_middleware.
+        let ws_split_query_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_query_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live?token=separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        let ws_split_bearer_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_bearer_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live with Bearer separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        // Distinct live_token must still NOT authorize regular /api/* routes.
+        let api_with_live_tok = split_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_with_live_tok.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn generate_embed_auth_ticket_returns_unique_64_hex() {
+        let t1 = generate_embed_auth_ticket().expect("embed ticket 1");
+        let t2 = generate_embed_auth_ticket().expect("embed ticket 2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(t2.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
     }
 
     /// Issue #1697 & #1770: `/auth/embed` behind TRUSTED HTTPS proxies (`X-Forwarded-Proto: https` or

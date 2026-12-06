@@ -107,6 +107,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "skirt",
     "radex",
     "galfit",
+    "statmorph",
     "eazy-sextractor",
     "sep",
     "mesa",

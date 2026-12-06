@@ -2,8 +2,7 @@
  * Wave 58B: Exoplanet Atmospheric Spectroscopy & JWST Biosignatures Studio
  * ============================================================================ */
 .exospec-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .exospec-card {

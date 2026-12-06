@@ -8,10 +8,11 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="docs-topbar">
     <div class="topbar-left">
       <button type="button" id="menu-toggle" class="menu-btn" aria-label="Toggle documentation navigation" aria-expanded="false" aria-controls="docs-sidebar">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
           <line x1="4" y1="7" x2="20" y2="7"></line>
           <line x1="4" y1="12" x2="20" y2="12"></line>
           <line x1="4" y1="17" x2="20" y2="17"></line>
@@ -31,7 +32,7 @@
     <div class="search-wrap" role="search">
       <div class="search-input-row">
         <span class="search-icon" aria-hidden="true">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7"></circle>
             <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
           </svg>
@@ -40,13 +41,18 @@
           id="docs-search"
           class="search-input"
           type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="search-results"
+          aria-expanded="false"
           placeholder="Search docs, toolkits, CLI, API, benchmarks..."
           autocomplete="off"
           aria-label="Search HaloSight documentation"
         >
         <span class="search-kbd" aria-hidden="true">/</span>
       </div>
-      <div id="search-results" class="search-results" hidden></div>
+      <div id="search-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="search-results" class="search-results" role="listbox" aria-label="Documentation search results" hidden></div>
     </div>
 
     <div class="topbar-actions">
@@ -129,8 +135,8 @@
         <ul class="toc-list">
           <li><a class="toc-link" href="#sdk-cli-mcp-api">SDK, CLI, MCP &amp; REST API</a></li>
           <li><a class="toc-link toc-sub" href="#python-sdk">Python SDK &amp; JupyterLab</a></li>
-          <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (28 Subcommands)</a></li>
-          <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (38 Tools)</a></li>
+          <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (31 Subcommands)</a></li>
+          <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (49 Tools)</a></li>
           <li><a class="toc-link toc-sub" href="#rest-api">REST API Reference</a></li>
         </ul>
       </div>
@@ -148,7 +154,7 @@
 
     <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main" tabindex="-1">
       <article class="docs-content">
         <section id="overview" class="docs-hero doc-section" data-keywords="halosight overview architecture rust webgl2 tauri cgm ism icm igm">
           <span class="docs-eyebrow">Astrophysics Workbench Documentation</span>
@@ -164,11 +170,11 @@
               <div class="stat-label">Dual-Engine Astronomy Toolkits</div>
             </div>
             <div class="stat-card">
-              <div class="stat-value">28</div>
+              <div class="stat-value">31</div>
               <div class="stat-label">cgs-cli Subcommands</div>
             </div>
             <div class="stat-card">
-              <div class="stat-value">38</div>
+              <div class="stat-value">49</div>
               <div class="stat-label">MCP Agent Tools</div>
             </div>
             <div class="stat-card">
@@ -297,9 +303,9 @@ ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;com
             <table>
               <thead>
                 <tr>
-                  <th>Environment Variable</th>
-                  <th>Default</th>
-                  <th>Purpose</th>
+                  <th scope="col">Environment Variable</th>
+                  <th scope="col">Default</th>
+                  <th scope="col">Purpose</th>
                 </tr>
               </thead>
               <tbody>
@@ -358,10 +364,10 @@ ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;com
             <table>
               <thead>
                 <tr>
-                  <th>LOD Tier</th>
-                  <th>Latency &amp; Footprint</th>
-                  <th>Data Source &amp; Resolution</th>
-                  <th>Offline Behavior</th>
+                  <th scope="col">LOD Tier</th>
+                  <th scope="col">Latency &amp; Footprint</th>
+                  <th scope="col">Data Source &amp; Resolution</th>
+                  <th scope="col">Offline Behavior</th>
                 </tr>
               </thead>
               <tbody>
@@ -459,9 +465,9 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
             <table>
               <thead>
                 <tr>
-                  <th>Scale</th>
-                  <th>Physical Regime</th>
-                  <th>Supported Simulation Suites &amp; Formats</th>
+                  <th scope="col">Scale</th>
+                  <th scope="col">Physical Regime</th>
+                  <th scope="col">Supported Simulation Suites &amp; Formats</th>
                 </tr>
               </thead>
               <tbody>
@@ -550,9 +556,9 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
             <table>
               <thead>
                 <tr>
-                  <th>Mode / Format</th>
-                  <th>Physical Invariant</th>
-                  <th>Primary Scientific Use Case</th>
+                  <th scope="col">Mode / Format</th>
+                  <th scope="col">Physical Invariant</th>
+                  <th scope="col">Primary Scientific Use Case</th>
                 </tr>
               </thead>
               <tbody>
@@ -672,17 +678,19 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
           <p>
             Every toolkit implements a uniform HTTP contract (<code>GET /api/toolkits/&lt;slug&gt;/status</code> and
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>). Run computes with the pure-Rust kernel in <code>cgs-core</code>
-            and reports it in <code>engine_used</code>. Each run also returns a reproducible upstream script; only pyneb and
-            rbcodes can hand the run itself to the upstream package. The Upstream workbenches call an installed package where
+            and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
+            a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
+            <code>ppxf</code>, and <code>radex</code> can hand the run itself to the upstream package on
+            <code>POST /api/toolkits/&lt;slug&gt;/run</code>. The Upstream workbenches call an installed package where
             they have a run path for it and report which engine ran in <code>engine_mode</code>.
           </p>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Science Domain</th>
-                  <th>Count</th>
-                  <th>Canonical Toolkit Slugs</th>
+                  <th scope="col">Science Domain</th>
+                  <th scope="col">Count</th>
+                  <th scope="col">Canonical Toolkit Slugs</th>
                 </tr>
               </thead>
               <tbody>
@@ -760,9 +768,9 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             <table>
               <thead>
                 <tr>
-                  <th>Instrument Preset</th>
-                  <th>Bandpass &amp; Regime</th>
-                  <th>Typical CGM / ISM / ICM Science Targets</th>
+                  <th scope="col">Instrument Preset</th>
+                  <th scope="col">Bandpass &amp; Regime</th>
+                  <th scope="col">Typical CGM / ISM / ICM Science Targets</th>
                 </tr>
               </thead>
               <tbody>
@@ -829,7 +837,7 @@ cgs orchestrator</code></pre>
         </section>
 
         <!-- SECTION 6: PYTHON SDK, CLI, MCP SERVER & REST API -->
-        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 28 subcommands completions mcp server 38 tools rest api reference websocket json-rpc">
+        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 31 subcommands completions mcp server 49 tools rest api reference websocket json-rpc">
           <h2>6. Python SDK, <code>cgs-cli</code>, MCP Server &amp; REST API</h2>
 
           <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
@@ -855,19 +863,23 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     widget = cgs.jupyter_widget(height=640)</code></pre>
           </div>
 
-          <h3 id="cgs-cli"><code>cgs-cli</code> (28 Subcommands &amp; Shell Completions)</h3>
+          <h3 id="cgs-cli"><code>cgs-cli</code> (31 Subcommands &amp; Shell Completions)</h3>
           <p>
             The headless Rust CLI (<code>cgs</code>) executes direct <code>cgs-core</code> computations, batch surveys,
             voxelization, benchmarks, and server management without requiring a browser.
           </p>
-          <div class="tag-list" aria-label="All 28 cgs-cli subcommands">
-            <span class="tag">serve</span><span class="tag">bench</span><span class="tag">raycast</span><span class="tag">radial-stats</span>
-            <span class="tag">grizli</span><span class="tag">galapy</span><span class="tag">galax</span><span class="tag">halox</span>
-            <span class="tag">dsps</span><span class="tag">powderday</span><span class="tag">msaexp</span><span class="tag">pyigm</span>
-            <span class="tag">pianistpy</span><span class="tag">agama</span><span class="tag">linetools</span><span class="tag">rascas</span>
-            <span class="tag">smart</span><span class="tag">voigtfit</span><span class="tag">thor</span><span class="tag">rbcodes</span>
-            <span class="tag">toolkit</span><span class="tag">maps</span><span class="tag">camels</span><span class="tag">voxelize</span>
-            <span class="tag">completions</span><span class="tag">backends</span><span class="tag">cluster</span><span class="tag">orchestrator</span>
+          <div class="tag-list" aria-label="All 31 cgs-cli subcommands">
+            <span class="tag">serve</span><span class="tag">build-index</span><span class="tag">bench</span>
+            <span class="tag">raycast</span><span class="tag">radial-stats</span><span class="tag">grizli</span>
+            <span class="tag">galapy</span><span class="tag">galax</span><span class="tag">halox</span>
+            <span class="tag">dsps</span><span class="tag">powderday</span><span class="tag">msaexp</span>
+            <span class="tag">pyigm</span><span class="tag">pianistpy</span><span class="tag">agama</span>
+            <span class="tag">linetools</span><span class="tag">rascas</span><span class="tag">smart</span>
+            <span class="tag">voigtfit</span><span class="tag">thor</span><span class="tag">rbcodes</span>
+            <span class="tag">toolkit</span><span class="tag">maps</span><span class="tag">camels</span>
+            <span class="tag">voxelize</span><span class="tag">completions</span><span class="tag">backends</span>
+            <span class="tag">cluster</span><span class="tag">orchestrator</span><span class="tag">envs</span>
+            <span class="tag">labs</span>
           </div>
           <div class="code-block" data-lang="bash">
             <pre><code># Cast a 3D SALSA Voronoi sightline and emit an ApJ-formatted LaTeX table
@@ -877,31 +889,37 @@ cgs raycast --snapshot demo-cgm --origin 25,0,-200 --direction 0,0,1 --length 40
 cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
-          <h3 id="mcp-server">Model Context Protocol (MCP) Server (38 Tools)</h3>
+          <h3 id="mcp-server">Model Context Protocol (MCP) Server (49 Tools)</h3>
           <p>
-            Run <code>python3 scripts/cgs_mcp_server.py</code> to expose all <strong>38 HaloSight MCP tools</strong> over stdio
+            Run <code>python3 scripts/cgs_mcp_server.py</code> to expose all <strong>49 HaloSight MCP tools</strong> over stdio
             JSON-RPC to Claude Desktop, Claude Code, Cursor, or custom scientific agents:
           </p>
-          <div class="tag-list" aria-label="All 38 MCP server tools">
-            <span class="tag">halosight_agent_plan_and_run</span><span class="tag">halosight_camels_analyze</span>
-            <span class="tag">halosight_camels_export</span><span class="tag">halosight_obs_archive_catalog</span>
-            <span class="tag">halosight_obs_archive_fetch</span><span class="tag">halosight_toolkit_status</span>
-            <span class="tag">halosight_toolkit_run</span><span class="tag">halosight_dsps_run</span>
-            <span class="tag">halosight_galapy_run</span><span class="tag">halosight_galax_run</span>
-            <span class="tag">halosight_halox_run</span><span class="tag">halosight_powderday_run</span>
-            <span class="tag">halosight_pyigm_run</span><span class="tag">halosight_grizli_run</span>
-            <span class="tag">halosight_linetools_run</span><span class="tag">halosight_rascas_run</span>
-            <span class="tag">halosight_thor_run</span><span class="tag">halosight_smart_run</span>
-            <span class="tag">halosight_pianistpy_run</span><span class="tag">halosight_voigtfit_run</span>
-            <span class="tag">halosight_msaexp_run</span><span class="tag">halosight_rbcodes_run</span>
-            <span class="tag">halosight_agama_run</span><span class="tag">halosight_jwst_nebular_presets</span>
-            <span class="tag">halosight_jwst_nebular_analyze</span><span class="tag">halosight_maps_render</span>
-            <span class="tag">halosight_maps_fits</span><span class="tag">halosight_maps_panel_grid</span>
-            <span class="tag">halosight_ai_tasks</span><span class="tag">halosight_ai_task_cancel</span>
-            <span class="tag">halosight_backends_status</span><span class="tag">halosight_cluster_status</span>
-            <span class="tag">halosight_orchestrator_templates</span><span class="tag">halosight_yt_workbench_status</span>
-            <span class="tag">halosight_upstream_spec_status</span><span class="tag">halosight_upstream_rt_status</span>
-            <span class="tag">halosight_upstream_dynamics_status</span><span class="tag">halosight_upstream_sed_status</span>
+          <div class="tag-list" aria-label="All 49 MCP server tools">
+            <span class="tag">halosight_agent_plan_and_run</span><span class="tag">halosight_ai_tasks</span>
+            <span class="tag">halosight_ai_task_cancel</span><span class="tag">halosight_backends_status</span>
+            <span class="tag">halosight_cluster_status</span><span class="tag">halosight_orchestrator_templates</span>
+            <span class="tag">halosight_yt_workbench_status</span><span class="tag">halosight_upstream_spec_status</span>
+            <span class="tag">halosight_upstream_rt_status</span><span class="tag">halosight_upstream_dynamics_status</span>
+            <span class="tag">halosight_upstream_sed_status</span><span class="tag">halosight_envs_status</span>
+            <span class="tag">halosight_envs_action</span><span class="tag">halosight_envs_op_cancel</span>
+            <span class="tag">halosight_labs_list</span><span class="tag">halosight_lab_run</span>
+            <span class="tag">halosight_lab_job_status</span><span class="tag">halosight_lab_job_cancel</span>
+            <span class="tag">halosight_obs_archive_catalog</span><span class="tag">halosight_obs_archive_fetch</span>
+            <span class="tag">halosight_jwst_nebular_presets</span><span class="tag">halosight_jwst_nebular_analyze</span>
+            <span class="tag">halosight_camels_analyze</span><span class="tag">halosight_camels_export</span>
+            <span class="tag">halosight_maps_render</span><span class="tag">halosight_maps_fits</span>
+            <span class="tag">halosight_maps_panel_grid</span><span class="tag">halosight_export_fits_2d</span>
+            <span class="tag">halosight_export_fits_cube</span><span class="tag">halosight_spectrum_export</span>
+            <span class="tag">halosight_raycast_two_point</span><span class="tag">halosight_toolkit_status</span>
+            <span class="tag">halosight_toolkit_run</span><span class="tag">halosight_agama_run</span>
+            <span class="tag">halosight_dsps_run</span><span class="tag">halosight_galapy_run</span>
+            <span class="tag">halosight_galax_run</span><span class="tag">halosight_grizli_run</span>
+            <span class="tag">halosight_halox_run</span><span class="tag">halosight_linetools_run</span>
+            <span class="tag">halosight_msaexp_run</span><span class="tag">halosight_pianistpy_run</span>
+            <span class="tag">halosight_powderday_run</span><span class="tag">halosight_pyigm_run</span>
+            <span class="tag">halosight_rascas_run</span><span class="tag">halosight_rbcodes_run</span>
+            <span class="tag">halosight_smart_run</span><span class="tag">halosight_thor_run</span>
+            <span class="tag">halosight_voigtfit_run</span>
           </div>
 
           <h3 id="rest-api">REST API &amp; WebSocket Reference</h3>
@@ -909,9 +927,9 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             <table>
               <thead>
                 <tr>
-                  <th>Endpoint</th>
-                  <th>Method</th>
-                  <th>Description</th>
+                  <th scope="col">Endpoint</th>
+                  <th scope="col">Method</th>
+                  <th scope="col">Description</th>
                 </tr>
               </thead>
               <tbody>
@@ -1001,8 +1019,8 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
               <p>Bundles publication-ready figures (PNG/SVG), WCS-tagged FITS spectra and 2D maps, ApJ-formatted LaTeX tables, context-aware Auto-BibTeX citations, and a self-contained Python reproduction script.</p>
             </div>
             <div class="info-card">
-              <h4>Shareable <code>.halosight.json</code></h4>
-              <p>SHA-256 fingerprinted session state capturing active snapshot provenance, 3D camera, transfer function, sightline geometry, Voigt fit components, and toolkit parameters (<code>POST /api/vo/session/export</code>).</p>
+              <h4>Shareable <code>.halosight.json</code> &amp; <code>.cgs.json</code></h4>
+              <p>Portable client workspace sessions (<code>.halosight.json</code>, schema <code>halosight.workspace-session</code>) capture active object, 3D camera, transfer function, sightline geometry, and UI state, while <code>POST /api/vo/session/export</code> produces SHA-256 fingerprinted <code>.cgs.json</code> (<code>CgsSessionBundleV1</code>) Virtual Observatory session bundles.</p>
             </div>
           </div>
 
@@ -1017,9 +1035,9 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             <table>
               <thead>
                 <tr>
-                  <th>Benchmark Suite</th>
-                  <th>Reference Standard</th>
-                  <th>Validated Physics &amp; Observables</th>
+                  <th scope="col">Benchmark Suite</th>
+                  <th scope="col">Reference Standard</th>
+                  <th scope="col">Validated Physics &amp; Observables</th>
                 </tr>
               </thead>
               <tbody>

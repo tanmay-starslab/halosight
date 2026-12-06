@@ -230,7 +230,7 @@ fn validate_mcmc_sim_toolkit(raw: &str) -> Result<&'static str, String> {
 fn toolkit_env_lookup_key(toolkit: &str) -> &str {
     match toolkit {
         "emcee-dynesty" => "emcee-dynesty",
-        "galfit" => "statmorph",
+        "galfit" => "galfit",
         "eazy-sextractor" => "eazy-sextractor",
         "swift" => "swiftsimio",
         "enzo-grackle" => "yt",
@@ -882,7 +882,77 @@ mod tests {
         let resp_ext = app.clone().oneshot(bad_ext).await.unwrap();
         assert_eq!(resp_ext.status(), StatusCode::BAD_REQUEST);
 
-        // 4. eazy-sextractor CSV photometry inspect-upload
+        // 4. GALFIT inspect-upload on a 2D FITS cutout
+        let mut fits_bytes = Vec::with_capacity(5760);
+        for card in [
+            format!("{:<80}", "SIMPLE  =                    T / standard FITS"),
+            format!("{:<80}", "BITPIX  =                    8 / byte"),
+            format!("{:<80}", "NAXIS   =                    2 / 2D"),
+            format!("{:<80}", "NAXIS1  =                   16 / width"),
+            format!("{:<80}", "NAXIS2  =                   16 / height"),
+            format!("{:<80}", "END"),
+        ] {
+            fits_bytes.extend_from_slice(card.as_bytes());
+        }
+        fits_bytes.resize(2880, b' ');
+        fits_bytes.resize(5760, 0);
+        const B64_TBL: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut fits_b64 = String::with_capacity(fits_bytes.len().div_ceil(3) * 4);
+        for chunk in fits_bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            fits_b64.push(B64_TBL[((n >> 18) & 63) as usize] as char);
+            fits_b64.push(B64_TBL[((n >> 12) & 63) as usize] as char);
+            fits_b64.push(if chunk.len() > 1 { B64_TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+            fits_b64.push(if chunk.len() > 2 { B64_TBL[(n & 63) as usize] as char } else { '=' });
+        }
+        let galfit_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "galfit",
+                    "filename": "cutout.fits",
+                    "content_base64": fits_b64
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_gf = app.clone().oneshot(galfit_inspect).await.unwrap();
+        assert_eq!(resp_gf.status(), StatusCode::OK);
+        let gf_body = resp_gf.into_body().collect().await.unwrap().to_bytes();
+        let gf_val: Value = serde_json::from_slice(&gf_body).unwrap();
+        assert_eq!(gf_val["format"], "fits");
+        assert_eq!(gf_val["header_cards"]["NAXIS1"], "16");
+
+        // 5. GALFIT upstream-run endpoint accepts preset params and returns honest engine_mode
+        let galfit_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "galfit",
+                    "params": { "preset": "exp_disk_n1", "psf_fwhm_px": 2.0, "snr": 80.0 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_gf_run = app.clone().oneshot(galfit_run).await.unwrap();
+        assert_eq!(resp_gf_run.status(), StatusCode::OK);
+        let gf_run_body = resp_gf_run.into_body().collect().await.unwrap().to_bytes();
+        let gf_run_val: Value = serde_json::from_slice(&gf_run_body).unwrap();
+        assert!(matches!(
+            gf_run_val["engine_mode"].as_str(),
+            Some("upstream") | Some("analytical_preview")
+        ));
+        assert_eq!(gf_run_val["env_group"], "sed");
+
+        // 6. eazy-sextractor CSV photometry inspect-upload
         let ez_csv_req = Request::builder()
             .method("POST")
             .uri("/api/mcmc-sim/inspect-upload")
@@ -903,7 +973,7 @@ mod tests {
         assert_eq!(ez_csv_val["format"], "csv");
         assert_eq!(ez_csv_val["row_count"], 2);
 
-        // 5. eazy-sextractor upstream-run returns honest engine_mode provenance
+        // 7. eazy-sextractor upstream-run returns honest engine_mode provenance
         let ez_run_req = Request::builder()
             .method("POST")
             .uri("/api/mcmc-sim/upstream-run")
