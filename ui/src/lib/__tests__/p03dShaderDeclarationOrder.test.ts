@@ -3,13 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as CGM_FRAG, applyEmissionMode, strictPatch } from '../../../../portals/cgm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as ICM_FRAG } from '../../../../portals/icm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as IGM_FRAG } from '../../../../portals/igm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG as ISM_FRAG } from '../../../../portals/ism/js/raymarch.js';
+import { FRAG as SHARED_FRAG, applyEmissionMode, strictPatch } from '../../../../portals/shared/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
 import { POSTFX_BLIT_FRAGMENT } from '../../../../portals/cgm/js/renderStudioCompat.js';
 
@@ -114,7 +108,7 @@ function buildPatchedCgmFragmentShader(): string {
   assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate shader patch block in portals/cgm/js/viewer3d.js');
 
   const patchBlock = viewerSrc.slice(startIdx, endIdx);
-  const RM = { material: { fragmentShader: String(CGM_FRAG) } };
+  const RM = { material: { fragmentShader: String(SHARED_FRAG) } };
   const U: Record<string, unknown> = {};
   const T = {
     Vector3: class Vector3 {
@@ -161,8 +155,8 @@ test('P0 3D shader regression: blitMat and POSTFX_BLIT_FRAGMENT obey GLSL3 decla
   assertGlslDeclarationBeforeUse('renderStudioCompat/POSTFX_BLIT_FRAGMENT', String(POSTFX_BLIT_FRAGMENT));
 });
 
-test('P0 3D shader regression: ICM, IGM, and ISM base raymarch shaders obey GLSL3 declaration-before-use', () => {
-  assertGlslDeclarationBeforeUse('icm/raymarch.FRAG', String(ICM_FRAG));
-  assertGlslDeclarationBeforeUse('igm/raymarch.FRAG', String(IGM_FRAG));
-  assertGlslDeclarationBeforeUse('ism/raymarch.FRAG', String(ISM_FRAG));
+test('P0 3D shader regression: shared, shift (ICM/IGM), and cloudy (ISM) raymarch shaders obey GLSL3 declaration-before-use', () => {
+  assertGlslDeclarationBeforeUse('shared/raymarch.FRAG', String(SHARED_FRAG));
+  assertGlslDeclarationBeforeUse('shared/raymarch.shift', applyEmissionMode(String(SHARED_FRAG), 'shift'));
+  assertGlslDeclarationBeforeUse('shared/raymarch.cloudy', applyEmissionMode(String(SHARED_FRAG), 'cloudy'));
 });

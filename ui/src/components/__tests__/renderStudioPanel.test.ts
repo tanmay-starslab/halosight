@@ -532,7 +532,7 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
     assert.ok(viewerSrc.includes('vec3 cDir = mix(d, vec3(1e-12)'), 'viewer3d.js clip slab must guard zero ray direction');
     assert.ok(viewerSrc.includes('compositePostFxToCanvas'), 'viewer3d.js must expose compositePostFxToCanvas');
     assert.ok(unifiedSrc.includes('compositePostFxToCanvas'), 'unified3d/index.html must bake Post-FX into captures');
-    const exportSrc = readFileSync(resolve(process.cwd(), '../portals/cgm/js/export3d.js'), 'utf8');
+    const exportSrc = readFileSync(resolve(process.cwd(), '../portals/shared/js/export3d.js'), 'utf8');
     assert.ok(exportSrc.includes('compositePostFxToCanvas'), 'export3d.js must bake Post-FX into high-DPI exports');
   });
 
