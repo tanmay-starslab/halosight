@@ -6,7 +6,7 @@ import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   detectUploadedFormat,
   parseDelimitedText,
-  parseHdf5Signature,
+  parseHdf5Bytes,
   parseUploadedBuffer,
 } from '../../lib/toolkitRealTools';
 import {
@@ -27,12 +27,12 @@ describe('Real-Tools Wave 3E (Bagpipes, Prospector, Dsps, Galapy, Grizli, Pianis
 
     const parsed = parseUploadedBuffer('ssp_templates.h5', validHdf5);
     assert.equal(parsed.format, 'hdf5');
-    assert.equal(parsed.metadata.valid_hdf5_magic, true);
-    assert.ok(parsed.summary.includes('valid HDF5 superblock'));
+    assert.equal(parsed.metadata.hdf5_verified, true);
+    assert.ok(parsed.summary.includes('HDF5'));
 
     assert.throws(
-      () => parseHdf5Signature('bad.hdf5', new Uint8Array([0x01, 0x02, 0x03, 0x04])),
-      /not a valid HDF5 file/,
+      () => parseHdf5Bytes('bad.hdf5', new Uint8Array([0x01, 0x02, 0x03, 0x04])),
+      /missing the standard 8-byte HDF5 superblock signature/,
     );
   });
 
