@@ -222,7 +222,7 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     // Copied MCP manifest excludes disabled tools
     const manifest: AiToolsManifest = {
       schema_version: '2025-03-26',
-      server: 'cosmic-gas-studio/test',
+      server: 'halosight/test',
       mcp_compatible: true,
       tools: [
         {
