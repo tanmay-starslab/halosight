@@ -673,7 +673,7 @@ fn build_hdu_bytes(
         cards.push(card_string(CTYPE_KW[i], ct, CTYPE_COMMENT[i]));
         cards.push(card_float(CRPIX_KW[i], crpix, CRPIX_COMMENT[i]));
         cards.push(card_float(CRVAL_KW[i], crval, CRVAL_COMMENT[i]));
-        if valid_cd.is_none() || i >= 2 {
+        if valid_cd.is_none() {
             cards.push(card_float(CDELT_KW[i], cdelt, CDELT_COMMENT[i]));
         }
         cards.push(card_string(CUNIT_KW[i], cu, CUNIT_COMMENT[i]));
@@ -683,6 +683,14 @@ fn build_hdu_bytes(
         cards.push(card_float("CD1_2", cd12, "WCS linear transformation matrix (1,2)"));
         cards.push(card_float("CD2_1", cd21, "WCS linear transformation matrix (2,1)"));
         cards.push(card_float("CD2_2", cd22, "WCS linear transformation matrix (2,2)"));
+        if naxis >= 3 {
+            let cd33 = if meta.cdelt[2].is_finite() && meta.cdelt[2] != 0.0 {
+                meta.cdelt[2]
+            } else {
+                1.0
+            };
+            cards.push(card_float("CD3_3", cd33, "WCS linear transformation matrix (3,3)"));
+        }
     }
 
     if let Some(z) = meta.redshift.filter(|v| v.is_finite()) {
@@ -959,46 +967,25 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                     }
                 }
                 "REDSHIFT" => {
-                    redshift = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    redshift = parse_fits_f64_token(rhs);
                 }
                 "DATAMIN" => {
-                    datamin = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    datamin = parse_fits_f64_token(rhs);
                 }
                 "DATAMAX" => {
-                    datamax = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    datamax = parse_fits_f64_token(rhs);
                 }
                 "CD1_1" => {
-                    cd11 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd11 = parse_fits_f64_token(rhs);
                 }
                 "CD1_2" => {
-                    cd12 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd12 = parse_fits_f64_token(rhs);
                 }
                 "CD2_1" => {
-                    cd21 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd21 = parse_fits_f64_token(rhs);
                 }
                 "CD2_2" => {
-                    cd22 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd22 = parse_fits_f64_token(rhs);
                 }
                 _ => {
                     if let Some(rest) = kw.strip_prefix("NAXIS") {
@@ -1021,26 +1008,20 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                         }
                     } else if let Some(rest) = kw.strip_prefix("CRPIX") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    crpix_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                crpix_map.push((idx, v));
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CRVAL") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    crval_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                crval_map.push((idx, v));
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CDELT") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    cdelt_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                cdelt_map.push((idx, v));
                             }
                         }
                     }
@@ -1193,8 +1174,23 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
     })
 }
 
+/// Parse a FITS floating-point scalar token, normalizing legacy Fortran `'D'`/`'d'` exponents.
+fn parse_fits_f64_token(rhs: &str) -> Option<f64> {
+    let tok = parse_fits_scalar_token(rhs);
+    if tok.is_empty() {
+        return None;
+    }
+    if let Ok(v) = tok.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    tok.replace(['D', 'd'], "E")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
 /// Round-trip decode helper: validate the Primary HDU header and decode big-endian `BITPIX = -32`
-/// pixels back into a `Vec<f32>`.
+/// pixels back into a `Vec<f32>`, applying non-trivial `BSCALE`/`BZERO` if present.
 pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>), String> {
     let summary = inspect_fits_header(bytes)?;
     if summary.bitpix != -32 {
@@ -1203,6 +1199,26 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
             summary.bitpix
         ));
     }
+    let mut bscale = 1.0_f64;
+    let mut bzero = 0.0_f64;
+    let hdr_bytes = &bytes[..summary.data_offset_bytes];
+    for card_raw in hdr_bytes.chunks_exact(FITS_CARD_BYTES) {
+        if let Ok(card) = std::str::from_utf8(card_raw) {
+            if &card[8..10] == "= " {
+                let kw = card[..8].trim();
+                if kw == "BSCALE" {
+                    if let Some(v) = parse_fits_f64_token(&card[10..]) {
+                        bscale = v;
+                    }
+                } else if kw == "BZERO" {
+                    if let Some(v) = parse_fits_f64_token(&card[10..]) {
+                        bzero = v;
+                    }
+                }
+            }
+        }
+    }
+    let scale_identity = (bscale - 1.0).abs() <= f64::EPSILON && bzero == 0.0;
     let start = summary.data_offset_bytes;
     let count = summary.expected_pixel_count;
     let payload_bytes = count
@@ -1214,7 +1230,12 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
         .ok_or_else(|| "Unexpected EOF decoding FITS f32 payload".to_string())?;
     let mut pixels = Vec::with_capacity(count);
     for &chunk in payload.as_chunks::<4>().0 {
-        pixels.push(f32::from_be_bytes(chunk));
+        let v = f32::from_be_bytes(chunk);
+        if scale_identity || !v.is_finite() {
+            pixels.push(v);
+        } else {
+            pixels.push(((v as f64) * bscale + bzero) as f32);
+        }
     }
     Ok((summary, pixels))
 }
@@ -2202,5 +2223,58 @@ mod tests {
         assert!(hdr_str.contains("CD2_2   ="), "{hdr_str}");
         assert!(!hdr_str.contains("CDELT1  ="), "CDELT1 must not accompany CDi_j");
         assert!(!hdr_str.contains("CDELT2  ="), "CDELT2 must not accompany CDi_j");
+    }
+
+    #[test]
+    fn test_fits_export_3d_cd3_3_fortran_d_and_bscale_bzero() {
+        // 1. 3D cube with CD matrix emits CD3_3 instead of mixing CD1_1..CD2_2 with CDELT3
+        let mut meta = FitsWcsMetadata::sky_tan_2d(
+            "Cube3D",
+            "FLUX",
+            "Jy",
+            2,
+            2,
+            180.0,
+            0.0,
+            0.001,
+            0.1,
+        );
+        meta.ctype[2] = "VELO-LSR".to_string();
+        meta.cunit[2] = "km/s".to_string();
+        meta.cdelt[2] = 5.0;
+        meta.cd = Some([-0.001, 0.0, 0.0, 0.001]);
+        let bytes = write_fits_3d(&vec![1.0_f32; 8], 2, 2, 2, &meta).unwrap();
+        let summary = inspect_fits_header(&bytes).unwrap();
+        let hdr_str = std::str::from_utf8(&bytes[..summary.data_offset_bytes]).unwrap();
+        assert!(hdr_str.contains("CD3_3   ="), "3D CD export must emit CD3_3: {hdr_str}");
+        assert!(!hdr_str.contains("CDELT3  ="), "3D CD export must not mix CDELT3 with CDi_j");
+
+        // 2. Fortran 'D' exponent in inspect_fits_header + BSCALE/BZERO in read_fits_f32_pixels
+        let mut raw = Vec::new();
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    1",
+            "CRVAL1  =             1.5D+02",
+            "BSCALE  =             2.0D+00",
+            "BZERO   =             1.0D+01",
+            "END",
+        ];
+        for c in cards {
+            let mut card = [b' '; FITS_CARD_BYTES];
+            card[..c.len()].copy_from_slice(c.as_bytes());
+            raw.extend_from_slice(&card);
+        }
+        raw.resize(FITS_BLOCK_BYTES, b' ');
+        raw.extend_from_slice(&3.0_f32.to_be_bytes());
+        raw.extend_from_slice(&f32::NAN.to_be_bytes());
+        raw.resize(FITS_BLOCK_BYTES * 2, 0u8);
+
+        let (sum2, pix) = read_fits_f32_pixels(&raw).unwrap();
+        assert!((sum2.crval[0] - 150.0).abs() < 1e-9, "Fortran 1.5D+02 must parse as 150.0");
+        assert!((pix[0] - 16.0).abs() < 1e-6, "BSCALE=2, BZERO=10 on 3.0 must give 16.0, got {}", pix[0]);
+        assert!(pix[1].is_nan(), "NaN must stay NaN under BSCALE/BZERO");
     }
 }

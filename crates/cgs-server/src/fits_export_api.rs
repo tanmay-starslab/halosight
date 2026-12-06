@@ -258,6 +258,10 @@ pub struct FitsExport2DRequest {
     /// and parity), taking precedence over `cdelt_deg` and the extent route.
     #[serde(default)]
     pub cd_deg: Option<[f64; 4]>,
+    /// Optional WCS spherical projection code (`"TAN"`, `"SIN"`, `"CAR"`, `"ARC"`, `"ZEA"`,
+    /// `"STG"`, `"AIT"`). Defaults to `"TAN"` when omitted.
+    #[serde(default)]
+    pub wcs_projection: Option<String>,
     /// Source-image pixel scale [deg/px] (`CDELT1`, `CDELT2`). With `ra_deg`/`dec_deg` (and no
     /// `cd_deg`) it is written as given, so a loaded sky image keeps its own scale and parity.
     #[serde(default)]
@@ -531,6 +535,27 @@ pub async fn export_fits_2d_handler(
                     ))
                 }
             };
+        let wcs_proj_code: String = match req
+            .wcs_projection
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+        {
+            None => "TAN".to_string(),
+            Some(ref p)
+                if matches!(
+                    p.as_str(),
+                    "TAN" | "SIN" | "CAR" | "ARC" | "ZEA" | "STG" | "AIT"
+                ) =>
+            {
+                p.clone()
+            }
+            Some(other) => {
+                return bad(format!(
+                    "Unsupported wcs_projection '{other}' (expected TAN, SIN, CAR, ARC, ZEA, STG, or AIT)"
+                ));
+            }
+        };
         let crpix_req = req.crpix;
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
         let axis_label = req
@@ -567,8 +592,8 @@ pub async fn export_fits_2d_handler(
             meta.redshift = redshift;
             if let (Some((ra_deg, dec_deg)), Some((transform, note))) = (celestial_wcs, sky_scale) {
                 meta.ctype = [
-                    "RA---TAN".to_string(),
-                    "DEC--TAN".to_string(),
+                    format!("RA---{wcs_proj_code}"),
+                    format!("DEC--{wcs_proj_code}"),
                     "Z-KPC".to_string(),
                 ];
                 if let Some([px, py]) = crpix_req {
@@ -585,7 +610,7 @@ pub async fn export_fits_2d_handler(
                 }
                 meta.cunit = ["deg".to_string(), "deg".to_string(), "kpc".to_string()];
                 meta.comments.push(format!(
-                    "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg"
+                    "Celestial {wcs_proj_code} WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg"
                 ));
                 meta.comments.push(note);
             } else if half_kpc.is_none() {
@@ -1733,5 +1758,35 @@ mod tests {
         );
         assert_eq!(super::MAX_FITS_2D_BODY_BYTES, 256 * 1024 * 1024);
         assert_eq!(super::MAX_DIRECT_FITS_2D_VALUES, 4096 * 4096);
+    }
+
+    #[tokio::test]
+    async fn direct_2d_export_preserves_sin_projection_cd_matrix_and_nan() {
+        let app = test_router();
+        let cd = [-0.0005, 0.0002, 0.0002, 0.0005];
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 2,
+                "ny": 2,
+                "ra_deg": 202.469,
+                "dec_deg": 47.195,
+                "wcs_projection": "SIN",
+                "cd_deg": cd,
+                "values": [1.25, null, -3.5, 4.0]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (summary, pixels) = cgs_core::fits_export::read_fits_f32_pixels(&bytes).unwrap();
+        assert_eq!(summary.ctype, vec!["RA---SIN", "DEC--SIN"]);
+        let got_cd = summary.cd.expect("rotated CD matrix must round-trip");
+        for (a, b) in got_cd.iter().zip(cd.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        assert!((pixels[0] - 1.25).abs() < 1e-6);
+        assert!(pixels[1].is_nan(), "null pixel must export as IEEE NaN");
+        assert!((pixels[2] - (-3.5)).abs() < 1e-6);
+        assert!((pixels[3] - 4.0).abs() < 1e-6);
     }
 }
