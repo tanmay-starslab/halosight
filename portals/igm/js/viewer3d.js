@@ -50,9 +50,12 @@ import {sfx} from "./uisound.js?v=20261124c";
 import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 import {createViewerParityMethods} from "../../cgm/js/renderStudioCompat.js";
 import {createHaloOverlay} from "./halonodes.js?v=20261124c";
+import {MOVING_LADDER, pickMovingRung, createMovingGovernor,
+  createAdaptiveQualityController} from "../../shared/js/adaptiveQuality.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, velocityList, thermoList,
-  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
+  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume,
+  MOVING_LADDER, pickMovingRung, createMovingGovernor};
 
 /* ---- ux4 pivot: the orbit centre (OrbitControls target), scene kpc. Default the galaxy centre; the user moves it by
    double-clicking the stage (densest sample of the current field along the ray), to the selected sightline (closest
@@ -118,41 +121,7 @@ export function pickAlongRay(o, d, cubes, qmin = 1) {
   return best;
 }
 
-/* ---- moving-frame FPS & quality governor: 5-rung ladder from 60 fps crisp down to 24 fps smooth on constrained GPUs ----
-   Each rung sets {scale (fraction of PR), spv (ray samples per voxel), exact (1 = 8-fetch linear trilinear, 0 = 1-fetch
-   hardware trilinear), shade (multiplier on 2D TF gradient / headlight shading while moving)}. 4 consecutive slow frames
-   (> targetMs * 1.15) step down one rung; 40 consecutive fast frames (< targetMs * 0.72) step up one rung. */
-export const MOVING_LADDER = Object.freeze([
-  {name: "24fps-lite",   fps: 24, scale: 0.50, spv: 0.50, exact: 0, shade: 0},
-  {name: "30fps-fast",   fps: 30, scale: 0.65, spv: 0.65, exact: 0, shade: 0},
-  {name: "30fps-balanced", fps: 30, scale: 0.75, spv: 0.80, exact: 0, shade: 0.5},
-  {name: "60fps-fast",   fps: 60, scale: 0.85, spv: 1.00, exact: 0, shade: 1},
-  {name: "60fps-crisp",  fps: 60, scale: 1.00, spv: 1.00, exact: 1, shade: 1},
-]);
-export function pickMovingRung(ms, {lowTier = false, fs = false} = {}) {
-  if (lowTier) return 0;
-  const k = fs ? 1.35 : 1, t = Number.isFinite(ms) && ms > 0 ? ms * k : 18;
-  return t <= 7 ? 4 : t <= 14 ? 3 : t <= 22 ? 2 : t <= 33 ? 1 : 0;
-}
-export function createMovingGovernor({ladder = MOVING_LADDER, start = 3, targetMs = 16.7, slowN = 4, fastN = 40, slowF = 1.15, fastF = 0.72, min = 0, max = ladder.length - 1} = {}) {
-  let i = Math.max(min, Math.min(max, start)), slow = 0, fast = 0, drops = 0, raises = 0, ema = targetMs;
-  return {
-    push(dtMs) {
-      if (!(dtMs > 0) || dtMs > 250) return ladder[i];
-      ema = ema ? 0.85 * ema + 0.15 * dtMs : dtMs;
-      const goal = Math.max(targetMs, 1000 / (ladder[i].fps || 60));
-      if (dtMs > goal * slowF) { slow++; fast = 0; }
-      else if (dtMs < targetMs * fastF) { fast++; slow = 0; }
-      else { slow = 0; fast = 0; }
-      if (slow >= slowN && i > min) { i--; slow = fast = 0; drops++; }
-      else if (fast >= fastN && i < max) { i++; slow = fast = 0; raises++; }
-      return ladder[i];
-    },
-    get rung() { return ladder[i]; }, get index() { return i; },
-    reset(k = start) { i = Math.max(min, Math.min(max, k)); slow = fast = 0; },
-    state: () => ({...ladder[i], index: i, drops, raises, emaMs: +ema.toFixed(1), estFps: Math.min(60, Math.round(1000 / Math.max(8, ema)))})
-  };
-}
+/* ---- moving-frame FPS & quality governor (shared in portals/shared/js/adaptiveQuality.js) ---- */
 /* fix-ui V8: no literal underscores; COL_HTML is the colour-bar title with real subscripts (plain text elsewhere) */
 const COL_HTML = {nH: "N<sub>H</sub>", T: "⟨T⟩ (n<sub>H</sub>-weighted)", Z: "⟨Z⟩ (n<sub>H</sub>-weighted)",
   Pth: "⟨P<sub>th</sub>/k<sub>B</sub>⟩ (n<sub>H</sub>-weighted)", K: "⟨K⟩ (entropy, n<sub>H</sub>-weighted)",
@@ -731,14 +700,20 @@ async function create(app, opts = {}) {
   const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
-  const isSoftGL = /SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
+  const isSoftGL = /SwiftShader|llvmpipe|softpipe|lavapipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
+  const baseMaxRung = lowTier ? 1 : MOVING_LADDER.length - 1;
+  const adaptiveCtl = createAdaptiveQualityController({baseMaxRung});
+  const calcPR = () => {
+    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
+    const dprCap = adaptiveCtl.getDprCap();
+    return dprCap !== null ? Math.min(base, dprCap) : base;
+  };
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
-  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
+  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: baseMaxRung});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
   const EXACT_MS = 100;
   renderer.setPixelRatio(PR);
@@ -1718,7 +1693,12 @@ vec3 starAt(vec3 p, int l) {`)
   let rq = false, rqId = 0, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
-    movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
+    const rawMovePR = Math.min(PR * fsScale, exactPR);
+    const iDprCap = adaptiveCtl.getInteractiveDprCap();
+    const iSpvCap = adaptiveCtl.getInteractiveSpvCap();
+    movingPR = iDprCap !== null ? Math.min(rawMovePR, iDprCap) : rawMovePR;
+    movingSpv = iSpvCap !== null ? Math.min(r.spv, iSpvCap) : r.spv;
+    movingShade = r.shade;
     if (!benching) useMovingExact = r.exact === 1;
   }
   function stepGov(now) {
@@ -1747,8 +1727,8 @@ vec3 starAt(vec3 p, int l) {`)
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
     const qSpv = studioParity?.getQualitySpv?.() ?? null;
-    const exactSpv = qSpv !== null ? qSpv : (hVis() / boxScale < 30 ? 2.0 : 1.0);
-    const moveSpv = qSpv !== null ? Math.min(movingSpv, qSpv) : movingSpv;
+    const baseExactSpv = hVis() / boxScale < 30 ? 2.0 : 1.0;
+    const {exactSpv, moveSpv} = adaptiveCtl.computeEffectiveSpv({baseExactSpv, movingSpv, studioQualitySpv: qSpv});
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.35) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength ?? 1.0) : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
@@ -1824,7 +1804,7 @@ vec3 starAt(vec3 p, int l) {`)
     const w = (best * pxPerKpc).toFixed(1) + "px"; if (w !== scaleW) sc.querySelector("i").style.width = scaleW = w;
     if (best !== scaleL) { scaleL = best; sc.querySelector("span").textContent = fmtLenKpc(best); } }
   function resize() { const p = calcPR(); scaleH = stage.clientHeight || 400;
-    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; syncMovingRung(); calibrated = ""; }
+    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; adaptiveCtl.clearCalibrationExactPR(); syncMovingRung(); calibrated = ""; }
     const w = stage.clientWidth || 600, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
     perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
     const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
@@ -1857,10 +1837,12 @@ vec3 starAt(vec3 p, int l) {`)
     if (bufPx > 1.3e6 && Number.isFinite(te)) {
       if (te > EXACT_MS) exactPR = Math.max(Math.min(PR, 0.75), Math.min(PR, pr0 * Math.sqrt(EXACT_MS / te)));
       accMax = te * (exactPR / pr0) ** 2 > 1.5 * EXACT_MS ? 3 : ACC_N;
+      adaptiveCtl.recordCalibrationExactPR(te > EXACT_MS ? exactPR : null);
       Object.assign(stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"}, {exact_ms: te, exact_pr: exactPR, refine_frames: accMax});
     } else {
-      exactPR = PR; accMax = ACC_N; stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
+      exactPR = PR; accMax = ACC_N; adaptiveCtl.clearCalibrationExactPR(); stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
     }
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
     movGov.reset(pickMovingRung(t, {lowTier, fs: isFs()})); syncMovingRung();
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
@@ -2780,7 +2762,7 @@ vec3 starAt(vec3 p, int l) {`)
     getLastCmap: () => lastCmap, setLastCmap: v => { lastCmap = v; },
     setTransfer, baseSetStars: setStars, setGuides, setLines, setProjectionMode, setFov,
     setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
-    getMode: () => mode, setMode, applyTfMode, invalidateTfBaked: () => { tfBaked = ""; }, fieldTf, getSpecies: () => species, render,
+    getMode: () => mode, setMode, applyTfMode, invalidateTfBaked: () => { tfBaked = ""; }, fieldTf, getSpecies: () => species, render, adaptiveCtl,
   });
   const extraParity = createViewerParityMethods({
     RM, U, camera, controls, perspCam, orthoCam, renderer, canvas,
@@ -2811,6 +2793,15 @@ vec3 starAt(vec3 p, int l) {`)
     setCmpPreloadingVel: v => { cmpPreloadingVel = !!v; },
     setCmpCapturing: v => { cmpCapturing = !!v; },
     studioParity,
+    onMovieActiveChange: (active) => {
+      const changed = adaptiveCtl.setMovieActive(active);
+      if (!active && changed) {
+        movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
+        PR = calcPR();
+        exactPR = adaptiveCtl.resolveExactPR(PR);
+        syncMovingRung();
+      }
+    },
     emission: {
       lines: () => EMIS_LINES.map(l => ({id: l.id, label: l.label, short: l.label.split(" ")[0]})),
       available: () => !!(fld("nH")?.cubes?.L0 && fld("T")?.cubes?.L0),
@@ -2866,8 +2857,21 @@ vec3 starAt(vec3 p, int l) {`)
     return { species: k, mode: m, cmap: s.cmap, lo, hi, isLog: true, units, words: null };
   }
 
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const snap = adaptiveCtl.applyDirective(directive);
+    if (!snap || adaptiveCtl.isMovieActive()) return;
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
+    PR = calcPR();
+    exactPR = adaptiveCtl.resolveExactPR(PR);
+    syncMovingRung();
+    setPR(exactPR);
+    render();
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
     ...studioParity, ...extraParity,
+    setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     selectHalo: (h, o) => haloOverlay.selectHalo(h, o), clearHalo: () => haloOverlay.clearSelection(),
     zoomHalo, exitHaloZoom, setHalos: on => { const inp = q("#v3-halos"); if (inp) inp.checked = !!on; return haloOverlay.setEnabled(on); },
@@ -2990,8 +2994,8 @@ vec3 starAt(vec3 p, int l) {`)
   const _spinOff = new T.Vector3();
   function spinTick(now) {
     spinRaf = 0; if (!spinning()) { lastMoveRaf = 0; render(); return; }
-    const th = docked === "thumb", minDt = th ? 1000 / THUMB.fps - 2 : 0;
-    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : 16);
+    const th = docked === "thumb", minDt = adaptiveCtl.computeSpinMinDt(th, THUMB.fps);
+    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : adaptiveCtl.getTargetMs());
     const dt = now - spinLast;
     if (dt >= minDt) {
       if (!th) stepGov(now);

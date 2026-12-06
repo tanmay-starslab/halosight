@@ -3,6 +3,7 @@
 use cgs_core::GasSnapshot;
 use cgs_server::{build_router, default_cache_dir, AppState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -407,6 +408,85 @@ fn get_embedded_server_config(
     read_embedded_server_config(&state.status)
 }
 
+const DESKTOP_UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DESKTOP_UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn decode_base64_byte(ch: u8) -> Option<u8> {
+    match ch {
+        b'A'..=b'Z' => Some(ch - b'A'),
+        b'a'..=b'z' => Some(ch - b'a' + 26),
+        b'0'..=b'9' => Some(ch - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let a = decode_base64_byte(chunk[0])?;
+        let b = decode_base64_byte(chunk[1])?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return None;
+        }
+        if c_pad && !d_pad {
+            return None;
+        }
+        let c = if c_pad { 0 } else { decode_base64_byte(chunk[2])? };
+        let d = if d_pad { 0 } else { decode_base64_byte(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !d_pad {
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Validates that `raw` is a Tauri-encoded minisign public key: standard base64 decoding
+/// to a two-line UTF-8 `minisign.pub` payload whose second line decodes to a 42-byte
+/// `Ed` (`0x45 0x64`) or `ED` (`0x45 0x44`) public key.
+fn is_valid_tauri_updater_pubkey(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(outer) = decode_base64_standard(trimmed) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&outer) else {
+        return false;
+    };
+    let mut lines = decoded.lines();
+    let Some(comment_line) = lines.next() else {
+        return false;
+    };
+    if comment_line.trim().is_empty() {
+        return false;
+    }
+    let Some(key_b64) = lines.next() else {
+        return false;
+    };
+    let Some(key_bytes) = decode_base64_standard(key_b64.trim()) else {
+        return false;
+    };
+    key_bytes.len() == 42 && key_bytes[0] == 0x45 && matches!(key_bytes[1], 0x64 | 0x44)
+}
+
 /// Release builds get the real public key merged into `plugins.updater.pubkey` by the release
 /// workflow; local and unsigned builds keep the empty placeholder and fall back to download links.
 fn updater_pubkey_configured(plugins: &tauri::utils::config::PluginConfig) -> bool {
@@ -415,10 +495,34 @@ fn updater_pubkey_configured(plugins: &tauri::utils::config::PluginConfig) -> bo
         .get("updater")
         .and_then(|u| u.get("pubkey"))
         .and_then(|k| k.as_str())
-        .is_some_and(|k| !k.trim().is_empty())
+        .is_some_and(is_valid_tauri_updater_pubkey)
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+struct UpdateInstallState {
+    in_flight: Arc<AtomicBool>,
+}
+
+struct UpdateInstallInFlight(Arc<AtomicBool>);
+
+impl UpdateInstallInFlight {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Result<Self, String> {
+        if flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("an update installation is already in progress".to_string());
+        }
+        Ok(Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for UpdateInstallInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct DesktopUpdateStatus {
     enabled: bool,
     available: bool,
@@ -426,25 +530,60 @@ struct DesktopUpdateStatus {
     notes: Option<String>,
 }
 
-#[tauri::command]
-async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStatus, String> {
-    if !updater_pubkey_configured(&app.config().plugins) {
-        return Ok(DesktopUpdateStatus {
+fn check_update_preflight(
+    plugins: &tauri::utils::config::PluginConfig,
+) -> Option<DesktopUpdateStatus> {
+    if updater_pubkey_configured(plugins) {
+        None
+    } else {
+        Some(DesktopUpdateStatus {
             enabled: false,
             available: false,
             version: None,
             notes: None,
-        });
+        })
+    }
+}
+
+fn install_update_preflight(
+    plugins: &tauri::utils::config::PluginConfig,
+    in_flight: &Arc<AtomicBool>,
+) -> Result<UpdateInstallInFlight, String> {
+    if !updater_pubkey_configured(plugins) {
+        return Err("in-app updates are not enabled in this build".to_string());
+    }
+    UpdateInstallInFlight::try_acquire(in_flight)
+}
+
+async fn run_with_timeout<F, T, E>(timeout: Duration, label: &str, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!("{label} timed out after {}s", timeout.as_secs())),
+    }
+}
+
+#[tauri::command]
+async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStatus, String> {
+    if let Some(disabled) = check_update_preflight(&app.config().plugins) {
+        return Ok(disabled);
     }
     // Bounded so the dialog never sits on "Checking" when the network stalls (no default timeout).
-    let update = app
+    let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(DESKTOP_UPDATE_CHECK_TIMEOUT)
         .build()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
         .map_err(|e| e.to_string())?;
+    let update = run_with_timeout(
+        DESKTOP_UPDATE_CHECK_TIMEOUT,
+        "update check",
+        updater.check(),
+    )
+    .await?;
     Ok(DesktopUpdateStatus {
         enabled: true,
         available: update.is_some(),
@@ -457,20 +596,29 @@ async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStat
 /// installs it and restarts the app.
 #[tauri::command]
 async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
-    if !updater_pubkey_configured(&app.config().plugins) {
-        return Err("in-app updates are not enabled in this build".to_string());
-    }
-    let update = app
-        .updater()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "no update available".to_string())?;
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
+    let _guard = install_update_preflight(
+        &app.config().plugins,
+        &app.state::<UpdateInstallState>().in_flight,
+    )?;
+    let updater = app
+        .updater_builder()
+        .timeout(DESKTOP_UPDATE_CHECK_TIMEOUT)
+        .build()
         .map_err(|e| e.to_string())?;
+    let mut update = run_with_timeout(
+        DESKTOP_UPDATE_CHECK_TIMEOUT,
+        "update check",
+        updater.check(),
+    )
+    .await?
+    .ok_or_else(|| "no update available".to_string())?;
+    update.timeout = Some(DESKTOP_UPDATE_INSTALL_TIMEOUT);
+    run_with_timeout(
+        DESKTOP_UPDATE_INSTALL_TIMEOUT,
+        "update download and install",
+        update.download_and_install(|_, _| {}, || {}),
+    )
+    .await?;
     app.restart()
 }
 
@@ -679,6 +827,9 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(EmbeddedServerState {
             status: server_status_slot,
+        })
+        .manage(UpdateInstallState {
+            in_flight: Arc::new(AtomicBool::new(false)),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init());
@@ -1088,7 +1239,8 @@ mod tests {
         assert!(!allowed("javascript:alert(1)"));
     }
 
-    /// The main window gets native events and https links only; no core:default (menu, tray, window, webview).
+    /// The main window gets native events, https links, and explicit custom command permissions;
+    /// pop-out windows only get embedded server config (never updater commands) and no core:default.
     #[test]
     fn test_capability_is_least_privilege() {
         let cap: serde_json::Value =
@@ -1099,23 +1251,193 @@ mod tests {
             serde_json::json!([
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
-                { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
+                { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
+                "allow-get-embedded-server-config",
+                "allow-desktop-update-check",
+                "allow-desktop-update-install"
             ])
+        );
+
+        let popout: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/popout.json")).expect("popout");
+        assert_eq!(popout["windows"], serde_json::json!(["main-created-*"]));
+        assert_eq!(
+            popout["permissions"],
+            serde_json::json!(["allow-get-embedded-server-config"])
         );
     }
 
     #[test]
-    fn test_updater_requires_nonempty_pubkey() {
+    fn test_app_manifest_enforces_updater_acl_on_main_window_only() {
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+
+        assert!(authority
+            .resolve_access("desktop_update_check", "main", "main", &tauri::ipc::Origin::Local)
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_install",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "get_embedded_server_config",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+
+        // Pop-out windows must not be permitted to check or install updates.
+        assert!(authority
+            .resolve_access(
+                "desktop_update_check",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_install",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "get_embedded_server_config",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+
+        // Remote origins must never access any custom IPC command.
+        let remote = tauri::ipc::Origin::Remote {
+            url: tauri::Url::parse("https://evil.example/").expect("url"),
+        };
+        assert!(authority
+            .resolve_access("desktop_update_check", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("desktop_update_install", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("get_embedded_server_config", "main", "main", &remote)
+            .is_none());
+    }
+
+    #[test]
+    fn test_updater_requires_valid_minisign_pubkey() {
         let parse = |v: &str| {
             tauri::utils::config::PluginConfig(serde_json::from_str(v).expect("plugin json"))
         };
+        // Missing / blank / malformed keys must be treated as unconfigured.
         assert!(!updater_pubkey_configured(&parse("{}")));
         assert!(!updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"  "}}"#
         )));
-        assert!(updater_pubkey_configured(&parse(
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"not-base64!!!"}}"#
+        )));
+        // Single-line base64 ("untrusted comment: minisign") lacks the key payload line.
+        assert!(!updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#
         )));
+        // Two lines, wrong minisign algorithm prefix (0x00 instead of 'E').
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKQUVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+        // Two lines, truncated 41-byte key payload.
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTT0="}}"#
+        )));
+        // Valid standard Ed (0x45 0x64) and prehashed ED (0x45 0x44) minisign public keys.
+        assert!(updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+        assert!(updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+    }
+
+    #[test]
+    fn test_updater_preflight_unconfigured_and_concurrency_guard() {
+        let parse = |v: &str| {
+            tauri::utils::config::PluginConfig(serde_json::from_str(v).expect("plugin json"))
+        };
+        let empty_cfg = parse("{}");
+        let bad_cfg = parse(r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#);
+        let valid_cfg = parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#,
+        );
+
+        assert_eq!(
+            check_update_preflight(&empty_cfg),
+            Some(DesktopUpdateStatus {
+                enabled: false,
+                available: false,
+                version: None,
+                notes: None,
+            })
+        );
+        assert_eq!(
+            check_update_preflight(&bad_cfg),
+            Some(DesktopUpdateStatus {
+                enabled: false,
+                available: false,
+                version: None,
+                notes: None,
+            })
+        );
+        assert_eq!(check_update_preflight(&valid_cfg), None);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            install_update_preflight(&empty_cfg, &flag).err(),
+            Some("in-app updates are not enabled in this build".to_string())
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+
+        let guard = install_update_preflight(&valid_cfg, &flag).expect("first install acquires");
+        assert!(flag.load(Ordering::SeqCst));
+        let err = install_update_preflight(&valid_cfg, &flag)
+            .err()
+            .expect("concurrent install rejected");
+        assert!(err.contains("already in progress"), "unexpected err: {err}");
+
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(install_update_preflight(&valid_cfg, &flag).is_ok());
+    }
+
+    #[test]
+    fn test_run_with_timeout_bounds_hung_updater_futures() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let ok = run_with_timeout(
+                Duration::from_secs(1),
+                "update check",
+                async { Ok::<_, &str>(42usize) },
+            )
+            .await;
+            assert_eq!(ok, Ok(42));
+
+            let timed_out: Result<(), String> = run_with_timeout(
+                Duration::from_millis(20),
+                "update download and install",
+                std::future::pending::<Result<(), &str>>(),
+            )
+            .await;
+            let err = timed_out.expect_err("hung future must time out");
+            assert!(err.contains("timed out"), "unexpected timeout err: {err}");
+        });
     }
 
     #[test]

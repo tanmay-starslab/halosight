@@ -1443,7 +1443,7 @@ const storyEntry = (() => {
     p.push("from=explorer"); return p.join("&");
   }
   const href = () => {
-    const tok = (new URLSearchParams(location.search).get("token") || "").trim();
+    const tok = (new URLSearchParams(location.search).get("token") || (typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__) || "").trim();
     return BASE + (tok ? `?token=${encodeURIComponent(tok)}` : "") + "#" + hash();
   };
   const reqBase = ($("#req-link")?.getAttribute("href") || "../").split("#")[0];
