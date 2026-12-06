@@ -263,6 +263,7 @@ pub async fn backends_install_handler(
         };
         // New packages change the probe result.
         *backends.probe_cache.lock().await = None;
+        crate::rockstar_toolkit_api::invalidate_status_cache().await;
         let _ = line_tx.send(format!("{done}\n"));
         drop(line_tx);
         let _ = forward.await;

@@ -52,6 +52,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "cloudy",
     "pyneb",
     "radex",
+    "rockstar",
     "agama",
     "gala",
     "galpy",
@@ -135,6 +136,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -630,28 +632,46 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let is_binary = matches!(
+                *id,
+                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+            );
+            let install_cmd = match *id {
+                "rockstar" => "mamba install -c conda-forge rockstar".to_string(),
+                "vpfit" => "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                _ if is_binary => format!("mamba install -c conda-forge {pip_package}"),
+                _ => format!("pip install {pip_package}"),
+            };
+            let upgrade_cmd = match *id {
+                "rockstar" => "mamba update -c conda-forge rockstar".to_string(),
+                "vpfit" => "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                _ if is_binary => format!("mamba update -c conda-forge {pip_package}"),
+                _ => format!("pip install --upgrade {pip_package}"),
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "ytree" => "rockstar".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
                 pip_package: pip_package.clone(),
-                binary_name: None,
+                binary_name: if *id == "rockstar" {
+                    Some("rockstar".to_string())
+                } else {
+                    None
+                },
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -661,8 +681,8 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
                 mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
                 env_group: None,
             }

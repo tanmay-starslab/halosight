@@ -1009,6 +1009,7 @@ pub mod toolkit_upload_api {
         "rascas",
         "arepo-sublink",
         "gizmo-fire",
+        "rockstar",
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
