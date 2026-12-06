@@ -473,6 +473,135 @@ pub fn validate_existing_path_confined(
     Ok(canonical)
 }
 
+fn is_ramses_amr_sibling_name(name_lower: &str) -> bool {
+    name_lower == "hydro_file_descriptor.txt"
+        || name_lower == "namelist.txt"
+        || name_lower == "compilation.txt"
+        || name_lower.starts_with("info_")
+        || name_lower.starts_with("amr_")
+        || name_lower.starts_with("hydro_")
+        || name_lower.starts_with("part_")
+        || name_lower.starts_with("sink_")
+        || name_lower.starts_with("grav_")
+        || name_lower.starts_with("rt_")
+        || name_lower.starts_with("cooling_")
+}
+
+/// Canonicalize and confine all inner/sibling entries of an `AmrYt` directory or native AMR
+/// descriptor file (`info_XXXXX.txt`, Enzo parameter file) to `allowed_roots`, rejecting any
+/// symlink escape or broken symlink inside the dataset directory.
+pub fn confine_amr_targets(path: &Path, allowed_roots: &[PathBuf]) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 65_536;
+    let check_entry = |ep: &Path, ctx: &Path| -> Result<PathBuf, String> {
+        let canon = std::fs::canonicalize(ep).map_err(|e| {
+            format!(
+                "Cannot access '{}' inside '{}': {e}",
+                sanitized_path_label(ep),
+                sanitized_path_label(ctx)
+            )
+        })?;
+        if !is_within_allowed_roots(&canon, allowed_roots) {
+            return Err(format!(
+                "Path '{}' inside '{}' is outside allowed data roots",
+                sanitized_path_label(ep),
+                sanitized_path_label(ctx)
+            ));
+        }
+        Ok(canon)
+    };
+
+    if path.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "Cannot read AMR directory '{}': {e}",
+                    sanitized_path_label(&dir)
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!(
+                        "Cannot inspect entry in '{}': {e}",
+                        sanitized_path_label(&dir)
+                    )
+                })?;
+                visited += 1;
+                if visited > MAX_ENTRIES {
+                    return Err(format!(
+                        "AMR directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                        sanitized_path_label(path)
+                    ));
+                }
+                let ep = entry.path();
+                let canon = check_entry(&ep, path)?;
+                let is_symlink = ep
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink());
+                if !is_symlink && canon.is_dir() {
+                    stack.push(ep);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    check_entry(path, path)?;
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(fname_lower) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Ok(());
+    };
+    let is_ramses_info = fname_lower
+        .strip_prefix("info_")
+        .and_then(|r| r.strip_suffix(".txt"))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+
+    if is_ramses_info {
+        let entries = std::fs::read_dir(parent).map_err(|e| {
+            format!(
+                "Cannot read RAMSES directory '{}': {e}",
+                sanitized_path_label(parent)
+            )
+        })?;
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if let Some(name) = ep.file_name().and_then(|s| s.to_str()) {
+                if is_ramses_amr_sibling_name(&name.to_ascii_lowercase()) {
+                    check_entry(&ep, parent)?;
+                }
+            }
+        }
+    } else if let Some(stem) = path.file_name().and_then(|s| s.to_str()) {
+        let enzo_stem = stem.strip_suffix(".hierarchy").unwrap_or(stem);
+        let entries = std::fs::read_dir(parent).map_err(|e| {
+            format!(
+                "Cannot read AMR directory '{}': {e}",
+                sanitized_path_label(parent)
+            )
+        })?;
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if let Some(name) = ep.file_name().and_then(|s| s.to_str()) {
+                if name == enzo_stem
+                    || (name.len() > enzo_stem.len()
+                        && name.starts_with(enzo_stem)
+                        && name.as_bytes()[enzo_stem.len()] == b'.')
+                {
+                    check_entry(&ep, parent)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
 /// credentials) from a child `tokio::process::Command` before spawning.
 pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {

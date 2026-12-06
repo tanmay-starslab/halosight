@@ -1,8 +1,7 @@
 import { downloadTextFile } from '../lib/exportUtils';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { formatSciUnicode } from '../utils/mathFormat';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import {
@@ -120,8 +119,22 @@ export interface HaloxToolkitResult {
   bibtex: string;
 }
 
+export interface HaloxUpstreamHmfRow {
+  log10_m_msun: number;
+  log10_mass?: number;
+  dn_dlog10m_mpc3: number;
+  dn_dlnm_h3_mpc3?: number;
+  sigma_m: number;
+  nu?: number;
+  c_200: number;
+  bias: number;
+  dln_hmf_dsigma8?: number;
+  dln_hmf_domega_m?: number;
+}
+
 export interface HaloxToolkitModalOptions {
   onPopOut?: () => void;
+  presetId?: string;
 }
 
 export const HALOX_DEFAULT_REQUEST: HaloxToolkitRequest = {
@@ -180,7 +193,39 @@ export const HALOX_PRESET_MAP: Readonly<Record<string, HaloxToolkitRequest>> = {
   },
 };
 
-export function buildHaloxCsv(result: HaloxToolkitResult): string {
+export function buildHaloxCsv(
+  result: HaloxToolkitResult,
+  upstreamRows?: readonly HaloxUpstreamHmfRow[] | null,
+): string {
+  if (upstreamRows && upstreamRows.length > 0) {
+    const header = [
+      'log10_M_hinv_Msun',
+      'sigma_M',
+      'nu',
+      'dn_dlnM_upstream_halox',
+      'dn_dlog10M_mpc3',
+      'bias_tinker10',
+      'c_200',
+      'dln_hmf_dsigma8',
+      'dln_hmf_domega_m',
+    ].join(',');
+    const rows = upstreamRows.map((pt) => {
+      const logM = pt.log10_mass ?? pt.log10_m_msun;
+      const dndlnm = pt.dn_dlnm_h3_mpc3 ?? pt.dn_dlog10m_mpc3 / Math.LN10;
+      return [
+        logM.toFixed(4),
+        pt.sigma_m.toExponential(5),
+        (pt.nu ?? 1.686 / Math.max(pt.sigma_m, 1e-12)).toFixed(5),
+        dndlnm.toExponential(6),
+        pt.dn_dlog10m_mpc3.toExponential(6),
+        pt.bias.toFixed(5),
+        pt.c_200.toFixed(4),
+        typeof pt.dln_hmf_dsigma8 === 'number' ? pt.dln_hmf_dsigma8.toFixed(5) : '',
+        typeof pt.dln_hmf_domega_m === 'number' ? pt.dln_hmf_domega_m.toFixed(5) : '',
+      ].join(',');
+    });
+    return `${header}\n${rows.join('\n')}\n`;
+  }
   const header = [
     'log10_M_hinv_Msun',
     'R_L_Mpc_hinv',
@@ -505,16 +550,12 @@ export class HaloxToolkitModal {
   private isOpen = false;
   private resizeObservers: ResizeObserver[] = [];
   private activeRequestToken = 0;
-  private previouslyFocusedElement: HTMLElement | null = null;
-  private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen) {
-      consumeEscapeEvent(e);
-      this.close();
-    }
-  };
 
   constructor(options: HaloxToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
+    if (options.presetId && HALOX_PRESET_MAP[options.presetId]) {
+      this.req = { ...HALOX_PRESET_MAP[options.presetId] };
+    }
     ensureHaloxStyles();
     this.root = document.createElement('div');
     this.el = this.root;
@@ -525,7 +566,6 @@ export class HaloxToolkitModal {
     this.root.setAttribute('aria-label', 'halox Differentiable Halo Mass Function Toolkit');
     this.root.innerHTML = this.renderShell();
     document.body.appendChild(this.root);
-    document.addEventListener('keydown', this.handleKeyDown);
     this.bindEvents();
   }
 
@@ -662,7 +702,7 @@ export class HaloxToolkitModal {
               <div class="halox-plot-card">
                 <div class="halox-plot-title">
                   <span id="halox-left-title">Halo Mass Function dn/dlnM</span>
-                  <button type="button" class="halox-btn" id="halox-toggle-pk-btn" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
+                  <button type="button" class="halox-btn" id="halox-toggle-pk-btn" aria-pressed="false" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
                 </div>
                 <div class="halox-canvas-wrap"><canvas id="halox-canvas-hmf"></canvas></div>
               </div>
@@ -722,11 +762,16 @@ export class HaloxToolkitModal {
     for (const sel of inputIds) {
       this.q(sel)?.addEventListener('change', () => {
         this.setCustomPreset();
+        this.readInputsIntoRequest();
       });
     }
 
     this.q('#halox-run-btn')?.addEventListener('click', () => {
-      this.readInputsIntoRequest();
+      const err = this.readInputsIntoRequest();
+      if (err) {
+        this.showValidationError(err);
+        return;
+      }
       void this.runSolver();
     });
 
@@ -735,7 +780,11 @@ export class HaloxToolkitModal {
     });
 
     this.q('#halox-run-upstream-btn')?.addEventListener('click', () => {
-      this.readInputsIntoRequest();
+      const err = this.readInputsIntoRequest();
+      if (err) {
+        this.showValidationError(err);
+        return;
+      }
       void this.runUpstreamSolver();
     });
 
@@ -758,7 +807,10 @@ export class HaloxToolkitModal {
       this.viewMode = this.viewMode === 'hmf' ? 'pk' : 'hmf';
       const btn = this.q<HTMLButtonElement>('#halox-toggle-pk-btn');
       const title = this.q<HTMLElement>('#halox-left-title');
-      if (btn) btn.textContent = this.viewMode === 'hmf' ? 'Show P(k)' : 'Show HMF';
+      if (btn) {
+        btn.textContent = this.viewMode === 'hmf' ? 'Show P(k)' : 'Show HMF';
+        btn.setAttribute('aria-pressed', String(this.viewMode === 'pk'));
+      }
       if (title) {
         title.textContent =
           this.viewMode === 'hmf'
@@ -769,8 +821,39 @@ export class HaloxToolkitModal {
     });
 
     this.q('#halox-csv-btn')?.addEventListener('click', () => {
-      if (!this.result) return;
-      downloadTextFile(buildHaloxCsv(this.result), `halox_${this.result.preset_id}.csv`, 'text/csv;charset=utf-8');
+      const upRows = this.getActiveUpstreamHmfRows();
+      if (!this.result && !upRows) return;
+      const fallbackResult: HaloxToolkitResult = this.result ?? {
+        engine: 'halox',
+        preset_id: this.req.preset_id,
+        request: this.req,
+        summary: {
+          e_z: 1,
+          omega_m_z: this.req.omega_m,
+          growth_factor_d: 1,
+          growth_rate_f: 0.5,
+          rho_m0_h2_msun_mpc3: 0,
+          delta_m_effective: 200,
+          s8_parameter: this.req.sigma8 * Math.sqrt(this.req.omega_m / 0.3),
+          m_star_log10: 12.5,
+          n_gt_1e14_h3_mpc3: 0,
+          bias_at_1e14: 1,
+          c_at_1e14: 4,
+          dln_hmf_dsigma8_at_1e14: 0,
+          dln_hmf_domega_m_at_1e14: 0,
+          sound_horizon_mpc_h: 100,
+        },
+        power_spectrum: [],
+        mass_points: [],
+        presets: [],
+        run_halox_py: '',
+        bibtex: '',
+      };
+      downloadTextFile(
+        buildHaloxCsv(fallbackResult, upRows),
+        `halox_${fallbackResult.preset_id}.csv`,
+        'text/csv;charset=utf-8',
+      );
     });
     this.q('#halox-json-btn')?.addEventListener('click', () => {
       if (!this.result) return;
@@ -822,30 +905,75 @@ export class HaloxToolkitModal {
     this.req.preset_id = 'custom';
   }
 
-  private readNum(id: string, fallback: number): number {
-    const raw = this.q<HTMLInputElement>(id)?.value.trim();
-    if (!raw) return fallback;
+  private parseStrictNum(id: string, label: string): { ok: true; value: number } | { ok: false; error: string } {
+    const raw = this.q<HTMLInputElement>(id)?.value.trim() ?? '';
+    if (!raw) {
+      return { ok: false, error: `${label} cannot be blank` };
+    }
     const n = Number(raw);
-    return Number.isFinite(n) ? n : fallback;
+    if (!Number.isFinite(n)) {
+      return { ok: false, error: `${label} must be a finite number` };
+    }
+    return { ok: true, value: n };
   }
 
-  private readInputsIntoRequest(): void {
-    this.req = {
-      preset_id: this.q<HTMLSelectElement>('#halox-preset')?.value || 'custom',
-      omega_m: this.readNum('#halox-omega-m', this.req.omega_m),
-      omega_b: this.readNum('#halox-omega-b', this.req.omega_b),
-      h: this.readNum('#halox-h', this.req.h),
-      sigma8: this.readNum('#halox-sigma8', this.req.sigma8),
-      n_s: this.readNum('#halox-ns', this.req.n_s),
-      redshift: this.readNum('#halox-z', this.req.redshift),
-      log10_m_min: this.readNum('#halox-mmin', this.req.log10_m_min),
-      log10_m_max: this.readNum('#halox-mmax', this.req.log10_m_max),
-      mdef: (this.q<HTMLSelectElement>('#halox-mdef')?.value as HaloxMassDef) || '200m',
-      hmf_model: (this.q<HTMLSelectElement>('#halox-hmf-model')?.value as HaloxHmfModel) || 'tinker08',
-      conc_model: (this.q<HTMLSelectElement>('#halox-conc-model')?.value as HaloxConcModel) || 'diemer19',
-      include_bao: this.q<HTMLInputElement>('#halox-bao')?.checked ?? true,
-      n_mass_bins: Math.round(this.readNum('#halox-nbins', this.req.n_mass_bins)),
-    };
+  private readInputsIntoRequest(): string | null {
+    const fields: Array<[string, string, (val: number) => void]> = [
+      ['#halox-omega-m', 'Omega_m,0', (v) => { this.req.omega_m = v; }],
+      ['#halox-omega-b', 'Omega_b,0', (v) => { this.req.omega_b = v; }],
+      ['#halox-h', 'Hubble h', (v) => { this.req.h = v; }],
+      ['#halox-sigma8', 'sigma8', (v) => { this.req.sigma8 = v; }],
+      ['#halox-ns', 'n_s', (v) => { this.req.n_s = v; }],
+      ['#halox-z', 'Redshift z', (v) => { this.req.redshift = v; }],
+      ['#halox-mmin', 'log10 M_min', (v) => { this.req.log10_m_min = v; }],
+      ['#halox-mmax', 'log10 M_max', (v) => { this.req.log10_m_max = v; }],
+      ['#halox-nbins', 'Mass Bins', (v) => { this.req.n_mass_bins = Math.round(v); }],
+    ];
+    let firstErr: string | null = null;
+    for (const [sel, label, apply] of fields) {
+      const parsed = this.parseStrictNum(sel, label);
+      if (parsed.ok) {
+        apply(parsed.value);
+      } else if (!firstErr) {
+        firstErr = parsed.error;
+      }
+    }
+    this.req.preset_id = this.q<HTMLSelectElement>('#halox-preset')?.value || 'custom';
+    this.req.mdef = (this.q<HTMLSelectElement>('#halox-mdef')?.value as HaloxMassDef) || '200m';
+    this.req.hmf_model = (this.q<HTMLSelectElement>('#halox-hmf-model')?.value as HaloxHmfModel) || 'tinker08';
+    this.req.conc_model = (this.q<HTMLSelectElement>('#halox-conc-model')?.value as HaloxConcModel) || 'diemer19';
+    this.req.include_bao = this.q<HTMLInputElement>('#halox-bao')?.checked ?? true;
+    return firstErr;
+  }
+
+  private showValidationError(message: string): void {
+    const statusEl = this.q<HTMLElement>('#halox-status');
+    if (statusEl) {
+      statusEl.textContent = `Validation error: ${message}`;
+    }
+  }
+
+  private clearPlotsAndKpis(): void {
+    for (const id of [
+      '#halox-kpi-s8',
+      '#halox-kpi-growth',
+      '#halox-kpi-mstar',
+      '#halox-kpi-bias',
+      '#halox-kpi-ds8',
+      '#halox-kpi-dom',
+    ]) {
+      const el = this.q<HTMLElement>(id);
+      if (el) el.textContent = '--';
+    }
+    for (const canvasId of ['#halox-canvas-hmf', '#halox-canvas-bias', '#halox-canvas-sens']) {
+      const canvas = this.q<HTMLCanvasElement>(canvasId);
+      if (!canvas) continue;
+      const prep = prepareHiDpiCanvas(canvas);
+      if (prep) {
+        prep.ctx.fillStyle = this.getThemeColors().bg;
+        prep.ctx.fillRect(0, 0, prep.w, prep.h);
+      }
+    }
   }
 
   private syncInputsFromRequest(): void {
@@ -870,14 +998,17 @@ export class HaloxToolkitModal {
     if (bao) bao.checked = this.req.include_bao;
   }
 
-  public async open(): Promise<void> {
-    this.previouslyFocusedElement =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  public async open(opts?: { presetId?: string }): Promise<void> {
+    if (opts?.presetId && HALOX_PRESET_MAP[opts.presetId]) {
+      this.req = { ...HALOX_PRESET_MAP[opts.presetId] };
+      this.upstreamResult = null;
+      this.activeEngineMode = 'analytical_preview';
+    }
     this.isOpen = true;
     this.root.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.root.setAttribute('aria-hidden', 'false');
     this.syncInputsFromRequest();
+    (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.q<HTMLButtonElement>('#halox-close-btn')?.focus();
     void this.fetchBridgeStatus();
     await this.runSolver();
@@ -897,14 +1028,10 @@ export class HaloxToolkitModal {
 
   public close(): void {
     this.abortPendingRequests();
-    this.focusTrap?.deactivate();
     this.isOpen = false;
     this.root.classList.remove('open');
     this.root.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocusedElement && this.previouslyFocusedElement.isConnected) {
-      this.previouslyFocusedElement.focus();
-    }
-    this.previouslyFocusedElement = null;
+    this.focusTrap?.deactivate();
   }
 
   public isModalOpen(): boolean {
@@ -916,7 +1043,6 @@ export class HaloxToolkitModal {
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.focusTrap = null;
-    document.removeEventListener('keydown', this.handleKeyDown);
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];
     this.root.remove();
@@ -960,7 +1086,12 @@ export class HaloxToolkitModal {
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
       this.syncUploadUi();
-      if (barEl) barEl.textContent = `Loaded ${ds.summary}`;
+      if (ds.format === 'hdf5' && ds.rows.length === 0) {
+        const msg = `${ds.summary} (HDF5 metadata verified; client-side overlay requires CSV, TSV, JSON, or FITS table rows)`;
+        if (barEl) barEl.textContent = msg;
+      } else if (barEl) {
+        barEl.textContent = `Loaded ${ds.summary}`;
+      }
       this.renderPlots();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -971,7 +1102,15 @@ export class HaloxToolkitModal {
   private syncUploadUi(): void {
     const st = this.q<HTMLElement>('#halox-upload-status');
     const clr = this.q<HTMLButtonElement>('#halox-upload-clear');
-    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (st) {
+      if (!this.uploadedDataset) {
+        st.textContent = 'No user dataset loaded';
+      } else if (this.uploadedDataset.format === 'hdf5' && this.uploadedDataset.rows.length === 0) {
+        st.textContent = `${this.uploadedDataset.summary} (metadata only; upload CSV/JSON/FITS for curve overlay)`;
+      } else {
+        st.textContent = this.uploadedDataset.summary;
+      }
+    }
     if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
   }
 
@@ -991,11 +1130,18 @@ export class HaloxToolkitModal {
     if (btn) btn.disabled = false;
     if (res.ok) {
       if (statusEl) statusEl.textContent = 'Managed jax environment installed. Probing halox...';
-      await this.fetchBridgeStatus();
+      await this.fetchBridgeStatus(true);
     } else {
       if (statusEl) statusEl.textContent = `Managed env install failed: ${res.error ?? 'Unknown error'}`;
       this.renderBridgeBadge();
     }
+  }
+
+  private getActiveUpstreamHmfRows(): HaloxUpstreamHmfRow[] | null {
+    if (this.activeEngineMode !== 'upstream' || !this.upstreamResult) return null;
+    const raw = this.upstreamResult.hmf;
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    return raw as HaloxUpstreamHmfRow[];
   }
 
   private async runUpstreamSolver(): Promise<void> {
@@ -1015,48 +1161,76 @@ export class HaloxToolkitModal {
             n_mass_bins: this.req.n_mass_bins,
             hmf_model: this.req.hmf_model,
             mdef: this.req.mdef,
+            omega_m: this.req.omega_m,
+            omega_b: this.req.omega_b,
+            h: this.req.h,
+            sigma8: this.req.sigma8,
+            n_s: this.req.n_s,
+            conc_model: this.req.conc_model,
+            include_bao: this.req.include_bao,
+            mass_unit: 'msun_h',
           },
         }),
       });
       const data = (await resp.json()) as {
         engine_mode?: string;
+        upstream_version?: string | null;
         package_versions?: Record<string, string | null>;
         fallback_reason?: string | null;
-        hmf_rows?: unknown[];
+        hmf?: HaloxUpstreamHmfRow[];
+        hmf_rows?: HaloxUpstreamHmfRow[];
         error?: string;
       };
+      const rowsArr = Array.isArray(data.hmf)
+        ? data.hmf
+        : Array.isArray(data.hmf_rows)
+          ? data.hmf_rows
+          : [];
       if (resp.ok && data.engine_mode === 'upstream') {
         this.upstreamResult = data as Record<string, unknown>;
         this.activeEngineMode = 'upstream';
-        this.upstreamVersion = data.package_versions?.halox ?? this.bridgeStatus?.halox_version ?? null;
+        this.upstreamVersion =
+          data.upstream_version ?? data.package_versions?.halox ?? this.bridgeStatus?.halox_version ?? null;
         this.renderBridgeBadge();
-        const rows = Array.isArray(data.hmf_rows) ? data.hmf_rows.length : 0;
-        if (statusEl) statusEl.textContent = `Upstream halox executed (${rows} HMF mass bins)`;
+        this.updateKpis();
+        this.renderPlots();
+        if (statusEl) {
+          statusEl.textContent = `Upstream halox ${this.upstreamVersion ?? ''} executed (${rowsArr.length} HMF mass bins)`.replace(/\s+/g, ' ').trim();
+        }
       } else {
+        this.upstreamResult = null;
         this.activeEngineMode = 'analytical_preview';
         this.renderBridgeBadge();
+        this.updateKpis();
+        this.renderPlots();
         if (statusEl) {
           statusEl.textContent =
             data.fallback_reason ?? data.error ?? 'Upstream halox unavailable; Analytical Preview active';
         }
       }
     } catch (err) {
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
       this.renderBridgeBadge();
+      this.updateKpis();
+      this.renderPlots();
       if (statusEl) {
         statusEl.textContent = `Upstream halox error: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(refresh = false): Promise<void> {
     if (this.destroyed) return;
     this.statusAbortController?.abort();
     const controller = new AbortController();
     this.statusAbortController = controller;
     try {
+      const statusUrl = refresh
+        ? `${API_BASE}/api/toolkits/halox/status?refresh=1`
+        : `${API_BASE}/api/toolkits/halox/status`;
       const [resp, envReady] = await Promise.all([
-        fetch(`${API_BASE}/api/toolkits/halox/status`, { signal: controller.signal }),
+        fetch(statusUrl, { signal: controller.signal }),
         probeToolkitEnvReady('jax', { signal: controller.signal }),
       ]);
       if (this.destroyed || controller.signal.aborted) return;
@@ -1094,9 +1268,15 @@ export class HaloxToolkitModal {
       const data = await resp.json();
       if (this.destroyed || controller.signal.aborted || token !== this.activeRequestToken) return;
       if (!resp.ok) {
-        if (statusEl) statusEl.textContent = `Validation error: ${escapeHtml(String(data?.error ?? resp.statusText))}`;
+        this.result = null;
+        this.upstreamResult = null;
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        this.clearPlotsAndKpis();
+        if (statusEl) statusEl.textContent = `Validation error: ${String(data?.error ?? resp.statusText)}`;
         return;
       }
+      this.upstreamResult = null;
       this.result = data as HaloxToolkitResult;
       this.activeEngineMode = 'analytical_preview';
       this.renderBridgeBadge();
@@ -1117,12 +1297,47 @@ export class HaloxToolkitModal {
   }
 
   private updateKpis(): void {
-    if (!this.result) return;
-    const s = this.result.summary;
+    const upRows = this.getActiveUpstreamHmfRows();
+    if (!this.result && !upRows) return;
     const set = (id: string, text: string) => {
       const el = this.q<HTMLElement>(id);
       if (el) el.textContent = text;
     };
+    if (upRows && upRows.length > 0) {
+      const s8 = this.req.sigma8 * Math.sqrt(this.req.omega_m / 0.3);
+      set('#halox-kpi-s8', s8.toFixed(4));
+      if (this.result) {
+        const s = this.result.summary;
+        set('#halox-kpi-growth', `${s.growth_factor_d.toFixed(3)} / ${s.growth_rate_f.toFixed(3)}`);
+      }
+      let bestMstar = upRows[0].log10_mass ?? upRows[0].log10_m_msun;
+      let bestNuErr = Infinity;
+      let nearest14 = upRows[0];
+      let best14Dist = Infinity;
+      for (const r of upRows) {
+        const lm = r.log10_mass ?? r.log10_m_msun;
+        const nu = r.nu ?? 1.686 / Math.max(r.sigma_m, 1e-12);
+        const nuErr = Math.abs(nu - 1.0);
+        if (nuErr < bestNuErr) {
+          bestNuErr = nuErr;
+          bestMstar = lm;
+        }
+        const d14 = Math.abs(lm - 14.0);
+        if (d14 < best14Dist) {
+          best14Dist = d14;
+          nearest14 = r;
+        }
+      }
+      set('#halox-kpi-mstar', (this.result && bestNuErr > 0.15 ? this.result.summary.m_star_log10 : bestMstar).toFixed(2));
+      set('#halox-kpi-bias', nearest14.bias.toFixed(2));
+      const ds8 = nearest14.dln_hmf_dsigma8 ?? this.result?.summary.dln_hmf_dsigma8_at_1e14 ?? 0;
+      const dom = nearest14.dln_hmf_domega_m ?? this.result?.summary.dln_hmf_domega_m_at_1e14 ?? 0;
+      set('#halox-kpi-ds8', `${ds8 >= 0 ? '+' : ''}${ds8.toFixed(2)}`);
+      set('#halox-kpi-dom', `${dom >= 0 ? '+' : ''}${dom.toFixed(2)}`);
+      return;
+    }
+    if (!this.result) return;
+    const s = this.result.summary;
     set('#halox-kpi-s8', s.s8_parameter.toFixed(4));
     set('#halox-kpi-growth', `${s.growth_factor_d.toFixed(3)} / ${s.growth_rate_f.toFixed(3)}`);
     set('#halox-kpi-mstar', s.m_star_log10.toFixed(2));
@@ -1146,7 +1361,8 @@ export class HaloxToolkitModal {
   }
 
   private renderPlots(): void {
-    if (!this.result) return;
+    const upRows = this.getActiveUpstreamHmfRows();
+    if (!this.result && !upRows) return;
     this.renderHmfOrPkPlot();
     this.renderBiasAndConcPlot();
     this.renderSensitivitiesPlot();
@@ -1168,6 +1384,9 @@ export class HaloxToolkitModal {
     dashed = false,
   ): void {
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
     ctx.strokeStyle = color;
     ctx.lineWidth = dashed ? 1.6 : 2.2;
     if (dashed) ctx.setLineDash([5, 4]);
@@ -1289,13 +1508,19 @@ export class HaloxToolkitModal {
       return;
     }
 
-    const pts = this.result.mass_points;
-    const xs = pts.map((p) => p.log10_mass);
+    const upRows = this.getActiveUpstreamHmfRows();
+    if (!this.result && !upRows) return;
+    const pts = this.result?.mass_points ?? [];
+    const xs = pts.length ? pts.map((p) => p.log10_mass) : upRows!.map((r) => r.log10_mass ?? r.log10_m_msun);
     const y08 = pts.map((p) => Math.log10(Math.max(p.dn_dlnm_tinker08, 1e-18)));
     const y10 = pts.map((p) => Math.log10(Math.max(p.dn_dlnm_tinker10, 1e-18)));
-    const xMin = xs[0] ?? 10;
-    const xMax = xs[xs.length - 1] ?? 15.5;
-    const finiteY = [...y08, ...y10].filter((v) => v > -17);
+    const xsUp = upRows ? upRows.map((r) => r.log10_mass ?? r.log10_m_msun) : [];
+    const yUp = upRows
+      ? upRows.map((r) => Math.log10(Math.max(r.dn_dlnm_h3_mpc3 ?? r.dn_dlog10m_mpc3 / Math.LN10, 1e-18)))
+      : [];
+    const xMin = xs[0] ?? xsUp[0] ?? 10;
+    const xMax = xs[xs.length - 1] ?? xsUp[xsUp.length - 1] ?? 15.5;
+    const finiteY = [...y08, ...y10, ...yUp].filter((v) => v > -17);
     const yMin = finiteY.length ? Math.max(-12, Math.min(...finiteY) - 0.5) : -12;
     const yMax = finiteY.length ? Math.max(...finiteY) + 0.5 : 1;
     const f = this.renderFrame(
@@ -1308,12 +1533,23 @@ export class HaloxToolkitModal {
       'log\u2081\u2080(dn/dlnM)',
     );
     if (!f) return;
-    this.drawSeries(f.ctx, xs, y08, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
-    this.drawSeries(f.ctx, xs, y10, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+    if (upRows && yUp.length > 0) {
+      if (y08.length > 0) {
+        this.drawSeries(f.ctx, xs, y08, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+      }
+      this.drawSeries(f.ctx, xsUp, yUp, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+    } else {
+      this.drawSeries(f.ctx, xs, y08, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+      this.drawSeries(f.ctx, xs, y10, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+    }
     this.drawUploadedOverlay(f, ['log10_mass', 'log10_m', 'log_m', 'mass'], ['log10_dn_dlnm_primary', 'dn_dlnm', 'hmf', 'dn_dlog10m'], xMin, xMax, yMin, yMax, th.cWarn, true);
     f.ctx.fillStyle = th.text;
     f.ctx.textAlign = 'right';
-    f.ctx.fillText('Tinker+08 (solid) / Tinker+10 (dashed)', f.padL + f.plotW - 6, f.padT + 14);
+    f.ctx.fillText(
+      upRows ? 'Upstream halox (solid) / Preview (dashed)' : 'Tinker+08 (solid) / Tinker+10 (dashed)',
+      f.padL + f.plotW - 6,
+      f.padT + 14,
+    );
   }
 
   private drawUploadedOverlay(
@@ -1331,6 +1567,9 @@ export class HaloxToolkitModal {
     const pairs = extractNumericPairs(this.uploadedDataset, xCandidates, yCandidates);
     if (!pairs) return;
     f.ctx.save();
+    f.ctx.beginPath();
+    f.ctx.rect(f.padL, f.padT, f.plotW, f.plotH);
+    f.ctx.clip();
     f.ctx.fillStyle = color;
     for (let i = 0; i < pairs.xs.length; i += 1) {
       let xv = pairs.xs[i];
@@ -1353,12 +1592,18 @@ export class HaloxToolkitModal {
 
   private renderBiasAndConcPlot(): void {
     const canvas = this.q<HTMLCanvasElement>('#halox-canvas-bias');
-    if (!canvas || !this.result) return;
+    const upRows = this.getActiveUpstreamHmfRows();
+    if (!canvas || (!this.result && !upRows)) return;
     const th = this.getThemeColors();
-    const pts = this.result.mass_points;
-    const xs = pts.map((p) => p.log10_mass);
-    const yBias = pts.map((p) => p.bias_tinker10);
-    const yConc = pts.map((p) => p.c_primary);
+    const xs = upRows
+      ? upRows.map((r) => r.log10_mass ?? r.log10_m_msun)
+      : this.result!.mass_points.map((p) => p.log10_mass);
+    const yBias = upRows
+      ? upRows.map((r) => r.bias)
+      : this.result!.mass_points.map((p) => p.bias_tinker10);
+    const yConc = upRows
+      ? upRows.map((r) => r.c_200)
+      : this.result!.mass_points.map((p) => p.c_primary);
     const xMin = xs[0] ?? 10;
     const xMax = xs[xs.length - 1] ?? 15.5;
     const yMin = 0;
@@ -1378,17 +1623,28 @@ export class HaloxToolkitModal {
     this.drawSeries(f.ctx, xs, yConc, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cWarn, true);
     f.ctx.fillStyle = th.text;
     f.ctx.textAlign = 'left';
-    f.ctx.fillText('Bias b(M,z) (solid) / Conc c(M,z) (dashed)', f.padL + 8, f.padT + 14);
+    f.ctx.fillText(
+      upRows ? 'Upstream halox b(M,z) / c_200 (dashed)' : 'Bias b(M,z) (solid) / Conc c(M,z) (dashed)',
+      f.padL + 8,
+      f.padT + 14,
+    );
   }
 
   private renderSensitivitiesPlot(): void {
     const canvas = this.q<HTMLCanvasElement>('#halox-canvas-sens');
-    if (!canvas || !this.result) return;
+    const upRows = this.getActiveUpstreamHmfRows();
+    const hasUpSens = Boolean(upRows && upRows.some((r) => typeof r.dln_hmf_dsigma8 === 'number'));
+    if (!canvas || (!this.result && !hasUpSens)) return;
     const th = this.getThemeColors();
-    const pts = this.result.mass_points;
-    const xs = pts.map((p) => p.log10_mass);
-    const yS8 = pts.map((p) => p.dln_hmf_dsigma8);
-    const yOm = pts.map((p) => p.dln_hmf_domega_m);
+    const xs = hasUpSens
+      ? upRows!.map((r) => r.log10_mass ?? r.log10_m_msun)
+      : this.result!.mass_points.map((p) => p.log10_mass);
+    const yS8 = hasUpSens
+      ? upRows!.map((r) => r.dln_hmf_dsigma8 ?? NaN)
+      : this.result!.mass_points.map((p) => p.dln_hmf_dsigma8);
+    const yOm = hasUpSens
+      ? upRows!.map((r) => r.dln_hmf_domega_m ?? NaN)
+      : this.result!.mass_points.map((p) => p.dln_hmf_domega_m);
     const xMin = xs[0] ?? 10;
     const xMax = xs[xs.length - 1] ?? 15.5;
     const allY = [...yS8, ...yOm].filter((v) => Number.isFinite(v));

@@ -145,6 +145,8 @@ pub struct GenerateDeckRequest {
     pub dust_to_gas_ratio: f64,
     #[serde(default = "default_inclination_deg")]
     pub inclination_deg: f64,
+    #[serde(default)]
+    pub line: Option<String>,
 }
 
 impl Default for GenerateDeckRequest {
@@ -167,6 +169,7 @@ impl Default for GenerateDeckRequest {
             tau_dust: default_tau_dust(),
             dust_to_gas_ratio: default_dust_to_gas_ratio(),
             inclination_deg: default_inclination_deg(),
+            line: None,
         }
     }
 }
@@ -442,7 +445,8 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     validate_finite_range("log_hden", clean.log_hden, -8.0, 12.0)?;
     validate_finite_range("log_u", clean.log_u, -6.0, 2.0)?;
     validate_finite_range("log_z_solar", clean.log_z_solar, -4.0, 1.5)?;
-    validate_finite_range("log_nh_stop", clean.log_nh_stop, 14.0, 25.0)?;
+    let log_nh_min = if clean.engine == "thor" { 10.0 } else { 14.0 };
+    validate_finite_range("log_nh_stop", clean.log_nh_stop, log_nh_min, 25.0)?;
     validate_finite_range("temperature_k", clean.temperature_k, 10.0, 1.0e8)?;
     validate_finite_range(
         "electron_density_cm3",
@@ -458,10 +462,26 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
             clean.n_photons
         ));
     }
-    validate_finite_range("v_exp_kms", clean.v_exp_kms, 0.0, 3000.0)?;
+    let v_exp_min = if clean.engine == "thor" { -1000.0 } else { 0.0 };
+    validate_finite_range("v_exp_kms", clean.v_exp_kms, v_exp_min, 3000.0)?;
     validate_finite_range("tau_dust", clean.tau_dust, 0.0, 50.0)?;
     validate_finite_range("dust_to_gas_ratio", clean.dust_to_gas_ratio, 1.0e-5, 0.2)?;
     validate_finite_range("inclination_deg", clean.inclination_deg, 0.0, 90.0)?;
+    if let Some(ref line) = clean.line {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+        {
+            return Err(
+                "Parameter 'line' must be 1-32 ASCII alphanumeric, '_', '-', or '/' characters"
+                    .to_string(),
+            );
+        }
+        clean.line = Some(trimmed.to_string());
+    }
 
     Ok(clean)
 }
@@ -548,6 +568,31 @@ pub(crate) async fn invoke_rt_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    cmd.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "CLOUDY_DATA_PATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
     crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -645,7 +690,7 @@ pub(crate) async fn invoke_rt_worker(
 fn read_confined_input_file(raw_path: &str, cache_dir: &Path) -> Result<String, (StatusCode, String)> {
     let roots = security::allowed_data_roots(Some(cache_dir), true);
     let canonical = security::validate_confined_local_path(raw_path, &roots, true)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
     let label = security::sanitized_path_label(&canonical);
     let ext = canonical
@@ -1309,7 +1354,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // 3. Upload observed lines CSV via /api/upstream-rt/upload-input
         let upload_req = serde_json::json!({
