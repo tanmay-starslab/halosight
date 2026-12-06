@@ -4,7 +4,6 @@
 
 .grb-backdrop {
   z-index: var(--z-modal);
-  padding: 18px;
 }
 
 .grb-card {
