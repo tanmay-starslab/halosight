@@ -577,7 +577,16 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
     gas_count = 0
     for candidate in ("Coordinates", "pos", "positions", "x_kpc", "x", "Density", "nH", "nh_cm3"):
         if candidate in arrays_meta and arrays_meta[candidate].get("shape"):
-            gas_count = int(arrays_meta[candidate]["shape"][0])
+            shape = arrays_meta[candidate]["shape"]
+            if candidate in ("Coordinates", "pos", "positions") and len(shape) == 2:
+                if shape[1] == 3:
+                    gas_count = int(shape[0])
+                elif shape[0] == 3:
+                    gas_count = int(shape[1])
+                else:
+                    gas_count = int(shape[0])
+            else:
+                gas_count = int(shape[0])
             break
     if gas_count == 0 and len(arrays_meta) == 1:
         only = next(iter(arrays_meta.values()))
@@ -3685,6 +3694,26 @@ def amr_cells_from_yt(
     return meta, arrays, None, stats
 
 
+def _extract_cgs1_cosmology(raw: Any) -> Optional[tuple[float, float, float]]:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        try:
+            h0 = float(raw["h0_kms_mpc"])
+            om = float(raw["omega_m"])
+            ol = float(raw["omega_l"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return _flat_cosmology_tuple(h0 / 100.0, om, ol)
+    if isinstance(raw, (tuple, list)) and len(raw) == 3:
+        try:
+            h0, om, ol = float(raw[0]), float(raw[1]), float(raw[2])
+        except (TypeError, ValueError):
+            return None
+        return _flat_cosmology_tuple(h0 / 100.0, om, ol)
+    return None
+
+
 def write_cgs1(
     stream,
     meta: dict,
@@ -3717,24 +3746,9 @@ def write_cgs1(
         flags |= CGS1_FLAG_BLACK_HOLES
     if meta.get("periodic"):
         flags |= CGS1_FLAG_PERIODIC
-    cosmology: Optional[tuple[float, float, float]] = None
-    raw_cosmo = meta.get("cosmology")
-    if raw_cosmo is not None and len(raw_cosmo) == 3:
-        try:
-            h0_c, om_c, ol_c = float(raw_cosmo[0]), float(raw_cosmo[1]), float(raw_cosmo[2])
-        except (TypeError, ValueError):
-            h0_c = om_c = ol_c = float("nan")
-        if (
-            math.isfinite(h0_c)
-            and 0.0 < h0_c < 200.0
-            and math.isfinite(om_c)
-            and 0.0 < om_c <= 1.0
-            and math.isfinite(ol_c)
-            and ol_c >= 0.0
-            and abs(om_c + ol_c - 1.0) <= 1.0e-3
-        ):
-            cosmology = (h0_c, om_c, 1.0 - om_c)
-            flags |= CGS1_FLAG_COSMOLOGY
+    cosmology = _extract_cgs1_cosmology(meta.get("cosmology"))
+    if cosmology is not None:
+        flags |= CGS1_FLAG_COSMOLOGY
     if meta.get("vsys_kms") is not None:
         flags |= CGS1_FLAG_VSYS
     if meta.get("file_to_local_basis") is not None:
