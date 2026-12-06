@@ -216,10 +216,7 @@ pub struct SimulationOpenResponse {
 }
 
 pub(crate) fn resolve_python_executable() -> String {
-    std::env::var("CGS_PYTHON")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "python3".to_string())
+    crate::backends_api::resolve_python_executable()
 }
 
 pub(crate) fn locate_hdf5_bridge_script() -> Option<PathBuf> {
