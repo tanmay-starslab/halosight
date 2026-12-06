@@ -1,9 +1,10 @@
-//! Dual-Engine galax (GalacticDynamics/galax) Differentiable Galactic Dynamics Toolkit
+//! Native Rust Symplectic Analytical Preview & Upstream `galax` (GalacticDynamics/galax)
+//! Script Export + Managed-Env Bridge Probe
 //! (Starkman et al. 2024/2025; Chen et al. 2025; Fardal et al. 2015; Yoshida 1990).
 //!
-//! Provides a self-contained, physically authentic native Rust galactic dynamics engine
-//! paired with canonical `run_galax.py` (JAX + `galax` + `jax.jacfwd`) script export,
-//! BibTeX citations, and a safe, cached, bounded-timeout local Python/JAX `galax` bridge probe:
+//! Provides a self-contained native Rust symplectic analytical preview engine
+//! paired with canonical `run_galax.py` (JAX + `galax 0.1.0` + `jax.jacfwd`) script export,
+//! BibTeX citations, and a safe, cached, bounded-timeout local/managed Python/JAX `galax` probe:
 //!
 //! - **Composite Milky Way Potential (`MilkyWayPotential` / Bovy+15 & Price-Whelan+17)**:
 //!   Hernquist bulge + Miyamoto-Nagai disk + spherical/triaxial NFW dark matter halo
@@ -22,6 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -677,12 +679,17 @@ struct GalaxPotentialCache {
 impl GalaxPotentialCache {
     fn from_config(p: &GalaxPotentialConfig) -> Self {
         let has_halo = p.halo_mvir_1e12 > 0.0;
+        let c_vir = p.halo_c_vir.max(1.0e-3);
         let halo_scale = if has_halo {
-            G_GALACTIC * 1.0e12 / nfw_g_c(p.halo_c_vir)
+            G_GALACTIC * 1.0e12 / nfw_g_c(c_vir)
         } else {
             0.0
         };
-        let inv_rs = 1.0 / p.halo_rs_kpc;
+        let rs_safe = p.halo_rs_kpc.max(1.0e-6);
+        let qy_safe = p.halo_qy.abs().max(1.0e-6);
+        let qz_safe = p.halo_qz.abs().max(1.0e-6);
+        let soft2 = R_SOFT_KPC * R_SOFT_KPC;
+        let inv_rs = 1.0 / rs_safe;
         let inv_rs2 = inv_rs * inv_rs;
         let inv_rs3 = inv_rs2 * inv_rs;
         let gm_s_dual = Dual2 {
@@ -703,18 +710,18 @@ impl GalaxPotentialCache {
         Self {
             has_bulge: p.bulge_mass_1e10 > 0.0,
             gm_b: G_GALACTIC * p.bulge_mass_1e10 * 1.0e10,
-            bulge_a_kpc: p.bulge_a_kpc,
+            bulge_a_kpc: p.bulge_a_kpc.max(0.0),
             has_disk: p.disk_mass_1e10 > 0.0,
             gm_d: G_GALACTIC * p.disk_mass_1e10 * 1.0e10,
-            disk_a_kpc: p.disk_a_kpc,
-            disk_b2: p.disk_b_kpc * p.disk_b_kpc,
+            disk_a_kpc: p.disk_a_kpc.max(0.0),
+            disk_b2: (p.disk_b_kpc * p.disk_b_kpc).max(soft2),
             has_halo,
             inv_rs,
             inv_rs3,
             gm_s: p.halo_mvir_1e12 * halo_scale,
-            inv_qy2: 1.0 / (p.halo_qy * p.halo_qy),
-            inv_qz2: 1.0 / (p.halo_qz * p.halo_qz),
-            soft2: R_SOFT_KPC * R_SOFT_KPC,
+            inv_qy2: 1.0 / (qy_safe * qy_safe),
+            inv_qz2: 1.0 / (qz_safe * qz_safe),
+            soft2,
             gm_s_dual,
             inv_rs_dual,
             inv_rs3_dual,
@@ -1062,6 +1069,7 @@ fn generate_mock_stream(
     let gm_prog = G_GALACTIC * req.stream.progenitor_mass_msun;
     let inv_n_pairs_88 = 0.88 / (n_pairs.max(1) as f64);
     let total_steps_f = total_steps as f64;
+    let yoshida_coeffs = YoshidaStepCoeffs::from_h(dt_kpc_per_kms);
 
     for pair_idx in 0..n_pairs {
         // Release linearly along the first 88% of the orbit so even late particles separate cleanly.
@@ -1074,20 +1082,33 @@ fn generate_mock_stream(
         let inv_r = 1.0 / r;
         let r_hat = [p_pos[0] * inv_r, p_pos[1] * inv_r, p_pos[2] * inv_r];
 
-        // Instantaneous specific angular momentum L = r x v
+        // Instantaneous specific angular momentum L = r x v with orthonormal fallback for radial (L = 0) orbits
         let lx = p_pos[1] * p_vel[2] - p_pos[2] * p_vel[1];
         let ly = p_pos[2] * p_vel[0] - p_pos[0] * p_vel[2];
         let lz = p_pos[0] * p_vel[1] - p_pos[1] * p_vel[0];
-        let l_mag = (lx * lx + ly * ly + lz * lz).sqrt().max(1.0e-6);
-        let inv_l_mag = 1.0 / l_mag;
-        let l_hat = [lx * inv_l_mag, ly * inv_l_mag, lz * inv_l_mag];
+        let l2 = lx * lx + ly * ly + lz * lz;
+        let (l_mag, l_hat) = if l2 > 1.0e-12 {
+            let lm = l2.sqrt();
+            (lm, [lx / lm, ly / lm, lz / lm])
+        } else {
+            let ref_axis = if r_hat[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let cx = r_hat[1] * ref_axis[2] - r_hat[2] * ref_axis[1];
+            let cy = r_hat[2] * ref_axis[0] - r_hat[0] * ref_axis[2];
+            let cz = r_hat[0] * ref_axis[1] - r_hat[1] * ref_axis[0];
+            let cm = (cx * cx + cy * cy + cz * cz).sqrt().max(1.0e-12);
+            (0.0, [cx / cm, cy / cm, cz / cm])
+        };
 
         // Tangential unit vector t_hat = l_hat x r_hat
-        let t_hat = [
-            l_hat[1] * r_hat[2] - l_hat[2] * r_hat[1],
-            l_hat[2] * r_hat[0] - l_hat[0] * r_hat[2],
-            l_hat[0] * r_hat[1] - l_hat[1] * r_hat[0],
-        ];
+        let tx = l_hat[1] * r_hat[2] - l_hat[2] * r_hat[1];
+        let ty = l_hat[2] * r_hat[0] - l_hat[0] * r_hat[2];
+        let tz = l_hat[0] * r_hat[1] - l_hat[1] * r_hat[0];
+        let t_norm = (tx * tx + ty * ty + tz * tz).sqrt().max(1.0e-12);
+        let t_hat = [tx / t_norm, ty / t_norm, tz / t_norm];
 
         // Instantaneous angular speed Omega = |L| / r^2 [(km/s)/kpc]
         let omega = l_mag / r2.max(0.01);
@@ -1110,7 +1131,7 @@ fn generate_mock_stream(
         let omega2 = omega * omega;
         let tidal_denom = (omega2 - d2phi_dr2).max(0.25 * omega2).max(1.0e-3);
         let r_tidal = (gm_prog / tidal_denom).cbrt().clamp(0.01, 0.35 * r);
-        let v_tidal = omega * r_tidal;
+        let v_tidal = (omega * r_tidal).max((gm_prog / r_tidal.max(1.0e-3)).sqrt());
 
         let remaining_steps = total_steps - step_idx;
 
@@ -1133,11 +1154,26 @@ fn generate_mock_stream(
                 p_vel[2] + sign * dv_t * t_hat[2] + dv_r * r_hat[2] + dv_z * l_hat[2],
             ];
 
-            // Integrate stream tracer to t_final using FSAL Leapfrog (1 accel eval per step)
+            // Integrate stream tracer to t_final honoring the requested symplectic integrator
             if remaining_steps > 0 {
-                let mut acc = cache.eval_acceleration(pos[0], pos[1], pos[2]);
-                for _ in 0..remaining_steps {
-                    step_leapfrog_fsal_f64(cache, &mut pos, &mut vel, &mut acc, dt_kpc_per_kms);
+                match req.integrator {
+                    GalaxIntegratorKind::Leapfrog => {
+                        let mut acc = cache.eval_acceleration(pos[0], pos[1], pos[2]);
+                        for _ in 0..remaining_steps {
+                            step_leapfrog_fsal_f64(
+                                cache,
+                                &mut pos,
+                                &mut vel,
+                                &mut acc,
+                                dt_kpc_per_kms,
+                            );
+                        }
+                    }
+                    GalaxIntegratorKind::Yoshida4 => {
+                        for _ in 0..remaining_steps {
+                            step_yoshida4_f64_coeffs(cache, &mut pos, &mut vel, &yoshida_coeffs);
+                        }
+                    }
                 }
             }
 
@@ -1476,21 +1512,36 @@ pub fn detect_local_galax_bridge() -> GalaxBridgeStatus {
         }
     }
 
-    let status = probe_local_galax_bridge_uncached();
+    let status = probe_local_galax_bridge_with_candidates(&[]);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), status.clone()));
     }
     status
 }
 
-fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
+/// Probe a specific managed-environment Python interpreter (e.g. HaloSight's `jax` uv env)
+/// before falling back to `python3`/`python` on `PATH`. Never exposes raw host paths.
+pub fn probe_local_galax_bridge_for_python(managed_python: Option<&Path>) -> GalaxBridgeStatus {
+    match managed_python {
+        Some(py) => probe_local_galax_bridge_with_candidates(&[py]),
+        None => detect_local_galax_bridge(),
+    }
+}
+
+fn probe_local_galax_bridge_with_candidates(extra_pythons: &[&Path]) -> GalaxBridgeStatus {
     let probe_script = concat!(
-        "import json, platform\n",
+        "import importlib.metadata, json, platform\n",
         "out = {'python_version': platform.python_version()}\n",
         "for mod in ('galax', 'jax', 'diffrax', 'unxt'):\n",
         "    try:\n",
         "        m = __import__(mod)\n",
-        "        out[mod] = getattr(m, '__version__', 'installed')\n",
+        "        ver = getattr(m, '__version__', None)\n",
+        "        if not ver:\n",
+        "            try:\n",
+        "                ver = importlib.metadata.version(mod)\n",
+        "            except Exception:\n",
+        "                ver = 'installed'\n",
+        "        out[mod] = str(ver)\n",
         "    except Exception:\n",
         "        out[mod] = None\n",
         "print(json.dumps(out))\n",
@@ -1503,8 +1554,26 @@ fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
     let mut diffrax_version = None;
     let mut unxt_version = None;
 
-    for bin in ["python3", "python"] {
-        let mut cmd = Command::new(bin);
+    let mut candidates: Vec<(std::ffi::OsString, bool)> = extra_pythons
+        .iter()
+        .map(|p| (p.as_os_str().to_os_string(), true))
+        .collect();
+    candidates.push((std::ffi::OsString::from("python3"), false));
+    candidates.push((std::ffi::OsString::from("python"), false));
+
+    for (bin, is_managed) in candidates {
+        let mut cmd = Command::new(&bin);
+        if is_managed {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         cmd.arg("-c").arg(probe_script);
         let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
             &mut cmd,
@@ -1531,7 +1600,9 @@ fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             unxt_version = val.get("unxt").and_then(|v| v.as_str()).map(|s| s.to_string());
-            break;
+            if galax_version.is_some() || !is_managed {
+                break;
+            }
         }
     }
 
@@ -1541,13 +1612,13 @@ fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
     let unxt_installed = unxt_version.is_some();
 
     let probe_note = if galax_installed && jax_installed {
-        "Native Rust symplectic dual-number engine ready; local Python/JAX galax bridge detected."
+        "Native Rust symplectic analytical preview active; upstream Python/JAX galax detected (execute upstream via Dynamics Workbench or exported run_galax.py)."
             .to_string()
     } else if python_available {
-        "Native Rust symplectic dual-number engine active (install galax + jax for optional Python/GPU bridge)."
+        "Native Rust symplectic analytical preview active (install managed jax env or pip install galax jax diffrax unxt for upstream execution)."
             .to_string()
     } else {
-        "Native Rust symplectic dual-number engine active (no local Python interpreter detected)."
+        "Native Rust symplectic analytical preview active (no local Python interpreter detected)."
             .to_string()
     };
 
@@ -1573,7 +1644,7 @@ fn probe_local_galax_bridge_uncached() -> GalaxBridgeStatus {
 // Canonical Python/JAX `galax` Script & BibTeX Export
 // ============================================================================
 
-/// Generate a standalone runnable `galax` + `jax.jacfwd` Python reproduction script.
+/// Generate a standalone runnable `galax 0.1.0` + `jax.jacfwd` Python reproduction script.
 pub fn generate_galax_python_script(req: &GalaxToolkitRequest) -> String {
     let p = &req.potential;
     let ic = &req.initial;
@@ -1581,11 +1652,15 @@ pub fn generate_galax_python_script(req: &GalaxToolkitRequest) -> String {
         StreamSprayMethod::Chen25 => "ChenStreamDF",
         StreamSprayMethod::Fardal15 => "FardalStreamDF",
     };
+    let integrator_label = match req.integrator {
+        GalaxIntegratorKind::Yoshida4 => "Yoshida4 (4th-order symplectic; diffrax Tsit5/Dopri5 reference)",
+        GalaxIntegratorKind::Leapfrog => "Leapfrog (2nd-order symplectic; diffrax Tsit5 reference)",
+    };
 
     let is_triaxial = (p.halo_qy - 1.0).abs() > 1.0e-12 || (p.halo_qz - 1.0).abs() > 1.0e-12;
     let halo_ctor = if is_triaxial {
         format!(
-            "    halo = gp.TriaxialNFWPotential(\n        m=u.Quantity(m_s_msun, \"Msun\"),\n        r_s=u.Quantity(r_s_kpc, \"kpc\"),\n        q1=1.0,\n        q2={q_y:.4},\n        q3={q_z:.4},\n        units=\"galactic\",\n    )",
+            "    halo_sph = gp.NFWPotential(\n        m=u.Quantity(m_s_msun, \"Msun\"),\n        r_s=u.Quantity(r_s_kpc, \"kpc\"),\n        units=\"galactic\",\n    )\n    halo = gp.TriaxialInThePotential(\n        base_potential=halo_sph,\n        y_over_x={q_y:?},\n        z_over_x={q_z:?},\n    )",
             q_y = p.halo_qy,
             q_z = p.halo_qz,
         )
@@ -1593,15 +1668,59 @@ pub fn generate_galax_python_script(req: &GalaxToolkitRequest) -> String {
         "    halo = gp.NFWPotential(\n        m=u.Quantity(m_s_msun, \"Msun\"),\n        r_s=u.Quantity(r_s_kpc, \"kpc\"),\n        units=\"galactic\",\n    )".to_string()
     };
 
+    let stream_block = if req.stream.enabled {
+        format!(
+            r#"
+    # Mock tidal stream spray ({spray_class})
+    pot = build_milky_way_potential(float(params[0]), float(params[1]))
+    w0 = gc.PhaseSpaceCoordinate(
+        q=u.Quantity([{x:?}, {y:?}, {z:?}], "kpc"),
+        p=u.Quantity([{vx:?}, {vy:?}, {vz:?}], "km/s"),
+        t=u.Quantity(0.0, "Gyr"),
+    )
+    ts_stream = u.Quantity(jnp.linspace(0.0, {t_tot:?}, {n_release}), "Gyr")
+    gen = gd.MockStreamGenerator(gd.{spray_class}(), pot)
+    try:
+        stream, prog = gen.run(
+            jax.random.key({seed}),
+            ts_stream,
+            w0,
+            u.Quantity({m_prog:?}, "Msun"),
+        )
+        print("Mock stream particles generated:", int(stream.q.x.shape[0]))
+    except TypeError as exc:
+        print(
+            "Note: galax.dynamics.MockStreamGenerator requires xmmutablemap<0.3 or galax>=0.2 "
+            f"(upstream CompositePhaseSpaceCoordinate incompatibility: {{exc}})"
+        )"#,
+            spray_class = spray_class,
+            x = ic.x_kpc,
+            y = ic.y_kpc,
+            z = ic.z_kpc,
+            vx = ic.vx_kms,
+            vy = ic.vy_kms,
+            vz = ic.vz_kms,
+            t_tot = req.t_total_gyr,
+            n_release = (req.stream.n_particles / 2).max(1),
+            seed = req.stream.seed,
+            m_prog = req.stream.progenitor_mass_msun,
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"#!/usr/bin/env python3
-"""HaloSight Dual-Engine Export — GalacticDynamics/galax + JAX Autodiff
+"""HaloSight Reproducible Upstream Script — GalacticDynamics/galax 0.1.0 + JAX Autodiff
 Preset: {preset}
+Integrator: {integrator_label}
 Install: pip install galax jax diffrax unxt
 """
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import unxt as u
+from xmmutablemap import ImmutableMap
 import galax.coordinates as gc
 import galax.dynamics as gd
 import galax.potential as gp
@@ -1609,47 +1728,69 @@ import galax.potential as gp
 jax.config.update("jax_enable_x64", True)
 
 
+def _build_composite_potential(**components):
+    try:
+        return gp.CompositePotential(**components)
+    except TypeError:
+        class _CompatCompositePotential(gp.AbstractCompositePotential):
+            _data: dict
+            units: object = eqx.field(static=True)
+            constants: ImmutableMap = eqx.field(default_factory=lambda: gp.default_constants)
+
+        first = next(iter(components.values()))
+        return _CompatCompositePotential(
+            _data=dict(components),
+            units=first.units,
+            constants=first.constants,
+        )
+
+
 def build_milky_way_potential(m_vir_1e12: float, r_s_kpc: float):
     bulge = gp.HernquistPotential(
-        m_tot=u.Quantity({m_b:.4}e10, "Msun"),
-        r_s=u.Quantity({a_b:.4}, "kpc"),
+        m_tot=u.Quantity({m_b:?} * 1.0e10, "Msun"),
+        r_s=u.Quantity({a_b:?}, "kpc"),
         units="galactic",
     )
     disk = gp.MiyamotoNagaiPotential(
-        m_tot=u.Quantity({m_d:.4}e10, "Msun"),
-        a=u.Quantity({a_d:.4}, "kpc"),
-        b=u.Quantity({b_d:.4}, "kpc"),
+        m_tot=u.Quantity({m_d:?} * 1.0e10, "Msun"),
+        a=u.Quantity({a_d:?}, "kpc"),
+        b=u.Quantity({b_d:?}, "kpc"),
         units="galactic",
     )
-    c_vir = {c_vir:.4}
+    c_vir = {c_vir:?}
     g_c = jnp.log1p(c_vir) - c_vir / (1.0 + c_vir)
     m_s_msun = (m_vir_1e12 * 1.0e12) / g_c
 {halo_ctor}
-    return gp.CompositePotential(bulge=bulge, disk=disk, halo=halo)
+    return _build_composite_potential(bulge=bulge, disk=disk, halo=halo)
 
 
 def final_position_kpc(params):
     m_vir_1e12, r_s_kpc = params
     pot = build_milky_way_potential(m_vir_1e12, r_s_kpc)
-    w0 = gc.PhaseSpacePosition(
-        q=u.Quantity([{x:.4}, {y:.4}, {z:.4}], "kpc"),
-        p=u.Quantity([{vx:.4}, {vy:.4}, {vz:.4}], "km/s"),
+    w0 = gc.PhaseSpaceCoordinate(
+        q=u.Quantity([{x:?}, {y:?}, {z:?}], "kpc"),
+        p=u.Quantity([{vx:?}, {vy:?}, {vz:?}], "km/s"),
+        t=u.Quantity(0.0, "Gyr"),
     )
-    ts = u.Quantity(jnp.linspace(0.0, {t_tot:.4}, {n_steps}), "Gyr")
+    ts = u.Quantity(jnp.linspace(0.0, {t_tot:?}, {n_samples}), "Gyr")
     orbit = gd.evaluate_orbit(pot, w0, ts)
-    return orbit.q.xyz[:, -1].value
+    return jnp.array([
+        orbit.q.x[-1].ustrip("kpc"),
+        orbit.q.y[-1].ustrip("kpc"),
+        orbit.q.z[-1].ustrip("kpc"),
+    ])
 
 
 if __name__ == "__main__":
-    params = jnp.array([{m_vir:.4}, {r_s:.4}])
+    params = jnp.array([{m_vir:?}, {r_s:?}])
     pos_final = final_position_kpc(params)
     jac = jax.jacfwd(final_position_kpc)(params)
     print("Final Galactocentric position [kpc]:", pos_final)
     print("d(x,y,z)/dM_vir [kpc / 1e12 Msun]:", jac[:, 0])
-    print("d(x,y,z)/dR_s   [kpc / kpc]:      ", jac[:, 1])
-    # Mock tidal stream prescription: {spray_class} (progenitor mass = {m_prog:.3e} Msun)
+    print("d(x,y,z)/dR_s   [kpc / kpc]:      ", jac[:, 1]){stream_block}
 "#,
         preset = req.preset_id,
+        integrator_label = integrator_label,
         m_b = p.bulge_mass_1e10,
         a_b = p.bulge_a_kpc,
         m_d = p.disk_mass_1e10,
@@ -1664,11 +1805,10 @@ if __name__ == "__main__":
         vy = ic.vy_kms,
         vz = ic.vz_kms,
         t_tot = req.t_total_gyr,
-        n_steps = req.n_steps,
+        n_samples = req.n_steps + 1,
         m_vir = p.halo_mvir_1e12,
         r_s = p.halo_rs_kpc,
-        spray_class = spray_class,
-        m_prog = req.stream.progenitor_mass_msun,
+        stream_block = stream_block,
     )
 }
 
@@ -1878,17 +2018,88 @@ mod tests {
             v_solar.v_total_kms
         );
         assert!(res.run_galax_py.contains("jax.jacfwd"));
-        assert!(res.run_galax_py.contains("TriaxialNFWPotential"));
-        assert!(res.run_galax_py.contains("q2=0.9200"));
-        assert!(res.run_galax_py.contains("q3=0.8500"));
-        assert!(res.run_galax_py.contains("c_vir = 12.5000"));
+        assert!(!res.run_galax_py.contains("TriaxialNFWPotential"));
+        assert!(res.run_galax_py.contains("gp.TriaxialInThePotential("));
+        assert!(res.run_galax_py.contains("y_over_x=0.92"));
+        assert!(res.run_galax_py.contains("z_over_x=0.85"));
+        assert!(res.run_galax_py.contains("c_vir = 12.5"));
         assert!(res.run_galax_py.contains("g_c = jnp.log1p(c_vir)"));
+        assert!(res.run_galax_py.contains("gc.PhaseSpaceCoordinate("));
+        assert!(res.run_galax_py.contains("gd.MockStreamGenerator("));
+        assert!(res
+            .run_galax_py
+            .contains(&format!("{})", req.n_steps + 1)));
         assert!(res.bibtex.contains("Starkman2024galax"));
 
         let spherical_script = generate_galax_python_script(&preset_request("gd1_chen25"));
         assert!(spherical_script.contains("gp.NFWPotential("));
         assert!(!spherical_script.contains("TriaxialNFWPotential"));
+        assert!(!spherical_script.contains("TriaxialInThePotential"));
         assert!(spherical_script.contains("m_s_msun = (m_vir_1e12 * 1.0e12) / g_c"));
+    }
+
+    #[test]
+    fn radial_orbit_stream_generation_remains_finite_and_spread() {
+        for integrator in [GalaxIntegratorKind::Yoshida4, GalaxIntegratorKind::Leapfrog] {
+            let req = GalaxToolkitRequest {
+                preset_id: "custom".to_string(),
+                initial: GalaxInitialPhaseSpace {
+                    x_kpc: 15.0,
+                    y_kpc: 0.0,
+                    z_kpc: 0.0,
+                    vx_kms: -60.0,
+                    vy_kms: 0.0,
+                    vz_kms: 0.0,
+                },
+                integrator,
+                t_total_gyr: 0.4,
+                n_steps: 120,
+                stream: GalaxStreamConfig {
+                    enabled: true,
+                    method: StreamSprayMethod::Chen25,
+                    progenitor_mass_msun: 2.0e4,
+                    n_particles: 40,
+                    seed: 42,
+                },
+                compute_gradients: false,
+                ..GalaxToolkitRequest::default()
+            };
+            let res = run_galax_toolkit(&req).expect("radial orbit stream should succeed");
+            assert_eq!(res.stream_particles.len(), 40);
+            assert!(res.stream_particles.iter().all(|p| {
+                p.x_kpc.is_finite()
+                    && p.y_kpc.is_finite()
+                    && p.z_kpc.is_finite()
+                    && p.vx_kms.is_finite()
+                    && p.vy_kms.is_finite()
+                    && p.vz_kms.is_finite()
+            }));
+            // Stream particles must not all collapse onto the same point
+            let max_sep = res
+                .stream_particles
+                .iter()
+                .map(|p| {
+                    let p0 = &res.stream_particles[0];
+                    ((p.x_kpc - p0.x_kpc).powi(2)
+                        + (p.y_kpc - p0.y_kpc).powi(2)
+                        + (p.z_kpc - p0.z_kpc).powi(2))
+                    .sqrt()
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(max_sep > 1.0e-3, "radial stream collapsed: max_sep={max_sep}");
+        }
+    }
+
+    #[test]
+    fn eval_acceleration_handles_zero_disk_b_and_zero_halo_qy_without_nan() {
+        let p = GalaxPotentialConfig {
+            disk_b_kpc: 0.0,
+            halo_qy: 0.0,
+            ..Default::default()
+        };
+        let acc = eval_acceleration(&p, 8.0, 0.0, 0.0);
+        assert!(acc.iter().all(|v| v.is_finite()), "non-finite acc: {acc:?}");
+        assert!(acc[0] < 0.0);
     }
 
     #[test]

@@ -224,7 +224,7 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
         assert "volume  = {521}" in data["bibtex"]
         assert "pages   = {1741-1756}" in data["bibtex"]
     if engine == "ppxf":
-        assert data["engine_mode"] == "builtin_preview"
+        assert data["engine_mode"] == "analytical_preview"
         assert "10.1093/mnras/stad2597" in data["bibtex"]
         assert "Cappellari2017MNRAS.466..798C" in data["bibtex"]
         assert "10.1093/mnras/stw3020" in data["bibtex"]
