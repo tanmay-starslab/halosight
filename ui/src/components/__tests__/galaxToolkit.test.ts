@@ -95,7 +95,7 @@ describe('GalaxToolkitModal configuration, icon, registration, and UI invariants
     assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('galax'\)/);
     assert.match(mainSrc, /onOpenGalaxToolkit:/);
     assert.equal(toolkitSpec.minUpstreamVersion, '0.1.0');
-    assert.deepEqual(toolkitSpec.supportedInputExtensions, ['.csv', '.tsv', '.json']);
+    assert.deepEqual(toolkitSpec.supportedInputExtensions, ['.csv', '.txt', '.dat']);
   });
 
   it('parses valid CSV, TSV, and JSON 6D IC uploads and rejects malformed rows', () => {

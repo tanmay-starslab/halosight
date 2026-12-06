@@ -410,7 +410,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade galax",
         mamba_cmd="pip install galax",
         min_version="0.1.0",
-        supported_extensions=(".csv", ".tsv", ".json"),
+        supported_extensions=(".csv", ".txt", ".dat"),
     ),
     BackendSpec(
         id="gala",

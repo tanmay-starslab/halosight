@@ -2092,9 +2092,11 @@ mod tests {
 
     #[test]
     fn eval_acceleration_handles_zero_disk_b_and_zero_halo_qy_without_nan() {
-        let mut p = GalaxPotentialConfig::default();
-        p.disk_b_kpc = 0.0;
-        p.halo_qy = 0.0;
+        let p = GalaxPotentialConfig {
+            disk_b_kpc: 0.0,
+            halo_qy: 0.0,
+            ..Default::default()
+        };
         let acc = eval_acceleration(&p, 8.0, 0.0, 0.0);
         assert!(acc.iter().all(|v| v.is_finite()), "non-finite acc: {acc:?}");
         assert!(acc[0] < 0.0);

@@ -839,7 +839,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamPackage: 'galax',
     upstreamImportProbe: 'galax',
     minUpstreamVersion: '0.1.0',
-    supportedInputExtensions: ['.csv', '.tsv', '.json'],
+    supportedInputExtensions: ['.csv', '.txt', '.dat'],
     installCmd: 'pip install galax jax diffrax unxt',
     canonicalDeckFilename: 'run_galax.py',
     supportsPopout: true,

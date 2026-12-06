@@ -846,10 +846,12 @@ export function parseGalaxIcFile(text: string): GalaxParseResult<GalaxIcRow[]> {
       error: 'CSV/TSV 6D IC file must include a header row and at least one data row.',
     };
   }
-  const delim = lines[0].includes('\t') ? '\t' : ',';
-  const headers = lines[0]
-    .split(delim)
-    .map((h) => h.trim().replace(/^"|"$/g, '').toLowerCase());
+  const splitRow = (line: string): string[] => {
+    if (line.includes('\t')) return line.split('\t').map((c) => c.trim().replace(/^"|"$/g, ''));
+    if (line.includes(',')) return line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+    return line.split(/\s+/).map((c) => c.trim().replace(/^"|"$/g, ''));
+  };
+  const headers = splitRow(lines[0]).map((h) => h.toLowerCase());
   const findCol = (names: string[]) => headers.findIndex((h) => names.includes(h));
   const ix = findCol(['x_kpc', 'x']);
   const iy = findCol(['y_kpc', 'y']);
@@ -868,7 +870,7 @@ export function parseGalaxIcFile(text: string): GalaxParseResult<GalaxIcRow[]> {
 
   const rows: GalaxIcRow[] = [];
   for (let r = 1; r < lines.length; r++) {
-    const cells = lines[r].split(delim).map((c) => c.trim().replace(/^"|"$/g, ''));
+    const cells = splitRow(lines[r]);
     const parseCell = (idx: number): number | null => {
       const raw = cells[idx];
       if (raw === undefined || raw === '') return null;
@@ -1305,8 +1307,8 @@ export class GalaxToolkitModal {
 
             <div class="galax-tk-section-title">6D Initial Conditions (kpc, km/s)</div>
             <div class="galax-tk-field-row">
-              <button type="button" class="galax-tk-btn" data-galax-ic-upload-btn data-tooltip="Upload 6D initial conditions from CSV, TSV, or JSON">Load 6D IC File</button>
-              <input type="file" accept=".csv,.tsv,.json" data-galax-ic-file style="display:none">
+              <button type="button" class="galax-tk-btn" data-galax-ic-upload-btn data-tooltip="Upload 6D initial conditions from CSV, TXT, DAT, TSV, or JSON">Load 6D IC File</button>
+              <input type="file" accept=".csv,.txt,.dat,.tsv,.json" data-galax-ic-file style="display:none">
               <select class="galax-tk-select" data-galax-ic-row-select aria-label="Uploaded 6D IC row" style="display:none"></select>
             </div>
             <div class="galax-tk-field-row">
