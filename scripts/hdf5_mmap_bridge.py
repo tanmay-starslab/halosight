@@ -392,7 +392,7 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     ):
         return "GIZMO/FIRE-2", 2
 
-    # AREPO / IllustrisTNG check
+    # AREPO / IllustrisTNG explicit provenance or GFM_* schema
     if (
         "tng" in sim_name
         or "tng" in readme
@@ -432,6 +432,22 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         )
     ):
         return "GIZMO/STARFORGE", 2
+
+    # Explicit Gadget-4 layout: /Parameters or /Config top-level groups (unless 11-col FIRE Metallicity or RAMSES /hydro)
+    is_fire_11col = False
+    if "Metallicity" in pt0_keys:
+        try:
+            z_ds = f["PartType0"]["Metallicity"]
+            is_fire_11col = getattr(z_ds, "ndim", 0) == 2 and z_ds.shape[1] >= 11
+        except Exception:
+            pass
+    if (
+        "PartType0" in f
+        and ("Parameters" in f or "Config" in f)
+        and not is_fire_11col
+        and "hydro" not in f
+    ):
+        return "Gadget-4", 1
 
     # GIZMO / FIRE-2 field check (matches schema.rs: SmoothingLength + Metallicity/Potential/Flag_Sfr/Flag_Metals)
     if (
@@ -799,8 +815,11 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         z_raw = _attr_float(header["Redshift"], None)
     elif "Redshift" in cosmo:
         z_raw = _attr_float(cosmo["Redshift"], None)
+    explicit_z = z_raw
+    if explicit_z is not None and abs(explicit_z) < 1e-12:
+        explicit_z = 0.0
 
-    a_raw = None
+    explicit_a = None
     a_sources = [
         (cosmo, "Scale-factor"),
         (cosmo, "ScaleFactor"),
@@ -810,24 +829,12 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     ]
     if units_from_hydro:
         a_sources.append((hydro_attrs, "aexp"))
-    for src, k in a_sources:
-        if k in src:
-            cand = _attr_float(src[k], None)
+    for src_grp, key in a_sources:
+        if key in src_grp:
+            cand = _attr_float(src_grp[key], None)
             if cand is not None and cand > 0.0:
-                a_raw = cand
+                explicit_a = cand
                 break
-
-    if z_raw is not None:
-        z = 0.0 if abs(z_raw) < 1e-12 else z_raw
-        a = a_raw if a_raw is not None else (1.0 / (1.0 + z) if (1.0 + z) > 0.0 else 1.0)
-    elif a_raw is not None:
-        a = a_raw
-        z = max(1.0 / a - 1.0, 0.0)
-        if abs(z) < 1e-12:
-            z = 0.0
-    else:
-        z = 0.0
-        a = 1.0
 
     flag = lookup("ComovingIntegrationOn")
     if flag is None:
@@ -850,8 +857,8 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
             or (omega_l_raw is not None and _attr_float(omega_l_raw, 0.0) > 0.0)
         )
         has_cosmo_group = "Cosmology" in f
-        has_cosmo_scale = a_raw is not None and abs(a_raw - 1.0) > 1e-6
-        if has_nonzero_omega or z > 0.0 or has_cosmo_scale:
+        has_cosmo_scale = explicit_a is not None and abs(explicit_a - 1.0) > 1e-6
+        if has_nonzero_omega or (explicit_z is not None and explicit_z > 0.0) or has_cosmo_scale:
             comoving = True
             if not has_cosmo_group and not units_from_hydro:
                 gizmo_default.append(
@@ -864,6 +871,21 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
                 "ComovingIntegrationOn not found and no positive Omega0/OmegaLambda or Cosmology redshift; "
                 "assuming physical units"
             )
+
+    if comoving:
+        if explicit_a is not None:
+            a = explicit_a
+        elif explicit_z is not None and explicit_z >= 0.0:
+            a = 1.0 / (1.0 + explicit_z)
+        else:
+            time_cand = _attr_float(header.get("Time"), None) if "Time" in header else None
+            a = time_cand if (time_cand is not None and time_cand > 0.0) else 1.0
+        z = explicit_z if explicit_z is not None else max(1.0 / max(a, 1e-4) - 1.0, 0.0)
+        if abs(z) < 1e-12:
+            z = 0.0
+    else:
+        a = 1.0
+        z = explicit_z if (explicit_z is not None and explicit_z >= 0.0) else 0.0
 
     return {
         "h": h, "h_from_header": h_from_header, "z": z, "a": a, "comoving": comoving,
@@ -2675,6 +2697,11 @@ def load_parttype0_multifile(
                     m_sel = np.full(ns, m0_default * local_mass_scale_msun, dtype=np.float64)
 
                 xe_raw = read_field(xe_key)
+                xe_clean = (
+                    np.maximum(np.where(np.isfinite(xe_raw), xe_raw, 1.16), 0.0)
+                    if xe_raw is not None
+                    else None
+                )
                 t_raw = read_field(temp_key)
                 if t_raw is not None:
                     t_sel = t_raw * local_temp_scale
@@ -2682,12 +2709,12 @@ def load_parttype0_multifile(
                     u_raw = read_field(u_key)
                     if u_raw is not None:
                         u_int = u_raw * local_u_scale
-                        if xe_raw is None:
+                        if xe_clean is None:
                             _warn_once(
                                 "Temperature and ElectronAbundance not found, T from InternalEnergy assumes "
                                 "fully ionised gas (x_e = 1.16)"
                             )
-                        xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
+                        xe = xe_clean if xe_clean is not None else np.full(ns, 1.16, dtype=np.float64)
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
                     else:
@@ -2727,7 +2754,7 @@ def load_parttype0_multifile(
                     b_parts.append(b_sel)
                 if has_ne:
                     if xe_raw is not None:
-                        ne_sel = np.maximum(xe_raw * nh_sel, 0.0)
+                        ne_sel = np.maximum(np.where(np.isfinite(xe_raw), xe_raw, 0.0), 0.0) * nh_sel
                     else:
                         ne_dens_raw = read_field(ne_dens_key)
                         if ne_dens_raw is not None:
