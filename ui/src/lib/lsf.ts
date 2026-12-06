@@ -131,6 +131,59 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
 }
 
 /**
+ * Effective per-pixel continuum S/N for a spectrum.
+ *
+ * When `spec.fluxErr` is present (populated by the Rust backend using the active LSF — including
+ * tabulated COS LP4 FWHM — or by hosted/reconvolved synthesis), derive S/N_pix directly from
+ * `fluxErr` so caliper EW and log N error bars match the synthesized noise regardless of `rUV`.
+ */
+export function continuumPixelSnr(
+  spec: Pick<IonSpectrum, 'velocity' | 'fluxErr' | 'voigtFit' | 'intrinsic'>,
+  snrRes: number,
+  resolvingPower: number,
+): number {
+  const n = spec.velocity.length;
+  if (spec.fluxErr && spec.fluxErr.length === n && n > 0) {
+    const fluxRef =
+      spec.voigtFit && spec.voigtFit.length === n
+        ? spec.voigtFit
+        : spec.intrinsic && spec.intrinsic.length === n
+          ? spec.intrinsic
+          : null;
+    let bestIdx = -1;
+    let bestFlux = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const err = spec.fluxErr[i];
+      if (!(Number.isFinite(err) && err > 0)) continue;
+      const f = fluxRef && Number.isFinite(fluxRef[i]) ? fluxRef[i] : 1;
+      if (f > bestFlux) {
+        bestFlux = f;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      const err = spec.fluxErr[bestIdx];
+      let flat = true;
+      for (let i = 0; i < n; i++) {
+        const e = spec.fluxErr[i];
+        if (Number.isFinite(e) && e > 0 && Math.abs(e - err) > 1e-5 * err) {
+          flat = false;
+          break;
+        }
+      }
+      const scale =
+        !flat && bestFlux < 0.99
+          ? Math.sqrt((Math.max(bestFlux, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15))
+          : 1;
+      const snr = scale / err;
+      if (Number.isFinite(snr) && snr > 0) return snr;
+    }
+  }
+  const dv = n > 1 ? Math.abs(spec.velocity[1] - spec.velocity[0]) : 0;
+  return snrPerPixel(snrRes, dv, resolvingPower);
+}
+
+/**
  * Rebuild the LSF-convolved (`voigtFit`) and noisy arrays of a server spectrum from its
  * `flux_true` (`intrinsic`), as the server would for this R and S/N.
  */

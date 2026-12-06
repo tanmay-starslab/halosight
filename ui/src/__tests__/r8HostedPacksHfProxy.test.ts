@@ -5,7 +5,10 @@ import { resolve } from 'node:path';
 
 import {
   clearClientDatasetCache,
+  decodePackfileVolumeBytes,
   decodeTngsBinary,
+  deriveHostedProvenance,
+  fetchVolumeCube,
   initDesktopBackend,
   maybeGunzipArrayBuffer,
   toServerAssetUrl,
@@ -304,5 +307,136 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
       globalThis.fetch = origFetch;
       clearHostedVizManifestCache();
     }
+  });
+
+  it('decodePackfileVolumeBytes supports non-cubic [nx,ny,nz], 1x1x1 cubes, and consistent f32/f64 normalization (Finding 2)', async () => {
+    // 1. Non-cubic 2x3x1 u8 pack
+    const u8Bytes = new Uint8Array([0, 51, 102, 153, 204, 255]);
+    const nonCubicU8 = decodePackfileVolumeBytes(u8Bytes.buffer, '2x3x1', 'u8');
+    assert.ok(nonCubicU8);
+    assert.deepEqual(nonCubicU8.dims, [2, 3, 1]);
+    assert.equal(nonCubicU8.data.length, 6);
+    assert.ok(Math.abs(nonCubicU8.data[5] - 1) < 1e-6);
+
+    // 2. 1x1x1 f32 pack normalized consistently with [minVal, maxVal]
+    const oneF32Buf = new ArrayBuffer(4);
+    new DataView(oneF32Buf).setFloat32(0, -4.5, true);
+    const oneF32 = decodePackfileVolumeBytes(oneF32Buf, '1x1x1', 'f32');
+    assert.ok(oneF32);
+    assert.deepEqual(oneF32.dims, [1, 1, 1]);
+    assert.equal(oneF32.data[0], 0);
+    assert.equal(oneF32.minVal, -4.5);
+
+    // 3. Non-cubic 2x2x1 f64 normalized into [0, 1] with exact finite bounds
+    const f64Buf = new ArrayBuffer(4 * 8);
+    const f64Dv = new DataView(f64Buf);
+    [-6, -4, -2, 0].forEach((v, i) => f64Dv.setFloat64(i * 8, v, true));
+    const f64Dec = decodePackfileVolumeBytes(f64Buf, '2x2x1', 'f64');
+    assert.ok(f64Dec);
+    assert.deepEqual(f64Dec.dims, [2, 2, 1]);
+    assert.equal(f64Dec.minVal, -6);
+    assert.equal(f64Dec.maxVal, 0);
+    assert.equal(f64Dec.data[0], 0);
+    assert.ok(Math.abs(f64Dec.data[1] - 1 / 3) < 1e-6);
+    assert.equal(f64Dec.data[3], 1);
+
+    // 4. Rejects malformed dims
+    assert.equal(decodePackfileVolumeBytes(u8Bytes.buffer, '2x3x1abc', 'u8'), null);
+    assert.equal(decodePackfileVolumeBytes(u8Bytes.buffer, '0x3x1', 'u8'), null);
+
+    // 5. fetchVolumeCube accepts 1x1x1 / non-cubic packfile entry and preserves decoded f32 bounds
+    const origFetch = globalThis.fetch;
+    try {
+      const obj = CATALOG_OBJECTS[0];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [{ filename: 'noncubic.cgs-pack', valid: true, entry_count: 1, entries: [{ object_id: obj.id, level: 2, field: 'nH' }] }],
+            }),
+          );
+        }
+        if (u.includes('/api/packfile/entry')) {
+          return new Response(f64Buf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '2x2x1',
+              'x-cgs-pack-dtype': 'f64',
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+      const cube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: obj,
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+      });
+      assert.deepEqual(cube.dims, [2, 2, 1]);
+      assert.equal(cube.minVal, -6);
+      assert.equal(cube.maxVal, 0);
+      assert.equal(cube.data[0], 0);
+      assert.equal(cube.data[3], 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('rejects TNGS v2 rest <= 0, TNGS v1 du underflow / u0 overflow, aligns empty keys, and derives provenance (Finding 4)', async () => {
+    // 1. TNGS v2 rest <= 0 rejected in coreClient & portals/shared/js/fit.js
+    const v2BadRest = buildTngsV2Buffer(['HI']);
+    new DataView(v2BadRest).setFloat64(16 + 32, 0, true);
+    await assert.rejects(() => decodeTngsBinary(v2BadRest), /non-positive rest/i);
+
+    const v2NegRest = buildTngsV2Buffer(['HI']);
+    new DataView(v2NegRest).setFloat64(16 + 32, -1215.67, true);
+    await assert.rejects(() => decodeTngsBinary(v2NegRest), /non-positive rest/i);
+
+    // 2. TNGS v1 du underflow (du == 0) & u0 overflow (u0 == Infinity) rejected
+    const v1Underflow = buildTngsV1Buffer(4, 1e10);
+    new DataView(v1Underflow).setFloat64(8 + 12, 1e-320, true); // dlg / rest underflows to 0
+    await assert.rejects(() => decodeTngsBinary(v1Underflow), /invalid grid/i);
+
+    const v1Overflow = buildTngsV1Buffer(4, 1e-10);
+    new DataView(v1Overflow).setFloat64(8 + 4, 1e308, true); // lam0 / rest overflows to Infinity
+    await assert.rejects(() => decodeTngsBinary(v1Overflow), /invalid grid/i);
+
+    // 3. portals/shared/js/fit.js decodeTNGS parity
+    const repoRoot = resolve(process.cwd(), '..');
+    const fitJsRaw = readFileSync(resolve(repoRoot, 'portals/shared/js/fit.js'), 'utf8');
+    const fitModUrl = `data:text/javascript;base64,${Buffer.from(fitJsRaw, 'utf8').toString('base64')}`;
+    const fitMod = (await import(fitModUrl)) as { decodeTNGS: (buf: ArrayBuffer, keys?: string[] | null) => { lines: Record<string, unknown> } };
+    assert.throws(() => fitMod.decodeTNGS(v2BadRest), /non-positive rest/i);
+    assert.throws(() => fitMod.decodeTNGS(v1Underflow), /invalid grid/i);
+    assert.throws(() => fitMod.decodeTNGS(v1Overflow), /invalid grid/i);
+    const v2Valid = buildTngsV2Buffer(['HI', 'OVI']);
+    assert.equal(Object.keys(fitMod.decodeTNGS(v2Valid, []).lines).length, 2);
+    assert.equal(Object.keys((await decodeTngsBinary(v2Valid, [])).lines).length, 2);
+
+    // 4. deriveHostedProvenance derives from catalog metadata instead of hardcoding
+    const icmProv = deriveHostedProvenance(
+      {
+        galaxy: { sim: 'TNG-Cluster' },
+        generation: { ion_table: 'CLOUDY c17.03 FG11' },
+        entries: [],
+      },
+      '/portals/icm/data/',
+    );
+    assert.match(icmProv, /TNG-Cluster/);
+    assert.match(icmProv, /Bundled Portal/);
+    const customProv = deriveHostedProvenance(
+      {
+        spectra_source: { label: 'SALSA Voronoi' },
+        entries: [],
+      },
+      'https://huggingface.co/datasets/tanmay-starslab/test/resolve/main/',
+    );
+    assert.equal(customProv, 'SALSA Voronoi (HF SSD)');
   });
 });

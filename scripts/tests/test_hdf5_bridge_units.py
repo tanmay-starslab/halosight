@@ -12,8 +12,8 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import hdf5_mmap_bridge as br  # noqa: E402
 
-MPC_CM = 3.085678e24
-KPC_CM = 3.085678e21
+MPC_CM = 1000.0 * br.UNIT_LENGTH_CM
+KPC_CM = br.UNIT_LENGTH_CM
 T_TRUE = 1.0e4
 
 

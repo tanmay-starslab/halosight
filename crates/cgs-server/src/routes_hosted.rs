@@ -2362,8 +2362,8 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     }
 
     let reg: HashSet<&str> = match registry_keys {
-        Some(keys) => keys.iter().copied().collect(),
-        None => TNGS_REGISTRY_KEYS.iter().copied().collect(),
+        Some(keys) if !keys.is_empty() => keys.iter().copied().collect(),
+        _ => TNGS_REGISTRY_KEYS.iter().copied().collect(),
     };
     let ver = raw[4];
     let nl = raw[5] as usize;
@@ -2437,6 +2437,13 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
             if o.checked_add(payload_bytes).is_none_or(|end| end > len) {
                 return Err("truncated TNGS binary".to_string());
             }
+            let u0 = C_KMS * (lam0 / rest - 1.0);
+            let du = C_KMS * dlg / rest;
+            if !u0.is_finite() || !du.is_finite() || du <= 0.0 {
+                return Err(format!(
+                    "TNGS v1: line {k:?} produced invalid grid (u0={u0}, du={du})"
+                ));
+            }
             if k == "HILyb" || !reg.contains(k) {
                 skipped.push(k.to_string());
             } else {
@@ -2445,8 +2452,6 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
                     let q = read_u16_le(raw, o + 2 * i)?;
                     flux.push(f64::from(q) / 65535.0);
                 }
-                let u0 = C_KMS * (lam0 / rest - 1.0);
-                let du = C_KMS * dlg / rest;
                 lines.insert(k.to_string(), TngsLine { n, u0, du, rest, flux });
             }
             o += payload_bytes;
@@ -2517,6 +2522,9 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
         }
         if du <= 0.0 {
             return Err(format!("TNGS v2: line {key:?} has du {du} <= 0"));
+        }
+        if rest <= 0.0 {
+            return Err(format!("TNGS v2: line {key:?} has non-positive rest {rest}"));
         }
 
         let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v2 size overflow".to_string())?;
@@ -3111,25 +3119,39 @@ fn select_hosted_entry<'a>(
     let half_box_kpc = requested_half_box_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
-            catalog
-                .galaxy
-                .as_ref()
-                .and_then(|g| {
-                    g.get("half_box_kpc")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .or_else(|| {
-                            g.get("box_size_kpc")
-                                .and_then(|v| v.as_f64())
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .map(|b| b * 0.5)
-                        })
-                        .or_else(|| {
+            catalog.galaxy.as_ref().and_then(|g| {
+                g.get("half_box_kpc")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        g.get("box_size_kpc")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|b| b * 0.5)
+                    })
+                    .or_else(|| {
+                        g.get("box_kpc")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|b| b * 0.5)
+                    })
+                    .or_else(|| {
+                        let is_icm_cluster = g
+                            .get("subhalo_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.starts_with("tngc_") || s.starts_with("simba100_c"))
+                            || g.get("sim")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case("TNG-Cluster"));
+                        if is_icm_cluster {
+                            Some(4000.0)
+                        } else {
                             g.get("R200c_kpc")
                                 .and_then(|v| v.as_f64())
                                 .filter(|v| v.is_finite() && *v > 0.0)
-                        })
-                })
+                        }
+                    })
+            })
         })
         .unwrap_or(246.4);
 
@@ -3180,6 +3202,16 @@ pub(crate) async fn hosted_spectrum_handler(
             .into_response();
     };
 
+    if let Some(hb) = q.half_box_kpc {
+        if !hb.is_finite() || hb <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("half_box_kpc must be a finite positive number, got {hb}") })),
+            )
+                .into_response();
+        }
+    }
+
     let (cat_bytes, cat_cache) = match fetch_hosted_asset_bytes(
         &state,
         &base_url,
@@ -3202,13 +3234,27 @@ pub(crate) async fn hosted_spectrum_handler(
         }
     };
 
+    let resolved_half_box_kpc = q.half_box_kpc.or_else(|| {
+        let lower_base = base_url.to_ascii_lowercase();
+        let has_explicit_box = catalog.galaxy.as_ref().is_some_and(|g| {
+            g.get("half_box_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+                || g.get("box_size_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+                || g.get("box_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+        });
+        if !has_explicit_box && (lower_base.contains("/icm/") || lower_base.contains("icm-atlas")) {
+            Some(4000.0)
+        } else {
+            None
+        }
+    });
+
     let Some(entry) = select_hosted_entry(
         &catalog,
         q.sid.as_deref(),
         q.impact_b,
         q.azimuth_deg,
         q.inclination_deg,
-        q.half_box_kpc,
+        resolved_half_box_kpc,
     )
     .cloned()
     else {
@@ -4588,6 +4634,89 @@ mod tests {
 
         let prov = derive_hosted_provenance(&catalog, "https://huggingface.co/datasets/tanmay-starslab/cgm/");
         assert!(prov.contains("TNG50-1"), "provenance must reflect catalog metadata, got {prov}");
+    }
+
+    #[test]
+    fn r13_tngs_v1_v2_rest_du_u0_empty_keys_and_icm_half_box_matching() {
+        // 1. TNGS v2 rejects rest <= 0
+        let build_v2 = |rest: f64| {
+            let mut v2 = Vec::new();
+            v2.extend_from_slice(b"TNGS");
+            v2.push(2);
+            v2.push(1);
+            v2.extend_from_slice(&[0u8; 2]);
+            v2.extend_from_slice(&0.0f64.to_le_bytes());
+            let mut key_buf = [0u8; 8];
+            key_buf[..2].copy_from_slice(b"HI");
+            v2.extend_from_slice(&key_buf);
+            v2.extend_from_slice(&4u32.to_le_bytes());
+            v2.extend_from_slice(&[0u8; 4]);
+            v2.extend_from_slice(&(-50.0f64).to_le_bytes());
+            v2.extend_from_slice(&1.0f64.to_le_bytes());
+            v2.extend_from_slice(&rest.to_le_bytes());
+            for _ in 0..4 {
+                v2.extend_from_slice(&65535u16.to_le_bytes());
+            }
+            v2
+        };
+        assert!(decode_tngs_bytes(&build_v2(0.0), None).is_err());
+        assert!(decode_tngs_bytes(&build_v2(-1215.67), None).is_err());
+
+        // 2. Some(&[]) aligns with TS keys=[] -> uses TNGS_REGISTRY_KEYS
+        let dec_empty_keys = decode_tngs_bytes(&build_v2(1215.67), Some(&[]))
+            .expect("empty registry_keys slice should default to TNGS_REGISTRY_KEYS");
+        assert_eq!(dec_empty_keys.lines.len(), 1);
+
+        // 3. TNGS v1 rejects du underflow (du == 0) and u0 overflow (u0 == Infinity)
+        let build_v1_grid = |lam0: f64, dlg: f64, rest: f64| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"TNGS");
+            buf.push(1);
+            buf.push(3);
+            buf.extend_from_slice(&[0u8; 2]);
+            for _ in 0..3 {
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&lam0.to_le_bytes());
+                buf.extend_from_slice(&dlg.to_le_bytes());
+                buf.extend_from_slice(&rest.to_le_bytes());
+                buf.extend_from_slice(&0.0f64.to_le_bytes());
+                for _ in 0..4 {
+                    buf.extend_from_slice(&65535u16.to_le_bytes());
+                }
+            }
+            buf
+        };
+        assert!(decode_tngs_bytes(&build_v1_grid(1031.9, 1e-320, 1e10), None).is_err());
+        assert!(decode_tngs_bytes(&build_v1_grid(1e308, 0.01, 1e-10), None).is_err());
+
+        // 4. ICM catalog without half_box_kpc/box_size_kpc resolves 4000 kpc instead of R200c_kpc (1877.06)
+        let icm_catalog = HostedCatalog {
+            galaxy: Some(serde_json::json!({
+                "sim": "TNG-Cluster",
+                "subhalo_id": "tngc_h14258311",
+                "R200c_kpc": 1877.0611754271847,
+            })),
+            entries: vec![
+                HostedSightlineEntry {
+                    id: "sl_r200".to_string(),
+                    b_kpc: 469.265, // 0.25 * 1877.06
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+                HostedSightlineEntry {
+                    id: "sl_halfbox".to_string(),
+                    b_kpc: 1000.0, // 0.25 * 4000.0
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let picked_icm = select_hosted_entry(&icm_catalog, None, Some(0.25), Some(0.0), Some(45.0), None)
+            .expect("must pick ICM entry using 4000 kpc half-box, not R200c_kpc");
+        assert_eq!(picked_icm.id, "sl_halfbox");
     }
 
     #[cfg(unix)]

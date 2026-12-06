@@ -441,6 +441,14 @@ def splats_from_particles(
     kappas = _broadcast_1d(opacity_kappa, n, "opacity_kappa")
 
     phase_arr = np.asarray(phases)
+    if np.issubdtype(phase_arr.dtype, np.bool_):
+        raise SplatFormatError("phases must contain integer SplatPhase values, got bool")
+    if np.issubdtype(phase_arr.dtype, np.floating):
+        if not np.all(np.isfinite(phase_arr)) or not np.all(phase_arr == np.floor(phase_arr)):
+            raise SplatFormatError("phases must contain finite integer values, got non-integer float")
+    elif not np.issubdtype(phase_arr.dtype, np.integer):
+        raise SplatFormatError(f"phases must have integer dtype, got {phase_arr.dtype}")
+
     if phase_arr.ndim == 0:
         phase_ints = np.full(n, int(SplatPhase(int(phase_arr))), dtype=np.int64)
     elif phase_arr.shape == (n,):
@@ -1109,20 +1117,20 @@ def build_demo_halo_splats(
 
 
 def _cmd_particles(args: argparse.Namespace) -> int:
-    data = np.load(args.input)
-    splats = splats_from_particles(
-        positions_kpc=data["positions_kpc"],
-        smoothing_h_kpc=data["smoothing_h_kpc"],
-        masses_msun=data["masses_msun"],
-        temps_k=data["temps_k"],
-        metallicities_zsun=data["metallicities_zsun"],
-        covariances_kpc2=data["covariances_kpc2"] if "covariances_kpc2" in data else None,
-        velocities_kms=data["velocities_kms"] if "velocities_kms" in data else None,
-        opacity_kappa=data["opacity_kappa"] if "opacity_kappa" in data else 0.0,
-        phases=data["phases"] if "phases" in data else SplatPhase.GAS,
-        hsml_to_sigma=args.hsml_to_sigma,
-        min_scale_kpc=args.min_scale_kpc,
-    )
+    with np.load(args.input, allow_pickle=False) as data:
+        splats = splats_from_particles(
+            positions_kpc=data["positions_kpc"],
+            smoothing_h_kpc=data["smoothing_h_kpc"],
+            masses_msun=data["masses_msun"],
+            temps_k=data["temps_k"],
+            metallicities_zsun=data["metallicities_zsun"],
+            covariances_kpc2=data["covariances_kpc2"] if "covariances_kpc2" in data else None,
+            velocities_kms=data["velocities_kms"] if "velocities_kms" in data else None,
+            opacity_kappa=data["opacity_kappa"] if "opacity_kappa" in data else 0.0,
+            phases=data["phases"] if "phases" in data else SplatPhase.GAS,
+            hsml_to_sigma=args.hsml_to_sigma,
+            min_scale_kpc=args.min_scale_kpc,
+        )
     header = write_splat_pack(args.output, splats)
     summary = {
         "mode": "particles",
@@ -1135,12 +1143,12 @@ def _cmd_particles(args: argparse.Namespace) -> int:
 
 
 def _cmd_cube(args: argparse.Namespace) -> int:
-    data = np.load(args.input)
-    density = data["density_cube"]
-    temps = data["temp_cube"] if "temp_cube" in data else args.default_temp_k
-    metals = (
-        data["metallicity_cube"] if "metallicity_cube" in data else args.default_metallicity
-    )
+    with np.load(args.input, allow_pickle=False) as data:
+        density = data["density_cube"]
+        temps = data["temp_cube"] if "temp_cube" in data else args.default_temp_k
+        metals = (
+            data["metallicity_cube"] if "metallicity_cube" in data else args.default_metallicity
+        )
     splats = splats_from_cube(
         density,
         temps,

@@ -233,7 +233,11 @@ def test_simba_gizmo_default_units_are_notes_not_warnings(br, tmp_path: Path) ->
     import hdf5_fixture
 
     # GIZMO User Guide, "Snapshot & Initial Condition Files > Units": 1 h^-1 kpc, 1e10 h^-1 Msun, 1 km/s.
-    assert (br.UNIT_LENGTH_CM, br.UNIT_MASS_G, br.UNIT_VEL_CMS) == (3.085678e21, 1.989e43, 1.0e5)
+    assert (br.UNIT_LENGTH_CM, br.UNIT_MASS_G, br.UNIT_VEL_CMS) == (
+        3.0856775814913673e21,
+        1.0e10 * 1.988409870698051e33,
+        1.0e5,
+    )
     simba, fire = tmp_path / "simba.hdf5", tmp_path / "fire.hdf5"
     hdf5_fixture.write_fixture(str(simba), "simba")
     hdf5_fixture.write_fixture(str(fire), "fire")
