@@ -53,13 +53,21 @@ export function decodeLog10U8(raw: Uint8Array): Float32Array<ArrayBuffer> {
   return out;
 }
 
+export const MAX_HOSTED_VIZ_DIM = 512;
+export const MAX_HOSTED_VIZ_GUNZIP_BYTES = 128 * 1024 * 1024;
+
 const manifestCache = new Map<string, Promise<HostedVizManifest>>();
 
+export function clearHostedVizManifestCache(): void {
+  manifestCache.clear();
+}
+
 function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManifest> {
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   let task = manifestCache.get(url);
   if (!task) {
     task = (async () => {
-      const res = await fetch(toServerAssetUrl(url));
+      const res = await fetch(toServerAssetUrl(url), { signal });
       if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
       const m = (await res.json()) as HostedVizManifest;
       if (!m?.gas?.fields || !Array.isArray(m.gas.levels) || !m.levels) throw new Error('manifest has no gas cubes');
@@ -68,25 +76,78 @@ function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManife
     task.catch(() => manifestCache.delete(url));
     manifestCache.set(url, task);
   }
-  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  return task;
+  return new Promise<HostedVizManifest>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    task!.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
-async function gunzipIfNeeded(buf: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+export async function gunzipIfNeeded(
+  buf: Uint8Array<ArrayBuffer>,
+  maxBytes: number = MAX_HOSTED_VIZ_GUNZIP_BYTES,
+): Promise<Uint8Array<ArrayBuffer>> {
   // The proxy may already have removed the gzip layer (Content-Encoding), so test the magic bytes.
   if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) return buf;
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Gzip decompression is unavailable in this browser runtime');
+  }
+  const cap = Math.max(1, Math.floor(maxBytes));
   const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Decompressed gzip payload exceeds limit (${cap} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /**
- * Gas WebP atlas (manifest `formats.webp`: 4 parts of 16 x 4 slices, R = G = B = q) to raw x-fastest bytes.
+ * Gas WebP atlas (manifest `formats.webp`: ceil(n / 64) parts of 16 x 4 slices, R = G = B = q) to raw x-fastest bytes.
  * `parts` are RGBA pixel arrays of (16 n) x (4 n); part p holds slices k = 64 p + s at x = (s % 16) n, y = floor(s / 16) n.
  */
 export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array<ArrayBuffer> {
+  if (!Number.isInteger(n) || n < 1 || n > MAX_HOSTED_VIZ_DIM) {
+    throw new Error(`invalid WebP atlas dimension n=${n}`);
+  }
+  const expectedParts = Math.ceil(n / 64);
   const W = 16 * n;
   const H = 4 * n;
-  if (parts.length !== 4 || parts.some((p) => p.length !== W * H * 4)) throw new Error('bad WebP atlas parts');
+  if (parts.length !== expectedParts || parts.some((p) => p.length !== W * H * 4)) {
+    throw new Error('bad WebP atlas parts');
+  }
   const out = new Uint8Array(n * n * n);
   for (let k = 0; k < n; k++) {
     const P = parts[k >> 6];
@@ -104,12 +165,27 @@ export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array
 
 async function webpPixels(blob: Blob): Promise<Uint8ClampedArray> {
   const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-  const cv = new OffscreenCanvas(bmp.width, bmp.height);
-  const g = cv.getContext('2d', { willReadFrequently: true });
-  if (!g) throw new Error('no 2d context for WebP decode');
-  g.drawImage(bmp, 0, 0);
-  bmp.close();
-  return g.getImageData(0, 0, cv.width, cv.height).data;
+  try {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const cv = new OffscreenCanvas(bmp.width, bmp.height);
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      if (!g) throw new Error('no 2d context for WebP decode');
+      g.drawImage(bmp, 0, 0);
+      return g.getImageData(0, 0, cv.width, cv.height).data;
+    }
+    if (typeof document !== 'undefined') {
+      const cv = document.createElement('canvas');
+      cv.width = bmp.width;
+      cv.height = bmp.height;
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      if (!g) throw new Error('no 2d context for WebP decode');
+      g.drawImage(bmp, 0, 0);
+      return g.getImageData(0, 0, cv.width, cv.height).data;
+    }
+    throw new Error('no canvas implementation available for WebP decode');
+  } finally {
+    bmp.close();
+  }
 }
 
 async function fetchBytes(url: string, signal: AbortSignal): Promise<Response> {
@@ -138,23 +214,53 @@ function readRows(m: HostedVizManifest): Rows {
  */
 export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, signal: AbortSignal): Promise<VolumeCube> {
   const m = await loadManifest(obj.vizManifestUrl!, signal);
-  const levelKey = m.gas.levels[0];
-  const level = m.levels[levelKey];
-  const spec = m.gas.fields[fieldKey]?.cubes?.[levelKey];
-  if (!level || !(spec?.gz?.path || spec?.webp?.paths?.length)) throw new Error(`no hosted ${fieldKey} cube`);
+  const fieldCubes = m.gas.fields[fieldKey]?.cubes;
+  let chosenIdx = -1;
+  let level: { half_kpc: number; n: number; voxel_kpc: number } | undefined;
+  let spec:
+    | { vmin: number; vmax: number; raw_bytes: number; raw_sha256?: string; gz?: { path: string }; webp?: { paths: string[] } }
+    | undefined;
+  for (let idx = 0; idx < m.gas.levels.length; idx++) {
+    const lk = m.gas.levels[idx];
+    const candLevel = m.levels[lk];
+    const candSpec = fieldCubes?.[lk];
+    if (candLevel && (candSpec?.gz?.path || candSpec?.webp?.paths?.length)) {
+      chosenIdx = idx;
+      level = candLevel;
+      spec = candSpec;
+      break;
+    }
+  }
+  if (!level || !spec) throw new Error(`no hosted ${fieldKey} cube`);
   const n = level.n;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_HOSTED_VIZ_DIM) {
+    throw new Error(`hosted ${fieldKey} cube has invalid dimension n=${n}`);
+  }
+  if (!Number.isFinite(level.half_kpc) || level.half_kpc <= 0) {
+    throw new Error(`hosted ${fieldKey} cube has invalid half_kpc=${level.half_kpc}`);
+  }
+  if (!Number.isFinite(spec.vmin) || !Number.isFinite(spec.vmax)) {
+    throw new Error(`hosted ${fieldKey} cube has non-finite vmin/vmax`);
+  }
+  const expectedBytes = n * n * n;
+  if (typeof spec.raw_bytes === 'number' && spec.raw_bytes !== expectedBytes) {
+    throw new Error(`hosted ${fieldKey} cube manifest raw_bytes=${spec.raw_bytes} != ${expectedBytes}`);
+  }
   const t0 = performance.now();
   let raw: Uint8Array<ArrayBuffer>;
   try {
     if (!spec.gz?.path) throw new Error('no gz');
-    raw = await gunzipIfNeeded(new Uint8Array(await (await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal)).arrayBuffer()));
+    raw = await gunzipIfNeeded(
+      new Uint8Array(await (await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal)).arrayBuffer()),
+      expectedBytes,
+    );
   } catch (err) {
     // Some packs ship only the WebP atlas (the 3D View's primary format).
     if (signal.aborted || !spec.webp?.paths?.length) throw err;
     const blobs = await Promise.all(spec.webp.paths.map(async (p) => (await fetchBytes(`${obj.vizBaseUrl}${p}`, signal)).blob()));
     raw = gasAtlasToRaw(await Promise.all(blobs.map(webpPixels)), n);
   }
-  if (raw.length !== n * n * n) throw new Error(`${fieldKey} cube has ${raw.length} bytes, expected ${n ** 3}`);
+  if (raw.length !== expectedBytes) throw new Error(`${fieldKey} cube has ${raw.length} bytes, expected ${expectedBytes}`);
   if (spec.raw_sha256 && (await sha256Hex(raw)) !== spec.raw_sha256) throw new Error(`${fieldKey} cube failed its sha256 check`);
   const toKpc = unitToKpcFactor(getPhysicalRayBounds(obj).unit);
   const rows = readRows(m);
@@ -165,7 +271,7 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
     center: [0, 0, 0],
     halfExtent: level.half_kpc / toKpc,
     unit: obj.unit,
-    lodLevel: 0,
+    lodLevel: Math.max(0, chosenIdx),
     minVal: spec.vmin,
     maxVal: spec.vmax,
     latencyMs: performance.now() - t0,

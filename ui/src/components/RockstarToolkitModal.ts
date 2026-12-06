@@ -274,11 +274,11 @@ function injectRockstarToolkitStyles(): void {
     }
     .rockstar-tk-btn:hover { background: rgba(51, 65, 85, 0.85); border-color: rgba(148, 163, 184, 0.5); }
     .rockstar-tk-btn.primary {
-      background: #0284c7;
+      background: #0369a1;
       border-color: #38bdf8;
       color: #f8fafc;
     }
-    .rockstar-tk-btn.primary:hover { background: #0369a1; }
+    .rockstar-tk-btn.primary:hover { background: #075985; }
     .rockstar-tk-btn:focus-visible,
     .rockstar-tk-tab:focus-visible,
     .rockstar-tk-input:focus-visible,

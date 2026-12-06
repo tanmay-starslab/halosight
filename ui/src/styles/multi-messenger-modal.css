@@ -209,7 +209,7 @@
 .mm-map-select {
   min-width: 0;
   max-width: 58%;
-  height: 22px;
+  height: 24px;
   padding: 0 5px;
   border-radius: 5px;
   border: 1px solid var(--border-hairline);

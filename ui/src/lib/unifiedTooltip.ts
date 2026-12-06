@@ -23,6 +23,78 @@ const AUTO_ARIA_LABEL_ATTR = 'data-cgs-auto-aria-label';
 const AUTO_TOOLTIP_ATTR = 'data-cgs-auto-tooltip';
 const CROSS_FRAME_HIDE_MSG_TYPE = 'cgs-hide-tooltip';
 
+const TAURI_ORIGINS = new Set([
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+]);
+
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
+function isAllowedTooltipMessageOrigin(origin: string | undefined, ev: Event): boolean {
+  if (typeof window === 'undefined' || !window.location) {
+    if (typeof origin === 'string' && origin.length > 0) return false;
+    return true;
+  }
+  const expected = window.location.origin;
+  if (typeof origin !== 'string' || origin.length === 0) {
+    // Allow minimal non-browser test shims where origin was omitted, but reject real empty-origin MessageEvents
+    if (typeof window.MessageEvent === 'function' && ev instanceof window.MessageEvent) {
+      return false;
+    }
+    return origin === undefined;
+  }
+  if (expected === 'null') return origin === 'null';
+  if (origin === expected) return true;
+  if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
+    return true;
+  }
+  if (TAURI_ORIGINS.has(expected)) {
+    try {
+      const parsed = new URL(origin);
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        isLoopbackHost(parsed.hostname)
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveSafePostTargetOrigin(targetUrl?: string | null): string {
+  if (typeof window === 'undefined' || !window.location) return '/';
+  if (targetUrl) {
+    try {
+      const base =
+        window.location.href && window.location.href !== 'about:blank'
+          ? window.location.href
+          : undefined;
+      const parsed = base ? new URL(targetUrl, base) : new URL(targetUrl);
+      if (parsed.protocol === 'tauri:' && parsed.host === 'localhost') {
+        return 'tauri://localhost';
+      }
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (window.location.origin && window.location.origin !== 'null') {
+    return window.location.origin;
+  }
+  return '/';
+}
+
 // Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document
 const activeControllerByDoc = new WeakMap<object, UnifiedTooltipController>();
 
@@ -482,17 +554,48 @@ export class UnifiedTooltipController {
     this.onScrollBound = () => this.hide();
     this.onBlurBound = () => this.hide();
     this.onMessageBound = (e) => {
-      const data = (e as MessageEvent)?.data;
-      if (data && typeof data === 'object' && data.type === CROSS_FRAME_HIDE_MSG_TYPE) {
-        this.hide();
+      const msgEv = e as MessageEvent;
+      const data = msgEv?.data;
+      if (!data || typeof data !== 'object' || data.type !== CROSS_FRAME_HIDE_MSG_TYPE) {
+        return;
       }
+      if (typeof window !== 'undefined') {
+        const origin = typeof msgEv.origin === 'string' ? msgEv.origin : undefined;
+        if (!isAllowedTooltipMessageOrigin(origin, e)) {
+          return;
+        }
+        const src = msgEv.source;
+        if (src) {
+          const isParentOrSelf = src === window.parent || src === window;
+          let isChildFrame = false;
+          if (
+            !isParentOrSelf &&
+            typeof document !== 'undefined' &&
+            typeof document.querySelectorAll === 'function'
+          ) {
+            const frames = document.querySelectorAll('iframe');
+            for (let i = 0; i < frames.length; i++) {
+              if ((frames[i] as HTMLIFrameElement).contentWindow === src) {
+                isChildFrame = true;
+                break;
+              }
+            }
+          }
+          if (!isParentOrSelf && !isChildFrame) {
+            return;
+          }
+        }
+      }
+      this.hide();
     };
   }
 
   private broadcastHideToChildFrames(): void {
     if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
       try {
-        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, '*');
+        const referrer = typeof document !== 'undefined' ? document.referrer : '';
+        const parentOrigin = resolveSafePostTargetOrigin(referrer || null);
+        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, parentOrigin);
       } catch {
         // Ignore cross-origin parent postMessage errors
       }
@@ -501,9 +604,12 @@ export class UnifiedTooltipController {
     const frames = document.querySelectorAll('iframe');
     for (let i = 0; i < frames.length; i++) {
       try {
-        (frames[i] as HTMLIFrameElement).contentWindow?.postMessage(
+        const frame = frames[i] as HTMLIFrameElement;
+        const frameSrc = frame.getAttribute?.('src') ?? frame.src;
+        const targetOrigin = resolveSafePostTargetOrigin(frameSrc);
+        frame.contentWindow?.postMessage(
           { type: CROSS_FRAME_HIDE_MSG_TYPE },
-          '*',
+          targetOrigin,
         );
       } catch {
         // Ignore cross-origin or detached iframe postMessage errors
