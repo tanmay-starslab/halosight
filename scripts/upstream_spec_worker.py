@@ -1315,7 +1315,8 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
                     obs_w = rest_w * (1.0 + z_abs)
                     if obs_w < w_min or obs_w > w_max:
                         continue
-                    vel = C_KMS * (wave - obs_w) / obs_w
+                    r_w = wave / obs_w
+                    vel = C_KMS * (r_w * r_w - 1.0) / (r_w * r_w + 1.0)
                     in_win = np.abs(vel) <= vel_tol_kms
                     if int(np.sum(in_win)) < 2:
                         continue
@@ -1400,7 +1401,8 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
             obs_w = rest_w * (1.0 + z_abs)
             if obs_w < w_min or obs_w > w_max:
                 continue
-            vel = C_KMS * (wave - obs_w) / obs_w
+            r_w = wave / obs_w
+            vel = C_KMS * (r_w * r_w - 1.0) / (r_w * r_w + 1.0)
             in_win = np.abs(vel) <= vel_tol_kms
             if int(np.sum(in_win)) < 2:
                 continue
@@ -1480,7 +1482,8 @@ llist = LineList({json.dumps(linelist_name)})
 z_abs = {z_abs:.6f}
 vlim = [{-vel_tol_kms:.1f}, {vel_tol_kms:.1f}] * u.km / u.s
 avail = llist.available_transitions((sp.wvmin / (1 + z_abs), sp.wvmax / (1 + z_abs)), n_max_tuple=None)
-for row in (avail or []):
+rows = [] if avail is None else ([avail] if isinstance(avail, dict) else list(avail))
+for row in rows:
     al = AbsLine(float(row["wrest"]) * u.AA, z=z_abs, linelist=llist)
     al.analy["spec"] = sp
     al.limits.set(vlim)

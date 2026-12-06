@@ -67,7 +67,10 @@
       return (
         (resolved.protocol === "http:" || resolved.protocol === "https:") &&
         resolved.origin === origin &&
-        (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
+        (resolved.pathname === "/api" ||
+          resolved.pathname.indexOf("/api/") === 0 ||
+          (resolved.pathname.indexOf("/portals/") === 0 &&
+            resolved.pathname.indexOf("/vendor/mediapipe/") !== -1))
       );
     } catch (_e) {
       return false;
