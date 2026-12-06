@@ -8,7 +8,17 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  findMatchingColumn,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export interface SmartPhotometryInput {
   band: string;
   flux_ujy: number;
@@ -300,6 +310,13 @@ export class SmartToolkitModal {
   private req: SmartToolkitRequest = defaultSmartRequest();
   private result: SmartToolkitResult | null = null;
   private bridgeStatus: SmartBridgeStatus | null = null;
+  private rtUpstreamAvailable = false;
+  private rtUpstreamVersion: string | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPhotometry: SmartPhotometryInput[] = [];
+  private installBusy = false;
   private isRunning = false;
   private errorMessage: string | null = null;
   private runAbort: AbortController | null = null;
@@ -598,7 +615,9 @@ export class SmartToolkitModal {
           <div class="sm-tk-subtitle">JWST NIRCam / MIRI + HST / ALMA Starburst, AGN Torus, and Cirrus-Host Decomposition (z = 0 to 15)</div>
         </div>
         <div class="sm-tk-header-actions">
-          <span class="sm-tk-badge" data-slot="bridge-badge" data-tooltip="Dual-Engine status: Native Rust RT-SED MCMC engine with optional local ch-var/SMART Python bridge">Native Rust Engine</span>
+          <span class="sm-tk-badge" data-slot="bridge-badge" data-tooltip="Engine provenance status">Analytical Preview</span>
+          <button type="button" class="sm-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install SMART backend package">Install smart</button>
+          <button type="button" class="sm-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute with real upstream SMART radiative-transfer code">Run Upstream</button>
           <button type="button" class="sm-tk-btn" data-action="popout" data-tooltip="Open SMART in a dedicated browser window">Pop Out</button>
           <button type="button" class="sm-tk-btn" data-action="close" data-tooltip="Close SMART toolkit modal">Close</button>
         </div>
@@ -658,6 +677,15 @@ export class SmartToolkitModal {
             <input id="sm-tk-seed" class="sm-tk-input" type="number" min="1" max="999999" step="1" value="${this.req.seed}" data-input="seed" />
           </div>
           <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run Bayesian MCMC Fit</button>
+          <div class="sm-tk-field">
+            <label class="sm-tk-label" for="sm-tk-upload-input">User Photometry (CSV / FITS / JSON / HDF5)</label>
+            <input id="sm-tk-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="sm-tk-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload observed photometry table">Upload Data</button>
+              <button type="button" class="sm-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+            </div>
+            <div class="sm-tk-subtitle" data-slot="upload-status">No user photometry loaded</div>
+          </div>
           <div class="sm-tk-export-row">
             <button type="button" class="sm-tk-btn" data-action="export-csv" data-tooltip="Download photometry and posterior credible intervals as CSV">Export CSV</button>
             <button type="button" class="sm-tk-btn" data-action="export-json" data-tooltip="Download full RT-SED and MCMC posterior payload as JSON">Export JSON</button>
@@ -706,7 +734,34 @@ export class SmartToolkitModal {
       this.cb.onPopOut?.();
     });
     d.querySelector('[data-action="run"]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.readInputsIntoReq();
+      void this.runFit();
+    });
+    d.querySelector('[data-action="install-env"]')?.addEventListener('click', () => {
+      void this.installSmartBackend();
+    });
+    d.querySelector('[data-action="run-upstream"]')?.addEventListener('click', () => {
+      this.readInputsIntoReq();
+      void this.runUpstreamSmart();
+    });
+    d.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      const inp = d.querySelector<HTMLInputElement>('[data-input="upload-file"]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    d.querySelector<HTMLInputElement>('[data-input="upload-file"]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedPhotometry(file);
+    });
+    d.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedPhotometry = [];
+      this.req.photometry = [];
+      this.syncUploadUi();
       void this.runFit();
     });
     d.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.exportCsv());
@@ -788,7 +843,7 @@ export class SmartToolkitModal {
         tau_v: num('tau_v', this.req.initial_params.tau_v),
         inclination_deg: num('inclination_deg', this.req.initial_params.inclination_deg),
       },
-      photometry: [],
+      photometry: this.uploadedPhotometry.length > 0 ? this.uploadedPhotometry : [],
       snr_synth: num('snr_synth', this.req.snr_synth),
       n_walkers: Math.max(8, Math.min(32, Math.round(num('n_walkers', this.req.n_walkers) / 2) * 2)),
       n_steps: Math.max(100, Math.min(1200, Math.round(num('n_steps', this.req.n_steps)))),
@@ -797,25 +852,177 @@ export class SmartToolkitModal {
     };
   }
 
+  private currentProvenance() {
+    const installed = Boolean(
+      this.bridgeStatus?.smart_installed || this.bridgeStatus?.python_bridge_available || this.rtUpstreamAvailable,
+    );
+    return formatEngineProvenance({
+      toolkitName: 'SMART',
+      packageLabel: 'SMART',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.rtUpstreamVersion ?? this.bridgeStatus?.smart_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.dialog?.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.setAttribute('data-tooltip', prov.tooltip);
+    }
+    const installBtn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const runUpstreamBtn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (runUpstreamBtn) {
+      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.dialog?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.dialog?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user photometry loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleUploadedPhotometry(file: File): Promise<void> {
+    this.errorMessage = null;
+    this.renderErrorBox();
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      if (typeof ds.metadata.redshift === 'number' && ds.metadata.redshift >= 0 && ds.metadata.redshift <= 15) {
+        this.req.redshift = ds.metadata.redshift;
+      }
+      const bandCol = findMatchingColumn(ds, ['band', 'filter', 'channel']);
+      const instCol = findMatchingColumn(ds, ['instrument', 'tel', 'observatory']);
+      const waveCol = findMatchingColumn(ds, ['wavelength_um', 'wave_um', 'wavelength', 'lambda_um', 'lambda']);
+      const fluxCol = findMatchingColumn(ds, ['flux_ujy', 'flux', 'f_nu', 'fnu']) ?? ds.numericColumns[0] ?? null;
+      const errCol = findMatchingColumn(ds, ['err_ujy', 'flux_err', 'err', 'error', 'sigma']);
+      const parsedPhot: SmartPhotometryInput[] = [];
+      if (fluxCol) {
+        for (let i = 0; i < ds.rows.length; i += 1) {
+          const row = ds.rows[i];
+          const fVal = row[fluxCol];
+          if (typeof fVal !== 'number' || !Number.isFinite(fVal) || fVal <= 0) continue;
+          const eRaw = errCol ? row[errCol] : null;
+          const errVal = typeof eRaw === 'number' && Number.isFinite(eRaw) && eRaw > 0 ? eRaw : Math.max(1e-4, fVal * 0.1);
+          const wRaw = waveCol ? row[waveCol] : null;
+          const waveUm = typeof wRaw === 'number' && Number.isFinite(wRaw) && wRaw > 0 ? wRaw : undefined;
+          const bRaw = bandCol ? row[bandCol] : null;
+          const band = typeof bRaw === 'string' && bRaw.trim() ? bRaw.trim() : `BAND_${i + 1}`;
+          const instRaw = instCol ? row[instCol] : null;
+          const instrument = typeof instRaw === 'string' && instRaw.trim() ? instRaw.trim() : undefined;
+          parsedPhot.push({ band, flux_ujy: fVal, err_ujy: errVal, wavelength_um: waveUm, instrument });
+        }
+      }
+      this.uploadedPhotometry = parsedPhot;
+      this.req.photometry = parsedPhot;
+      this.syncReqToInputs();
+      this.syncUploadUi();
+      this.cb.onNotify?.('Loaded SMART photometry', ds.summary);
+      if (parsedPhot.length >= 2) {
+        await this.runFit();
+      }
+    } catch (err) {
+      this.errorMessage = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.renderErrorBox();
+    }
+  }
+
+  private async installSmartBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (btn) btn.disabled = true;
+    const st = this.dialog?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'smart',
+      onProgress: (line) => {
+        if (st) st.textContent = `Installing SMART: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.cb.onNotify?.('Installed SMART backend', 'Re-probing environment...');
+      await this.fetchBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      this.errorMessage = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderErrorBox();
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamSmart(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'smart',
+          mode: 'upstream',
+          params: {
+            engine: 'smart',
+            model_name: this.req.preset_id,
+            redshift: this.req.redshift,
+            log_nh_stop: 21.0,
+            temperature_k: 10000,
+          },
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        this.cb.onNotify?.('Real Upstream SMART completed', 'Executed via upstream RT worker');
+        return;
+      }
+    } catch {
+      // Fall through to honest Analytical Preview
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
     const gen = ++this.statusRequestGen;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/smart/status`, { signal: ctrl.signal });
-      if (!resp.ok) return;
-      const st = (await resp.json()) as SmartBridgeStatus;
+      const [resp, rtResp] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/smart/status`, { signal: ctrl.signal }),
+        fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
+      ]);
       if (gen !== this.statusRequestGen) return;
-      this.bridgeStatus = st;
-      const badge = this.dialog?.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
-      if (badge) {
-        badge.textContent = 'Native Rust SMART Engine';
-        badge.setAttribute('data-tooltip', st.probe_note);
-        if (st.python_bridge_available) setDetectedOnlyBadge(badge, 'SMART');
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as SmartBridgeStatus;
       }
+      if (rtResp && rtResp.ok) {
+        const rt = (await rtResp.json().catch(() => null)) as {
+          engines?: Array<{ id: string; available: boolean; version?: string | null }>;
+        } | null;
+        const smartEng = rt?.engines?.find((e) => e.id === 'smart');
+        if (smartEng) {
+          this.rtUpstreamAvailable = smartEng.available;
+          this.rtUpstreamVersion = smartEng.version ?? null;
+        }
+      }
+      this.renderEngineBadge();
     } catch {
       // Ignore abort or offline status probe
+      this.renderEngineBadge();
     }
   }
 
@@ -1300,22 +1507,55 @@ export class SmartToolkitModal {
 
   private exportCsv(): void {
     if (!this.result) return;
-    const lines = [
-      'band,instrument,wavelength_um,obs_flux_ujy,obs_err_ujy,model_flux_ujy,starburst_flux_ujy,agn_flux_ujy,cirrus_flux_ujy,residual_sigma',
-      ...this.result.photometry.map(
-        (b) =>
-          `${b.band},${b.instrument},${b.wavelength_um},${b.obs_flux_ujy},${b.obs_err_ujy},${b.model_flux_ujy},${b.starburst_flux_ujy},${b.agn_flux_ujy},${b.cirrus_flux_ujy},${b.residual_sigma}`,
-      ),
-    ];
-    triggerBlobDownload(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }), `smart_${this.result.preset_id}.csv`);
+    exportToolkitCsv(
+      `smart_${this.result.preset_id}.csv`,
+      [
+        'band',
+        'instrument',
+        'wavelength_um',
+        'obs_flux_ujy',
+        'obs_err_ujy',
+        'model_flux_ujy',
+        'starburst_flux_ujy',
+        'agn_flux_ujy',
+        'cirrus_flux_ujy',
+        'residual_sigma',
+      ],
+      this.result.photometry.map((b) => [
+        b.band,
+        b.instrument,
+        b.wavelength_um,
+        b.obs_flux_ujy,
+        b.obs_err_ujy,
+        b.model_flux_ujy,
+        b.starburst_flux_ujy,
+        b.agn_flux_ujy,
+        b.cirrus_flux_ujy,
+        b.residual_sigma,
+      ]),
+    );
     this.cb.onNotify?.('Exported SMART CSV', `smart_${this.result.preset_id}.csv`);
   }
 
   private exportJson(): void {
     if (!this.result) return;
-    triggerBlobDownload(
-      new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+    const prov = this.currentProvenance();
+    exportToolkitJson(
       `smart_${this.result.preset_id}.json`,
+      {
+        toolkit: 'smart',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: null,
+        upstream_version: this.rtUpstreamVersion ?? this.bridgeStatus?.smart_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
     );
     this.cb.onNotify?.('Exported SMART JSON', `smart_${this.result.preset_id}.json`);
   }
