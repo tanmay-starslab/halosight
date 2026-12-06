@@ -129,7 +129,7 @@ function ensureShortcutsModalStyles(): void {
     }
     .shortcuts-card {
       width: min(760px, calc(100vw - 32px));
-      max-height: calc(100vh - 40px);
+      max-height: calc(var(--vh, 100vh) - 40px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);

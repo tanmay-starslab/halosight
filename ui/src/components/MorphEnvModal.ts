@@ -122,8 +122,8 @@ function ensureMorphEnvStyles(): void {
     }
     .me-card {
       width: min(1340px, calc(100vw - 28px));
-      height: min(820px, calc(100vh - 28px));
-      max-height: calc(100vh - 28px);
+      height: min(820px, calc(var(--vh, 100vh) - 28px));
+      max-height: calc(var(--vh, 100vh) - 28px);
       background: rgba(14, 18, 26, 0.98);
       border: 1px solid var(--border-strong);
       border-radius: 14px;
