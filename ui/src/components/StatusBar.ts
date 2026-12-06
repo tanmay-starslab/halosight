@@ -19,6 +19,9 @@ import { GITHUB_REPO_URL } from './TopHeader';
 
 import { escapeHtml, spaceIonLabel } from '../utils/mathFormat';
 import { noHostHaloReason, scaleHasHostHalo } from '../lib/controlRules';
+import { formatCompactGpuRenderer } from '../lib/gpuRendererFormat';
+
+export { formatCompactGpuRenderer };
 
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
 export type SpectraFrameMode = 'rest' | 'obs';
@@ -34,6 +37,8 @@ export interface StatusBarActions {
   onExportSpectraCsv?: () => void;
   onOpenCommandPalette?: () => void;
   onOpenMacroRecorder?: () => void;
+  onOpenPerfProfiler?: () => void;
+  onTogglePerfHud?: () => void;
 }
 
 export interface StatusBarTelemetrySample {
@@ -87,76 +92,6 @@ const renderSbPngIcon = () => renderShellGlassIcon('status-png', 18, 'sb-icon');
 const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 18, 'sb-icon');
 const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 18, 'sb-icon');
 const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 18, 'sb-icon');
-
-const ANGLE_VENDOR_PART_RE =
-  /^(?:(?:apple|nvidia|amd|intel|google|ati|microsoft|qualcomm|arm|mesa(?:\/x\.org)?|vmware|parallels|broadcom|imagination|vivante|x\.org|advanced\s+micro\s+devices)(?:\s+(?:technologies|corporation|corp\.?|inc\.?|llc|ltd\.?|co\.?|semiconductor|graphics|electronics))*\.?(?:\s*\([^()]*\))?|inc\.?|corp\.?|llc|ltd\.?)$/i;
-
-function splitTopLevelCommas(text: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '(') depth += 1;
-    else if (ch === ')' && depth > 0) depth -= 1;
-    else if (ch === ',' && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
-  const cleaned = (raw ?? '').trim();
-  if (!cleaned) return 'WebGL2';
-
-  const limit = Number.isFinite(maxChars) ? Math.max(2, Math.floor(maxChars)) : 22;
-  let label = cleaned;
-
-  const angleMatch = label.match(/^ANGLE\s*\((.+)\)$/i);
-  if (angleMatch) {
-    const inner = angleMatch[1];
-    const parts = splitTopLevelCommas(inner)
-      .map((p) => p.trim())
-      .filter(
-        (p) =>
-          p.length > 0 &&
-          !/^unspecified version$/i.test(p) &&
-          !/^(?:d3d11|d3d9|direct3d\d*|opengl(?:\s+es)?\s*[\d.]*|metal|vulkan(?:\s+[\d.]+)?|swiftshader\s+driver)$/i.test(
-            p,
-          ),
-      );
-    const nonVendor = parts.find((p) => !ANGLE_VENDOR_PART_RE.test(p));
-    label = nonVendor ?? parts[1] ?? parts[0] ?? inner;
-  }
-
-  label = label
-    .replace(/^ANGLE\s+(?:Metal|OpenGL|D3D\d*|Vulkan)\s+Renderer:\s*/i, '')
-    .replace(/^Mesa\s+/i, '')
-    .replace(/^Vulkan\s+[\d.]+\s*\((.+)\)$/i, '$1')
-    .replace(/\((?:R|TM|C)\)/gi, '')
-    .replace(/[®™]/g, '')
-    .replace(/\bDirect3D\d*(?:\s+vs_\d+_\d+)?(?:\s+ps_\d+_\d+)?/gi, '')
-    .replace(/\b(?:vs|ps)_\d+_\d+\b/gi, '')
-    .replace(/\bUnspecified Version\b/gi, '')
-    .replace(/\bOpenGL\s+(?:ES\s+)?(?:[\d.]+|Engine)\b/gi, '')
-    .replace(/\bMetal\s+[\d.]+\b/gi, '')
-    .replace(/\/PCIe(?:\/SSE\d+)?/gi, '')
-    .replace(/\(\s*0x[0-9a-f]+\s*\)/gi, '')
-    .replace(/(?:\s*\([^()]*\))+\s*$/g, '')
-    .replace(/^NVIDIA\s+(?=(?:GeForce|Quadro|Tesla|TITAN|RTX|GTX)\b)/i, '')
-    .replace(/^AMD\s+(?=Radeon\b)/i, '')
-    .replace(/\s+/g, ' ')
-    .replace(/^[\s,:/-]+|[\s,:/-]+$/g, '')
-    .replace(/\bIris\s+Xe\s+Graphics$/i, 'Iris Xe')
-    .trim();
-
-  if (!label) label = cleaned;
-  if (label.length <= limit) return label;
-  return `${label.slice(0, limit - 1).trimEnd()}…`;
-}
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,
@@ -356,6 +291,10 @@ export class StatusBar {
   private activityBtnEl!: HTMLButtonElement;
   private activityLedEl!: HTMLElement;
   private activityCountEl!: HTMLElement;
+  private perfBtnEl!: HTMLButtonElement;
+  private renderedLeftWs: WorkspaceId | null = null;
+  private renderedCenterWs: WorkspaceId | null = null;
+  private lastStudioEngineRemote = false;
   private remoteHost: string | null = null;
   private activeWorkspace: WorkspaceId;
   private telemetrySample: StatusBarTelemetrySample = { fps: null, renderer: 'WebGL2' };
@@ -425,6 +364,16 @@ export class StatusBar {
 
   getActivityTriggerEl(): HTMLButtonElement {
     return this.activityBtnEl;
+  }
+
+  getPerfTriggerEl(): HTMLButtonElement {
+    return this.perfBtnEl;
+  }
+
+  setPerfActive(active: boolean): void {
+    if (!this.perfBtnEl) return;
+    this.perfBtnEl.classList.toggle('active', active);
+    this.perfBtnEl.setAttribute('aria-pressed', String(active));
   }
 
   setRemoteHost(host: string | null): void {
@@ -526,6 +475,17 @@ export class StatusBar {
           ${SB_CREDITS_ICON}
           <span class="sb-btn-label">Data Credits</span>
         </button>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="status-link-btn status-perf-btn mono"
+          data-toggle-perf-hud=""
+          data-open-perf-profiler=""
+          aria-pressed="false"
+          aria-label="Performance and Memory Profiler"
+          data-tip-title="Performance &amp; Memory Profiler Studio"
+          data-tip="Click to open Performance &amp; Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD)."
+        >Perf</button>
       </div>
     `;
 
@@ -535,6 +495,15 @@ export class StatusBar {
     this.activityBtnEl = this.el.querySelector('[data-action="toggle-bg-activity"]')!;
     this.activityLedEl = this.el.querySelector('[data-slot="activity-led"]')!;
     this.activityCountEl = this.el.querySelector('[data-slot="activity-count"]')!;
+    this.perfBtnEl = this.el.querySelector('[data-toggle-perf-hud]')!;
+
+    this.perfBtnEl?.addEventListener('click', (e) => {
+      if (e.shiftKey) {
+        this.actions.onTogglePerfHud?.();
+      } else {
+        this.actions.onOpenPerfProfiler?.();
+      }
+    });
 
     this.activityBtnEl.addEventListener('click', () => {
       const opened = activityStore.toggle();
@@ -649,13 +618,31 @@ export class StatusBar {
   private syncActivity(snap: ActivitySnapshot): void {
     this.activityBtnEl.setAttribute('aria-expanded', String(snap.isOpen));
     const connected = store.get().telemetry.connected || snap.online;
-    this.activityLedEl.classList.toggle('busy', snap.totalActiveCount > 0);
-    this.activityLedEl.classList.toggle('live', connected && snap.totalActiveCount === 0);
-    if (snap.totalActiveCount > 0) {
-      this.activityCountEl.textContent = String(snap.totalActiveCount);
+    const activeCount = snap.online ? snap.totalActiveCount : 0;
+    this.activityLedEl.classList.toggle('busy', activeCount > 0);
+    this.activityLedEl.classList.toggle('live', connected && activeCount === 0);
+    if (activeCount > 0) {
+      this.activityCountEl.textContent = String(activeCount);
       this.activityCountEl.hidden = false;
     } else {
       this.activityCountEl.hidden = true;
+    }
+  }
+
+  private applyRuleButtonState(
+    btn: HTMLButtonElement | null,
+    title: string,
+    reason: string | null | undefined,
+  ): void {
+    if (!btn) return;
+    if (reason) {
+      btn.disabled = true;
+      btn.setAttribute('disabled', '');
+      btn.setAttribute('data-tip-title', reason);
+    } else {
+      btn.disabled = false;
+      btn.removeAttribute('disabled');
+      btn.setAttribute('data-tip-title', title);
     }
   }
 
@@ -683,103 +670,185 @@ export class StatusBar {
       const fullRenderer = (this.telemetrySample.renderer || 'WebGL2').trim() || 'WebGL2';
       const compactRenderer = formatCompactGpuRenderer(fullRenderer);
       const gpuTipBody = `${fullRenderer} — ${fpsText}`;
-      this.leftCtxEl.innerHTML = `
-        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span
-          class="sb-readout"
-          data-slot="gpu-fps"
-          data-tip="${escapeHtml(gpuTipBody)}"
-          data-tip-placement="top"
-        >
-          ${renderSbGpuIcon()}
-          <span class="sb-gpu-label" data-slot="gpu-renderer-short">${escapeHtml(compactRenderer)}</span>
+      const existingGpu =
+        this.renderedLeftWs === 'cgm'
+          ? this.leftCtxEl.querySelector<HTMLElement>('[data-slot="gpu-fps"]')
+          : null;
+      if (existingGpu && existingGpu.getAttribute('data-slot') === 'gpu-fps') {
+        existingGpu.setAttribute('data-tip', gpuTipBody);
+        const shortEl = existingGpu.querySelector<HTMLElement>('[data-slot="gpu-renderer-short"]');
+        if (shortEl) shortEl.textContent = compactRenderer;
+        const valEl = existingGpu.querySelector<HTMLElement>('[data-slot="gpu-fps-val"]');
+        if (valEl) valEl.textContent = fpsText;
+        const activeObjEl = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="active-object"]');
+        if (activeObjEl) {
+          activeObjEl.setAttribute('data-tooltip', `${obj.scale} ${obj.name}`);
+          activeObjEl.textContent = obj.name;
+        }
+      } else {
+        this.renderedLeftWs = 'cgm';
+        this.leftCtxEl.innerHTML = `
+          <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
           <span class="sb-sep" aria-hidden="true"></span>
-          <span>${fpsText}</span>
-        </span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span class="status-val sb-seg sb-seg-truncate" data-slot="active-object" data-tooltip="${escapeHtml(obj.scale)} ${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
-      `;
-      this.centerCtxEl.innerHTML = `
-        <button
-          type="button"
-          class="sb-icon-btn${state.layers.virialShell ? ' is-active' : ''}"
-          data-sb-cmd="toggle-virial"
-          aria-pressed="${String(state.layers.virialShell)}"
-          aria-label="Toggle Virial Ring and Grid"
-          data-tip-title="Toggle Virial Ring and Grid"
-          ${scaleHasHostHalo(obj.scale) ? '' : `aria-disabled="true" data-tip="${escapeHtml(noHostHaloReason(obj.scale))}"`}
-        >
-          ${renderSbVirialIcon()}
-          <span class="sb-btn-label">Virial Ring</span>
-        </button>
-      `;
+          <span
+            class="sb-readout"
+            data-slot="gpu-fps"
+            data-tip="${escapeHtml(gpuTipBody)}"
+            data-tip-placement="top"
+          >
+            ${renderSbGpuIcon()}
+            <span class="sb-gpu-label" data-slot="gpu-renderer-short">${escapeHtml(compactRenderer)}</span>
+            <span class="sb-sep" aria-hidden="true"></span>
+            <span data-slot="gpu-fps-val">${fpsText}</span>
+          </span>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <span class="status-val sb-seg sb-seg-truncate" data-slot="active-object" data-tooltip="${escapeHtml(obj.scale)} ${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
+        `;
+      }
+
+      const existingVirial =
+        this.renderedCenterWs === 'cgm'
+          ? this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="toggle-virial"]')
+          : null;
+      if (existingVirial && existingVirial.getAttribute('data-sb-cmd') === 'toggle-virial') {
+        existingVirial.classList.toggle('is-active', state.layers.virialShell);
+        existingVirial.setAttribute('aria-pressed', String(state.layers.virialShell));
+        if (scaleHasHostHalo(obj.scale)) {
+          existingVirial.removeAttribute('aria-disabled');
+          existingVirial.removeAttribute('data-tip');
+        } else {
+          existingVirial.setAttribute('aria-disabled', 'true');
+          existingVirial.setAttribute('data-tip', noHostHaloReason(obj.scale));
+        }
+      } else {
+        this.renderedCenterWs = 'cgm';
+        this.centerCtxEl.innerHTML = `
+          <button
+            type="button"
+            class="sb-icon-btn${state.layers.virialShell ? ' is-active' : ''}"
+            data-sb-cmd="toggle-virial"
+            aria-pressed="${String(state.layers.virialShell)}"
+            aria-label="Toggle Virial Ring and Grid"
+            data-tip-title="Toggle Virial Ring and Grid"
+            ${scaleHasHostHalo(obj.scale) ? '' : `aria-disabled="true" data-tip="${escapeHtml(noHostHaloReason(obj.scale))}"`}
+          >
+            ${renderSbVirialIcon()}
+            <span class="sb-btn-label">Virial Ring</span>
+          </button>
+        `;
+      }
       return;
     }
 
     if (ws === 'fits') {
-      const fieldLabel = escapeHtml(this.map2DState.fieldLabel || state.activeField);
-      this.leftCtxEl.innerHTML = `
-        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="sb-readout sb-readout-btn"
-          data-sb-cmd="cycle-axis"
-          aria-label="Cycle 2D Projection Axis"
-          data-tip-title="Cycle Projection Axis (XY / XZ / YZ)"
-        >
-          <span>Axis ${escapeHtml(this.map2DState.axis)}</span>
-        </button>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span class="sb-readout" data-slot="map-field" data-tooltip="Active 2D Map Field">${fieldLabel}</span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span class="status-val sb-seg sb-seg-truncate" data-slot="active-object">${escapeHtml(obj.name)}</span>
-      `;
-      this.centerCtxEl.innerHTML = `
-        <button
-          type="button"
-          class="sb-icon-btn${this.map2DState.liveSync ? ' is-active' : ''}"
-          data-sb-cmd="toggle-live-sync"
-          aria-pressed="${String(this.map2DState.liveSync)}"
-          aria-label="Toggle Live 3D Sync"
-          data-tip-title="Live 3D Sync"
-        >
-          ${renderSbSyncIcon()}
-          <span class="sb-btn-label">3D Sync</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn${this.map2DState.pvSlitActive ? ' is-active' : ''}"
-          data-sb-cmd="toggle-pv-slit"
-          aria-pressed="${String(this.map2DState.pvSlitActive)}"
-          aria-label="Toggle Position-Velocity Slit"
-          ${ruleTitle('Toggle PV Slit Inspector', this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
-        >
-          ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
-          <span class="sb-btn-label">PV Slit</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-sb-cmd="export-fits"
-          aria-label="Export 2D Map as FITS"
-          ${ruleTitle('Export FITS', this.map2DState.exportReason)}
-        >
-          ${renderSbFitsIcon()}
-          <span class="sb-btn-label">FITS</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-sb-cmd="export-map-png"
-          aria-label="Export 2D Map as PNG"
-          ${ruleTitle('Export PNG', this.map2DState.exportReason)}
-        >
-          ${renderSbPngIcon()}
-          <span class="sb-btn-label">PNG</span>
-        </button>
-      `;
+      const rawFieldLabel = this.map2DState.fieldLabel || state.activeField;
+      const existingAxisBtn =
+        this.renderedLeftWs === 'fits'
+          ? this.leftCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="cycle-axis"]')
+          : null;
+      if (existingAxisBtn && existingAxisBtn.getAttribute('data-sb-cmd') === 'cycle-axis') {
+        const axisLabelEl = existingAxisBtn.querySelector<HTMLElement>('[data-slot="axis-label"]');
+        if (axisLabelEl) axisLabelEl.textContent = `Axis ${this.map2DState.axis}`;
+        const mapFieldEl = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="map-field"]');
+        if (mapFieldEl) mapFieldEl.textContent = rawFieldLabel;
+        const activeObjEl = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="active-object"]');
+        if (activeObjEl) activeObjEl.textContent = obj.name;
+      } else {
+        this.renderedLeftWs = 'fits';
+        const fieldLabel = escapeHtml(rawFieldLabel);
+        this.leftCtxEl.innerHTML = `
+          <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="sb-readout sb-readout-btn"
+            data-sb-cmd="cycle-axis"
+            aria-label="Cycle 2D Projection Axis"
+            data-tip-title="Cycle Projection Axis (XY / XZ / YZ)"
+          >
+            <span data-slot="axis-label">Axis ${escapeHtml(this.map2DState.axis)}</span>
+          </button>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <span class="sb-readout" data-slot="map-field" data-tooltip="Active 2D Map Field">${fieldLabel}</span>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <span class="status-val sb-seg sb-seg-truncate" data-slot="active-object">${escapeHtml(obj.name)}</span>
+        `;
+      }
+
+      const existingLiveSync =
+        this.renderedCenterWs === 'fits'
+          ? this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="toggle-live-sync"]')
+          : null;
+      if (existingLiveSync && existingLiveSync.getAttribute('data-sb-cmd') === 'toggle-live-sync') {
+        existingLiveSync.classList.toggle('is-active', this.map2DState.liveSync);
+        existingLiveSync.setAttribute('aria-pressed', String(this.map2DState.liveSync));
+        const pvBtn = this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="toggle-pv-slit"]');
+        if (pvBtn) {
+          pvBtn.classList.toggle('is-active', this.map2DState.pvSlitActive);
+          pvBtn.setAttribute('aria-pressed', String(this.map2DState.pvSlitActive));
+          this.applyRuleButtonState(
+            pvBtn,
+            'Toggle PV Slit Inspector',
+            this.map2DState.pvSlitActive ? null : this.map2DState.pvReason,
+          );
+        }
+        this.applyRuleButtonState(
+          this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="export-fits"]'),
+          'Export FITS',
+          this.map2DState.exportReason,
+        );
+        this.applyRuleButtonState(
+          this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="export-map-png"]'),
+          'Export PNG',
+          this.map2DState.exportReason,
+        );
+      } else {
+        this.renderedCenterWs = 'fits';
+        this.centerCtxEl.innerHTML = `
+          <button
+            type="button"
+            class="sb-icon-btn${this.map2DState.liveSync ? ' is-active' : ''}"
+            data-sb-cmd="toggle-live-sync"
+            aria-pressed="${String(this.map2DState.liveSync)}"
+            aria-label="Toggle Live 3D Sync"
+            data-tip-title="Live 3D Sync"
+          >
+            ${renderSbSyncIcon()}
+            <span class="sb-btn-label">3D Sync</span>
+          </button>
+          <button
+            type="button"
+            class="sb-icon-btn${this.map2DState.pvSlitActive ? ' is-active' : ''}"
+            data-sb-cmd="toggle-pv-slit"
+            aria-pressed="${String(this.map2DState.pvSlitActive)}"
+            aria-label="Toggle Position-Velocity Slit"
+            ${ruleTitle('Toggle PV Slit Inspector', this.map2DState.pvSlitActive ? null : this.map2DState.pvReason)}
+          >
+            ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
+            <span class="sb-btn-label">PV Slit</span>
+          </button>
+          <button
+            type="button"
+            class="sb-icon-btn"
+            data-sb-cmd="export-fits"
+            aria-label="Export 2D Map as FITS"
+            ${ruleTitle('Export FITS', this.map2DState.exportReason)}
+          >
+            ${renderSbFitsIcon()}
+            <span class="sb-btn-label">FITS</span>
+          </button>
+          <button
+            type="button"
+            class="sb-icon-btn"
+            data-sb-cmd="export-map-png"
+            aria-label="Export 2D Map as PNG"
+            ${ruleTitle('Export PNG', this.map2DState.exportReason)}
+          >
+            ${renderSbPngIcon()}
+            <span class="sb-btn-label">PNG</span>
+          </button>
+        `;
+      }
       return;
     }
 
@@ -789,55 +858,91 @@ export class StatusBar {
       const frameReason = this.spectraState.frameReason ?? null;
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
-      this.leftCtxEl.innerHTML = `
-        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span class="sb-readout" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
-          ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
-          <span>${escapeHtml(spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' ')))}</span>
+      const ionLabelText = spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' '));
+      const redshiftText = `z = ${obj.redshift.toFixed(2)}`;
+
+      const existingIonSlot =
+        this.renderedLeftWs === 'spectra'
+          ? this.leftCtxEl.querySelector<HTMLElement>('[data-slot="spectra-ion"]')
+          : null;
+      if (existingIonSlot && existingIonSlot.getAttribute('data-slot') === 'spectra-ion') {
+        const ionEl = existingIonSlot.querySelector<HTMLElement>('[data-slot="spectra-ion-label"]');
+        if (ionEl) ionEl.textContent = ionLabelText;
+        const zEl = existingIonSlot.querySelector<HTMLElement>('[data-slot="spectra-z"]');
+        if (zEl) zEl.textContent = redshiftText;
+        const lsfSlot = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="spectra-lsf"]');
+        if (lsfSlot) {
+          const lsfValEl = lsfSlot.querySelector<HTMLElement>('[data-slot="spectra-lsf-val"]');
+          if (lsfValEl) lsfValEl.textContent = lsfLabel;
+          const snrValEl = lsfSlot.querySelector<HTMLElement>('[data-slot="spectra-snr-val"]');
+          if (snrValEl) snrValEl.textContent = snrLabel;
+        }
+      } else {
+        this.renderedLeftWs = 'spectra';
+        this.leftCtxEl.innerHTML = `
+          <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
           <span class="sb-sep" aria-hidden="true"></span>
-          <span>z = ${obj.redshift.toFixed(2)}</span>
-        </span>
-        <span class="sb-sep" aria-hidden="true"></span>
-        <span class="sb-readout" data-slot="spectra-lsf" data-tooltip="Line Spread Function and Signal-to-Noise">
-          <span>${escapeHtml(lsfLabel)}</span>
+          <span class="sb-readout" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
+            ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
+            <span data-slot="spectra-ion-label">${escapeHtml(ionLabelText)}</span>
+            <span class="sb-sep" aria-hidden="true"></span>
+            <span data-slot="spectra-z">${redshiftText}</span>
+          </span>
           <span class="sb-sep" aria-hidden="true"></span>
-          <span>${escapeHtml(snrLabel)}</span>
-        </span>
-      `;
-      this.centerCtxEl.innerHTML = `
-        <button
-          type="button"
-          class="sb-icon-btn${isObs ? ' is-active' : ''}"
-          data-sb-cmd="toggle-spectra-frame"
-          aria-pressed="${String(isObs)}"
-          aria-label="Toggle Rest or Observed Wavelength Frame"
-          ${ruleTitle('Switch Rest / Observed Frame', frameReason)}
-        >
-          ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
-          <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-sb-cmd="open-voigt-lab"
-          aria-label="Open Voigt Fitting Lab"
-          data-tip-title="Open Voigt Fitting Lab"
-        >
-          ${renderSbVoigtIcon()}
-          <span class="sb-btn-label">Voigt Lab</span>
-        </button>
-        <button
-          type="button"
-          class="sb-icon-btn"
-          data-sb-cmd="export-spectra-csv"
-          aria-label="Export Spectrum CSV"
-          data-tip-title="Export Spectrum (CSV)"
-        >
-          ${renderShellGlassIcon('status-csv', 18, 'sb-icon')}
-          <span class="sb-btn-label">Export</span>
-        </button>
-      `;
+          <span class="sb-readout" data-slot="spectra-lsf" data-tooltip="Line Spread Function and Signal-to-Noise">
+            <span data-slot="spectra-lsf-val">${escapeHtml(lsfLabel)}</span>
+            <span class="sb-sep" aria-hidden="true"></span>
+            <span data-slot="spectra-snr-val">${escapeHtml(snrLabel)}</span>
+          </span>
+        `;
+      }
+
+      const existingFrameBtn =
+        this.renderedCenterWs === 'spectra'
+          ? this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="toggle-spectra-frame"]')
+          : null;
+      if (existingFrameBtn && existingFrameBtn.getAttribute('data-sb-cmd') === 'toggle-spectra-frame') {
+        existingFrameBtn.classList.toggle('is-active', isObs);
+        existingFrameBtn.setAttribute('aria-pressed', String(isObs));
+        this.applyRuleButtonState(existingFrameBtn, 'Switch Rest / Observed Frame', frameReason);
+        const btnLabel = existingFrameBtn.querySelector<HTMLElement>('.sb-btn-label');
+        if (btnLabel) btnLabel.textContent = isObs ? 'Obs Frame' : 'Rest Frame';
+      } else {
+        this.renderedCenterWs = 'spectra';
+        this.centerCtxEl.innerHTML = `
+          <button
+            type="button"
+            class="sb-icon-btn${isObs ? ' is-active' : ''}"
+            data-sb-cmd="toggle-spectra-frame"
+            aria-pressed="${String(isObs)}"
+            aria-label="Toggle Rest or Observed Wavelength Frame"
+            ${ruleTitle('Switch Rest / Observed Frame', frameReason)}
+          >
+            ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
+            <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
+          </button>
+          <button
+            type="button"
+            class="sb-icon-btn"
+            data-sb-cmd="open-voigt-lab"
+            aria-label="Open Voigt Fitting Lab"
+            data-tip-title="Open Voigt Fitting Lab"
+          >
+            ${renderSbVoigtIcon()}
+            <span class="sb-btn-label">Voigt Lab</span>
+          </button>
+          <button
+            type="button"
+            class="sb-icon-btn"
+            data-sb-cmd="export-spectra-csv"
+            aria-label="Export Spectrum CSV"
+            data-tip-title="Export Spectrum (CSV)"
+          >
+            ${renderShellGlassIcon('status-csv', 18, 'sb-icon')}
+            <span class="sb-btn-label">Export</span>
+          </button>
+        `;
+      }
       return;
     }
 
@@ -845,42 +950,76 @@ export class StatusBar {
     const labsCount = LABS_HUB_COUNT;
     const toolkitsCount = TOOLKIT_REGISTRY_COUNT;
     const isRec = this.macroState.isRecording;
-    this.leftCtxEl.innerHTML = `
-      <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
-      <span class="sb-sep" aria-hidden="true"></span>
-      <span class="sb-readout" data-slot="studio-labs" data-tooltip="Registered Science Labs">${labsCount} Labs</span>
-      <span class="sb-sep" aria-hidden="true"></span>
-      <span class="sb-readout" data-slot="studio-toolkits" data-tooltip="Dual-Engine Astrophysics Toolkits">${toolkitsCount} Toolkits</span>
-      <span class="sb-sep" aria-hidden="true"></span>
-      <span class="status-val sb-inline-group" data-slot="engine-label" data-tooltip="Compute Engine Status">
-        ${t.connected && this.remoteHost ? renderSbSyncIcon() : renderSbGpuIcon()}
-        <span>${escapeHtml(engineLabel)}</span>
-      </span>
-    `;
-    this.centerCtxEl.innerHTML = `
-      <button
-        type="button"
-        class="sb-icon-btn"
-        data-sb-cmd="open-palette"
-        aria-label="Quick Search Command Palette"
-        data-tip-title="Quick Search"
-        data-tip-shortcut="⌘K"
-      >
-        ${renderSbSearchIcon()}
-        <span class="sb-btn-label">Quick Search</span>
-      </button>
-      <button
-        type="button"
-        class="sb-icon-btn${isRec ? ' is-recording' : ''}"
-        data-sb-cmd="open-macro-recorder"
-        aria-pressed="${String(isRec)}"
-        aria-label="Open Macro Recorder"
-        data-tip-title="Macro Recorder Studio"
-      >
-        ${renderSbMacroIcon()}
-        <span class="sb-btn-label">${isRec ? 'Recording' : 'Macro Recorder'}</span>
-      </button>
-    `;
+    const isRemote = Boolean(t.connected && this.remoteHost);
+    const existingEngineSlot =
+      this.renderedLeftWs === 'studio'
+        ? this.leftCtxEl.querySelector<HTMLElement>('[data-slot="engine-label"]')
+        : null;
+    if (existingEngineSlot && existingEngineSlot.getAttribute('data-slot') === 'engine-label') {
+      const labsEl = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="studio-labs"]');
+      if (labsEl) labsEl.textContent = `${labsCount} Labs`;
+      const tkEl = this.leftCtxEl.querySelector<HTMLElement>('[data-slot="studio-toolkits"]');
+      if (tkEl) tkEl.textContent = `${toolkitsCount} Toolkits`;
+      if (isRemote !== this.lastStudioEngineRemote) {
+        const iconWrap = existingEngineSlot.querySelector<HTMLElement>('[data-slot="engine-icon"]');
+        if (iconWrap) iconWrap.innerHTML = isRemote ? renderSbSyncIcon() : renderSbGpuIcon();
+        this.lastStudioEngineRemote = isRemote;
+      }
+      const engineTextEl = existingEngineSlot.querySelector<HTMLElement>('[data-slot="engine-text"]');
+      if (engineTextEl) engineTextEl.textContent = engineLabel;
+    } else {
+      this.renderedLeftWs = 'studio';
+      this.lastStudioEngineRemote = isRemote;
+      this.leftCtxEl.innerHTML = `
+        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="studio-labs" data-tooltip="Registered Science Labs">${labsCount} Labs</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="studio-toolkits" data-tooltip="Dual-Engine Astrophysics Toolkits">${toolkitsCount} Toolkits</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="status-val sb-inline-group" data-slot="engine-label" data-tooltip="Compute Engine Status">
+          <span class="sb-inline-group" data-slot="engine-icon" aria-hidden="true">${isRemote ? renderSbSyncIcon() : renderSbGpuIcon()}</span>
+          <span data-slot="engine-text">${escapeHtml(engineLabel)}</span>
+        </span>
+      `;
+    }
+
+    const existingMacroBtn =
+      this.renderedCenterWs === 'studio'
+        ? this.centerCtxEl.querySelector<HTMLButtonElement>('[data-sb-cmd="open-macro-recorder"]')
+        : null;
+    if (existingMacroBtn && existingMacroBtn.getAttribute('data-sb-cmd') === 'open-macro-recorder') {
+      existingMacroBtn.classList.toggle('is-recording', isRec);
+      existingMacroBtn.setAttribute('aria-pressed', String(isRec));
+      const macroLabel = existingMacroBtn.querySelector<HTMLElement>('.sb-btn-label');
+      if (macroLabel) macroLabel.textContent = isRec ? 'Recording' : 'Macro Recorder';
+    } else {
+      this.renderedCenterWs = 'studio';
+      this.centerCtxEl.innerHTML = `
+        <button
+          type="button"
+          class="sb-icon-btn"
+          data-sb-cmd="open-palette"
+          aria-label="Quick Search Command Palette"
+          data-tip-title="Quick Search"
+          data-tip-shortcut="⌘K"
+        >
+          ${renderSbSearchIcon()}
+          <span class="sb-btn-label">Quick Search</span>
+        </button>
+        <button
+          type="button"
+          class="sb-icon-btn${isRec ? ' is-recording' : ''}"
+          data-sb-cmd="open-macro-recorder"
+          aria-pressed="${String(isRec)}"
+          aria-label="Open Macro Recorder"
+          data-tip-title="Macro Recorder Studio"
+        >
+          ${renderSbMacroIcon()}
+          <span class="sb-btn-label">${isRec ? 'Recording' : 'Macro Recorder'}</span>
+        </button>
+      `;
+    }
   }
 
   destroy(): void {

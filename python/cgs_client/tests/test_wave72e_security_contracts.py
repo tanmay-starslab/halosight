@@ -78,6 +78,8 @@ def test_equiv_width_to_linear_log_n_rejects_non_finite_and_bool(bad):
         "http://127.0.0.1:8790#frag",
         "http://user:pass@127.0.0.1:8790",
         "https://token@example.org",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
     ],
 )
 def test_validate_base_url_rejects_crlf_query_fragment_and_credentials(bad_url):
