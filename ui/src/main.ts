@@ -144,7 +144,6 @@ import type {
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
 import {
-  formatShortcutLabel,
   isMacPlatform,
   isTypedCharChord,
   primaryShortcutAction,
@@ -1091,6 +1090,12 @@ function bootstrap(): void {
     },
     onSelectWorkspace: (ws) => activateWorkspace(ws),
     onPopOutWorkspace: (ws) => popOutWorkspace(ws),
+    onExportFigure: () => openExportStudio('figure'),
+    onExportSession: () => openExportStudio('session'),
+    onCopyLink: () => {
+      void copyShareableLink();
+    },
+    onOpenShortcuts: () => toggleShortcutsModal(),
   });
 
   const showToast = createToastController(root);
@@ -1237,13 +1242,7 @@ function bootstrap(): void {
   activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar({
     onCycleProjectionAxis: (nextAxis) => {
-      const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
-        'select[data-slot="axis-select"], [data-fits-axis]',
-      );
-      if (axisSelect) {
-        axisSelect.value = nextAxis.toLowerCase();
-        axisSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      }
+      fitsWorkspaceRef?.setAxis(nextAxis);
     },
     onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
     onTogglePvSlit: () => fitsWorkspaceRef?.togglePvSlit(),
@@ -5270,86 +5269,6 @@ function bootstrap(): void {
       headerRight.insertBefore(exportBtn, themeBtn);
     } else {
       headerRight.appendChild(exportBtn);
-    }
-  }
-
-  // Inject Publication Figure Export, Session & Copy Shareable Link into File dropdown
-  const fileMenu = header.el.querySelector<HTMLElement>('[data-dropdown="file"]');
-  if (fileMenu) {
-    const divider = fileMenu.querySelector('.menu-divider');
-    const insertIntoFileMenu = (el: HTMLElement) => {
-      if (divider) {
-        fileMenu.insertBefore(el, divider);
-      } else {
-        fileMenu.appendChild(el);
-      }
-    };
-
-    if (!fileMenu.querySelector('[data-cmd="export-figure"]')) {
-      const figBtn = document.createElement('button');
-      figBtn.type = 'button';
-      figBtn.className = 'menu-option';
-      figBtn.setAttribute('role', 'menuitem');
-      figBtn.dataset.cmd = 'export-figure';
-      figBtn.innerHTML = `
-        <span>Export Publication Figure…</span>
-        <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+E')}</span>
-      `;
-      figBtn.addEventListener('click', () => openExportStudio('figure'));
-      insertIntoFileMenu(figBtn);
-    }
-
-    if (!fileMenu.querySelector('[data-cmd="export-session"]')) {
-      const sessBtn = document.createElement('button');
-      sessBtn.type = 'button';
-      sessBtn.className = 'menu-option';
-      sessBtn.setAttribute('role', 'menuitem');
-      sessBtn.dataset.cmd = 'export-session';
-      sessBtn.innerHTML = `
-        <span>Save / Load Research Session…</span>
-        <span class="menu-kbd">${formatShortcutLabel('Mod+S')}</span>
-      `;
-      sessBtn.addEventListener('click', () => openExportStudio('session'));
-      insertIntoFileMenu(sessBtn);
-    }
-
-    if (!fileMenu.querySelector('[data-cmd="copy-link"]')) {
-      const copyLinkBtn = document.createElement('button');
-      copyLinkBtn.type = 'button';
-      copyLinkBtn.className = 'menu-option';
-      copyLinkBtn.setAttribute('role', 'menuitem');
-      copyLinkBtn.dataset.cmd = 'copy-link';
-      copyLinkBtn.innerHTML = `
-        <span>Copy Link (Shareable URL)</span>
-        <span class="menu-kbd">L</span>
-      `;
-      copyLinkBtn.addEventListener('click', () => {
-        void copyShareableLink();
-      });
-      insertIntoFileMenu(copyLinkBtn);
-    }
-  }
-
-  // Inject Keyboard Shortcuts (?) item into Help dropdown
-  const helpMenu = header.el.querySelector<HTMLElement>('[data-dropdown="help"]');
-  if (helpMenu && !helpMenu.querySelector('[data-action="open-shortcuts"]')) {
-    const shortcutsBtn = document.createElement('button');
-    shortcutsBtn.type = 'button';
-    shortcutsBtn.className = 'menu-option';
-    shortcutsBtn.setAttribute('role', 'menuitem');
-    shortcutsBtn.dataset.action = 'open-shortcuts';
-    shortcutsBtn.innerHTML = `
-      <span>Keyboard Shortcuts</span>
-      <span class="menu-kbd">?</span>
-    `;
-    shortcutsBtn.addEventListener('click', () => {
-      toggleShortcutsModal();
-    });
-    const firstDivider = helpMenu.querySelector('.menu-divider');
-    if (firstDivider) {
-      helpMenu.insertBefore(shortcutsBtn, firstDivider);
-    } else {
-      helpMenu.appendChild(shortcutsBtn);
     }
   }
 
