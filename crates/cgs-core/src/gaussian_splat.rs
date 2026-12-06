@@ -1333,7 +1333,8 @@ pub fn read_splat_pack_with_limits<R: Read>(
 /// instant progressive loading (Google-Earth LOD).
 ///
 /// Always verifies the 40-byte header CRC32 and validates every decoded splat record.
-/// When `max_splats >= header.splat_count`, also verifies the full payload CRC32.
+/// When `max_splats >= header.splat_count`, also verifies the full payload CRC32 and
+/// rejects trailing bytes beyond the declared payload.
 pub fn read_splat_pack_prefix<R: Read>(
     reader: &mut R,
     max_splats: usize,
@@ -1395,12 +1396,18 @@ pub fn read_splat_pack_prefix_with_limits<R: Read>(
         remaining -= batch_records;
     }
 
-    // If the prefix covers the entire pack, verify payload CRC32 as well.
-    if verify_full_crc && computed_crc != header.payload_crc32 {
-        return Err(SplatError::PayloadCrcMismatch {
-            expected: header.payload_crc32,
-            actual: computed_crc,
-        });
+    // If the prefix covers the entire pack, reject trailing bytes and verify payload CRC32.
+    if verify_full_crc {
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra)? > 0 {
+            return Err(SplatError::TrailingBytes);
+        }
+        if computed_crc != header.payload_crc32 {
+            return Err(SplatError::PayloadCrcMismatch {
+                expected: header.payload_crc32,
+                actual: computed_crc,
+            });
+        }
     }
 
     if let Some(err) = first_decode_err {
@@ -1496,16 +1503,35 @@ pub fn splats_from_snapshot(
     } else {
         0.0
     };
-    let max_aniso = config.max_anisotropy.max(1.0) as f64;
-    let v_scale = config.shear_v_scale_kms.max(1.0) as f64;
-    let hsml_factor = config.hsml_to_sigma.max(1.0e-4);
+    let max_aniso = if config.max_anisotropy.is_finite() {
+        config.max_anisotropy.max(1.0) as f64
+    } else {
+        1.0
+    };
+    let v_scale = if config.shear_v_scale_kms.is_finite() {
+        config.shear_v_scale_kms.max(1.0) as f64
+    } else {
+        SnapshotSplatConfig::default().shear_v_scale_kms.max(1.0) as f64
+    };
+    let hsml_factor = if config.hsml_to_sigma.is_finite() {
+        config.hsml_to_sigma.max(1.0e-4)
+    } else {
+        SnapshotSplatConfig::default().hsml_to_sigma.max(1.0e-4)
+    };
 
     for i in 0..n_gas {
         let mass = snapshot.mass_msun.get(i).copied().unwrap_or(0.0) as f64;
         if !mass.is_finite() || mass <= 0.0 {
             continue;
         }
-        let pos = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
+        let (Some(&x), Some(&y), Some(&z)) = (
+            snapshot.x_kpc.get(i),
+            snapshot.y_kpc.get(i),
+            snapshot.z_kpc.get(i),
+        ) else {
+            continue;
+        };
+        let pos = [x, y, z];
         if !pos.iter().all(|v| v.is_finite()) {
             continue;
         }
@@ -1599,7 +1625,14 @@ pub fn splats_from_snapshot(
     if config.include_stars {
         if let Some(stars) = &snapshot.stars {
             for i in 0..stars.len() {
-                let pos = [stars.x_kpc[i], stars.y_kpc[i], stars.z_kpc[i]];
+                let (Some(&x), Some(&y), Some(&z)) = (
+                    stars.x_kpc.get(i),
+                    stars.y_kpc.get(i),
+                    stars.z_kpc.get(i),
+                ) else {
+                    continue;
+                };
+                let pos = [x, y, z];
                 if !pos.iter().all(|v| v.is_finite()) {
                     continue;
                 }
@@ -3525,5 +3558,265 @@ mod tests {
         assert_eq!(bl_bad.intensity, bl_opt.intensity);
         assert_eq!(bl_bad.transmittance, bl_opt.transmittance);
         assert_eq!(bl_bad.optical_depth, bl_opt.optical_depth);
+    }
+
+    #[test]
+    fn test_read_splat_pack_prefix_rejects_trailing_bytes_on_full_read() {
+        let splats = vec![
+            AstroGaussianSplat::isotropic([1.0, 2.0, 3.0], 0.5, 10.0, 1.0e4, 0.5, 0.1, SplatPhase::Gas),
+            AstroGaussianSplat::isotropic([-1.0, 0.0, 2.0], 0.25, 2.0, 5.0e3, 0.2, 0.0, SplatPhase::Star),
+        ];
+        let mut bytes = write_splat_pack_to_bytes(&splats).unwrap();
+        bytes.push(0x42);
+
+        // Partial prefix (< splat_count) succeeds without scanning to EOF.
+        let (hdr_partial, partial) = read_splat_pack_prefix(&mut Cursor::new(&bytes), 1).unwrap();
+        assert_eq!(hdr_partial.splat_count, 2);
+        assert_eq!(partial.len(), 1);
+
+        // Full-length prefix (== splat_count and > splat_count) rejects trailing bytes.
+        assert!(matches!(
+            read_splat_pack_prefix(&mut Cursor::new(&bytes), 2),
+            Err(SplatError::TrailingBytes)
+        ));
+        assert!(matches!(
+            read_splat_pack_prefix(&mut Cursor::new(&bytes), 10),
+            Err(SplatError::TrailingBytes)
+        ));
+    }
+
+    #[test]
+    fn test_zero_splat_pack_roundtrip() {
+        let mut buf = Vec::new();
+        let hdr_w = write_splat_pack(&mut buf, &[]).unwrap();
+        assert_eq!(hdr_w.splat_count, 0);
+        assert_eq!(hdr_w.total_weight, 0.0);
+        assert_eq!(hdr_w.bounding_radius_kpc, 0.0);
+        assert_eq!(buf.len(), SPLAT_PACK_HEADER_SIZE);
+
+        let (hdr_r, loaded) = read_splat_pack(&mut Cursor::new(&buf)).unwrap();
+        assert_eq!(hdr_r, hdr_w);
+        assert!(loaded.is_empty());
+
+        let (hdr_p, prefix) = read_splat_pack_prefix(&mut Cursor::new(&buf), 0).unwrap();
+        assert_eq!(hdr_p, hdr_w);
+        assert!(prefix.is_empty());
+
+        let (hdr_p2, prefix2) = read_splat_pack_prefix(&mut Cursor::new(&buf), 10).unwrap();
+        assert_eq!(hdr_p2, hdr_w);
+        assert!(prefix2.is_empty());
+
+        let mut with_trailing = buf.clone();
+        with_trailing.push(0x00);
+        assert!(matches!(
+            read_splat_pack_prefix(&mut Cursor::new(&with_trailing), 0),
+            Err(SplatError::TrailingBytes)
+        ));
+    }
+
+    #[test]
+    fn test_cgssplt1_header_and_record_rejection_variants() {
+        let splats = vec![AstroGaussianSplat::isotropic(
+            [1.0, -2.0, 3.0],
+            0.5,
+            10.0,
+            1.0e4,
+            0.3,
+            0.05,
+            SplatPhase::Gas,
+        )];
+        let base = write_splat_pack_to_bytes(&splats).unwrap();
+
+        let recompute_header_crc = |buf: &mut [u8]| {
+            let crc = crc32_ieee(&buf[..36]);
+            buf[36..40].copy_from_slice(&crc.to_le_bytes());
+        };
+        let recompute_payload_and_header_crc = |buf: &mut [u8]| {
+            let pcrc = crc32_ieee(&buf[SPLAT_PACK_HEADER_SIZE..]);
+            buf[20..24].copy_from_slice(&pcrc.to_le_bytes());
+            recompute_header_crc(buf);
+        };
+
+        // 1. UnsupportedVersion
+        let mut bad_ver = base.clone();
+        bad_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+        recompute_header_crc(&mut bad_ver);
+        assert!(matches!(
+            read_splat_pack(&mut Cursor::new(&bad_ver)),
+            Err(SplatError::UnsupportedVersion(99))
+        ));
+
+        // 2. UnsupportedFlags
+        let mut bad_flags = base.clone();
+        bad_flags[10..12].copy_from_slice(&0x0001u16.to_le_bytes());
+        recompute_header_crc(&mut bad_flags);
+        assert!(matches!(
+            read_splat_pack(&mut Cursor::new(&bad_flags)),
+            Err(SplatError::UnsupportedFlags(0x0001))
+        ));
+
+        // 3. InvalidRecordSize
+        let mut bad_rec_sz = base.clone();
+        bad_rec_sz[16..20].copy_from_slice(&32u32.to_le_bytes());
+        recompute_header_crc(&mut bad_rec_sz);
+        assert!(matches!(
+            read_splat_pack(&mut Cursor::new(&bad_rec_sz)),
+            Err(SplatError::InvalidRecordSize {
+                expected: SPLAT_RECORD_BYTES,
+                actual: 32
+            })
+        ));
+
+        // 4. InvalidPhase
+        let mut bad_phase = base.clone();
+        bad_phase[SPLAT_PACK_HEADER_SIZE + 60] = 7;
+        recompute_payload_and_header_crc(&mut bad_phase);
+        assert!(matches!(
+            read_splat_pack(&mut Cursor::new(&bad_phase)),
+            Err(SplatError::InvalidPhase(7))
+        ));
+
+        // 5. NonZeroReserved
+        let mut bad_reserved = base.clone();
+        bad_reserved[SPLAT_PACK_HEADER_SIZE + 62] = 0x55;
+        recompute_payload_and_header_crc(&mut bad_reserved);
+        assert!(matches!(
+            read_splat_pack(&mut Cursor::new(&bad_reserved)),
+            Err(SplatError::NonZeroReserved)
+        ));
+    }
+
+    #[test]
+    fn test_splats_from_snapshot_non_finite_config_truncated_coords_and_dust() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(32, 77);
+        snap.dust_msun = vec![0.0; snap.x_kpc.len()];
+        for i in (0..snap.x_kpc.len()).step_by(2) {
+            snap.dust_msun[i] = 1.0e4 + i as f32 * 50.0;
+        }
+        let expected_dust_mass: f64 = snap.dust_msun.iter().map(|&d| d as f64).sum();
+
+        // 1. include_dust: true emits SplatPhase::Dust conserving dust mass with dust_opacity_kappa
+        let dust_cfg = SnapshotSplatConfig {
+            include_stars: false,
+            include_dust: true,
+            dust_opacity_kappa: 0.75,
+            ..SnapshotSplatConfig::default()
+        };
+        let dust_splats = splats_from_snapshot(&snap, &dust_cfg);
+        let emitted_dust: Vec<_> = dust_splats
+            .iter()
+            .filter(|s| s.phase == SplatPhase::Dust)
+            .collect();
+        assert_eq!(emitted_dust.len(), snap.x_kpc.len() / 2);
+        let dust_mass_sum: f64 = emitted_dust.iter().map(|s| s.weight).sum();
+        assert!((dust_mass_sum - expected_dust_mass).abs() / expected_dust_mass < 1.0e-12);
+        for ds in &emitted_dust {
+            assert!((ds.opacity_kappa - 0.75).abs() < 1.0e-6);
+            assert!(ds.temperature_k <= 100.0);
+            ds.validate().expect("dust splat must be valid");
+        }
+
+        // 2. Non-finite SnapshotSplatConfig fields must sanitize cleanly without producing Inf/NaN
+        let bad_cfg = SnapshotSplatConfig {
+            hsml_to_sigma: f32::INFINITY,
+            min_scale_kpc: f32::NAN,
+            max_anisotropy: f32::INFINITY,
+            shear_v_scale_kms: f32::NAN,
+            include_stars: true,
+            include_dust: true,
+            dust_opacity_kappa: f32::INFINITY,
+        };
+        let sanitized = splats_from_snapshot(&snap, &bad_cfg);
+        assert!(!sanitized.is_empty());
+        for s in &sanitized {
+            s.validate().expect("sanitized snapshot splat must be valid");
+        }
+
+        // 3. Truncated y_kpc/z_kpc vectors must not panic
+        let mut truncated_snap = GasSnapshot::generate_synthetic_cgm(8, 19);
+        truncated_snap.y_kpc.truncate(3);
+        truncated_snap.z_kpc.truncate(2);
+        if let Some(ref mut stars) = truncated_snap.stars {
+            stars.y_kpc.truncate(1);
+            stars.z_kpc.truncate(0);
+        }
+        let safe_splats = splats_from_snapshot(&truncated_snap, &SnapshotSplatConfig::default());
+        assert_eq!(safe_splats.len(), 2);
+        for s in &safe_splats {
+            s.validate().expect("truncated snapshot splat must be valid");
+        }
+    }
+
+    #[test]
+    fn test_cross_language_rust_python_golden_tiebreaker_parity() {
+        // Exact same tie-breaker splats constructed in Python
+        // `scripts/tests/test_build_astro_splat_pack.py::test_rust_python_cgssplt1_byte_exact_parity`.
+        let splats = vec![
+            AstroGaussianSplat {
+                position_kpc: [1.0, -2.0, 0.5],
+                scale_kpc: [2.0, 1.0, 0.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                weight: 100.0,
+                temperature_k: 1.0e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.2,
+                phase: SplatPhase::Dust,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.0, -2.0, 0.5],
+                scale_kpc: [2.0, 1.0, 0.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                weight: 100.0,
+                temperature_k: 1.0e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.1,
+                phase: SplatPhase::Dust,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.0, -2.0, 0.5],
+                scale_kpc: [1.0, 2.0, 0.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                weight: 100.0,
+                temperature_k: 1.0e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Gas,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.0, -2.0, 0.5],
+                scale_kpc: [2.0, 1.0, 0.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                weight: -100.0,
+                temperature_k: 1.0e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Gas,
+            },
+        ];
+        let mut reversed = splats.clone();
+        reversed.reverse();
+
+        let bytes_fwd = write_splat_pack_to_bytes(&splats).unwrap();
+        let bytes_rev = write_splat_pack_to_bytes(&reversed).unwrap();
+        assert_eq!(bytes_fwd, bytes_rev, "permutation invariance failed");
+
+        let (hdr, decoded) = read_splat_pack(&mut Cursor::new(&bytes_fwd)).unwrap();
+        assert_eq!(hdr.splat_count, 4);
+        assert_eq!(bytes_fwd.len(), 296);
+        // Exact wire CRCs pinned in Python test_rust_python_cgssplt1_byte_exact_parity
+        assert_eq!(hdr.payload_crc32, 0x42A5DF8F);
+        assert_eq!(hdr.header_crc32, 0xBC551498);
+        // Expected total order:
+        // 0: weight=+100, phase=Gas(0)
+        // 1: weight=+100, phase=Dust(2), kappa=0.1
+        // 2: weight=+100, phase=Dust(2), kappa=0.2
+        // 3: weight=-100, phase=Gas(0)
+        assert_eq!(decoded[0].phase, SplatPhase::Gas);
+        assert_eq!(decoded[0].weight, 100.0);
+        assert_eq!(decoded[1].phase, SplatPhase::Dust);
+        assert!((decoded[1].opacity_kappa - 0.1).abs() < 1e-6);
+        assert_eq!(decoded[2].phase, SplatPhase::Dust);
+        assert!((decoded[2].opacity_kappa - 0.2).abs() < 1e-6);
+        assert_eq!(decoded[3].weight, -100.0);
     }
 }
