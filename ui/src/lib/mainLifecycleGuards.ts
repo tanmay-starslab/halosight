@@ -141,6 +141,9 @@ export function isTrustedViewportKeydownMessage(
   if (expectedOrigin !== 'null' && ev.origin !== expectedOrigin) {
     return false;
   }
+  if (expectedOrigin === 'null' && ev.origin && ev.origin !== 'null') {
+    return false;
+  }
   return true;
 }
 
@@ -206,6 +209,72 @@ export function disposeTauriListenerBag(bag: TauriListenerBag): void {
       // ignore
     }
   }
+}
+
+export interface ResilientAsyncCache<T> {
+  get: () => Promise<T>;
+  reset: () => void;
+}
+
+/**
+ * Caches an in-flight/resolved async loader promise while clearing failed attempts
+ * on rejection so subsequent calls can retry cleanly after transient chunk errors.
+ */
+export function createResilientAsyncCache<T>(loader: () => Promise<T>): ResilientAsyncCache<T> {
+  let pending: Promise<T> | null = null;
+  let resolved: T | null = null;
+  let hasResolved = false;
+
+  return {
+    get: () => {
+      if (hasResolved) return Promise.resolve(resolved as T);
+      if (!pending) {
+        pending = loader()
+          .then((val) => {
+            resolved = val;
+            hasResolved = true;
+            return val;
+          })
+          .catch((err) => {
+            pending = null;
+            throw err;
+          });
+      }
+      return pending;
+    },
+    reset: () => {
+      pending = null;
+      resolved = null;
+      hasResolved = false;
+    },
+  };
+}
+
+export interface PaletteOpenStoreLike {
+  get: () => { paletteOpen: boolean };
+  patch: (partial: { paletteOpen: boolean }) => void;
+  subscribe: (
+    fn: (state: { paletteOpen: boolean }, changed: ReadonlySet<string>) => void,
+  ) => () => void;
+}
+
+/**
+ * Subscribe to `paletteOpen` transitions and ensure chunk-load failures reset
+ * `paletteOpen: false` without raising unhandled promise rejections.
+ */
+export function bindPaletteLoaderToStore<T>(
+  storeLike: PaletteOpenStoreLike,
+  ensurePaletteLoaded: () => Promise<T>,
+): () => void {
+  return storeLike.subscribe((st, changed) => {
+    if (changed.has('paletteOpen') && st.paletteOpen) {
+      void ensurePaletteLoaded().catch(() => {
+        if (storeLike.get().paletteOpen) {
+          storeLike.patch({ paletteOpen: false });
+        }
+      });
+    }
+  });
 }
 
 /**

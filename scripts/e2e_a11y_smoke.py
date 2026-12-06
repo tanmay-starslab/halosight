@@ -235,7 +235,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            reduced_motion="reduce",
+            bypass_csp=True,
+        )
 
         def _route(route: Any) -> None:
             url = str(route.request.url)

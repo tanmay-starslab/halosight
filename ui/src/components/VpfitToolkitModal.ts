@@ -518,8 +518,10 @@ export class VpfitToolkitModal {
   private pendingTimer: number | null = null;
   private fetchSeq = 0;
   private bridgeSeq = 0;
+  private nextCompSeq = 1;
   private evalAbort: AbortController | null = null;
   private bridgeAbort: AbortController | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
@@ -764,9 +766,15 @@ export class VpfitToolkitModal {
     });
 
     const onHeaderNumChange = () => {
-      this.zSys = Math.max(0, Number(this.zInputEl.value) || 0);
-      this.resolvingPower = Math.max(1000, Number(this.rInputEl.value) || 20000);
-      this.snr = Math.max(5, Number(this.snrInputEl.value) || 30);
+      const zRaw = Number(this.zInputEl.value);
+      const rRaw = Number(this.rInputEl.value);
+      const sRaw = Number(this.snrInputEl.value);
+      this.zSys = Number.isFinite(zRaw) ? Math.min(20, Math.max(0, zRaw)) : 0;
+      this.resolvingPower = Number.isFinite(rRaw) ? Math.min(250000, Math.max(1000, rRaw)) : 20000;
+      this.snr = Number.isFinite(sRaw) ? Math.min(500, Math.max(3, sRaw)) : 32;
+      this.zInputEl.value = String(this.zSys);
+      this.rInputEl.value = String(this.resolvingPower);
+      this.snrInputEl.value = String(this.snr);
       this.scheduleEvaluate();
     };
     this.zInputEl.addEventListener('change', onHeaderNumChange);
@@ -787,10 +795,9 @@ export class VpfitToolkitModal {
     });
 
     this.el.querySelector('[data-vpfit-add-comp]')?.addEventListener('click', () => {
-      const idx = this.components.length + 1;
       const defaultGroup = this.tieGroups[0]?.group_id ?? null;
       this.components.push({
-        id: `c${idx}`,
+        id: this.nextComponentId(),
         ion: 'CIV',
         log10_n_cm2: 13.5,
         v_kms: 0,
@@ -840,6 +847,19 @@ export class VpfitToolkitModal {
         this.drawPlot();
       }
     });
+  }
+
+  private nextComponentId(): string {
+    let maxId = this.nextCompSeq - 1;
+    for (const c of this.components) {
+      const m = /^c(\d+)$/i.exec(c.id.trim());
+      if (m) {
+        maxId = Math.max(maxId, Number(m[1]));
+      }
+    }
+    const assigned = maxId + 1;
+    this.nextCompSeq = assigned + 1;
+    return `c${assigned}`;
   }
 
   private nextTieGroupCode(): string {
@@ -901,11 +921,30 @@ export class VpfitToolkitModal {
     } else {
       this.drawPlot();
     }
-      this._bindRovingTablists();
+    this.attachResizeObserver();
+    this._bindRovingTablists();
+  }
+
+  private attachResizeObserver(): void {
+    this.detachResizeObserver();
+    if (typeof ResizeObserver === 'undefined') return;
+    const target = this.canvasEl.parentElement ?? this.canvasEl;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openState && this.lastResult) {
+        this.drawPlot();
+      }
+    });
+    this.resizeObserver.observe(target);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.detachResizeObserver();
     this.focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
@@ -934,6 +973,7 @@ export class VpfitToolkitModal {
 
   dispose(): void {
     this._unbindRovingTablists();
+    this.detachResizeObserver();
     this.focusTrap?.destroy();
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -971,11 +1011,11 @@ export class VpfitToolkitModal {
     try {
       const payload: Record<string, unknown> = {
         preset: this.presetId,
-        z_sys: this.zSys,
-        resolving_power: this.resolvingPower,
-        snr: this.snr,
       };
       if (!hydrateFromPreset) {
+        payload.z_sys = this.zSys;
+        payload.resolving_power = this.resolvingPower;
+        payload.snr = this.snr;
         payload.tie_groups = this.tieGroups;
         payload.components = this.components;
         payload.allow_empty_components = true;
@@ -1348,7 +1388,9 @@ export class VpfitToolkitModal {
           const field = inp.dataset.gField as 'v_kms' | 'temp_k' | 'b_turb_kms';
           const val = Number(inp.value);
           if (Number.isFinite(val)) {
-            this.tieGroups[idx][field] = field === 'v_kms' ? val : Math.max(0, val);
+            const clamped = field === 'v_kms' ? val : Math.max(0, val);
+            this.tieGroups[idx][field] = clamped;
+            inp.value = String(field === 'temp_k' ? Math.round(clamped) : clamped);
             this.scheduleEvaluate();
           }
         });
@@ -1378,13 +1420,18 @@ export class VpfitToolkitModal {
       this.compTbodyEl.appendChild(emptyTr);
       return;
     }
+    const resolvedList = this.lastResult?.resolved_components ?? [];
     const resolvedById = new Map<string, VpfitResolvedComponent>();
-    for (const rc of this.lastResult?.resolved_components ?? []) {
+    for (const rc of resolvedList) {
       resolvedById.set(rc.id, rc);
     }
 
     this.components.forEach((c, idx) => {
-      const rc = resolvedById.get(c.id);
+      const byIdx =
+        resolvedList.length === this.components.length && resolvedList[idx]?.id === c.id
+          ? resolvedList[idx]
+          : undefined;
+      const rc = byIdx ?? resolvedById.get(c.id);
       const shownV = c.tie_z_group && rc ? rc.v_kms : c.v_kms;
       const shownB = c.tie_b_group && rc ? rc.b_total_kms : c.b_kms;
 
@@ -1444,9 +1491,12 @@ export class VpfitToolkitModal {
         }
       });
       tr.querySelector<HTMLInputElement>('[data-c-b]')?.addEventListener('change', (e) => {
-        const val = Number((e.target as HTMLInputElement).value);
+        const inp = e.target as HTMLInputElement;
+        const val = Number(inp.value);
         if (Number.isFinite(val)) {
-          this.components[idx].b_kms = Math.max(0.5, val);
+          const clamped = Math.max(0.5, val);
+          this.components[idx].b_kms = clamped;
+          inp.value = clamped.toFixed(2);
           this.scheduleEvaluate();
         }
       });
@@ -1569,16 +1619,29 @@ export class VpfitToolkitModal {
       ctx.strokeRect(padLeft, yTop, plotW, fluxH);
       ctx.strokeRect(padLeft, residTop, plotW, residH);
 
+      // Clip flux panel contents to the flux frame
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, yTop, plotW, fluxH);
+      ctx.clip();
+
       // Observed flux (stepped)
       ctx.strokeStyle = dataColor;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ionSpec.vel_kms.forEach((v, i) => {
-        const x = xOf(v);
-        const y = yFlux(ionSpec.flux_obs[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+      const vArr = ionSpec.vel_kms;
+      for (let i = 0; i < vArr.length; i++) {
+        const xCurr = xOf(vArr[i]);
+        const yCurr = yFlux(ionSpec.flux_obs[i]);
+        const xPrev = i > 0 ? 0.5 * (xOf(vArr[i - 1]) + xCurr) : xCurr;
+        const xNext = i + 1 < vArr.length ? 0.5 * (xCurr + xOf(vArr[i + 1])) : xCurr;
+        if (i === 0) {
+          ctx.moveTo(xPrev, yCurr);
+        } else {
+          ctx.lineTo(xPrev, yCurr);
+        }
+        ctx.lineTo(xNext, yCurr);
+      }
       ctx.stroke();
 
       // Model Voigt curve
@@ -1604,6 +1667,7 @@ export class VpfitToolkitModal {
         ctx.lineTo(x, yTop + 11);
         ctx.stroke();
       }
+      ctx.restore();
 
       // Residual +/- 1 sigma lines
       ctx.strokeStyle = gridColor;
@@ -1616,7 +1680,11 @@ export class VpfitToolkitModal {
       }
       ctx.stroke();
 
-      // Normalized residuals
+      // Normalized residuals (clipped to residual panel)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, residTop, plotW, residH);
+      ctx.clip();
       ctx.strokeStyle = residColor;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
@@ -1627,6 +1695,7 @@ export class VpfitToolkitModal {
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      ctx.restore();
 
       // Ion label + stats
       ctx.font = `600 11px ${UI_SANS}`;

@@ -17,6 +17,7 @@ Strictly honest engine provenance:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import importlib
 import importlib.metadata
@@ -774,14 +775,27 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
     }
 
 
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="HaloSight Wave 3c upstream toolkit worker")
     parser.add_argument("--mode", choices=("probe", "inspect", "run"), required=True)
     parser.add_argument("--toolkit", choices=tuple(TOOLKIT_ENV_GROUPS.keys()), required=True)
     args = parser.parse_args()
+    real_stdout = sys.stdout
 
     if args.mode == "probe":
-        print(json.dumps(probe_toolkit(args.toolkit)))
+        with contextlib.redirect_stdout(sys.stderr):
+            out = probe_toolkit(args.toolkit)
+        print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
         return 0
 
     raw = sys.stdin.read()
@@ -793,10 +807,12 @@ def main() -> int:
 
     if args.mode == "inspect":
         if file_path is None or not file_path.is_file():
-            print(json.dumps({"error": "Input file not found for inspection."}))
+            print(json.dumps({"error": "Input file not found for inspection."}, allow_nan=False), file=real_stdout)
             return 2
         max_rows = max(1, min(32, int(payload.get("max_rows", MAX_PREVIEW_ROWS))))
-        print(json.dumps(inspect_file(file_path, str(filename or file_path.name), max_rows=max_rows)))
+        with contextlib.redirect_stdout(sys.stderr):
+            out = inspect_file(file_path, str(filename or file_path.name), max_rows=max_rows)
+        print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
         return 0
 
     runners = {
@@ -807,17 +823,20 @@ def main() -> int:
         "enzo-grackle": run_enzo_grackle,
     }
     try:
-        out = runners[args.toolkit](file_path, filename, params)
+        with contextlib.redirect_stdout(sys.stderr):
+            out = runners[args.toolkit](file_path, filename, params)
     except Exception as exc:
+        with contextlib.redirect_stdout(sys.stderr):
+            pkgs = probe_toolkit(args.toolkit)["packages"]
         out = {
             "engine_mode": "analytical_preview",
             "upstream_available": False,
             "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
-            "packages": probe_toolkit(args.toolkit)["packages"],
+            "packages": pkgs,
             "warnings": [f"Upstream {args.toolkit} execution failed: {exc}"],
             "result": None,
         }
-    print(json.dumps(out))
+    print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
     return 0
 
 
