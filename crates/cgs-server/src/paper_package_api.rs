@@ -28,6 +28,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 pub const MAX_PAPER_PACKAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAPER_PACKAGE_CONCURRENCY: usize = 2;
 const MAX_TABLE_ROWS: usize = 100_000;
+const MAX_TABLE_COLUMNS: usize = 512;
+const MAX_TABLE_CELLS: usize = 1_000_000;
 const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PNG_B64_BYTES: usize = 48 * 1024 * 1024;
 const MAX_CSV_DATA_BYTES: usize = 16 * 1024 * 1024;
@@ -361,28 +363,45 @@ fn json_cell_to_tex(val: &Value) -> String {
 fn resolve_table_columns(
     explicit_cols: Option<&[String]>,
     rows: &[Map<String, Value>],
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     if let Some(cols) = explicit_cols {
+        if cols.len() > MAX_TABLE_COLUMNS {
+            return Err(format!(
+                "table_columns exceeds maximum allowed size ({} > {MAX_TABLE_COLUMNS})",
+                cols.len()
+            ));
+        }
         let filtered: Vec<String> = cols
             .iter()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
             .collect();
         if !filtered.is_empty() {
-            return filtered;
+            return Ok(filtered);
         }
     }
 
     let mut seen = BTreeSet::new();
     for row in rows {
         for key in row.keys() {
-            seen.insert(key.clone());
+            if !seen.contains(key) {
+                if seen.len() >= MAX_TABLE_COLUMNS {
+                    return Err(format!(
+                        "inferred table columns exceed maximum allowed size (> {MAX_TABLE_COLUMNS})"
+                    ));
+                }
+                seen.insert(key.clone());
+            }
         }
     }
-    seen.into_iter().collect()
+    Ok(seen.into_iter().collect())
 }
 
-fn build_csv(columns: &[String], rows: &[Map<String, Value>], obj: &ProvenanceObject) -> String {
+fn build_csv(
+    columns: &[String],
+    rows: &[Map<String, Value>],
+    obj: &ProvenanceObject,
+) -> Result<String, String> {
     if columns.is_empty() || rows.is_empty() {
         let mut lines = vec!["parameter,value".to_string()];
         lines.push(format!("object_id,{}", escape_csv_cell(&obj.object_id)));
@@ -396,30 +415,59 @@ fn build_csv(columns: &[String], rows: &[Map<String, Value>], obj: &ProvenanceOb
         if let Some(rv) = obj.r_vir_kpc {
             lines.push(format!("r_vir_kpc,{rv}"));
         }
-        return format!("{}\r\n", lines.join("\r\n"));
+        let out = format!("{}\r\n", lines.join("\r\n"));
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+        return Ok(out);
     }
 
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(
-        columns
-            .iter()
-            .map(|c| escape_csv_cell(c))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    for row in rows {
-        let cells: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                row.get(c)
-                    .map(json_cell_to_string)
-                    .unwrap_or_default()
-            })
-            .map(|s| escape_csv_cell(&s))
-            .collect();
-        lines.push(cells.join(","));
+    let total_cells = rows.len().saturating_mul(columns.len());
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(format!(
+            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
+        ));
     }
-    format!("{}\r\n", lines.join("\r\n"))
+
+    let mut out = String::new();
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&escape_csv_cell(col));
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+    }
+    out.push_str("\r\n");
+
+    for row in rows {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if let Some(val) = row.get(col) {
+                let raw = json_cell_to_string(val);
+                out.push_str(&escape_csv_cell(&raw));
+            }
+            if out.len() > MAX_CSV_DATA_BYTES {
+                return Err(format!(
+                    "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+                ));
+            }
+        }
+        out.push_str("\r\n");
+        if out.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn build_apj_deluxetable(
@@ -783,7 +831,13 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         figure_entries.push((format!("figures/{fig_base}.svg"), fallback_svg.into_bytes()));
     }
 
-    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows);
+    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows)?;
+    let total_cells = rows.len().saturating_mul(columns.len());
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(format!(
+            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
+        ));
+    }
     let table_title = req
         .table_title
         .as_deref()
@@ -830,15 +884,20 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         }
     }
 
-    let csv_text = req
-        .csv_data
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| build_csv(&columns, &rows, &obj));
+    let csv_text = match req.csv_data.filter(|s| !s.trim().is_empty()) {
+        Some(csv) => csv,
+        None => build_csv(&columns, &rows, &obj)?,
+    };
 
     let latex_text = req
         .latex_table
         .filter(|s| s.contains("\\begin{deluxetable"))
         .unwrap_or_else(|| build_apj_deluxetable(&table_title, &columns, &rows, &obj));
+    if latex_text.len() > MAX_LATEX_TABLE_BYTES {
+        return Err(format!(
+            "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+        ));
+    }
 
     let active_toolkits: Vec<String> = req
         .active_toolkits
@@ -1410,5 +1469,48 @@ assert consts['LABEL'] == sys.argv[2], consts\n";
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn test_paper_package_rejects_table_columns_and_cell_product_oom() {
+        use super::*;
+        // 1. Explicit 5,000 columns x 10,000 empty rows must be rejected before CSV allocation.
+        let req_many_cols = PaperPackageRequest {
+            table_columns: Some((0..5_000).map(|i| format!("c{i}")).collect()),
+            table_rows: Some(vec![Map::new(); 10_000]),
+            ..Default::default()
+        };
+        let err = build_paper_package_zip(req_many_cols).unwrap_err();
+        assert!(
+            err.contains("table_columns"),
+            "expected table_columns cap error, got: {err}"
+        );
+
+        // 2. Column count within limit (200) x 10,000 rows = 2,000,000 cells > MAX_TABLE_CELLS.
+        let req_many_cells = PaperPackageRequest {
+            table_columns: Some((0..200).map(|i| format!("c{i}")).collect()),
+            table_rows: Some(vec![Map::new(); 10_000]),
+            ..Default::default()
+        };
+        let err_cells = build_paper_package_zip(req_many_cells).unwrap_err();
+        assert!(
+            err_cells.contains("cells"),
+            "expected cell product cap error, got: {err_cells}"
+        );
+
+        // 3. Inferred columns from row keys (> MAX_TABLE_COLUMNS) must also be rejected.
+        let mut wide_row = Map::new();
+        for i in 0..=MAX_TABLE_COLUMNS {
+            wide_row.insert(format!("k{i}"), Value::from(1));
+        }
+        let req_inferred = PaperPackageRequest {
+            table_rows: Some(vec![wide_row]),
+            ..Default::default()
+        };
+        let err_inferred = build_paper_package_zip(req_inferred).unwrap_err();
+        assert!(
+            err_inferred.contains("inferred table columns"),
+            "expected inferred columns cap error, got: {err_inferred}"
+        );
     }
 }
