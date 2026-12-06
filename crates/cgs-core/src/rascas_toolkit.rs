@@ -2552,33 +2552,33 @@ mod tests {
         let mut req = RascasToolkitRequest::default();
         assert!(validate_request(&req).is_ok());
 
-        let mut cases: Vec<(&str, Box<dyn FnOnce(&mut RascasToolkitRequest)>)> = vec![
-            ("v_exp_kms low", Box::new(|r| r.v_exp_kms = -600.0)),
-            ("v_exp_kms high", Box::new(|r| r.v_exp_kms = 600.0)),
-            ("v_turb_kms low", Box::new(|r| r.v_turb_kms = 1.0)),
-            ("v_turb_kms high", Box::new(|r| r.v_turb_kms = 300.0)),
-            ("temperature_k low", Box::new(|r| r.temperature_k = 500.0)),
-            ("temperature_k high", Box::new(|r| r.temperature_k = 1.0e6)),
-            ("halo_scale_kpc low", Box::new(|r| r.halo_scale_kpc = 0.5)),
-            ("halo_scale_kpc high", Box::new(|r| r.halo_scale_kpc = 120.0)),
-            ("inclination_deg low", Box::new(|r| r.inclination_deg = -5.0)),
-            ("inclination_deg high", Box::new(|r| r.inclination_deg = 95.0)),
-            ("v_rot_kms low", Box::new(|r| r.v_rot_kms = -10.0)),
-            ("v_rot_kms high", Box::new(|r| r.v_rot_kms = 450.0)),
-            ("luminosity low", Box::new(|r| r.luminosity_erg_s = 1.0e38)),
-            ("luminosity high", Box::new(|r| r.luminosity_erg_s = 1.0e48)),
-            ("fov_arcsec low", Box::new(|r| r.fov_arcsec = 0.5)),
-            ("fov_arcsec high", Box::new(|r| r.fov_arcsec = 40.0)),
-            ("v_half_window_kms low", Box::new(|r| r.v_half_window_kms = 50.0)),
-            ("v_half_window_kms high", Box::new(|r| r.v_half_window_kms = 2500.0)),
-            ("n_vel low", Box::new(|r| r.n_vel = 8)),
-            ("n_vel high", Box::new(|r| r.n_vel = 256)),
-            ("n_photons low", Box::new(|r| r.n_photons = 10)),
-            ("n_photons high", Box::new(|r| r.n_photons = 100_000)),
-            ("nan redshift", Box::new(|r| r.redshift = f64::NAN)),
-            ("inf tau_dust", Box::new(|r| r.tau_dust = f64::INFINITY)),
+        let cases: &[(&str, fn(&mut RascasToolkitRequest))] = &[
+            ("v_exp_kms low", |r| r.v_exp_kms = -600.0),
+            ("v_exp_kms high", |r| r.v_exp_kms = 600.0),
+            ("v_turb_kms low", |r| r.v_turb_kms = 1.0),
+            ("v_turb_kms high", |r| r.v_turb_kms = 300.0),
+            ("temperature_k low", |r| r.temperature_k = 500.0),
+            ("temperature_k high", |r| r.temperature_k = 1.0e6),
+            ("halo_scale_kpc low", |r| r.halo_scale_kpc = 0.5),
+            ("halo_scale_kpc high", |r| r.halo_scale_kpc = 120.0),
+            ("inclination_deg low", |r| r.inclination_deg = -5.0),
+            ("inclination_deg high", |r| r.inclination_deg = 95.0),
+            ("v_rot_kms low", |r| r.v_rot_kms = -10.0),
+            ("v_rot_kms high", |r| r.v_rot_kms = 450.0),
+            ("luminosity low", |r| r.luminosity_erg_s = 1.0e38),
+            ("luminosity high", |r| r.luminosity_erg_s = 1.0e48),
+            ("fov_arcsec low", |r| r.fov_arcsec = 0.5),
+            ("fov_arcsec high", |r| r.fov_arcsec = 40.0),
+            ("v_half_window_kms low", |r| r.v_half_window_kms = 50.0),
+            ("v_half_window_kms high", |r| r.v_half_window_kms = 2500.0),
+            ("n_vel low", |r| r.n_vel = 8),
+            ("n_vel high", |r| r.n_vel = 256),
+            ("n_photons low", |r| r.n_photons = 10),
+            ("n_photons high", |r| r.n_photons = 100_000),
+            ("nan redshift", |r| r.redshift = f64::NAN),
+            ("inf tau_dust", |r| r.tau_dust = f64::INFINITY),
         ];
-        for (label, mutate) in cases.drain(..) {
+        for (label, mutate) in cases {
             req = RascasToolkitRequest::default();
             mutate(&mut req);
             assert!(
@@ -2639,7 +2639,7 @@ mod tests {
             .doublet_flux_ratio
             .expect("C IV must report doublet_flux_ratio");
         assert!(
-            ratio >= 0.5 && ratio <= 3.0,
+            (0.5..=3.0).contains(&ratio),
             "outflow-aware C IV doublet ratio should remain physical, got {ratio}"
         );
     }

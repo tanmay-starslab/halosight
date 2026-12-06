@@ -686,6 +686,7 @@ export class RascasToolkitModal {
   private bridgeStatus: RascasBridgeStatus | null = null;
   private activeTab: ActiveTab = 'maps';
   private openState = false;
+  private previouslyFocused: HTMLElement | null = null;
   private runController: AbortController | null = null;
   private statusController: AbortController | null = null;
   private runRequestGen = 0;
@@ -716,6 +717,13 @@ export class RascasToolkitModal {
       return;
     }
     ensureStyles();
+    const activeEl = document.activeElement;
+    this.previouslyFocused =
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement
+        ? activeEl
+        : null;
     if (!this.backdrop) {
       this.buildDom();
     }
@@ -752,7 +760,19 @@ export class RascasToolkitModal {
       this.backdrop.hidden = true;
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
-    this.focusTrap?.deactivate();
+    if (this.focusTrap) {
+      this.focusTrap.deactivate();
+      this.previouslyFocused = null;
+    } else if (
+      this.previouslyFocused &&
+      this.previouslyFocused.isConnected &&
+      this.previouslyFocused !== document.body &&
+      this.previouslyFocused !== document.documentElement &&
+      typeof this.previouslyFocused.focus === 'function'
+    ) {
+      this.previouslyFocused.focus();
+      this.previouslyFocused = null;
+    }
   }
 
   public destroy(): void {
