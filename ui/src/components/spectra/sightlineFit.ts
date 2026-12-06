@@ -77,6 +77,8 @@ export interface FitInput {
   lsf: CosLsfId | null;
   /** S/N per resolution element, used when the spectrum carries no `fluxErr`. */
   snr: number;
+  /** Observed redshift z_obs used for observed-frame COS grating gating and pixel scale. */
+  redshift?: number;
 }
 
 /** Per-pixel 1 sigma: the error array the noise was drawn with, else the constant continuum sigma. */
@@ -111,6 +113,7 @@ export function buildFitRequest(inp: FitInput): Record<string, unknown> {
       },
     ],
     ...(inp.lsf ? { lsf: inp.lsf } : {}),
+    ...(inp.redshift && Number.isFinite(inp.redshift) && inp.redshift > 0 ? { redshift: inp.redshift } : {}),
     v_window_kms: vWin,
     max_components: FIT_MAX_COMPONENTS,
     delta_bic_threshold: 6,
@@ -280,7 +283,7 @@ export function fitCacheKey(inp: FitInput): string {
   mix(inp.spec.velocity);
   mix(inp.spec.noisy);
   mix(fitSigma(inp));
-  return `${inp.spec.ionId}|${inp.resolvingPower}|${inp.lsf ?? ''}|${(h >>> 0).toString(16)}`;
+  return `${inp.spec.ionId}|${inp.resolvingPower}|${inp.lsf ?? ''}|${inp.redshift ?? 0}|${(h >>> 0).toString(16)}`;
 }
 
 export async function requestIonFit(inp: FitInput, signal?: AbortSignal): Promise<IonFit> {

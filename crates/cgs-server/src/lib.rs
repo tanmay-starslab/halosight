@@ -533,7 +533,9 @@ pub struct AppState {
     /// Optional global per-peer HTTP token-bucket rate limiter (`CGS_HTTP_RATE_LIMIT_RPS` /
     /// `CGS_HTTP_RATE_LIMIT_BURST`; `0` disables).
     pub http_rate_limit: Option<Arc<HttpRateLimiter>>,
-    pub ui_dir: PathBuf,
+    /// Server-wide graceful shutdown broadcast channel for WebSocket/PTY handlers.
+    pub shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    pub ui_dir: Option<PathBuf>,
     pub portals_dir: PathBuf,
     pub docs_dir: PathBuf,
     /// Optional local directory containing `.cgs-pack` (`CGSPACK1`) offline volume packfiles
@@ -574,10 +576,22 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
-        let ui_dir_buf: PathBuf = ui_dir.into();
-        let cache_dir_buf: PathBuf = cache_dir.into();
+        Self::new_inner(Some(ui_dir.into()), cache_dir.into())
+    }
+
+    /// Construct an `AppState` that never mounts or serves a static `ui_dir` fallback
+    /// (used by the Tauri desktop app, where the UI is served from `tauri://localhost`).
+    pub fn without_ui_dir(cache_dir: impl Into<PathBuf>) -> Self {
+        Self::new_inner(None, cache_dir.into())
+    }
+
+    fn new_inner(ui_dir_buf: Option<PathBuf>, cache_dir_buf: PathBuf) -> Self {
         #[cfg(test)]
-        let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
+        let test_temp_guards = match ui_dir_buf.as_ref() {
+            Some(ui) => test_temp::guards_for_paths(&[ui, &cache_dir_buf]),
+            None => test_temp::guards_for_paths(&[&cache_dir_buf]),
+        };
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let http_client = reqwest::Client::builder()
             .user_agent(format!("halosight/{ENGINE_VERSION}"))
             .redirect(reqwest::redirect::Policy::none())
@@ -685,6 +699,7 @@ impl AppState {
             allow_localhost_cors_remote,
             http_request_timeout,
             http_rate_limit,
+            shutdown_tx: Arc::new(shutdown_tx),
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             docs_dir: default_docs_dir(),
@@ -781,6 +796,23 @@ impl AppState {
     pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
         self.circuit_breaker = cb;
         self
+    }
+
+    /// Subscribe to server-wide graceful shutdown notifications.
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Signal all active WebSocket/PTY handlers and terminal sessions to shut down promptly.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.terminal.shutdown_all_sessions();
+    }
+
+    /// Await the server-wide shutdown signal without holding a `!Send` `watch::Ref` guard across
+    /// caller `.await` points inside `tokio::select!` arms.
+    pub(crate) async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+        let _ = rx.wait_for(|&stopped| stopped).await;
     }
 
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
@@ -1916,7 +1948,6 @@ async fn host_origin_guard(
 /// Build the complete Axum router with explicit extra CORS origin allowlist entries.
 pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String>) -> Router {
     let ui_dir = state.ui_dir.clone();
-    let index_html = ui_dir.join("index.html");
     let extra_origins_arc: Arc<Vec<String>> = Arc::new(
         extra_origins
             .into_iter()
@@ -2889,7 +2920,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         ))
         .with_state(state);
 
-    let router = if ui_dir.exists() {
+    let router = if let Some(ui_dir) = ui_dir.filter(|dir| dir.exists()) {
+        let index_html = ui_dir.join("index.html");
         let static_service = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index_html));
         let static_router = Router::new()
             .fallback_service(static_service)
