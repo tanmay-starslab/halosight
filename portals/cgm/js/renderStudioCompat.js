@@ -79,6 +79,13 @@ export function attachRenderStudioParity(ctx) {
     fieldTf,
     getSpecies,
     render,
+    getCamera,
+    getControls,
+    getPerspCam,
+    getOrthoCam,
+    getDiskBasis,
+    getStageEl,
+    syncNearPlane,
   } = ctx;
 
   // 1. Add uClipMin/uClipMax and uStarCrisp/uStarBloom uniforms & shader patches
@@ -504,6 +511,81 @@ export function attachRenderStudioParity(ctx) {
     }
     if (typeof cam.projection === "string") setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");
     if (Number.isFinite(+cam.fov)) setFov(+cam.fov);
+    const activeCam = typeof getCamera === "function" ? getCamera() : null;
+    const ctrl = typeof getControls === "function" ? getControls() : null;
+    const oCam = typeof getOrthoCam === "function" ? getOrthoCam() : null;
+    if (activeCam && ctrl && T) {
+      let moved = false;
+      if (Array.isArray(cam.target) && cam.target.length === 3 && cam.target.every(x => Number.isFinite(+x))) {
+        ctrl.target.set(+cam.target[0], +cam.target[1], +cam.target[2]);
+        moved = true;
+      }
+      if (Array.isArray(cam.position) && cam.position.length === 3 && cam.position.every(x => Number.isFinite(+x))) {
+        activeCam.position.set(+cam.position[0], +cam.position[1], +cam.position[2]);
+        moved = true;
+      } else if (
+        Number.isFinite(+cam.azimuthDeg) ||
+        Number.isFinite(+cam.elevationDeg) ||
+        Number.isFinite(+cam.zoomKpc) ||
+        Number.isFinite(+cam.distance)
+      ) {
+        const basis = typeof getDiskBasis === "function" ? getDiskBasis() : null;
+        const Lv = basis?.Lv || new T.Vector3(0, 0, 1);
+        const Xv = basis?.Xv || new T.Vector3(1, 0, 0);
+        const Yv = basis?.Yv || new T.Vector3(0, 1, 0);
+        const curOff = activeCam.position.clone().sub(ctrl.target);
+        const curDist = Math.max(1e-3, curOff.length());
+        const az = Number.isFinite(+cam.azimuthDeg) ? (+cam.azimuthDeg * Math.PI) / 180 : Math.atan2(curOff.dot(Yv), curOff.dot(Xv));
+        const el = Number.isFinite(+cam.elevationDeg)
+          ? (Math.max(-89, Math.min(89, +cam.elevationDeg)) * Math.PI) / 180
+          : Math.asin(Math.max(-1, Math.min(1, curOff.dot(Lv) / curDist)));
+        const cosE = Math.cos(el);
+        const dir = Lv.clone().multiplyScalar(Math.sin(el))
+          .addScaledVector(Xv, cosE * Math.cos(az))
+          .addScaledVector(Yv, cosE * Math.sin(az)).normalize();
+        const fovRad = ((Number.isFinite(+cam.fov) ? +cam.fov : (activeCam.fov || 22)) * Math.PI) / 360;
+        const targetDist = Number.isFinite(+cam.distance) && +cam.distance > 0
+          ? +cam.distance
+          : Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && !activeCam.isOrthographicCamera
+            ? +cam.zoomKpc / Math.max(1e-4, Math.tan(fovRad))
+            : curDist;
+        activeCam.position.copy(ctrl.target).addScaledVector(dir, targetDist);
+        const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
+        activeCam.up.copy(u.lengthSq() > 1e-8 ? u.normalize() : Yv.clone());
+        if (activeCam.isOrthographicCamera && Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && Number.isFinite(activeCam.top)) {
+          const minZ = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+          const maxZ = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+          activeCam.zoom = Math.max(minZ, Math.min(maxZ, Math.abs(activeCam.top) / +cam.zoomKpc));
+        }
+        moved = true;
+      }
+      if (Array.isArray(cam.up) && cam.up.length === 3 && cam.up.every(x => Number.isFinite(+x))) {
+        const upVec = new T.Vector3(+cam.up[0], +cam.up[1], +cam.up[2]);
+        if (upVec.lengthSq() > 1e-8) {
+          activeCam.up.copy(upVec.normalize());
+          moved = true;
+        }
+      }
+      if (oCam && Number.isFinite(+cam.orthoTop) && +cam.orthoTop > 0) {
+        const stEl = typeof getStageEl === "function" ? getStageEl() : null;
+        const aspect = (stEl?.clientWidth || 600) / Math.max(stEl?.clientHeight || 400, 1);
+        const hv = +cam.orthoTop;
+        oCam.top = hv; oCam.bottom = -hv; oCam.left = -hv * aspect; oCam.right = hv * aspect;
+        moved = true;
+      }
+      if (oCam && Number.isFinite(+cam.orthoZoom) && +cam.orthoZoom > 0) {
+        const minZ = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+        const maxZ = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+        oCam.zoom = Math.max(minZ, Math.min(maxZ, +cam.orthoZoom));
+        moved = true;
+      }
+      if (moved) {
+        oCam?.updateProjectionMatrix?.();
+        if (typeof syncNearPlane === "function") syncNearPlane();
+        activeCam.lookAt(ctrl.target);
+        ctrl.update();
+      }
+    }
     render();
   }
 
@@ -711,6 +793,7 @@ export function createViewerParityMethods(ctx) {
     setCmpCapturing,
     emission,
     studioParity,
+    getCamera,
   } = ctx;
 
   function compareUnitFamily(key, isEmis) {
@@ -1035,12 +1118,22 @@ export function createViewerParityMethods(ctx) {
   }
 
   function getCameraPose() {
+    const proj = getProjMode();
+    const activeCam = typeof getCamera === "function"
+      ? getCamera()
+      : (proj === "ortho" && orthoCam ? orthoCam : camera);
     return {
-      position: camera.position.toArray(),
+      position: activeCam.position.toArray(),
       target: controls.target.toArray(),
-      up: camera.up.toArray(),
+      up: activeCam.up.toArray(),
       fov: getCurFov(),
-      projection: getProjMode(),
+      projection: proj,
+      ...(proj === "ortho"
+        ? {
+            orthoZoom: Number(orthoCam?.zoom) || 1,
+            ...(Number.isFinite(orthoCam?.top) ? { orthoTop: orthoCam.top } : {}),
+          }
+        : {}),
     };
   }
 

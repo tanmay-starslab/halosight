@@ -11,7 +11,7 @@ import { store } from '../state/store';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import { findFirstObjectForScale, readFavoriteIds, writeFavoriteIds } from './appOrchestration';
 import type { ExportContext } from '../components/ExportModal';
-import type { Viewport3D } from '../components/Viewport3D';
+import type { Viewport3D, ViewportCameraPoseInput, ViewportCameraState } from '../components/Viewport3D';
 import type { CgsProjectBundle } from '../components/ProjectBundleModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { SplitPane } from '../components/SplitPane';
@@ -35,6 +35,7 @@ import {
 export interface SessionImportHost {
   spectra: SpectraPane;
   split: SplitPane;
+  viewport?: Pick<Viewport3D, 'applyCameraPose'>;
   setActiveRightTab: (spectraEl: HTMLElement, tab: SpectraViewMode) => void;
   applyAnalysisSessionState: (spectraEl: HTMLElement, state: Record<string, unknown>) => void;
   showToast: (message: string, sub?: string) => void;
@@ -183,11 +184,38 @@ export async function handleImportSessionAction(
     }
   }
 
+  if (typeof session.autoOrbit === 'boolean') {
+    store.patch({ autoOrbit: session.autoOrbit });
+  }
+
+  if (session.camera && typeof session.camera === 'object' && host.viewport?.applyCameraPose) {
+    const cam = session.camera as Record<string, unknown>;
+    const pose: ViewportCameraPoseInput = {};
+    const isVec3 = (v: unknown): v is [number, number, number] =>
+      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+    if (isVec3(cam.position)) pose.position = [...cam.position];
+    if (isVec3(cam.target)) pose.target = [...cam.target];
+    if (isVec3(cam.up)) pose.up = [...cam.up];
+    if (typeof cam.fov === 'number' && Number.isFinite(cam.fov)) pose.fov = cam.fov;
+    if (cam.projection === 'persp' || cam.projection === 'ortho') pose.projection = cam.projection;
+    if (typeof cam.orthoZoom === 'number' && Number.isFinite(cam.orthoZoom) && cam.orthoZoom > 0) {
+      pose.orthoZoom = cam.orthoZoom;
+    }
+    if (typeof cam.orthoTop === 'number' && Number.isFinite(cam.orthoTop) && cam.orthoTop > 0) {
+      pose.orthoTop = cam.orthoTop;
+    }
+    if (typeof session.autoOrbit === 'boolean') {
+      pose.autoOrbit = session.autoOrbit;
+    }
+    host.viewport.applyCameraPose(pose);
+  }
+
   host.showToast('Restored research session', store.get().activeObject.name);
 }
 
 export interface ProjectBundleDispatcherHost {
   spectra: SpectraPane;
+  viewport?: Pick<Viewport3D, 'getCameraPose' | 'applyCameraPose'>;
   isAdaptiveLodOpen: () => boolean;
   setAdaptiveLodOpen?: (open: boolean) => void;
   setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void;
@@ -207,13 +235,49 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
   captureWorkspaceSession: () => WorkspaceSessionBundleV1;
   applyWorkspaceSession: (session: WorkspaceSessionBundleV1) => Promise<WorkspaceSessionRestoreSummary>;
 } {
+  const computeBundleViewportMetrics = (
+    camPose: ViewportCameraState | null,
+    fallbackAzDeg: number,
+    fallbackElDeg: number,
+    fallbackZoomKpc: number,
+  ) => {
+    if (!camPose) {
+      return {
+        azimuth_deg: Number(fallbackAzDeg.toFixed(2)),
+        elevation_deg: Number(fallbackElDeg.toFixed(2)),
+        zoom_kpc: fallbackZoomKpc,
+      };
+    }
+    const dx = camPose.position[0] - camPose.target[0];
+    const dy = camPose.position[1] - camPose.target[1];
+    const dz = camPose.position[2] - camPose.target[2];
+    const dist = Math.max(1e-6, Math.hypot(dx, dy, dz));
+    const azDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+    const elDeg = (Math.asin(Math.max(-1, Math.min(1, dz / dist))) * 180) / Math.PI;
+    const halfViewKpc = camPose.projection === 'ortho'
+      ? Math.max(1e-6, (camPose.orthoTop ?? 100) / Math.max(1e-6, camPose.orthoZoom ?? 1))
+      : Math.max(1e-6, dist * Math.tan((camPose.fov * Math.PI) / 360));
+    return {
+      azimuth_deg: Number(azDeg.toFixed(2)),
+      elevation_deg: Number(elDeg.toFixed(2)),
+      zoom_kpc: Number(halfViewKpc.toFixed(4)),
+    };
+  };
+
   const captureCurrentBundle = (): CgsProjectBundle => {
     const st = store.get();
     const obj = st.activeObject;
     const toKpc = unitToKpcFactor(obj.unit);
     const halfBoxPhys = obj.boxSize * 0.5;
     const impactKpc = Math.max(0, Number((st.ray.impactB * halfBoxPhys * toKpc).toFixed(3)));
-    const zoomKpc = Math.max(1e-6, Number((st.zoomHalfExtent * toKpc).toFixed(4)));
+    const fallbackZoomKpc = Math.max(1e-6, Number((st.zoomHalfExtent * toKpc).toFixed(4)));
+    const camPose = host.viewport?.getCameraPose?.() ?? null;
+    const camMetrics = computeBundleViewportMetrics(
+      camPose,
+      st.ray.azimuthDeg,
+      90 - st.ray.inclinationDeg,
+      fallbackZoomKpc,
+    );
     const activeIons = host.spectra
       .getActiveSpectra()
       .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
@@ -240,10 +304,24 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
         layer: st.activeField,
         palette: st.transfer.colormap,
         stretch: st.transfer.stretch ?? 'log',
-        azimuth_deg: Number(st.ray.azimuthDeg.toFixed(2)),
-        elevation_deg: Number((90 - st.ray.inclinationDeg).toFixed(2)),
-        zoom_kpc: zoomKpc,
+        azimuth_deg: camMetrics.azimuth_deg,
+        elevation_deg: camMetrics.elevation_deg,
+        zoom_kpc: camMetrics.zoom_kpc,
         adaptive_svo_enabled: host.isAdaptiveLodOpen(),
+        ...(camPose
+          ? {
+              camera: {
+                position: [...camPose.position],
+                target: [...camPose.target],
+                up: [...camPose.up],
+                fov: camPose.fov,
+                projection: camPose.projection,
+                ...(camPose.orthoZoom !== undefined ? { ortho_zoom: camPose.orthoZoom } : {}),
+                ...(camPose.orthoTop !== undefined ? { ortho_top: camPose.orthoTop } : {}),
+                auto_orbit: st.autoOrbit,
+              },
+            }
+          : {}),
       },
       sightline: {
         enabled: st.layers.sightline,
@@ -322,6 +400,38 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       host.setAdaptiveLodOpen?.(bundle.viewport.adaptive_svo_enabled);
     }
 
+    if (bundle.viewport?.camera) {
+      const cam = bundle.viewport.camera;
+      if (typeof cam.auto_orbit === 'boolean') {
+        store.patch({ autoOrbit: cam.auto_orbit });
+      }
+      host.viewport?.applyCameraPose({
+        position: [...cam.position],
+        target: [...cam.target],
+        up: [...cam.up],
+        fov: cam.fov,
+        projection: cam.projection,
+        ...(cam.ortho_zoom !== undefined ? { orthoZoom: cam.ortho_zoom } : {}),
+        ...(cam.ortho_top !== undefined ? { orthoTop: cam.ortho_top } : {}),
+        ...(typeof cam.auto_orbit === 'boolean' ? { autoOrbit: cam.auto_orbit } : {}),
+      });
+    } else if (
+      host.viewport &&
+      (Number.isFinite(bundle.viewport?.azimuth_deg) ||
+        Number.isFinite(bundle.viewport?.elevation_deg) ||
+        (typeof bundle.viewport?.zoom_kpc === 'number' &&
+          Number.isFinite(bundle.viewport.zoom_kpc) &&
+          bundle.viewport.zoom_kpc > 0))
+    ) {
+      host.viewport.applyCameraPose({
+        ...(Number.isFinite(bundle.viewport?.azimuth_deg) ? { azimuthDeg: bundle.viewport.azimuth_deg } : {}),
+        ...(Number.isFinite(bundle.viewport?.elevation_deg) ? { elevationDeg: bundle.viewport.elevation_deg } : {}),
+        ...(typeof bundle.viewport?.zoom_kpc === 'number' && bundle.viewport.zoom_kpc > 0
+          ? { zoomKpc: bundle.viewport.zoom_kpc }
+          : {}),
+      });
+    }
+
     const { sightlineEnabled, rayPatch } = sanitizeProjectBundleRay(bundle, halfBoxKpc);
     if (typeof sightlineEnabled === 'boolean') {
       store.updateLayers({ sightline: sightlineEnabled });
@@ -343,6 +453,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
   const captureCurrentWorkspaceSession = (): WorkspaceSessionBundleV1 => {
     const st = store.get();
     const s = settingsStore.get();
+    const camPose = host.viewport?.getCameraPose?.() ?? null;
     return captureWorkspaceSession({
       appVersion: APP_VERSION,
       activeObject: st.activeObject,
@@ -362,6 +473,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
         ? { transferFunction2dPreset: host.getTransferFunction2dPreset() }
         : {}),
       ...(host.getEncodedTfs ? { tfs: host.getEncodedTfs() } : {}),
+      ...(camPose ? { camera: { ...camPose, autoOrbit: st.autoOrbit } } : {}),
       backendModeByToolkit: s.backendModeByToolkit,
     });
   };
@@ -448,6 +560,21 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       setTfs: (tfs) => {
         host.setEncodedTfs?.(tfs);
       },
+      setCamera: (camera) => {
+        if (typeof camera.autoOrbit === 'boolean') {
+          store.patch({ autoOrbit: camera.autoOrbit });
+        }
+        host.viewport?.applyCameraPose({
+          position: [...camera.position],
+          target: [...camera.target],
+          up: [...camera.up],
+          fov: camera.fov,
+          projection: camera.projection,
+          ...(camera.orthoZoom !== undefined ? { orthoZoom: camera.orthoZoom } : {}),
+          ...(camera.orthoTop !== undefined ? { orthoTop: camera.orthoTop } : {}),
+          ...(typeof camera.autoOrbit === 'boolean' ? { autoOrbit: camera.autoOrbit } : {}),
+        });
+      },
       setBackendModeOverrides: (overrides) => {
         settingsStore.update({ backendModeByToolkit: overrides });
       },
@@ -519,6 +646,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     serializeSession: () => {
       const cur = store.get();
       const pinned = getPinnedRef();
+      const camPose = host.viewport.getCameraPose();
       return {
         schema: 'cgs-session',
         schemaVersion: 1,
@@ -540,6 +668,8 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
         activeField: cur.activeField,
         renderMode: cur.renderMode,
         activeEmissionLine: cur.activeEmissionLine,
+        autoOrbit: cur.autoOrbit,
+        ...(camPose ? { camera: camPose } : {}),
         favorites: readFavoriteIds(),
         analysis: host.readAnalysisSessionState(host.spectra.el),
         pinnedReference: pinned

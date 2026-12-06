@@ -2321,6 +2321,7 @@ function bootstrap(): () => void {
       {
         spectra,
         split,
+        viewport,
         setActiveRightTab,
         applyAnalysisSessionState,
         showToast,
@@ -3367,6 +3368,7 @@ function bootstrap(): () => void {
     ([m, disp]) => {
       const handlers = disp.createProjectBundleHandlers({
         spectra,
+        viewport,
         isAdaptiveLodOpen: () => adaptiveLodModal.isOpen(),
         setAdaptiveLodOpen: (open) => {
           if (open) {
@@ -6926,6 +6928,25 @@ function bootstrap(): () => void {
     if (deep.palette) {
       applyPaletteFromParam(deep.palette);
     }
+    if (deep.cam || deep.pv || deep.proj || deep.fov !== undefined || deep.oz !== undefined || deep.ot !== undefined) {
+      const camParts = deep.cam ? deep.cam.split(',').map(Number) : null;
+      const pvParts = deep.pv ? deep.pv.split(',').map(Number) : null;
+      viewport.applyCameraPose({
+        ...(camParts && camParts.length === 6 && camParts.every(Number.isFinite)
+          ? {
+              position: [camParts[0], camParts[1], camParts[2]],
+              up: [camParts[3], camParts[4], camParts[5]],
+            }
+          : {}),
+        ...(pvParts && pvParts.length === 3 && pvParts.every(Number.isFinite)
+          ? { target: [pvParts[0], pvParts[1], pvParts[2]] }
+          : {}),
+        ...(deep.proj ? { projection: deep.proj } : {}),
+        ...(deep.fov !== undefined ? { fov: deep.fov } : {}),
+        ...(deep.oz !== undefined ? { orthoZoom: deep.oz } : {}),
+        ...(deep.ot !== undefined ? { orthoTop: deep.ot } : {}),
+      });
+    }
     if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit) {
       const dlLab = deep.lab;
       const dlPreset = deep.preset ?? null;
@@ -6947,7 +6968,10 @@ function bootstrap(): () => void {
       });
     }
   });
+  store.setShareableCameraProvider(() => viewport.getCameraPose());
+
   disposers.push(() => {
+    store.setShareableCameraProvider(null);
     viewport.dispose();
     spectra.destroy();
     rail.destroy();

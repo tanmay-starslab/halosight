@@ -193,11 +193,23 @@
 </div>
 
 <script type="module">
-import { mount } from "/portals/cgm/js/viewer3d.js";
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { createStudioHostBridge } from "/portals/shared/js/studioHostBridge.js";
 
 const qs = new URLSearchParams(location.search);
+const ALLOWED_SCALES = new Set(["ISM", "CGM", "ICM", "IGM"]);
+const rawScale = (qs.get("scale") || "CGM").toUpperCase();
+const scale = ALLOWED_SCALES.has(rawScale) ? rawScale : "CGM";
+const vizBaseParam = qs.get("viz_base") || "";
+const manifestUrlParam = qs.get("manifest_url") || "";
+const isLocalViz = !(vizBaseParam || manifestUrlParam);
+const viewerModulePath = isLocalViz
+  ? "/portals/cgm/js/viewer3d.js"
+  : scale === "ICM" ? "/portals/icm/js/viewer3d.js"
+  : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
+  : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
+  : "/portals/cgm/js/viewer3d.js";
+const { mount } = await import(viewerModulePath);
 const themeParam = qs.get("theme");
 if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
@@ -277,7 +289,11 @@ for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
   const v = qs.get(k);
   if (v) manifestParams.set(k, v);
 }
-const manifestUrl = "/api/local-viz/manifest_v2.json" + (manifestParams.toString() ? `?${manifestParams.toString()}` : "");
+const manifestUrl = manifestUrlParam || ("/api/local-viz/manifest_v2.json" + (manifestParams.toString() ? `?${manifestParams.toString()}` : ""));
+const scaleDefaultHalfKpc = scale === "ICM" ? 4000 : scale === "IGM" ? 25000 : scale === "ISM" ? 0.05 : 200;
+const boxSizeParam = finiteParam("box_size", 0);
+const initialHalfKpc = boxSizeParam > 0 ? boxSizeParam * 0.5 : scaleDefaultHalfKpc;
+const initialR200c = finiteParam("r200c", initialHalfKpc);
 
 // Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
 function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
@@ -308,7 +324,7 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
 class LocalStudioApp extends EventTarget {
   constructor() {
     super();
-    this.halfKpc = 200;
+    this.halfKpc = initialHalfKpc;
     this.selectedId = "custom-ray";
     this.customRay = {
       impactB: finiteParam("impactB", 0.28),
@@ -317,7 +333,7 @@ class LocalStudioApp extends EventTarget {
     };
     this.config = {
       viz: {
-        base: "/api/local-viz/",
+        base: vizBaseParam || "/api/local-viz/",
         manifest_url: manifestUrl,
         cache: false,
       },
@@ -325,7 +341,7 @@ class LocalStudioApp extends EventTarget {
         sim: "Local HDF5 (Rust)",
         redshift: 0.0,
         subhalo_id: "local-hdf5",
-        R200c_kpc: 200,
+        R200c_kpc: initialR200c,
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
@@ -334,7 +350,7 @@ class LocalStudioApp extends EventTarget {
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
-        R200c_kpc: 200,
+        R200c_kpc: initialR200c,
       },
       ions: ION_FALLBACK.map((x, idx) => ({ ...x, order: idx })),
     };

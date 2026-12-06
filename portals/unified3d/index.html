@@ -5833,11 +5833,24 @@ async function runSvoZoom3D(msg) {
       dir.normalize();
       ctl.target.set(tgt[0], tgt[1], tgt[2]);
       if (cam.isOrthographicCamera) {
-        cam.zoom = Math.max(1e-3, (cam.top - cam.bottom) / 2 / step.zoom_scale_kpc);
+        const halfH = Math.abs((cam.top - cam.bottom) * 0.5) || 100;
+        const nextZoom = Math.max(1e-3, halfH / step.zoom_scale_kpc);
+        if (Number.isFinite(ctl.maxZoom) && nextZoom > ctl.maxZoom) ctl.maxZoom = nextZoom * 1.25;
+        if (Number.isFinite(ctl.minZoom) && nextZoom < ctl.minZoom) ctl.minZoom = Math.max(1e-4, nextZoom * 0.8);
+        cam.zoom = nextZoom;
         cam.updateProjectionMatrix();
       } else {
         const d = svoZoom.cameraDistanceForScale(step.zoom_scale_kpc, cam.fov);
-        cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
+        if (Number.isFinite(d) && d > 0) {
+          if (Number.isFinite(ctl.minDistance) && d < ctl.minDistance) {
+            ctl.minDistance = Math.max(1e-4, d * 0.8);
+          }
+          if (Number.isFinite(ctl.maxDistance) && d > ctl.maxDistance) {
+            ctl.maxDistance = d * 1.25;
+          }
+          cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
+          syncPerspectiveNearPlane(cam, ctl.target);
+        }
       }
       ctl.update?.();
       const bricks = svoZoom.stepToLodBricks(step);
@@ -5859,7 +5872,10 @@ async function runSvoZoom3D(msg) {
       await nextFrame();
     },
   });
-  if (!result.aborted) status("done", { total: plan.steps.length, targetSource: plan.target_source });
+  if (!result.aborted) {
+    status("done", { total: plan.steps.length, targetSource: plan.target_source });
+    emitCameraPoseChanged(v);
+  }
 }
 
 const adaptiveQualityState = {
@@ -7472,13 +7488,65 @@ function normalizeCameraPreset(raw) {
 
 function captureHomeCameraPose(v) {
   if (!v?.camera || !v?.controls) return;
+  const cam = v.camera;
+  const ctl = v.controls;
+  const dist = Math.max(1e-3, cam.position.distanceTo(ctl.target));
+  const fov = Number.isFinite(Number(v.fov))
+    ? Number(v.fov)
+    : Number.isFinite(Number(cam.fov))
+      ? Number(cam.fov)
+      : 22;
+  const orthoHalf = cam.isOrthographicCamera && Number.isFinite(cam.top) && Number.isFinite(cam.bottom)
+    ? Math.max(1e-4, Math.abs((cam.top - cam.bottom) * 0.5))
+    : Math.max(1e-4, dist * Math.tan((fov * Math.PI) / 360));
+  if (!cam.isOrthographicCamera && Number.isFinite(cam.near) && cam.near > 0 && cam.__baseNear === undefined) {
+    cam.__baseNear = cam.near;
+  }
   homeCameraPose = {
-    pos: v.camera.position.clone(),
-    target: v.controls.target.clone(),
-    up: v.camera.up.clone().normalize(),
-    dist: Math.max(1e-3, v.camera.position.distanceTo(v.controls.target)),
-    zoom: Number.isFinite(v.camera.zoom) && v.camera.zoom > 0 ? v.camera.zoom : 1,
+    pos: cam.position.clone(),
+    target: ctl.target.clone(),
+    up: cam.up.clone().normalize(),
+    dist,
+    zoom: Number.isFinite(cam.zoom) && cam.zoom > 0 ? cam.zoom : 1,
+    fov,
+    orthoHalfHeight: orthoHalf,
+    minDistance: Number.isFinite(ctl.minDistance) && ctl.minDistance > 0 ? ctl.minDistance : null,
+    maxDistance: Number.isFinite(ctl.maxDistance) && ctl.maxDistance > 0 ? ctl.maxDistance : null,
+    minZoom: Number.isFinite(ctl.minZoom) && ctl.minZoom > 0 ? ctl.minZoom : null,
+    maxZoom: Number.isFinite(ctl.maxZoom) && ctl.maxZoom > 0 ? ctl.maxZoom : null,
   };
+}
+
+function getPerspectiveDistanceBounds(controls, baseDist) {
+  const minDist = Number.isFinite(controls?.minDistance) && controls.minDistance > 0
+    ? controls.minDistance
+    : Math.max(1e-3, baseDist * 0.01);
+  const maxDist = Number.isFinite(controls?.maxDistance) && controls.maxDistance > minDist
+    ? controls.maxDistance
+    : Math.max(minDist * 10, baseDist * 10);
+  return { minDist, maxDist };
+}
+
+function syncPerspectiveNearPlane(cam, target) {
+  if (!cam || cam.isOrthographicCamera || !cam.position) return;
+  const tgt = target || { x: 0, y: 0, z: 0 };
+  const dist = Math.hypot(cam.position.x - tgt.x, cam.position.y - tgt.y, cam.position.z - tgt.z);
+  if (!Number.isFinite(dist) || dist <= 0) return;
+  if (cam.__baseNear === undefined && Number.isFinite(cam.near) && cam.near > 0) {
+    cam.__baseNear = cam.near;
+  }
+  const baseNear = Number.isFinite(cam.__baseNear) && cam.__baseNear > 0 ? cam.__baseNear : 0.5;
+  const farLimit = Math.max(1e-4, (Number.isFinite(cam.far) && cam.far > 0 ? cam.far : 20000) * 1e-4);
+  const desiredNear = Math.min(baseNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+  if (Math.abs((cam.near || 0) - desiredNear) > Math.max(1e-6, desiredNear * 0.05)) {
+    cam.near = desiredNear;
+    cam.updateProjectionMatrix?.();
+  }
+}
+
+function emitCameraPoseChanged(v = viewer) {
+  const pose = v?.getCameraPose?.();
+  if (pose) postToParent({ type: "cgs:camera-pose-changed", pose });
 }
 
 function cancelCameraPresetAnimation({ clearActive = false } = {}) {
@@ -7557,7 +7625,8 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
 
   const c0 = controls.target.clone();
   const baseDist = homeCameraPose ? homeCameraPose.dist : Math.max(110, camera.position.distanceTo(c0));
-  const curDist = clampNum(camera.position.distanceTo(c0), baseDist * 0.14, baseDist * 9.0);
+  const { minDist, maxDist } = getPerspectiveDistanceBounds(controls, baseDist);
+  const curDist = clampNum(camera.position.distanceTo(c0), minDist, maxDist);
   const minZoom = Number.isFinite(controls.minZoom) && controls.minZoom > 0 ? controls.minZoom : 0.12;
   const maxZoom = Number.isFinite(controls.maxZoom) && controls.maxZoom > 0 ? controls.maxZoom : 16;
   const baseZoom = homeCameraPose && Number.isFinite(homeCameraPose.zoom) && homeCameraPose.zoom > 0
@@ -7638,7 +7707,19 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetUp = upFor(dir);
     targetZoom = clampNum(baseZoom / 1.46, minZoom, maxZoom);
   } else {
-    // 'reset': default home view + default zoom
+    // 'reset': default home view + default zoom + default frustum/FOV/limits
+    if (homeCameraPose) {
+      if (Number.isFinite(homeCameraPose.minDistance)) controls.minDistance = homeCameraPose.minDistance;
+      if (Number.isFinite(homeCameraPose.maxDistance)) controls.maxDistance = homeCameraPose.maxDistance;
+      if (Number.isFinite(homeCameraPose.minZoom)) controls.minZoom = homeCameraPose.minZoom;
+      if (Number.isFinite(homeCameraPose.maxZoom)) controls.maxZoom = homeCameraPose.maxZoom;
+      if (Number.isFinite(homeCameraPose.fov) && typeof viewer.setFov === "function") {
+        viewer.setFov(homeCameraPose.fov);
+      } else if (Number.isFinite(homeCameraPose.fov) && !camera.isOrthographicCamera) {
+        camera.fov = homeCameraPose.fov;
+        camera.updateProjectionMatrix?.();
+      }
+    }
     targetPos = homeCameraPose ? homeCameraPose.pos.clone() : camera.position.clone();
     targetCtr = homeCameraPose ? homeCameraPose.target.clone() : new T.Vector3(0, 0, 0);
     targetUp = homeCameraPose ? homeCameraPose.up.clone() : upFor(targetPos.clone().normalize());
@@ -7663,6 +7744,10 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
   const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
 
+  const orthoTop0 = camera.isOrthographicCamera && Number.isFinite(camera.top) ? camera.top : null;
+  const targetOrthoHalf = preset === "reset" && homeCameraPose?.orthoHalfHeight
+    ? homeCameraPose.orthoHalfHeight
+    : orthoTop0;
   const dur = isReducedMotion() ? 0 : 320;
   const tStart = performance.now();
   const curTarget = new T.Vector3();
@@ -7682,8 +7767,18 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (curUp.lengthSq() < 1e-6) curUp.copy(upFor(dir));
     camera.up.copy(curUp.normalize());
     if (camera.isOrthographicCamera) {
+      if (orthoTop0 !== null && targetOrthoHalf !== null) {
+        const aspect = (stageEl?.clientWidth || 600) / Math.max(1, stageEl?.clientHeight || 400);
+        const hv = orthoTop0 + (targetOrthoHalf - orthoTop0) * ease;
+        camera.top = hv;
+        camera.bottom = -hv;
+        camera.left = -hv * aspect;
+        camera.right = hv * aspect;
+      }
       camera.zoom = clampNum(curZoom + (targetZoom - curZoom) * ease, minZoom, maxZoom);
       camera.updateProjectionMatrix();
+    } else {
+      syncPerspectiveNearPlane(camera, controls.target);
     }
     camera.lookAt(controls.target);
     controls.update();
@@ -7697,6 +7792,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (done) {
       // Trigger an exact settle draw so progressive accumulation starts crisply
       viewer.render?.();
+      emitCameraPoseChanged(viewer);
       if (currentRenderMode !== "clipmap") {
         scheduleSuperresRender(SUPERRES_SETTLE_MS);
       }
@@ -7800,17 +7896,20 @@ function applyCameraStep(step) {
       camera.zoom = clampNum(curZoom / factor, minZoom, maxZoom);
       camera.updateProjectionMatrix();
     } else {
-      const nextDist = clampNum(off.length() * factor, baseDist * 0.14, baseDist * 9.0);
+      const { minDist, maxDist } = getPerspectiveDistanceBounds(controls, baseDist);
+      const nextDist = clampNum(off.length() * factor, minDist, maxDist);
       if (off.lengthSq() > 1e-8) {
         off.normalize().multiplyScalar(nextDist);
         camera.position.copy(controls.target).add(off);
       }
+      syncPerspectiveNearPlane(camera, controls.target);
     }
   }
 
   camera.lookAt(controls.target);
   controls.update();
   viewer.render?.();
+  emitCameraPoseChanged(viewer);
   if (parcelState.active || parcelState.emphasis > 0.005) {
     updateParcelOverlayDOM();
   }
@@ -8728,6 +8827,14 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
+  const isArrowWidgetTarget = Boolean(
+    target &&
+      typeof target.closest === "function" &&
+      target.closest(
+        '[role="tablist"], [role="tab"], [role="radiogroup"], [role="radio"], [role="menu"], [role="menubar"], [role="menuitem"], [role="listbox"], [role="option"], [role="combobox"], [role="slider"], [role="spinbutton"], [role="tree"], [role="grid"]',
+      ),
+  );
+
   if (!e.shiftKey && lower === "h") {
     e.preventDefault();
     sfx("press");
@@ -8735,7 +8842,7 @@ window.addEventListener("keydown", (e) => {
   } else if (!e.shiftKey && lower === "b") {
     e.preventDefault();
     setRoiMode(!roiMode);
-  } else if (target !== cmpSwipeHandle) {
+  } else if (target !== cmpSwipeHandle && !isArrowWidgetTarget) {
     // WCAG 2.2 SC 2.5.7 (Dragging Movements): non-drag keyboard orbit/pan/zoom stepping
     let step = null;
     if (key === "ArrowLeft") {
@@ -9219,6 +9326,11 @@ app.loadHostedCatalog().finally(() => {
       scheduleSuperresRender(0);
     }
     attachCanvasRoiSelector(v);
+    v.controls?.addEventListener?.("end", () => {
+      syncPerspectiveNearPlane(v.camera, v.controls.target);
+      emitCameraPoseChanged(v);
+    });
+    emitCameraPoseChanged(v);
     if (v.hooks) {
       v.hooks.onDraw = (renderMs) => {
         recordTelemetryFrame(renderMs);
@@ -9244,6 +9356,7 @@ app.loadHostedCatalog().finally(() => {
         scheduleWebGpuRenderHook?.();
         astroSplatStageController.scheduleRender();
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
+        emitCameraPoseChanged(v);
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap" && superresLastFrame) {
@@ -9534,6 +9647,8 @@ window.addEventListener("message", (ev) => {
       applyCameraPreset("reset", { silent: true });
     } else if (typeof msg.bookmark === "string" && msg.bookmark) {
       applyCameraPreset(msg.bookmark, { silent: true });
+    } else {
+      emitCameraPoseChanged(viewer);
     }
   } else if (msg.type === "cgs:postfx" || msg.type === "cgs-unified3d-postfx") {
     viewer?.setPostFx?.(msg);
@@ -9559,7 +9674,10 @@ window.addEventListener("message", (ev) => {
     }
     if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
   } else if (msg.type === "cgs:set-fov") {
-    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+    if (Number.isFinite(Number(msg.fov))) {
+      viewer?.setFov?.(Number(msg.fov));
+      emitCameraPoseChanged(viewer);
+    }
   } else if (msg.type === "cgs:colorbar-autorange") {
     viewer?.setColorbarAutoRange?.({
       auto: msg.auto,

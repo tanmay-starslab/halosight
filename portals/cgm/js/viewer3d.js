@@ -64,21 +64,23 @@ export const PIVOT = {eps: 0.5, max: 400};               // off-centre beyond ep
 const r1 = x => { const v = Math.round(x * 10) / 10; return Object.is(v, -0) ? 0 : v; };
 export const offCentre = p => !!p && Math.hypot(p[0], p[1], p[2]) > PIVOT.eps;
 /* "x,y,z" (kpc) -> [x, y, z] clamped to ±PIVOT.max, or null (absent, malformed, or at the centre) */
-export function parsePivot(s) {
+export function parsePivot(s, maxPivot = PIVOT.max) {
+  const lim = Number.isFinite(maxPivot) && maxPivot > 0 ? maxPivot : PIVOT.max;
   const t = String(s ?? "").split(",").map(x => x.trim());
   if (t.length !== 3 || t.some(x => x === "")) return null;
   const p = t.map(Number); if (!p.every(Number.isFinite)) return null;
-  const q = p.map(x => r1(Math.max(-PIVOT.max, Math.min(PIVOT.max, x)))); return offCentre(q) ? q : null;
+  const q = p.map(x => r1(Math.max(-lim, Math.min(lim, x)))); return offCentre(q) ? q : null;
 }
 /* [x, y, z] -> "x,y,z" to 0.1 kpc; "" at the centre */
 export const formatPivot = p => (offCentre(p) ? p.map(r1).join(",") : "");
 const r2 = x => { const v = Math.round(x * 100) / 100; return Object.is(v, -0) ? 0 : v; };
 /* "px,py,pz,ux,uy,uz" -> {p: [px, py, pz], u: [ux, uy, uz]} or null */
-export function parseCam(s) {
+export function parseCam(s, maxCoord = 5600) {
+  const lim = Number.isFinite(maxCoord) && maxCoord > 0 ? maxCoord : 5600;
   const t = String(s ?? "").split(",").map(x => x.trim());
   if (t.length !== 6 || t.some(x => x === "")) return null;
   const v = t.map(Number); if (!v.every(Number.isFinite)) return null;
-  const p = v.slice(0, 3).map(x => Math.max(-5600, Math.min(5600, x))), u = v.slice(3, 6);
+  const p = v.slice(0, 3).map(x => Math.max(-lim, Math.min(lim, x))), u = v.slice(3, 6);
   const uLen = Math.hypot(u[0], u[1], u[2]); if (uLen < 1e-6) return null;
   return {p: p.map(r2), u: u.map(x => r2(x / uLen))};
 }
@@ -781,18 +783,32 @@ async function create(app, opts = {}) {
   const EXACT_MS = 140;
   const CAL_EXACT_PX = 3.2e6;
   renderer.setPixelRatio(PR);
-  const scene = new T.Scene(), volScene = new T.Scene();
-  const perspCam = new T.PerspectiveCamera(FOV, 1, manifest?.levels?.L3 ? 0.05 : 0.5, 20000);
-  const orthoCam = new T.OrthographicCamera(-100, 100, 100, -100, -20000, 20000);
-  let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
-  const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
-  controls.minDistance = manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15; controls.maxDistance = 5600;
-  controls.minZoom = 0.05; controls.maxZoom = 200;
-  controls.zoomSpeed = 1.2; controls.keys = {};
-
-  /* ---- the cube mesh (local = disk frame) ---- */
   let GAS_L = ["L0", "L1", "L2", "L3", "L4"].filter(L => manifest?.levels?.[L]); if (!GAS_L.length) GAS_L = GAS_L_DEF;
   let STAR_L = ["S0", "S1", "S2", "S3", "S4"].filter(L => manifest?.levels?.[L]); if (!STAR_L.length) STAR_L = STAR_L_DEF;
+  const H0 = manifest?.levels?.L0?.half_kpc ?? (Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 400);
+  const boxScale = H0 / 400;
+  const finestHalf = Math.min(...["L0", "L1", "L2", "L3", "L4"].map(L => manifest?.levels?.[L]?.half_kpc ?? ({L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5}[L] * boxScale)).filter(x => Number.isFinite(x) && x > 0), H0);
+  const camNear = H0 === 400 ? (manifest?.levels?.L3 ? 0.05 : 0.5) : Math.max(1e-7, 1e-4 * finestHalf);
+  const camFar = H0 === 400 ? 20000 : Math.max(50 * H0, 20000);
+  const scene = new T.Scene(), volScene = new T.Scene();
+  const perspCam = new T.PerspectiveCamera(FOV, 1, camNear, camFar);
+  const orthoCam = new T.OrthographicCamera(-100, 100, 100, -100, -camFar, camFar);
+  let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
+  const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
+  controls.minDistance = H0 === 400 ? (manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15) : Math.max(1e-4, 0.25 * finestHalf);
+  controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
+  controls.minPolarAngle = 0.02; controls.maxPolarAngle = Math.PI - 0.02;
+  controls.minZoom = 0.05; controls.maxZoom = 200;
+  controls.zoomSpeed = 1.2; controls.keys = {};
+  const syncPerspectiveNearPlane = () => {
+    const dist = Math.max(1e-4, perspCam.position.distanceTo(controls.target));
+    const farLimit = Math.max(1e-4, (perspCam.far || 20000) * 1e-4);
+    const nextNear = Math.min(camNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+    if (Math.abs(perspCam.near - nextNear) > Math.max(1e-6, nextNear * 0.05)) {
+      perspCam.near = nextNear;
+      perspCam.updateProjectionMatrix();
+    }
+  };
   const nCube = manifest ? (manifest.levels.L1?.n || manifest.levels.L0?.n || 256) : 256;
   /* Wavelength-dependent A_lambda/A_V at SDSS (i, r, g) = (0.748, 0.617, 0.469) um; pinned to ui/src/data/catalog.ts (#1604):
      - skirt:    Jones+17 (A&A 602, A46) / Camps & Baes 2020 THEMIS 3-band WebGL effective approx + HG scattering
@@ -930,7 +946,7 @@ float starDustVal(vec3 p, int l) {
   vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`).src;
-  const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
+  const half = lv => manifest?.levels?.[lv]?.half_kpc ?? ({L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv] * boxScale);
   U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
@@ -2219,7 +2235,7 @@ void main() {
   function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
     if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || hostPaused || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return; if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth, stage.clientHeight, false); }
-  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function motion() { if (disposed) return; syncPerspectiveNearPlane(); if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
@@ -2441,17 +2457,36 @@ void main() {
 
   /* ---- presets ---- */
   let anim = 0;
-  const DEF_D = 520;            // tune2: was 420 at 40°; at 22° the field spans about ±100 kpc (the L1 box) vertically
+  const DEF_D = H0 === 400 ? 520 : 520 * boxScale;            // tune2: was 420 at 40°; at 22° the field spans about ±100 kpc (the L1 box) vertically
   /* tune4: the default camera keeps 60° from the disk normal but sits at azimuth 60° from xhat (was 0°): the page's default
      sightline (edge_b100_a090, along xhat 100 kpc above the disk) then projects about 83 kpc from the centre instead of
      straight through the disk, and the disk is seen from the same inclination */
   const DEF_AZ = 60 * Math.PI / 180;
   const DEF_DIR = Lv.clone().multiplyScalar(0.5).addScaledVector(Xv, 0.866 * Math.cos(DEF_AZ)).addScaledVector(Yv, 0.866 * Math.sin(DEF_AZ)).normalize();
   const upFor = dir => { const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir)); return u.length() > 1e-6 ? u.normalize() : Yv.clone(); };
+  function slerpDir(d0, d1, t, fallbackAxis) {
+    const dot = Math.max(-1, Math.min(1, d0.dot(d1)));
+    if (dot > 0.9998) return d1.clone();
+    if (dot < -0.9998) {
+      let axis = new T.Vector3().crossVectors(d0, fallbackAxis);
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3().crossVectors(d0, new T.Vector3(0, 1, 0));
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3(1, 0, 0);
+      axis.normalize();
+      return d0.clone().applyAxisAngle(axis, Math.PI * t).normalize();
+    }
+    const omega = Math.acos(dot), sinO = Math.sin(omega);
+    return d0.clone().multiplyScalar(Math.sin((1 - t) * omega) / sinO).addScaledVector(d1, Math.sin(t * omega) / sinO).normalize();
+  }
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
+    const off0 = p0.clone().sub(t0), off1 = pos.clone().sub(target);
+    const r0 = Math.max(1e-3, off0.length()), r1 = Math.max(1e-3, off1.length());
+    const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
+    const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      const dir = slerpDir(d0, d1, e, Yv), r = r0 + (r1 - r0) * e;
+      controls.target.lerpVectors(t0, target, e);
+      camera.position.copy(controls.target).addScaledVector(dir, r);
       camera.up.lerpVectors(u0, up, e);
       if (camera.up.lengthSq() < 1e-8) {
         const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
@@ -2465,24 +2500,30 @@ void main() {
         }
       }
       camera.up.normalize();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
-    requestAnimationFrame(step);
+    if (dur === 0) step(start); else requestAnimationFrame(step);
   }
   function setPreset(p) {
     /* ux4 pivot: face-on and edge-on turn about the current orbit centre; Reset also brings it back to the galaxy */
-    const o = new T.Vector3(), c0 = controls.target.clone(), D = Math.min(4700, Math.max(110, camera.position.distanceTo(controls.target))); clearTransient(); viewer.presetError = null;
+    const o = new T.Vector3(), c0 = controls.target.clone(), D = Math.min(4700 * boxScale, Math.max(110 * boxScale, camera.position.distanceTo(controls.target))); clearTransient(); viewer.presetError = null;
     if (p === "face-on") goTo(c0.clone().addScaledVector(Lv, D), c0, Yv.clone());
     else if (p === "edge-on") goTo(c0.clone().addScaledVector(Xv, D), c0, Lv.clone());
     else if (p === "sightline") { const e = selId && app.entry(selId);
       if (!hasEnds(e)) { viewer.presetError = e ? NO_ENDPOINTS(e.id) : "select a sightline first"; say(viewer.presetError, true, true); return false; }
       const a = V3(e.p0), b = V3(e.p1), n = b.clone().sub(a).normalize(), c = a.clone().addScaledVector(n, -a.dot(n));
-      let side = c.length() > 1 ? c.clone().normalize() : Lv.clone().sub(n.clone().multiplyScalar(Lv.dot(n)));
+      let side = c.length() > 1 * boxScale ? c.clone().normalize() : Lv.clone().sub(n.clone().multiplyScalar(Lv.dot(n)));
       if (side.length() < 1e-6) side = new T.Vector3(1, 0, 0).cross(n); side.normalize();
       let up = Lv.clone().sub(side.clone().multiplyScalar(Lv.dot(side))); if (up.length() < 1e-6) up = n.clone(); up.normalize();
-      goTo(c.clone().addScaledVector(side, Math.max(D, 1100)), c, up); }
+      goTo(c.clone().addScaledVector(side, Math.max(D, 1100 * boxScale)), c, up); }
     else {
-      if (orthoCam) { orthoCam.zoom = 1; orthoCam.updateProjectionMatrix(); }
+      if (orthoCam) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const defHv = DEF_D * Math.tan(FOV * Math.PI / 360);
+        orthoCam.top = defHv; orthoCam.bottom = -defHv; orthoCam.left = -defHv * aspect; orthoCam.right = defHv * aspect;
+        orthoCam.zoom = 1; orthoCam.updateProjectionMatrix();
+      }
       goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
     }
     return true;
@@ -2492,13 +2533,14 @@ void main() {
   /* ---- ux4 pivot (see PIVOT above): the orbit centre is controls.target. pivotTo slides camera and target together
      (same direction and distance), animated like the presets (instant under reduced motion). Right-drag panning and
      "Along ray" move it too; the chip and the View card follow whatever the target is. ---- */
+  const pivotMax = Math.max(PIVOT.max, H0);
   const toDisk = v => [v.dot(Xv), v.dot(Yv), v.dot(Lv)];
   const fromDisk = a => Xv.clone().multiplyScalar(a[0]).addScaledVector(Yv, a[1]).addScaledVector(Lv, a[2]);
   function pivotArr() { return [controls.target.x, controls.target.y, controls.target.z]; }   // declarations: aria() reads them
   function fmtKpc(x) { return (x < 0 && Math.round(x) !== 0 ? "−" : "") + Math.abs(Math.round(x)); }
   function pivotTo(p, why = "") {
     const t = Array.isArray(p) ? V3(p) : p.clone ? p.clone() : new T.Vector3();
-    if (t.length() > PIVOT.max * Math.sqrt(3)) t.setLength(PIVOT.max * Math.sqrt(3));
+    if (t.length() > pivotMax * Math.sqrt(3)) t.setLength(pivotMax * Math.sqrt(3));
     const off = camera.position.clone().sub(controls.target); clearTransient();
     goTo(t.clone().add(off), t, camera.up.clone()); pivotWhy = why; return true;
   }
@@ -2547,11 +2589,11 @@ void main() {
     if (!hasEnds(e)) { say(e ? NO_ENDPOINTS(e.id) : "select a sightline first", true, true); return false; }
     return pivotTo(rayPivot(e.p0, e.p1), "ray"); }
   { const boot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("pv="));
-      return raw ? parsePivot(decodeURIComponent(raw.slice(3))) : null; } catch { return null; } })();
+      return raw ? parsePivot(decodeURIComponent(raw.slice(3)), pivotMax) : null; } catch { return null; } })();
     if (boot) { const t = V3(boot); camera.position.copy(t).addScaledVector(DEF_DIR, DEF_D); controls.target.copy(t); camera.lookAt(t); controls.update(); pivotUrlLast = formatPivot(boot); }
     const camBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("cam="));
-      return raw ? parseCam(decodeURIComponent(raw.slice(4))) : null; } catch { return null; } })();
-    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); } }
+      return raw ? parseCam(decodeURIComponent(raw.slice(4)), Math.max(5600, 14 * H0)) : null; } catch { return null; } })();
+    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); syncPerspectiveNearPlane(); } }
 
   /* ---- picking a line: nearest within 8 px in screen space ---- */
   const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
@@ -2885,6 +2927,26 @@ void main() {
     viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
     return [...depthBounds];
   }
+  {
+    const qsBoot = new URLSearchParams(location.search);
+    const fovBoot = Number(qsBoot.get("fov"));
+    if (Number.isFinite(fovBoot) && fovBoot >= 15 && fovBoot <= 90) setFov(fovBoot);
+    const projBoot = (qsBoot.get("proj") || "").trim().toLowerCase();
+    if (projBoot === "ortho" || projBoot === "orthographic") {
+      setProjectionMode("ortho");
+      const otBoot = Number(qsBoot.get("ot"));
+      if (Number.isFinite(otBoot) && otBoot > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        orthoCam.top = otBoot; orthoCam.bottom = -otBoot; orthoCam.left = -otBoot * aspect; orthoCam.right = otBoot * aspect;
+      }
+      const ozBoot = Number(qsBoot.get("oz"));
+      if (Number.isFinite(ozBoot) && ozBoot > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, ozBoot));
+      }
+      orthoCam.updateProjectionMatrix();
+      controls.update();
+    }
+  }
 
   q("#v3-lo").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(+ev.target.value, null); else { setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}); rangeState.emaLo = fieldTf(species).lo; } });
   q("#v3-hi").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(null, +ev.target.value); else { setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}); rangeState.emaHi = fieldTf(species).hi; } });
@@ -2999,7 +3061,9 @@ void main() {
         target: controls.target.toArray().map(r2),
         up: camera.up.toArray().map(r2),
         fov: curFov,
-        projection: projMode
+        projection: projMode,
+        orthoZoom: Number((orthoCam.zoom || 1).toFixed(4)),
+        orthoTop: Number((orthoCam.top || 100).toFixed(4))
       },
       depthBounds: [...depthBounds],
       pivot: pivotArr().map(r1),
@@ -3051,15 +3115,28 @@ void main() {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
     if (snap.camera && typeof snap.camera === "object") {
-      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
-        setProjectionMode(snap.camera.projection);
-      }
       if (Number.isFinite(+snap.camera.fov)) {
         setFov(+snap.camera.fov);
       }
       if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
       if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
       if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
+        setProjectionMode(snap.camera.projection);
+      }
+      if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
+      if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
+      if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const hv = +snap.camera.orthoTop;
+        orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      }
+      if (Number.isFinite(+snap.camera.orthoZoom) && +snap.camera.orthoZoom > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +snap.camera.orthoZoom));
+      }
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target);
       controls.update();
     }
@@ -3073,10 +3150,16 @@ void main() {
     const tfOnNow = !!species && mode === "volume" && (tfOk(species) || isVel(species));
     const tfVal = tfOnNow ? (species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "")).replace(/~$/, "") : "";
     try {
-      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|mode|line)=/.test(x));
+      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot|mode|line)=/.test(x));
       if (camVal) parts.push("cam=" + camVal);
       if (pvVal) parts.push("pv=" + pvVal);
       if (tfVal) parts.push("tf=" + tfVal);
+      if (projMode === "ortho") {
+        parts.push("proj=ortho");
+        if (Number.isFinite(orthoCam.zoom) && Math.abs(orthoCam.zoom - 1) > 1e-4) parts.push("oz=" + (+orthoCam.zoom.toFixed(4)));
+        if (Number.isFinite(orthoCam.top) && orthoCam.top > 0) parts.push("ot=" + (+orthoCam.top.toFixed(4)));
+      }
+      if (Math.round(curFov) !== FOV) parts.push("fov=" + Math.round(curFov));
       if (mode === "emission") { parts.push("mode=emission"); if (emisLine !== CLOUDY_DEFAULT_LINE) parts.push("line=" + encodeURIComponent(emisLine)); }
       const search = parts.length ? "?" + parts.join("&") : "";
       if (search !== location.search) history.replaceState(history.state, "", location.pathname + search + location.hash);
@@ -3381,7 +3464,19 @@ void main() {
      fades, and waits until every LOD level the pose plans (at the movie buffer height) is resident, so the same path
      renders the same pixels however fast the display runs. endMovie restores the view. */
   function getCameraPose() {
-    return {position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray(), fov: curFov, projection: projMode};
+    return {
+      position: camera.position.toArray(),
+      target: controls.target.toArray(),
+      up: camera.up.toArray(),
+      fov: curFov,
+      projection: projMode,
+      ...(projMode === "ortho"
+        ? {
+            orthoZoom: Number(orthoCam.zoom) || 1,
+            orthoTop: Number(orthoCam.top) || 100,
+          }
+        : {}),
+    };
   }
   const MOVIE_LOAD_MS = 90000;   // under the panel's 120 s frame timeout
   let movieSaved = null, movieGen = 0;
@@ -3712,6 +3807,61 @@ void main() {
     }
     if (Number.isFinite(+cam.fov)) {
       setFov(+cam.fov);
+    }
+    let moved = false;
+    if (Array.isArray(cam.target) && cam.target.length === 3 && cam.target.every(x => Number.isFinite(+x))) {
+      controls.target.set(+cam.target[0], +cam.target[1], +cam.target[2]);
+      moved = true;
+    }
+    if (Array.isArray(cam.position) && cam.position.length === 3 && cam.position.every(x => Number.isFinite(+x))) {
+      camera.position.set(+cam.position[0], +cam.position[1], +cam.position[2]);
+      moved = true;
+    } else if (
+      Number.isFinite(+cam.azimuthDeg) ||
+      Number.isFinite(+cam.elevationDeg) ||
+      Number.isFinite(+cam.zoomKpc) ||
+      Number.isFinite(+cam.distance)
+    ) {
+      const curOff = camera.position.clone().sub(controls.target);
+      const curDist = Math.max(1e-3, curOff.length());
+      const az = Number.isFinite(+cam.azimuthDeg) ? (+cam.azimuthDeg * Math.PI) / 180 : Math.atan2(curOff.dot(Yv), curOff.dot(Xv));
+      const el = Number.isFinite(+cam.elevationDeg)
+        ? (Math.max(-89, Math.min(89, +cam.elevationDeg)) * Math.PI) / 180
+        : Math.asin(Math.max(-1, Math.min(1, curOff.dot(Lv) / curDist)));
+      const cosE = Math.cos(el);
+      const dir = Lv.clone().multiplyScalar(Math.sin(el)).addScaledVector(Xv, cosE * Math.cos(az)).addScaledVector(Yv, cosE * Math.sin(az)).normalize();
+      const targetDist = Number.isFinite(+cam.distance) && +cam.distance > 0
+        ? +cam.distance
+        : Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && projMode !== "ortho"
+          ? +cam.zoomKpc / Math.max(1e-4, Math.tan(curFov * Math.PI / 360))
+          : curDist;
+      camera.position.copy(controls.target).addScaledVector(dir, targetDist);
+      camera.up.copy(upFor(dir));
+      if (projMode === "ortho" && Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && Number.isFinite(orthoCam.top)) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, Math.abs(orthoCam.top) / +cam.zoomKpc));
+      }
+      moved = true;
+    }
+    if (Array.isArray(cam.up) && cam.up.length === 3 && cam.up.every(x => Number.isFinite(+x))) {
+      const u = new T.Vector3(+cam.up[0], +cam.up[1], +cam.up[2]);
+      if (u.lengthSq() > 1e-8) { camera.up.copy(u.normalize()); moved = true; }
+    }
+    if (Number.isFinite(+cam.orthoTop) && +cam.orthoTop > 0) {
+      const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+      const hv = +cam.orthoTop;
+      orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      moved = true;
+    }
+    if (Number.isFinite(+cam.orthoZoom) && +cam.orthoZoom > 0) {
+      orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +cam.orthoZoom));
+      moved = true;
+    }
+    if (moved) {
+      anim++;
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
+      camera.lookAt(controls.target);
+      controls.update();
     }
     render();
   }
