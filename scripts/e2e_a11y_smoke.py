@@ -166,7 +166,12 @@ def set_theme(page: Any, theme: str, timeout_ms: int) -> None:
     page.wait_for_timeout(150)
 
 
-def open_menu_cmd(page: Any, menu: str, cmd: str, timeout_ms: int) -> None:
+def open_menu_cmd(page: Any, menu: Optional[str], cmd: str, timeout_ms: int) -> None:
+    if menu is None:
+        trigger = page.locator(f'header.top-header button.menu-trigger[data-cmd="{cmd}"]')
+        trigger.wait_for(state="visible", timeout=timeout_ms)
+        trigger.click()
+        return
     trigger = page.locator(f'header.top-header button.menu-trigger[data-menu="{menu}"]')
     trigger.wait_for(state="visible", timeout=timeout_ms)
     trigger.click()
@@ -270,7 +275,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             surfaces = [
                 ("settings", "file", "open-settings", "[data-settings-modal].open"),
-                ("labs-hub", "window", "open-labs-hub", "[data-labs-hub-modal='true'].open"),
+                ("labs-hub", None, "open-labs-hub", "[data-labs-hub-modal='true'].open"),
                 ("project-bundler", "file", "open-project-bundler", ".pb-backdrop.open"),
             ]
             for name, menu, cmd, sel in surfaces:

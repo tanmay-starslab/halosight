@@ -124,9 +124,10 @@ class CheckResult:
 class RuntimeErrorTracker:
     """Tracks console errors, uncaught page errors, and failed local API calls."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, *, offline: bool = False) -> None:
         parsed = urllib.parse.urlparse(base_url)
         self.origin = f"{parsed.scheme}://{parsed.netloc}"
+        self.offline = offline
         self.console_errors: List[str] = []
         self.page_errors: List[str] = []
         self.failed_local_api: List[str] = []
@@ -146,7 +147,13 @@ class RuntimeErrorTracker:
             msg_type = getattr(msg, "type", "")
             text = getattr(msg, "text", "")
             if msg_type == "error":
-                self.console_errors.append(str(text))
+                text_str = str(text)
+                if self.offline and "net::ERR_FAILED" in text_str:
+                    loc = getattr(msg, "location", None)
+                    loc_url = str(loc.get("url", "")) if isinstance(loc, dict) else ""
+                    if not loc_url.startswith(self.origin):
+                        return
+                self.console_errors.append(text_str)
 
         def on_page_error(exc: object) -> None:
             self.page_errors.append(str(exc))
@@ -154,7 +161,7 @@ class RuntimeErrorTracker:
         def on_request_failed(req: object) -> None:
             url = str(getattr(req, "url", ""))
             failure = getattr(req, "failure", None)
-            if self.is_local_api(url):
+            if url.startswith(self.origin):
                 self.failed_local_api.append(f"REQUEST_FAILED {url} ({failure})")
 
         def on_response(resp: Response) -> None:
@@ -254,6 +261,17 @@ def open_header_menu_item(page: Page, menu_name: str, cmd: str, timeout_ms: int)
     )
     item.wait_for(state="visible", timeout=timeout_ms)
     item.click()
+
+
+def open_labs_hub_card(page: Page, lab_id: str, timeout_ms: int) -> None:
+    trigger = page.locator('header.top-header button.menu-trigger[data-cmd="open-labs-hub"]')
+    trigger.wait_for(state="visible", timeout=timeout_ms)
+    trigger.click()
+    hub = page.locator('[data-labs-hub-modal="true"].open')
+    hub.wait_for(state="visible", timeout=timeout_ms)
+    card = hub.locator(f'button.labs-hub-card[data-lab-id="{lab_id}"]')
+    card.wait_for(state="visible", timeout=timeout_ms)
+    card.click()
 
 
 def check_1_boot_health(
@@ -440,7 +458,7 @@ def check_6_scale_ladder_and_exoplanet_launch(
     before = tracker.snapshot()
     chunks_before = len(tracker.loaded_js_chunks)
 
-    open_header_menu_item(page, "window", "open-scale-ladder", timeout_ms)
+    open_labs_hub_card(page, "scale-ladder", timeout_ms)
     ladder = page.locator(".sl-backdrop.open")
     ladder.wait_for(state="visible", timeout=timeout_ms)
 
@@ -497,7 +515,7 @@ def check_7_guided_science_workflows(
     before = tracker.snapshot()
     chunks_before = len(tracker.loaded_js_chunks)
 
-    open_header_menu_item(page, "window", "open-workflow-workbench", timeout_ms)
+    open_labs_hub_card(page, "workflow-workbench", timeout_ms)
     modal = page.locator("[data-workflow-workbench].open")
     modal.wait_for(state="visible", timeout=timeout_ms)
 
@@ -647,7 +665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"=== HaloSight Headless Playwright E2E Smoke QA ({base_url}) ===")
 
     results: List[CheckResult] = []
-    tracker = RuntimeErrorTracker(base_url)
+    tracker = RuntimeErrorTracker(base_url, offline=args.offline)
 
     launch_args = build_chromium_launch_args(full_gpu=args.full_gpu)
 
