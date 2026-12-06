@@ -1586,6 +1586,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/ions", get(routes_system::ions_handler))
         .route("/api/emission-lines", get(routes_system::emission_lines_handler))
         .route("/api/fs/list", get(routes_system::fs_list_handler))
+        .route("/api/fs/read", get(routes_system::fs_read_handler))
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))

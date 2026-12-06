@@ -290,6 +290,25 @@ async fn host_paths_and_os_errors_are_redacted() {
         "Raw OS error leaked in /api/fs/list error: {err}"
     );
 
+    // 1b. /api/fs/read must not leak the requested host path or raw OS error string
+    let req_read = Request::builder()
+        .method("GET")
+        .uri(format!("/api/fs/read?path=/{secret_segment}/spec.csv"))
+        .body(Body::empty())
+        .unwrap();
+    let (status_read, ct_read, json_read) = send_and_parse_json(&app, req_read).await;
+    assert_eq!(status_read, StatusCode::BAD_REQUEST);
+    assert!(ct_read.starts_with("application/json"));
+    let err_read = json_read["error"].as_str().unwrap();
+    assert!(
+        !err_read.contains(secret_segment),
+        "Host path leaked in /api/fs/read error: {err_read}"
+    );
+    assert!(
+        !err_read.contains("os error"),
+        "Raw OS error leaked in /api/fs/read error: {err_read}"
+    );
+
     // 2. /api/toolkits/rebound/status must redact python_path
     let req = Request::builder()
         .method("GET")
