@@ -134,13 +134,17 @@ impl Region2D {
                 y1,
                 width_px,
             } => {
+                if !width_px.is_finite() || *width_px <= 0.0 {
+                    return false;
+                }
                 let dx = x1 - x0;
                 let dy = y1 - y0;
                 let len = (dx * dx + dy * dy).sqrt();
                 if !len.is_finite() || len <= 1e-9 {
                     return false;
                 }
-                let hw = 0.5 * width_px.abs().max(1.0);
+                // Discrete pixel-center containment uses at least 1 px half-width so thin slits cover pixels
+                let hw = 0.5 * width_px.max(1.0);
                 let tx = dx / len;
                 let ty = dy / len;
                 let px = x - x0;
@@ -237,7 +241,10 @@ impl Region2D {
                 y1,
                 width_px,
             } => {
-                let pad = 0.5 * width_px.abs().max(1.0) + 1.0;
+                if !width_px.is_finite() || *width_px <= 0.0 {
+                    return (0, 0, 0, 0);
+                }
+                let pad = 0.5 * width_px.max(1.0) + 1.0;
                 (x0.min(*x1) - pad, x0.max(*x1) + pad, y0.min(*y1) - pad, y0.max(*y1) + pad)
             }
         };
@@ -455,7 +462,7 @@ impl PreparedRegion {
                 let dx = x1 - x0;
                 let dy = y1 - y0;
                 let len = (dx * dx + dy * dy).sqrt();
-                if !len.is_finite() || len <= 1e-9 {
+                if !len.is_finite() || len <= 1e-9 || !width_px.is_finite() || *width_px <= 0.0 {
                     Self::Empty
                 } else {
                     let inv_len = 1.0 / len;
@@ -465,7 +472,7 @@ impl PreparedRegion {
                         tx: dx * inv_len,
                         ty: dy * inv_len,
                         len_eps: len + 1e-12,
-                        hw_eps: 0.5 * width_px.abs().max(1.0) + 1e-12,
+                        hw_eps: 0.5 * width_px.max(1.0) + 1e-12,
                     }
                 }
             }
@@ -892,6 +899,19 @@ impl BilinearStencil {
     }
 }
 
+/// Compute slit Position Angle in `[0, 360)` degrees measured clockwise from `+Y` (`0° = +Y`, `90° = +X`).
+#[inline]
+pub fn slit_position_angle_deg(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let pa = dx.atan2(dy).to_degrees().rem_euclid(360.0);
+    if !pa.is_finite() || pa.abs() < 1e-12 || (pa - 360.0).abs() < 1e-12 {
+        0.0
+    } else {
+        pa
+    }
+}
+
 /// Extract a calibrated Position-Velocity (PV) diagram along an oriented slit `(x0, y0) -> (x1, y1)`
 /// from a 3D datacube (`data[x + nx * (y + ny * k)]`), bilinearly sampling and averaging
 /// perpendicular across `width_px` for every spectral channel `k`.
@@ -906,13 +926,40 @@ pub fn extract_pv_slice(
     pixel_scale_kpc: f64,
     redshift: f64,
 ) -> Result<PvSliceResult, String> {
+    extract_pv_slice_with_distance(
+        cube_data,
+        nx,
+        ny,
+        nz,
+        v_axis,
+        slit,
+        pixel_scale_kpc,
+        redshift,
+        20.0,
+    )
+}
+
+/// Extract a calibrated Position-Velocity (PV) diagram with an explicit `z = 0` fallback distance [Mpc].
+#[allow(clippy::too_many_arguments)]
+pub fn extract_pv_slice_with_distance(
+    cube_data: &[f32],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    v_axis: &[f64],
+    slit: &PvSlit,
+    pixel_scale_kpc: f64,
+    redshift: f64,
+    fallback_distance_mpc: f64,
+) -> Result<PvSliceResult, String> {
     if nx == 0 || ny == 0 || nz == 0 {
         return Err("Cube dimensions nx, ny, nz must all be > 0".to_string());
     }
     let expected = nx
         .checked_mul(ny)
         .and_then(|v| v.checked_mul(nz))
-        .ok_or_else(|| "Cube dimensions overflow".to_string())?;
+        .ok_or_else(|| "Cube dimensions overflow".to_string());
+    let expected = expected?;
     if cube_data.len() < expected {
         return Err(format!(
             "Cube data length {} smaller than nx*ny*nz = {expected}",
@@ -925,18 +972,24 @@ pub fn extract_pv_slice(
             v_axis.len()
         ));
     }
+    if let Some((idx, &bad)) = v_axis.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(format!(
+            "Velocity axis entry at index {idx} is non-finite ({bad})"
+        ));
+    }
+    if !slit.x0.is_finite() || !slit.y0.is_finite() || !slit.x1.is_finite() || !slit.y1.is_finite() {
+        return Err("PV slit coordinates must be finite".to_string());
+    }
     let dx = slit.x1 - slit.x0;
     let dy = slit.y1 - slit.y0;
     let length_px = (dx * dx + dy * dy).sqrt();
     if !length_px.is_finite() || length_px < 1e-3 {
         return Err("PV slit length must be > 0 pixels".to_string());
     }
-
-    let width_px = if slit.width_px.is_finite() {
-        slit.width_px.clamp(1.0, 32.0)
-    } else {
-        3.0
-    };
+    if !slit.width_px.is_finite() || slit.width_px <= 0.0 {
+        return Err("PV slit width_px must be finite and > 0".to_string());
+    }
+    let width_px = slit.width_px.min(256.0);
     let n_pos = ((length_px.round() as usize) + 1).clamp(8, 256);
     let tx = dx / length_px;
     let ty = dy / length_px;
@@ -944,8 +997,8 @@ pub fn extract_pv_slice(
     let norm_x = -ty;
     let norm_y = tx;
 
-    // Transverse midpoint quadrature samples across width_px
-    let n_perp = width_px.ceil().max(1.0) as usize;
+    // Transverse midpoint quadrature samples across width_px (preserves sub-pixel rescaled widths > 0)
+    let n_perp = (width_px.ceil() as usize).clamp(1, 256);
     let perp_offsets: Vec<f64> = if n_perp == 1 {
         vec![0.0]
     } else {
@@ -1047,11 +1100,11 @@ pub fn extract_pv_slice(
     } else {
         1.0
     };
-    let kpc_per_arcsec = wcs_kpc_per_arcsec_or_distance(redshift, 20.0);
+    let kpc_per_arcsec = wcs_kpc_per_arcsec_or_distance(redshift, fallback_distance_mpc);
     let inv_kpc_per_arcsec = 1.0 / kpc_per_arcsec;
     let offset_kpc: Vec<f64> = offset_px.iter().map(|&p| p * pix_kpc).collect();
     let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k * inv_kpc_per_arcsec).collect();
-    let slit_pa_deg = dy.atan2(dx).to_degrees();
+    let slit_pa_deg = slit_position_angle_deg(slit.x0, slit.y0, slit.x1, slit.y1);
 
     Ok(PvSliceResult {
         n_pos,
@@ -1183,11 +1236,24 @@ pub fn wcs_scale_info(z: f64, fallback_distance_mpc: f64) -> WcsScaleInfo {
     }
 }
 
+/// Per-region DS9 `.reg` display and inclusion metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ds9RegionMeta {
+    #[serde(default)]
+    pub exclude: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// Parsed DS9 `.reg` file representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ds9RegionFile {
     pub coord_frame: String,
     pub regions: Vec<Region2D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<Ds9RegionMeta>,
 }
 
 /// Format a slice of [`Region2D`] into standards-compliant SAOImage DS9 v4.1 `.reg` text.
@@ -1195,6 +1261,15 @@ pub struct Ds9RegionFile {
 /// For the `image` coordinate frame, 0-based pixel coordinates (`x_cgs`) are shifted by `+0.5`
 /// so pixel index `(0, 0)` (center `0.5, 0.5`) maps to FITS/DS9 1-based pixel center `(1.0, 1.0)`.
 pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
+    format_ds9_regions_with_meta(regions, &[], coord_frame)
+}
+
+/// Format [`Region2D`] slices with optional per-region `exclude`, `color`, and `text` DS9 metadata.
+pub fn format_ds9_regions_with_meta(
+    regions: &[Region2D],
+    metadata: &[Ds9RegionMeta],
+    coord_frame: &str,
+) -> String {
     let frame = match coord_frame.trim().to_ascii_lowercase().as_str() {
         "physical" => "physical",
         "fk5" => "fk5",
@@ -1210,10 +1285,42 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
     );
     let _ = writeln!(out, "{frame}");
 
-    for region in regions {
+    for (idx, region) in regions.iter().enumerate() {
+        let meta = metadata.get(idx);
+        let prefix = if meta.is_some_and(|m| m.exclude) { "-" } else { "" };
+        let mut comment_parts: Vec<String> = Vec::new();
+        if let Region2D::Slit { width_px, .. } = region {
+            comment_parts.push(format!("line=0 0 width={width_px:.4}"));
+        }
+        if let Some(m) = meta {
+            if let Some(ref c) = m.color {
+                let trimmed_c = c.trim();
+                if !trimmed_c.is_empty() && !trimmed_c.eq_ignore_ascii_case("green") {
+                    comment_parts.push(format!("color={trimmed_c}"));
+                }
+            }
+            if let Some(ref t) = m.text {
+                let sanitized = t.replace(['\r', '\n', '{', '}'], " ").trim().to_string();
+                if !sanitized.is_empty() {
+                    comment_parts.push(format!("text={{{sanitized}}}"));
+                }
+            }
+        }
+        let comment_suffix = if comment_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" # {}", comment_parts.join(" "))
+        };
+
         match region {
             Region2D::Circle { cx, cy, r } => {
-                let _ = writeln!(out, "circle({:.6},{:.6},{:.6})", cx + shift, cy + shift, r);
+                let _ = writeln!(
+                    out,
+                    "{prefix}circle({:.6},{:.6},{:.6}){comment_suffix}",
+                    cx + shift,
+                    cy + shift,
+                    r
+                );
             }
             Region2D::Annulus {
                 cx,
@@ -1223,7 +1330,7 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "annulus({:.6},{:.6},{:.6},{:.6})",
+                    "{prefix}annulus({:.6},{:.6},{:.6},{:.6}){comment_suffix}",
                     cx + shift,
                     cy + shift,
                     r_inner,
@@ -1239,7 +1346,7 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "box({:.6},{:.6},{:.6},{:.6},{:.6})",
+                    "{prefix}box({:.6},{:.6},{:.6},{:.6},{:.6}){comment_suffix}",
                     cx + shift,
                     cy + shift,
                     width,
@@ -1249,6 +1356,7 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
             }
             Region2D::Polygon { vertices } => {
                 if vertices.len() >= 3 {
+                    out.push_str(prefix);
                     out.push_str("polygon(");
                     for (vi, v) in vertices.iter().enumerate() {
                         if vi > 0 {
@@ -1256,7 +1364,9 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
                         }
                         let _ = write!(out, "{:.6},{:.6}", v[0] + shift, v[1] + shift);
                     }
-                    out.push_str(")\n");
+                    out.push(')');
+                    out.push_str(&comment_suffix);
+                    out.push('\n');
                 }
             }
             Region2D::Slit {
@@ -1264,16 +1374,15 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
                 y0,
                 x1,
                 y1,
-                width_px,
+                width_px: _,
             } => {
                 let _ = writeln!(
                     out,
-                    "line({:.6},{:.6},{:.6},{:.6}) # line=0 0 width={:.4}",
+                    "{prefix}line({:.6},{:.6},{:.6},{:.6}){comment_suffix}",
                     x0 + shift,
                     y0 + shift,
                     x1 + shift,
-                    y1 + shift,
-                    width_px
+                    y1 + shift
                 );
             }
         }
@@ -1281,45 +1390,183 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
     out
 }
 
-fn parse_ds9_numbers(arg_str: &str) -> Result<Vec<f64>, String> {
+fn parse_sexagesimal_hms(tok: &str) -> Result<f64, String> {
+    let s = tok.trim();
+    let replaced = s
+        .replace(['h', 'H', 'm', 'M', 's', 'S'], ":")
+        .trim_end_matches(':')
+        .to_string();
+    let parts: Vec<&str> = replaced.split(':').map(str::trim).collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("Invalid DS9 RA sexagesimal coordinate '{tok}'"));
+    }
+    let h: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid DS9 RA sexagesimal coordinate '{tok}'"))?;
+    let m: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid DS9 RA sexagesimal coordinate '{tok}'"))?;
+    let sec: f64 = if parts.len() == 3 {
+        parts[2]
+            .parse()
+            .map_err(|_| format!("Invalid DS9 RA sexagesimal coordinate '{tok}'"))?
+    } else {
+        0.0
+    };
+    if !h.is_finite()
+        || !m.is_finite()
+        || !sec.is_finite()
+        || !(0.0..24.0).contains(&h)
+        || !(0.0..60.0).contains(&m)
+        || !(0.0..60.0).contains(&sec)
+    {
+        return Err(format!("Out-of-range DS9 RA sexagesimal coordinate '{tok}'"));
+    }
+    Ok((h + m / 60.0 + sec / 3600.0) * 15.0)
+}
+
+fn parse_sexagesimal_dms(tok: &str) -> Result<f64, String> {
+    let s = tok.trim();
+    let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
+    let unsigned = s.trim_start_matches(['+', '-']);
+    let replaced = unsigned
+        .replace(['d', 'D', 'm', 'M', 's', 'S', '\'', '"'], ":")
+        .trim_end_matches(':')
+        .to_string();
+    let parts: Vec<&str> = replaced.split(':').map(str::trim).collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("Invalid DS9 Dec sexagesimal coordinate '{tok}'"));
+    }
+    let d: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid DS9 Dec sexagesimal coordinate '{tok}'"))?;
+    let m: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid DS9 Dec sexagesimal coordinate '{tok}'"))?;
+    let sec: f64 = if parts.len() == 3 {
+        parts[2]
+            .parse()
+            .map_err(|_| format!("Invalid DS9 Dec sexagesimal coordinate '{tok}'"))?
+    } else {
+        0.0
+    };
+    if !d.is_finite()
+        || !m.is_finite()
+        || !sec.is_finite()
+        || d < 0.0
+        || !(0.0..60.0).contains(&m)
+        || !(0.0..60.0).contains(&sec)
+    {
+        return Err(format!("Out-of-range DS9 Dec sexagesimal coordinate '{tok}'"));
+    }
+    let val = sign * (d + m / 60.0 + sec / 3600.0);
+    if !(-90.0..=90.0).contains(&val) {
+        return Err(format!("Out-of-range DS9 Dec sexagesimal coordinate '{tok}'"));
+    }
+    Ok(val)
+}
+
+fn is_ra_arg_slot(shape: &str, idx: usize) -> bool {
+    match shape {
+        "polygon" => idx.is_multiple_of(2),
+        "line" | "vector" | "slit" => idx == 0 || idx == 2,
+        _ => idx == 0,
+    }
+}
+
+fn is_dec_arg_slot(shape: &str, idx: usize) -> bool {
+    match shape {
+        "polygon" => !idx.is_multiple_of(2),
+        "line" | "vector" | "slit" => idx == 1 || idx == 3,
+        _ => idx == 1,
+    }
+}
+
+fn parse_ds9_numbers_for_shape(
+    shape: &str,
+    arg_str: &str,
+    coord_frame: &str,
+) -> Result<Vec<f64>, String> {
+    let is_sky = matches!(
+        coord_frame,
+        "fk5" | "fk4" | "icrs" | "galactic" | "j2000"
+    );
     let mut nums = Vec::new();
     for tok in arg_str.split([',', ' ', '\t']) {
         let t = tok.trim();
         if t.is_empty() {
             continue;
         }
-        // Strip optional DS9 angular/pixel suffixes ("i", "p", "\"", "'", "d")
-        let clean = t.trim_end_matches(['i', 'p', '"', '\'', 'd']);
+        let idx = nums.len();
+        if is_sky && is_ra_arg_slot(shape, idx) && (t.contains(':') || t.contains(['h', 'H'])) {
+            nums.push(parse_sexagesimal_hms(t)?);
+            continue;
+        }
+        if is_sky
+            && is_dec_arg_slot(shape, idx)
+            && (t.contains(':') || (t.contains(['d', 'D']) && t.contains(['m', 'M', '\''])))
+        {
+            nums.push(parse_sexagesimal_dms(t)?);
+            continue;
+        }
+        let (clean, unit_scale) = if let Some(s) = t.strip_suffix('"') {
+            (s, if is_sky { 1.0 / 3600.0 } else { 1.0 })
+        } else if let Some(s) = t.strip_suffix('\'') {
+            (s, if is_sky { 1.0 / 60.0 } else { 1.0 })
+        } else {
+            (t.trim_end_matches(['i', 'p', 'd', 'D']), 1.0)
+        };
         let val = clean
             .parse::<f64>()
             .map_err(|_| format!("Invalid DS9 numeric coordinate '{t}'"))?;
         if !val.is_finite() {
             return Err(format!("Non-finite DS9 numeric coordinate '{t}'"));
         }
-        nums.push(val);
+        nums.push(val * unit_scale);
     }
     Ok(nums)
 }
 
-fn extract_comment_width(comment: &str) -> Option<f64> {
+fn extract_comment_meta(comment: &str) -> (Option<f64>, Option<String>, Option<String>) {
+    let mut width = None;
+    let mut color = None;
     for tok in comment.split_whitespace() {
         if let Some(rest) = tok.strip_prefix("width=") {
             if let Ok(w) = rest.parse::<f64>() {
                 if w.is_finite() && w > 0.0 {
-                    return Some(w);
+                    width = Some(w);
                 }
+            }
+        } else if let Some(rest) = tok.strip_prefix("color=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                color = Some(trimmed.to_string());
             }
         }
     }
-    None
+    let text = comment.find("text=").and_then(|idx| {
+        let rest = comment[idx + 5..].trim_start();
+        if let Some(inner) = rest.strip_prefix('{') {
+            inner.find('}').map(|end| inner[..end].to_string())
+        } else if let Some(inner) = rest.strip_prefix('"') {
+            inner.find('"').map(|end| inner[..end].to_string())
+        } else if let Some(inner) = rest.strip_prefix('\'') {
+            inner.find('\'').map(|end| inner[..end].to_string())
+        } else {
+            rest.split_whitespace().next().map(str::to_string)
+        }
+    });
+    (width, color, text)
 }
 
-/// Parse SAOImage DS9 `.reg` text into a [`Ds9RegionFile`] containing coordinate frame and
-/// `Vec<Region2D>`. Supports `image`, `physical`, `fk5`, `icrs`, `galactic` headers and shapes
-/// `circle`, `annulus`, `box`, `polygon`, and `line`.
+/// Parse SAOImage DS9 `.reg` text into a [`Ds9RegionFile`] containing coordinate frame,
+/// `Vec<Region2D>`, and per-region [`Ds9RegionMeta`] (`exclude`, `color`, `text`).
+/// Supports `image`, `physical`, `fk5`, `icrs`, `galactic` headers, sexagesimal `fk5`/`icrs`
+/// coordinates, `-` exclusion prefixes, and `circle`, `annulus`, `box`, `polygon`, `line` regions.
 pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
     let mut coord_frame = "image".to_string();
     let mut regions = Vec::new();
+    let mut metadata = Vec::new();
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -1344,10 +1591,15 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
             None => (trimmed, ""),
         };
 
-        let shift = if coord_frame == "image" { 0.5 } else { 0.0 };
+        let (comment_width, comment_color, comment_text) = extract_comment_meta(comment_part);
 
         for stmt in code_part.split(';') {
-            let s = stmt.trim().trim_start_matches(['+', '-']);
+            let trimmed_stmt = stmt.trim();
+            if trimmed_stmt.is_empty() {
+                continue;
+            }
+            let exclude = trimmed_stmt.starts_with('-');
+            let s = trimmed_stmt.trim_start_matches(['+', '-']).trim_start();
             if s.is_empty() {
                 continue;
             }
@@ -1368,8 +1620,18 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
             if close_idx <= open_idx {
                 return Err(format!("Malformed DS9 region expression: '{s}'"));
             }
+            let shift = if coord_frame == "image" { 0.5 } else { 0.0 };
             let shape = s[..open_idx].trim().to_ascii_lowercase();
-            let args = parse_ds9_numbers(&s[open_idx + 1..close_idx])?;
+            let args = parse_ds9_numbers_for_shape(
+                &shape,
+                &s[open_idx + 1..close_idx],
+                &coord_frame,
+            )?;
+            let meta = Ds9RegionMeta {
+                exclude,
+                color: comment_color.clone(),
+                text: comment_text.clone(),
+            };
 
             match shape.as_str() {
                 "circle" => {
@@ -1381,6 +1643,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         cy: args[1] - shift,
                         r: args[2].abs(),
                     });
+                    metadata.push(meta);
                 }
                 "annulus" => {
                     if args.len() < 4 {
@@ -1392,6 +1655,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         r_inner: args[2].abs().min(args[3].abs()),
                         r_outer: args[2].abs().max(args[3].abs()),
                     });
+                    metadata.push(meta);
                 }
                 "box" => {
                     if args.len() < 4 {
@@ -1405,6 +1669,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         height: args[3].abs(),
                         angle_deg,
                     });
+                    metadata.push(meta);
                 }
                 "polygon" => {
                     if args.len() < 6 || !args.len().is_multiple_of(2) {
@@ -1420,6 +1685,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         .map(|pair| [pair[0] - shift, pair[1] - shift])
                         .collect();
                     regions.push(Region2D::Polygon { vertices });
+                    metadata.push(meta);
                 }
                 "line" | "vector" | "slit" => {
                     if args.len() < 4 {
@@ -1428,7 +1694,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                     let width_px = args
                         .get(4)
                         .copied()
-                        .or_else(|| extract_comment_width(comment_part))
+                        .or(comment_width)
                         .unwrap_or(3.0);
                     regions.push(Region2D::Slit {
                         x0: args[0] - shift,
@@ -1437,6 +1703,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         y1: args[3] - shift,
                         width_px,
                     });
+                    metadata.push(meta);
                 }
                 _ => {
                     // Ignore unrecognized DS9 annotation primitives (e.g. text/point/ruler)
@@ -1448,6 +1715,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
     Ok(Ds9RegionFile {
         coord_frame,
         regions,
+        metadata,
     })
 }
 
@@ -2562,5 +2830,244 @@ mod tests {
         let ds9 = format_ds9_regions(&test_regions, "image");
         let parsed = parse_ds9_regions(&ds9).expect("parse ds9");
         assert_eq!(parsed.regions.len(), test_regions.len());
+    }
+
+    #[test]
+    fn test_pv_slice_off_cube_and_partial_overlap() {
+        let nx = 16usize;
+        let ny = 16usize;
+        let nz = 11usize;
+        let v_axis: Vec<f64> = (0..nz).map(|k| -100.0 + (k as f64) * 20.0).collect();
+        let mut cube = vec![0.0_f32; nx * ny * nz];
+        for y in 0..ny {
+            for x in 0..nx {
+                // Peak at v = +40 km/s (k = 7) inside cube
+                cube[x + nx * (y + ny * 7)] = 10.0;
+            }
+        }
+
+        // Completely outside cube: succeeds with zero flux and all-None centroids
+        let off_slit = PvSlit {
+            x0: 40.0,
+            y0: 40.0,
+            x1: 56.0,
+            y1: 40.0,
+            width_px: 3.0,
+        };
+        let off_pv = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &off_slit, 0.5, 0.05).unwrap();
+        assert!(off_pv.values.iter().all(|&v| v == 0.0));
+        assert!(off_pv.v_centroid_kms.iter().all(|c| c.is_none()));
+
+        // Partially outside cube: x from -4 to +12 at y = 8
+        let part_slit = PvSlit {
+            x0: -4.0,
+            y0: 8.0,
+            x1: 12.0,
+            y1: 8.0,
+            width_px: 2.0,
+        };
+        let part_pv = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &part_slit, 0.5, 0.05).unwrap();
+        assert!(part_pv.v_centroid_kms[0].is_none(), "outside end must have None centroid");
+        let last_c = part_pv.v_centroid_kms[part_pv.n_pos - 1].expect("inside end must recover centroid");
+        assert!((last_c - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_pv_slice_invalid_geometry_width_and_v_axis() {
+        let nx = 16usize;
+        let ny = 16usize;
+        let nz = 5usize;
+        let v_axis = vec![-100.0, -50.0, 0.0, 50.0, 100.0];
+        let cube = vec![1.0_f32; nx * ny * nz];
+
+        // Zero-length / sub-epsilon slit rejected
+        let zero_slit = PvSlit {
+            x0: 8.0,
+            y0: 8.0,
+            x1: 8.0,
+            y1: 8.0001,
+            width_px: 3.0,
+        };
+        assert!(extract_pv_slice(&cube, nx, ny, nz, &v_axis, &zero_slit, 0.5, 0.05).is_err());
+
+        // Non-positive or non-finite width_px rejected
+        for bad_w in [0.0, -2.5, f64::NAN, f64::INFINITY] {
+            let s = PvSlit {
+                x0: 2.0,
+                y0: 8.0,
+                x1: 14.0,
+                y1: 8.0,
+                width_px: bad_w,
+            };
+            assert!(
+                extract_pv_slice(&cube, nx, ny, nz, &v_axis, &s, 0.5, 0.05).is_err(),
+                "expected error for width_px={bad_w}"
+            );
+            let reg = Region2D::Slit {
+                x0: 2.0,
+                y0: 8.0,
+                x1: 14.0,
+                y1: 8.0,
+                width_px: bad_w,
+            };
+            assert!(!reg.contains_point(8.0, 8.0));
+        }
+
+        // Sub-pixel rescaled width_px = 0.75 must NOT be inflated to 1.0
+        let sub_slit = PvSlit {
+            x0: 2.0,
+            y0: 8.0,
+            x1: 14.0,
+            y1: 8.0,
+            width_px: 0.75,
+        };
+        let sub_pv = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &sub_slit, 0.5, 0.05).unwrap();
+        assert!((sub_pv.width_px - 0.75).abs() < 1e-12);
+
+        // Wide slit > nx (and > 32 px) succeeds without artificial 32.0 cap
+        let wide_slit = PvSlit {
+            x0: 2.0,
+            y0: 8.0,
+            x1: 14.0,
+            y1: 8.0,
+            width_px: 40.0,
+        };
+        let wide_pv = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &wide_slit, 0.5, 0.05).unwrap();
+        assert!((wide_pv.width_px - 40.0).abs() < 1e-12);
+
+        // Non-finite v_axis rejected so NaN never leaks into v_centroid_kms
+        let bad_v = vec![-100.0, -50.0, f64::NAN, 50.0, 100.0];
+        let good_slit = PvSlit {
+            x0: 2.0,
+            y0: 8.0,
+            x1: 14.0,
+            y1: 8.0,
+            width_px: 3.0,
+        };
+        assert!(extract_pv_slice(&cube, nx, ny, nz, &bad_v, &good_slit, 0.5, 0.05).is_err());
+    }
+
+    #[test]
+    fn test_pv_slice_descending_and_nonuniform_v_axis() {
+        let nx = 24usize;
+        let ny = 24usize;
+        let nz = 15usize;
+        // Descending non-uniform logarithmic velocity grid (simulating FREQ / WAVE-LOG)
+        let v_axis: Vec<f64> = (0..nz)
+            .rev()
+            .map(|k| {
+                -200.0
+                    + 400.0
+                        * ((1.0_f64 + (k as f64) * 0.25).ln() / (1.0_f64 + 14.0 * 0.25).ln())
+            })
+            .collect();
+        let mut cube = vec![0.0_f32; nx * ny * nz];
+        for y in 0..ny {
+            for x in 0..nx {
+                let v_target = 15.0 * ((x as f64 + 0.5) - 12.0);
+                for (k, &v) in v_axis.iter().enumerate() {
+                    cube[x + nx * (y + ny * k)] =
+                        (10.0 * (-0.5 * ((v - v_target) / 25.0).powi(2)).exp()) as f32;
+                }
+            }
+        }
+        let slit = PvSlit {
+            x0: 4.0,
+            y0: 12.0,
+            x1: 20.0,
+            y1: 12.0,
+            width_px: 3.0,
+        };
+        let pv = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &slit, 0.5, 0.05).unwrap();
+        assert_eq!(pv.velocity_kms, v_axis);
+        for (ip, &off) in pv.offset_px.iter().enumerate() {
+            if off.abs() <= 6.0 {
+                let vc = pv.v_centroid_kms[ip].expect("centroid finite");
+                let expected = 15.0 * off;
+                assert!(
+                    (vc - expected).abs() < 12.0,
+                    "descending/non-uniform PV centroid mismatch at off={off}: got {vc} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_pv_slice_z_zero_vs_high_z_scaling_and_pa() {
+        let nx = 16usize;
+        let ny = 16usize;
+        let nz = 5usize;
+        let v_axis = vec![-100.0, -50.0, 0.0, 50.0, 100.0];
+        let cube = vec![1.0_f32; nx * ny * nz];
+        let slit = PvSlit {
+            x0: 2.0,
+            y0: 8.0,
+            x1: 14.0,
+            y1: 8.0,
+            width_px: 2.0,
+        };
+
+        // z=0 with distance 20 Mpc vs 40 Mpc: offset_arcsec halves at 40 Mpc for same kpc
+        let pv_20 = extract_pv_slice_with_distance(&cube, nx, ny, nz, &v_axis, &slit, 0.5, 0.0, 20.0).unwrap();
+        let pv_40 = extract_pv_slice_with_distance(&cube, nx, ny, nz, &v_axis, &slit, 0.5, 0.0, 40.0).unwrap();
+        let a20 = pv_20.offset_arcsec.last().unwrap().abs();
+        let a40 = pv_40.offset_arcsec.last().unwrap().abs();
+        assert!((a20 - 2.0 * a40).abs() < 1e-6);
+
+        // z=0.5 vs z=2.0 Planck18 scaling
+        let pv_z05 = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &slit, 1.0, 0.5).unwrap();
+        let pv_z20 = extract_pv_slice(&cube, nx, ny, nz, &v_axis, &slit, 1.0, 2.0).unwrap();
+        assert!(pv_z05.offset_arcsec.last().unwrap().abs() > pv_z20.offset_arcsec.last().unwrap().abs());
+
+        // PA conventions: 0=+Y, 90=+X, 180=-Y, 270=-X
+        assert!((slit_position_angle_deg(0.0, 0.0, 0.0, 10.0) - 0.0).abs() < 1e-9);
+        assert!((slit_position_angle_deg(0.0, 0.0, 10.0, 0.0) - 90.0).abs() < 1e-9);
+        assert!((slit_position_angle_deg(0.0, 0.0, 0.0, -10.0) - 180.0).abs() < 1e-9);
+        assert!((slit_position_angle_deg(0.0, 0.0, -10.0, 0.0) - 270.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_ds9_sexagesimal_fk5_icrs_and_exclude_color_text_roundtrip() {
+        let reg_text = "\
+# Region file format: DS9 version 4.1
+fk5
+-line(12:21:54.900,+04:28:25.10,12:21:55.100,+04:28:27.30) # line=0 0 width=4.50 color=cyan text={MajorAxis}
+-circle(12h21m54.9s,+04d28m25.1s,18\") # color=red text={Mask}
+";
+        let parsed = parse_ds9_regions(reg_text).expect("sexagesimal fk5 DS9 parse must succeed");
+        assert_eq!(parsed.coord_frame, "fk5");
+        assert_eq!(parsed.regions.len(), 2);
+        assert_eq!(parsed.metadata.len(), 2);
+        assert!(parsed.metadata[0].exclude);
+        assert_eq!(parsed.metadata[0].color.as_deref(), Some("cyan"));
+        assert_eq!(parsed.metadata[0].text.as_deref(), Some("MajorAxis"));
+        assert!(parsed.metadata[1].exclude);
+        assert_eq!(parsed.metadata[1].color.as_deref(), Some("red"));
+        assert_eq!(parsed.metadata[1].text.as_deref(), Some("Mask"));
+
+        match &parsed.regions[0] {
+            Region2D::Slit { x0, y0, width_px, .. } => {
+                let expected_ra = (12.0 + 21.0 / 60.0 + 54.9 / 3600.0) * 15.0;
+                let expected_dec = 4.0 + 28.0 / 60.0 + 25.1 / 3600.0;
+                assert!((x0 - expected_ra).abs() < 1e-6);
+                assert!((y0 - expected_dec).abs() < 1e-6);
+                assert!((width_px - 4.5).abs() < 1e-6);
+            }
+            other => panic!("expected Slit, got {other:?}"),
+        }
+        match &parsed.regions[1] {
+            Region2D::Circle { r, .. } => {
+                assert!((r - (18.0 / 3600.0)).abs() < 1e-8);
+            }
+            other => panic!("expected Circle, got {other:?}"),
+        }
+
+        let formatted = format_ds9_regions_with_meta(&parsed.regions, &parsed.metadata, "fk5");
+        assert!(formatted.contains("-line("));
+        assert!(formatted.contains("color=cyan"));
+        assert!(formatted.contains("text={MajorAxis}"));
+        assert!(formatted.contains("-circle("));
+        let reparsed = parse_ds9_regions(&formatted).expect("re-parse must succeed");
+        assert_eq!(reparsed.metadata, parsed.metadata);
     }
 }
