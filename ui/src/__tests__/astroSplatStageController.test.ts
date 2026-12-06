@@ -456,15 +456,16 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
     assert.equal(thinResult.mode, 'optically-thin');
     assert.equal(thinResult.sorted, false, 'Optically-thin additive mode bypasses depth sort');
 
-    // Switch to beer-lambert in place
+    // Switch to beer-lambert in place (setRenderMode renders & sorts the first Beer-Lambert frame)
     const stBeer = await ctrl.setRenderMode({ radiativeTransfer: 'beer-lambert' });
     assert.equal(stBeer.radiativeTransfer, 'beer-lambert');
-    const beerResult = ctrl.renderNow();
-    assert.ok(beerResult);
-    assert.equal(beerResult.mode, 'beer-lambert');
-    assert.equal(beerResult.sorted, true, 'Beer-Lambert dust mode engages depth sort');
+    const beerResultCached = ctrl.renderNow();
+    assert.ok(beerResultCached);
+    assert.equal(beerResultCached.mode, 'beer-lambert');
+    assert.equal(beerResultCached.sorted, false, 'Identical camera reuses cached Beer-Lambert depth sort');
+    assert.equal(beerResultCached.sortCached, true);
 
-    // Update camera pose and confirm matrices propagate on next render
+    // Update camera pose and confirm matrices propagate and re-sort engages on next render
     viewer.camera.matrixWorldInverse.elements[14] = -245;
     const frame = extractCameraFrame(viewer.camera, 800, 600);
     assert.ok(frame);
@@ -474,7 +475,9 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
     assert.ok(Math.abs(frame.focal[1] - 2.4 * 300) < 1e-4);
 
     gl.__stats.calls.length = 0;
-    ctrl.renderNow();
+    const beerResultMoved = ctrl.renderNow();
+    assert.ok(beerResultMoved);
+    assert.equal(beerResultMoved.sorted, true, 'Beer-Lambert dust mode re-sorts when camera pose changes');
     const viewUniformCall = gl.__stats.calls.find(
       (c) => c.fn === 'uniformMatrix4fv' && c.args[0] === 'uViewMatrix',
     );
@@ -543,6 +546,9 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
       'utf8',
     );
     assert.match(html, /id="v3d-astro-splat-canvas"/);
+    assert.match(html, /id="v3d-splat-boundary-badge"/);
+    assert.match(html, /Qualitative 3DGS display/);
+    assert.match(html, /astroSplatStageController\.probePack\(\{ refresh: true \}\)/);
     assert.match(html, /import \{ createAstroSplatStageController \} from "\/portals\/shared\/js\/astroSplatStageController\.js"/);
     assert.match(html, /astroSplatStageController\.setRenderMode\(/);
     assert.match(html, /astroSplatStageController\.dispose\(\)/);
@@ -734,6 +740,108 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
     const st = await ctrl.setRenderMode({ engineMode: 'astro-3dgs' });
     assert.equal(st.status, 'error');
     assert.match(String(st.error), /changed while streaming/);
+    ctrl.dispose();
+  });
+
+  test('probePack() invalidates cached activePack across dataset switches and supports explicit refresh', async () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    let dataset = { subhaloId: '488530', suite: 'TNG50-1', objectId: 'tng50_488530' };
+    let statusCalls = 0;
+
+    const fetchFn = async (url: string) => {
+      if (url.includes('/api/splats/status')) {
+        statusCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ready: true,
+            files: [
+              { filename: 'tng50_488530.cgs-splat', valid: true, splat_count: 100 },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      getViewer: () => createMockViewer(),
+      getDatasetContext: () => dataset,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      gpu: null,
+    });
+
+    // Dataset A: pack exists
+    const packA = await ctrl.probePack();
+    assert.equal(packA, 'tng50_488530.cgs-splat');
+    assert.equal(statusCalls, 1);
+
+    // Same dataset without refresh: returns cached pack
+    const packACached = await ctrl.probePack();
+    assert.equal(packACached, 'tng50_488530.cgs-splat');
+    assert.equal(statusCalls, 1);
+
+    // Explicit refresh re-queries /api/splats/status even on same dataset
+    const packARefreshed = await ctrl.probePack({ refresh: true });
+    assert.equal(packARefreshed, 'tng50_488530.cgs-splat');
+    assert.equal(statusCalls, 2);
+
+    // Switch dataset context to Dataset B (no matching pack): must re-query and return null
+    dataset = { subhaloId: '999999', suite: 'EAGLE', objectId: 'eagle_999999' };
+    const packB = await ctrl.probePack();
+    assert.equal(packB, null, 'probePack() must not return stale Dataset A pack after dataset switch');
+    assert.equal(statusCalls, 3);
+
+    ctrl.dispose();
+  });
+
+  test('displays visible HUD scientific-boundary badge only when 3DGS engine mode is active', async () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const badgeEl = {
+      hidden: true,
+      style: {} as Record<string, string>,
+      dataset: {} as Record<string, string>,
+    };
+    const { fetchFn } = createMockFetch('halo_splats.cgs-splat', 16);
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      badgeEl,
+      getViewer: () => createMockViewer(),
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      gpu: null,
+      progressiveFractions: [1.0],
+    });
+
+    // Hidden by default in volume-raymarch
+    assert.equal(badgeEl.hidden, true);
+    assert.equal(badgeEl.style.display, 'none');
+    assert.equal(badgeEl.dataset.splatActive, 'false');
+
+    // Visible in astro-3dgs
+    await ctrl.setRenderMode({ engineMode: 'astro-3dgs' });
+    assert.equal(badgeEl.hidden, false);
+    assert.equal(badgeEl.style.display, 'inline-flex');
+    assert.equal(badgeEl.dataset.splatActive, 'true');
+    assert.equal(badgeEl.dataset.splatEngineMode, 'astro-3dgs');
+
+    // Visible in hybrid-volume-3dgs
+    await ctrl.setRenderMode({ engineMode: 'hybrid-volume-3dgs' });
+    assert.equal(badgeEl.hidden, false);
+    assert.equal(badgeEl.dataset.splatEngineMode, 'hybrid-volume-3dgs');
+
+    // Hidden again on return to volume-raymarch
+    await ctrl.setRenderMode({ engineMode: 'volume-raymarch' });
+    assert.equal(badgeEl.hidden, true);
+    assert.equal(badgeEl.style.display, 'none');
+    assert.equal(badgeEl.dataset.splatActive, 'false');
+
     ctrl.dispose();
   });
 });
