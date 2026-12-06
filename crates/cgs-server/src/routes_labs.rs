@@ -1163,16 +1163,17 @@ pub mod toolkit_upload_api {
         let max_cards = (bytes.len() / 80).min(1024);
         for i in 0..max_cards {
             let card = &bytes[i * 80..(i + 1) * 80];
-            let line = String::from_utf8_lossy(card);
-            let key = line[..8].trim();
+            let key_cow = String::from_utf8_lossy(&card[..8]);
+            let key = key_cow.trim();
             if key == "END" {
                 found_end = true;
                 break;
             }
-            if key.is_empty() || key == "COMMENT" || key == "HISTORY" || &line[8..10] != "= " {
+            if key.is_empty() || key == "COMMENT" || key == "HISTORY" || &card[8..10] != b"= " {
                 continue;
             }
-            let raw_val = line[10..].trim();
+            let raw_val_cow = String::from_utf8_lossy(&card[10..]);
+            let raw_val = raw_val_cow.trim();
             let val_str = if let Some(rest) = raw_val.strip_prefix('\'') {
                 // Quoted FITS string value
                 rest.split('\'').next().unwrap_or("").trim().to_string()
@@ -1250,7 +1251,11 @@ pub mod toolkit_upload_api {
             .map(|l| {
                 let trimmed = l.trim_end();
                 if trimmed.len() > 200 {
-                    format!("{}...", &trimmed[..200])
+                    let mut end = 200;
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &trimmed[..end])
                 } else {
                     trimmed.to_string()
                 }
@@ -2201,13 +2206,70 @@ pub mod toolkit_upload_api {
                 .uri("/api/toolkit-upload/inspect?toolkit=colossus&filename=halo_catalog.hdf5")
                 .body(Body::from(h5_bytes))
                 .unwrap();
-            let col_h5_res = app.oneshot(col_h5_req).await.unwrap();
+            let col_h5_res = app.clone().oneshot(col_h5_req).await.unwrap();
             assert_eq!(col_h5_res.status(), StatusCode::OK);
             let col_h5_val: Value =
                 serde_json::from_slice(&col_h5_res.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
             assert_eq!(col_h5_val["toolkit"], "colossus");
             assert_eq!(col_h5_val["format"], "hdf5");
+
+            // 9. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
+            let csv_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")
+                .body(Body::from("snapnum,redshift,mvir\n600,0.0,1.1e12\n172,2.0,2.5e11\n"))
+                .unwrap();
+            let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+            assert_eq!(csv_resp.status(), StatusCode::OK);
+            let csv_val: Value = serde_json::from_slice(
+                &csv_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(csv_val["toolkit"], "gizmo-fire");
+            assert_eq!(csv_val["format"], "csv");
+            assert_eq!(csv_val["row_count"], 2);
+            assert_eq!(
+                csv_val["table_columns"],
+                serde_json::json!(["snapnum", "redshift", "mvir"])
+            );
+
+            let gf_fits = make_minimal_fits(128, 128, "FIRE2_M12F_Z2");
+            let gf_fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_proj.fits")
+                .body(Body::from(gf_fits))
+                .unwrap();
+            let gf_fits_resp = app.clone().oneshot(gf_fits_req).await.unwrap();
+            assert_eq!(gf_fits_resp.status(), StatusCode::OK);
+            let gf_fits_val: Value = serde_json::from_slice(
+                &gf_fits_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(gf_fits_val["toolkit"], "gizmo-fire");
+            assert_eq!(gf_fits_val["format"], "fits");
+            assert_eq!(gf_fits_val["detected_params"]["redshift"], 2.35);
+
+            let mut valid_h5 = b"\x89HDF\r\n\x1a\n".to_vec();
+            valid_h5.extend_from_slice(&[0u8; 64]);
+            let h5_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=snapshot_600.hdf5")
+                .body(Body::from(valid_h5))
+                .unwrap();
+            let h5_resp = app.oneshot(h5_req).await.unwrap();
+            assert_eq!(h5_resp.status(), StatusCode::OK);
+            let h5_val: Value = serde_json::from_slice(
+                &h5_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(h5_val["toolkit"], "gizmo-fire");
+            assert_eq!(h5_val["format"], "hdf5");
+            assert_eq!(h5_val["sha256"].as_str().unwrap().len(), 64);
+            assert!(h5_val["upload_ref"]
+                .as_str()
+                .unwrap()
+                .starts_with("upload://gizmo-fire/"));
         }
 
         #[tokio::test]
@@ -2252,6 +2314,96 @@ pub mod toolkit_upload_api {
                     preset
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn upload_inspect_handles_non_utf8_fits_cards_and_multibyte_text_preview_without_panicking() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8-bounds");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            // 1. FITS header with multi-byte UTF-8 and invalid UTF-8 bytes straddling byte indices 8 and 10
+            let mut fits_bytes = Vec::new();
+            let mut push_raw_card = |raw: &[u8]| {
+                let mut card = [b' '; 80];
+                let n = raw.len().min(80);
+                card[..n].copy_from_slice(&raw[..n]);
+                fits_bytes.extend_from_slice(&card);
+            };
+            push_raw_card(b"SIMPLE  =                    T / standard FITS");
+            // Multi-byte UTF-8 'é' (0xC3 0xA9) straddling byte index 8
+            push_raw_card(b"AAAAAAA\xc3\xa9=                    1 / straddles 8");
+            // Invalid UTF-8 byte 0xFF at index 7 (expands to 3-byte U+FFFD under lossy decode)
+            push_raw_card(b"BBBBBBB\xff=                    2 / invalid at 7");
+            // Multi-byte UTF-8 'λ' (0xCE 0xBB) straddling byte index 10
+            push_raw_card(b"CCCCCCCC=\xce\xbb                   3 / straddles 10");
+            // Valid cards after malformed cards must still parse cleanly
+            push_raw_card(b"BITPIX  =                  -32 / float32");
+            push_raw_card(b"NAXIS   =                    2 / 2D image");
+            push_raw_card(b"NAXIS1  =                   32");
+            push_raw_card(b"NAXIS2  =                   16");
+            push_raw_card(b"OBJECT  = 'HALO_\xff_TEST'");
+            push_raw_card(b"END");
+            while fits_bytes.len() % 2880 != 0 {
+                fits_bytes.push(b' ');
+            }
+
+            // Direct unit check
+            let hdu = parse_fits_primary_header(&fits_bytes)
+                .expect("FITS header with non-ASCII card bytes must not panic");
+            assert_eq!(hdu.bitpix, Some(-32));
+            assert_eq!(hdu.naxis, Some(2));
+            assert_eq!(hdu.dims, vec![32, 16]);
+
+            // HTTP endpoint check
+            let fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=rascas&filename=non_ascii.fits")
+                .body(Body::from(fits_bytes))
+                .unwrap();
+            let fits_resp = app.clone().oneshot(fits_req).await.unwrap();
+            assert_eq!(fits_resp.status(), StatusCode::OK);
+            let fval: Value =
+                serde_json::from_slice(&fits_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(fval["fits_hdus"][0]["dims"], serde_json::json!([32, 16]));
+
+            // 2. Text upload with multi-byte UTF-8 straddling byte offset 200
+            let line_angstrom = format!("{}Å_rest_of_line", "a".repeat(199));
+            let line_emdash = format!("{}—_rest_of_line", "b".repeat(198));
+            let csv_utf8 = format!("col1,col2\n{line_angstrom},1\n{line_emdash},2\n");
+            let text_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=multibyte_preview.csv")
+                .body(Body::from(csv_utf8))
+                .unwrap();
+            let text_resp = app.clone().oneshot(text_req).await.unwrap();
+            assert_eq!(text_resp.status(), StatusCode::OK);
+            let tval: Value =
+                serde_json::from_slice(&text_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let previews = tval["preview_lines"].as_array().expect("preview_lines array");
+            assert_eq!(previews[1].as_str().unwrap(), format!("{}...", "a".repeat(199)));
+            assert_eq!(previews[2].as_str().unwrap(), format!("{}...", "b".repeat(198)));
+
+            // 3. Non-UTF-8 text upload where lossy U+FFFD straddles byte offset 200
+            let mut raw_non_utf8 = vec![b'x'; 199];
+            raw_non_utf8.push(0xFF);
+            raw_non_utf8.extend_from_slice(b",tail\n");
+            let raw_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=lossy_preview.csv")
+                .body(Body::from(raw_non_utf8))
+                .unwrap();
+            let raw_resp = app.oneshot(raw_req).await.unwrap();
+            assert_eq!(raw_resp.status(), StatusCode::OK);
+            let rval: Value =
+                serde_json::from_slice(&raw_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                rval["preview_lines"][0].as_str().unwrap(),
+                format!("{}...", "x".repeat(199))
+            );
         }
     }
 }

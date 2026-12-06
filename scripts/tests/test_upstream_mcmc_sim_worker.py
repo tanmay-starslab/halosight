@@ -634,6 +634,90 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             self.assertEqual(out["result"]["mode"], "catalog_bands")
             self.assertEqual(len(out["result"]["bands"]), 4)
 
+    def test_gizmo_fire_runs_upstream_on_hdf5_and_falls_back_honestly(self) -> None:
+        """Verify gizmo-fire worker probes cleanly and runs gizmo_analysis.io.Read on HDF5 snapshots."""
+        import sys
+        import types
+        import importlib.util
+        import numpy as np
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("upstream_mcmc_sim_worker", str(WORKER))
+        assert spec is not None and spec.loader is not None
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+
+        # 1. Without a snapshot file -> honest analytical_preview
+        fake_probe_ok = {
+            "toolkit": "gizmo-fire",
+            "env_group": "cgm",
+            "packages": [
+                {"name": "gizmo_analysis", "installed": True, "version": "1.1"},
+                {"name": "halo_analysis", "installed": True, "version": "1.1"},
+                {"name": "firestudio", "installed": True, "version": "2.1.0"},
+                {"name": "h5py", "installed": True, "version": "3.16.0"},
+            ],
+            "upstream_available": True,
+        }
+        with mock.patch.object(worker, "probe_toolkit", return_value=fake_probe_ok):
+            no_file = worker.run_gizmo_fire(None, None, {})
+        self.assertEqual(no_file["engine_mode"], "analytical_preview")
+        self.assertIsNone(no_file["result"])
+
+        # 2. With a staged HDF5 snapshot and fake gizmo_analysis module -> upstream execution
+        class FakeSpecies(dict):
+            def __init__(self, data, props):
+                super().__init__(data)
+                self._props = props
+
+            def prop(self, key):
+                return self._props[key]
+
+        fake_read = types.SimpleNamespace(
+            read_header=lambda **kw: {
+                "redshift": 0.5,
+                "box.length": 60000.0,
+                "hubble": 0.702,
+                "particle.numbers.total": [4, 0, 0, 0, 2, 0],
+            },
+            read_snapshots=lambda **kw: {
+                "gas": FakeSpecies(
+                    {
+                        "position": np.array([[50.0, 0.0, 0.0], [-50.0, 0.0, 0.0], [0.0, 50.0, 0.0], [0.0, 200.0, 0.0]]),
+                        "velocity": np.array([[300.0, 0.0, 0.0], [-250.0, 0.0, 0.0], [0.0, 280.0, 0.0], [0.0, -50.0, 0.0]]),
+                        "mass": np.array([1.0e6, 1.0e6, 1.0e6, 1.0e6]),
+                    },
+                    {"massfraction.metals": np.array([0.02, 0.02, 0.02, 0.01])},
+                ),
+                "star": FakeSpecies(
+                    {
+                        "position": np.array([[0.1, 0.0, 0.0], [-0.1, 0.0, 0.0]]),
+                        "mass": np.array([5.0e6, 5.0e6]),
+                    },
+                    {"age": np.array([0.005, 0.008])},
+                ),
+            },
+        )
+        fake_gizmo = types.ModuleType("gizmo_analysis")
+        fake_gizmo.io = types.SimpleNamespace(Read=fake_read)  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            snap = Path(td) / "snap_500.hdf5"
+            snap.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+            with mock.patch.object(worker, "probe_toolkit", return_value=fake_probe_ok), mock.patch.dict(
+                sys.modules, {"gizmo_analysis": fake_gizmo}
+            ):
+                out = worker.run_gizmo_fire(snap, "snap_500.hdf5", {"r_vir_kpc": 200.0})
+
+        self.assertEqual(out["engine_mode"], "upstream")
+        self.assertEqual(out["env_group"], "cgm")
+        res = out["result"]
+        self.assertEqual(res["gizmo_analysis_version"], "1.1")
+        self.assertAlmostEqual(res["redshift"], 0.5)
+        self.assertAlmostEqual(res["sfr_10myr_msun_yr"], 1.0)
+        self.assertGreater(res["eta_m_025rvir"], 0.0)
+        self.assertGreater(res["v_out_95_025rvir_kms"], 200.0)
+
     def test_run_swift_executes_swiftsimio_with_unit_conversion_and_phase_histogram(self) -> None:
         """Verify run_swift converts boxsize to Mpc, computes gas-phase stats, and rejects non-HDF5 safely."""
         import unyt

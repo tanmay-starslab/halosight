@@ -1033,12 +1033,13 @@ pub use mesa_toolkit::{
 };
 pub use gizmo_fire_toolkit::{
     compute_fire2_loading_factors, compute_virial_properties, detect_gizmo_fire_bridge,
-    evaluate_ks_point, generate_fire_studio_script, generate_gizmo_analysis_script,
-    gizmo_fire_bibtex, nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
-    run_gizmo_fire_toolkit, sanitize_identifier as gizmo_sanitize_identifier,
-    GizmoFireBridgeStatus, GizmoFirePreset, GizmoFirePresetSpec, GizmoFireRequest,
-    GizmoFireResolvedConfig, GizmoFireResult, GizmoFireSummary, GizmoKsPoint,
-    GizmoRadialProfilePoint, GizmoSfhPoint,
+    detect_gizmo_fire_bridge_with_python, evaluate_ks_point, generate_fire_studio_script,
+    generate_gizmo_analysis_script, gizmo_fire_bibtex, gizmo_fire_presets,
+    nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
+    resolve_python_executable_from_env_vars, run_gizmo_fire_toolkit,
+    sanitize_identifier as gizmo_sanitize_identifier, GizmoFireBridgeStatus, GizmoFirePreset,
+    GizmoFirePresetSpec, GizmoFireRequest, GizmoFireResolvedConfig, GizmoFireResult,
+    GizmoFireSummary, GizmoKsPoint, GizmoRadialProfilePoint, GizmoSfhPoint,
 };
 pub use trident_yt_toolkit::{
     canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,

@@ -1226,6 +1226,95 @@ def test_write_cgs1_v4_elements_cosmology_periodic_vsys_and_basis():
         assert basis == (0.8, 0.6, 0.0, -0.6, 0.8, 0.0, 0.0, 0.0, 1.0)
 
 
+def test_multifile_rejects_mismatched_cross_shard_headers():
+    for bad_key, bad_val in [
+        ("Redshift", 1.5),
+        ("BoxSize", 500.0),
+        ("HubbleParam", 0.5),
+        ("NumFilesPerSnapshot", 4),
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            base_hdr = {
+                "BoxSize": 250.0,
+                "Redshift": 0.25,
+                "Time": 0.8,
+                "HubbleParam": 0.6774,
+                "Omega0": 0.3089,
+                "OmegaLambda": 0.6911,
+                "ComovingIntegrationOn": 1,
+                "NumFilesPerSnapshot": 2,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": br.UNIT_MASS_G,
+                "UnitVelocity_in_cm_per_s": 1.0e5,
+            }
+            bad_hdr = dict(base_hdr)
+            bad_hdr[bad_key] = bad_val
+            _write(os.path.join(d, "snap_010.0.hdf5"), base_hdr, pt0=_gas(n=4, coord=20.0))
+            _write(os.path.join(d, "snap_010.1.hdf5"), bad_hdr, pt0=_gas(n=4, coord=30.0))
+            try:
+                br.load_parttype0_multifile(d)
+                raise AssertionError(f"Expected ValueError for mismatched {bad_key}")
+            except ValueError as exc:
+                assert bad_key in str(exc), f"unexpected error: {exc}"
+
+
+def test_detection_shard_skips_empty_parttype0():
+    with tempfile.TemporaryDirectory() as d:
+        hdr = {
+            "BoxSize": 250.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 1,
+            "NumFilesPerSnapshot": 2,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        s0 = os.path.join(d, "snap_005.0.hdf5")
+        s1 = os.path.join(d, "snap_005.1.hdf5")
+        _write(s0, hdr, pt0={"Coordinates": np.zeros((0, 3), dtype=np.float32)})
+        _write(s1, hdr, pt0=_gas(n=4, coord=10.0))
+        assert br._detection_shard([s0, s1]) == s1
+
+
+def test_inspect_path_multishard_part_types_and_numpart_thisfile_consistency():
+    with tempfile.TemporaryDirectory() as d:
+        hdr0 = {
+            "BoxSize": 200.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 0,
+            "NumFilesPerSnapshot": 2,
+            "NumPart_ThisFile": np.array([4, 0, 0, 0, 0, 0], dtype=np.int64),
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        hdr1 = dict(hdr0)
+        hdr1["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 3, 2], dtype=np.int64)
+        _write(os.path.join(d, "snap_007.0.hdf5"), hdr0, pt0=_gas(n=4, coord=10.0))
+        with h5py.File(os.path.join(d, "snap_007.1.hdf5"), "w") as f:
+            hg = f.create_group("Header")
+            for k, v in hdr1.items():
+                hg.attrs[k] = v
+            g4 = f.create_group("PartType4")
+            g4.create_dataset("Coordinates", data=np.full((3, 3), 10.0, dtype=np.float32))
+            g4.create_dataset("Masses", data=np.full(3, 1e-5, dtype=np.float32))
+            g5 = f.create_group("PartType5")
+            g5.create_dataset("Coordinates", data=np.full((2, 3), 10.0, dtype=np.float32))
+            g5.create_dataset("BH_Mass", data=np.full(2, 1e-3, dtype=np.float32))
+
+        info = br.inspect_path(d)
+        assert "PartType0" in info["part_types_present"]
+        assert "PartType4" in info["part_types_present"]
+        assert "PartType5" in info["part_types_present"]
+        assert info["part_counts"]["PartType0"] == 4
+        assert info["part_counts"]["PartType4"] == 3
+        assert info["part_counts"]["PartType5"] == 2
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
