@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import unittest
@@ -40,6 +41,20 @@ def _server_toolkit_routes() -> list[str]:
     return re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0))
 
 
+def _ui_audit_invariant_count() -> int:
+    audit_src = (ROOT / "scripts" / "audit_ui_invariants.py").read_text(encoding="utf-8")
+    tree = ast.parse(audit_src)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "checks" for t in stmt.targets
+                ):
+                    if isinstance(stmt.value, ast.List):
+                        return len(stmt.value.elts)
+    raise AssertionError("checks list not found in scripts/audit_ui_invariants.py:main")
+
+
 class TestDocsAccuracy(unittest.TestCase):
     def test_paper_module_modal_server_and_test_counts(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
@@ -69,7 +84,8 @@ class TestDocsAccuracy(unittest.TestCase):
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
         self.assertGreaterEqual(ts_tests, 900)
         self.assertIn("`900+` TypeScript unit tests", paper)
-        self.assertIn("6-invariant static UI/README audits", paper)
+        ui_audit_count = _ui_audit_invariant_count()
+        self.assertIn(f"{ui_audit_count}-invariant static UI/README audits", paper)
 
     def test_paper_table1_matches_benchmark_summary(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
