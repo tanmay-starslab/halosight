@@ -179,6 +179,7 @@ interface Hdf5StreamingPlan {
 export interface PerfProfilerModalOptions {
   onToggleCompactHud?: () => void;
   onNotify?: (message: string, sub?: string) => void;
+  onOpen?: () => void;
   onClose?: () => void;
 }
 
@@ -377,6 +378,7 @@ export class PerfProfilerModal {
     }
     requestAnimationFrame(() => this.redrawVisibleCharts());
       this._bindRovingTablists();
+    this.options.onOpen?.();
   }
 
   close(opts?: { silent?: boolean }): void {

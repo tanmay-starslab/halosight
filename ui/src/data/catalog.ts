@@ -323,6 +323,13 @@ function resolveHostedPack(raw: RawCatalogEntry): {
     const vizBaseUrl = raw.vizUrl
       ? expand(raw.vizUrl)
       : `https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/${rawId}/viz/`;
+    if (raw.id === 'ism-RTML_50pc') {
+      return {
+        baseUrl: '/portals/ism/data/',
+        vizBaseUrl,
+        vizManifestUrl: '/portals/ism/data/viz/manifest_v2.json',
+      };
+    }
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
@@ -347,6 +354,16 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   }
 
   if (raw.scale === 'ICM') {
+    if (raw.id === 'icm-tngc_h14258311') {
+      const vizBaseUrl = raw.vizUrl
+        ? expand(raw.vizUrl)
+        : 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/tngc_h14258311/viz/';
+      return {
+        baseUrl: '/portals/icm/data/',
+        vizBaseUrl,
+        vizManifestUrl: '/portals/icm/data/viz/manifest_v2.json',
+      };
+    }
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
@@ -359,6 +376,13 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   const vizBaseUrl = raw.vizUrl
     ? expand(raw.vizUrl)
     : `https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/${rawId}/viz/`;
+  if (raw.id === 'igm-simba100_cosmic_web') {
+    return {
+      baseUrl: '/portals/igm/data/',
+      vizBaseUrl,
+      vizManifestUrl: '/portals/igm/data/viz/manifest_v2.json',
+    };
+  }
   const baseUrl =
     raw.baseUrl && raw.baseUrl.startsWith('http')
       ? ensureTrailingSlash(raw.baseUrl)
@@ -499,7 +523,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ISM',
     suite: 'RTML-Athena++',
     redshift: 0,
-    massLabel: 'L = 0.0 pc',
+    massLabel: 'L = 50 pc',
     m200c: 10000000,
     mstar: 100000,
     r200c: 0.025,
@@ -518,7 +542,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ISM',
     suite: 'TIGRESS / PRFM Clustered-SN Superbubble',
     redshift: 0,
-    massLabel: 'L = 0.2 pc',
+    massLabel: 'L = 500 pc',
     m200c: 320000000,
     mstar: 18000000,
     r200c: 0.25,
@@ -537,7 +561,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'TNG50-1',
     redshift: 0,
-    massLabel: 'M* = 10^111400000000.00 M☉',
+    massLabel: 'M★ 10¹¹˙⁰ M☉',
     m200c: 1595000000000,
     mstar: 111400000000,
     r200c: 246.4,
@@ -556,7 +580,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'FIRE-2',
     redshift: 0,
-    massLabel: 'M* = 10^93138547065.20 M☉',
+    massLabel: 'M★ 10¹¹˙⁰ M☉',
     m200c: 1076096794624,
     mstar: 93138547065.2,
     r200c: 211,
@@ -575,7 +599,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'CGM',
     suite: 'Auriga',
     redshift: 0,
-    massLabel: 'M* = 10^366052814.20 M☉',
+    massLabel: 'M★ 10⁸˙⁶ M☉',
     m200c: 47869877212.3,
     mstar: 366052814.2,
     r200c: 103.6,
@@ -594,7 +618,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'ICM',
     suite: 'TNG-Cluster',
     redshift: 0,
-    massLabel: 'M200c = 10^705475958167257.12 M☉',
+    massLabel: 'M₂₀₀ 10¹⁴˙⁸ M☉',
     m200c: 705475958167257.1,
     mstar: 2998331857100.7,
     r200c: 1877.1,
@@ -613,7 +637,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'IGM',
     suite: 'SIMBA-100',
     redshift: 0,
-    massLabel: 'L = 18.4 Mpc',
+    massLabel: 'L = 147.1 Mpc',
     m200c: 1444000000000000,
     mstar: 35000000000000,
     r200c: 18382.35,
@@ -632,7 +656,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     scale: 'IGM',
     suite: 'TNG100-1',
     redshift: 0,
-    massLabel: 'L = 13.8 Mpc',
+    massLabel: 'L = 110.7 Mpc',
     m200c: 770200000000000,
     mstar: 19200000000000,
     r200c: 13839.68,

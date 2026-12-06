@@ -50,6 +50,9 @@ Documentation = "https://github.com/tanmay-starslab/halosight/blob/main/python/c
 numpy = ["numpy>=1.22"]
 dev = ["pytest>=7.0", "numpy>=1.22", "h5py>=3.8"]
 
+[project.scripts]
+halosight-mcp = "cgs_client.mcp:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cgs_client*"]
