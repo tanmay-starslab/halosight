@@ -224,8 +224,10 @@ describe('one sightline for 2D Maps and Spectra', () => {
 
 describe('2D Maps never shows the server demo snapshot as a catalog object', () => {
   const ws = src('src/components/FitsWorkspace.ts');
-  it('hosted objects load their own cubes and keep the cube geometry', () => {
-    assert.match(method(ws, 'getOrFetchVolumeCube'), /hasHostedVizPack\(obj\)\s*\?\s*await fetchHostedGasCube\(obj, field, signal\)/);
+  it('hosted objects prefer local CGSPACK1 when enabled, fall back to hosted cubes, and keep the cube geometry', () => {
+    const getOrFetch = method(ws, 'getOrFetchVolumeCube');
+    assert.match(getOrFetch, /fetchLocalPackfileVolumeCube\(/);
+    assert.match(getOrFetch, /await fetchHostedGasCube\(obj, field, signal\)/);
     assert.match(method(ws, 'applyVolumeCubeMap'), /2 \* cube\.halfExtent \* kpcScale/);
   });
   it('a backend-demo response becomes an empty state', () => {

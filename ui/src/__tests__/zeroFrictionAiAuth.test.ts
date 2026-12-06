@@ -2,8 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { Window } from 'happy-dom';
 
-import type { DetectedAiProviders } from '../lib/aiAuth';
+import { AgentDashboardModal } from '../components/AgentDashboardModal';
+import { SettingsModal } from '../components/SettingsModal';
+import {
+  OAUTH_STATE_SESSION_KEY,
+  PKCE_VERIFIER_SESSION_KEY,
+  type DetectedAiProviders,
+} from '../lib/aiAuth';
 import {
   KNOWN_LOCAL_CLIS,
   buildAiAuthDiscoverySummary,
@@ -11,7 +18,13 @@ import {
   resolveDetectedProviderPatch,
   sanitizeDiscoveryText,
 } from '../lib/aiAuthDiscovery';
-import { AI_PROVIDER_DEFAULTS } from '../state/settingsStore';
+import {
+  AI_PROVIDER_DEFAULTS,
+  clearAllAiProviderApiKeys,
+  setAiKeyStorageMode,
+  setAiProviderApiKey,
+  settingsStore,
+} from '../state/settingsStore';
 
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
 
@@ -383,5 +396,290 @@ describe('Wave 89B: Zero-Friction AI Auth Discovery Summary', () => {
       assert.ok(!src.includes('\u00b7'), `${name} must not contain U+00B7 middle dots`);
       assert.ok(!src.includes('\u2022'), `${name} must not contain U+2022 bullets`);
     }
+  });
+
+  it('distinguishes device (localStorage), session (sessionStorage), and memory storage modes and omits role="list" on empty state', () => {
+    const deviceSummary = buildAiAuthDiscoverySummary(null, {
+      activeProvider: 'openrouter',
+      hasOpenRouterSessionKey: true,
+      openRouterStorageMode: 'device',
+      sessionStorageOptIn: false,
+    });
+    assert.equal(deviceSummary.oauthStatus.storageMode, 'device');
+    assert.equal(deviceSummary.oauthStatus.label, 'Saved Key (Device)');
+    const deviceCand = deviceSummary.candidates.find((c) => c.id === 'oauth-openrouter');
+    assert.equal(deviceCand?.statusLabel, 'Device Ready');
+    assert.match(deviceCand?.detail ?? '', /localStorage/);
+
+    const sessionSummary = buildAiAuthDiscoverySummary(null, {
+      activeProvider: 'openrouter',
+      hasOpenRouterSessionKey: true,
+      openRouterStorageMode: 'session',
+      sessionStorageOptIn: true,
+    });
+    assert.equal(sessionSummary.oauthStatus.storageMode, 'session');
+    assert.equal(
+      sessionSummary.candidates.find((c) => c.id === 'oauth-openrouter')?.statusLabel,
+      'Session Ready',
+    );
+
+    const memorySummary = buildAiAuthDiscoverySummary(null, {
+      activeProvider: 'openrouter',
+      hasOpenRouterSessionKey: true,
+      openRouterStorageMode: 'memory',
+      sessionStorageOptIn: false,
+    });
+    assert.equal(memorySummary.oauthStatus.storageMode, 'memory');
+    assert.equal(
+      memorySummary.candidates.find((c) => c.id === 'oauth-openrouter')?.statusLabel,
+      'Memory Ready',
+    );
+
+    // Empty state must never place .settings-auth-discovery-empty inside role="list"
+    const emptySummary = buildAiAuthDiscoverySummary(null, {
+      activeProvider: 'anthropic',
+      hasOpenRouterSessionKey: false,
+      sessionStorageOptIn: false,
+    });
+    const emptyHtml = renderDetectedAuthSummaryHtml(emptySummary);
+    assert.ok(emptyHtml.includes('settings-auth-discovery-empty'));
+    assert.ok(!emptyHtml.includes('role="list"'), 'empty discovery summary must omit role="list"');
+
+    const nonEmptyHtml = renderDetectedAuthSummaryHtml(deviceSummary);
+    assert.ok(nonEmptyHtml.includes('role="list"'));
+    assert.ok(nonEmptyHtml.includes('role="listitem"'));
+  });
+
+  it('SettingsModal and AgentDashboardModal DOM integration: detection, abort on close, server_env_allowed, device mode, and Tauri OAuth', async () => {
+    async function withDom<T>(url: string, fn: (win: Window) => Promise<T>): Promise<T> {
+      const prev = {
+        window: (globalThis as Record<string, unknown>).window,
+        document: (globalThis as Record<string, unknown>).document,
+        HTMLElement: (globalThis as Record<string, unknown>).HTMLElement,
+        HTMLButtonElement: (globalThis as Record<string, unknown>).HTMLButtonElement,
+        HTMLInputElement: (globalThis as Record<string, unknown>).HTMLInputElement,
+        HTMLSelectElement: (globalThis as Record<string, unknown>).HTMLSelectElement,
+        CustomEvent: (globalThis as Record<string, unknown>).CustomEvent,
+        localStorage: (globalThis as Record<string, unknown>).localStorage,
+        sessionStorage: (globalThis as Record<string, unknown>).sessionStorage,
+        requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
+        fetch: globalThis.fetch,
+      };
+      const win = new Window({ url });
+      Object.assign(globalThis, {
+        window: win,
+        document: win.document,
+        HTMLElement: win.HTMLElement,
+        HTMLButtonElement: win.HTMLButtonElement,
+        HTMLInputElement: win.HTMLInputElement,
+        HTMLSelectElement: win.HTMLSelectElement,
+        CustomEvent: win.CustomEvent,
+        localStorage: win.localStorage,
+        sessionStorage: win.sessionStorage,
+        requestAnimationFrame: (cb: FrameRequestCallback) => {
+          cb(0);
+          return 1;
+        },
+      });
+      try {
+        return await fn(win);
+      } finally {
+        clearAllAiProviderApiKeys();
+        settingsStore.reset();
+        Object.assign(globalThis, prev);
+        win.close();
+      }
+    }
+
+    // 1. SettingsModal: server_env_allowed: false locks Env pill & cards; allowed server env lights up active provider card;
+    //    device-saved OpenRouter key renders Device Ready; close() aborts in-flight probe cleanly.
+    await withDom('http://localhost:5173/', async () => {
+      clearAllAiProviderApiKeys();
+      settingsStore.reset();
+      const notices: Array<[string, string | undefined]> = [];
+
+      let resolveDetect!: (res: Response) => void;
+      let detectCallCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.endsWith('/api/ai/providers/detect')) {
+          detectCallCount += 1;
+          if (detectCallCount === 1) {
+            return new Promise<Response>((resolveFn, rejectFn) => {
+              resolveDetect = resolveFn;
+              init?.signal?.addEventListener('abort', () => {
+                rejectFn(new DOMException('Aborted', 'AbortError'));
+              });
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              source: 'env',
+              server_env_allowed: false,
+              env_keys: {
+                anthropic: true,
+                openai: false,
+                gemini: false,
+                openrouter: false,
+                tng: false,
+              },
+              local_clis: [],
+              ollama: { reachable: false, models: [] },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const modal = new SettingsModal({
+        onNotify: (t, s) => notices.push([t, s]),
+      });
+      document.body.appendChild(modal.el);
+
+      // Click detect-local-ai while pending, then close() -> probing state must clear
+      modal.open('ai_providers');
+      await new Promise((r) => setTimeout(r, 10));
+      const probingBox = modal.el.querySelector('[data-auth-discovery-state]');
+      assert.equal(probingBox?.getAttribute('data-auth-discovery-state'), 'probing');
+
+      modal.close({ silent: true });
+      const afterAbortBox = modal.el.querySelector('[data-auth-discovery-state]');
+      assert.notEqual(
+        afterAbortBox?.getAttribute('data-auth-discovery-state'),
+        'probing',
+        'abortDetectProbe on close() must clear probing state',
+      );
+      void resolveDetect;
+
+      // Second detection returning server_env_allowed: false
+      const detectBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="detect-local-ai"]');
+      detectBtn?.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const envPill = modal.el.querySelector<HTMLElement>('[data-detect-badge="env"]');
+      assert.ok(envPill);
+      assert.equal(envPill.classList.contains('is-on'), false);
+      assert.equal(envPill.classList.contains('is-off'), true);
+      assert.match(envPill.textContent ?? '', /Env Locked/);
+
+      // When aiUseServerEnv is true and server env is allowed (before locked detect), card shows Server env
+      (modal as unknown as { lastDetected: DetectedAiProviders | null }).lastDetected = {
+        source: 'env',
+        server_env_allowed: true,
+        env_keys: { anthropic: true, openai: false, gemini: false, openrouter: false, tng: false },
+        local_clis: [],
+        ollama: { reachable: false, models: [] },
+      };
+      (modal as unknown as { renderAuthDiscoverySummary: (p?: boolean) => void }).renderAuthDiscoverySummary(false);
+      const useBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="use-detected-provider"]');
+      assert.ok(useBtn, 'Allowed server env provider must render Use Detected Provider button');
+      useBtn.click();
+      assert.equal(settingsStore.get().aiUseServerEnv, true);
+      assert.equal(
+        modal.el.querySelector('[data-ai-provider-status="anthropic"]')?.textContent,
+        'Server env',
+      );
+      assert.equal(
+        modal.el
+          .querySelector('[data-ai-provider-dot="anthropic"]')
+          ?.classList.contains('is-ready'),
+        true,
+      );
+
+      // Device-saved OpenRouter key must label as Device Ready, not Memory Ready
+      setAiKeyStorageMode('openrouter', 'device');
+      setAiProviderApiKey('openrouter', 'sk-or-v1-device-saved-12345', 'device');
+      settingsStore.update({ aiProvider: 'openrouter', aiUseServerEnv: false });
+      const discoveryText =
+        modal.el.querySelector('[data-slot="ai-auth-discovery-summary"]')?.textContent ?? '';
+      assert.match(discoveryText, /Device Ready/);
+      assert.match(discoveryText, /Saved Key \(Device\)/);
+      assert.doesNotMatch(discoveryText, /Memory Ready/);
+
+      modal.destroy();
+    });
+
+    // 2. SettingsModal in tauri://localhost without bridge: no orphaned verifier/state, no false Web Crypto toast
+    await withDom('tauri://localhost/', async () => {
+      clearAllAiProviderApiKeys();
+      settingsStore.reset();
+      const notices: Array<[string, string | undefined]> = [];
+      const modal = new SettingsModal({
+        onNotify: (t, s) => notices.push([t, s]),
+      });
+      document.body.appendChild(modal.el);
+
+      const oauthBtn = modal.el.querySelector<HTMLButtonElement>(
+        '[data-action="openrouter-oauth-signin"]',
+      );
+      assert.ok(oauthBtn);
+      oauthBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(sessionStorage.getItem(PKCE_VERIFIER_SESSION_KEY), null);
+      assert.equal(sessionStorage.getItem(OAUTH_STATE_SESSION_KEY), null);
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0][0], 'OpenRouter OAuth unavailable');
+      assert.doesNotMatch(notices[0][1] ?? '', /Web Crypto API is required/i);
+      assert.match(notices[0][1] ?? '', /desktop loopback callback bridge/i);
+
+      modal.destroy();
+    });
+
+    // 3. AgentDashboardModal with server_env_allowed: false must keep useServerEnv=false
+    await withDom('http://localhost:5173/', async () => {
+      clearAllAiProviderApiKeys();
+      settingsStore.reset();
+      settingsStore.update({ aiProvider: 'anthropic', aiUseServerEnv: true });
+
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const u = String(input);
+          if (u.endsWith('/api/ai/providers/detect')) {
+            return new Response(
+              JSON.stringify({
+                source: 'env',
+                server_env_allowed: false,
+                env_keys: {
+                  anthropic: true,
+                  openai: true,
+                  gemini: false,
+                  openrouter: false,
+                  tng: false,
+                },
+                local_clis: [],
+                ollama: { reachable: false, models: [] },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ tasks: [], artifacts: [], skills: [], automations: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+
+      await (modal as unknown as { refreshAll: () => Promise<void> }).refreshAll();
+      assert.equal(
+        (modal as unknown as { useServerEnv: boolean }).useServerEnv,
+        false,
+        'AgentDashboardModal must keep useServerEnv=false when server_env_allowed is false',
+      );
+
+      settingsStore.update({ aiFallbackProvider: 'openai', aiUseServerEnv: true });
+      const fallback = (
+        modal as unknown as {
+          resolveFallbackProviderConfig: (p: string) => { useServerEnv: boolean } | null;
+        }
+      ).resolveFallbackProviderConfig('anthropic');
+      assert.equal(
+        fallback,
+        null,
+        'Fallback env provider must not be selected when server_env_allowed is false and no key exists',
+      );
+    });
   });
 });

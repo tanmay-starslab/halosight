@@ -2119,7 +2119,8 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
                 sg.make_spectrum(ray, lines=[trident_ion_query], ly_continuum=False)
                 width_pix = 0
                 if fwhm_kms > 0.5:
-                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / dlambda_a)))
+                    # trident.LSF(function="gaussian", width=...) passes width as sigma to astropy Gaussian1DKernel
+                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / (2.354820045 * dlambda_a))))
                     sg.apply_lsf(function="gaussian", width=width_pix)
                 if snr_val is not None:
                     sg.add_gaussian_noise(snr_val)
