@@ -482,6 +482,71 @@ export class BayesianAbsorberModal {
       this._bindRovingTablists();
   }
 
+  /** Apply recorded macro parameters (ion, priors, walkers, steps, CLOUDY model) and run inference. */
+  applyMacroParams(params: {
+    ion: string;
+    logNPrior: [number, number];
+    logTPrior: [number, number];
+    nWalkers: number;
+    nSteps: number;
+    cloudyModel?: string | null;
+  }): void {
+    if (Number.isFinite(params.nWalkers)) {
+      this.nWalkers = Math.max(16, Math.min(128, Math.round(params.nWalkers / 2) * 2));
+    }
+    if (Number.isFinite(params.nSteps)) {
+      this.nSteps = Math.max(80, Math.min(2000, Math.round(params.nSteps)));
+    }
+    if (
+      Array.isArray(params.logNPrior) &&
+      params.logNPrior.length === 2 &&
+      Number.isFinite(params.logNPrior[0]) &&
+      Number.isFinite(params.logNPrior[1])
+    ) {
+      this.priorNhi = [
+        Math.min(params.logNPrior[0], params.logNPrior[1]),
+        Math.max(params.logNPrior[0], params.logNPrior[1]),
+      ];
+    }
+    if (
+      Array.isArray(params.logTPrior) &&
+      params.logTPrior.length === 2 &&
+      Number.isFinite(params.logTPrior[0]) &&
+      Number.isFinite(params.logTPrior[1])
+    ) {
+      this.priorT = [
+        Math.min(params.logTPrior[0], params.logTPrior[1]),
+        Math.max(params.logTPrior[0], params.logTPrior[1]),
+      ];
+    }
+    if (params.cloudyModel && params.cloudyModel.trim()) {
+      const candidate = params.cloudyModel.trim();
+      if (
+        !this.cloudySelect ||
+        Array.from(this.cloudySelect.options).some((o) => o.value === candidate)
+      ) {
+        this.cloudyModel = candidate;
+      }
+    }
+    const cleanIon = params.ion.trim();
+    if (
+      cleanIon &&
+      ALL_16_IONS.includes(cleanIon as (typeof ALL_16_IONS)[number]) &&
+      !this.observations.some((row) => row.ion === cleanIon)
+    ) {
+      const midN = Number(((this.priorNhi[0] + this.priorNhi[1]) * 0.5).toFixed(2));
+      this.observations = [
+        { ion: cleanIon, log_n: Math.max(11, Math.min(22, midN)), sigma: 0.12, flag: 'detection' },
+        ...this.observations.slice(0, 7),
+      ];
+    }
+    this.renderObsRows();
+    this.syncControls();
+    if (this.openState) {
+      void this.runInference();
+    }
+  }
+
   private abortPendingRequests(): void {
     this.presetsSeq += 1;
     this.inferSeq += 1;
