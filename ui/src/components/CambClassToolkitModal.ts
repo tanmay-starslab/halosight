@@ -1844,7 +1844,7 @@ export class CambClassToolkitModal {
     ctx.fillStyle = palette.text;
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(
-      ch === 'phiphi' ? '10\u2077 [L(L+1)]\u00b2 C_L / 2\u03c0' : 'D(\u2113) (\u03bcK\u00b2)',
+      ch === 'phiphi' ? '10\u2077 [L(L+1)]\u00b2 C(L) / 2\u03c0' : 'D(\u2113) (\u03bcK\u00b2)',
       0,
       0,
     );
