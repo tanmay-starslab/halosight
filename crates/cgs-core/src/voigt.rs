@@ -390,9 +390,15 @@ pub struct SynthesisConfig {
     pub b_turb_kms: f64,
     /// Spectrograph resolving power R = lambda / FWHM (300 -- 150,000; 0 or None disables LSF).
     pub resolving_power: Option<f64>,
-    /// Tabulated instrument LSF (HST/COS); when set it replaces the Gaussian `resolving_power` kernel.
+    /// Tabulated instrument LSF (HST/COS); when set it replaces the Gaussian `resolving_power` kernel
+    /// whenever the observed-frame line wavelength `(1 + redshift) * lambda_rest` lies inside the
+    /// grating's tabulated coverage ([`crate::cos_lsf::CosLsf::table_covers`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lsf: Option<crate::cos_lsf::CosLsf>,
+    /// Absorber redshift `z` used to map rest-frame transition wavelengths into the observed frame
+    /// `(1 + z) * lambda_rest` when gating and evaluating tabulated instrument LSFs (default `0.0`).
+    #[serde(default)]
+    pub redshift: f64,
     /// Resolving power for EUV lines (100--912 A); None falls back to `resolving_power`.
     #[serde(default)]
     pub resolving_power_euv: Option<f64>,
@@ -418,6 +424,7 @@ impl Default for SynthesisConfig {
             b_turb_kms: 5.0,
             resolving_power: Some(20_000.0),
             lsf: None,
+            redshift: 0.0,
             resolving_power_euv: None,
             resolving_power_xray: None,
             snr: Some(30.0),
@@ -509,19 +516,31 @@ impl SynthesisConfig {
             resolving_power_euv,
             resolving_power_xray,
             lsf: self.lsf,
+            redshift: if self.redshift.is_finite() {
+                self.redshift.max(0.0)
+            } else {
+                0.0
+            },
             snr: self.snr.filter(|s| s.is_finite()),
             noise_seed: self.noise_seed,
             run_voigt_fit: self.run_voigt_fit,
         }
     }
 
-    /// Resolving power that defines one resolution element for a line at `lambda_a`: the
-    /// tabulated COS core FWHM when that LSF applies to the line, otherwise the band-specific
-    /// resolving power (`resolving_power_xray` / `resolving_power_euv` / `resolving_power`).
+    /// Resolving power that defines one resolution element for a line at rest wavelength `lambda_a`:
+    /// the tabulated COS core FWHM when that LSF's grating table covers the observed-frame
+    /// wavelength `(1 + redshift) * lambda_a`, otherwise the band-specific resolving power
+    /// (`resolving_power_xray` / `resolving_power_euv` / `resolving_power`).
     pub fn resel_resolving_power(&self, lambda_a: f64) -> Option<f64> {
+        let z = if self.redshift.is_finite() {
+            self.redshift.max(0.0)
+        } else {
+            0.0
+        };
+        let lambda_obs_a = lambda_a * (1.0 + z);
         match self.lsf {
-            Some(lsf) if crate::cos_lsf::CosLsf::covers(lambda_a) => {
-                Some(C_KMS / lsf.fwhm_kms(lambda_a))
+            Some(lsf) if lsf.table_covers(lambda_obs_a) => {
+                Some(C_KMS / lsf.fwhm_kms(lambda_obs_a))
             }
             _ => {
                 let band = if lambda_a < 100.0 {
@@ -593,6 +612,10 @@ pub struct IonSpectrum {
     pub v_centroid_kms: f64,
     pub dv90_kms: f64,
     pub voigt_fit: Option<VoigtFitResult>,
+    /// Explicit warning when a requested tabulated COS LSF does not cover the observed-frame
+    /// wavelength `(1 + z) * lambda_rest` and synthesis fell back to the Gaussian LSF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsf_warning: Option<String>,
 }
 
 /// Synthesize a single ion's exact FP64 Voigt absorption spectrum from ray cell samples
@@ -1117,9 +1140,21 @@ fn synthesize_ion_spectrum_impl(
 
     // The LSF runs on the output grid, as in Trident: its cost stays within the `sanitized()`
     // bounds and the UI's re-convolution of `flux_true` (ui/src/lib/lsf.ts) reproduces it exactly.
-    let cos_lsf = cfg.lsf.filter(|_| crate::cos_lsf::CosLsf::covers(spec.lambda_a));
+    // Gate tabulated COS LSFs on the observed-frame wavelength `(1 + z) * lambda_rest` against
+    // the grating's actual tabulated coverage (`table_covers`), falling back to Gaussian LSF
+    // with an explicit warning rather than silently clamping to a band-edge column.
+    let lambda_obs_a = spec.lambda_a * (1.0 + cfg.redshift);
+    let cos_lsf = cfg.lsf.filter(|lsf| lsf.table_covers(lambda_obs_a));
+    let lsf_warning = match (cfg.lsf, cos_lsf) {
+        (Some(req_lsf), None) => Some(format!(
+            "Requested COS LSF {:?} does not cover observed wavelength {:.2} A \
+             (rest {:.2} A at z={:.4}); fell back to Gaussian LSF.",
+            req_lsf, lambda_obs_a, spec.lambda_a, cfg.redshift
+        )),
+        _ => None,
+    };
     let flux_lsf = match (cos_lsf, r_ion) {
-        (Some(lsf), _) => lsf.convolve(&flux_true, dv, spec.lambda_a),
+        (Some(lsf), _) => lsf.convolve(&flux_true, dv, lambda_obs_a),
         (None, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
         _ => flux_true.clone(),
     };
@@ -1139,13 +1174,14 @@ fn synthesize_ion_spectrum_impl(
     let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau);
 
     let voigt_fit = if cfg.run_voigt_fit && ew_angstrom > 1e-4 {
-        Some(fit_voigt_components_with_lsf(
+        Some(fit_voigt_components_with_lsf_at_z(
             ion,
             &velocity_kms,
             &flux_observed,
             &flux_err,
             r_ion,
             cos_lsf,
+            cfg.redshift,
             6,
         ))
     } else {
@@ -1173,6 +1209,7 @@ fn synthesize_ion_spectrum_impl(
         v_centroid_kms,
         dv90_kms,
         voigt_fit,
+        lsf_warning,
     }
 }
 
@@ -1375,13 +1412,14 @@ fn build_coarse_lsf_bins(n: usize, m: usize, step: f64) -> Vec<(usize, usize)> {
 
 impl LsfPlan {
     /// Build a reusable LSF plan matching [`synthesize_ion_spectrum`]'s exact precedence:
-    /// when `cos_lsf` is `Some(lsf)` and [`crate::cos_lsf::CosLsf::covers`] the rest wavelength
-    /// `lambda_a`, the tabulated COS kernel replaces the Gaussian `resolving_power` kernel;
-    /// otherwise falls back to the Gaussian `resolving_power` kernel (if `> 10.0`).
+    /// when `cos_lsf` is `Some(lsf)` and [`crate::cos_lsf::CosLsf::table_covers`] the
+    /// observed-frame wavelength `lambda_obs_a = (1 + z) * lambda_rest_a`, the tabulated COS
+    /// kernel replaces the Gaussian `resolving_power` kernel; otherwise falls back to the
+    /// Gaussian `resolving_power` kernel (if `> 10.0`).
     pub(crate) fn build(
         n: usize,
         dv: f64,
-        lambda_a: f64,
+        lambda_obs_a: f64,
         resolving_power: Option<f64>,
         cos_lsf: Option<crate::cos_lsf::CosLsf>,
     ) -> Self {
@@ -1389,11 +1427,11 @@ impl LsfPlan {
             return Self::None;
         }
         if let Some(lsf) = cos_lsf {
-            if lambda_a.is_finite() && crate::cos_lsf::CosLsf::covers(lambda_a) {
-                if lsf.uses_fft(n, dv, lambda_a) {
-                    return Self::CosFft { lsf, dv, lambda_a };
+            if lambda_obs_a.is_finite() && lsf.table_covers(lambda_obs_a) {
+                if lsf.uses_fft(n, dv, lambda_obs_a) {
+                    return Self::CosFft { lsf, dv, lambda_a: lambda_obs_a };
                 }
-                let mut kernel = lsf.kernel(lambda_a, dv, n);
+                let mut kernel = lsf.kernel(lambda_obs_a, dv, n);
                 let radius = kernel.len() / 2;
                 // Reverse asymmetric COS LSF kernel so `convolve_lsf_with_kernel_into`
                 // computes true convolution `sum_k flux[i - k] * L(k * dv)` matching `CosLsf`.
@@ -1548,35 +1586,59 @@ fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
     if n == 0 {
         return (0.0, 0.0);
     }
+    if n == 1 {
+        return if tau[0] > 1e-12 { (v[0], 0.0) } else { (0.0, 0.0) };
+    }
+    // Trapezoidal weights and integral (matching `kinematics.rs::compute_spectrum_kinematics`)
     let mut total = 0.0_f64;
     let mut v_weighted = 0.0_f64;
-    for (&vi, &ti) in v[..n].iter().zip(&tau[..n]) {
-        total += ti;
-        v_weighted += vi * ti;
+    for i in 0..n {
+        let w = if i == 0 {
+            0.5 * (v[1] - v[0]).abs()
+        } else if i == n - 1 {
+            0.5 * (v[n - 1] - v[n - 2]).abs()
+        } else {
+            0.5 * (v[i + 1] - v[i - 1]).abs()
+        };
+        let tdv = tau[i] * w;
+        total += tdv;
+        v_weighted += v[i] * tdv;
     }
-    if total <= 1e-12 {
+    if !total.is_finite() || total <= 1e-12 {
         return (0.0, 0.0);
     }
     let v_cen = v_weighted / total;
 
-    let thresh_05 = 0.05 * total;
-    let thresh_95 = 0.95 * total;
-    let mut cum = 0.0;
+    // Cumulative trapezoidal CDF with linear sub-pixel interpolation for v05 and v95
+    let mut cum = 0.0_f64;
     let mut v05 = v[0];
     let mut v95 = v[n - 1];
     let mut found_05 = false;
-    for (&vi, &ti) in v[..n].iter().zip(&tau[..n]) {
-        cum += ti;
-        if !found_05 && cum >= thresh_05 {
-            v05 = vi;
+    for i in 0..(n - 1) {
+        let seg_dv = (v[i + 1] - v[i]).abs();
+        let seg_frac = (0.5 * (tau[i] + tau[i + 1]) * seg_dv) / total;
+        let next_cum = cum + seg_frac;
+        if !found_05 && next_cum >= 0.05 {
+            let alpha = if seg_frac > 0.0 {
+                ((0.05 - cum) / seg_frac).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            v05 = v[i] + alpha * (v[i + 1] - v[i]);
             found_05 = true;
         }
-        if cum >= thresh_95 {
-            v95 = vi;
+        if next_cum >= 0.95 {
+            let alpha = if seg_frac > 0.0 {
+                ((0.95 - cum) / seg_frac).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            v95 = v[i] + alpha * (v[i + 1] - v[i]);
             break;
         }
+        cum = next_cum;
     }
-    (v_cen, (v95 - v05).max(0.0))
+    (v_cen, (v95 - v05).abs())
 }
 
 /// Evaluate a single Voigt component's optical depth profile into `out_tau` using reusable scratch buffers.
@@ -1670,11 +1732,8 @@ pub fn fit_voigt_components(
     )
 }
 
-/// Fast automatic multi-component Voigt fitter with optional tabulated HST/COS LSF support.
-///
-/// When `lsf` is `Some(cos_lsf)` and [`crate::cos_lsf::CosLsf::covers`] the transition's rest
-/// wavelength, the tabulated COS LSF kernel is precomputed once before coordinate refinement and
-/// replaces the Gaussian `resolving_power` kernel (matching [`synthesize_ion_spectrum`]).
+/// Fast automatic multi-component Voigt fitter with optional tabulated HST/COS LSF support
+/// at `z = 0`. For non-zero absorber redshift, use [`fit_voigt_components_with_lsf_at_z`].
 pub fn fit_voigt_components_with_lsf(
     ion: IonId,
     v_grid: &[f64],
@@ -1682,6 +1741,35 @@ pub fn fit_voigt_components_with_lsf(
     flux_err: &[f64],
     resolving_power: Option<f64>,
     lsf: Option<crate::cos_lsf::CosLsf>,
+    max_components: usize,
+) -> VoigtFitResult {
+    fit_voigt_components_with_lsf_at_z(
+        ion,
+        v_grid,
+        flux_obs,
+        flux_err,
+        resolving_power,
+        lsf,
+        0.0,
+        max_components,
+    )
+}
+
+/// Fast automatic multi-component Voigt fitter with optional tabulated HST/COS LSF support
+/// gated on the observed-frame wavelength `(1 + redshift) * lambda_rest`.
+///
+/// When `lsf` is `Some(cos_lsf)` and [`crate::cos_lsf::CosLsf::table_covers`] the observed-frame
+/// wavelength, the tabulated COS LSF kernel is precomputed once before coordinate refinement and
+/// replaces the Gaussian `resolving_power` kernel (matching [`synthesize_ion_spectrum`]).
+#[allow(clippy::too_many_arguments)]
+pub fn fit_voigt_components_with_lsf_at_z(
+    ion: IonId,
+    v_grid: &[f64],
+    flux_obs: &[f64],
+    flux_err: &[f64],
+    resolving_power: Option<f64>,
+    lsf: Option<crate::cos_lsf::CosLsf>,
+    redshift: f64,
     max_components: usize,
 ) -> VoigtFitResult {
     let n = v_grid.len().min(flux_obs.len()).min(flux_err.len());
@@ -1808,7 +1896,9 @@ pub fn fit_voigt_components_with_lsf(
     } else {
         (v_hi - v_lo) / ((n - 1) as f64)
     };
-    let lsf_plan = LsfPlan::build(n, dv, spec.lambda_a, resolving_power, lsf);
+    let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+    let lambda_obs_a = spec.lambda_a * (1.0 + z_eff);
+    let lsf_plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
 
     // Pre-allocate reusable scratch buffers and per-component optical depth cache so the
     // coordinate-refinement loop performs zero per-trial heap allocations and only recomputes
@@ -2286,6 +2376,7 @@ mod tests {
             noise_seed: 0,
             run_voigt_fit: false,
             lsf: None,
+            redshift: 0.0,
         }
     }
 

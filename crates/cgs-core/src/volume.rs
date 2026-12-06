@@ -2431,8 +2431,8 @@ fn build_stars_and_dust_emitters(
             let dense_n = ((nh.max(1e-12).log10() - (-1.3_f64)) / 0.5_f64).clamp(0.0, 1.0);
             let dust_gate = cold_t.max(dense_n);
             let dust_smooth = dust_gate * dust_gate * (3.0 - 2.0 * dust_gate);
-            let z_mass = (snapshot.metallicity_zsun[cid] as f64).max(1e-5) * Z_SOLAR_MASS_FRAC;
-            let kappa_v = 2.41 * nh * (z_mass / 0.02) * dust_smooth;
+            let z_zsun = (snapshot.metallicity_zsun[cid] as f64).max(1e-5);
+            let kappa_v = 2.41 * nh * z_zsun * dust_smooth;
             if kappa_v <= 1e-10 || !kappa_v.is_finite() {
                 return None;
             }

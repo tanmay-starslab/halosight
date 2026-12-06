@@ -36,12 +36,15 @@ pub const PLANCK18_RHO_CRIT_0_MSUN_KPC3: f64 = RHO_CRIT_0_H2_MSUN_KPC3
     * (PLANCK18_H0_KMS_MPC / 100.0)
     * (PLANCK18_H0_KMS_MPC / 100.0);
 
+/// IAU 2015 Resolution B3 nominal solar mass $M_\odot = (GM_\odot)^{\mathrm{N}} / G$ in grams.
+pub const MSUN_G: f64 = 1.988_409_870_698_051e33;
+
 /// Exact pure-hydrogen Eddington luminosity per solar mass [$\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$]:
-/// $L_{\mathrm{Edd}} / M_\odot = 4 \pi G M_\odot m_p c / \sigma_T \approx 1.257104 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
+/// $L_{\mathrm{Edd}} / M_\odot = 4 \pi G M_\odot m_p c / \sigma_T \approx 1.257066 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
 pub const L_EDD_PER_MSUN_EXACT_CGS: f64 = (4.0
     * std::f64::consts::PI
     * 6.674_30e-8
-    * 1.988_47e33
+    * MSUN_G
     * 1.672_621_923_69e-24
     * 2.997_924_58e10)
     / 6.652_458_732_1e-25;
@@ -89,7 +92,7 @@ const GL16_HALF_W: [f64; 8] = [
 ];
 
 impl FlatLcdmCosmology {
-    /// Canonical Planck 2018 flat $\Lambda$CDM cosmology ($H_0 = 67.4$, $\Omega_m = 0.315$, $\Omega_\Lambda = 0.685$).
+    /// Canonical Planck 2018 flat $\Lambda$CDM cosmology ($H_0 = 67.36$, $\Omega_m = 0.3153$, $\Omega_\Lambda = 0.6847$).
     pub const PLANCK18: Self = Self {
         h0_kms_mpc: PLANCK18_H0_KMS_MPC,
         omega_m: PLANCK18_OMEGA_M,

@@ -42,6 +42,24 @@ pub const CM_PER_KPC: f64 = 3.08567758e21;
 pub const CLOUDY_PROVENANCE: &str =
     "CLOUDY c17.03 (z = 0 FG11 UVB, GASS10 solar abundances, temet self-shielding)";
 
+/// Return an explicit scientific validity warning when the embedded `z = 0` FG11 UVB CLOUDY
+/// emissivity table is evaluated at non-zero cosmological redshift `z > 0`.
+///
+/// Surface brightness conversions apply exact $(1 + z)^{-4}$ Tolman dimming, but the embedded
+/// volume emissivity lookup table (`cloudy_emissivity_z0.bin`) is computed at `z = 0` and does
+/// not include UVB redshift evolution (photoionization rate/hardness changes at `z > 0`).
+pub fn uvb_redshift_warning(redshift: f64) -> Option<String> {
+    if redshift.is_finite() && redshift > 1e-4 {
+        Some(format!(
+            "Embedded CLOUDY c17.03 emissivity table uses the z = 0 FG11 UVB; at z = {redshift:.3}, \
+             only (1+z)^-4 Tolman surface-brightness dimming is applied and UVB redshift evolution \
+             is not modeled."
+        ))
+    } else {
+        None
+    }
+}
+
 /// Specification of one of the 12 embedded CLOUDY c17.03 emission lines.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct EmissionLineSpec {
@@ -471,6 +489,13 @@ pub struct CloudyEmissivitiesResponse {
     #[serde(default)]
     pub redshift: f64,
     pub provenance: String,
+    /// True when `redshift > 0` and the embedded `z = 0` FG11 UVB emissivity table was used
+    /// without redshift-dependent UVB evolution (only `(1 + z)^-4` Tolman dimming applied).
+    #[serde(default)]
+    pub uvb_redshift_clamped_to_z0: bool,
+    /// Explicit scientific validity warning when evaluated at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
     pub lines: Vec<EmissionLinePrediction>,
 }
 
@@ -584,6 +609,9 @@ pub fn evaluate_all_emissivities_at_z(
         });
     }
 
+    let uvb_warning = uvb_redshift_warning(redshift_eff);
+    let uvb_redshift_clamped_to_z0 = uvb_warning.is_some();
+
     CloudyEmissivitiesResponse {
         log_nh: log_nh_eff,
         log_t: log_t_eff,
@@ -591,6 +619,8 @@ pub fn evaluate_all_emissivities_at_z(
         path_kpc: path_kpc_eff,
         redshift: redshift_eff,
         provenance: CLOUDY_PROVENANCE.to_string(),
+        uvb_redshift_clamped_to_z0,
+        uvb_warning,
         lines,
     }
 }
