@@ -1027,7 +1027,184 @@ def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any
     }
 
 
+_TRIDENT_ION_CATALOG: dict[str, dict[str, Any]] = {
+    "H I": {
+        "element": "H",
+        "ion_state": "I",
+        "field": "H_p0_number_density",
+        "line": "H I 1216",
+        "rest_wave_a": 1215.6701,
+        "f_osc": 0.4164,
+        "gamma": 6.265e8,
+        "log_t_peak": 4.15,
+        "sigma_log_t": 0.45,
+        "solar_abund_dex": 0.0,
+        "max_ion_frac": 0.035,
+        "custom_line": False,
+    },
+    "Mg II": {
+        "element": "Mg",
+        "ion_state": "II",
+        "field": "Mg_p1_number_density",
+        "line": "Mg II 2796",
+        "rest_wave_a": 2796.3543,
+        "f_osc": 0.6155,
+        "gamma": 2.625e8,
+        "log_t_peak": 4.20,
+        "sigma_log_t": 0.30,
+        "solar_abund_dex": -4.40,
+        "max_ion_frac": 0.55,
+        "custom_line": True,
+    },
+    "Si II": {
+        "element": "Si",
+        "ion_state": "II",
+        "field": "Si_p1_number_density",
+        "line": "Si II 1260",
+        "rest_wave_a": 1260.4221,
+        "f_osc": 1.180,
+        "gamma": 2.95e9,
+        "log_t_peak": 4.20,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -4.49,
+        "max_ion_frac": 0.60,
+        "custom_line": False,
+    },
+    "Si III": {
+        "element": "Si",
+        "ion_state": "III",
+        "field": "Si_p2_number_density",
+        "line": "Si III 1206",
+        "rest_wave_a": 1206.500,
+        "f_osc": 1.630,
+        "gamma": 2.48e9,
+        "log_t_peak": 4.55,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -4.49,
+        "max_ion_frac": 0.50,
+        "custom_line": False,
+    },
+    "C IV": {
+        "element": "C",
+        "ion_state": "IV",
+        "field": "C_p3_number_density",
+        "line": "C IV 1548",
+        "rest_wave_a": 1548.204,
+        "f_osc": 0.1899,
+        "gamma": 2.643e8,
+        "log_t_peak": 5.05,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -3.57,
+        "max_ion_frac": 0.32,
+        "custom_line": False,
+    },
+    "O VI": {
+        "element": "O",
+        "ion_state": "VI",
+        "field": "O_p5_number_density",
+        "line": "O VI 1032",
+        "rest_wave_a": 1031.9261,
+        "f_osc": 0.1325,
+        "gamma": 4.149e8,
+        "log_t_peak": 5.48,
+        "sigma_log_t": 0.28,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.22,
+        "custom_line": False,
+    },
+    "Ne VIII": {
+        "element": "Ne",
+        "ion_state": "VIII",
+        "field": "Ne_p7_number_density",
+        "line": "Ne VIII 770",
+        "rest_wave_a": 770.409,
+        "f_osc": 0.1030,
+        "gamma": 5.790e8,
+        "log_t_peak": 5.82,
+        "sigma_log_t": 0.28,
+        "solar_abund_dex": -4.07,
+        "max_ion_frac": 0.24,
+        "custom_line": False,
+    },
+    "O VII": {
+        "element": "O",
+        "ion_state": "VII",
+        "field": "O_p6_number_density",
+        "line": "O VII 21.6",
+        "rest_wave_a": 21.6019,
+        "f_osc": 0.696,
+        "gamma": 3.310e12,
+        "log_t_peak": 6.15,
+        "sigma_log_t": 0.38,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.78,
+        "custom_line": True,
+    },
+    "O VIII": {
+        "element": "O",
+        "ion_state": "VIII",
+        "field": "O_p7_number_density",
+        "line": "O VIII 18.97",
+        "rest_wave_a": 18.9689,
+        "f_osc": 0.416,
+        "gamma": 2.570e12,
+        "log_t_peak": 6.42,
+        "sigma_log_t": 0.35,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.45,
+        "custom_line": True,
+    },
+}
+
+_TRIDENT_INSTRUMENTS: dict[str, tuple[float, float]] = {
+    # (dlambda_angstrom, lsf_fwhm_kms)
+    "COS-G130M": (0.00997, 16.7),
+    "COS-G160M": (0.01223, 15.8),
+    "HIRES": (0.025, 6.7),
+    "UVES": (0.022, 6.0),
+    "MUSE": (1.25, 100.0),
+    "X-IFU": (0.015, 120.0),
+}
+
+
+def _resolve_trident_ion(name: str) -> tuple[str, dict[str, Any]] | None:
+    norm = str(name).strip().lower().replace("_", " ")
+    compact = norm.replace(" ", "")
+    for key, meta in _TRIDENT_ION_CATALOG.items():
+        if key.lower() == norm or key.lower().replace(" ", "") == compact:
+            return key, meta
+    return None
+
+
+def _attach_uniform_grid_ion_fields(
+    data: dict[str, Any],
+    dens_3d: Any,
+    temp_3d: Any,
+    metallicity_zsun: float,
+    ion_keys: list[str],
+) -> None:
+    import numpy as np  # type: ignore
+
+    zeros = np.zeros_like(dens_3d, dtype=float)
+    data.setdefault("velocity_x", (zeros, "cm/s"))
+    data.setdefault("velocity_y", (zeros, "cm/s"))
+    data.setdefault("velocity_z", (zeros, "cm/s"))
+    data.setdefault("metallicity", (np.full_like(dens_3d, metallicity_zsun, dtype=float), "Zsun"))
+    n_h = np.maximum(dens_3d / 1.6726219e-24, 1e-18)
+    log_t = np.log10(np.maximum(temp_3d, 10.0))
+    for key in ion_keys:
+        meta = _TRIDENT_ION_CATALOG.get(key)
+        if not meta:
+            continue
+        dt = (log_t - meta["log_t_peak"]) / meta["sigma_log_t"]
+        ion_f = meta["max_ion_frac"] * np.exp(-0.5 * dt * dt)
+        z_scale = 1.0 if key == "H I" else metallicity_zsun
+        n_ion = np.maximum(n_h * (10.0 ** meta["solar_abund_dex"]) * z_scale * ion_f, 1e-24)
+        data[meta["field"]] = (n_ion, "1/cm**3")
+
+
 def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
+    import tempfile
     import numpy as np  # type: ignore
     import yt  # type: ignore
 
@@ -1036,6 +1213,21 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
     ds = None
     ray_start = params.get("ray_start")
     ray_end = params.get("ray_end")
+    redshift = max(0.0, min(10.0, _safe_float(params.get("redshift"), 0.2)))
+    snr = max(1.0, min(500.0, _safe_float(params.get("snr"), 20.0)))
+    instrument = str(params.get("instrument") or "COS-G130M")
+    dlambda_a, lsf_fwhm_kms = _TRIDENT_INSTRUMENTS.get(instrument, (0.015, 16.7))
+
+    raw_ions = params.get("ions")
+    resolved_ions: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_ions, list):
+        for item in raw_ions[:8]:
+            hit = _resolve_trident_ion(str(item))
+            if hit and all(hit[0] != existing[0] for existing in resolved_ions):
+                resolved_ions.append(hit)
+    if not resolved_ions:
+        resolved_ions = [("H I", _TRIDENT_ION_CATALOG["H I"])]
+    ion_keys = [k for k, _ in resolved_ions]
     uploaded_rows = 0
 
     if file_path and os.path.isfile(file_path):
@@ -1062,8 +1254,10 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
                 temp_3d = np.broadcast_to(temp_vals[:, None, None], (n_cells, 2, 2)).copy()
                 box_kpc = _safe_float(params.get("box_kpc"), 300.0)
                 bbox = np.array([[-0.5 * box_kpc, 0.5 * box_kpc], [-5.0, 5.0], [-5.0, 5.0]])
+                data = {"density": (dens_3d, "g/cm**3"), "temperature": (temp_3d, "K")}
+                _attach_uniform_grid_ion_fields(data, dens_3d, temp_3d, 0.3, ion_keys)
                 ds = yt.load_uniform_grid(
-                    {"density": (dens_3d, "g/cm**3"), "temperature": (temp_3d, "K")},
+                    data,
                     dens_3d.shape,
                     length_unit="kpc",
                     bbox=bbox,
@@ -1084,6 +1278,7 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
             "density": (dens_g_cm3, "g/cm**3"),
             "temperature": (temp_k, "K"),
         }
+        _attach_uniform_grid_ion_fields(data, dens_g_cm3, temp_k, 0.3, ion_keys)
         bbox = np.array([[-0.5 * box_kpc, 0.5 * box_kpc]] * 3)
         ds = yt.load_uniform_grid(data, dens_g_cm3.shape, length_unit="kpc", bbox=bbox)
 
@@ -1105,7 +1300,9 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
         p1 = left + np.array([max(0.0, min(1.0, _safe_float(v, 0.9))) for v in ray_end]) * width
         ray = ds.ray(p0, p1)
     else:
-        ray = ds.ray(ds.domain_left_edge, ds.domain_right_edge)
+        p0 = ds.domain_left_edge
+        p1 = ds.domain_right_edge
+        ray = ds.ray(p0, p1)
 
     if ("gas", "dl") in ds.derived_field_list:
         dl_cm = np.asarray(ray[("gas", "dl")].in_units("cm"), dtype=float)
@@ -1126,24 +1323,166 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
     )
     ray_len_kpc = float(np.linalg.norm((ray.end_point - ray.start_point).in_units("kpc").value))
     try:
-        ray_n_cells = int(len(ray["t"]))
+        ray_t_vals = np.asarray(ray["t"], dtype=float)
+        ray_n_cells = int(len(ray_t_vals))
     except Exception:
+        ray_t_vals = None
         ray_n_cells = int(len(dens)) if dens is not None else 0
-    trident_probe = probe_package("trident", "trident")
 
-    return {
-        "engine": "yt+trident" if trident_probe["installed"] else "yt",
+    ray_profile: list[dict[str, float]] = []
+    if dens is not None and temp is not None and len(dens) > 0:
+        n_pts = len(dens)
+        step = max(1, n_pts // 128)
+        for i in range(0, n_pts, step):
+            frac = float(ray_t_vals[i]) if (ray_t_vals is not None and i < len(ray_t_vals)) else (i / max(1, n_pts - 1))
+            l_kpc = (frac - 0.5) * ray_len_kpc
+            nh_val = max(float(dens[i]) / 1.6726219e-24, 1e-18)
+            t_val = max(float(temp[i]), 10.0)
+            ray_profile.append({
+                "l_kpc": round(l_kpc, 3),
+                "log_nh_cm3": round(math.log10(nh_val), 4),
+                "log_t_k": round(math.log10(t_val), 4),
+            })
+
+    trident_probe = probe_package("trident", "trident")
+    trident_executed = False
+    trident_spectrum: dict[str, Any] | None = None
+    trident_warning: str | None = None
+
+    if trident_probe["installed"]:
+        try:
+            import trident  # type: ignore
+
+            primary_ion_name, primary_meta = resolved_ions[0]
+            ldb = trident.LineDatabase("lines.txt")
+            for _k, meta in resolved_ions:
+                if meta["custom_line"]:
+                    ldb.add_line(
+                        meta["element"],
+                        meta["ion_state"],
+                        meta["rest_wave_a"],
+                        meta["gamma"],
+                        meta["f_osc"],
+                        field=meta["field"],
+                        identifier=meta["line"],
+                    )
+
+            field_name = primary_meta["field"]
+            field_tuple = ("gas", field_name)
+            stream_tuple = ("stream", field_name)
+            if field_tuple not in ds.derived_field_list and stream_tuple in ds.field_list:
+                def _make_alias(st: tuple[str, str]):
+                    def _alias(field: Any, data: Any) -> Any:
+                        return data[st]
+                    return _alias
+                ds.add_field(
+                    field_tuple,
+                    function=_make_alias(stream_tuple),
+                    sampling_type="cell",
+                    units="cm**-3",
+                )
+            if field_tuple not in ds.derived_field_list and field_tuple not in ds.field_list:
+                # Only invoke add_ion_fields if an ionization table file is configured on disk.
+                ion_table = None
+                try:
+                    cfg_tbl = trident.config.tri_cfg.get("Trident", "ion_table_filepath", fallback=None)
+                    if cfg_tbl and os.path.isfile(cfg_tbl):
+                        ion_table = cfg_tbl
+                except Exception:
+                    ion_table = None
+                if ion_table is not None:
+                    trident.add_ion_fields(ds, ions=[primary_ion_name], ionization_table=ion_table, ftype="gas")
+
+            if field_tuple in ds.derived_field_list or field_tuple in ds.field_list:
+                c_kms = 299792.458
+                rest_wave = float(primary_meta["rest_wave_a"])
+                obs_wave = rest_wave * (1.0 + redshift)
+                w_lo = max(1.0, obs_wave * (1.0 - 450.0 / c_kms))
+                w_hi = obs_wave * (1.0 + 450.0 / c_kms)
+                # Ensure bounded, well-sampled pixel grid (80..600 bins) for responsive real-time synthesis
+                span_a = max(1e-4, w_hi - w_lo)
+                eff_dlambda = max(min(dlambda_a, span_a / 80.0), span_a / 600.0)
+                if w_hi <= w_lo + 4.0 * eff_dlambda:
+                    w_hi = w_lo + 20.0 * eff_dlambda
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ray_h5 = str(Path(tmpdir) / "trident_ray.h5")
+                    req_fields = [("gas", "density"), ("gas", "temperature"), field_tuple]
+                    tray = trident.make_simple_ray(
+                        ds,
+                        start_position=p0,
+                        end_position=p1,
+                        data_filename=ray_h5,
+                        fields=req_fields,
+                        ftype="gas",
+                        redshift=redshift,
+                    )
+                    sg = trident.SpectrumGenerator(
+                        lambda_min=w_lo,
+                        lambda_max=w_hi,
+                        dlambda=eff_dlambda,
+                        line_database=ldb,
+                    )
+                    sg.make_spectrum(tray, lines=[primary_meta["line"]], ly_continuum=False)
+                    sigma_pix = max(1, int(round((obs_wave * lsf_fwhm_kms / c_kms) / (2.354820045 * eff_dlambda))))
+                    sg.apply_lsf(function="gaussian", width=sigma_pix)
+                    flux_conv = np.asarray(sg.flux_field, dtype=float).copy()
+                    sg.add_gaussian_noise(snr)
+                    wave_arr = np.asarray(sg.lambda_field, dtype=float)
+                    flux_noisy = np.asarray(sg.flux_field, dtype=float)
+                    tau_arr = np.asarray(sg.tau_field, dtype=float)
+                    vel_arr = c_kms * (wave_arr - obs_wave) / obs_wave
+                    ew_rest_ma = (
+                        float(np.trapezoid(np.maximum(0.0, 1.0 - flux_conv), wave_arr) / (1.0 + redshift) * 1000.0)
+                        if hasattr(np, "trapezoid")
+                        else float(np.trapz(np.maximum(0.0, 1.0 - flux_conv), wave_arr) / (1.0 + redshift) * 1000.0)
+                    )
+                    trident_spectrum = {
+                        "ion": primary_ion_name,
+                        "trident_line": primary_meta["line"],
+                        "rest_wave_angstrom": rest_wave,
+                        "obs_wave_angstrom": round(obs_wave, 4),
+                        "instrument": instrument,
+                        "lsf_fwhm_kms": lsf_fwhm_kms,
+                        "lsf_sigma_bins": sigma_pix,
+                        "snr": snr,
+                        "ew_rest_ma": round(ew_rest_ma, 3),
+                        "max_tau": round(float(np.max(tau_arr)) if tau_arr.size else 0.0, 5),
+                        "n_pixels": int(wave_arr.size),
+                        "velocity_kms": [round(float(v), 2) for v in vel_arr],
+                        "wavelength_a": [round(float(w), 4) for w in wave_arr],
+                        "flux_convolved": [round(float(f), 5) for f in np.where(np.isfinite(flux_conv), flux_conv, 1.0)],
+                        "flux_noisy": [round(float(f), 5) for f in np.where(np.isfinite(flux_noisy), flux_noisy, 1.0)],
+                        "tau": [round(float(t), 5) for t in np.where(np.isfinite(tau_arr), tau_arr, 0.0)],
+                    }
+                    trident_executed = True
+            else:
+                trident_warning = (
+                    f"Dataset lacks field '{primary_meta['field']}' and no local Trident ionization table "
+                    f"was configured; executed yt ray extraction only."
+                )
+        except Exception as exc:
+            trident_warning = f"Trident spectrum synthesis skipped ({exc}); executed yt ray extraction only."
+
+    result_payload: dict[str, Any] = {
+        "engine": "yt+trident" if trident_executed else "yt",
         "input_source": source,
         "uploaded_rows": uploaded_rows,
         "yt_version": getattr(yt, "__version__", None),
         "trident_installed": trident_probe["installed"],
+        "trident_executed": trident_executed,
         "trident_version": trident_probe["version"],
         "domain_dimensions": [int(d) for d in ds.domain_dimensions],
         "ray_n_cells": ray_n_cells,
         "ray_length_kpc": round(ray_len_kpc, 3),
         "mean_temperature_k": round(mean_temp, 2) if mean_temp is not None else None,
         "log10_h_col_dens_cm2": round(math.log10(col_dens), 4) if (col_dens is not None and col_dens > 0) else None,
+        "ray_samples": ray_profile,
+        "spectrum": trident_spectrum,
     }
+    if trident_warning:
+        result_payload["trident_warning"] = trident_warning
+    return result_payload
 
 
 RUNNERS = {

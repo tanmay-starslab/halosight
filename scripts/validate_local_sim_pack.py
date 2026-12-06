@@ -928,6 +928,23 @@ def validate_pack_filename(filename: str) -> str | None:
     return None
 
 
+def _invalid_pack_summary(path: Path, msg: str, size: int = 0) -> PackValidationSummary:
+    return PackValidationSummary(
+        filename=path.name,
+        path=str(path),
+        valid=False,
+        entry_count=0,
+        total_bytes=size,
+        total_raw_bytes=0,
+        total_compressed_bytes=0,
+        toc_crc32=None,
+        mean_lookup_us=None,
+        p95_lookup_us=None,
+        keys=(),
+        error=msg,
+    )
+
+
 def validate_pack_file(
     pack_path: str | os.PathLike[str],
     *,
@@ -938,34 +955,46 @@ def validate_pack_file(
     path = Path(pack_path)
     issues: list[ValidationIssue] = []
 
-    filename_err = validate_pack_filename(path.name)
-    if filename_err is not None:
-        msg = f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}"
+    def fail(code: str, msg: str, size: int = 0) -> tuple[PackValidationSummary, list[ValidationIssue]]:
         issues.append(
             ValidationIssue(
                 severity="error",
-                code="INVALID_PACK_FILENAME",
+                code=code,
                 location=str(path),
                 message=msg,
             )
         )
-        size = path.stat().st_size if path.exists() and path.is_file() else 0
-        return (
-            PackValidationSummary(
-                filename=path.name,
-                path=str(path),
-                valid=False,
-                entry_count=0,
-                total_bytes=size,
-                total_raw_bytes=0,
-                total_compressed_bytes=0,
-                toc_crc32=None,
-                mean_lookup_us=None,
-                p95_lookup_us=None,
-                keys=(),
-                error=msg,
-            ),
-            issues,
+        return _invalid_pack_summary(path, msg, size=size), issues
+
+    filename_err = validate_pack_filename(path.name)
+    if filename_err is not None:
+        size = path.stat().st_size if not path.is_symlink() and path.exists() and path.is_file() else 0
+        return fail(
+            "INVALID_PACK_FILENAME",
+            f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}",
+            size=size,
+        )
+
+    if path.is_symlink():
+        if pack_dir is not None:
+            try:
+                canon_dir = pack_dir.resolve(strict=True)
+                canon_file = path.resolve(strict=True)
+                canon_file.relative_to(canon_dir)
+            except (OSError, ValueError):
+                return fail(
+                    "PACK_SYMLINK_ESCAPE",
+                    f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)",
+                )
+        return fail(
+            "PACK_SYMLINK_REJECTED",
+            f"packfile {path.name!r} is a symlink (cgs-server rejects all symlinks in CGS_PACK_DIR)",
+        )
+
+    if not path.is_file():
+        return fail(
+            "INVALID_PACK_FILE_TYPE",
+            f"packfile {path.name!r} is not a regular file",
         )
 
     if pack_dir is not None:
@@ -974,31 +1003,9 @@ def validate_pack_file(
             canon_file = path.resolve(strict=True)
             canon_file.relative_to(canon_dir)
         except (OSError, ValueError):
-            msg = f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)"
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="PACK_SYMLINK_ESCAPE",
-                    location=str(path),
-                    message=msg,
-                )
-            )
-            return (
-                PackValidationSummary(
-                    filename=path.name,
-                    path=str(path),
-                    valid=False,
-                    entry_count=0,
-                    total_bytes=0,
-                    total_raw_bytes=0,
-                    total_compressed_bytes=0,
-                    toc_crc32=None,
-                    mean_lookup_us=None,
-                    p95_lookup_us=None,
-                    keys=(),
-                    error=msg,
-                ),
-                issues,
+            return fail(
+                "PACK_SYMLINK_ESCAPE",
+                f"packfile {path.name!r} resolves outside pack_dir {pack_dir} (symlink escape)",
             )
 
     try:
