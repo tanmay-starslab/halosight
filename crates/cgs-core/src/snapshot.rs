@@ -772,7 +772,7 @@ impl GasSnapshot {
         count
     }
 
-    /// Load a snapshot from disk by inspecting its extension (`.cgs-snap`, `.bin`, `.npz`, `.hdf5`, `.h5`).
+    /// Load a snapshot from disk by inspecting its extension (`.cgs-snap`, `.bin`, `.npz`, `.hdf5`, `.h5`, `.athdf`).
     /// Automatically applies Springel & Hernquist (2003) eEOS cold-phase reconstruction for
     /// SPH/AREPO formats (skipping grid/AMR codes such as RAMSES, Enzo, and Athena++).
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SnapshotError> {
@@ -786,7 +786,7 @@ impl GasSnapshot {
         let mut snap = match ext.as_str() {
             "cgs-snap" | "bin" => Self::load_cgs1_file(path)?,
             "npz" => Self::load_npz_file(path)?,
-            "hdf5" | "h5" => Self::load_hdf5_via_bridge(path, None)?,
+            "hdf5" | "h5" | "athdf" => Self::load_hdf5_via_bridge(path, None)?,
             other => return Err(SnapshotError::UnsupportedExtension(other.to_string())),
         };
         snap.apply_eeos_cold_phase();
@@ -3759,5 +3759,70 @@ mod tests {
             assert!(a.nh_cm3.iter().all(|v| v.is_finite() && *v > 0.0));
             assert!(a.temp_k.iter().all(|v| v.is_finite() && *v > 0.0));
         }
+    }
+
+    #[test]
+    fn test_load_from_path_accepts_athdf() {
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            return;
+        }
+        let has_yt = std::process::Command::new(&python)
+            .args(["-c", "import yt"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-core-athdf-load-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let athdf_path = dir.join("blast.out1.00005.athdf");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests");
+
+        let status = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import sys, json; sys.path.insert(0, sys.argv[1]); from athdf_fixture import write_athdf; write_athdf(sys.argv[2])",
+                fixture_dir.to_str().unwrap(),
+                athdf_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke python to write synthetic .athdf");
+        assert!(status.success(), "synthetic .athdf writer failed");
+
+        std::fs::write(
+            dir.join("athena_units.json"),
+            r#"{"length_unit":[1.0,"kpc"],"mass_unit":[1.0e6,"Msun"],"time_unit":[1.0,"Myr"]}"#,
+        )
+        .unwrap();
+
+        let res = GasSnapshot::load_from_path(&athdf_path);
+        assert!(
+            !matches!(res, Err(SnapshotError::UnsupportedExtension(_))),
+            "load_from_path must dispatch .athdf to the bridge, got {res:?}"
+        );
+
+        if has_yt {
+            let snap = res.expect("synthetic .athdf should load via bridge when yt is installed");
+            assert_eq!(snap.meta.format, SimFormat::AthenaPP);
+            assert_eq!(snap.len(), 1024);
+            assert_eq!(snap.meta.redshift, 0.0);
+            assert_eq!(snap.meta.eeos_reconstructed_cells, 0);
+            assert!(snap.nh_cm3.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(snap.temp_k.iter().all(|v| v.is_finite() && *v > 0.0));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

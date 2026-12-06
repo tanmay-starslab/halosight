@@ -1391,6 +1391,9 @@ pub(crate) fn attach_kinematics(
 
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
+    pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
     pub model: &'static str,
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
@@ -1569,7 +1572,7 @@ pub(crate) async fn ray_cast_handler(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let (loaded, _source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -1652,7 +1655,12 @@ pub(crate) async fn ray_cast_handler(
         counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(RayCastApiResponse {
+            source,
+            snapshot_source,
+            synthetic,
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),
@@ -1723,6 +1731,9 @@ pub struct CompoundRayCastApiRequest {
 /// JSON response payload for `POST /api/raycast/compound`.
 #[derive(Debug, Serialize)]
 pub struct CompoundRayCastApiResponse {
+    pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
     pub model: &'static str,
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
@@ -1814,7 +1825,7 @@ pub(crate) async fn compound_ray_cast_handler(
         Err(resp) => return *resp,
     };
 
-    let (loaded, _source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -1952,7 +1963,12 @@ pub(crate) async fn compound_ray_cast_handler(
             sample_redshifts.truncate(MAX_COMPOUND_SERIALIZED_SAMPLES);
         }
 
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(CompoundRayCastApiResponse {
+            source,
+            snapshot_source,
+            synthetic,
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),
@@ -2357,6 +2373,10 @@ pub struct SpectrumApiResponse {
     pub suite: String,
     pub box_size_kpc: f64,
     pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_hf_fallback: Option<bool>,
     pub model: &'static str,
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
@@ -2535,6 +2555,7 @@ async fn execute_spectrum_request(
 
     // Optional remote HF spectrum fetch if explicitly requested. The precomputed JSON has no
     // attribution, so an attribution request always synthesizes locally.
+    let mut remote_hf_fallback = false;
     if req.remote_hf.unwrap_or(false) && req.attribution.is_none() {
         let rel = format!("spectra/{oid}.json");
         if let Some(bytes) = try_fetch_remote_hf_bytes(
@@ -2549,6 +2570,7 @@ async fn execute_spectrum_request(
                 return crate::binary_payload::respond(&headers, json_val);
             }
         }
+        remote_hf_fallback = true;
     }
 
     let (loaded, source) = match resolve_snapshot_for_request(
@@ -2628,6 +2650,8 @@ async fn execute_spectrum_request(
         counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(SpectrumApiResponse {
             absorbers,
             object_id: oid,
@@ -2635,6 +2659,9 @@ async fn execute_spectrum_request(
             suite: suite_label,
             box_size_kpc,
             source,
+            snapshot_source,
+            synthetic,
+            remote_hf_fallback: remote_hf_fallback.then_some(true),
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source(),

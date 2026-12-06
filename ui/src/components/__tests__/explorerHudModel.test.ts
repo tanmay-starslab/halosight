@@ -120,6 +120,10 @@ describe('Starlight beam readout', () => {
     for (const src of ['rust-local', 'hf-cloud', 'synthetic'] as const) {
       assert.equal(buildBeamReadout(cast({ source: src })).sourceLabel, SPECTRA_SOURCE_LABEL[src]);
     }
+    assert.equal(
+      buildBeamReadout(cast({ source: 'rust-local', procedural: true })).sourceLabel,
+      'Procedural model, not simulation data',
+    );
     assert.match(SPECTRA_SOURCE_LABEL.synthetic, /Synthetic/);
     assert.equal(buildBeamReadout(cast({ losProfile: null })).temperature, null);
     const prof = [4.0, 6.2, Number.NaN].map((t) => ({ s_kpc: 0, log_nh: -3, log_t: t, log_z: 0, v_los_kms: 0 }) as LosProfileSample);
