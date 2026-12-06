@@ -82,5 +82,9 @@ describe('CloudyToolkitModal helpers and registration invariants', () => {
     assert.match(modalSrc, /url\.searchParams\.delete\('workflow'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('step'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('lab'\)/);
+    assert.match(modalSrc, /createRealDataBridgeBar/);
+    assert.match(modalSrc, /resolveHonestEngineProvenance/);
+    assert.match(modalSrc, /augmentScriptWithUpload/);
+    assert.match(modalSrc, /Analytical Preview/);
   });
 });

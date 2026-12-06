@@ -15,6 +15,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -547,6 +548,7 @@ export class GalfitToolkitModal {
   private lastResult: GalfitToolkitResponse | null = null;
   private bridgeChecked = false;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
     if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
       consumeEscapeEvent(ev);
@@ -613,6 +615,7 @@ export class GalfitToolkitModal {
     if (!this.bridgeChecked) {
       void this.probeExternalBridge();
     }
+    void this.realToolsBar?.refreshEnvStatus();
     if (!this.lastResult || presetOverride) {
       void this.runFit();
     } else {
@@ -655,6 +658,8 @@ export class GalfitToolkitModal {
     this.fitAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
   }
 
@@ -683,7 +688,7 @@ export class GalfitToolkitModal {
           <div class="gf-title-wrap">
             <span class="gf-icon-badge" aria-hidden="true">${iconSvg('scatter', 15)}</span>
             <h2 class="gf-title">GALFIT / statmorph 2D Morphology Studio</h2>
-            <span class="gf-engine-pill" data-gf-engine>Native Rust</span>
+            <span class="gf-engine-pill" data-gf-engine>Analytical Preview</span>
             <span class="gf-status" data-gf-status role="status" aria-live="polite">Ready</span>
           </div>
           <div class="gf-controls">
@@ -713,6 +718,7 @@ export class GalfitToolkitModal {
             <button type="button" class="gf-btn" data-gf-close aria-label="Close">Close</button>
           </div>
         </div>
+        <div data-gf-realtools-slot></div>
         <div class="gf-body">
           <div class="gf-col">
             <div class="gf-panel">
@@ -755,6 +761,53 @@ export class GalfitToolkitModal {
         </div>
       </div>
     `;
+
+    const rtSlot = backdrop.querySelector<HTMLElement>('[data-gf-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'galfit',
+        envGroup: 'sed',
+        upstreamLabel: 'statmorph + photutils',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv'],
+        uploadHint: 'FITS Image / CSV',
+        extraNote: 'GALFIT binary is user-installed only (no redistribution grant); statmorph installs via sed env.',
+        getParams: () => ({
+          preset: this.presetId,
+          include_exp_disk: this.includeExpDisk,
+          psf_fwhm_px: this.psfFwhmPx,
+          snr: this.snr,
+          stretch: this.stretch,
+        }),
+        getScriptExport: () =>
+          this.lastResult
+            ? { filename: 'run_statmorph.py', content: this.lastResult.run_statmorph_py }
+            : null,
+        getJsonExport: () =>
+          this.lastResult
+            ? { filename: `galfit_statmorph_${this.presetId}.json`, data: this.lastResult }
+            : null,
+        getCsvExport: () => {
+          if (!this.lastResult) return null;
+          return {
+            filename: `galfit_radial_profile_${this.presetId}.csv`,
+            headers: ['r_px', 'data_flux', 'model_flux', 'residual_flux'],
+            rows: this.lastResult.radial_profile.map((pt) => [
+              pt.r_px,
+              pt.data_flux,
+              pt.model_flux,
+              pt.residual_flux,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const pill = this.el?.querySelector<HTMLElement>('[data-gf-engine]');
+          if (pill && mode === 'upstream') {
+            pill.textContent = label;
+          }
+        },
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     return backdrop;
   }
