@@ -4098,10 +4098,18 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/envs",
         "/api/workers",
         "/api/upstream",
+        "/api/upstream-spec",
+        "/api/upstream-rt",
+        "/api/upstream-dynamics",
+        "/api/upstream-sed",
+        "/api/yt-workbench",
+        "/api/labs",
         "/api/cache",
         "/api/orchestrator",
         "/api/ai",
         "/api/samp",
+        "/api/vo/samp",
+        "/api/vo/temp",
     ]
     .iter()
     .any(|prefix| path_matches_segment(path, prefix))
