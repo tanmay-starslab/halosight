@@ -375,4 +375,258 @@ describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness,
     assert.equal(sidebar.inert, true);
     assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
   });
+
+  it('provides WCAG 2.1 AA skip link, combobox/listbox search ARIA, table scopes, svg aria-hidden, and focus-visible rings', () => {
+    // 1. Skip-to-content link and #main-content target
+    assert.match(
+      html,
+      /<a\s+class="skip-link"\s+href="#main-content">Skip to main content<\/a>/,
+      'docs-site/index.html must include a skip-to-main-content link',
+    );
+    assert.match(
+      html,
+      /<main\s+id="main-content"\s+class="docs-main"/,
+      '<main class="docs-main"> must have id="main-content" for skip link target',
+    );
+
+    // 2. Combobox / listbox / live status markup in index.html
+    assert.match(
+      html,
+      /id="docs-search"[\s\S]*?role="combobox"[\s\S]*?aria-autocomplete="list"[\s\S]*?aria-controls="search-results"[\s\S]*?aria-expanded="false"/,
+      '#docs-search must expose combobox ARIA attributes',
+    );
+    assert.match(
+      html,
+      /id="search-results"[^>]*role="listbox"/,
+      '#search-results must declare role="listbox"',
+    );
+    assert.match(
+      html,
+      /id="search-status"[^>]*role="status"[^>]*aria-live="polite"/,
+      '#search-status must provide an aria-live="polite" status region',
+    );
+
+    // 3. Every <th> has scope="col" and every <svg> has aria-hidden="true"
+    const thTags = html.match(/<th\b[^>]*>/g) ?? [];
+    assert.ok(thTags.length >= 25, `Expected >= 25 <th> headers, found ${thTags.length}`);
+    for (const th of thTags) {
+      assert.match(th, /\bscope="col"/, `Table header missing scope="col": ${th}`);
+    }
+
+    const svgTags = html.match(/<svg\b[^>]*>/g) ?? [];
+    assert.ok(svgTags.length >= 4, `Expected >= 4 <svg> elements, found ${svgTags.length}`);
+    for (const svg of svgTags) {
+      assert.match(svg, /\baria-hidden="true"/, `Decorative <svg> missing aria-hidden="true": ${svg}`);
+    }
+
+    // 4. CSS :focus-visible rings on interactive controls and unclipped .code-block
+    for (const selector of [
+      '.skip-link:focus-visible',
+      '.toc-link:focus-visible',
+      '.menu-btn:focus-visible',
+      '.icon-btn:focus-visible',
+      '.copy-btn:focus-visible',
+      '.search-result-item:focus-visible',
+    ]) {
+      assert.ok(css.includes(selector), `Missing ${selector} rule in docs-site/styles.css`);
+    }
+    const codeBlockMatch = css.match(/\.code-block\s*\{([^}]*)\}/);
+    assert.ok(codeBlockMatch, 'Expected .code-block rule');
+    assert.ok(
+      !codeBlockMatch[1].includes('overflow: hidden'),
+      '.code-block must not set overflow: hidden (clips .copy-btn focus outline)',
+    );
+  });
+
+  it('updates combobox aria-expanded, aria-activedescendant, option aria-selected, and live status during keyboard search', () => {
+    type Listener = (ev?: Record<string, unknown>) => void;
+
+    class FakeClassList {
+      private set = new Set<string>();
+      add(...tokens: string[]) {
+        tokens.forEach((t) => this.set.add(t));
+      }
+      remove(...tokens: string[]) {
+        tokens.forEach((t) => this.set.delete(t));
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) {
+            this.set.delete(token);
+            return false;
+          }
+          this.set.add(token);
+          return true;
+        }
+        if (force) {
+          this.set.add(token);
+          return true;
+        }
+        this.set.delete(token);
+        return false;
+      }
+    }
+
+    class SearchFakeEl {
+      tagName: string;
+      id = '';
+      hidden = false;
+      textContent = '';
+      value = '';
+      _innerHTML = '';
+      classList = new FakeClassList();
+      attrs = new Map<string, string>();
+      listeners = new Map<string, Listener[]>();
+      children: SearchFakeEl[] = [];
+      optionItems: SearchFakeEl[] = [];
+      constructor(tag: string, id = '') {
+        this.tagName = tag.toUpperCase();
+        this.id = id;
+      }
+      set innerHTML(val: string) {
+        this._innerHTML = val;
+        this.optionItems = [];
+        const optRe = /<button[^>]*id="([^"]+)"[^>]*role="option"[^>]*aria-selected="(true|false)"[^>]*data-target-id="([^"]+)"/g;
+        let m: RegExpExecArray | null;
+        while ((m = optRe.exec(val)) !== null) {
+          const item = new SearchFakeEl('button', m[1]);
+          item.setAttribute('role', 'option');
+          item.setAttribute('aria-selected', m[2]);
+          item.setAttribute('data-target-id', m[3]);
+          this.optionItems.push(item);
+        }
+      }
+      get innerHTML() {
+        return this._innerHTML;
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, String(v));
+      }
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      removeAttribute(k: string) {
+        this.attrs.delete(k);
+      }
+      addEventListener(type: string, fn: Listener) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatch(type: string, ev: Record<string, unknown> = {}) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(ev);
+        }
+      }
+      focus() {}
+      blur() {}
+      select() {}
+      querySelector() {
+        return null;
+      }
+      querySelectorAll(sel: string) {
+        if (sel === '.search-result-item') return this.optionItems;
+        return [];
+      }
+      contains() {
+        return false;
+      }
+      scrollIntoView() {}
+      get nextElementSibling() {
+        return null;
+      }
+      get offsetWidth() {
+        return 0;
+      }
+    }
+
+    const searchInput = new SearchFakeEl('input', 'docs-search');
+    searchInput.setAttribute('aria-expanded', 'false');
+    const resultsEl = new SearchFakeEl('div', 'search-results');
+    resultsEl.hidden = true;
+    const searchStatus = new SearchFakeEl('div', 'search-status');
+
+    const sec1 = new SearchFakeEl('section', 'cgs-cli');
+    sec1.setAttribute('data-keywords', 'cgs-cli');
+    const sec1H2 = new SearchFakeEl('h2');
+    sec1H2.textContent = 'cgs-cli';
+    sec1.children = [sec1H2];
+
+    const sec2 = new SearchFakeEl('section', 'mcp-server');
+    sec2.setAttribute('data-keywords', 'cgs-cli mcp');
+    const sec2H2 = new SearchFakeEl('h2');
+    sec2H2.textContent = 'MCP Server';
+    sec2.children = [sec2H2];
+
+    const byId = new Map<string, SearchFakeEl>([
+      ['docs-search', searchInput],
+      ['search-results', resultsEl],
+      ['search-status', searchStatus],
+      ['cgs-cli', sec1],
+      ['mcp-server', sec2],
+    ]);
+
+    const fakeDocument = {
+      documentElement: new SearchFakeEl('html'),
+      body: new SearchFakeEl('body'),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === 'section.doc-section[id]') return [sec1, sec2];
+        return [];
+      },
+      createElement: (tag: string) => new SearchFakeEl(tag),
+      addEventListener: () => {},
+    };
+
+    const fakeWindow: Record<string, unknown> = {
+      innerWidth: 1280,
+      location: { search: '', pathname: '/docs' },
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      addEventListener: () => {},
+      setTimeout: () => 0,
+      history: { replaceState: () => {} },
+    };
+    fakeWindow.window = fakeWindow;
+
+    const runDocsJs = new Function('window', 'document', 'URLSearchParams', 'navigator', js) as (
+      w: Record<string, unknown>,
+      d: unknown,
+      u: typeof URLSearchParams,
+      n: Record<string, unknown>,
+    ) => void;
+    runDocsJs(fakeWindow, fakeDocument, URLSearchParams, {});
+
+    searchInput.value = 'cgs-cli';
+    searchInput.dispatch('input');
+    assert.equal(resultsEl.hidden, false);
+    assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
+    assert.equal(searchInput.getAttribute('aria-activedescendant'), 'search-result-0');
+    assert.equal(resultsEl.optionItems.length, 2);
+    assert.equal(resultsEl.optionItems[0].getAttribute('aria-selected'), 'true');
+    assert.equal(resultsEl.optionItems[1].getAttribute('aria-selected'), 'false');
+    assert.equal(searchStatus.textContent, '2 results available');
+
+    searchInput.dispatch('keydown', { key: 'ArrowDown', preventDefault: () => {} });
+    assert.equal(searchInput.getAttribute('aria-activedescendant'), 'search-result-1');
+    assert.equal(resultsEl.optionItems[0].getAttribute('aria-selected'), 'false');
+    assert.equal(resultsEl.optionItems[1].getAttribute('aria-selected'), 'true');
+
+    searchInput.dispatch('keydown', { key: 'Enter', preventDefault: () => {} });
+    assert.equal(resultsEl.hidden, true);
+    assert.equal(searchInput.getAttribute('aria-expanded'), 'false');
+    assert.equal(searchInput.getAttribute('aria-activedescendant'), null);
+
+    searchInput.value = 'cgs-cli';
+    searchInput.dispatch('input');
+    assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
+    searchInput.dispatch('keydown', { key: 'Escape', preventDefault: () => {} });
+    assert.equal(resultsEl.hidden, true);
+    assert.equal(searchInput.getAttribute('aria-expanded'), 'false');
+    assert.equal(searchInput.getAttribute('aria-activedescendant'), null);
+    assert.equal(searchStatus.textContent, '');
+  });
 });

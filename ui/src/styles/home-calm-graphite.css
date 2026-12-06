@@ -173,18 +173,6 @@
   transform: none;
 }
 
-.scale-rail .rail-shortcut-primary {
-  background: var(--calm-ghost-active);
-  border-color: transparent;
-  color: var(--calm-text-primary);
-  font-weight: 600;
-}
-
-.scale-rail .rail-shortcut-primary:hover {
-  background: var(--calm-ghost-active);
-  border-color: var(--calm-hairline-hover);
-}
-
 /* Extracted LabsHubModal Calm Graphite rules to ui/src/styles/labs-hub-tactile-calm.css (Wave-112A lazy-loaded by LabsHubModal.ts) */
 
 @media (prefers-reduced-motion: reduce) {
