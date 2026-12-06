@@ -278,7 +278,7 @@ export function buildToolkitUrl(
   toolkitId: string,
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
 ): string {
-  const cleanId = toolkitId.trim().toLowerCase();
+  const cleanId = normalizeToolkitId(toolkitId) ?? toolkitId.trim().toLowerCase();
   try {
     const url = new URL(baseHref);
     url.searchParams.delete('live_token');

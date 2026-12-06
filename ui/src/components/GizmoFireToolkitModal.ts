@@ -1048,7 +1048,8 @@ export class GizmoFireToolkitModal {
         toolkit: 'gizmo-fire',
         toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
         upstreamLabel: 'gizmo_analysis / fire_studio',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External Python bridge: pip install gizmo-analysis fire-studio',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           const dp = res.detected_params;
           if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
@@ -1070,7 +1071,7 @@ export class GizmoFireToolkitModal {
             toolkit: 'gizmo-fire',
             toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.config },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_gizmo_analysis.py',
@@ -1171,7 +1172,7 @@ export class GizmoFireToolkitModal {
       upstreamExecuted: false,
       upstreamDetected: s.external_bridge_ready,
       upstreamVersion: s.gizmo_analysis_version ?? s.fire_studio_version,
-      envGroup: 'cgm',
+      envGroup: null,
     });
     if (s.external_bridge_ready) {
       setDetectedOnlyBadge(el, `gizmo_analysis ${s.gizmo_analysis_version ?? ''}, fire_studio ${s.fire_studio_version ?? ''}`);
