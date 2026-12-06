@@ -2522,6 +2522,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/athena/status",
             get(athena_toolkit_api::athena_status_handler),
         )
+        .route(
+            "/api/toolkits/athena/upstream",
+            post(athena_toolkit_api::athena_upstream_handler),
+        )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))
         .route(
@@ -4094,10 +4098,18 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/envs",
         "/api/workers",
         "/api/upstream",
+        "/api/upstream-spec",
+        "/api/upstream-rt",
+        "/api/upstream-dynamics",
+        "/api/upstream-sed",
+        "/api/yt-workbench",
+        "/api/labs",
         "/api/cache",
         "/api/orchestrator",
         "/api/ai",
         "/api/samp",
+        "/api/vo/samp",
+        "/api/vo/temp",
     ]
     .iter()
     .any(|prefix| path_matches_segment(path, prefix))
@@ -4485,11 +4497,17 @@ type GalfitStatusCacheEntry = (
     cgs_core::ExternalMorphologyBridgeStatus,
 );
 
+type CloudyStatusCacheKey = (Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+type CloudyStatusCacheEntry = (
+    CloudyStatusCacheKey,
+    Instant,
+    cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus,
+);
+
 static GALFIT_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<GalfitStatusCacheEntry>>> =
     OnceLock::new();
-static CLOUDY_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
-> = OnceLock::new();
+static CLOUDY_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<CloudyStatusCacheEntry>>> =
+    OnceLock::new();
 static SKIRT_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::skirt_toolkit::SkirtExternalEngineStatus)>>,
 > = OnceLock::new();
@@ -4552,8 +4570,11 @@ fn fallback_cloudy_status() -> cgs_core::cloudy_toolkit::CloudyExternalBridgeSta
     cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
         available: false,
         binary_path: None,
-        engine_mode: "Native Rust Engine".to_string(),
-        install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+        engine_mode: "Analytical Preview".to_string(),
+        install_hint: "Install CLOUDY c23.01 (mamba install -c conda-forge cloudy or https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local runs.".to_string(),
+        upstream_executed: false,
+        upstream_version: None,
+        upstream_note: None,
     }
 }
 
@@ -5339,37 +5360,234 @@ fn redact_cloudy_bridge_status(
     status
 }
 
+/// Execute a detected local CLOUDY binary on `resp.cloudy_in_deck` inside a bounded
+/// temporary directory and fold any parsed `.ovr`/`.cool` outputs into `resp`.
+async fn try_execute_local_cloudy_bridge(
+    bin_path: &str,
+    resp: &mut cgs_core::cloudy_toolkit::CloudyToolkitResponse,
+) {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static CLOUDY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CLOUDY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "halosight_cloudy_run_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = std::fs::create_dir_all(&tmp_path) {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not create temp workspace for local CLOUDY ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+    let tmp_dir = TempDirGuard(tmp_path);
+
+    let deck_path = tmp_dir.0.join("halosight_cloudy.in");
+    if let Err(e) = tokio::fs::write(&deck_path, &resp.cloudy_in_deck).await {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not write halosight_cloudy.in ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.args(["-r", "halosight_cloudy"])
+        .current_dir(&tmp_dir.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Failed to spawn local CLOUDY binary ({e}); showing Analytical Preview."
+            ));
+            return;
+        }
+        Err(_) => {
+            resp.external_bridge.upstream_note = Some(
+                "Local CLOUDY run timed out after 30 s; showing Analytical Preview.".to_string(),
+            );
+            return;
+        }
+    };
+
+    if !output.status.success() {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local CLOUDY exited with status {}; showing Analytical Preview.",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ));
+        return;
+    }
+
+    let mut parsed_any = false;
+    let ovr_path = tmp_dir.0.join("halosight_cloudy.ovr");
+    if let Ok(ovr_text) = tokio::fs::read_to_string(&ovr_path).await {
+        let mut te_sum = 0.0_f64;
+        let mut ne_sum = 0.0_f64;
+        let mut nh_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        for line in ovr_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 5 {
+                if let (Ok(te), Ok(nh), Ok(ne)) = (
+                    cols[1].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                    cols[4].trim().parse::<f64>(),
+                ) {
+                    if te.is_finite() && te > 0.0 && ne.is_finite() && ne >= 0.0 {
+                        te_sum += te;
+                        ne_sum += ne;
+                        if nh.is_finite() && nh > 0.0 {
+                            nh_sum += nh;
+                        }
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            let te_mean = te_sum / (n_rows as f64);
+            resp.log_t_eq = Some(te_mean.log10());
+            if nh_sum > 0.0 {
+                resp.electron_fraction_eval = (ne_sum / nh_sum).clamp(1.0e-4, 1.5);
+            }
+            parsed_any = true;
+        }
+    }
+
+    let cool_path = tmp_dir.0.join("halosight_cloudy.cool");
+    if let Ok(cool_text) = tokio::fs::read_to_string(&cool_path).await {
+        let mut net_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        let n_h_sq = 10_f64.powf(2.0 * resp.log_nh).max(1.0e-30);
+        for line in cool_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 4 {
+                if let (Ok(htot), Ok(ctot)) = (
+                    cols[2].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                ) {
+                    if htot.is_finite() && ctot.is_finite() {
+                        net_sum += (ctot - htot) / n_h_sq;
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            resp.lambda_net_eval = net_sum / (n_rows as f64);
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        resp.external_bridge.upstream_executed = true;
+        resp.external_bridge.engine_mode = "Upstream CLOUDY".to_string();
+        resp.external_bridge.upstream_version = Some("local".to_string());
+        resp.external_bridge.upstream_note = Some(
+            "Executed local CLOUDY binary on halosight_cloudy.in and parsed equilibrium outputs."
+                .to_string(),
+        );
+    } else {
+        resp.external_bridge.upstream_note = Some(
+            "Local CLOUDY exited 0 without parseable .ovr/.cool outputs; showing Analytical Preview."
+                .to_string(),
+        );
+    }
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(move || {
-        let mut resp = cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req);
-        resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
-        resp
+    let prefer_upstream = req.prefer_upstream;
+    let mut resp = match tokio::task::spawn_blocking(move || {
+        cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req)
     })
     .await
     {
-        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("CLOUDY toolkit worker failed: {e}")
-            })),
-        )
-            .into_response(),
+        Ok(resp) => resp,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!("CLOUDY toolkit worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        if let Some(bin_path) = resp.external_bridge.binary_path.clone() {
+            try_execute_local_cloudy_bridge(&bin_path, &mut resp).await;
+        } else {
+            resp.external_bridge.upstream_note = Some(
+                "No local CLOUDY binary detected on CLOUDY_EXE or PATH; showing Analytical Preview."
+                    .to_string(),
+            );
+        }
     }
+    resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
+    (axum::http::StatusCode::OK, axum::Json(resp)).into_response()
 }
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
 async fn cloudy_toolkit_status_handler() -> axum::response::Response {
-    cached_toolkit_status_response(
-        &CLOUDY_STATUS_CACHE,
-        || redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge()),
-        fallback_cloudy_status,
+    use axum::response::IntoResponse;
+    let env_key: CloudyStatusCacheKey = (std::env::var_os("CLOUDY_EXE"), std::env::var_os("PATH"));
+    let mutex = CLOUDY_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == env_key && cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(|| {
+            redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+        }),
     )
     .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_cloudy_status(),
+    };
+    *guard = Some((env_key, Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
