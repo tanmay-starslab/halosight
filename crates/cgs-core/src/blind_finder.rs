@@ -1353,9 +1353,14 @@ pub fn identify_doublet_systems(
                         + (d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6)).powi(2))
                     .sqrt();
 
+                let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
+                    && (d_strong.ew_obs_a / (1.0 + z).max(0.1) > 1.5 || d_strong.peak_tau_a > 4.0);
                 let ratio_ok = if spec.is_canonical_2to1 {
-                    (ew_ratio + 1.5 * ew_ratio_err >= 0.95)
-                        && (ew_ratio - 1.5 * ew_ratio_err <= 2.35)
+                    (0.90..=2.35).contains(&ew_ratio)
+                        || ((ew_ratio + 2.5 * ew_ratio_err >= 1.0)
+                            && (ew_ratio - 1.5 * ew_ratio_err <= 2.35))
+                } else if is_damped_hi {
+                    ew_ratio + 2.0 * ew_ratio_err >= 0.85
                 } else {
                     (ew_ratio + 1.5 * ew_ratio_err >= 0.85)
                         && (ew_ratio - 1.5 * ew_ratio_err <= spec.thin_ratio_strong_over_weak * 1.45)
@@ -1518,9 +1523,19 @@ pub fn identify_doublet_systems(
                         + (m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3)).powi(2))
                     .sqrt();
 
+                let strong_peak_tau = detections
+                    .iter()
+                    .find(|d| d.index == m_strong.detection_index)
+                    .map(|d| d.peak_tau_a)
+                    .unwrap_or(0.0);
+                let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
+                    && (m_strong.ew_rest_ma > 1500.0 || strong_peak_tau > 4.0);
+
                 let consistent = if spec.is_canonical_2to1 {
-                    (1.0..=2.3).contains(&ratio)
-                        || ((ratio + 1.5 * ratio_err >= 1.0) && (ratio - 1.5 * ratio_err <= 2.3))
+                    (0.90..=2.3).contains(&ratio)
+                        || ((ratio + 2.5 * ratio_err >= 1.0) && (ratio - 1.5 * ratio_err <= 2.3))
+                } else if is_damped_hi {
+                    ratio + 2.0 * ratio_err >= 0.90
                 } else {
                     (ratio + 1.5 * ratio_err >= 0.90)
                         && (ratio - 1.5 * ratio_err <= spec.thin_ratio_strong_over_weak * 1.45)
@@ -1536,6 +1551,8 @@ pub fn identify_doublet_systems(
                     } else {
                         "Saturated (1:1)".to_string()
                     }
+                } else if is_damped_hi && ratio > spec.thin_ratio_strong_over_weak {
+                    "Damped H I (Lyα wings)".to_string()
                 } else if ratio >= 0.75 * spec.thin_ratio_strong_over_weak {
                     "Optically thin multiplet".to_string()
                 } else {
