@@ -416,7 +416,6 @@ def test_emcee_and_dynesty_fit_workflow_and_upstream_dispatch(monkeypatch: pytes
 
 def test_galpy_and_gala_stream_dispatch_and_halox_tinker08(monkeypatch: pytest.MonkeyPatch) -> None:
     import types
-    import numpy as np
 
     sys.path.insert(0, str(ROOT / "scripts"))
     import upstream_dynamics_worker as udw  # type: ignore
