@@ -612,7 +612,7 @@ class TestCgsClientV2(unittest.TestCase):
             CgsClient("ws://user:pass@127.0.0.1:8790/ws/live")
 
     def test_ws_unknown_opcode_and_control_frame_and_notification_caps(self) -> None:
-        from cgs_live_client import MAX_SKIPPED_NOTIFICATIONS, MAX_WS_CONTROL_FRAMES, _MinimalWebSocket
+        from cgs_live_client import MAX_WS_CONTROL_FRAMES, _MinimalWebSocket
 
         def _make_frame(opcode: int, payload: bytes = b"") -> bytes:
             return bytes([0x80 | (opcode & 0x0F), len(payload)]) + payload
