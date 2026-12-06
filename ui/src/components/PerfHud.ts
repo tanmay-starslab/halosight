@@ -1,5 +1,6 @@
 import '../styles/ion-zoom-export-glass.css';
 import '../styles/perf-hud.css';
+import { formatCompactGpuRenderer } from '../lib/gpuRendererFormat';
 
 export interface GpuTelemetryData {
   fps: number;
@@ -14,46 +15,8 @@ const IFRAME_TELEMETRY_TTL_MS = 2500;
 const RAF_SAMPLE_WINDOW = 24;
 const RAF_UPDATE_INTERVAL_MS = 220;
 
-function trimRendererString(raw: string): string {
-  const cleaned = raw.trim();
-  if (!cleaned) return 'WebGL2';
-
-  let label = cleaned;
-  // Unwrap Chromium ANGLE strings like:
-  // "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Max, Unspecified Version)"
-  // "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)"
-  // "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
-  const angleMatch = label.match(/^ANGLE\s*\((.+)\)$/i);
-  if (angleMatch) {
-    const inner = angleMatch[1];
-    const parts = inner
-      .split(',')
-      .map((p) => p.trim())
-      .filter(
-        (p) =>
-          p.length > 0 &&
-          !/^unspecified version$/i.test(p) &&
-          !/^(d3d11|d3d9|opengl\s+[\d.]+|metal)$/i.test(p),
-      );
-    const preferred =
-      parts.find((p) => /renderer:|geforce|radeon|apple|intel|arc|quadro|rtx|gtx|swiftshader|llvmpipe|adreno|mali/i.test(p)) ??
-      parts[1] ??
-      parts[0] ??
-      inner;
-    label = preferred.replace(/^ANGLE\s+Metal\s+Renderer:\s*/i, '');
-  }
-
-  label = label
-    .replace(/\bDirect3D\d+\s+vs_\d+_\d+\s+ps_\d+_\d+/gi, '')
-    .replace(/\(\s*0x[0-9a-f]+\s*\)/gi, '')
-    .replace(/Vulkan\s+[\d.]+\s*\(([^)]+)\)/gi, '$1')
-    .replace(/\s+/g, ' ')
-    .replace(/^[,\s-]+|[,\s-]+$/g, '')
-    .trim();
-
-  if (!label) label = cleaned;
-  if (label.length <= MAX_RENDERER_LEN) return label;
-  return `${label.slice(0, MAX_RENDERER_LEN - 1).trimEnd()}…`;
+export function trimRendererString(raw: string): string {
+  return formatCompactGpuRenderer(raw, MAX_RENDERER_LEN);
 }
 
 function probeHostWebglRenderer(): string {
@@ -110,6 +73,7 @@ export class PerfHud {
   private rafLastTs = 0;
   private rafLastEmitTs = 0;
   private rafDeltas: number[] = [];
+  private iframeExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   private visibilityListeners = new Set<VisibilityListener>();
 
@@ -183,8 +147,14 @@ export class PerfHud {
     if (next) {
       this.ensureRendererDetected();
       this.syncDisplay();
-      this.startFallbackRaf();
+      const remaining = this.remainingIframeFreshMs();
+      if (remaining > 0) {
+        this.scheduleIframeExpiryCheck(remaining);
+      } else {
+        this.startFallbackRaf();
+      }
     } else {
+      this.clearIframeExpiryTimer();
       this.stopFallbackRaf();
     }
 
@@ -198,18 +168,22 @@ export class PerfHud {
   }
 
   updateGpuTelemetry(data: GpuTelemetryData): void {
-    const validFps = Number.isFinite(data.fps) && data.fps > 0 ? data.fps : 0;
-    const validFrameMs =
-      Number.isFinite(data.frameMs) && data.frameMs > 0
-        ? data.frameMs
-        : validFps > 0
+    const hasFps = typeof data.fps === 'number' && Number.isFinite(data.fps) && data.fps >= 0;
+    const validFps = hasFps ? data.fps : null;
+    const hasFrameMs =
+      typeof data.frameMs === 'number' && Number.isFinite(data.frameMs) && data.frameMs >= 0;
+    const validFrameMs = hasFrameMs
+      ? data.frameMs
+      : validFps !== null
+        ? validFps > 0
           ? 1000 / validFps
-          : 0;
+          : 0
+        : null;
 
-    if (validFps > 0) {
+    if (validFps !== null) {
       this.fps = validFps;
     }
-    if (validFrameMs > 0) {
+    if (validFrameMs !== null) {
       this.frameMs = validFrameMs;
     }
     if (typeof data.renderer === 'string' && data.renderer.trim().length > 0) {
@@ -219,6 +193,8 @@ export class PerfHud {
     this.lastIframeUpdateMs = performance.now();
 
     if (this.visible) {
+      this.stopFallbackRaf();
+      this.scheduleIframeExpiryCheck(IFRAME_TELEMETRY_TTL_MS);
       this.syncDisplay();
     }
   }
@@ -246,9 +222,38 @@ export class PerfHud {
   }
 
   destroy(): void {
+    this.clearIframeExpiryTimer();
     this.stopFallbackRaf();
     this.visibilityListeners.clear();
     this.el.remove();
+  }
+
+  private remainingIframeFreshMs(now = performance.now()): number {
+    if (this.lastIframeUpdateMs <= 0) return 0;
+    const elapsed = now - this.lastIframeUpdateMs;
+    return elapsed < IFRAME_TELEMETRY_TTL_MS ? IFRAME_TELEMETRY_TTL_MS - elapsed : 0;
+  }
+
+  private clearIframeExpiryTimer(): void {
+    if (this.iframeExpiryTimer !== null) {
+      clearTimeout(this.iframeExpiryTimer);
+      this.iframeExpiryTimer = null;
+    }
+  }
+
+  private scheduleIframeExpiryCheck(delayMs: number): void {
+    this.clearIframeExpiryTimer();
+    if (!this.visible) return;
+    this.iframeExpiryTimer = setTimeout(() => {
+      this.iframeExpiryTimer = null;
+      if (!this.visible) return;
+      const remaining = this.remainingIframeFreshMs();
+      if (remaining > 0) {
+        this.scheduleIframeExpiryCheck(remaining);
+      } else {
+        this.startFallbackRaf();
+      }
+    }, Math.max(10, Math.ceil(delayMs)));
   }
 
   private ensureRendererDetected(): void {
@@ -259,6 +264,10 @@ export class PerfHud {
 
   private startFallbackRaf(): void {
     if (this.rafId !== null) return;
+    if (this.remainingIframeFreshMs() > 0) {
+      this.scheduleIframeExpiryCheck(this.remainingIframeFreshMs());
+      return;
+    }
     this.rafLastTs = 0;
     this.rafLastEmitTs = 0;
     this.rafDeltas = [];
@@ -266,6 +275,13 @@ export class PerfHud {
     const tick = (now: number) => {
       if (!this.visible) {
         this.rafId = null;
+        return;
+      }
+
+      const remaining = this.remainingIframeFreshMs(now);
+      if (remaining > 0) {
+        this.stopFallbackRaf();
+        this.scheduleIframeExpiryCheck(remaining);
         return;
       }
 
@@ -280,11 +296,7 @@ export class PerfHud {
       }
       this.rafLastTs = now;
 
-      const iframeFresh =
-        this.lastIframeUpdateMs > 0 && now - this.lastIframeUpdateMs < IFRAME_TELEMETRY_TTL_MS;
-
       if (
-        !iframeFresh &&
         this.rafDeltas.length > 0 &&
         (this.rafLastEmitTs === 0 || now - this.rafLastEmitTs >= RAF_UPDATE_INTERVAL_MS)
       ) {
@@ -314,7 +326,7 @@ export class PerfHud {
   }
 
   private syncDisplay(): void {
-    const roundedFps = Math.max(1, Math.round(this.fps));
+    const roundedFps = Number.isFinite(this.fps) ? Math.max(0, Math.round(this.fps)) : 0;
     this.fpsEl.textContent = `${roundedFps} FPS`;
     this.fpsEl.classList.toggle('perf-fps-good', roundedFps >= 45);
     this.fpsEl.classList.toggle('perf-fps-warn', roundedFps >= 20 && roundedFps < 45);
