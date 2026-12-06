@@ -15,6 +15,14 @@ def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+def _strip_ts_comments(source: str) -> str:
+    """Remove // and /* ... */ comments while preserving string literals."""
+    pattern = re.compile(
+        r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/"""
+    )
+    return pattern.sub(lambda m: m.group(1) or "", source)
+
+
 def _icon_style_count() -> int:
     m = re.search(r"export type IconStyleId\s*=([^;]+);", _read("ui/src/state/settingsStore.ts"))
     assert m, "IconStyleId union not found"
@@ -27,27 +35,23 @@ def _labs_hub_count() -> int:
     return len(re.findall(r"^\s*'[^']+'", m.group(1), re.M))
 
 
-def _lazy_modal_count() -> int:
-    src = "\n".join(l for l in _read("ui/src/main.ts").splitlines() if not l.lstrip().startswith("//"))
-    return len(re.findall(r"\bcreateLazyModal\s*\(", src))
+def _lazy_modal_count(source: str | None = None) -> int:
+    cleaned = _strip_ts_comments(_read("ui/src/main.ts") if source is None else source)
+    return len(re.findall(r"\bcreateLazyModal\s*\(", cleaned))
 
 
-def _qa_step_count() -> int:
-    return len(set(re.findall(r"record_step\(\s*[\"']([^\"']+)", _read("scripts/qa_visual_suite.py"))))
+def _pub_mod_count() -> int:
+    return len(re.findall(r"^pub mod\s+\w+;", _read("crates/cgs-core/src/lib.rs"), re.MULTILINE))
 
 
-def _core_pub_mod_count() -> int:
-    return len(re.findall(r"^pub mod\s+\w+;", _read("crates/cgs-core/src/lib.rs"), re.M))
-
-
-def _server_rs_file_count() -> int:
+def _server_rs_count() -> int:
     return len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
 
 
 def _server_toolkit_route_count() -> int:
     lib_rs = _read("crates/cgs-server/src/lib.rs")
     m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", lib_rs, re.S)
-    assert m_router is not None, "build_router_with_cors_origins not found in cgs-server/src/lib.rs"
+    assert m_router is not None, "build_router_with_cors_origins not found"
     return len(re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0)))
 
 
@@ -59,21 +63,37 @@ def _cli_subcommands() -> list[str]:
     return [re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower() for v in variants]
 
 
+def _canonical_toolkit_slugs() -> set[str]:
+    sdk_py = _read("python/cgs_client/cgs_client/client.py")
+    slugs_m = re.search(r"CANONICAL_TOOLKIT_SLUGS.*?=\s*[\(\[](.*?)[\)\]]", sdk_py, re.S)
+    assert slugs_m is not None, "CANONICAL_TOOLKIT_SLUGS not found"
+    return {a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', slugs_m.group(1))}
+
+
+def _qa_step_count() -> int:
+    return len(set(re.findall(r"record_step\(\s*[\"']([^\"']+)", _read("scripts/qa_visual_suite.py"))))
+
+
 def test_architecture_counts_match_code() -> None:
     arch = _read("ARCHITECTURE.md")
+    pub_mods = _pub_mod_count()
+    server_files = _server_rs_count()
+    tk_routes = _server_toolkit_route_count()
+    cli_cmds = _cli_subcommands()
+    canonical = _canonical_toolkit_slugs()
+    dedicated_cli = sum(1 for c in cli_cmds if c in canonical)
+    core_cli = len(cli_cmds) - dedicated_cli
+
+    assert f"**{pub_mods} public scientific modules**" in arch
+    assert f"Modular **{server_files}-file** Axum 0.8 router" in arch
+    assert f"`{tk_routes}` `/api/toolkits/*` Dual-Engine routes" in arch
+    assert f"**{len(cli_cmds)} CLI subcommands**: {core_cli} core/workflow" in arch
+    assert f"plus {dedicated_cli} dedicated Dual-Engine toolkit subcommands" in arch
+    for cmd in cli_cmds:
+        assert f"`{cmd}`" in arch, f"ARCHITECTURE.md missing CLI subcommand `{cmd}`"
     assert f"**{_icon_style_count()}-Style live-switchable Icon System**" in arch
     assert f"**{_labs_hub_count()} Labs Hub tools**" in arch
     assert f"**{_lazy_modal_count()} registered lazy-split modals**" in arch
-
-    core_mods = _core_pub_mod_count()
-    server_files = _server_rs_file_count()
-    toolkit_routes = _server_toolkit_route_count()
-    cli_cmds = _cli_subcommands()
-    assert f"**{core_mods} public scientific modules**" in arch
-    assert f"Modular **{server_files}-file** Axum 0.8 router (`{toolkit_routes}` `/api/toolkits/*`" in arch
-    assert f"**{len(cli_cmds)} CLI subcommands**" in arch
-    for cmd in cli_cmds:
-        assert f"`{cmd}`" in arch, f"Missing CLI subcommand `{cmd}` in ARCHITECTURE.md"
 
     assert "`cgs:camera-preset`" in arch
     assert "cgs-camera-preset" not in arch
@@ -99,6 +119,17 @@ def test_architecture_counts_match_code() -> None:
         assert "c23" in text, f"{label} omits CLOUDY c23.01"
     for svg_path in sorted((ROOT / "assets" / "diagrams").glob("*.svg")):
         ET.fromstring(svg_path.read_text(encoding="utf-8"))
+
+
+def test_lazy_modal_count_ignores_block_and_trailing_comments() -> None:
+    sample = """
+    const real = createLazyModal(() => import('./A')); // createLazyModal(ignored)
+    /* createLazyModal(ignoredInBlock)
+       createLazyModal(ignoredInBlock2) */
+    const label = "createLazyModal";
+    const second = createLazyModal(() => import('./B'));
+    """
+    assert _lazy_modal_count(sample) == 2
 
 
 def test_guide_and_contributing_counts_match_code() -> None:
@@ -140,15 +171,27 @@ def test_make_check_runs_every_ci_command() -> None:
     for cmd in (
         "clippy --locked --workspace --all-targets -- -D warnings",
         "test --locked --workspace",
+        "npm run build",
+        "npm test",
         "clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
         "test --locked --manifest-path src-tauri/Cargo.toml",
         "scripts/audit_ui_invariants.py",
         "-m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py",
         "scripts/verify_release_readiness.py",
         "scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64",
+        "scripts/generate_ac_paper_figures.py --bench-json /tmp/astro3dgs-ci-bench.json --out-dir /tmp/astro3dgs-ci-figures --quiet",
     ):
         assert cmd in ci, f"ci.yml no longer runs {cmd!r}; update this test"
-        assert cmd in check, f"make check is missing {cmd!r}"
+        if cmd.startswith("npm "):
+            assert f"$(NPM) {cmd[4:]}" in check, f"make check is missing {cmd!r}"
+        else:
+            assert cmd in check, f"make check is missing {cmd!r}"
+
+
+def test_ci_workflow_gates_present() -> None:
+    ci = _read(".github/workflows/ci.yml")
+    assert "cargo test --locked --release -p cgs-core --test build_flag_parity" in ci
+    assert "mypy --strict python/cgs_client/cgs_client" in ci
 
 
 def test_contributing_commands_and_portals_accurate() -> None:
