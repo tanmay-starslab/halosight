@@ -2399,6 +2399,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/mesa/run",
             post(mesa_toolkit_api::mesa_run_handler),
         )
+        .route(
+            "/api/toolkits/mesa/upload",
+            post(mesa_toolkit_api::mesa_upload_handler),
+        )
         // External Astronomy Toolkits: halotools / halomod HOD & Galaxy-Halo Clustering Studio
         .route(
             "/api/toolkits/halotools/status",
