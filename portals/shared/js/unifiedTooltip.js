@@ -824,6 +824,61 @@ var TOOLTIP_ELEMENT_ID = "cgs-unified-tooltip";
 var AUTO_ARIA_LABEL_ATTR = "data-cgs-auto-aria-label";
 var AUTO_TOOLTIP_ATTR = "data-cgs-auto-tooltip";
 var CROSS_FRAME_HIDE_MSG_TYPE = "cgs-hide-tooltip";
+var TAURI_ORIGINS = /* @__PURE__ */ new Set([
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost"
+]);
+function isLoopbackHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+}
+function isAllowedTooltipMessageOrigin(origin, ev) {
+  if (typeof window === "undefined" || !window.location) {
+    if (typeof origin === "string" && origin.length > 0) return false;
+    return true;
+  }
+  const expected = window.location.origin;
+  if (typeof origin !== "string" || origin.length === 0) {
+    if (typeof window.MessageEvent === "function" && ev instanceof window.MessageEvent) {
+      return false;
+    }
+    return origin === void 0;
+  }
+  if (expected === "null") return origin === "null";
+  if (origin === expected) return true;
+  if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
+    return true;
+  }
+  if (TAURI_ORIGINS.has(expected)) {
+    try {
+      const parsed = new URL(origin);
+      return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+function resolveSafePostTargetOrigin(targetUrl) {
+  if (typeof window === "undefined" || !window.location) return "/";
+  if (targetUrl) {
+    try {
+      const base = window.location.href && window.location.href !== "about:blank" ? window.location.href : void 0;
+      const parsed = base ? new URL(targetUrl, base) : new URL(targetUrl);
+      if (parsed.protocol === "tauri:" && parsed.host === "localhost") {
+        return "tauri://localhost";
+      }
+      if (parsed.origin && parsed.origin !== "null") {
+        return parsed.origin;
+      }
+    } catch {
+    }
+  }
+  if (window.location.origin && window.location.origin !== "null") {
+    return window.location.origin;
+  }
+  return "/";
+}
 var activeControllerByDoc = /* @__PURE__ */ new WeakMap();
 function tooltipSlots(payload, settings) {
   const showTitle = payload.title.length > 0;
@@ -1141,16 +1196,43 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.onScrollBound = () => this.hide();
     this.onBlurBound = () => this.hide();
     this.onMessageBound = (e) => {
-      const data = e?.data;
-      if (data && typeof data === "object" && data.type === CROSS_FRAME_HIDE_MSG_TYPE) {
-        this.hide();
+      const msgEv = e;
+      const data = msgEv?.data;
+      if (!data || typeof data !== "object" || data.type !== CROSS_FRAME_HIDE_MSG_TYPE) {
+        return;
       }
+      if (typeof window !== "undefined") {
+        const origin = typeof msgEv.origin === "string" ? msgEv.origin : void 0;
+        if (!isAllowedTooltipMessageOrigin(origin, e)) {
+          return;
+        }
+        const src = msgEv.source;
+        if (src) {
+          const isParentOrSelf = src === window.parent || src === window;
+          let isChildFrame = false;
+          if (!isParentOrSelf && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+            const frames = document.querySelectorAll("iframe");
+            for (let i = 0; i < frames.length; i++) {
+              if (frames[i].contentWindow === src) {
+                isChildFrame = true;
+                break;
+              }
+            }
+          }
+          if (!isParentOrSelf && !isChildFrame) {
+            return;
+          }
+        }
+      }
+      this.hide();
     };
   }
   broadcastHideToChildFrames() {
     if (typeof window !== "undefined" && window.parent && window.parent !== window) {
       try {
-        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, "*");
+        const referrer = typeof document !== "undefined" ? document.referrer : "";
+        const parentOrigin = resolveSafePostTargetOrigin(referrer || null);
+        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, parentOrigin);
       } catch {
       }
     }
@@ -1158,9 +1240,12 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     const frames = document.querySelectorAll("iframe");
     for (let i = 0; i < frames.length; i++) {
       try {
-        frames[i].contentWindow?.postMessage(
+        const frame = frames[i];
+        const frameSrc = frame.getAttribute?.("src") ?? frame.src;
+        const targetOrigin = resolveSafePostTargetOrigin(frameSrc);
+        frame.contentWindow?.postMessage(
           { type: CROSS_FRAME_HIDE_MSG_TYPE },
-          "*"
+          targetOrigin
         );
       } catch {
       }

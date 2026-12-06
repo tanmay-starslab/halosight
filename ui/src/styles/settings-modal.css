@@ -2068,6 +2068,19 @@
     overflow-x: auto;
     padding: 8px;
   }
+  .settings-nav-list {
+    flex-direction: row;
+    flex-wrap: nowrap;
+  }
+  .settings-sidebar-footer {
+    padding-top: 0;
+    border-top: none;
+    display: flex;
+    align-items: center;
+  }
+  .settings-ai-tuning-row {
+    grid-template-columns: 1fr;
+  }
   .settings-nav-btn {
     width: auto;
     flex-shrink: 0;

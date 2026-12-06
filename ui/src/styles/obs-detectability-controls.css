@@ -73,8 +73,14 @@
   box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
-.spectra-root .obs-redshift-range {
+.spectra-root .obs-redshift-range,
+.spectra-root input[type='range'].obs-redshift-range {
   width: 108px !important;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
   flex-shrink: 0;
 }
 

@@ -44,33 +44,61 @@ export class ManagedEnvsSection {
   private confirmRemove: string | null = null;
   private confirmTimer: ReturnType<typeof setTimeout> | null = null;
   private loading: Promise<void> | null = null;
+  private refreshAbort: AbortController | null = null;
+  private readonly followAborts = new Map<string, AbortController>();
+  private destroyed = false;
+  private readonly onClickBound: (ev: Event) => void;
 
   constructor(
     private readonly host: HTMLElement,
     private readonly notify?: (title: string, detail?: string) => void,
   ) {
-    host.addEventListener('click', (ev) => {
+    this.onClickBound = (ev: Event) => {
+      if (this.destroyed) return;
       const btn = ev.target instanceof HTMLElement ? ev.target.closest<HTMLButtonElement>('[data-env-action]') : null;
       if (!btn || btn.disabled) return;
       const group = btn.dataset.envGroup ?? '';
       const action = btn.dataset.envAction ?? '';
       void this.onAction(group, action);
-    });
+    };
+    host.addEventListener('click', this.onClickBound);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.host.removeEventListener('click', this.onClickBound);
+    if (this.confirmTimer) {
+      clearTimeout(this.confirmTimer);
+      this.confirmTimer = null;
+    }
+    this.refreshAbort?.abort();
+    this.refreshAbort = null;
+    for (const ctrl of this.followAborts.values()) {
+      ctrl.abort();
+    }
+    this.followAborts.clear();
+    this.runs.clear();
   }
 
   refresh(): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
     this.loading ??= (async () => {
+      const ctrl = new AbortController();
+      this.refreshAbort = ctrl;
       try {
-        this.status = await fetchEnvs(true);
+        this.status = await fetchEnvs(true, { signal: ctrl.signal });
+        if (this.destroyed || ctrl.signal.aborted) return;
         this.loadError = null;
         for (const g of this.status.groups) {
           if (g.op && !this.runs.has(g.id)) void this.follow(g.id, g.op.id);
         }
       } catch (err) {
+        if (this.destroyed || ctrl.signal.aborted) return;
         this.loadError = err instanceof Error ? err.message : String(err);
       } finally {
+        if (this.refreshAbort === ctrl) this.refreshAbort = null;
         this.loading = null;
-        this.render();
+        if (!this.destroyed) this.render();
       }
     })();
     return this.loading;
@@ -121,24 +149,37 @@ export class ManagedEnvsSection {
   }
 
   private async follow(group: string, opId: string): Promise<void> {
+    if (this.destroyed) return;
+    this.followAborts.get(group)?.abort();
+    const ctrl = new AbortController();
+    this.followAborts.set(group, ctrl);
     const run: RunState = { opId, progress: { phase: null, step: 0, of: 0, line: null }, log: [], cancelling: false };
     this.runs.set(group, run);
     this.render();
     let lastPhase: string | null = null;
-    const result = await followEnvOp(opId, (p) => {
-      run.progress = p;
-      if (p.line && run.log[run.log.length - 1] !== p.line) {
-        run.log.push(p.line);
-        if (run.log.length > LOG_LINES) run.log.shift();
-      }
-      if (p.phase !== lastPhase) {
-        lastPhase = p.phase;
-        this.render();
-      } else {
-        this.patchProgress(group, run);
-      }
-    }).catch((err: unknown) => ({ ok: false, cancelled: false, error: err instanceof Error ? err.message : String(err) }));
+    const result = await followEnvOp(
+      opId,
+      (p) => {
+        if (this.destroyed || ctrl.signal.aborted) return;
+        run.progress = p;
+        if (p.line && run.log[run.log.length - 1] !== p.line) {
+          run.log.push(p.line);
+          if (run.log.length > LOG_LINES) run.log.shift();
+        }
+        if (p.phase !== lastPhase) {
+          lastPhase = p.phase;
+          this.render();
+        } else {
+          this.patchProgress(group, run);
+        }
+      },
+      { signal: ctrl.signal },
+    ).catch((err: unknown) => ({ ok: false, cancelled: false, error: err instanceof Error ? err.message : String(err) }));
+    if (this.followAborts.get(group) === ctrl) {
+      this.followAborts.delete(group);
+    }
     this.runs.delete(group);
+    if (this.destroyed || ctrl.signal.aborted) return;
     if (result.ok) {
       this.notify?.(`Environment ${group} ready`);
     } else if (result.cancelled) {
@@ -259,6 +300,7 @@ export class ManagedEnvsSection {
   }
 
   render(): void {
+    if (this.destroyed) return;
     const s = this.status;
     if (!s) {
       this.host.innerHTML = `<div class="settings-backends-empty">${escapeHtml(this.loadError ? `Environments unavailable (${this.loadError})` : 'Loading environments...')}</div>`;
