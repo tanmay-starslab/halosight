@@ -217,7 +217,7 @@ function ensureStyles(): void {
   padding: 0;
   background: transparent;
   backdrop-filter: none;
-  min-height: 100vh;
+  min-height: var(--vh, 100vh);
 }
 .lt-tk-dialog {
   width: min(1240px, 96vw);

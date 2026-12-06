@@ -7,7 +7,7 @@
 /* Help & Documentation Modal */
 .help-card {
   width: min(840px, calc(100vw - 32px));
-  height: min(600px, calc(100vh - 14vh));
+  height: min(600px, calc(var(--vh, 100vh) - 14vh));
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

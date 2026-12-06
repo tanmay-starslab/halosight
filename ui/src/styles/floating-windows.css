@@ -139,6 +139,7 @@
   cursor: grab;
   user-select: none;
   flex-shrink: 0;
+  touch-action: none;
 }
 
 .cgs-fw-window.is-focused .cgs-fw-titlebar {

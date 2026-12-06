@@ -449,7 +449,7 @@ function ensureExportModalStyles(): void {
     }
     .export-card {
       width: min(880px, calc(100vw - 32px));
-      max-height: calc(100vh - 36px);
+      max-height: calc(var(--vh, 100vh) - 36px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);

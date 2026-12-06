@@ -251,8 +251,8 @@ function ensureStyles(): void {
 }
 .galpy-tk-backdrop.popout .galpy-tk-dialog {
   width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
+  height: var(--vh, 100vh);
+  max-height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }

@@ -384,8 +384,8 @@ function ensureIfuStyles(): void {
     }
     .ifu-card {
       width: min(1340px, calc(100vw - 32px));
-      height: min(840px, calc(100vh - 32px));
-      max-height: calc(100vh - 32px);
+      height: min(840px, calc(var(--vh, 100vh) - 32px));
+      max-height: calc(var(--vh, 100vh) - 32px);
       background: rgba(13, 17, 25, 0.97);
       border: 1px solid var(--border-strong);
       border-radius: 14px;

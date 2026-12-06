@@ -311,8 +311,8 @@ function ensureIgmEorStyles(): void {
     }
     .igm-card {
       width: min(1360px, calc(100vw - 24px));
-      height: min(850px, calc(100vh - 24px));
-      max-height: calc(100vh - 24px);
+      height: min(850px, calc(var(--vh, 100vh) - 24px));
+      max-height: calc(var(--vh, 100vh) - 24px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
