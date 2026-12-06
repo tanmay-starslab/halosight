@@ -286,9 +286,9 @@ test('3D portal source invariants: no idle telemetry rAF, no hot-loop allocation
     assert.match(app, /FIT\.worker\.postMessage\(\{type:\s*"fit",[^}]+\},\s*transfer\)/, `${portal}/app.js must pass Transferables to FIT.worker.postMessage`);
   }
 
-  // 6. icm/js/vizload.js uses pooled decode workers
-  const icmVizload = readFileSync(resolve(repoRoot, 'portals/icm/js/vizload.js'), 'utf8');
-  assert.match(icmVizload, /const\s+dPool\s*=\s*\[\]/, 'icm/js/vizload.js must use 2-worker dPool');
-  assert.match(icmVizload, /dPool\[\(id\s*-\s*1\)\s*%\s*dPool\.length\]/, 'icm/js/vizload.js must dispatch 2nd job to 2nd worker immediately');
-  assert.doesNotMatch(icmVizload, /w\.terminate\(\)/, 'icm/js/vizload.js must not terminate decode worker after every cube');
+  // 6. shared/js/vizload.js uses pooled decode workers
+  const icmVizload = readFileSync(resolve(repoRoot, 'portals/shared/js/vizload.js'), 'utf8');
+  assert.match(icmVizload, /const\s+dPool\s*=\s*\[\]/, 'shared/js/vizload.js must use 2-worker dPool');
+  assert.match(icmVizload, /dPool\[\(id\s*-\s*1\)\s*%\s*dPool\.length\]/, 'shared/js/vizload.js must dispatch 2nd job to 2nd worker immediately');
+  assert.doesNotMatch(icmVizload, /w\.terminate\(\)/, 'shared/js/vizload.js must not terminate decode worker after every cube');
 });
