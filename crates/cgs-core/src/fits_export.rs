@@ -1351,6 +1351,7 @@ pub const fn fits_simcode_label(fmt: SimFormat) -> &'static str {
         SimFormat::GizmoFire => "GIZMO/FIRE",
         SimFormat::Simba => "SIMBA",
         SimFormat::Eagle => "EAGLE",
+        SimFormat::Swift => "SWIFT",
         SimFormat::AthenaPP => "Athena++",
         SimFormat::Ramses => "RAMSES",
         SimFormat::Enzo => "Enzo",

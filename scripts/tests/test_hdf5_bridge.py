@@ -59,7 +59,7 @@ def _expected(flavor: str):
 
 @pytest.mark.parametrize(
     "flavor,code_type",
-    [("tng", 0), ("fire", 2), ("simba", 3), ("eagle", 4), ("swift", 1), ("ramses", 6)],
+    [("tng", 0), ("fire", 2), ("simba", 3), ("eagle", 4), ("swift", 13), ("ramses", 6)],
 )
 def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> None:
     path = tmp_path / f"{flavor}_cutout.hdf5"

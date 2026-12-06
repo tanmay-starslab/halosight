@@ -263,7 +263,7 @@ fn hdf5_bridge_eagle_cutout_units_end_to_end() {
 
 #[test]
 fn hdf5_bridge_swift_cutout_units_end_to_end() {
-    check_flavor("swift", |f| matches!(f, SimFormat::Gadget4));
+    check_flavor("swift", |f| matches!(f, SimFormat::Swift));
 }
 
 #[test]
@@ -468,4 +468,149 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn swift_native_direct_format_id_eeos_parity_and_virtual_shard_multifile() {
+    use cgs_core::universal_import::{
+        convert_to_gas_snapshot, inspect_parsed_dataset, load_native_snapshot_direct,
+        parse_dataset_path, MPC_CM, MSUN_G, M_PROTON_G,
+    };
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = std::env::temp_dir().join(format!("cgs_swift_e2e_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let h5_path = dir.join("swift_eeos.hdf5");
+    let json_path = dir.join("swift_eeos.swift.json");
+    let shard_dir = dir.join("colibre_snap");
+    let _ = std::fs::create_dir_all(&shard_dir);
+
+    let yr_to_s = cgs_core::reionization::YR_TO_S;
+    let gyr_s = 1.0e9 * yr_to_s;
+    let u_m = 1.0e10 * MSUN_G;
+    let u_l = MPC_CM;
+    let u_rho = u_m / (u_l * u_l * u_l);
+    // n_H = 0.05 cm^-3 with Z = 1.5 Z_sun: below Gadget4's 0.085 floor, above EAGLE/SWIFT's ~0.021 floor!
+    let nh_target = 0.05_f64;
+    let x_h = 0.76_f64;
+    let a = 0.5_f64;
+    let rho_code = (nh_target * M_PROTON_G / x_h) * a.powi(3) / u_rho;
+    let z_mass_frac = 1.5 * cgs_core::snapshot::Z_SOLAR_MASS_FRAC;
+
+    let script = r#"
+import sys, h5py, numpy as np
+h5_path, shard_dir, u_l, u_m, gyr_s, rho_code, z_frac = (
+    sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]),
+    float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7]),
+)
+def write_swift_h5(path, coords, is_virtual=False):
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 1.0
+        hdr.attrs["Scale-factor"] = 0.5
+        hdr.attrs["BoxSize"] = np.array([2.0, 2.0, 2.0], dtype=np.float64)
+        hdr.attrs["NumFilesPerSnapshot"] = 1 if is_virtual else 2
+        hdr.attrs["NumPart_ThisFile"] = np.array([len(coords), 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([8 if not is_virtual else 8, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["Cosmological run"] = 1
+        f.create_group("Code").attrs["Code"] = "SWIFT"
+        u = f.create_group("Units")
+        u.attrs["Unit length in cgs (U_L)"] = u_l
+        u.attrs["Unit mass in cgs (U_M)"] = u_m
+        u.attrs["Unit time in cgs (U_t)"] = gyr_s
+        c = f.create_group("Cosmology")
+        c.attrs["h"] = 0.6777
+        c.attrs["Omega_m"] = 0.307
+        c.attrs["Omega_lambda"] = 0.693
+        c.attrs["Redshift"] = 1.0
+        c.attrs["Scale-factor"] = 0.5
+        f.create_group("HydroScheme").attrs["Kernel function"] = "Cubic spline (M4)"
+        p0 = f.create_group("PartType0")
+        n = len(coords)
+        p0.create_dataset("Coordinates", data=np.array(coords, dtype=np.float64))
+        p0.create_dataset("Velocities", data=np.zeros((n, 3), dtype=np.float64))
+        p0.create_dataset("Densities", data=np.full(n, rho_code, dtype=np.float64))
+        p0.create_dataset("Temperatures", data=np.full(n, 1.0e6, dtype=np.float64))
+        p0.create_dataset("Masses", data=np.full(n, 1.0e-4, dtype=np.float64))
+        p0.create_dataset("SmoothingLengths", data=np.full(n, 0.002, dtype=np.float64))
+        p0.create_dataset("SmoothedMetalMassFractions", data=np.full(n, z_frac, dtype=np.float64))
+        p0.create_dataset("StarFormationRates", data=np.full(n, 0.25, dtype=np.float64))
+
+write_swift_h5(h5_path, [[0.1, 0.1, 0.1], [0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]], is_virtual=True)
+# Virtual master + 2 shards in shard_dir
+import os
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.hdf5"), [[0.5, 0.5, 0.5]], is_virtual=True)
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.0.hdf5"), [[0.1, 0.1, 0.1], [0.2, 0.1, 0.1], [0.1, 0.2, 0.1], [0.1, 0.1, 0.2]])
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.1.hdf5"), [[0.3, 0.1, 0.1], [0.4, 0.1, 0.1], [0.3, 0.2, 0.1], [0.3, 0.1, 0.2]])
+"#;
+    let out = std::process::Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&h5_path)
+        .arg(&shard_dir)
+        .arg(u_l.to_string())
+        .arg(u_m.to_string())
+        .arg(gyr_s.to_string())
+        .arg(rho_code.to_string())
+        .arg(z_mass_frac.to_string())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        other => {
+            eprintln!("skipping swift e2e test (needs python3 + h5py + numpy): {other:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    // 1. load_native_snapshot_direct reports format_id == "swift_hdf5", SimFormat::Swift, and eEOS clamps
+    let (snap_h5, diag_h5) = load_native_snapshot_direct(&h5_path, None, None).unwrap();
+    assert_eq!(snap_h5.meta.format, SimFormat::Swift);
+    assert_eq!(diag_h5.format_id, "swift_hdf5");
+    assert_eq!(snap_h5.meta.eeos_reconstructed_cells, 4);
+    assert!(snap_h5.temp_k.iter().all(|&t| t < 1.0e5));
+    assert!((snap_h5.metallicity_zsun[0] as f64 - 1.5).abs() < 1e-4);
+    assert!((snap_h5.sfr_msun_yr[0] as f64 - 2.5).abs() < 1e-4);
+
+    // 2. Identical .swift.json produces matching SimFormat::Swift and eEOS clamping
+    let swift_json = serde_json::json!({
+        "code": "SWIFT",
+        "Header": { "Redshift": 1.0, "Scale-factor": 0.5, "BoxSize": [2.0, 2.0, 2.0], "Cosmological run": 1 },
+        "Units": { "Unit length in cgs (U_L)": u_l, "Unit mass in cgs (U_M)": u_m, "Unit time in cgs (U_t)": gyr_s },
+        "Cosmology": { "h": 0.6777, "Omega_m": 0.307, "Omega_lambda": 0.693, "Redshift": 1.0, "Scale-factor": 0.5 },
+        "HydroScheme": { "Kernel function": "Cubic spline (M4)" },
+        "PartType0": {
+            "Coordinates": [[0.1, 0.1, 0.1], [0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]],
+            "Velocities": vec![[0.0, 0.0, 0.0]; 4],
+            "Densities": vec![rho_code; 4],
+            "Temperatures": vec![1.0e6; 4],
+            "Masses": vec![1.0e-4; 4],
+            "SmoothingLengths": vec![0.002; 4],
+            "SmoothedMetalMassFractions": vec![z_mass_frac; 4],
+            "StarFormationRates": vec![0.25; 4]
+        }
+    });
+    std::fs::write(&json_path, swift_json.to_string()).unwrap();
+    let raw_json = parse_dataset_path(&json_path).unwrap();
+    let rep_json = inspect_parsed_dataset(&raw_json, None, None).unwrap();
+    let (mut snap_json, diag_json) =
+        convert_to_gas_snapshot(&raw_json, &rep_json.suggested_mapping, &rep_json.suggested_units, None)
+            .unwrap();
+    let _ = snap_json.apply_eeos_cold_phase();
+    assert_eq!(snap_json.meta.format, SimFormat::Swift);
+    assert_eq!(diag_json.format_id, "swift_hdf5");
+    assert_eq!(snap_json.meta.eeos_reconstructed_cells, snap_h5.meta.eeos_reconstructed_cells);
+    assert!(((snap_json.temp_k[0] - snap_h5.temp_k[0]) / snap_h5.temp_k[0]).abs() < 1e-4);
+    assert!(((snap_json.sfr_msun_yr[0] - snap_h5.sfr_msun_yr[0]) / snap_h5.sfr_msun_yr[0]).abs() < 1e-4);
+    assert!(((snap_json.meta.box_size_kpc - snap_h5.meta.box_size_kpc) / snap_h5.meta.box_size_kpc).abs() < 1e-5);
+
+    // 3. SWIFT multi-file virtual .hdf5 + .0.hdf5..1.hdf5 shards load cleanly
+    let (snap_multi, stats_multi) = load_hdf5_subvolume(&shard_dir, &SubvolumeFilter::default()).unwrap();
+    assert_eq!(stats_multi.shards_total, 2);
+    assert_eq!(stats_multi.shards_read, 2);
+    assert_eq!(snap_multi.len(), 8);
+    assert_eq!(snap_multi.meta.format, SimFormat::Swift);
+    assert!((snap_multi.metallicity_zsun[0] as f64 - 1.5).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
