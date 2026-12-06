@@ -195,6 +195,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("halotools", "dyn"),
     ("halomod", "dyn"),
     ("hmf", "dyn"),
+    ("phoebe", "dyn"),
     ("mesa", "dyn"),
     ("mesa_reader", "dyn"),
     ("py_mesa_reader", "dyn"),

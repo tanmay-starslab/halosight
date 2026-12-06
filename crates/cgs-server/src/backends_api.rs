@@ -46,7 +46,9 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
+    "cloudy",
     "cloudy",
     "pyneb",
     "radex",
@@ -641,7 +643,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 category: "Astrophysics".to_string(),
                 kind: if matches!(
                     *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas"
                 ) {
                     "binary".to_string()
                 } else {
@@ -659,7 +661,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
+                install_cmd: if *id == "rascas" {
+                    "No pip package: build RASCAS from source".to_string()
+                } else {
+                    format!("pip install {pip_package}")
+                },
                 upgrade_cmd: format!("pip install --upgrade {pip_package}"),
                 mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
                 env_group: None,
