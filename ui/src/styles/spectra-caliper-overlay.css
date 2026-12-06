@@ -16,12 +16,12 @@
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   font-weight: 600;
-  background: rgba(20, 18, 13, 0.94);
+  background: var(--bg-surface);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid rgba(220, 168, 67, 0.56);
+  border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-float);
-  color: #f5dfa8;
+  color: var(--accent-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -35,10 +35,10 @@
 
 [data-theme='light'] [data-caliper-readout],
 [data-theme='light'] .spectra-caliper-badge {
-  background: rgba(255, 253, 247, 0.96);
-  border-color: rgba(154, 101, 8, 0.52);
-  color: #5c3b00;
-  box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-float);
 }
 
 .spectra-caliper-dot {
@@ -207,4 +207,13 @@
 
 .spectra-hover-readout.caliper-offset {
   top: 36px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spectra-caliper-clear,
+  [data-caliper-latex],
+  .spectra-caliper-latex {
+    animation: none !important;
+    transition: none !important;
+  }
 }

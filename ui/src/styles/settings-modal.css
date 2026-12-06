@@ -1,9 +1,7 @@
 /* Lazy-loaded stylesheet for SettingsModal (extracted from studio.css in Wave 77C). */
 
 .settings-modal-backdrop {
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
+  z-index: var(--z-modal);
 }
 
 .settings-card {

@@ -6,9 +6,6 @@
 
 .wf-backdrop {
   z-index: var(--z-modal);
-  padding: 28px 18px;
-  align-items: center;
-  justify-content: center;
 }
 
 .wf-card {
