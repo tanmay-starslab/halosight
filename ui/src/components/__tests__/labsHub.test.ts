@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { toggleShowExplanationsPreference } from '../../lib/scienceExplainer';
+import {
+  subscribeShowExplanations,
+  toggleShowExplanationsPreference,
+  writeShowExplanationsPreference,
+} from '../../lib/scienceExplainer';
+import { resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
 import {
   LAB_FAVORITES_STORAGE_KEY,
   clearLabFavorites,
@@ -18,11 +23,12 @@ import {
   LABS_HUB_CATALOG,
   LABS_HUB_CATEGORIES,
   LABS_HUB_PANEL_ID,
+  LabsHubModal,
+  type LabsHubActions,
   filterLabsHubEntries,
   labsHubTabId,
   resolveFocusTrapTarget,
 } from '../LabsHubModal';
-import { LabsHubModal } from '../LabsHubModal';
 import { StudioWorkspace } from '../StudioWorkspace';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -232,7 +238,7 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
     assert.ok(modalSrc.includes('tabindex="-1"'), '.labs-hub-window must be programmatically focusable as fallback');
     assert.ok(
       modalSrc.includes('this.toolkitsGridEl.querySelector<HTMLButtonElement>(\'[data-action="open-toolkit"]\')'),
-      'Search Enter/ArrowDown must fall back to toolkitsGridEl open-toolkit button',
+      'Search Enter/ArrowDown must target toolkitsGridEl open-toolkit button',
     );
   });
 
@@ -420,13 +426,227 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
 
         const studioCount = studio.el.querySelector('[data-slot="studio-starred-count"]')?.textContent;
         const hubCount = hub.el.querySelector('[data-slot="starred-count"]')?.textContent;
-        assert.equal(studioCount, '1', 'StudioWorkspace counts starred labs only');
-        assert.equal(hubCount, '2', 'LabsHubModal counts starred labs + toolkits');
+        assert.equal(studioCount, '2', 'StudioWorkspace and LabsHubModal share canonical toolkit favorite keys');
+        assert.equal(hubCount, '2', 'LabsHubModal counts starred labs + toolkits without double-counting');
       } finally {
         studio.destroy();
         hub.destroy();
         clearLabFavorites();
         resetLabFavoritesCacheForTests();
+      }
+    });
+  });
+});
+
+function createStubActions(overrides: Partial<LabsHubActions> = {}): LabsHubActions {
+  const actions: Record<string, () => void> = {};
+  for (const entry of LABS_HUB_CATALOG) {
+    actions[entry.actionKey] = () => {};
+  }
+  return {
+    ...(actions as unknown as LabsHubActions),
+    ...overrides,
+  };
+}
+
+describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and focus management', () => {
+  it('synchronizes starring across Dual-Engine Toolkits, catalog grid, and StudioWorkspace without double-counting', async () => {
+    await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      assert.equal(favoriteKeyForLab('cloudy-toolkit'), favoriteKeyForToolkit('cloudy'));
+      assert.equal(favoriteKeyForLab('prospector-toolkit'), favoriteKeyForToolkit('prospector'));
+      assert.equal(favoriteKeyForLab('voigt-lab'), 'voigt-lab');
+
+      const actions = createStubActions();
+      const hub = new LabsHubModal(actions);
+      const studio = new StudioWorkspace({ actions });
+      document.body.appendChild(hub.el);
+      document.body.appendChild(studio.el);
+
+      try {
+        hub.open();
+        const tkStarBtn = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-favorite-id="toolkit:cloudy"]',
+        );
+        assert.ok(tkStarBtn, 'Dual-Engine Toolkits card star button for cloudy must exist');
+        tkStarBtn.click();
+
+        const starredCountEl = hub.el.querySelector<HTMLElement>('[data-slot="starred-count"]')!;
+        assert.equal(starredCountEl.textContent, '1', 'starred-count must not double-count toolkit + catalog');
+
+        const catalogStarBtn = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="grid"] [data-lab-id="cloudy-toolkit"] [data-action="toggle-star"]',
+        );
+        assert.ok(catalogStarBtn, 'Catalog card star button for cloudy-toolkit must exist');
+        assert.equal(catalogStarBtn.getAttribute('aria-pressed'), 'true');
+        assert.equal(catalogStarBtn.dataset.favoriteId, 'toolkit:cloudy');
+
+        const studioStarredCount = studio.el.querySelector<HTMLElement>('[data-slot="studio-starred-count"]')!;
+        assert.equal(studioStarredCount.textContent, '1');
+        const studioCardStar = studio.el.querySelector<HTMLButtonElement>(
+          '[data-lab-id="cloudy-toolkit"] [data-action="toggle-star"]',
+        );
+        assert.equal(studioCardStar?.getAttribute('aria-pressed'), 'true');
+
+        // Filter to Starred view and confirm count badge is 1 starred (not 2 starred)
+        const starredFilterBtn = hub.el.querySelector<HTMLButtonElement>(
+          '[data-action="toggle-starred-filter"]',
+        )!;
+        starredFilterBtn.click();
+        const countEl = hub.el.querySelector<HTMLElement>('[data-slot="count"]')!;
+        assert.equal(countEl.textContent, '1 starred');
+
+        // Unstar from StudioWorkspace and confirm LabsHubModal updates immediately
+        studioCardStar!.click();
+        assert.equal(starredCountEl.textContent, '0');
+        assert.equal(countEl.textContent, '0 starred');
+      } finally {
+        hub.destroy();
+        studio.destroy();
+        clearLabFavorites();
+        resetLabFavoritesCacheForTests();
+      }
+    });
+  });
+
+  it('keeps Dual-Engine Toolkits (Pop Out & Scientific Backends) visible on category tabs and prioritizes toolkitsGridEl on search Enter/ArrowDown', async () => {
+    await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      const openedToolkits: string[] = [];
+      const poppedOutToolkits: string[] = [];
+      let openedBackendSettings: string | undefined;
+
+      const hub = new LabsHubModal({
+        ...createStubActions(),
+        onOpenToolkit: (id) => openedToolkits.push(id),
+        onPopOutToolkit: (id) => poppedOutToolkits.push(id),
+        onOpenBackendSettings: (id) => {
+          openedBackendSettings = id ?? 'global';
+        },
+      });
+      document.body.appendChild(hub.el);
+
+      try {
+        hub.open();
+        const toolkitsSection = hub.el.querySelector<HTMLElement>('[data-slot="dual-engine-toolkits"]')!;
+        for (const cat of LABS_HUB_CATEGORIES) {
+          if (cat.id === 'all') continue;
+          const tabBtn = hub.el.querySelector<HTMLButtonElement>(`[data-category="${cat.id}"]`)!;
+          tabBtn.click();
+          assert.equal(
+            toolkitsSection.hidden,
+            false,
+            `Dual-Engine Toolkits section must stay visible on category tab ${cat.id}`,
+          );
+          const popoutBtns = toolkitsSection.querySelectorAll('[data-action="popout-toolkit"]');
+          assert.ok(popoutBtns.length > 0, `Pop Out buttons must render on category tab ${cat.id}`);
+          const backendShortcut = toolkitsSection.querySelector<HTMLButtonElement>(
+            '.labs-hub-backends-shortcut[data-action="open-backend-settings"]',
+          );
+          assert.ok(backendShortcut, `Scientific Backends shortcut must exist on category tab ${cat.id}`);
+        }
+
+        // Click Pop Out on a toolkit in a category tab
+        const cgmTab = hub.el.querySelector<HTMLButtonElement>('[data-category="cgm-spectroscopy"]')!;
+        cgmTab.click();
+        const popoutBtn = toolkitsSection.querySelector<HTMLButtonElement>('[data-action="popout-toolkit"]')!;
+        popoutBtn.click();
+        assert.equal(poppedOutToolkits.length, 1);
+
+        // Click Scientific Backends shortcut
+        const shortcutBtn = toolkitsSection.querySelector<HTMLButtonElement>(
+          '.labs-hub-backends-shortcut[data-action="open-backend-settings"]',
+        )!;
+        shortcutBtn.click();
+        assert.equal(openedBackendSettings, 'global');
+
+        // Re-open, filter search to 'cloudy', and verify ArrowDown focuses toolkitsGridEl before gridEl
+        hub.open();
+        const searchInput = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+        searchInput.value = 'cloudy';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+        searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        const topToolkitOpen = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-action="open-toolkit"][data-toolkit-id="cloudy"]',
+        );
+        assert.equal(document.activeElement, topToolkitOpen);
+
+        // Press Enter from search -> triggers open-toolkit on top toolkit
+        searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert.deepEqual(openedToolkits, ['cloudy']);
+      } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('cleans up subscribeShowExplanations on destroy, guards open() rAF, and prevents close({ restoreFocus: false }) or Escape focus steal', async () => {
+    await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      const openerBtn = document.createElement('button');
+      openerBtn.textContent = 'Open Labs';
+      document.body.appendChild(openerBtn);
+
+      const externalBtn = document.createElement('button');
+      externalBtn.textContent = 'External Target';
+      document.body.appendChild(externalBtn);
+
+      const hub = new LabsHubModal(createStubActions());
+      document.body.appendChild(hub.el);
+
+      try {
+        // 1. Rapid open() -> close({ restoreFocus: false }) must not focus searchInput or steal focus back to opener on rAF
+        openerBtn.focus();
+        hub.open();
+        assert.equal(hub.isOpen(), true);
+        externalBtn.focus();
+        hub.close({ restoreFocus: false });
+        assert.equal(hub.isOpen(), false);
+
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(
+          document.activeElement,
+          externalBtn,
+          'close({ restoreFocus: false }) and open() rAF guard must not focus searchInput or openerBtn',
+        );
+
+        // 2. Escape closes via ModalFocusTrap and restores focus to openerBtn
+        openerBtn.focus();
+        hub.open();
+        const searchInput = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+        searchInput.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        assert.equal(hub.isOpen(), false);
+        assert.equal(document.activeElement, openerBtn);
+
+        // 3. destroy() must unsubscribe subscribeShowExplanations (no leak / no DOM mutation after destroy)
+        const explainerToggleBtn = hub.el.querySelector<HTMLButtonElement>('[data-action="toggle-explanations"]')!;
+        const initialPressed = explainerToggleBtn.getAttribute('aria-pressed');
+        let calls = 0;
+        const probeUnsub = subscribeShowExplanations(() => {
+          calls += 1;
+        });
+        hub.destroy();
+        writeShowExplanationsPreference(initialPressed !== 'true');
+        assert.equal(calls, 1);
+        assert.equal(
+          explainerToggleBtn.getAttribute('aria-pressed'),
+          initialPressed,
+          'Destroyed LabsHubModal must no longer react to showExplanations changes',
+        );
+        probeUnsub();
+      } finally {
+        hub.destroy();
       }
     });
   });

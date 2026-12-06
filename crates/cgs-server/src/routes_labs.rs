@@ -966,7 +966,7 @@ pub fn mount_science_lab_routes(
 pub mod toolkit_upload_api {
     // Bounded, path-safe user dataset upload & inspection endpoint for RT and simulation toolkits.
     //
-    // `POST /api/toolkits/upload-inspect?toolkit=<id>&filename=<name>`
+    // `POST /api/toolkit-upload/inspect?toolkit=<id>&filename=<name>`
     // - Accepts raw file bytes up to [`MAX_TOOLKIT_UPLOAD_BYTES`] (64 MiB).
     // - Validates toolkit slug, sanitizes filename, checks extension allowlist, and writes the
     //   uploaded file into `<cache_dir>/toolkit_uploads/<toolkit>/<upload_id>/<safe_filename>`.
@@ -1007,6 +1007,12 @@ pub mod toolkit_upload_api {
     const MAX_GZIP_FITS_INSPECT_BYTES: usize = 2 * 1024 * 1024;
     /// Timeout for bounded read-only `h5py` HDF5 header inspection.
     const HDF5_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Total retained disk budget across `<cache_dir>/toolkit_uploads`.
+    const MAX_TOOLKIT_UPLOADS_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+    /// Maximum retained upload directories under `<cache_dir>/toolkit_uploads`.
+    const MAX_TOOLKIT_UPLOADS_COUNT: usize = 32;
+    /// Retention TTL for staged uploads under `<cache_dir>/toolkit_uploads`.
+    const TOOLKIT_UPLOAD_TTL: Duration = Duration::from_secs(3600);
 
     static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1152,6 +1158,101 @@ pub mod toolkit_upload_api {
         format!("up-{ts}-{seq}")
     }
 
+    fn dir_size_and_mtime(dir: &Path) -> (u64, SystemTime) {
+        let mut total = 0u64;
+        let mut latest = std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        if mtime > latest {
+                            latest = mtime;
+                        }
+                    }
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    } else if meta.is_dir() {
+                        let (sub_bytes, sub_mtime) = dir_size_and_mtime(&path);
+                        total = total.saturating_add(sub_bytes);
+                        if sub_mtime > latest {
+                            latest = sub_mtime;
+                        }
+                    }
+                }
+            }
+        }
+        (total, latest)
+    }
+
+    /// Prune expired and excess upload directories under `<cache_dir>/toolkit_uploads`
+    /// so unreferenced uploads never accumulate unboundedly on disk.
+    pub fn prune_toolkit_uploads(
+        uploads_root: &Path,
+        max_total_bytes: u64,
+        max_entries: usize,
+        max_age: Duration,
+    ) {
+        let Ok(toolkit_dirs) = std::fs::read_dir(uploads_root) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut retained: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for tk_entry in toolkit_dirs.flatten() {
+            let tk_path = tk_entry.path();
+            if !tk_path.is_dir() {
+                continue;
+            }
+            let Ok(upload_dirs) = std::fs::read_dir(&tk_path) else {
+                continue;
+            };
+            for up_entry in upload_dirs.flatten() {
+                let up_path = up_entry.path();
+                if !up_path.is_dir() {
+                    continue;
+                }
+                let (bytes, mtime) = dir_size_and_mtime(&up_path);
+                let age = now.duration_since(mtime).unwrap_or_default();
+                if age >= max_age {
+                    let _ = std::fs::remove_dir_all(&up_path);
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(bytes);
+                retained.push((mtime, up_path, bytes));
+            }
+            if std::fs::read_dir(&tk_path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(&tk_path);
+            }
+        }
+
+        // Oldest-first eviction to respect both total disk quota and entry count.
+        retained.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut remaining_count = retained.len();
+        for (_, up_path, bytes) in retained {
+            if total_bytes <= max_total_bytes && remaining_count <= max_entries {
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&up_path);
+            total_bytes = total_bytes.saturating_sub(bytes);
+            remaining_count = remaining_count.saturating_sub(1);
+            if let Some(parent) = up_path.parent() {
+                if std::fs::read_dir(parent)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+    }
+
     /// Parse a FITS 80-byte card block (primary HDU) in pure Rust.
     pub fn parse_fits_primary_header(bytes: &[u8]) -> Result<FitsHduInfo, String> {
         if bytes.len() < 80 {
@@ -1171,8 +1272,10 @@ pub mod toolkit_upload_api {
         let max_cards = (bytes.len() / 80).min(1024);
         for i in 0..max_cards {
             let card = &bytes[i * 80..(i + 1) * 80];
-            let key_cow = String::from_utf8_lossy(&card[..8]);
-            let key = key_cow.trim();
+            // Slice raw 80-byte FITS columns before lossy UTF-8 conversion so invalid bytes
+            // expanding to U+FFFD cannot shift byte offsets 8/10 across char boundaries.
+            let key_lossy = String::from_utf8_lossy(&card[..8]);
+            let key = key_lossy.trim();
             if key == "END" {
                 found_end = true;
                 break;
@@ -1180,8 +1283,8 @@ pub mod toolkit_upload_api {
             if key.is_empty() || key == "COMMENT" || key == "HISTORY" || &card[8..10] != b"= " {
                 continue;
             }
-            let raw_val_cow = String::from_utf8_lossy(&card[10..]);
-            let raw_val = raw_val_cow.trim();
+            let raw_val_lossy = String::from_utf8_lossy(&card[10..]);
+            let raw_val = raw_val_lossy.trim();
             let val_str = if let Some(rest) = raw_val.strip_prefix('\'') {
                 // Quoted FITS string value
                 rest.split('\'').next().unwrap_or("").trim().to_string()
@@ -1248,6 +1351,18 @@ pub mod toolkit_upload_api {
         })
     }
 
+    fn truncate_preview_line(line: &str, max_bytes: usize) -> String {
+        let trimmed = line.trim_end();
+        if trimmed.len() <= max_bytes {
+            return trimmed.to_string();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
+
     fn inspect_text_content(
         text: &str,
         format: &str,
@@ -1256,18 +1371,7 @@ pub mod toolkit_upload_api {
         let preview_lines: Vec<String> = lines
             .iter()
             .take(12)
-            .map(|l| {
-                let trimmed = l.trim_end();
-                if trimmed.len() > 200 {
-                    let mut end = 200;
-                    while end > 0 && !trimmed.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}...", &trimmed[..end])
-                } else {
-                    trimmed.to_string()
-                }
-            })
+            .map(|l| truncate_preview_line(l, 200))
             .collect();
 
         let mut detected = Map::new();
@@ -2077,13 +2181,17 @@ pub mod toolkit_upload_api {
         let sha256 = cgs_core::derived_cache::sha256_hex(&body);
         let upload_id = next_upload_id();
 
+        // Evict expired or over-quota staged uploads before storing the incoming file.
+        let uploads_root = state.cache.root().join("toolkit_uploads");
+        prune_toolkit_uploads(
+            &uploads_root,
+            MAX_TOOLKIT_UPLOADS_TOTAL_BYTES.saturating_sub(body.len() as u64),
+            MAX_TOOLKIT_UPLOADS_COUNT.saturating_sub(1),
+            TOOLKIT_UPLOAD_TTL,
+        );
+
         // Persist into confined cache directory before any external inspection.
-        let dir = state
-            .cache
-            .root()
-            .join("toolkit_uploads")
-            .join(&toolkit)
-            .join(&upload_id);
+        let dir = uploads_root.join(&toolkit).join(&upload_id);
         if let Err(err) = std::fs::create_dir_all(&dir) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2622,6 +2730,102 @@ pub mod toolkit_upload_api {
         }
 
         #[tokio::test]
+        async fn upload_inspect_handles_multibyte_utf8_preview_truncation_and_non_ascii_fits_cards() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            // 1. Multi-byte UTF-8 characters (`Å`, `μ`, `α`, `—`) crossing byte 200 in CSV preview line.
+            let prefix = "a".repeat(199);
+            let csv = format!("col1,col2\n{prefix}Åμα—trailing_data,42.5\n");
+            let csv_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=cloudy&filename=utf8_boundary.csv")
+                .body(Body::from(csv))
+                .unwrap();
+            let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+            assert_eq!(csv_resp.status(), StatusCode::OK);
+            let csv_val: Value =
+                serde_json::from_slice(&csv_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let preview = csv_val["preview_lines"]
+                .as_array()
+                .expect("preview_lines array");
+            assert_eq!(preview.len(), 2);
+            let second_line = preview[1].as_str().expect("second preview line");
+            assert!(second_line.ends_with("..."));
+            assert!(second_line.len() <= 203);
+            assert!(second_line.starts_with(&prefix));
+
+            // 2. FITS primary header with non-ASCII / invalid UTF-8 bytes in bytes 0..10 of a card.
+            let mut fits_bytes = make_minimal_fits(16, 16, "HALO_UTF8");
+            // Insert a card before END (at card index 7) with invalid UTF-8 in bytes 0..10.
+            let mut bad_card = [b' '; 80];
+            bad_card[0..10].copy_from_slice(&[0xFF, 0xFE, b'K', b'E', b'Y', 0x80, b' ', b' ', 0xC3, b' ']);
+            bad_card[10..17].copy_from_slice(b"ignored");
+            let end_offset = 7 * 80;
+            fits_bytes.splice(end_offset..end_offset, bad_card);
+            // Keep FITS 2880-byte block alignment
+            while !fits_bytes.len().is_multiple_of(2880) {
+                fits_bytes.push(b' ');
+            }
+
+            let parsed = parse_fits_primary_header(&fits_bytes).expect("FITS parse must not fail or panic");
+            assert_eq!(parsed.naxis, Some(2));
+            assert_eq!(parsed.dims, vec![16, 16]);
+
+            let fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=rascas&filename=nonascii_card.fits")
+                .body(Body::from(fits_bytes))
+                .unwrap();
+            let fits_resp = app.oneshot(fits_req).await.unwrap();
+            assert_eq!(fits_resp.status(), StatusCode::OK);
+            let fits_val: Value =
+                serde_json::from_slice(&fits_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(fits_val["fits_hdus"][0]["dims"], serde_json::json!([16, 16]));
+            assert_eq!(fits_val["detected_params"]["redshift"], 2.35);
+        }
+
+        #[test]
+        fn prune_toolkit_uploads_evicts_expired_and_over_quota_uploads() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-prune");
+            let uploads_root = tmp.join("toolkit_uploads");
+            let tk_dir = uploads_root.join("cloudy");
+
+            let d1 = tk_dir.join("up-1");
+            let d2 = tk_dir.join("up-2");
+            let d3 = tk_dir.join("up-3");
+            std::fs::create_dir_all(&d1).unwrap();
+            std::fs::write(d1.join("a.csv"), vec![b'a'; 600]).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+
+            std::fs::create_dir_all(&d2).unwrap();
+            std::fs::write(d2.join("b.csv"), vec![b'b'; 600]).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+
+            std::fs::create_dir_all(&d3).unwrap();
+            std::fs::write(d3.join("c.csv"), vec![b'c'; 600]).unwrap();
+
+            // 1. Quota cap of 1250 bytes + max_entries 10 should evict oldest (up-1) only.
+            prune_toolkit_uploads(&uploads_root, 1250, 10, Duration::from_secs(3600));
+            assert!(!d1.exists(), "oldest upload exceeding byte quota must be evicted");
+            assert!(d2.exists(), "newer upload within quota must remain");
+            assert!(d3.exists(), "newest upload within quota must remain");
+
+            // 2. Count cap of 1 should evict up-2 and keep up-3.
+            prune_toolkit_uploads(&uploads_root, 10_000, 1, Duration::from_secs(3600));
+            assert!(!d2.exists(), "older upload exceeding count cap must be evicted");
+            assert!(d3.exists(), "newest upload within count cap must remain");
+
+            // 3. TTL expiration (max_age = 0) should evict remaining upload and empty toolkit dir.
+            prune_toolkit_uploads(&uploads_root, 10_000, 10, Duration::ZERO);
+            assert!(!d3.exists(), "expired upload must be evicted");
+            assert!(!tk_dir.exists(), "empty toolkit dir must be cleaned up");
+        }
+
+        #[tokio::test]
         async fn upload_inspect_handles_non_utf8_fits_cards_and_multibyte_text_preview_without_panicking() {
             let tmp = crate::test_temp::unique_test_dir("toolkit-upload-utf8-bounds");
             let state = AppState::new(tmp.clone(), tmp.join("ui"));
@@ -2649,7 +2853,7 @@ pub mod toolkit_upload_api {
             push_raw_card(b"NAXIS2  =                   16");
             push_raw_card(b"OBJECT  = 'HALO_\xff_TEST'");
             push_raw_card(b"END");
-            while fits_bytes.len() % 2880 != 0 {
+            while !fits_bytes.len().is_multiple_of(2880) {
                 fits_bytes.push(b' ');
             }
 
