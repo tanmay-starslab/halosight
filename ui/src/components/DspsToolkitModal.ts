@@ -711,15 +711,22 @@ export class DspsToolkitModal {
     this.runAbortController = null;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.abortPendingRequests();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!this.isOpen) return;
     this.isOpen = false;
     this.overlay?.classList.remove('open');
     this.overlay?.setAttribute('aria-hidden', 'true');
-    uisfx.play('popover-close');
-    this.previouslyFocused?.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      this.previouslyFocused?.focus();
+    }
     this.previouslyFocused = null;
   }
 

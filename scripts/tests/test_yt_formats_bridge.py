@@ -311,6 +311,43 @@ class YtFormatsTest(unittest.TestCase):
         _, arr = _cgs1_arrays(out)
         np.testing.assert_allclose(arr["x_hi"], 0.25, rtol=1e-5)
 
+    def test_offline_tipsy_binary_loads_via_yt(self):
+        path = fx.write_tipsy_binary(os.path.join(self.tmp.name, "tipsy"), box_kpc=80.0)
+        rc, out, err = _run_bridge(path)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(tipsy)", err)
+        code_type, arr = _cgs1_arrays(out)
+        self.assertEqual(code_type, bridge.YT_GENERIC_CODE_TYPE)
+        self.assertEqual(len(arr["x_kpc"]), 1000)
+        np.testing.assert_allclose(arr["vx_kms"], 25.0, rtol=1e-4)
+
+    def test_inspect_path_yt_backed_formats_accurate_and_no_fabricated_boxsize(self):
+        flash_path = fx.write_flash_astro(os.path.join(self.tmp.name, "ins_flash"), box_kpc=80.0)
+        amrex_path = fx.write_amrex_plotfile(os.path.join(self.tmp.name, "ins_amrex"), box_kpc=80.0)
+        cholla_path = fx.write_cholla_hdf5(os.path.join(self.tmp.name, "ins_cholla"), box_kpc=80.0)
+        ytdata_path = fx.write_ytdata_with_hi(os.path.join(self.tmp.name, "ins_ytdata"), box_kpc=80.0)
+        gadget_path = fx.write_gadget_multi(os.path.join(self.tmp.name, "ins_gadget"), box_kpc=80.0)
+        tipsy_path = fx.write_tipsy_binary(os.path.join(self.tmp.name, "ins_tipsy"), box_kpc=80.0)
+
+        cases = [
+            (flash_path, "FLASH", 8**3, "dens"),
+            (amrex_path, "AMReX/BoxLib", 8**3, "density"),
+            (cholla_path, "Cholla", 8**3, "density"),
+            (ytdata_path, "ytdata", 8**3, "density"),
+            (gadget_path, "Gadget-binary", 1000, None),
+            (tipsy_path, "tipsy", None, None),
+        ]
+        for p, expected_code, expected_gas, expected_field in cases:
+            with self.subTest(code=expected_code):
+                info = bridge.inspect_path(p)
+                self.assertEqual(info["sim_code"], expected_code)
+                self.assertAlmostEqual(info["box_size_kpc"], 80.0, places=3)
+                self.assertNotAlmostEqual(info["box_size_kpc"], 1000.0, places=1)
+                if expected_gas is not None:
+                    self.assertEqual(info["gas_count"], expected_gas)
+                if expected_field is not None:
+                    self.assertIn(expected_field, info["gas_fields"])
+
 
 SAMPLES = {
     "Sedov_3d/sedov_hdf5_chk_0003": "flash_hdf5",

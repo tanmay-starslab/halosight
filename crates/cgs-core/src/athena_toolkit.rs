@@ -9,6 +9,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -284,7 +285,7 @@ impl AthenaRunRequest {
                 t_end: 0.80,
                 b0: 0.0,
                 perturbation: 0.05,
-                max_steps: 500,
+                max_steps: 1000,
             },
         }
     }
@@ -373,6 +374,13 @@ pub struct AthenaPlutoBridgeStatus {
     pub athena_version: Option<String>,
     pub pluto_available: bool,
     pub pluto_version: Option<String>,
+    pub athena_read_available: bool,
+    pub athena_read_version: Option<String>,
+    pub pypluto_available: bool,
+    pub pypluto_version: Option<String>,
+    pub yt_available: bool,
+    pub yt_version: Option<String>,
+    pub yt_env_group: Option<String>,
     pub external_bridge_ready: bool,
     pub install_hint: String,
 }
@@ -443,6 +451,11 @@ pub fn validate_and_clamp_request(req: &AthenaRunRequest) -> Result<AthenaRunReq
     };
 
     let cfl_max = if dim == 1 { 0.80 } else { 0.45 };
+    let pert_min = match req.preset {
+        AthenaProblemPreset::SedovTaylorBlast => 0.1,
+        AthenaProblemPreset::KelvinHelmholtz => 0.005,
+        _ => 0.0,
+    };
     let clamped = AthenaRunRequest {
         preset: req.preset,
         run_name: sanitize_identifier(&req.run_name, req.preset.id()),
@@ -454,7 +467,7 @@ pub fn validate_and_clamp_request(req: &AthenaRunRequest) -> Result<AthenaRunReq
         cfl: req.cfl.clamp(0.05, cfl_max),
         t_end: req.t_end.clamp(0.005, 2.5),
         b0: req.b0.clamp(-5.0, 5.0),
-        perturbation: req.perturbation.clamp(0.0, 5.0),
+        perturbation: req.perturbation.clamp(pert_min, 5.0),
         max_steps: req.max_steps.clamp(1, MAX_STEPS_CAP),
     };
     Ok(clamped)
@@ -2060,9 +2073,54 @@ pub fn run_athena_studio(req: &AthenaRunRequest) -> Result<AthenaRunResponse, St
     })
 }
 
+/// Sanitize a Python package version token (no filesystem paths or control chars).
+fn sanitize_py_version(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        .take(48)
+        .collect();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Resolve candidate Athena++ executable names (`ATHENA_EXE` override first, then PATH names).
+pub fn resolve_athena_exe_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::var("ATHENA_EXE") {
+        let trimmed = exe.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.push("athena".to_string());
+    out.push("athena++".to_string());
+    out
+}
+
+/// Resolve candidate PLUTO executable names (`PLUTO_EXE` override first, then PATH name).
+pub fn resolve_pluto_exe_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::var("PLUTO_EXE") {
+        let trimmed = exe.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.push("pluto".to_string());
+    out
+}
+
 /// Run a read-only external binary probe with a strict timeout, killing and
-/// reaping the child process if it exceeds `timeout`.
+/// reaping the child process if it exceeds `timeout`. Requires zero exit status.
 fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (bool, Option<String>) {
+    if timeout.is_zero() {
+        return (false, None);
+    }
     let mut cmd = Command::new(program);
     cmd.args(args);
     let Ok(output) =
@@ -2070,29 +2128,102 @@ fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (boo
     else {
         return (false, None);
     };
+    if !output.status.success() {
+        return (false, None);
+    }
     let mut out = String::from_utf8_lossy(&output.stdout).into_owned();
     if out.trim().is_empty() {
         out = String::from_utf8_lossy(&output.stderr).into_owned();
     }
     let version = sanitize_version_token(&out);
-    (output.status.success() || version.is_some(), version)
+    (true, version)
 }
 
-static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, AthenaPlutoBridgeStatus)>>> =
-    OnceLock::new();
-
-/// Cached (60s TTL), bounded-timeout (<= 3s total) probe for local Athena++ and PLUTO binaries.
-/// Never exposes raw host filesystem paths or `sys.executable`.
-pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
-    let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
-            }
-        }
+fn probe_python_modules_version(
+    python_bin: &str,
+    isolate_managed: bool,
+    modules: &[&str],
+    timeout: Duration,
+) -> HashMap<String, (bool, Option<String>)> {
+    let mut results = HashMap::new();
+    if timeout.is_zero() || python_bin.trim().is_empty() || modules.is_empty() {
+        return results;
     }
+    const PROBE_PY: &str = r#"
+import importlib.metadata as m, importlib.util as u, json, sys
+out = {}
+for mod in sys.argv[1:]:
+    try:
+        spec = u.find_spec(mod)
+    except Exception:
+        spec = None
+    if spec is None:
+        out[mod] = [False, None]
+        continue
+    ver = None
+    for dist in (mod, mod.replace("_", "-"), mod.lower()):
+        try:
+            ver = m.version(dist)
+            if ver:
+                break
+        except Exception:
+            pass
+    out[mod] = [True, ver]
+print(json.dumps(out))
+"#;
+    let mut cmd = Command::new(python_bin);
+    if isolate_managed {
+        cmd.arg("-I");
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+    cmd.arg("-c").arg(PROBE_PY).args(modules);
+    let Ok(output) =
+        crate::subprocess_probe::run_bounded_command_timeout(&mut cmd, timeout, 8192, 4096)
+    else {
+        return results;
+    };
+    if !output.status.success() {
+        return results;
+    }
+    let Ok(parsed) = serde_json::from_slice::<HashMap<String, (bool, Option<String>)>>(&output.stdout)
+    else {
+        return results;
+    };
+    for (mod_name, (ok, raw_ver)) in parsed {
+        let ver = if ok {
+            raw_ver.as_deref().and_then(sanitize_py_version)
+        } else {
+            None
+        };
+        results.insert(mod_name, (ok, ver));
+    }
+    results
+}
 
+#[derive(Debug, Clone)]
+struct CachedBridgeStatus {
+    captured_at: Instant,
+    cache_key: String,
+    status: AthenaPlutoBridgeStatus,
+}
+
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<CachedBridgeStatus>>> = OnceLock::new();
+
+fn detect_athena_pluto_bridge_inner(
+    athena_candidates: &[String],
+    pluto_candidates: &[String],
+    default_python: Option<&str>,
+    yt_python: Option<&str>,
+    yt_env_group: Option<&str>,
+) -> AthenaPlutoBridgeStatus {
     let probe_start = Instant::now();
     let probe_with_budget = |program: &str, args: &[&str]| -> (bool, Option<String>) {
         let remaining = PROBE_TOTAL_BUDGET.saturating_sub(probe_start.elapsed());
@@ -2100,17 +2231,72 @@ pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
         probe_binary_version(program, args, budget)
     };
 
-    let (athena_ok, athena_ver) = {
-        let (ok1, v1) = probe_with_budget("athena", &["-v"]);
-        if ok1 {
-            (ok1, v1)
-        } else {
-            probe_with_budget("athena++", &["-v"])
+    let (mut athena_ok, mut athena_ver) = (false, None);
+    for prog in athena_candidates {
+        let (ok, ver) = probe_with_budget(prog, &["-v"]);
+        if ok {
+            athena_ok = true;
+            athena_ver = ver;
+            break;
         }
-    };
-    let (pluto_ok, pluto_ver) = probe_with_budget("pluto", &["-v"]);
+    }
 
-    let status = AthenaPlutoBridgeStatus {
+    let (mut pluto_ok, mut pluto_ver) = (false, None);
+    for prog in pluto_candidates {
+        let (ok, ver) = probe_with_budget(prog, &["-v"]);
+        if ok {
+            pluto_ok = true;
+            pluto_ver = ver;
+            break;
+        }
+    }
+
+    let default_py = default_python.unwrap_or("python3");
+    let remaining = PROBE_TOTAL_BUDGET.saturating_sub(probe_start.elapsed());
+    let mut py_mods = if yt_env_group.is_none() && yt_python.is_none_or(|yp| yp == default_py) {
+        probe_python_modules_version(
+            default_py,
+            false,
+            &["athena_read", "pyPLUTO", "yt"],
+            remaining.min(PROBE_TIMEOUT),
+        )
+    } else {
+        probe_python_modules_version(
+            default_py,
+            false,
+            &["athena_read", "pyPLUTO"],
+            remaining.min(PROBE_TIMEOUT),
+        )
+    };
+
+    if yt_env_group.is_some() || yt_python.is_some_and(|yp| yp != default_py) {
+        if let Some(yp) = yt_python.or(default_python) {
+            let rem_yt = PROBE_TOTAL_BUDGET.saturating_sub(probe_start.elapsed());
+            let yt_map = probe_python_modules_version(
+                yp,
+                yt_env_group.is_some(),
+                &["yt"],
+                rem_yt.min(PROBE_TIMEOUT),
+            );
+            if let Some(entry) = yt_map.get("yt") {
+                py_mods.insert("yt".to_string(), entry.clone());
+            }
+        }
+    }
+
+    let (athena_read_ok, athena_read_ver) = py_mods
+        .get("athena_read")
+        .cloned()
+        .unwrap_or((false, None));
+    let (pypluto_ok, pypluto_ver) = py_mods.get("pyPLUTO").cloned().unwrap_or((false, None));
+    let (yt_ok, yt_ver) = py_mods.get("yt").cloned().unwrap_or((false, None));
+    let reported_yt_group = if yt_ok {
+        yt_env_group.map(ToString::to_string)
+    } else {
+        None
+    };
+
+    AthenaPlutoBridgeStatus {
         toolkit_id: "athena".to_string(),
         native_engine: "cgs-core::athena_toolkit (Rust FV-MHD)".to_string(),
         native_available: true,
@@ -2118,14 +2304,76 @@ pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
         athena_version: athena_ver,
         pluto_available: pluto_ok,
         pluto_version: pluto_ver,
-        external_bridge_ready: athena_ok || pluto_ok,
-        install_hint: "git clone https://github.com/PrincetonUniversity/athena.git && python configure.py --prob shock_tube -b --flux hlld".to_string(),
-    };
+        athena_read_available: athena_read_ok,
+        athena_read_version: athena_read_ver,
+        pypluto_available: pypluto_ok,
+        pypluto_version: pypluto_ver,
+        yt_available: yt_ok,
+        yt_version: yt_ver,
+        yt_env_group: reported_yt_group,
+        external_bridge_ready: athena_ok || pluto_ok || athena_read_ok || pypluto_ok,
+        install_hint: "Install managed 'cgm' env for yt (.athdf post-processing), or install Athena++ (vis/python/athena_read.py) / PLUTO locally and set ATHENA_EXE / PLUTO_EXE.".to_string(),
+    }
+}
+
+/// Cached (60s TTL), bounded-timeout (<= 3s total) probe for local Athena++ / PLUTO binaries
+/// and Python readers (`athena_read`, `pyPLUTO`, and `yt` in the managed `cgm` env when installed).
+/// Never exposes raw host filesystem paths or `sys.executable`.
+pub fn detect_athena_pluto_bridge_with_python(
+    default_python: Option<&str>,
+    yt_python: Option<&str>,
+    yt_env_group: Option<&str>,
+    refresh: bool,
+) -> AthenaPlutoBridgeStatus {
+    let athena_candidates = resolve_athena_exe_candidates();
+    let pluto_candidates = resolve_pluto_exe_candidates();
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}",
+        athena_candidates.join(","),
+        pluto_candidates.join(","),
+        default_python.unwrap_or(""),
+        yt_python.unwrap_or(""),
+        yt_env_group.unwrap_or("")
+    );
+
+    let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.cache_key == cache_key && cached.captured_at.elapsed() < BRIDGE_CACHE_TTL
+                {
+                    return cached.status.clone();
+                }
+            }
+        }
+    }
+
+    let status = detect_athena_pluto_bridge_inner(
+        &athena_candidates,
+        &pluto_candidates,
+        default_python,
+        yt_python,
+        yt_env_group,
+    );
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some(CachedBridgeStatus {
+            captured_at: Instant::now(),
+            cache_key,
+            status: status.clone(),
+        });
     }
     status
+}
+
+/// Cached (60s TTL), bounded-timeout (<= 3s total) probe for local Athena++ and PLUTO binaries.
+/// Never exposes raw host filesystem paths or `sys.executable`.
+pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
+    let fallback_py = std::env::var("CGS_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    detect_athena_pluto_bridge_with_python(fallback_py.as_deref(), None, None, false)
 }
 
 #[cfg(test)]
@@ -2221,14 +2469,95 @@ mod tests {
 
     #[test]
     fn kelvin_helmholtz_2d_conserves_mass_and_energy_and_grows_vorticity() {
-        let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
-        req.t_end = 0.4;
-        let resp = run_athena_studio(&req).expect("Kelvin-Helmholtz 2D should succeed");
+        let req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
+        let resp = run_athena_studio(&req).expect("unmodified default Kelvin-Helmholtz 2D should succeed");
         assert_eq!(resp.dimensions, 2);
+        assert!(
+            resp.diagnostics.reached_t_end,
+            "default KelvinHelmholtz preset must reach t_end={} within max_steps={} (reached t={})",
+            resp.config.t_end,
+            resp.config.max_steps,
+            resp.diagnostics.time_reached
+        );
         assert!(resp.diagnostics.mass_rel_error < 1e-10);
         assert!(resp.diagnostics.energy_rel_error < 1e-10);
         assert!(resp.diagnostics.kinetic_energy > 0.1);
         assert!(resp.diagnostics.thermal_energy > 1.0);
+    }
+
+    #[test]
+    fn perturbation_clamping_matches_exported_decks_in_2d_presets() {
+        let mut sedov_req = AthenaRunRequest::from_preset(AthenaProblemPreset::SedovTaylorBlast);
+        sedov_req.perturbation = 0.0;
+        let sedov_resp = run_athena_studio(&sedov_req).expect("clamped Sedov-Taylor should succeed");
+        assert!(
+            (sedov_resp.config.perturbation - 0.1).abs() < 1e-12,
+            "expected Sedov perturbation clamped to 0.1, got {}",
+            sedov_resp.config.perturbation
+        );
+        assert!(sedov_resp.athinput.contains("amp        = 0.1000"));
+        assert!(sedov_resp.pluto_ini.contains("PERTURBATION     0.1000"));
+
+        let mut kh_req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
+        kh_req.perturbation = 0.0;
+        kh_req.max_steps = 50;
+        let kh_resp = run_athena_studio(&kh_req).expect("clamped KH should succeed");
+        assert!(
+            (kh_resp.config.perturbation - 0.005).abs() < 1e-12,
+            "expected KH perturbation clamped to 0.005, got {}",
+            kh_resp.config.perturbation
+        );
+        assert!(kh_resp.athinput.contains("amp        = 0.0050"));
+        assert!(kh_resp.pluto_ini.contains("PERTURBATION     0.0050"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_probe_rejects_nonzero_exit_with_digits_and_accepts_exe_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("athena-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fail_script = dir.join("fake_athena_fail.sh");
+        std::fs::write(&fail_script, "#!/bin/sh\necho \"Error 42: invalid flag -v\" >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ok_fail, ver_fail) = probe_binary_version(
+            fail_script.to_str().unwrap(),
+            &["-v"],
+            Duration::from_secs(2),
+        );
+        assert!(!ok_fail, "non-zero exit with digits in stderr must not report available");
+        assert!(ver_fail.is_none());
+
+        let ok_script = dir.join("fake_athena_ok.sh");
+        std::fs::write(&ok_script, "#!/bin/sh\necho \"Athena++ version 24.0\"\nexit 0\n").unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ok_good, ver_good) = probe_binary_version(
+            ok_script.to_str().unwrap(),
+            &["-v"],
+            Duration::from_secs(2),
+        );
+        assert!(ok_good);
+        assert_eq!(ver_good.as_deref(), Some("24.0"));
+
+        let status = detect_athena_pluto_bridge_inner(
+            &[ok_script.to_string_lossy().into_owned()],
+            &[fail_script.to_string_lossy().into_owned()],
+            None,
+            None,
+            None,
+        );
+        assert!(status.athena_available);
+        assert_eq!(status.athena_version.as_deref(), Some("24.0"));
+        assert!(!status.pluto_available);
+        assert!(status.pluto_version.is_none());
+        assert!(status.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

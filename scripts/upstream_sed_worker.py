@@ -14,9 +14,11 @@ Invoked by `crates/cgs-server/src/upstream_sed_api.rs` in one of three modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import importlib
 import importlib.metadata
+import io
 import json
 import math
 import os
@@ -61,7 +63,7 @@ PROBED_PACKAGES: List[Dict[str, Any]] = [
     },
     {
         "name": "prospect",
-        "import_names": ["prospect", "prospector"],
+        "import_names": ["prospect"],
         "display_name": "Prospector (Bayesian SED)",
         "category": "sed_modeling",
         "install_command": "pip install astro-prospector",
@@ -182,7 +184,8 @@ def probe_package(import_names: Sequence[str]) -> Tuple[bool, Optional[str]]:
     """Probe whether any of `import_names` is installed and return (installed, version)."""
     for mod_name in import_names:
         try:
-            mod = importlib.import_module(mod_name)
+            with contextlib.redirect_stdout(sys.stderr):
+                mod = importlib.import_module(mod_name)
             version = getattr(mod, "__version__", None)
             if not version:
                 try:
@@ -2479,6 +2482,45 @@ def run_dsps_upstream(
     nautilus_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute real upstream DSPS + JAX differentiable SPS on user photometry or 1D spectrum."""
+    with contextlib.redirect_stdout(sys.stderr):
+        return _run_dsps_upstream_inner(
+            clean_pts=clean_pts,
+            data_kind=data_kind,
+            priors=priors,
+            sampler_req=sampler_req,
+            emcee_installed=emcee_installed,
+            emcee_version=emcee_version,
+            dynesty_installed=dynesty_installed,
+            dynesty_version=dynesty_version,
+            n_walkers=n_walkers,
+            n_steps=n_steps,
+            seed=seed,
+            engine_version=engine_version,
+            ssp_file=ssp_file,
+            allowed_roots=allowed_roots,
+            nautilus_installed=nautilus_installed,
+            nautilus_version=nautilus_version,
+        )
+
+
+def _run_dsps_upstream_inner(
+    clean_pts: List[Dict[str, Any]],
+    data_kind: str,
+    priors: Dict[str, List[float]],
+    sampler_req: str,
+    emcee_installed: bool,
+    emcee_version: Optional[str],
+    dynesty_installed: bool,
+    dynesty_version: Optional[str],
+    n_walkers: int,
+    n_steps: int,
+    seed: int,
+    engine_version: Optional[str],
+    ssp_file: Optional[str] = None,
+    allowed_roots: Optional[Sequence[str]] = None,
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
+) -> Dict[str, Any]:
     try:
         import jax.numpy as jnp  # type: ignore[import-not-found]
         import dsps  # type: ignore[import-not-found]
@@ -2864,12 +2906,11 @@ def run_ppxf_upstream(
             f"Upstream pPXF requires at least 16 spectral channels (got {len(clean_pts)})."
         )
 
-    import contextlib
-    import io
-
+    quiet = io.StringIO()
     try:
-        from ppxf.ppxf import ppxf as ppxf_cls  # type: ignore[import-not-found]
-        import ppxf.ppxf_util as ppxf_util  # type: ignore[import-not-found]
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            from ppxf.ppxf import ppxf as ppxf_cls  # type: ignore[import-not-found]
+            import ppxf.ppxf_util as ppxf_util  # type: ignore[import-not-found]
     except Exception as exc:
         raise UpstreamEngineUnavailableError(f"Failed to import ppxf: {exc}") from exc
 
@@ -2886,7 +2927,6 @@ def run_ppxf_upstream(
     if lam_range[1] <= lam_range[0]:
         raise UpstreamEngineUnavailableError("pPXF requires strictly increasing wavelengths.")
 
-    quiet = io.StringIO()
     try:
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             galaxy, log_lam, velscale = ppxf_util.log_rebin(lam_range, flux_ujy)
@@ -3509,20 +3549,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    real_stdout = sys.stdout
     try:
-        if args.mode == "status":
-            result = handle_status()
-        else:
-            raw = sys.stdin.read().strip()
-            payload = json.loads(raw) if raw else {}
-            if not isinstance(payload, dict):
-                raise ValueError("Input JSON payload must be an object")
-            if args.mode == "load-photometry":
-                result = handle_load_photometry(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.mode == "status":
+                result = handle_status()
             else:
-                result = handle_run(payload)
-        sys.stdout.write(json.dumps(result, allow_nan=False))
-        sys.stdout.flush()
+                raw = sys.stdin.read().strip()
+                payload = json.loads(raw) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Input JSON payload must be an object")
+                if args.mode == "load-photometry":
+                    result = handle_load_photometry(payload)
+                else:
+                    result = handle_run(payload)
+        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")

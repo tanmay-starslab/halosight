@@ -568,7 +568,6 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
         "camb-class" => "camb",
-        "smart" => "smart-astro",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",

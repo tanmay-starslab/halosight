@@ -36,7 +36,7 @@ UPSTREAM_RUNNER_RS = REPO_ROOT / "crates" / "cgs-server" / "src" / "upstream_run
 UI_TOOLKIT_REGISTRY_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts"
 UI_TOOLKIT_IDS_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitIds.ts"
 
-CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".dat", ".csv", ".txt"}
+CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".athdf", ".dat", ".csv", ".txt"}
 VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:\.dev\d+)?$")
 
 

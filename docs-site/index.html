@@ -682,7 +682,16 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
 
           <h3 id="dual-engine-toolkits">46 Dual-Engine Toolkits</h3>
           <p>
-            Every toolkit implements a uniform HTTP contract across <strong>107 <code>/api/toolkits/*</code> routes</strong>
+<<<<<<< HEAD
+            Every toolkit implements a uniform HTTP contract across <strong>108 <code>/api/toolkits/*</code> routes</strong>
+            (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias, upstream, and upload routes). Run computes with the pure-Rust kernel in <code>cgs-core</code>
+            and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
+            a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
+            <code>ppxf</code>, <code>radex</code>, and <code>phoebe</code> can hand the run itself to the upstream package on
+            <code>POST /api/toolkits/&lt;slug&gt;/run</code>. The Upstream workbenches call an installed package where
+            they have a run path for it and report which engine ran in <code>engine_mode</code>.
+=======
+            Every toolkit implements a uniform HTTP contract across <strong>108 <code>/api/toolkits/*</code> routes</strong>
             (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias,
             upstream, and upload routes). Run computes with the deterministic pure-Rust kernel in <code>cgs-core</code>
             (<code>Analytical Preview</code> fallback when optional Python packages are absent) and reports it in
@@ -698,6 +707,7 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             <code>sed</code>, <code>dyn</code>, <code>jax</code>, <code>ppxf</code>, <code>radex</code>,
             <code>cigale</code>). The Upstream workbenches call an installed package where they have a run path for it
             and report which engine ran in <code>engine_mode</code>.
+>>>>>>> origin/main
           </p>
           <div class="table-wrap">
             <table>
@@ -1045,7 +1055,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
             HaloSight's numerical accuracy is continuously verified in CI by <strong>32 Golden Science Validation Benchmarks</strong>
             in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (29 core astrophysics benchmarks held to
             <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
-            alongside 27 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+            alongside 28 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
           </p>
           <div class="table-wrap">
             <table>
@@ -1102,7 +1112,7 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
           </div>
 
           <div class="code-block" data-lang="bash">
-            <pre><code># Run all 32 Golden Science and 27 Toolkit Golden Validation Benchmarks locally
+            <pre><code># Run all 32 Golden Science and 28 Toolkit Golden Validation Benchmarks locally
 cargo test -p cgs-core --test golden_science_benchmarks
 cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
           </div>
