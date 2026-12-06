@@ -9,6 +9,9 @@
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
     "allow-get-embedded-server-config",
     "allow-desktop-update-check",
-    "allow-desktop-update-install"
+    "allow-desktop-update-install",
+    "allow-start-openrouter-oauth-listener",
+    "allow-await-openrouter-oauth-callback",
+    "allow-cancel-openrouter-oauth-listener"
   ]
 }
