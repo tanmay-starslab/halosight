@@ -12,8 +12,8 @@ use cgs_core::{
     SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
 };
 use cgs_server::{
-    default_cache_dir, invoke_local_api_json, serve, toolkit_status_subpath, AppState,
-    CANONICAL_TOOLKIT_SLUGS,
+    default_cache_dir, invoke_local_api_bytes, invoke_local_api_json, invoke_local_api_raw,
+    serve, toolkit_status_subpath, AppState, CANONICAL_TOOLKIT_SLUGS,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::f64::consts::TAU;
@@ -164,6 +164,28 @@ enum Commands {
         /// Ray path length in kpc.
         #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
         length: f64,
+        /// Custom 2-point sightline start x,y,z in kpc (requires --p1; conflicts with --origin/--direction/--length).
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            requires = "p1",
+            conflicts_with_all = ["origin", "direction", "length"]
+        )]
+        p0: Option<String>,
+        /// Custom 2-point sightline end x,y,z in kpc (requires --p0; conflicts with --origin/--direction/--length).
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            requires = "p0",
+            conflicts_with_all = ["origin", "direction", "length"]
+        )]
+        p1: Option<String>,
+        /// Export synthesized 1D spectrum for --export-ion to a FITS (.fits/.fit) or ASCII (.dat/.txt) file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Ion transition to export when --out is provided (default HI).
+        #[arg(long, default_value = "HI")]
+        export_ion: String,
         /// Optional fixed step size in kpc (omit for exact SALSA Voronoi bisector ray-tracing).
         #[arg(long, allow_negative_numbers = true)]
         step_kpc: Option<f64>,
@@ -649,6 +671,10 @@ enum Commands {
     Cluster(Box<ClusterArgs>),
     /// List curated multi-step Agent Orchestrator workflow DAG templates.
     Orchestrator(Box<OrchestratorArgs>),
+    /// Manage app-managed uv Python toolkit environments (status, install, update, repair, remove).
+    Envs(Box<EnvsArgs>),
+    /// List, inspect, and run manifest-backed real-tool labs in managed uv environments.
+    Labs(Box<LabsArgs>),
 }
 
 /// Supported target shells for `cgs completions <shell>`.
@@ -1022,6 +1048,18 @@ struct MapsArgs {
     /// Custom camera line-of-sight basis vector x,y,z (must be paired with --right and --up).
     #[arg(long, allow_hyphen_values = true)]
     los: Option<String>,
+    /// SPH kernel deposition mode (fast, exact_cubic, exact_wendland).
+    #[arg(long)]
+    deposition: Option<String>,
+    /// Use POST /api/export/fits-2d (FITS 4.0 WCS + optional celestial --ra-deg/--dec-deg) when writing FITS.
+    #[arg(long, default_value_t = false)]
+    fits_2d: bool,
+    /// Optional celestial Right Ascension [deg] for FITS 4.0 TAN WCS (--fits-2d).
+    #[arg(long, allow_negative_numbers = true)]
+    ra_deg: Option<f64>,
+    /// Optional celestial Declination [deg] for FITS 4.0 TAN WCS (--fits-2d).
+    #[arg(long, allow_negative_numbers = true)]
+    dec_deg: Option<f64>,
     /// Write rendered map output to a file (.fits/.fit, .csv, or .json).
     #[arg(long)]
     out: Option<PathBuf>,
@@ -1089,6 +1127,9 @@ struct VoxelizeArgs {
     /// Half-width of the cubic volume around halo center in kpc.
     #[arg(long, default_value_t = 180.0, allow_negative_numbers = true)]
     half_width_kpc: f64,
+    /// Write 3D voxelized cube to a FITS 4.0 WCS (.fits/.fit) or JSON (.json) file.
+    #[arg(long)]
+    out: Option<PathBuf>,
     /// Emit full machine-readable JSON summary output.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -1116,6 +1157,96 @@ struct OrchestratorArgs {
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+#[derive(clap::Args)]
+struct EnvsArgs {
+    #[command(subcommand)]
+    command: EnvsSubcommand,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum EnvsSubcommand {
+    /// Show status of all bundled managed uv environments (cgm, sed, dyn, jax).
+    Status {
+        /// Include disk size computation for python and cache directories.
+        #[arg(long, default_value_t = false)]
+        sizes: bool,
+    },
+    /// Install a managed uv environment group.
+    Install { group: String },
+    /// Update a managed uv environment group to the bundled lock.
+    Update { group: String },
+    /// Repair a broken managed uv environment group.
+    Repair { group: String },
+    /// Remove an installed managed uv environment group.
+    Remove { group: String },
+    /// Clear the managed uv download cache.
+    ClearCache,
+}
+
+#[derive(clap::Args)]
+struct LabsArgs {
+    #[command(subcommand)]
+    command: LabsSubcommand,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum LabsSubcommand {
+    /// List all bundled real-tool lab manifests and live upstream availability.
+    List,
+    /// Inspect one lab manifest (inputs, options, actions, and engine probe).
+    Inspect { toolkit: String },
+    /// Run a manifest-backed real upstream toolkit action via POST /api/labs/run.
+    Run {
+        /// Lab toolkit ID (e.g. pyneb).
+        toolkit: String,
+        /// Action ID from the lab manifest (e.g. diagnose).
+        #[arg(long)]
+        action: String,
+        /// Input slot assignment '<slot>=<example|session:...|path:...|local_file>' (repeatable).
+        #[arg(long = "input", value_name = "SLOT=REF_OR_PATH")]
+        inputs: Vec<String>,
+        /// Options JSON object (inline JSON or '@path/to/options.json').
+        #[arg(long)]
+        options: Option<String>,
+        /// Single option override '<key>=<value>' (repeatable; overrides --options).
+        #[arg(long = "opt", value_name = "KEY=VALUE")]
+        opts: Vec<String>,
+        /// Optional lab session ID (8-64 lowercase slug chars).
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Optional job timeout in seconds (clamped to manifest max).
+        #[arg(long)]
+        timeout_s: Option<u64>,
+        /// Export the completed job bundle as a .hslab.zip archive.
+        #[arg(long)]
+        export_zip: Option<PathBuf>,
+        /// Return immediately after queuing instead of waiting for completion.
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+    },
+    /// List recent real-tool lab jobs.
+    Jobs,
+    /// Inspect, view log, export, or cancel a lab job by ID.
+    Job {
+        job_id: String,
+        /// Print the full job log.txt.
+        #[arg(long, default_value_t = false)]
+        log: bool,
+        /// Export the job bundle as a .hslab.zip archive.
+        #[arg(long)]
+        export_zip: Option<PathBuf>,
+        /// Cancel the running or queued job.
+        #[arg(long, default_value_t = false)]
+        cancel: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -1321,6 +1452,15 @@ fn build_maps_request_body(args: &MapsArgs) -> Result<serde_json::Value, CliErro
         }
         req_body["scale"] = serde_json::json!(trimmed);
     }
+    if let Some(dep) = args.deposition.as_deref() {
+        let trimmed = dep.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(
+                "--deposition must not be empty".to_string(),
+            ));
+        }
+        req_body["deposition"] = serde_json::json!(trimmed);
+    }
     match (&args.right, &args.up, &args.los) {
         (None, None, None) => {}
         (Some(r), Some(u), Some(l)) => {
@@ -1333,6 +1473,51 @@ fn build_maps_request_body(args: &MapsArgs) -> Result<serde_json::Value, CliErro
                 "--right, --up, and --los must all be specified together".to_string(),
             ));
         }
+    }
+    Ok(req_body)
+}
+
+fn build_fits_2d_request_body(args: &MapsArgs) -> Result<serde_json::Value, CliError> {
+    let mut req_body = serde_json::json!({
+        "field": args.field,
+        "axis": args.view,
+        "nx": args.n_pix,
+        "ny": args.n_pix,
+    });
+    if let Some(he) = args.half_extent_kpc {
+        if !he.is_finite() || he <= 0.0 {
+            return Err(CliError::Usage(format!(
+                "--half-extent-kpc must be finite and > 0, got {he}"
+            )));
+        }
+        req_body["half_extent_kpc"] = serde_json::json!(he);
+    }
+    if let Some(scale) = args.scale.as_deref() {
+        let trimmed = scale.trim();
+        if !trimmed.is_empty() {
+            req_body["scale"] = serde_json::json!(trimmed);
+        }
+    }
+    if let Some(ra) = args.ra_deg {
+        if !ra.is_finite() || !(-360.0..=360.0).contains(&ra) {
+            return Err(CliError::Usage(format!(
+                "--ra-deg must be finite in [-360, 360], got {ra}"
+            )));
+        }
+        req_body["ra_deg"] = serde_json::json!(ra);
+    }
+    if let Some(dec) = args.dec_deg {
+        if !dec.is_finite() || !(-90.0..=90.0).contains(&dec) {
+            return Err(CliError::Usage(format!(
+                "--dec-deg must be finite in [-90, 90], got {dec}"
+            )));
+        }
+        req_body["dec_deg"] = serde_json::json!(dec);
+    }
+    if args.ra_deg.is_some() != args.dec_deg.is_some() {
+        return Err(CliError::Usage(
+            "--ra-deg and --dec-deg must both be provided for celestial WCS".to_string(),
+        ));
     }
     Ok(req_body)
 }
@@ -1921,7 +2106,65 @@ impl Cli {
             Commands::Backends(args) => args.json,
             Commands::Cluster(args) => args.json,
             Commands::Orchestrator(args) => args.json,
+            Commands::Envs(args) => args.json,
+            Commands::Labs(args) => args.json,
         }
+    }
+}
+
+struct ResolvedRaycastGeometry {
+    origin_kpc: [f64; 3],
+    direction: [f64; 3],
+    length_kpc: f64,
+    p0_kpc: Option<[f64; 3]>,
+    p1_kpc: Option<[f64; 3]>,
+}
+
+fn resolve_raycast_geometry(
+    origin: &str,
+    direction: &str,
+    length: f64,
+    p0: Option<&str>,
+    p1: Option<&str>,
+) -> Result<ResolvedRaycastGeometry, CliError> {
+    match (p0, p1) {
+        (Some(p0_raw), Some(p1_raw)) => {
+            let p0_kpc =
+                parse_vec3(p0_raw).map_err(|e| CliError::Usage(format!("Invalid --p0: {e}")))?;
+            let p1_kpc =
+                parse_vec3(p1_raw).map_err(|e| CliError::Usage(format!("Invalid --p1: {e}")))?;
+            let dx = p1_kpc[0] - p0_kpc[0];
+            let dy = p1_kpc[1] - p0_kpc[1];
+            let dz = p1_kpc[2] - p0_kpc[2];
+            let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !seg_len.is_finite() || seg_len <= 1e-6 {
+                return Err(CliError::Usage(
+                    "--p0 and --p1 must be distinct points (distance > 1e-6 kpc)".to_string(),
+                ));
+            }
+            let unit_dir = [dx / seg_len, dy / seg_len, dz / seg_len];
+            Ok(ResolvedRaycastGeometry {
+                origin_kpc: p0_kpc,
+                direction: unit_dir,
+                length_kpc: seg_len,
+                p0_kpc: Some(p0_kpc),
+                p1_kpc: Some(p1_kpc),
+            })
+        }
+        (None, None) => {
+            let origin_kpc = parse_vec3(origin).map_err(CliError::Usage)?;
+            let dir = parse_vec3(direction).map_err(CliError::Usage)?;
+            Ok(ResolvedRaycastGeometry {
+                origin_kpc,
+                direction: dir,
+                length_kpc: length,
+                p0_kpc: None,
+                p1_kpc: None,
+            })
+        }
+        _ => Err(CliError::Usage(
+            "--p0 and --p1 must both be provided for a 2-point sightline".to_string(),
+        )),
     }
 }
 
@@ -1964,6 +2207,11 @@ fn format_raycast_json(
         kinematics_json.push(val);
     }
     Ok(serde_json::json!({
+        "engine": {
+            "kind": "builtin",
+            "package": "halosight-cgs-core",
+            "label": "Built-in (HaloSight)",
+        },
         "raycast_ms": rc.elapsed_ms,
         "kdtree_build_ms": kdtree_build_ms,
         "num_cells": num_cells,
@@ -3271,6 +3519,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             origin,
             direction,
             length,
+            p0,
+            p1,
+            out,
+            export_ion,
             step_kpc,
             num_samples,
             hubble_flow,
@@ -3281,16 +3533,21 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             latex,
             csv,
         } => {
-            let origin_kpc = parse_vec3(&origin).map_err(CliError::Usage)?;
-            let dir = parse_vec3(&direction).map_err(CliError::Usage)?;
-            validate_raycast_params(dir, length, step_kpc, resolving_power, snr)
+            let ResolvedRaycastGeometry {
+                origin_kpc,
+                direction: dir,
+                length_kpc: ray_length,
+                p0_kpc,
+                p1_kpc,
+            } = resolve_raycast_geometry(&origin, &direction, length, p0.as_deref(), p1.as_deref())?;
+            validate_raycast_params(dir, ray_length, step_kpc, resolving_power, snr)
                 .map_err(CliError::Usage)?;
             let snap = load_snap(&snapshot, demo_cells)?;
             let idx = SpatialIndex::build(&snap);
             let ray = RaySpec {
                 origin_kpc,
                 direction: dir,
-                length_kpc: length,
+                length_kpc: ray_length,
                 step_kpc,
                 num_samples: Some(num_samples),
                 redshift: Some(snap.meta.redshift),
@@ -3319,6 +3576,24 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 })
                 .collect();
 
+            let exported_spectrum = if let Some(out_path) = out.as_deref() {
+                Some((
+                    out_path,
+                    write_raycast_spectrum_output(
+                        out_path,
+                        &export_ion,
+                        &snap.meta.name,
+                        snap.meta.redshift,
+                        resolving_power,
+                        snr,
+                        &spectra,
+                    )
+                    .await?,
+                ))
+            } else {
+                None
+            };
+
             if latex {
                 let b_kpc = ray_impact_parameter_kpc(origin_kpc, dir, snap.effective_center_kpc());
                 let rows: Vec<(&str, f64, f64, &SpectrumKinematics)> = spectra
@@ -3330,7 +3605,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else if csv {
                 print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics));
             } else if json {
-                let payload = format_raycast_json(
+                let mut payload = format_raycast_json(
                     &rc,
                     snap.len(),
                     idx.build_ms,
@@ -3338,6 +3613,30 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     &spectra,
                     &kinematics,
                 )?;
+                let mut ray_meta = serde_json::json!({
+                    "origin_kpc": origin_kpc,
+                    "direction": dir,
+                    "length_kpc": ray_length,
+                });
+                if let (Some(a), Some(b)) = (p0_kpc, p1_kpc) {
+                    ray_meta["p0_kpc"] = serde_json::json!(a);
+                    ray_meta["p1_kpc"] = serde_json::json!(b);
+                }
+                payload["ray"] = ray_meta;
+                payload["engine"] = serde_json::json!({
+                    "kind": "builtin",
+                    "package": "halosight-cgs-core",
+                    "label": "Built-in (HaloSight)",
+                    "snapshot": snap.meta.name,
+                });
+                if let Some((path, (bytes, fmt))) = exported_spectrum {
+                    payload["exported"] = serde_json::json!({
+                        "path": path.display().to_string(),
+                        "bytes": bytes,
+                        "format": fmt,
+                        "ion": export_ion,
+                    });
+                }
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 let log_nh = if rc.total_nh_cm2 > 0.0 {
@@ -3369,6 +3668,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         kin.v_centroid_kms,
                         kin.dv90_kms,
                         n_fit
+                    );
+                }
+                if let Some((path, (bytes, fmt))) = exported_spectrum {
+                    println!(
+                        "Wrote: {} ({bytes} bytes, {fmt}, ion={export_ion})",
+                        path.display()
                     );
                 }
             }
@@ -5354,12 +5659,17 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Maps(args) => {
             let req_body = build_maps_request_body(&args)?;
+            let fits_2d_body = if args.fits_2d || args.ra_deg.is_some() || args.dec_deg.is_some() {
+                Some(build_fits_2d_request_body(&args)?)
+            } else {
+                None
+            };
             let snapshot_target = resolve_maps_snapshot(&args);
             let snap = load_snap(&snapshot_target, args.demo_cells)?;
             let state = local_app_state();
             let _ = state.load_snapshot_blocking(snap, snapshot_target.clone());
-            let (code, body) =
-                invoke_local_api_json(state, "POST", "/api/maps/render", Some(req_body))
+            let (code, mut body) =
+                invoke_local_api_json(state.clone(), "POST", "/api/maps/render", Some(req_body.clone()))
                     .await
                     .map_err(CliError::Runtime)?;
             if code >= 400 {
@@ -5374,8 +5684,52 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     CliError::Runtime(msg)
                 });
             }
+            if let Some(obj) = body.as_object_mut() {
+                obj.entry("engine".to_string()).or_insert_with(|| {
+                    serde_json::json!({
+                        "kind": "builtin",
+                        "package": "halosight-cgs-core",
+                        "label": "Built-in (HaloSight)",
+                    })
+                });
+            }
             let written = if let Some(out_path) = args.out.as_deref() {
-                Some((out_path, write_maps_output(out_path, &body)?))
+                let ext = out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "fits" || ext == "fit" {
+                    let (uri, payload, fmt_label) = if let Some(f2d) = fits_2d_body {
+                        ("/api/export/fits-2d", f2d, "FITS 4.0 WCS (2D)")
+                    } else {
+                        ("/api/maps/fits", req_body, "FITS")
+                    };
+                    let (fcode, _, fbytes) =
+                        invoke_local_api_bytes(state, "POST", uri, Some(payload))
+                            .await
+                            .map_err(CliError::Runtime)?;
+                    if fcode >= 400 {
+                        let msg = serde_json::from_slice::<serde_json::Value>(&fbytes)
+                            .ok()
+                            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                            .unwrap_or_else(|| format!("{uri} failed with HTTP {fcode}"));
+                        return Err(if fcode == 400 || fcode == 422 {
+                            CliError::Usage(msg)
+                        } else {
+                            CliError::Runtime(msg)
+                        });
+                    }
+                    std::fs::write(out_path, &fbytes).map_err(|e| {
+                        CliError::Runtime(format!(
+                            "Failed to write FITS map '{}': {e}",
+                            out_path.display()
+                        ))
+                    })?;
+                    Some((out_path, (fbytes.len(), fmt_label)))
+                } else {
+                    Some((out_path, write_maps_output(out_path, &body)?))
+                }
             } else {
                 None
             };
@@ -5463,6 +5817,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 field,
                 resolution,
                 half_width_kpc,
+                out,
                 json,
             } = *args;
             if !half_width_kpc.is_finite() || half_width_kpc <= 0.0 {
@@ -5495,21 +5850,79 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 model: Default::default(),
             };
             let cube = voxelize_cube(&snap, &idx, &vreq);
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "snapshot": snap.meta.name,
+            let summary = serde_json::json!({
+                "engine": {
+                    "kind": "builtin",
+                    "package": "halosight-cgs-core",
+                    "label": "Built-in (HaloSight)",
+                },
+                "snapshot": snap.meta.name,
+                "field": vol_field.canonical_name(),
+                "resolution": cube.resolution,
+                "voxels": (cube.resolution as u64).pow(3),
+                "active_cells_used": cube.active_cells_used,
+                "elapsed_ms": cube.elapsed_ms,
+                "min_val": cube.min_val,
+                "max_val": cube.max_val,
+                "units": cube.units,
+            });
+            let written = if let Some(out_path) = out.as_deref() {
+                let ext = out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "fits" || ext == "fit" {
+                    if !(8..=128).contains(&resolution) {
+                        return Err(CliError::Usage(format!(
+                            "3D FITS cube export requires --resolution in 8..=128, got {resolution}"
+                        )));
+                    }
+                    let state = local_app_state();
+                    let _ = state.load_snapshot_blocking(snap.clone(), snapshot.clone());
+                    let cube_req = serde_json::json!({
                         "field": vol_field.canonical_name(),
-                        "resolution": cube.resolution,
-                        "voxels": (cube.resolution as u64).pow(3),
-                        "active_cells_used": cube.active_cells_used,
-                        "elapsed_ms": cube.elapsed_ms,
-                        "min_val": cube.min_val,
-                        "max_val": cube.max_val,
-                        "units": cube.units,
-                    }))?
-                );
+                        "grid_n": resolution,
+                        "half_extent_kpc": half_width_kpc,
+                        "center_kpc": center_kpc,
+                    });
+                    let (fcode, _, fbytes) = invoke_local_api_bytes(
+                        state,
+                        "POST",
+                        "/api/export/fits-cube",
+                        Some(cube_req),
+                    )
+                    .await
+                    .map_err(CliError::Runtime)?;
+                    if fcode >= 400 {
+                        let msg = serde_json::from_slice::<serde_json::Value>(&fbytes)
+                            .ok()
+                            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                            .unwrap_or_else(|| format!("/api/export/fits-cube failed with HTTP {fcode}"));
+                        return Err(CliError::Runtime(msg));
+                    }
+                    std::fs::write(out_path, &fbytes).map_err(|e| {
+                        CliError::Runtime(format!(
+                            "Failed to write FITS cube '{}': {e}",
+                            out_path.display()
+                        ))
+                    })?;
+                    Some((out_path, fbytes.len(), "FITS 4.0 WCS (3D)"))
+                } else {
+                    let txt = format!("{}\n", serde_json::to_string_pretty(&summary)?);
+                    std::fs::write(out_path, txt.as_bytes()).map_err(|e| {
+                        CliError::Runtime(format!(
+                            "Failed to write cube summary '{}': {e}",
+                            out_path.display()
+                        ))
+                    })?;
+                    Some((out_path, txt.len(), "JSON"))
+                }
+            } else {
+                None
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 println!(
                     "Voxelized {} [{}] at {}^3 in {:.2} ms ({} active cells, range [{:.3e}, {:.3e}] {})",
@@ -5522,6 +5935,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     cube.max_val,
                     cube.units
                 );
+                if let Some((path, bytes, fmt)) = written {
+                    println!("Wrote: {} ({bytes} bytes, {fmt})", path.display());
+                }
             }
         }
         Commands::Completions { shell } => {
@@ -5687,8 +6103,689 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             }
         }
+        Commands::Envs(args) => {
+            run_envs_command(*args).await?;
+        }
+        Commands::Labs(args) => {
+            run_labs_command(*args).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn write_raycast_spectrum_output(
+    path: &Path,
+    export_ion: &str,
+    object_name: &str,
+    redshift: f64,
+    resolving_power: f64,
+    snr: f64,
+    spectra: &[cgs_core::IonSpectrum],
+) -> Result<(usize, &'static str), CliError> {
+    let needle: String = export_ion
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let sp = spectra
+        .iter()
+        .find(|s| {
+            let norm_label: String = s
+                .label
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let norm_canon: String = s
+                .ion
+                .spec()
+                .name
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            norm_label == needle || norm_canon == needle || norm_label.starts_with(&needle)
+        })
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "Unknown --export-ion '{export_ion}'; expected e.g. HI, MgII, CIV, OVI"
+            ))
+        })?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (fmt, fmt_label) = if ext == "fits" || ext == "fit" {
+        ("fits", "FITS")
+    } else {
+        ("ascii", "ASCII")
+    };
+    let payload = serde_json::json!({
+        "format": fmt,
+        "object": object_name,
+        "ion": sp.label,
+        "lambda_rest_a": sp.lambda_a,
+        "redshift": redshift,
+        "resolving_power": resolving_power,
+        "snr": snr,
+        "vel_kms": sp.velocity_kms,
+        "flux": sp.flux_lsf,
+        "tau": sp.tau,
+    });
+    let state = local_app_state();
+    let (code, _, bytes) =
+        invoke_local_api_bytes(state, "POST", "/api/spectrum/export", Some(payload))
+            .await
+            .map_err(CliError::Runtime)?;
+    if code >= 400 {
+        let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("/api/spectrum/export failed with HTTP {code}"));
+        return Err(CliError::Runtime(msg));
+    }
+    std::fs::write(path, &bytes).map_err(|e| {
+        CliError::Runtime(format!(
+            "Failed to write spectrum export '{}': {e}",
+            path.display()
+        ))
+    })?;
+    Ok((bytes.len(), fmt_label))
+}
+
+async fn run_envs_command(args: EnvsArgs) -> Result<(), CliError> {
+    let EnvsArgs { command, json } = args;
+    let state = local_app_state();
+    match command {
+        EnvsSubcommand::Status { sizes } => {
+            let mgr = state.envs.clone();
+            let status = tokio::task::spawn_blocking(move || mgr.status(sizes))
+                .await
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                let root = status
+                    .get("root")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unavailable>");
+                let uv = status
+                    .get("uv")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<bootstrap/not-installed>");
+                let py = status
+                    .get("python")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("3.12");
+                println!("=== HaloSight Managed Toolkit Environments ===");
+                println!("Root: {root} | Python: {py} | uv: {uv}");
+                if let Some(groups) = status.get("groups").and_then(|v| v.as_array()) {
+                    for g in groups {
+                        let id = g.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        let st = g.get("state").and_then(|v| v.as_str()).unwrap_or("?");
+                        let n_pkgs = g
+                            .get("locked_packages")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let desc = g
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        println!("  {id:<8} [{st:<16}] ({n_pkgs} locked pkgs) {desc}");
+                    }
+                }
+            }
+        }
+        EnvsSubcommand::Install { .. }
+        | EnvsSubcommand::Update { .. }
+        | EnvsSubcommand::Repair { .. } => {
+            let (action, group) = match command {
+                EnvsSubcommand::Install { group } => ("install", group),
+                EnvsSubcommand::Update { group } => ("update", group),
+                EnvsSubcommand::Repair { group } => ("repair", group),
+                _ => unreachable!(),
+            };
+            let op_id = state
+                .envs
+                .start(&group, action)
+                .await
+                .map_err(|(code, msg)| {
+                    if code.as_u16() == 404 || code.as_u16() == 400 {
+                        CliError::Usage(msg)
+                    } else {
+                        CliError::Runtime(msg)
+                    }
+                })?;
+            let log_path = state.envs.op_log_path(&op_id);
+            let mut offset = 0usize;
+            let mut pending = String::new();
+            let mut done_ev: Option<serde_json::Value> = None;
+            loop {
+                let running = state.envs.is_running(&op_id);
+                if let Some(ref lp) = log_path {
+                    if let Ok(bytes) = tokio::fs::read(lp).await {
+                        if bytes.len() > offset {
+                            pending.push_str(&String::from_utf8_lossy(&bytes[offset..]));
+                            offset = bytes.len();
+                        }
+                    }
+                }
+                while let Some(nl) = pending.find('\n') {
+                    let line: String = pending.drain(..=nl).collect();
+                    if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if !json {
+                            match ev.get("t").and_then(|v| v.as_str()) {
+                                Some("phase") => {
+                                    let ph = ev
+                                        .get("phase")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    eprintln!("[env:{group}] phase: {ph}");
+                                }
+                                Some("log") => {
+                                    if let Some(msg) = ev.get("line").and_then(|v| v.as_str()) {
+                                        eprintln!("{msg}");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if ev.get("t").and_then(|v| v.as_str()) == Some("done") {
+                            done_ev = Some(ev);
+                        }
+                    }
+                }
+                if done_ev.is_some() || !running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let done = done_ev.unwrap_or_else(|| {
+                serde_json::json!({
+                    "t": "done",
+                    "ok": false,
+                    "error": "Environment operation stopped without a completion record"
+                })
+            });
+            let ok = done.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": ok,
+                        "group": group,
+                        "action": action,
+                        "op_id": op_id,
+                        "done": done,
+                    }))?
+                );
+            } else if ok {
+                println!("Environment '{group}' {action} succeeded (op {op_id}).");
+            }
+            if !ok {
+                let err_msg = done
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("environment operation failed");
+                return Err(CliError::Runtime(err_msg.to_string()));
+            }
+        }
+        EnvsSubcommand::Remove { group } => {
+            let mgr = state.envs.clone();
+            let g = group.clone();
+            let freed = tokio::task::spawn_blocking(move || mgr.remove(&g))
+                .await
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .map_err(|(code, msg)| {
+                    if code.as_u16() == 404 || code.as_u16() == 400 {
+                        CliError::Usage(msg)
+                    } else {
+                        CliError::Runtime(msg)
+                    }
+                })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "group": group,
+                        "freed_bytes": freed,
+                    }))?
+                );
+            } else {
+                println!("Removed environment '{group}' (freed {freed} bytes).");
+            }
+        }
+        EnvsSubcommand::ClearCache => {
+            let mgr = state.envs.clone();
+            let freed = tokio::task::spawn_blocking(move || mgr.clear_cache())
+                .await
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .map_err(|(_, msg)| CliError::Runtime(msg))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "freed_bytes": freed,
+                    }))?
+                );
+            } else {
+                println!("Cleared uv download cache (freed {freed} bytes).");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_lab_opt_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed == "true" {
+        return serde_json::Value::Bool(true);
+    }
+    if trimmed == "false" {
+        return serde_json::Value::Bool(false);
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return serde_json::json!(i);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() {
+            return serde_json::json!(f);
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+fn check_local_api_status(code: u16, body: &serde_json::Value, context: &str) -> Result<(), CliError> {
+    if code >= 400 {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{context} failed with HTTP {code}: {body}"));
+        return Err(if matches!(code, 400 | 404 | 413 | 422) {
+            CliError::Usage(msg)
+        } else {
+            CliError::Runtime(msg)
+        });
+    }
+    Ok(())
+}
+
+async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
+    let LabsArgs { command, json } = args;
+    let state = local_app_state();
+    match command {
+        LabsSubcommand::List => {
+            let (code, body) = invoke_local_api_json(state, "GET", "/api/labs", None)
+                .await
+                .map_err(CliError::Runtime)?;
+            check_local_api_status(code, &body, "labs list")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let labs = body
+                    .get("labs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]);
+                println!("=== HaloSight Real-Tool Labs ({}) ===", labs.len());
+                for lab in labs {
+                    let id = lab.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                    let name = lab.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                    let eng = &lab["engine"];
+                    let avail = eng
+                        .get("available")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let ver = eng.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                    let env_grp = eng
+                        .get("env")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("default");
+                    let badge = if avail {
+                        format!("upstream {ver} (env={env_grp})")
+                    } else {
+                        format!("upstream absent (needs env={env_grp})")
+                    };
+                    println!("  {id:<16} [{badge}] — {name}");
+                }
+            }
+        }
+        LabsSubcommand::Inspect { toolkit } => {
+            let norm = toolkit.trim().to_ascii_lowercase();
+            let (code, body) = invoke_local_api_json(state, "GET", &format!("/api/labs/{norm}"), None)
+                .await
+                .map_err(CliError::Runtime)?;
+            check_local_api_status(code, &body, "labs inspect")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let m = &body["manifest"];
+                let eng = &body["engine"];
+                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(&norm);
+                let summary = m.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                let avail = eng
+                    .get("available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ver = eng.get("version").and_then(|v| v.as_str()).unwrap_or("none");
+                let env_name = m.get("env").and_then(|v| v.as_str()).unwrap_or("default");
+                println!("=== Lab: {name} ({norm}) ===");
+                println!("Summary:  {summary}");
+                println!("Engine:   available={avail} | version={ver} | env={env_name}");
+                if let Some(actions) = m.get("actions").and_then(|v| v.as_array()) {
+                    let ids: Vec<&str> = actions
+                        .iter()
+                        .filter_map(|a| a.get("id").and_then(|v| v.as_str()))
+                        .collect();
+                    println!("Actions:  {}", ids.join(", "));
+                }
+                if let Some(inputs) = m.get("inputs").and_then(|v| v.as_array()) {
+                    for inp in inputs {
+                        let iid = inp.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        let kind = inp.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+                        let req = inp
+                            .get("required")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        println!("Input:    {iid} ({kind}, required={req})");
+                    }
+                }
+            }
+        }
+        LabsSubcommand::Run {
+            toolkit,
+            action,
+            inputs,
+            options,
+            opts,
+            session_id,
+            timeout_s,
+            export_zip,
+            no_wait,
+        } => {
+            let norm = toolkit.trim().to_ascii_lowercase();
+            let sid = session_id.unwrap_or_else(|| {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("cli-{ms}-{}", std::process::id())
+            });
+            let mut input_map = serde_json::Map::new();
+            for item in inputs {
+                let Some((slot, val)) = item.split_once('=') else {
+                    return Err(CliError::Usage(format!(
+                        "Invalid --input '{item}'; expected SLOT=REF_OR_PATH"
+                    )));
+                };
+                let slot_trim = slot.trim();
+                let val_trim = val.trim();
+                if slot_trim.is_empty() || val_trim.is_empty() {
+                    return Err(CliError::Usage(format!(
+                        "Invalid --input '{item}'; slot and value must be non-empty"
+                    )));
+                }
+                let resolved_ref = if val_trim == "example"
+                    || val_trim.starts_with("session:")
+                    || val_trim.starts_with("path:")
+                {
+                    val_trim.to_string()
+                } else {
+                    let file_path = Path::new(val_trim);
+                    let raw_bytes = std::fs::read(file_path).map_err(|e| {
+                        CliError::Usage(format!("Failed to read --input file '{val_trim}': {e}"))
+                    })?;
+                    let fname = file_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("input.dat");
+                    let uri = format!(
+                        "/api/labs/sessions/{sid}/inputs/{slot_trim}?toolkit={norm}&name={fname}"
+                    );
+                    let (ucode, _, ubytes) =
+                        invoke_local_api_raw(state.clone(), "POST", &uri, None, raw_bytes)
+                            .await
+                            .map_err(CliError::Runtime)?;
+                    let ujson: serde_json::Value = serde_json::from_slice(&ubytes)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    check_local_api_status(ucode, &ujson, "lab input upload")?;
+                    ujson
+                        .get("ref")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            CliError::Runtime("Upload response missing 'ref'".to_string())
+                        })?
+                        .to_string()
+                };
+                input_map.insert(slot_trim.to_string(), serde_json::Value::String(resolved_ref));
+            }
+            let mut opt_map = match options {
+                Some(ref raw_opt) => {
+                    let parsed = parse_toolkit_payload(Some(raw_opt))?;
+                    parsed
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| CliError::Usage("--options must be a JSON object".into()))?
+                }
+                None => serde_json::Map::new(),
+            };
+            for kv in opts {
+                let Some((k, v)) = kv.split_once('=') else {
+                    return Err(CliError::Usage(format!(
+                        "Invalid --opt '{kv}'; expected KEY=VALUE"
+                    )));
+                };
+                opt_map.insert(k.trim().to_string(), parse_lab_opt_value(v));
+            }
+            let mut run_body = serde_json::json!({
+                "toolkit": norm,
+                "action": action,
+                "session_id": sid,
+                "inputs": input_map,
+                "options": opt_map,
+                "target": "local",
+            });
+            if let Some(ts) = timeout_s {
+                run_body["timeout_s"] = serde_json::json!(ts);
+            }
+            let (code, start_body) =
+                invoke_local_api_json(state.clone(), "POST", "/api/labs/run", Some(run_body))
+                    .await
+                    .map_err(CliError::Runtime)?;
+            check_local_api_status(code, &start_body, "labs run")?;
+            let job_id = start_body
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliError::Runtime("labs run response missing job_id".into()))?
+                .to_string();
+
+            if no_wait {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&start_body)?);
+                } else {
+                    println!("Queued lab job {job_id} ({norm}:{action})");
+                }
+                return Ok(());
+            }
+
+            let final_view = loop {
+                let (jcode, jbody) = invoke_local_api_json(
+                    state.clone(),
+                    "GET",
+                    &format!("/api/labs/jobs/{job_id}"),
+                    None,
+                )
+                .await
+                .map_err(CliError::Runtime)?;
+                check_local_api_status(jcode, &jbody, "labs job status")?;
+                let st = jbody["job"]["status"].as_str().unwrap_or("");
+                if matches!(st, "succeeded" | "failed" | "cancelled" | "interrupted") {
+                    break jbody;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+
+            if let Some(zip_path) = export_zip.as_deref() {
+                let (zcode, _, zbytes) = invoke_local_api_bytes(
+                    state,
+                    "GET",
+                    &format!("/api/labs/jobs/{job_id}/export"),
+                    None,
+                )
+                .await
+                .map_err(CliError::Runtime)?;
+                if zcode >= 400 {
+                    return Err(CliError::Runtime(format!(
+                        "Failed to export job '{job_id}' bundle (HTTP {zcode})"
+                    )));
+                }
+                std::fs::write(zip_path, &zbytes).map_err(|e| {
+                    CliError::Runtime(format!(
+                        "Failed to write lab export '{}': {e}",
+                        zip_path.display()
+                    ))
+                })?;
+            }
+
+            let status_str = final_view["job"]["status"].as_str().unwrap_or("unknown");
+            if json {
+                println!("{}", serde_json::to_string_pretty(&final_view)?);
+            } else {
+                println!("=== Lab Job {job_id} ({norm}:{action}) [{status_str}] ===");
+                if let Some(engines) = final_view.get("engines").and_then(|v| v.as_array()) {
+                    for e in engines {
+                        let step = e.get("step").and_then(|v| v.as_str()).unwrap_or("step");
+                        let pkg = e.get("package").and_then(|v| v.as_str()).unwrap_or("?");
+                        let ver = e.get("version").and_then(|v| v.as_str()).unwrap_or("?");
+                        println!("Engine: {step} -> {pkg} {ver}");
+                    }
+                }
+                if let Some(arts) = final_view.get("artifacts").and_then(|v| v.as_array()) {
+                    println!("Artifacts ({}):", arts.len());
+                    for a in arts {
+                        let p = a.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                        let l = a.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("  {p} — {l}");
+                    }
+                }
+            }
+            if status_str != "succeeded" {
+                let err_msg = final_view["job"]["error"]
+                    .as_str()
+                    .unwrap_or("lab job did not succeed");
+                return Err(CliError::Runtime(err_msg.to_string()));
+            }
+        }
+        LabsSubcommand::Jobs => {
+            let (code, body) = invoke_local_api_json(state, "GET", "/api/labs/jobs", None)
+                .await
+                .map_err(CliError::Runtime)?;
+            check_local_api_status(code, &body, "labs jobs")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let jobs = body
+                    .get("jobs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]);
+                println!("=== HaloSight Lab Jobs ({}) ===", jobs.len());
+                for j in jobs {
+                    let id = j.get("job_id").and_then(|v| v.as_str()).unwrap_or("?");
+                    let tk = j.get("toolkit").and_then(|v| v.as_str()).unwrap_or("?");
+                    let act = j.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+                    let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                    println!("  {id} | {tk}:{act} | {st}");
+                }
+            }
+        }
+        LabsSubcommand::Job {
+            job_id,
+            log,
+            export_zip,
+            cancel,
+        } => {
+            if cancel {
+                let (code, body) = invoke_local_api_json(
+                    state.clone(),
+                    "POST",
+                    &format!("/api/labs/jobs/{job_id}/cancel"),
+                    None,
+                )
+                .await
+                .map_err(CliError::Runtime)?;
+                check_local_api_status(code, &body, "labs job cancel")?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&body)?);
+                } else {
+                    println!("Cancel requested for {job_id}.");
+                }
+                return Ok(());
+            }
+            if log {
+                let (code, _, bytes) = invoke_local_api_bytes(
+                    state.clone(),
+                    "GET",
+                    &format!("/api/labs/jobs/{job_id}/log"),
+                    None,
+                )
+                .await
+                .map_err(CliError::Runtime)?;
+                if code >= 400 {
+                    return Err(CliError::Usage(format!("Lab job '{job_id}' not found")));
+                }
+                print!("{}", String::from_utf8_lossy(&bytes));
+                return Ok(());
+            }
+            if let Some(zip_path) = export_zip.as_deref() {
+                let (zcode, _, zbytes) = invoke_local_api_bytes(
+                    state.clone(),
+                    "GET",
+                    &format!("/api/labs/jobs/{job_id}/export"),
+                    None,
+                )
+                .await
+                .map_err(CliError::Runtime)?;
+                if zcode >= 400 {
+                    return Err(CliError::Usage(format!(
+                        "Failed to export lab job '{job_id}' (HTTP {zcode})"
+                    )));
+                }
+                std::fs::write(zip_path, &zbytes).map_err(|e| {
+                    CliError::Runtime(format!(
+                        "Failed to write lab export '{}': {e}",
+                        zip_path.display()
+                    ))
+                })?;
+                if !json {
+                    println!("Wrote {} ({} bytes)", zip_path.display(), zbytes.len());
+                }
+            }
+            let (code, body) = invoke_local_api_json(
+                state,
+                "GET",
+                &format!("/api/labs/jobs/{job_id}"),
+                None,
+            )
+            .await
+            .map_err(CliError::Runtime)?;
+            check_local_api_status(code, &body, "labs job")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let tk = body["job"]["toolkit"].as_str().unwrap_or("?");
+                let act = body["job"]["action"].as_str().unwrap_or("?");
+                let st = body["job"]["status"].as_str().unwrap_or("?");
+                println!("Job {job_id} ({tk}:{act}) [{st}]");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -7272,7 +8369,7 @@ mod tests {
             "Expected halosight/ branding, got {}",
             manifest.server
         );
-        assert_eq!(manifest.tools.len(), 12);
+        assert_eq!(manifest.tools.len(), 23);
         for tool in &manifest.tools {
             let props = tool
                 .input_schema
@@ -7666,6 +8763,130 @@ mod tests {
             classify_toolkit_error(Some("grizli"), "failed to spawn child process".to_string()),
             CliError::Runtime(_)
         ));
+    }
+
+    #[test]
+    fn test_raycast_two_point_cli_parsing_and_geometry_resolution() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "--p0",
+            "-100,25,-50",
+            "--p1",
+            "100,25,150",
+            "--export-ion",
+            "OVI",
+        ])
+        .expect("parse two-point raycast");
+        match cli.command {
+            Commands::Raycast {
+                p0,
+                p1,
+                origin,
+                direction,
+                length,
+                export_ion,
+                ..
+            } => {
+                assert_eq!(export_ion, "OVI");
+                let ResolvedRaycastGeometry {
+                    origin_kpc: o,
+                    direction: d,
+                    length_kpc: len,
+                    p0_kpc: p0v,
+                    p1_kpc: p1v,
+                } = resolve_raycast_geometry(&origin, &direction, length, p0.as_deref(), p1.as_deref())
+                    .expect("resolve two-point geometry");
+                let expected_len = (200.0_f64.powi(2) + 200.0_f64.powi(2)).sqrt();
+                assert!((len - expected_len).abs() < 1e-10);
+                assert_eq!(o, [-100.0, 25.0, -50.0]);
+                assert!((d[0] - 200.0 / expected_len).abs() < 1e-12);
+                assert_eq!(p0v, Some([-100.0, 25.0, -50.0]));
+                assert_eq!(p1v, Some([100.0, 25.0, 150.0]));
+            }
+            _ => panic!("expected Raycast"),
+        }
+
+        // Unpaired --p0 or conflicting --origin must be rejected by clap
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--p0", "0,0,0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "cgs",
+            "raycast",
+            "--p0",
+            "0,0,0",
+            "--p1",
+            "1,0,0",
+            "--origin",
+            "0,0,0"
+        ])
+        .is_err());
+        // Zero-length two-point segment must fail with Usage
+        assert!(matches!(
+            resolve_raycast_geometry("0,0,0", "0,0,1", 100.0, Some("1,2,3"), Some("1,2,3")),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn test_maps_fits_2d_and_voxelize_out_and_envs_labs_parsing() {
+        let cli_maps = Cli::try_parse_from([
+            "cgs",
+            "maps",
+            "--deposition",
+            "exact_cubic",
+            "--fits-2d",
+            "--ra-deg",
+            "180.0",
+            "--dec-deg",
+            "25.0",
+            "--out",
+            "map2d.fits",
+        ])
+        .expect("parse maps with fits-2d");
+        let Commands::Maps(margs) = cli_maps.command else {
+            panic!("expected Maps");
+        };
+        let body = build_maps_request_body(&margs).expect("maps body");
+        assert_eq!(body["deposition"], "exact_cubic");
+        let f2d = build_fits_2d_request_body(&margs).expect("fits-2d body");
+        assert_eq!(f2d["ra_deg"], 180.0);
+        assert_eq!(f2d["dec_deg"], 25.0);
+
+        let cli_vox = Cli::try_parse_from([
+            "cgs",
+            "voxelize",
+            "--resolution",
+            "16",
+            "--out",
+            "cube.fits",
+        ])
+        .expect("parse voxelize --out");
+        assert!(matches!(cli_vox.command, Commands::Voxelize(_)));
+
+        let cli_envs = Cli::try_parse_from(["cgs", "envs", "status", "--sizes", "--json"])
+            .expect("parse envs status");
+        assert!(cli_envs.wants_json());
+
+        let cli_labs = Cli::try_parse_from([
+            "cgs",
+            "labs",
+            "run",
+            "pyneb",
+            "--action",
+            "diagnose",
+            "--input",
+            "lines=example",
+            "--opt",
+            "corrected=false",
+            "--opt",
+            "mc_samples=10",
+            "--json",
+        ])
+        .expect("parse labs run");
+        assert!(cli_labs.wants_json());
+        assert_eq!(parse_lab_opt_value("false"), serde_json::json!(false));
+        assert_eq!(parse_lab_opt_value("10"), serde_json::json!(10));
+        assert_eq!(parse_lab_opt_value("2.86"), serde_json::json!(2.86));
     }
 
     #[test]

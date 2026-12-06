@@ -351,7 +351,7 @@ function injectPynebStyles(): void {
     }
     .pyneb-tab-btn.active {
       background: var(--bg-elevated, rgba(56, 189, 248, 0.14));
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary-text, #38bdf8);
       color: var(--text-primary, #f8fafc);
     }
     .pyneb-canvas-wrap {
@@ -440,7 +440,7 @@ function injectPynebStyles(): void {
     .pyneb-field input:focus-visible,
     .pyneb-field select:focus-visible,
     .pyneb-modal-dialog .modal-close:focus-visible {
-      outline: 2px solid var(--accent-primary, #38bdf8);
+      outline: 2px solid var(--accent-primary-text, #38bdf8);
       outline-offset: 2px;
     }
     .pyneb-engine-badge {
