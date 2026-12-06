@@ -10,8 +10,12 @@ import { UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import {
+  Wave3dRealToolsBar,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/wave3dRealTools';
 export type SimCodeId =
   | 'IllustrisTNG'
   | 'FIRE-2/GIZMO'
@@ -613,7 +617,11 @@ export class TridentYtToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      syncRovingTablistState(tabs, (t) => t.getAttribute('aria-selected') === 'true');
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -627,6 +635,8 @@ export class TridentYtToolkitModal {
   private req: TridentYtRequestPayload = defaultTridentYtRequest();
   private result: TridentYtResultPayload | null = null;
   private engineStatus: TridentYtEngineStatus | null = null;
+  private uploadedDataset: UploadedDatasetInspection | null = null;
+  private upstreamResult: UpstreamRunResponse | null = null;
   private activeTab: ActiveTab = 'preview';
   private loading = false;
   private errorMsg: string | null = null;
@@ -689,17 +699,24 @@ export class TridentYtToolkitModal {
   }
 
   public open(options?: { popout?: boolean }): void {
+    const activeEl = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      !this.el.contains(activeEl)
+        ? activeEl
+        : null;
     this.popoutMode = Boolean(options?.popout);
     this.el.classList.toggle('tyt-popout', this.popoutMode);
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.render();
-    const dialog = this.el.querySelector<HTMLElement>('.tyt-modal, .tyt-card') ?? this.el;
+    this._bindRovingTablists();
+    const dialog = this.el.querySelector<HTMLElement>('.tyt-dialog') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     const firstFocusable = dialog.querySelector<HTMLElement>(
       'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
     );
@@ -707,22 +724,25 @@ export class TridentYtToolkitModal {
     void this.fetchEngineStatus();
     void this.realToolsBar?.refreshEnvStatus();
     void this.runToolkit();
-      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.loading = false;
-    if (!this.isOpen()) return;
-    if (!opts?.silent) uisfx.play('popover-close');
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
+    const wasOpen = this.isOpen();
+    if (wasOpen) {
+      if (!opts?.silent) uisfx.play('popover-close');
+      this.el.classList.remove('open');
+      this.el.setAttribute('aria-hidden', 'true');
     }
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    const opener = this.previouslyFocused;
     this.previouslyFocused = null;
+    if (wasOpen && opener && opener.isConnected && opener !== document.body && !opener.hidden) {
+      opener.focus();
+    }
+    if (!wasOpen) return;
     this.opts.onClose?.();
   }
 
@@ -755,17 +775,38 @@ export class TridentYtToolkitModal {
           redshift: this.req.redshift,
           ray_start: this.req.ray_start,
           ray_end: this.req.ray_end,
-          box_kpc: Math.max(100.0, this.req.r200_kpc * 1.5),
-          log_nh_cm3: -3.5,
-          log_t_k: 5.5,
+          impact_param_kpc: this.req.impact_param_kpc,
+          r200_kpc: this.req.r200_kpc,
+          log_m200_msun: this.req.log_m200_msun,
+          instrument: this.req.instrument,
+          snr: this.req.snr,
+          ions: this.req.ions,
+          plot: this.req.plot,
+          salsa: this.req.salsa,
+          box_kpc: Math.max(100.0, this.req.r200_kpc * 2.0),
         }),
-        getScriptExport: () =>
-          this.result
-            ? { filename: 'run_yt_trident.py', content: this.result.run_yt_trident_py }
-            : null,
+        getScriptExport: (upload) => {
+          if (!this.result) return null;
+          let content = this.result.run_yt_trident_py;
+          const activeUpload = upload ?? this.uploadedDataset;
+          if (activeUpload?.filename) {
+            const safeName = activeUpload.filename.replace(/["'\\\r\n]/g, '');
+            content = content.replace(
+              /^SNAPSHOT_PATH\s*=\s*"[^"]*"/m,
+              `SNAPSHOT_PATH = "${safeName}"`,
+            );
+          }
+          return { filename: 'run_yt_trident.py', content };
+        },
         getJsonExport: (_prov, _upload, upstreamResult) =>
           this.result || upstreamResult?.result
-            ? { filename: `trident_yt_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`, data: this.result }
+            ? {
+                filename: `trident_yt_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`,
+                data: {
+                  analytical_preview: this.result,
+                  upstream_result: upstreamResult?.result ?? this.upstreamResult?.result ?? null,
+                },
+              }
             : null,
         getCsvExport: (_upload, upstreamResult) => {
           if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
@@ -832,6 +873,29 @@ export class TridentYtToolkitModal {
             this.updateEngineBadge();
           }
         },
+        onUploadChanged: (upload) => {
+          this.uploadedDataset = upload;
+          if (upload?.filename) {
+            const safeName = upload.filename.replace(/["'\\\r\n]/g, '');
+            this.req.snapshot_path = safeName;
+            const snapInput = this.el.querySelector<HTMLInputElement>('#tyt-snap-path');
+            if (snapInput) snapInput.value = safeName;
+          } else {
+            this.req.snapshot_path = undefined;
+            const snapInput = this.el.querySelector<HTMLInputElement>('#tyt-snap-path');
+            if (snapInput) snapInput.value = '';
+          }
+          if (this.isOpen()) {
+            void this.runToolkit();
+          }
+        },
+        onUpstreamResult: (res) => {
+          this.upstreamResult = res;
+          this.updateEngineBadge();
+          if (this.isOpen()) {
+            this.renderPanel();
+          }
+        },
         onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
       });
     }
@@ -881,8 +945,9 @@ export class TridentYtToolkitModal {
   private updateEngineBadge(): void {
     const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
     if (!badge) return;
-    if (this.realToolsBar?.getEngineMode() === 'upstream') {
-      badge.textContent = 'Upstream (yt + Trident)';
+    if (this.realToolsBar?.getEngineMode() === 'upstream' || this.upstreamResult?.engine_mode === 'upstream') {
+      const eng = String(this.upstreamResult?.result?.engine ?? 'yt + Trident');
+      badge.textContent = `Upstream (${eng})`;
       return;
     }
     if (!this.engineStatus) {
@@ -974,12 +1039,12 @@ export class TridentYtToolkitModal {
           <aside class="tyt-sidebar" data-role="sidebar"></aside>
           <section class="tyt-main">
             <div class="tyt-tabs" role="tablist" aria-label="Toolkit views">
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'preview'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'yt_script'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'salsa_script'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'bibtex'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
+              <button type="button" id="tyt-tab-preview" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'preview'}" tabindex="${this.activeTab === 'preview' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
+              <button type="button" id="tyt-tab-yt_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'yt_script'}" tabindex="${this.activeTab === 'yt_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
+              <button type="button" id="tyt-tab-salsa_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'salsa_script'}" tabindex="${this.activeTab === 'salsa_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
+              <button type="button" id="tyt-tab-bibtex" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'bibtex'}" tabindex="${this.activeTab === 'bibtex' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
             </div>
-            <div class="tyt-panel" role="tabpanel" data-role="panel"></div>
+            <div class="tyt-panel" id="tyt-panel" role="tabpanel" aria-labelledby="tyt-tab-${this.activeTab}" tabindex="0" data-role="panel"></div>
           </section>
         </div>
       </div>
@@ -1010,11 +1075,14 @@ export class TridentYtToolkitModal {
         const next = btn.dataset.tab as ActiveTab;
         if (!next || next === this.activeTab) return;
         this.activeTab = next;
-        this.el.querySelectorAll('.tyt-tab').forEach((t) => {
-          const isActive = (t as HTMLElement).dataset.tab === this.activeTab;
+        const allTabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('.tyt-tab'));
+        allTabs.forEach((t) => {
+          const isActive = t.dataset.tab === this.activeTab;
           t.classList.toggle('active', isActive);
-          t.setAttribute('aria-selected', String(isActive));
         });
+        syncRovingTablistState(allTabs, (t) => t.dataset.tab === this.activeTab);
+        const panel = this.el.querySelector<HTMLElement>('[data-role="panel"]');
+        panel?.setAttribute('aria-labelledby', `tyt-tab-${this.activeTab}`);
         this.renderPanel();
       });
     });
@@ -1075,21 +1143,21 @@ export class TridentYtToolkitModal {
         <div class="tyt-grid-2">
           <div class="tyt-field">
             <label for="tyt-b">Impact b (kpc)</label>
-            <input id="tyt-b" class="tyt-input" type="number" step="5" min="0" max="2000" value="${this.req.impact_param_kpc}" />
+            <input id="tyt-b" class="tyt-input" type="number" step="5" min="0" max="2500" value="${this.req.impact_param_kpc}" />
           </div>
           <div class="tyt-field">
             <label for="tyt-r200">R<sub>200c</sub> (kpc)</label>
-            <input id="tyt-r200" class="tyt-input" type="number" step="5" min="20" max="2000" value="${this.req.r200_kpc}" />
+            <input id="tyt-r200" class="tyt-input" type="number" step="5" min="10" max="3000" value="${this.req.r200_kpc}" />
           </div>
         </div>
         <div class="tyt-grid-2">
           <div class="tyt-field">
             <label for="tyt-m200">log<sub>10</sub>(M<sub>200c</sub> / M<sub>&#9737;</sub>)</label>
-            <input id="tyt-m200" class="tyt-input" type="number" step="0.1" min="9.5" max="15.0" value="${this.req.log_m200_msun}" />
+            <input id="tyt-m200" class="tyt-input" type="number" step="0.1" min="9.0" max="15.5" value="${this.req.log_m200_msun}" />
           </div>
           <div class="tyt-field">
             <label for="tyt-z">Redshift z</label>
-            <input id="tyt-z" class="tyt-input" type="number" step="0.05" min="0" max="6" value="${this.req.redshift}" />
+            <input id="tyt-z" class="tyt-input" type="number" step="0.05" min="0" max="10" value="${this.req.redshift}" />
           </div>
         </div>
       </div>
@@ -1103,7 +1171,7 @@ export class TridentYtToolkitModal {
           </div>
           <div class="tyt-field">
             <label for="tyt-snr">Target S/N</label>
-            <input id="tyt-snr" class="tyt-input" type="number" step="2" min="2" max="200" value="${this.req.snr}" />
+            <input id="tyt-snr" class="tyt-input" type="number" step="2" min="1" max="500" value="${this.req.snr}" />
           </div>
         </div>
         <div class="tyt-field">
@@ -1158,11 +1226,18 @@ export class TridentYtToolkitModal {
       this.req.snapshot_path = val || undefined;
       void this.runToolkit();
     });
+    const parseFiniteInput = (inp: HTMLInputElement | null): number | null => {
+      if (!inp) return null;
+      const raw = inp.value.trim();
+      if (!raw) return null;
+      const v = Number(raw);
+      return Number.isFinite(v) ? v : null;
+    };
     sidebar.querySelectorAll<HTMLInputElement>('[data-coord]').forEach((inp) => {
       inp.addEventListener('change', () => {
         const key = inp.dataset.coord;
-        const v = Number(inp.value);
-        if (!Number.isFinite(v)) return;
+        const v = parseFiniteInput(inp);
+        if (v === null) return;
         if (key === 's0') this.req.ray_start[0] = v;
         if (key === 's1') this.req.ray_start[1] = v;
         if (key === 's2') this.req.ray_start[2] = v;
@@ -1173,19 +1248,27 @@ export class TridentYtToolkitModal {
       });
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-b')?.addEventListener('change', (e) => {
-      this.req.impact_param_kpc = Number((e.target as HTMLInputElement).value);
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.impact_param_kpc = v;
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-r200')?.addEventListener('change', (e) => {
-      this.req.r200_kpc = Number((e.target as HTMLInputElement).value);
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.r200_kpc = v;
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-m200')?.addEventListener('change', (e) => {
-      this.req.log_m200_msun = Number((e.target as HTMLInputElement).value);
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.log_m200_msun = v;
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-z')?.addEventListener('change', (e) => {
-      this.req.redshift = Number((e.target as HTMLInputElement).value);
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.redshift = v;
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLSelectElement>('#tyt-inst')?.addEventListener('change', (e) => {
@@ -1193,7 +1276,9 @@ export class TridentYtToolkitModal {
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-snr')?.addEventListener('change', (e) => {
-      this.req.snr = Number((e.target as HTMLInputElement).value);
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.snr = v;
       void this.runToolkit();
     });
     sidebar.querySelectorAll<HTMLButtonElement>('[data-ion]').forEach((btn) => {
@@ -1220,7 +1305,9 @@ export class TridentYtToolkitModal {
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLInputElement>('#tyt-salsa-n')?.addEventListener('change', (e) => {
-      this.req.salsa.n_sightlines = Math.max(1, Math.round(Number((e.target as HTMLInputElement).value)));
+      const v = parseFiniteInput(e.target as HTMLInputElement);
+      if (v === null) return;
+      this.req.salsa.n_sightlines = Math.max(1, Math.min(500, Math.round(v)));
       void this.runToolkit();
     });
     sidebar.querySelector<HTMLSelectElement>('#tyt-salsa-method')?.addEventListener('change', (e) => {
@@ -1273,30 +1360,67 @@ export class TridentYtToolkitModal {
       )
       .join('');
 
+    const upRes =
+      this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.result
+        ? (this.upstreamResult.result as Record<string, unknown>)
+        : null;
+    const upSpec =
+      upRes && typeof upRes.spectrum === 'object' && upRes.spectrum !== null
+        ? (upRes.spectrum as Record<string, unknown>)
+        : null;
+
+    const kpi1Label = upRes ? 'Upstream Engine' : 'yt Frontend';
+    const kpi1Val = upRes
+      ? `${String(upRes.engine ?? 'yt')} (yt ${String(upRes.yt_version ?? '')})`.trim()
+      : r.sim_meta.yt_frontend;
+    const kpi2Label = upRes ? 'Upstream Ray / log N(H)' : 'Impact Parameter b / R<sub>200c</sub>';
+    const kpi2Val = upRes
+      ? `${Number(upRes.ray_length_kpc ?? 0).toFixed(1)} kpc | log N = ${upRes.log10_h_col_dens_cm2 != null ? Number(upRes.log10_h_col_dens_cm2).toFixed(2) : 'n/a'}`
+      : `${r.impact_param_kpc.toFixed(0)} kpc (${r.b_over_r200.toFixed(2)})`;
+    const kpi3Label = upRes ? 'Mean T (Upstream)' : 'Instrument LSF';
+    const kpi3Val = upRes
+      ? (upRes.mean_temperature_k != null ? `${Number(upRes.mean_temperature_k).toExponential(2)} K` : 'n/a')
+      : `${r.instrument_spec.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup>`;
+    const kpi4Label = upRes ? 'Ray Cells (Upstream)' : 'SALSA Components';
+    const kpi4Val = upRes
+      ? `${Number(upRes.ray_n_cells ?? 0)}`
+      : `${r.salsa_absorbers.length}`;
+
+    const specLineLabel = upSpec ? String(upSpec.trident_line ?? r.spectrum.trident_line) : r.spectrum.trident_line;
+    const specObsWave = upSpec ? Number(upSpec.obs_wave_angstrom ?? r.spectrum.obs_wave_angstrom) : r.spectrum.obs_wave_angstrom;
+    const specSnr = upSpec ? Number(upSpec.snr ?? r.spectrum.snr) : r.spectrum.snr;
+    const specFwhm = upSpec ? Number(upSpec.lsf_fwhm_kms ?? r.spectrum.lsf_fwhm_kms) : r.spectrum.lsf_fwhm_kms;
+    const specSourceTag = upSpec ? 'Upstream Trident Spectrum' : 'Synthetic Trident Spectrum';
+
+    const uploadBanner = this.uploadedDataset
+      ? `<div class="tyt-subtitle" data-role="upload-status">Active upload: ${escapeHtml(this.uploadedDataset.filename)} (${escapeHtml(this.uploadedDataset.format)}, ${this.uploadedDataset.row_count} rows)</div>`
+      : '';
+
     panel.innerHTML = `
+      ${uploadBanner}
       <div class="tyt-kpi-row">
         <div class="tyt-kpi">
-          <div class="tyt-kpi-label">yt Frontend</div>
-          <div class="tyt-kpi-val">${escapeHtml(r.sim_meta.yt_frontend)}</div>
+          <div class="tyt-kpi-label">${kpi1Label}</div>
+          <div class="tyt-kpi-val">${escapeHtml(kpi1Val)}</div>
         </div>
         <div class="tyt-kpi">
-          <div class="tyt-kpi-label">Impact Parameter b / R<sub>200c</sub></div>
-          <div class="tyt-kpi-val">${r.impact_param_kpc.toFixed(0)} kpc (${r.b_over_r200.toFixed(2)})</div>
+          <div class="tyt-kpi-label">${kpi2Label}</div>
+          <div class="tyt-kpi-val">${escapeHtml(kpi2Val)}</div>
         </div>
         <div class="tyt-kpi">
-          <div class="tyt-kpi-label">Instrument LSF</div>
-          <div class="tyt-kpi-val">${r.instrument_spec.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup></div>
+          <div class="tyt-kpi-label">${kpi3Label}</div>
+          <div class="tyt-kpi-val">${kpi3Val}</div>
         </div>
         <div class="tyt-kpi">
-          <div class="tyt-kpi-label">SALSA Components</div>
-          <div class="tyt-kpi-val">${r.salsa_absorbers.length}</div>
+          <div class="tyt-kpi-label">${kpi4Label}</div>
+          <div class="tyt-kpi-val">${escapeHtml(kpi4Val)}</div>
         </div>
       </div>
 
       <div class="tyt-canvas-card">
         <div class="tyt-canvas-head">
-          <span>Synthetic Trident Spectrum: ${escapeHtml(r.spectrum.trident_line)} (&#955;<sub>obs</sub> = ${r.spectrum.obs_wave_angstrom.toFixed(2)} &#8491;)</span>
-          <span>S/N = ${r.spectrum.snr.toFixed(0)} | FWHM = ${r.spectrum.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup></span>
+          <span>${specSourceTag}: ${escapeHtml(specLineLabel)} (&#955;<sub>obs</sub> = ${specObsWave.toFixed(2)} &#8491;)</span>
+          <span>S/N = ${specSnr.toFixed(0)} | FWHM = ${specFwhm.toFixed(1)} km s<sup>&#8722;1</sup></span>
         </div>
         <canvas class="tyt-canvas" data-canvas="spectrum" width="880" height="195"></canvas>
       </div>
@@ -1348,7 +1472,7 @@ export class TridentYtToolkitModal {
           <button type="button" class="tyt-btn tyt-btn-primary" data-act="dl-code">Download ${escapeHtml(filename)}</button>
         </div>
       </div>
-      <pre class="tyt-code-pre"><code>${escapeHtml(content)}</code></pre>
+      <pre class="tyt-code-pre" tabindex="0"><code>${escapeHtml(content)}</code></pre>
     `;
 
     panel.querySelector('[data-act="copy-code"]')?.addEventListener('click', () => {
@@ -1399,12 +1523,34 @@ export class TridentYtToolkitModal {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    const spec = this.result.spectrum;
-    const n = spec.velocity_kms.length;
+    const upRes =
+      this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.result
+        ? (this.upstreamResult.result as Record<string, unknown>)
+        : null;
+    const upSpec =
+      upRes && typeof upRes.spectrum === 'object' && upRes.spectrum !== null
+        ? (upRes.spectrum as {
+            velocity_kms?: number[];
+            flux_convolved?: number[];
+            flux_noisy?: number[];
+          })
+        : null;
+    const useUpstreamSpec =
+      Array.isArray(upSpec?.velocity_kms) &&
+      upSpec.velocity_kms.length >= 2 &&
+      Array.isArray(upSpec.flux_convolved) &&
+      Array.isArray(upSpec.flux_noisy);
+
+    const velocityKms = useUpstreamSpec ? upSpec!.velocity_kms! : this.result.spectrum.velocity_kms;
+    const fluxNoisy = useUpstreamSpec ? upSpec!.flux_noisy! : this.result.spectrum.flux_noisy;
+    const fluxConvolved = useUpstreamSpec ? upSpec!.flux_convolved! : this.result.spectrum.flux_convolved;
+
+    const n = velocityKms.length;
     if (n < 2) return;
-    const vMin = spec.velocity_kms[0];
-    const vMax = spec.velocity_kms[n - 1];
-    const xOf = (v: number) => padL + ((v - vMin) / (vMax - vMin)) * pw;
+    const vMin = velocityKms[0];
+    const vMax = velocityKms[n - 1];
+    const vSpan = Math.abs(vMax - vMin) > 1e-9 ? vMax - vMin : 1.0;
+    const xOf = (v: number) => padL + ((v - vMin) / vSpan) * pw;
     const yOf = (f: number) => padT + (1 - Math.max(-0.1, Math.min(1.2, f)) / 1.2) * ph;
 
     // Grid
@@ -1430,8 +1576,8 @@ export class TridentYtToolkitModal {
     ctx.lineWidth = 1.15;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
-      const x = xOf(spec.velocity_kms[i]);
-      const y = yOf(spec.flux_noisy[i]);
+      const x = xOf(velocityKms[i]);
+      const y = yOf(fluxNoisy[i]);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -1442,8 +1588,8 @@ export class TridentYtToolkitModal {
     ctx.lineWidth = 2;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
-      const x = xOf(spec.velocity_kms[i]);
-      const y = yOf(spec.flux_convolved[i]);
+      const x = xOf(velocityKms[i]);
+      const y = yOf(fluxConvolved[i]);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -1485,12 +1631,21 @@ export class TridentYtToolkitModal {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    const samples = this.result.ray_samples;
+    const upRes =
+      this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.result
+        ? (this.upstreamResult.result as Record<string, unknown>)
+        : null;
+    const upSamples =
+      upRes && Array.isArray(upRes.ray_samples) && upRes.ray_samples.length >= 2
+        ? (upRes.ray_samples as Array<{ l_kpc: number; log_nh_cm3: number; log_t_k: number }>)
+        : null;
+    const samples = upSamples ?? this.result.ray_samples;
     if (samples.length < 2) return;
     const lMin = samples[0].l_kpc;
     const lMax = samples[samples.length - 1].l_kpc;
-    const xOf = (l: number) => padL + ((l - lMin) / (lMax - lMin)) * pw;
-    const yNh = (nh: number) => padT + (1 - (nh - -6.0) / 5.5) * ph;
+    const lSpan = Math.abs(lMax - lMin) > 1e-9 ? lMax - lMin : 1.0;
+    const xOf = (l: number) => padL + ((l - lMin) / lSpan) * pw;
+    const yNh = (nh: number) => padT + (1 - (nh - -7.0) / 6.5) * ph;
     const yT = (t: number) => padT + (1 - (t - 3.5) / 4.0) * ph;
 
     ctx.strokeStyle = grid;
@@ -1527,14 +1682,33 @@ export class TridentYtToolkitModal {
     });
     ctx.stroke();
 
-    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.font = `10px ${UI_MONO}`;
     drawMathText(ctx, 'n_H', 4, padT + 10, { align: 'left', color: cyan });
+    ctx.fillStyle = cyan;
+    ctx.textAlign = 'right';
+    for (const nhTick of [-1, -3, -5, -7]) {
+      const yt = yNh(nhTick);
+      if (yt >= padT && yt <= padT + ph + 2) {
+        ctx.fillText(`${nhTick}`, padL - 4, yt + 3);
+      }
+    }
     ctx.fillStyle = coral;
+    ctx.textAlign = 'left';
+    for (const tTick of [7.5, 5.5, 3.5]) {
+      const yt = yT(tTick);
+      if (yt >= padT && yt <= padT + ph + 2) {
+        ctx.fillText(tTick.toFixed(1), padL + pw + 4, yt + 3);
+      }
+    }
     ctx.textAlign = 'right';
     ctx.fillText('T (K)', w - 4, padT + 10);
     ctx.fillStyle = text;
+    ctx.textAlign = 'left';
+    ctx.fillText(lMin.toFixed(0), padL, padT + ph + 11);
     ctx.textAlign = 'center';
-    ctx.fillText('Sightline l (kpc)', padL + pw * 0.5, h - 8);
+    ctx.fillText('Sightline l (kpc)', padL + pw * 0.5, h - 4);
+    ctx.textAlign = 'right';
+    ctx.fillText(lMax.toFixed(0), padL + pw, padT + ph + 11);
   }
 
   private drawMapCanvas(bg: string, text: string, accent: string): void {
@@ -1547,10 +1721,10 @@ export class TridentYtToolkitModal {
     ctx.fillRect(0, 0, w, h);
 
     const m = this.result.preview_map;
-    const padL = 32;
-    const padR = 12;
+    const padL = 38;
+    const padR = 38;
     const padT = 10;
-    const padB = 24;
+    const padB = 28;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
     const cellW = pw / m.nx;
@@ -1567,21 +1741,60 @@ export class TridentYtToolkitModal {
       }
     }
 
-    // Draw annotated sightline ray on projection/slice
+    // Draw projected sightline ray vector according to active plot.axis (x -> y,z; y -> x,z; z -> x,y)
     if (m.plot_type !== 'phase_plot') {
-      const yFrac = (this.result.impact_param_kpc - m.y_min) / (m.y_max - m.y_min);
-      const yRay = padT + (1 - Math.max(0.05, Math.min(0.95, yFrac))) * ph;
+      const axis = this.req.plot.axis;
+      const projCoords = (pt: [number, number, number]): [number, number] => {
+        if (axis === 'x') return [pt[1], pt[2]];
+        if (axis === 'y') return [pt[0], pt[2]];
+        return [pt[0], pt[1]];
+      };
+      const [u0, v0] = projCoords(this.req.ray_start);
+      const [u1, v1] = projCoords(this.req.ray_end);
+      const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, v));
+      const x0 = padL + clamp01(u0) * pw;
+      const y0 = padT + (1 - clamp01(v0)) * ph;
+      const x1 = padL + clamp01(u1) * pw;
+      const y1 = padT + (1 - clamp01(v1)) * ph;
       ctx.strokeStyle = accent;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(padL + 8, yRay);
-      ctx.lineTo(padL + pw - 8, yRay);
+      if (Math.hypot(x1 - x0, y1 - y0) < 3) {
+        // Ray is parallel to projection axis: draw a pierce-point crosshair
+        ctx.moveTo(x0 - 5, y0);
+        ctx.lineTo(x0 + 5, y0);
+        ctx.moveTo(x0, y0 - 5);
+        ctx.lineTo(x0, y0 + 5);
+      } else {
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+      }
       ctx.stroke();
     }
 
+    // Compact vertical colorbar strip with numeric v_min / v_max labels
+    const cbX = padL + pw + 6;
+    const cbW = 6;
+    for (let k = 0; k < 24; k++) {
+      const frac = k / 23;
+      const [r, g, b] = viridisRgb(1 - frac);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(cbX, padT + frac * ph, cbW, Math.ceil(ph / 23));
+    }
+
     ctx.fillStyle = text;
-    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.font = `9.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(m.v_max.toFixed(1), cbX + cbW + 3, padT + 8);
+    ctx.fillText(m.v_min.toFixed(1), cbX + cbW + 3, padT + ph);
+    ctx.textAlign = 'right';
+    ctx.fillText(m.y_max.toFixed(0), padL - 4, padT + 8);
+    ctx.fillText(m.y_min.toFixed(0), padL - 4, padT + ph);
+    ctx.textAlign = 'left';
+    ctx.fillText(m.x_min.toFixed(0), padL, padT + ph + 10);
+    ctx.textAlign = 'right';
+    ctx.fillText(m.x_max.toFixed(0), padL + pw, padT + ph + 10);
     ctx.textAlign = 'center';
-    ctx.fillText(m.x_label, padL + pw * 0.5, h - 7);
+    ctx.fillText(m.x_label, padL + pw * 0.5, h - 4);
   }
 }
