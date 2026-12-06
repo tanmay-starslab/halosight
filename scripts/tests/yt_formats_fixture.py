@@ -331,7 +331,9 @@ def write_ramses_output(
             f"unit_l      =  {unit_l:.15E}\n"
             f"unit_d      =  {unit_d:.15E}\n"
             f"unit_t      =  {unit_t:.15E}\n"
-            f"ordering type = kdeck\n"
+            f"ordering type = hilbert\n"
+            f"   DOMAIN   ind_min                 ind_max\n"
+            f"      1   0.000000000000000E+00   1.000000000000000E+00\n"
         )
 
     def frecord(fh, payload: bytes) -> None:
@@ -377,7 +379,7 @@ def write_ramses_output(
         fints(f, numbl)  # numbl
         fints(f, [0] * levelmin)  # numbtot
         fints(f, [0] * 5)  # free_mem
-        frecord(f, b"kdeck")  # ordering
+        frecord(f, b"hilbert")  # ordering
         for _ in range(4):
             fints(f, [0])
         # Level tree: only ilevel == levelmin - 1 has n_oct grids
