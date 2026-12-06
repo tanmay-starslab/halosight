@@ -254,17 +254,39 @@ impl NotebookBridgeState {
         self.execution_policy().0
     }
 
+    /// Resolve the Python interpreter binary (`CGS_PYTHON` if non-empty, otherwise `python3`).
+    pub fn resolve_python_binary(&self) -> String {
+        #[cfg(test)]
+        if let Some((_, val)) = self
+            .extra_base_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CGS_PYTHON")
+        {
+            return resolve_python_binary_from_env(Some(val));
+        }
+        let env_val = std::env::var("CGS_PYTHON").ok();
+        resolve_python_binary_from_env(env_val.as_deref())
+    }
+
     /// Return cached or freshly probed local Python/Jupyter/NumPy/Astropy/Matplotlib availability.
     pub async fn probe_environment(&self) -> PythonEnvProbe {
+        let python_binary = self.resolve_python_binary();
         if let Ok(guard) = self.probe_cache.read() {
             if let Some(ref cached) = *guard {
-                return cached.clone();
+                if cached.python_binary == python_binary {
+                    return cached.clone();
+                }
             }
         }
         let scripts_dir = self.scripts_dir.clone();
-        let probed = tokio::task::spawn_blocking(move || probe_python_env_blocking(&scripts_dir))
-            .await
-            .unwrap_or_else(|_| fallback_probe(&self.scripts_dir));
+        let probe_bin = python_binary.clone();
+        let fallback_bin = python_binary.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            probe_python_env_blocking(&scripts_dir, &probe_bin)
+        })
+        .await
+        .unwrap_or_else(|_| fallback_probe(&self.scripts_dir, &fallback_bin));
 
         if let Ok(mut guard) = self.probe_cache.write() {
             *guard = Some(probed.clone());
@@ -471,11 +493,19 @@ fn resolve_server_url(headers: &HeaderMap, bind_addr: &str) -> String {
     }
 }
 
-fn fallback_probe(scripts_dir: &Path) -> PythonEnvProbe {
+/// Resolve the Python interpreter binary from `CGS_PYTHON`, falling back to `"python3"`.
+pub fn resolve_python_binary_from_env(cgs_python: Option<&str>) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    "python3".to_string()
+}
+
+fn fallback_probe(scripts_dir: &Path, python_binary: &str) -> PythonEnvProbe {
     let sdk_file = scripts_dir.join("cgs_live_client.py");
     PythonEnvProbe {
         python_available: false,
-        python_binary: "python3".to_string(),
+        python_binary: python_binary.to_string(),
         python_version: None,
         jupyter_available: false,
         jupyter_version: None,
@@ -488,7 +518,7 @@ fn fallback_probe(scripts_dir: &Path) -> PythonEnvProbe {
     }
 }
 
-fn probe_python_env_blocking(scripts_dir: &Path) -> PythonEnvProbe {
+fn probe_python_env_blocking(scripts_dir: &Path, python_binary: &str) -> PythonEnvProbe {
     let sdk_file = scripts_dir.join("cgs_live_client.py");
     let probe_script = r#"
 import json, sys, shutil, importlib.util
@@ -519,7 +549,7 @@ print(json.dumps({
     );
 
     const MAX_PYTHON_PROBE_STDOUT_BYTES: usize = 256 * 1024;
-    let spawned = std::process::Command::new("python3")
+    let spawned = std::process::Command::new(python_binary)
         .arg("-c")
         .arg(probe_script)
         .env_clear()
@@ -531,7 +561,7 @@ print(json.dumps({
 
     let mut child = match spawned {
         Ok(c) => c,
-        Err(_) => return fallback_probe(scripts_dir),
+        Err(_) => return fallback_probe(scripts_dir, python_binary),
     };
 
     let mut stdout_buf = Vec::new();
@@ -541,13 +571,13 @@ print(json.dumps({
         if stdout.take(limit).read_to_end(&mut stdout_buf).is_err() {
             let _ = child.kill();
             let _ = child.wait();
-            return fallback_probe(scripts_dir);
+            return fallback_probe(scripts_dir, python_binary);
         }
     }
     if stdout_buf.len() > MAX_PYTHON_PROBE_STDOUT_BYTES {
         let _ = child.kill();
         let _ = child.wait();
-        return fallback_probe(scripts_dir);
+        return fallback_probe(scripts_dir, python_binary);
     }
 
     match child.wait() {
@@ -556,7 +586,7 @@ print(json.dumps({
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
                 return PythonEnvProbe {
                     python_available: true,
-                    python_binary: "python3".to_string(),
+                    python_binary: python_binary.to_string(),
                     python_version: v["python_version"].as_str().map(String::from),
                     jupyter_available: v["jupyter_available"].as_bool().unwrap_or(false),
                     jupyter_version: v["jupyter_version"].as_str().map(String::from),
@@ -568,9 +598,9 @@ print(json.dumps({
                     sdk_path: sdk_file.display().to_string(),
                 };
             }
-            fallback_probe(scripts_dir)
+            fallback_probe(scripts_dir, python_binary)
         }
-        _ => fallback_probe(scripts_dir),
+        _ => fallback_probe(scripts_dir, python_binary),
     }
 }
 
@@ -883,14 +913,30 @@ try:
 except Exception:
     ctx = {}
 
+_cell_token = None
+_token_file = os.environ.pop("_CGS_TOKEN_FILE", None)
+if _token_file:
+    try:
+        with open(_token_file, "r", encoding="utf-8") as _tfh:
+            _cell_token = _tfh.read().strip() or None
+    except Exception:
+        _cell_token = None
+    finally:
+        try:
+            os.unlink(_token_file)
+        except Exception:
+            pass
+
 cgs = None
 CgsClient = None
 try:
     from cgs_live_client import CgsClient as _CgsClient
     CgsClient = _CgsClient
-    cgs = _CgsClient(server_url)
+    cgs = _CgsClient(server_url, token=_cell_token)
 except Exception as _imp_err:
     sys.stderr.write(f"[cgs-bridge] Warning: could not import CgsClient: {_imp_err}\n")
+finally:
+    _cell_token = None
 
 _saved_plots = []
 
@@ -1262,6 +1308,7 @@ pub async fn notebook_execute_handler(
     let bind_addr = state.notebook.bind_addr();
     let server_url = resolve_server_url(&headers, &bind_addr);
     let scripts_dir = state.notebook.scripts_dir().to_path_buf();
+    let python_bin = state.notebook.resolve_python_binary();
     let probe = state.notebook.probe_environment().await;
 
     let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1313,6 +1360,51 @@ pub async fn notebook_execute_handler(
     let max_plots_str = MAX_CAPTURE_IMAGES.to_string();
     let run_dir_str = run_dir.display().to_string();
 
+    let cell_auth_token: Option<String> = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            state
+                .live_rpc
+                .active_token()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        });
+
+    let token_file_path = run_dir.join("_cgs_cell_token");
+    let token_file_str = if let Some(ref tok) = cell_auth_token {
+        let write_res = async {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&token_file_path).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut f, tok.as_bytes()).await?;
+            tokio::io::AsyncWriteExt::flush(&mut f).await
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = tokio::fs::remove_dir_all(&run_dir).await;
+            temp_dir_guard.disarm();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to stage Python cell auth token: {err}")
+                })),
+            )
+                .into_response();
+        }
+        Some(token_file_path.display().to_string())
+    } else {
+        None
+    };
+
     #[cfg(test)]
     let base_env: Vec<(String, String)> = {
         let mut env: Vec<(String, String)> = std::env::vars().collect();
@@ -1321,26 +1413,27 @@ pub async fn notebook_execute_handler(
     };
     #[cfg(not(test))]
     let base_env: Vec<(String, String)> = std::env::vars().collect();
-    let sanitized_env = build_sanitized_python_env(
-        &base_env,
-        &[
-            ("MPLBACKEND", "Agg"),
-            ("PYTHONDONTWRITEBYTECODE", "1"),
-            ("PYTHONUNBUFFERED", "1"),
-            ("PYTHONIOENCODING", "utf-8"),
-            ("PYTHONPATH", &combined_pypath),
-            ("CGS_SCRIPTS_DIR", &scripts_dir_str),
-            ("CGS_SERVER_URL", &server_url),
-            ("CGS_ACTIVE_CONTEXT", &ctx_json),
-            ("CGS_PLOT_DIR", &plot_dir_str),
-            ("CGS_CELL_FILE", &cell_path_str),
-            ("CGS_MAX_PLOTS", &max_plots_str),
-            ("TMPDIR", &run_dir_str),
-        ],
-    );
+    let mut extra_env: Vec<(&str, &str)> = vec![
+        ("MPLBACKEND", "Agg"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("PYTHONIOENCODING", "utf-8"),
+        ("PYTHONPATH", &combined_pypath),
+        ("CGS_SCRIPTS_DIR", &scripts_dir_str),
+        ("CGS_SERVER_URL", &server_url),
+        ("CGS_ACTIVE_CONTEXT", &ctx_json),
+        ("CGS_PLOT_DIR", &plot_dir_str),
+        ("CGS_CELL_FILE", &cell_path_str),
+        ("CGS_MAX_PLOTS", &max_plots_str),
+        ("TMPDIR", &run_dir_str),
+    ];
+    if let Some(ref tf) = token_file_str {
+        extra_env.push(("_CGS_TOKEN_FILE", tf.as_str()));
+    }
+    let sanitized_env = build_sanitized_python_env(&base_env, &extra_env);
 
     let t0 = Instant::now();
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(&python_bin);
     #[cfg(unix)]
     {
         // Isolate Python and all descendants in their own process group so timeout or
@@ -1365,7 +1458,7 @@ pub async fn notebook_execute_handler(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Failed to launch python3 subprocess: {err}")
+                    "error": format!("Failed to launch {python_bin} subprocess: {err}")
                 })),
             )
                 .into_response();
@@ -1440,6 +1533,10 @@ pub async fn notebook_execute_handler(
 
     let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if let Some(ref tok) = cell_auth_token {
+        stdout = redact_secret_token(&stdout, tok);
+        stderr = redact_secret_token(&stderr, tok);
+    }
     if stdout_trunc {
         stdout.push_str("\n[output truncated at 256 KB limit]\n");
     }
@@ -2043,5 +2140,129 @@ mod tests {
             !guard_dir.exists(),
             "TempDirGuard must clean up run_dir on drop"
         );
+    }
+
+    #[test]
+    fn test_resolve_python_binary_respects_cgs_python() {
+        assert_eq!(resolve_python_binary_from_env(None), "python3");
+        assert_eq!(resolve_python_binary_from_env(Some("")), "python3");
+        assert_eq!(resolve_python_binary_from_env(Some("   \t  ")), "python3");
+        assert_eq!(
+            resolve_python_binary_from_env(Some("  /opt/halosight/venv/bin/python  ")),
+            "/opt/halosight/venv/bin/python"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cgs_python_used_for_probe_and_execute() {
+        let mut base_state = test_state();
+        base_state.notebook = base_state.notebook.with_allow_override(true);
+        let base_probe = base_state.notebook.probe_environment().await;
+        if !require_live_python_or_skip(&base_probe) {
+            return;
+        }
+
+        let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let wrapper_dir = std::env::temp_dir().join(format!("cgs-py-wrapper-{seq}"));
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper_path = wrapper_dir.join("custom-venv-python");
+        let marker_file = wrapper_dir.join("invoked.txt");
+        let script = format!(
+            "#!/usr/bin/env sh\nprintf 'invoked\\n' >> {:?}\nexec python3 \"$@\"\n",
+            marker_file.display().to_string()
+        );
+        std::fs::write(&wrapper_path, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper_path, perms).unwrap();
+        }
+
+        let wrapper_str = wrapper_path.display().to_string();
+        let mut state = test_state();
+        state.notebook = state
+            .notebook
+            .with_allow_override(true)
+            .with_extra_base_env(vec![("CGS_PYTHON".to_string(), wrapper_str.clone())]);
+
+        let probe = state.notebook.probe_environment().await;
+        assert!(probe.python_available, "custom CGS_PYTHON wrapper probe should succeed");
+        assert_eq!(probe.python_binary, wrapper_str);
+
+        let app = build_router(state);
+        let payload = serde_json::json!({
+            "code": "print('CUSTOM_PY_OK', 2 + 3)"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.ok, "stderr: {}", exec.stderr);
+        assert!(exec.stdout.contains("CUSTOM_PY_OK 5"));
+
+        let invocations = std::fs::read_to_string(&marker_file).unwrap_or_default();
+        assert!(
+            invocations.lines().count() >= 2,
+            "expected both probe and execute to invoke custom CGS_PYTHON wrapper, got: {invocations:?}"
+        );
+        let _ = std::fs::remove_dir_all(&wrapper_dir);
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_cgs_client_authenticates_with_auth_token() {
+        const TOKEN: &str = "cgs-test-notebook-auth-token-98765";
+        let mut state = test_state().with_auth_token(TOKEN);
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !require_live_python_or_skip(&probe) {
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.notebook.set_bind_addr(addr.to_string());
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/notebook/execute");
+        let resp = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "code": "import os\nprint('AUTH_ENV:', os.environ.get('CGS_AUTH_TOKEN'))\nprint('TOKEN_FILE_ENV:', os.environ.get('_CGS_TOKEN_FILE'))\nh = cgs.health()\nprint('HEALTH_STATUS:', h.get('status'))\n"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.bytes().await.unwrap();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        server_task.abort();
+
+        assert!(exec.ok, "cgs.health() under auth_token failed: stderr={}", exec.stderr);
+        assert!(exec.stdout.contains("AUTH_ENV: None"), "stdout: {}", exec.stdout);
+        assert!(exec.stdout.contains("TOKEN_FILE_ENV: None"), "stdout: {}", exec.stdout);
+        assert!(exec.stdout.contains("HEALTH_STATUS: ok"), "stdout: {}", exec.stdout);
+        assert!(!exec.stdout.contains(TOKEN));
+        assert!(!exec.stderr.contains(TOKEN));
     }
 }
