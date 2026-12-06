@@ -2,11 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buildMainWindowUrl,
+  buildToolkitUrl,
   buildWorkspaceUrl,
+  hasExplicitWorkspaceInSearch,
   isPopoutSearch,
+  isSplitViewActive,
   normalizeWorkspaceId,
+  parseToolkitFromSearch,
   parseWorkspaceFromSearch,
+  resolveEffectiveSplitLayout,
   sanitizeSyncPayload,
+  syncToolkitToUrl,
+  syncWorkspaceToUrl,
   WORKSPACES,
   WORKSPACE_SYNC_CHANNEL,
   WorkspaceRouter,
@@ -529,4 +536,127 @@ test('spectrumTableToIonSpectrum converts velocity and wavelength tables to IonS
     Math.abs(umSpec.ewMilliA - angSpec.ewMilliA) / angSpec.ewMilliA < 1e-3,
     `um EW ${umSpec.ewMilliA} vs A EW ${angSpec.ewMilliA}`,
   );
+});
+
+test('R17: buildWorkspaceUrl strips toolkit/tk/ws/tab and hasExplicitWorkspaceInSearch detects explicit workspace params', () => {
+  const fromToolkit = buildWorkspaceUrl(
+    'fits',
+    'http://127.0.0.1:19160/?toolkit=cloudy&tk=radex&ws=studio&tab=spectra&theme=dark#scale=CGM',
+  );
+  const parsed = new URL(fromToolkit);
+  assert.equal(parsed.searchParams.get('workspace'), 'fits');
+  assert.equal(parsed.searchParams.get('toolkit'), null);
+  assert.equal(parsed.searchParams.get('tk'), null);
+  assert.equal(parsed.searchParams.get('ws'), null);
+  assert.equal(parsed.searchParams.get('tab'), null);
+  assert.equal(parsed.searchParams.get('theme'), 'dark');
+  assert.equal(parsed.hash, '#scale=CGM');
+
+  assert.equal(hasExplicitWorkspaceInSearch('?workspace=cgm'), true);
+  assert.equal(hasExplicitWorkspaceInSearch('?ws=2d-maps'), true);
+  assert.equal(hasExplicitWorkspaceInSearch('?tab=spectra'), true);
+  assert.equal(hasExplicitWorkspaceInSearch('?workspace=unknown'), false);
+  assert.equal(hasExplicitWorkspaceInSearch('?theme=dark'), false);
+  assert.equal(hasExplicitWorkspaceInSearch(''), false);
+});
+
+test('R17: parseToolkitFromSearch, buildToolkitUrl, resolveEffectiveSplitLayout, and isSplitViewActive', () => {
+  assert.equal(parseToolkitFromSearch('?toolkit=cloudy'), 'cloudy');
+  assert.equal(parseToolkitFromSearch('?tk=cloudy'), 'cloudy');
+  assert.equal(parseToolkitFromSearch('?workspace=fits'), null);
+
+  const tkUrl = buildToolkitUrl(
+    'cloudy',
+    'http://127.0.0.1:19160/?workspace=fits&ws=studio&tab=cgm&popout=1&tk=old&theme=light#obj=tng50_0',
+  );
+  const parsedTk = new URL(tkUrl);
+  assert.equal(parsedTk.searchParams.get('toolkit'), 'cloudy');
+  assert.equal(parsedTk.searchParams.get('workspace'), null);
+  assert.equal(parsedTk.searchParams.get('ws'), null);
+  assert.equal(parsedTk.searchParams.get('tab'), null);
+  assert.equal(parsedTk.searchParams.get('popout'), null);
+  assert.equal(parsedTk.searchParams.get('tk'), null);
+  assert.equal(parsedTk.searchParams.get('theme'), 'light');
+  assert.equal(parsedTk.hash, '#obj=tng50_0');
+
+  assert.equal(resolveEffectiveSplitLayout('cgm', '3d'), '3d');
+  assert.equal(resolveEffectiveSplitLayout('cgm', 'split'), 'split');
+  assert.equal(resolveEffectiveSplitLayout('cgm', 'spectra'), '3d');
+  assert.equal(resolveEffectiveSplitLayout('spectra', '3d'), 'spectra');
+  assert.equal(resolveEffectiveSplitLayout('spectra', 'split'), 'spectra');
+  assert.equal(resolveEffectiveSplitLayout('fits', 'split'), 'split');
+  assert.equal(resolveEffectiveSplitLayout('studio', '3d'), '3d');
+
+  assert.equal(isSplitViewActive('cgm', 'split'), true);
+  assert.equal(isSplitViewActive('cgm', '3d'), false);
+  assert.equal(isSplitViewActive('fits', 'split'), false);
+  assert.equal(isSplitViewActive('spectra', 'split'), false);
+});
+
+test('R17: syncWorkspaceToUrl, syncToolkitToUrl, and popOutToolkit support pushState/replaceState and safe window.open', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const calls: Array<{ method: 'push' | 'replace'; state: unknown; url: string }> = [];
+  const fakeWin: { opener: unknown } = { opener: { parentSentinel: true } };
+  const locationObj = {
+    href: 'http://127.0.0.1:19160/?theme=dark',
+  };
+
+  (globalThis as { window?: unknown }).window = {
+    location: locationObj,
+    history: {
+      state: { initial: true },
+      replaceState: (state: unknown, _title: string, url: string) => {
+        calls.push({ method: 'replace', state, url });
+        locationObj.href = url;
+      },
+      pushState: (state: unknown, _title: string, url: string) => {
+        calls.push({ method: 'push', state, url });
+        locationObj.href = url;
+      },
+    },
+    open: () => fakeWin,
+  };
+
+  try {
+    syncWorkspaceToUrl('fits', { pushState: true });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'push');
+    assert.equal(new URL(calls[0].url).searchParams.get('workspace'), 'fits');
+
+    syncWorkspaceToUrl('spectra');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].method, 'replace');
+    assert.equal(new URL(calls[1].url).searchParams.get('workspace'), 'spectra');
+
+    syncToolkitToUrl('cloudy', { pushState: true });
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].method, 'push');
+    assert.equal(new URL(calls[2].url).searchParams.get('toolkit'), 'cloudy');
+    assert.equal(new URL(calls[2].url).searchParams.get('workspace'), null);
+
+    syncToolkitToUrl(null, { pushState: true });
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].method, 'push');
+    assert.equal(new URL(calls[3].url).searchParams.get('toolkit'), null);
+
+    const router = new WorkspaceRouter({ initialWorkspace: 'cgm', autoConnect: false });
+    router.setActive('studio', { pushState: true });
+    assert.equal(calls.length, 5);
+    assert.equal(calls[4].method, 'push');
+    assert.equal(new URL(calls[4].url).searchParams.get('workspace'), 'studio');
+    // Setting the already-active workspace must not push a duplicate history entry
+    router.setActive('studio', { pushState: true });
+    assert.equal(calls.length, 5);
+
+    const popped = router.popOutToolkit('cloudy');
+    assert.equal(popped.opened, true);
+    assert.equal(fakeWin.opener, null);
+    assert.equal(new URL(popped.url).searchParams.get('toolkit'), 'cloudy');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
 });
