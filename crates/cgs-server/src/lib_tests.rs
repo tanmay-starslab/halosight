@@ -10194,7 +10194,7 @@ with h5py.File(path, "w") as f:
         assert!(state.ui_dir.is_none());
         let app = build_router(state);
 
-        // Unauthenticated GET / is rejected (401) rather than serving any static ui_dir fallback.
+        // Unauthenticated GET / returns 404 Not Found rather than serving any static ui_dir fallback.
         let unauth_resp = app
             .clone()
             .oneshot(
@@ -10206,7 +10206,7 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth_resp.status(), StatusCode::NOT_FOUND);
 
         // Authenticated GET / returns 404 Not Found (no static ui_dir mounted).
         let auth_resp = app

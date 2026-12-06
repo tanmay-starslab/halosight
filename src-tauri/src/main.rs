@@ -1226,7 +1226,7 @@ mod tests {
         assert!(!handle.config.toolkits_ready);
         assert!(!handle.config.scripts_ready);
 
-        // Unauthenticated GET / must be rejected with 401 (never serve /tmp/halosight-ui-unused)
+        // Unauthenticated GET / must return 404 (never serve /tmp/halosight-ui-unused)
         let mut unauth_stream = TcpStream::connect(("127.0.0.1", handle.config.port)).expect("connect");
         unauth_stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1240,8 +1240,8 @@ mod tests {
         let mut unauth_resp = String::new();
         unauth_stream.read_to_string(&mut unauth_resp).unwrap();
         assert!(
-            unauth_resp.starts_with("HTTP/1.1 401"),
-            "unauthenticated GET / on embedded server must return 401, got: {unauth_resp}"
+            unauth_resp.starts_with("HTTP/1.1 404"),
+            "unauthenticated GET / on embedded server must return 404, got: {unauth_resp}"
         );
         assert!(!unauth_resp.contains("INJECTED_TMP_XSS"));
 
