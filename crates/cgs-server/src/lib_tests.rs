@@ -4923,6 +4923,7 @@ with h5py.File(path, "w") as f:
         assert!(resp_m.headers().get("x-cgs-z2").is_some());
 
         let resp_g = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
@@ -4941,6 +4942,106 @@ with h5py.File(path, "w") as f:
         );
         assert!(resp_g.headers().get("x-cgs-z1").is_some());
         assert!(resp_g.headers().get("x-cgs-z2").is_some());
+
+        // Cross-level local-viz z1/z2 consistency under zscale stretch (L0, L1, and manifest_v2.json must match)
+        let resp_lv_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_m.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l0.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l1.status(), StatusCode::OK);
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z1"), resp_lv_l0.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z2"), resp_lv_l0.headers().get("x-cgs-z2"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z1"), resp_lv_l1.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z2"), resp_lv_l1.headers().get("x-cgs-z2"));
+
+        // Linear velocity fields ignore non-manifest stretch and must report x-cgs-stretch: manifest
+        let resp_ml_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=vx&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        let resp_lv_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_lv_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        // Linear SbLine emissivity cube (< 1e-6) must quantize across 1..=255 rather than collapsing to 0/1
+        let resp_sb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume?object_id=cgm-488530&field=SB_Ha_6563&resolution=16&encoding=u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sb.status(), StatusCode::OK);
+        let sb_bytes = axum::body::to_bytes(resp_sb.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let max_u8 = sb_bytes.iter().copied().max().unwrap_or(0);
+        let distinct: std::collections::HashSet<u8> = sb_bytes.iter().copied().filter(|&b| b > 0).collect();
+        assert!(
+            max_u8 == 255 && distinct.len() >= 10,
+            "SB_Ha_6563 u8 cube must span 1..=255 (max_u8={max_u8}, distinct={})",
+            distinct.len()
+        );
     }
 
     #[tokio::test]
