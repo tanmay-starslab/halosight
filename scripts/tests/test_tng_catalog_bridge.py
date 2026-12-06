@@ -128,6 +128,9 @@ def test_demo_bundle_inspect_and_extract_end_to_end(tmp_path: Path) -> None:
     fof_cols = {c["key"]: c for c in fof["columns"]}
     assert {"M_gas", "M_dm", "M_star", "M_bh", "Phot_g", "Phot_r", "g_minus_r"} <= set(fof_cols)
     assert fof_cols["M_star"]["unit"] == "Msun"
+    assert fof_cols["SubhaloGasMetallicity"]["unit"] == "Z_sun"
+    z_vals = fof_cols["SubhaloGasMetallicity"]["values"]
+    assert all(0.005 / 0.0127 - 1e-4 <= v <= 0.035 / 0.0127 + 1e-4 for v in z_vals)
 
     # Extract stellar_circs -> MassTensorEigenVals derived axis ratios & triaxiality
     ext_circs = _run_bridge("--extract", str(out_dir / "stellar_circs.hdf5"), "--max-rows", "15")
@@ -190,6 +193,47 @@ def test_extract_explicit_snapshot_and_group_selection(tmp_path: Path) -> None:
     d_grp = _strict_json_loads(proc_grp.stdout)
     assert d_grp["group"] == "/Snapshot_50"
     assert d_grp["row_ids"] == [10, 20]
+
+
+def test_extract_tng_group_catalog_normalizes_metallicity_to_zsun(tmp_path: Path) -> None:
+    p = tmp_path / "fof_subhalo_tab_099.0.hdf5"
+    with h5py.File(p, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["HubbleParam"] = 0.6774
+        hdr.attrs["Time"] = 1.0
+        sub = f.create_group("Subhalo")
+        sub.create_dataset("SubfindID", data=np.array([10, 20, 30, 40], dtype=np.int64))
+        sub.create_dataset(
+            "SubhaloGasMetallicity",
+            data=np.array([0.0127, 0.0254, 0.00635, 0.0], dtype=np.float64),
+        )
+        sub.create_dataset(
+            "SubhaloGasMetallicityHalfRad",
+            data=np.array([0.0127, 0.01905, 0.003175, 0.0], dtype=np.float64),
+        )
+        sub.create_dataset(
+            "SubhaloStarMetallicity",
+            data=np.array([0.0127, 0.00635, 0.0254, 0.0], dtype=np.float64),
+        )
+
+    proc = _run_bridge("--extract", str(p))
+    assert proc.returncode == 0, proc.stderr
+    payload = _strict_json_loads(proc.stdout)
+    assert payload["family"] == "TngGroupCatalog"
+    cols = {c["key"]: c for c in payload["columns"]}
+
+    assert cols["SubhaloGasMetallicity"]["unit"] == "Z_sun"
+    assert cols["SubhaloGasMetallicity"]["values"] == pytest.approx([1.0, 2.0, 0.5, 0.0], rel=1e-6)
+
+    assert cols["SubhaloGasMetallicityHalfRad"]["unit"] == "Z_sun"
+    assert cols["SubhaloGasMetallicityHalfRad"]["values"] == pytest.approx(
+        [1.0, 1.5, 0.25, 0.0], rel=1e-6
+    )
+
+    assert cols["SubhaloStarMetallicity"]["unit"] == "Z_sun"
+    assert cols["SubhaloStarMetallicity"]["values"] == pytest.approx(
+        [1.0, 0.5, 2.0, 0.0], rel=1e-6
+    )
 
 
 # ---------------------------------------------------------------------------

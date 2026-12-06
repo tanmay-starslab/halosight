@@ -144,6 +144,16 @@ impl SimFormat {
         }
     }
 
+    /// Whether this simulation format stores axis-aligned Cartesian/AMR grid cells
+    /// (`AthenaPP`, `Ramses`, `Enzo`) rather than SPH particles or unstructured Voronoi cells.
+    ///
+    /// Volume deposition integrates exact cube-voxel overlap for these formats instead of
+    /// spherical M4 kernels, eliminating the 4-voxel coarse-lattice ripple while leaving
+    /// `hsml_kpc` (used by the ray caster) untouched.
+    pub const fn is_cartesian_grid(self) -> bool {
+        matches!(self, Self::AthenaPP | Self::Ramses | Self::Enzo)
+    }
+
     /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
     /// eEOS star-forming gas.
     ///

@@ -192,7 +192,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tower_http::compression::{CompressionLayer, DefaultPredicate, Predicate};
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 use tower_http::services::{ServeDir, ServeFile};
 
 const GITHUB_RELEASES_API_URL: &str =
@@ -1367,28 +1367,47 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
         return is_valid_numeric_port(port);
     }
     if let Some(authority) = normalized.strip_prefix("http://") {
-        let host = authority_host(authority);
-        let port_ok = authority[host.len()..]
-            .strip_prefix(':')
-            .map_or(authority.len() == host.len(), is_valid_numeric_port);
-        if port_ok && is_loopback_ip_host(&host) {
-            return true;
+        if let Some(host) = parse_authority_host(authority) {
+            if is_loopback_ip_host(&host) {
+                return true;
+            }
         }
     }
     extra_origins.iter().any(|allowed| allowed == &normalized)
 }
 
-
-/// Host part of an `authority` (`host[:port]` or `[v6]:port`), lowercased and without the port.
-fn authority_host(authority: &str) -> String {
+/// Parse and validate the host part of an `authority` (`host[:port]` or `[v6][:port]`),
+/// lowercased and without the port. Rejects malformed ports or trailing garbage after `]`.
+fn parse_authority_host(authority: &str) -> Option<String> {
     let a = authority.trim().to_ascii_lowercase();
-    if a.starts_with('[') {
-        return a.split_inclusive(']').next().unwrap_or_default().to_string();
+    if a.is_empty() || a.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
     }
-    a.split(':').next().unwrap_or_default().to_string()
+    if a.starts_with('[') {
+        let close = a.find(']')?;
+        let host = &a[..=close];
+        let rest = &a[close + 1..];
+        let port_ok = rest
+            .strip_prefix(':')
+            .map_or(rest.is_empty(), is_valid_numeric_port);
+        if !port_ok {
+            return None;
+        }
+        return Some(host.to_string());
+    }
+    if a.contains('[') || a.contains(']') {
+        return None;
+    }
+    if let Some((host, port)) = a.split_once(':') {
+        if host.is_empty() || !is_valid_numeric_port(port) {
+            return None;
+        }
+        return Some(host.to_string());
+    }
+    Some(a)
 }
 
-/// `127.0.0.0/8` or `[::1]` literal (as returned by [`authority_host`]); a rebound page carries its own domain.
+/// `127.0.0.0/8` or `[::1]` literal (as returned by [`parse_authority_host`]); a rebound page carries its own domain.
 fn is_loopback_ip_host(host: &str) -> bool {
     let ip = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -1416,13 +1435,16 @@ pub fn is_request_host_origin_allowed(
     let Some(host) = host.filter(|_| loopback_bind) else {
         return true;
     };
-    let host = authority_host(host);
+    let Some(host) = parse_authority_host(host) else {
+        return false;
+    };
     is_loopback_ip_host(&host)
         || matches!(host.as_str(), "localhost" | "tauri.localhost")
         || extra_origins.iter().any(|o| {
-        let authority = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
-        authority_host(authority.split('/').next().unwrap_or_default()) == host
-    })
+            let authority = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
+            parse_authority_host(authority.split('/').next().unwrap_or_default())
+                .is_some_and(|allowed_host| allowed_host == host)
+        })
 }
 
 async fn host_origin_guard(
@@ -2139,6 +2161,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
         )
+        .route(
+            "/api/toolkits/voigtfit/upstream",
+            post(voigtfit_toolkit_api::voigtfit_upstream_handler),
+        )
         // Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
         .route(
             "/api/toolkits/rascas/status",
@@ -2215,6 +2241,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(upstream_rt_api::upstream_rt_generate_deck_handler),
         )
         .route(
+            "/api/upstream-rt/upload-input",
+            post(upstream_rt_api::upstream_rt_upload_input_handler),
+        )
+        .route(
             "/api/upstream-rt/run",
             post(upstream_rt_api::upstream_rt_run_handler),
         )
@@ -2226,6 +2256,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/upstream-dynamics/load-ic",
             post(upstream_dynamics_api::load_ic_handler),
+        )
+        .route(
+            "/api/upstream-dynamics/upload-ic",
+            post(upstream_dynamics_api::upload_ic_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)),
         )
         .route(
             "/api/upstream-dynamics/run",
@@ -2378,6 +2413,81 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         api
     };
 
+    let exposed_headers = [
+        axum::http::header::CACHE_CONTROL,
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::ETAG,
+        axum::http::HeaderName::from_static("x-cgs-active-cells"),
+        axum::http::HeaderName::from_static("x-cgs-box-size-kpc"),
+        axum::http::HeaderName::from_static("x-cgs-cache"),
+        axum::http::HeaderName::from_static("x-cgs-cells-in-frustum"),
+        axum::http::HeaderName::from_static("x-cgs-center-kpc"),
+        axum::http::HeaderName::from_static("x-cgs-channels"),
+        axum::http::HeaderName::from_static("x-cgs-columnar-batches"),
+        axum::http::HeaderName::from_static("x-cgs-columnar-cols"),
+        axum::http::HeaderName::from_static("x-cgs-columnar-rows"),
+        axum::http::HeaderName::from_static("x-cgs-compare-mode"),
+        axum::http::HeaderName::from_static("x-cgs-compute-target"),
+        axum::http::HeaderName::from_static("x-cgs-delta-max"),
+        axum::http::HeaderName::from_static("x-cgs-delta-min"),
+        axum::http::HeaderName::from_static("x-cgs-deposition"),
+        axum::http::HeaderName::from_static("x-cgs-derived-cache"),
+        axum::http::HeaderName::from_static("x-cgs-dim"),
+        axum::http::HeaderName::from_static("x-cgs-dtype"),
+        axum::http::HeaderName::from_static("x-cgs-elapsed-ms"),
+        axum::http::HeaderName::from_static("x-cgs-field"),
+        axum::http::HeaderName::from_static("x-cgs-fits-blocks"),
+        axum::http::HeaderName::from_static("x-cgs-fits-shape"),
+        axum::http::HeaderName::from_static("x-cgs-format"),
+        axum::http::HeaderName::from_static("x-cgs-half-size-kpc"),
+        axum::http::HeaderName::from_static("x-cgs-half-widths-kpc"),
+        axum::http::HeaderName::from_static("x-cgs-height"),
+        axum::http::HeaderName::from_static("x-cgs-hi"),
+        axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-ionization-model"),
+        axum::http::HeaderName::from_static("x-cgs-level-ranges"),
+        axum::http::HeaderName::from_static("x-cgs-levels"),
+        axum::http::HeaderName::from_static("x-cgs-line-id"),
+        axum::http::HeaderName::from_static("x-cgs-lo"),
+        axum::http::HeaderName::from_static("x-cgs-max"),
+        axum::http::HeaderName::from_static("x-cgs-min"),
+        axum::http::HeaderName::from_static("x-cgs-non-empty-voxels"),
+        axum::http::HeaderName::from_static("x-cgs-object-id"),
+        axum::http::HeaderName::from_static("x-cgs-pack-dims"),
+        axum::http::HeaderName::from_static("x-cgs-pack-dtype"),
+        axum::http::HeaderName::from_static("x-cgs-pack-lookup-us"),
+        axum::http::HeaderName::from_static("x-cgs-package-files"),
+        axum::http::HeaderName::from_static("x-cgs-package-rows"),
+        axum::http::HeaderName::from_static("x-cgs-portal-source"),
+        axum::http::HeaderName::from_static("x-cgs-precompressed"),
+        axum::http::HeaderName::from_static("x-cgs-proxied"),
+        axum::http::HeaderName::from_static("x-cgs-quantization"),
+        axum::http::HeaderName::from_static("x-cgs-resolution"),
+        axum::http::HeaderName::from_static("x-cgs-same-units"),
+        axum::http::HeaderName::from_static("x-cgs-sb-max"),
+        axum::http::HeaderName::from_static("x-cgs-sb-min"),
+        axum::http::HeaderName::from_static("x-cgs-scale"),
+        axum::http::HeaderName::from_static("x-cgs-seq"),
+        axum::http::HeaderName::from_static("x-cgs-sigma-mad"),
+        axum::http::HeaderName::from_static("x-cgs-sigma-max"),
+        axum::http::HeaderName::from_static("x-cgs-sigma-min"),
+        axum::http::HeaderName::from_static("x-cgs-source"),
+        axum::http::HeaderName::from_static("x-cgs-splat-fraction"),
+        axum::http::HeaderName::from_static("x-cgs-splat-returned"),
+        axum::http::HeaderName::from_static("x-cgs-splat-start"),
+        axum::http::HeaderName::from_static("x-cgs-splat-total"),
+        axum::http::HeaderName::from_static("x-cgs-stretch"),
+        axum::http::HeaderName::from_static("x-cgs-stride"),
+        axum::http::HeaderName::from_static("x-cgs-units"),
+        axum::http::HeaderName::from_static("x-cgs-voxel-size-kpc"),
+        axum::http::HeaderName::from_static("x-cgs-voxel-size-pc"),
+        axum::http::HeaderName::from_static("x-cgs-vram-bytes"),
+        axum::http::HeaderName::from_static("x-cgs-width"),
+        axum::http::HeaderName::from_static("x-cgs-z1"),
+        axum::http::HeaderName::from_static("x-cgs-z2"),
+    ];
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
@@ -2386,9 +2496,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
                     .is_ok_and(|o| is_cors_origin_allowed(o, &extra_origins_arc))
             },
         ))
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers(Any);
+        .allow_methods(AllowMethods::list([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+            axum::http::Method::HEAD,
+            axum::http::Method::OPTIONS,
+        ]))
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers(ExposeHeaders::list(exposed_headers))
+        .allow_credentials(true);
 
     router
         .layer(axum::middleware::from_fn(
@@ -3011,38 +3130,93 @@ struct AuthTokenQuery {
     token: Option<String>,
 }
 
-/// Check `CGS_AUTH_TOKEN` via `Authorization: Bearer`, `?token=` (for WebSockets), or
-/// `cgs_token` cookie using constant-time comparison. Unset/empty token keeps local dev open.
+/// Check `CGS_AUTH_TOKEN` via `Authorization: Bearer`, `cgs_token` cookie, or
+/// `?token=` (only when `query_token` is supplied for WebSocket routes) using
+/// constant-time comparison. Unset/empty token keeps local dev open.
 fn verify_auth_token(
     expected_token: Option<&str>,
     query_token: Option<&str>,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    let Some(expected) = expected_token.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
+    live_rpc::verify_live_token(expected_token, query_token, headers)
+}
 
-    if live_rpc::verify_live_token(Some(expected), query_token, headers) {
+/// Only WebSocket endpoints accept `?token=` in the URL query string (browsers cannot attach
+/// `Authorization` headers to WebSocket upgrades). General HTTP `/api/*` routes must use
+/// `Authorization: Bearer` or the `HttpOnly` `cgs_token` cookie so long-lived tokens are not
+/// leaked into proxy access logs, `Referer` headers, or browser history.
+fn allows_query_token_auth(path: &str, headers: &axum::http::HeaderMap) -> bool {
+    if matches!(path, "/ws/live" | "/ws/telemetry" | "/api/terminal/pty") {
         return true;
     }
+    let is_ws_upgrade = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    is_ws_upgrade && path.starts_with("/ws/")
+}
 
-    for cookie_hdr in headers.get_all(axum::http::header::COOKIE) {
-        let Ok(raw) = cookie_hdr.to_str() else {
-            continue;
-        };
-        for pair in raw.split(';') {
-            if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
-                let val = val.trim();
-                if !val.is_empty()
-                    && live_rpc::constant_time_eq(val.as_bytes(), expected.as_bytes())
-                {
-                    return true;
+/// Detect whether the client-facing request arrived over HTTPS (direct scheme or reverse-proxy
+/// `X-Forwarded-Proto: https` / RFC 7239 `Forwarded: proto=https`).
+fn is_request_https(headers: &axum::http::HeaderMap, uri_scheme: Option<&str>) -> bool {
+    if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if let Some(xfp) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if xfp
+            .split(',')
+            .next()
+            .map(str::trim)
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+        {
+            return true;
+        }
+    }
+    if let Some(fwd) = headers
+        .get(axum::http::header::FORWARDED)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first_entry) = fwd.split(',').next() {
+            for param in first_entry.split(';') {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("proto")
+                        && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
+                    {
+                        return true;
+                    }
                 }
             }
         }
     }
-
     false
+}
+
+/// Build the `Set-Cookie` header for `cgs_token`.
+///
+/// Over HTTPS (direct TLS or behind an HTTPS reverse proxy), sets `; Secure` and uses
+/// `SameSite=None; Secure` for cross-site `/auth/embed` iframes so JupyterLab embeds receive
+/// the session cookie. Over plain HTTP (local dev), keeps `SameSite=Lax` without `Secure`
+/// because browsers reject `SameSite=None` without `Secure`.
+fn build_cgs_token_cookie(
+    token: &str,
+    is_https: bool,
+    cross_site_embed: bool,
+) -> Option<HeaderValue> {
+    let safe_cookie_val = !token
+        .bytes()
+        .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
+    if !safe_cookie_val || token.is_empty() {
+        return None;
+    }
+    let cookie = match (is_https, cross_site_embed) {
+        (true, true) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=None; Secure"),
+        (true, false) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax; Secure"),
+        (false, _) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax"),
+    };
+    HeaderValue::from_str(&cookie).ok()
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses
@@ -3093,9 +3267,15 @@ async fn auth_token_middleware(
     {
         return next.run(req).await;
     }
-    let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
-        .ok()
-        .and_then(|q| q.0.token);
+    let query_allowed = allows_query_token_auth(req_path, req.headers());
+    let query = if query_allowed {
+        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token)
+    } else {
+        None
+    };
+    let req_is_https = is_request_https(req.headers(), req.uri().scheme_str());
     let auth_enabled = state
         .auth_token
         .as_deref()
@@ -3115,9 +3295,6 @@ async fn auth_token_middleware(
                         .insert(axum::http::header::CACHE_CONTROL, val);
                 }
             }
-            // When a browser/iframe authenticates via `?token=` (e.g., Tauri embedded portal
-            // iframes), mint an HttpOnly SameSite=Lax `cgs_token` cookie so same-origin portal
-            // subresources (CSS/JS/API fetches) inherit authentication seamlessly.
             if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let matches_expected = state
                     .auth_token
@@ -3126,13 +3303,8 @@ async fn auth_token_middleware(
                     .is_some_and(|expected| {
                         live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
                     });
-                let safe_cookie_val = !qtok
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
-                if matches_expected && safe_cookie_val {
-                    if let Ok(cookie_val) = HeaderValue::from_str(&format!(
-                        "cgs_token={qtok}; Path=/; HttpOnly; SameSite=Lax"
-                    )) {
+                if matches_expected {
+                    if let Some(cookie_val) = build_cgs_token_cookie(qtok, req_is_https, false) {
                         resp.headers_mut()
                             .append(axum::http::header::SET_COOKIE, cookie_val);
                     }
@@ -3256,10 +3428,13 @@ async fn auth_embed_ticket_handler(
     resp
 }
 
-/// Redeem a single-use embed handoff ticket, mint the `HttpOnly; SameSite=Lax` `cgs_token` cookie,
-/// and redirect to the requested local workbench path (`next`).
+/// Redeem a single-use embed handoff ticket, mint the `HttpOnly` `cgs_token` cookie
+/// (`SameSite=None; Secure` behind HTTPS proxies for cross-site JupyterLab embeds, or
+/// `SameSite=Lax` over plain HTTP), and redirect to the requested local workbench path (`next`).
 async fn auth_embed_redeem_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
     axum::extract::Query(query): axum::extract::Query<EmbedRedeemQuery>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3267,6 +3442,7 @@ async fn auth_embed_redeem_handler(
     let next_target = sanitize_embed_next(query.next.as_deref());
     let location_val =
         HeaderValue::from_str(&next_target).unwrap_or_else(|_| HeaderValue::from_static("/"));
+    let req_is_https = is_request_https(&headers, uri.scheme_str());
 
     let expected_token = state
         .auth_token
@@ -3313,7 +3489,7 @@ async fn auth_embed_redeem_handler(
         guard.retain(|_, exp| *exp > now);
         let matched_key = guard
             .keys()
-            .find(|k| live_rpc::constant_time_eq(k.as_bytes(), presented.as_bytes()))
+            .find(|k| live_rpc::constant_time_eq(presented.as_bytes(), k.as_bytes()))
             .cloned();
         if let Some(key) = matched_key {
             guard.remove(&key).is_some()
@@ -3332,6 +3508,16 @@ async fn auth_embed_redeem_handler(
             .into_response();
     }
 
+    let Some(cookie_val) = build_cgs_token_cookie(token, req_is_https, true) else {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": "Server auth token contains characters that cannot be encoded in an HTTP cookie"
+            })),
+        )
+            .into_response();
+    };
+
     let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
     resp.headers_mut()
         .insert(axum::http::header::LOCATION, location_val);
@@ -3343,17 +3529,8 @@ async fn auth_embed_redeem_handler(
         axum::http::header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    let safe_cookie_val = !token
-        .bytes()
-        .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
-    if safe_cookie_val {
-        if let Ok(cookie_val) = HeaderValue::from_str(&format!(
-            "cgs_token={token}; Path=/; HttpOnly; SameSite=Lax"
-        )) {
-            resp.headers_mut()
-                .append(axum::http::header::SET_COOKIE, cookie_val);
-        }
-    }
+    resp.headers_mut()
+        .append(axum::http::header::SET_COOKIE, cookie_val);
     resp
 }
 

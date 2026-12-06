@@ -19,10 +19,10 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
     assert.equal(req.workflow, 'actions');
     assert.equal(req.potential_components.length, 3);
     assert.equal(req.initial_conditions.length, 3);
-    assert.equal(DYNAMICS_ENGINES.length, 6);
+    assert.equal(DYNAMICS_ENGINES.length, 8);
     assert.deepEqual(
       DYNAMICS_ENGINES.map((e) => e.id),
-      ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus'],
+      ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus', 'emcee', 'dynesty'],
     );
     assert.equal(DYNAMICS_PRESET_IDS.length, 4);
 
@@ -186,5 +186,7 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
     assert.ok(modalSrc.includes('watson13'));
     assert.ok(modalSrc.includes('udw-stream-particles'));
     assert.ok(modalSrc.includes('udw-prog-mass'));
+    assert.ok(modalSrc.includes('/api/upstream-dynamics/upload-ic'));
+    assert.ok(modalSrc.includes('udw-export-prov'));
   });
 });

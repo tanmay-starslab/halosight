@@ -252,8 +252,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .into_response();
     };
 
-    // Optional remote HF volume fetch when explicitly requested (hosted cubes use fast deposition)
-    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast {
+    // Optional remote HF volume fetch when explicitly requested.
+    // Hosted HF cubes use fast deposition and are precomputed with CLOUDY c17.03 / FG11,
+    // so only serve them when the requested model matches (or for non-ion fields).
+    let hosted_cube_matches_model =
+        !matches!(field, VolumeField::Ion(_)) || model == IonizationModel::Cloudy17Fg11;
+    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast && hosted_cube_matches_model {
         if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
             if let Some(bytes) = try_fetch_remote_hf_bytes(
@@ -270,6 +274,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                     HeaderValue::from_static("application/octet-stream"),
                 );
                 headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
+                headers.insert(
+                    "x-cgs-ionization-model",
+                    HeaderValue::from_static(IonizationModel::Cloudy17Fg11.id()),
+                );
                 return (StatusCode::OK, headers, bytes).into_response();
             }
         }

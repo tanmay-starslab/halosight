@@ -1099,6 +1099,370 @@ fn build_z_csr(cells: &[ActiveGasCell], n_slices: usize) -> (Vec<usize>, Vec<usi
     (offsets, indices)
 }
 
+struct ActiveGridCell {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+    /// Pre-multiplied value per unit voxel-space overlap volume (`val_lin` for extensive fields,
+    /// `mass_per_vox * val_lin` for intensive fields).
+    num_per_vox: f64,
+    /// Mass per unit voxel-space overlap volume (`0.0` for extensive fields).
+    den_per_vox: f64,
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+    iz0: usize,
+    iz1: usize,
+}
+
+fn build_grid_z_csr(cells: &[ActiveGridCell], n_slices: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut offsets = vec![0usize; n_slices + 1];
+    for c in cells {
+        for iz in c.iz0..=c.iz1 {
+            offsets[iz + 1] += 1;
+        }
+    }
+    for iz in 0..n_slices {
+        offsets[iz + 1] += offsets[iz];
+    }
+    let total = offsets[n_slices];
+    let mut indices = vec![0usize; total];
+    let mut cursor = offsets[..n_slices].to_vec();
+    for (idx, c) in cells.iter().enumerate() {
+        for slot in &mut cursor[c.iz0..=c.iz1] {
+            let pos = *slot;
+            indices[pos] = idx;
+            *slot = pos + 1;
+        }
+    }
+    (offsets, indices)
+}
+
+/// Exact separable cube-voxel overlap deposition for Cartesian/AMR grid cells (`Enzo`, `Ramses`,
+/// `AthenaPP`). Avoids the M4 spherical kernel ripple (24% at `h = 1.24 dx`) and the `nc = n/4`
+/// coarse lattice without modifying `snapshot.hsml_kpc` (which `raycast.rs` reads for spectra).
+#[allow(clippy::too_many_arguments)]
+fn deposit_gas_level_cartesian_grid(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    center_kpc: [f64; 3],
+    half_width_kpc: f64,
+    n: usize,
+    field: VolumeField,
+    redshift: f64,
+    level_index: usize,
+    model: crate::ionization::IonizationModel,
+) -> RawGasLevel {
+    let n2 = n * n;
+    let total_voxels = n * n2;
+    let hw = half_width_kpc.max(1e-3);
+    let cell_size = (2.0 * hw) / (n as f64);
+    let inv_dx = 1.0 / cell_size;
+
+    let min_x = center_kpc[0] - hw;
+    let min_y = center_kpc[1] - hw;
+    let min_z = center_kpc[2] - hw;
+
+    let is_extensive = field.is_extensive_density();
+    let is_vel = field.is_linear_velocity();
+    let apply_radial_mask = level_index == 0;
+
+    let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + (index.max_hsml_kpc * 2.5).max(hw as f32 * 0.25);
+    let candidate_ids = index.within_radius(
+        [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
+        cull_radius,
+    );
+
+    let n_max = (n - 1) as isize;
+    let nf = n as f64;
+    let cloudy_lut = match field {
+        VolumeField::Ion(ion) => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift, model, &[ion],
+        )),
+        _ => None,
+    };
+
+    let grid_cells: Vec<ActiveGridCell> = candidate_ids
+        .par_iter()
+        .filter_map(|&cid| {
+            // Recover exact cubic cell volume V = (pi/6) * hsml^3 when hsml is above the 1e-3 kpc
+            // floor set by amr_cells_from_yt (immune to nh_cm3 clamping in ultra-low-density voids);
+            // otherwise fall back to mass/density volume.
+            let hsml = snapshot.hsml_kpc[cid] as f64;
+            let vol_kpc3 = if hsml.is_finite() && hsml > 1.001e-3 {
+                (std::f64::consts::PI / 6.0) * hsml * hsml * hsml
+            } else {
+                cell_volume_and_h_kpc(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                )
+                .0
+            };
+            if !(vol_kpc3.is_finite() && vol_kpc3 > 0.0) {
+                return None;
+            }
+            let side_vox = vol_kpc3.cbrt() * inv_dx;
+            let half_vox = 0.5 * side_vox;
+            if !(half_vox.is_finite() && half_vox > 0.0) {
+                return None;
+            }
+
+            let gx = (snapshot.x_kpc[cid] as f64 - min_x) * inv_dx;
+            let gy = (snapshot.y_kpc[cid] as f64 - min_y) * inv_dx;
+            let gz = (snapshot.z_kpc[cid] as f64 - min_z) * inv_dx;
+            let x0 = gx - half_vox;
+            let x1 = gx + half_vox;
+            let y0 = gy - half_vox;
+            let y1 = gy + half_vox;
+            let z0 = gz - half_vox;
+            let z1 = gz + half_vox;
+            if x1 <= 0.0 || x0 >= nf || y1 <= 0.0 || y0 >= nf || z1 <= 0.0 || z0 >= nf {
+                return None;
+            }
+
+            let ix0 = (x0.floor() as isize).clamp(0, n_max) as usize;
+            let ix1 = ((x1.ceil() as isize) - 1).clamp(0, n_max) as usize;
+            let iy0 = (y0.floor() as isize).clamp(0, n_max) as usize;
+            let iy1 = ((y1.ceil() as isize) - 1).clamp(0, n_max) as usize;
+            let iz0 = (z0.floor() as isize).clamp(0, n_max) as usize;
+            let iz1 = ((z1.ceil() as isize) - 1).clamp(0, n_max) as usize;
+            if ix0 > ix1 || iy0 > iy1 || iz0 > iz1 {
+                return None;
+            }
+
+            let val_lin = evaluate_cell_linear_snapshot_with_lut(
+                field,
+                snapshot,
+                cid,
+                redshift,
+                cloudy_lut.as_ref(),
+            );
+            if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
+                return None;
+            }
+
+            let (num_per_vox, den_per_vox) = if is_extensive {
+                (val_lin, 0.0)
+            } else {
+                let m = (snapshot.mass_msun[cid] as f64).max(1.0);
+                let cell_vox_vol = (side_vox * side_vox * side_vox).max(1e-30);
+                let m_per_vox = m / cell_vox_vol;
+                (m_per_vox * val_lin, m_per_vox)
+            };
+
+            Some(ActiveGridCell {
+                x0,
+                x1,
+                y0,
+                y1,
+                z0,
+                z1,
+                num_per_vox,
+                den_per_vox,
+                ix0,
+                ix1,
+                iy0,
+                iy1,
+                iz0,
+                iz1,
+            })
+        })
+        .collect();
+
+    let active_cells_used = grid_cells.len();
+    let (z_offsets, z_indices) = build_grid_z_csr(&grid_cells, n);
+
+    let half_n = 0.5 * n as f64;
+    let taper_cfg = RadialTaper::new(half_n);
+    let mut data = vec![f32::NAN; total_voxels];
+
+    let (min_val, max_val) = data
+        .par_chunks_mut(n2)
+        .enumerate()
+        .map_init(
+            || {
+                (
+                    vec![0.0_f64; n2],
+                    if is_extensive {
+                        Vec::new()
+                    } else {
+                        vec![0.0_f64; n2]
+                    },
+                )
+            },
+            |(num_slab, den_slab), (iz, slab)| {
+                num_slab.fill(0.0);
+                if !is_extensive {
+                    den_slab.fill(0.0);
+                }
+                let z_lo = iz as f64;
+                let z_hi = (iz + 1) as f64;
+                let z_bucket = &z_indices[z_offsets[iz]..z_offsets[iz + 1]];
+
+                if is_extensive {
+                    for &a_idx in z_bucket {
+                        let c = &grid_cells[a_idx];
+                        let oz = (c.z1.min(z_hi) - c.z0.max(z_lo)).max(0.0);
+                        if oz <= 0.0 {
+                            continue;
+                        }
+                        let ox_first =
+                            (c.x1.min((c.ix0 + 1) as f64) - c.x0.max(c.ix0 as f64)).max(0.0);
+                        let ox_last = if c.ix1 > c.ix0 {
+                            (c.x1.min((c.ix1 + 1) as f64) - c.x0.max(c.ix1 as f64)).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let n_z = c.num_per_vox * oz;
+                        for iy in c.iy0..=c.iy1 {
+                            let oy =
+                                (c.y1.min((iy + 1) as f64) - c.y0.max(iy as f64)).max(0.0);
+                            if oy <= 0.0 {
+                                continue;
+                            }
+                            let n_yz = n_z * oy;
+                            let row = &mut num_slab[iy * n..iy * n + n];
+                            if c.ix0 == c.ix1 {
+                                row[c.ix0] += n_yz * ox_first;
+                            } else {
+                                row[c.ix0] += n_yz * ox_first;
+                                for v in &mut row[c.ix0 + 1..c.ix1] {
+                                    *v += n_yz;
+                                }
+                                row[c.ix1] += n_yz * ox_last;
+                            }
+                        }
+                    }
+                } else {
+                    for &a_idx in z_bucket {
+                        let c = &grid_cells[a_idx];
+                        let oz = (c.z1.min(z_hi) - c.z0.max(z_lo)).max(0.0);
+                        if oz <= 0.0 {
+                            continue;
+                        }
+                        let ox_first =
+                            (c.x1.min((c.ix0 + 1) as f64) - c.x0.max(c.ix0 as f64)).max(0.0);
+                        let ox_last = if c.ix1 > c.ix0 {
+                            (c.x1.min((c.ix1 + 1) as f64) - c.x0.max(c.ix1 as f64)).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let n_z = c.num_per_vox * oz;
+                        let d_z = c.den_per_vox * oz;
+                        for iy in c.iy0..=c.iy1 {
+                            let oy =
+                                (c.y1.min((iy + 1) as f64) - c.y0.max(iy as f64)).max(0.0);
+                            if oy <= 0.0 {
+                                continue;
+                            }
+                            let n_yz = n_z * oy;
+                            let d_yz = d_z * oy;
+                            let row_n = &mut num_slab[iy * n..iy * n + n];
+                            let row_d = &mut den_slab[iy * n..iy * n + n];
+                            if c.ix0 == c.ix1 {
+                                row_n[c.ix0] += n_yz * ox_first;
+                                row_d[c.ix0] += d_yz * ox_first;
+                            } else {
+                                row_n[c.ix0] += n_yz * ox_first;
+                                row_d[c.ix0] += d_yz * ox_first;
+                                for ix in (c.ix0 + 1)..c.ix1 {
+                                    row_n[ix] += n_yz;
+                                    row_d[ix] += d_yz;
+                                }
+                                row_n[c.ix1] += n_yz * ox_last;
+                                row_d[c.ix1] += d_yz * ox_last;
+                            }
+                        }
+                    }
+                }
+
+                let dz_c = (iz as f64 + 0.5) - half_n;
+                let dz_c2 = dz_c * dz_c;
+                let mut slab_min = f32::INFINITY;
+                let mut slab_max = f32::NEG_INFINITY;
+                if apply_radial_mask && dz_c2 >= taper_cfg.r_mask2 {
+                    return (slab_min, slab_max);
+                }
+
+                for iy in 0..n {
+                    let dy_c = (iy as f64 + 0.5) - half_n;
+                    let dyz_c2 = dz_c2 + dy_c * dy_c;
+                    if apply_radial_mask && dyz_c2 >= taper_cfg.r_mask2 {
+                        continue;
+                    }
+                    let row_off = iy * n;
+                    for ix in 0..n {
+                        let taper = if apply_radial_mask {
+                            let dx_c = (ix as f64 + 0.5) - half_n;
+                            taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c)
+                        } else {
+                            1.0
+                        };
+                        if taper <= 0.0 {
+                            continue;
+                        }
+                        let idx = row_off + ix;
+                        let out_val = if is_extensive {
+                            let val = num_slab[idx] * taper;
+                            if val > 1e-55 && val.is_finite() {
+                                Some(val.log10() as f32)
+                            } else {
+                                None
+                            }
+                        } else if den_slab[idx] > 0.0 {
+                            let mean = num_slab[idx] / den_slab[idx];
+                            if is_vel {
+                                let v = mean * taper;
+                                if v.is_finite() {
+                                    Some(v as f32)
+                                } else {
+                                    None
+                                }
+                            } else if mean > 1e-55 && mean.is_finite() {
+                                Some(mean.log10() as f32)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(v) = out_val {
+                            slab[idx] = v;
+                            if v.is_finite() {
+                                if v < slab_min {
+                                    slab_min = v;
+                                }
+                                if v > slab_max {
+                                    slab_max = v;
+                                }
+                            }
+                        }
+                    }
+                }
+                (slab_min, slab_max)
+            },
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn1, mx1), (mn2, mx2)| (mn1.min(mn2), mx1.max(mx2)),
+        );
+
+    RawGasLevel {
+        level_index,
+        half_width_kpc: hw,
+        voxel_kpc: cell_size,
+        active_cells_used,
+        min_val,
+        max_val,
+        data,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deposit_gas_level(
     snapshot: &GasSnapshot,
@@ -1111,6 +1475,19 @@ fn deposit_gas_level(
     level_index: usize,
     model: crate::ionization::IonizationModel,
 ) -> RawGasLevel {
+    if snapshot.meta.format.is_cartesian_grid() {
+        return deposit_gas_level_cartesian_grid(
+            snapshot,
+            index,
+            center_kpc,
+            half_width_kpc,
+            n,
+            field,
+            redshift,
+            level_index,
+            model,
+        );
+    }
     let n2 = n * n;
     let total_voxels = n * n2;
     let hw = half_width_kpc.max(1e-3);
@@ -3985,6 +4362,340 @@ mod tests {
         for iz in 0..16 {
             assert_eq!(&indices[offsets[iz]..offsets[iz + 1]], &ref_buckets[iz][..]);
         }
+    }
+
+    #[test]
+    fn test_amr_cube_overlap_eliminates_lattice_ripple() {
+        use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
+
+        // Coarse AMR cells (dx = 12 kpc, covering 4.8 voxels at N=32, hw=40 -> vox=2.5 kpc,
+        // and >16 voxels at N=64, hw=20 -> vox=0.625 kpc, which previously hit the nc=n/4 lattice).
+        let dx = 12.0_f64;
+        let vol_kpc3 = dx * dx * dx;
+        let hsml = (2.0 * (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt()) as f32;
+        let nh = 1.0e-4_f32;
+        let temp = 2.0e5_f32;
+        let mass = ((nh as f64) * vol_kpc3 / VOL_KPC3_PER_MSUN_PER_NH) as f32;
+
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        // Tile [-60, 60]^3 with 10x10x10 cells of side 12 kpc (offset from voxel boundaries)
+        for iz in 0..10 {
+            for iy in 0..10 {
+                for ix in 0..10 {
+                    x.push((-54.0 + ix as f64 * dx) as f32);
+                    y.push((-54.0 + iy as f64 * dx) as f32);
+                    z.push((-54.0 + iz as f64 * dx) as f32);
+                }
+            }
+        }
+        let n_cells = x.len();
+        let make_snap = |format: SimFormat| GasSnapshot {
+            meta: SnapshotMeta {
+                name: "amr-uniform".into(),
+                format,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 120.0,
+                periodic: false,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 60.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: x.clone(),
+            y_kpc: y.clone(),
+            z_kpc: z.clone(),
+            vx_kms: vec![15.0; n_cells],
+            vy_kms: vec![-10.0; n_cells],
+            vz_kms: vec![5.0; n_cells],
+            nh_cm3: vec![nh; n_cells],
+            temp_k: vec![temp; n_cells],
+            metallicity_zsun: vec![0.3; n_cells],
+            hsml_kpc: vec![hsml; n_cells],
+            mass_msun: vec![mass; n_cells],
+            x_hi: vec![0.0; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            element_abundances: None,
+            stars: None,
+            black_holes: None,
+        };
+
+        for fmt in [SimFormat::Enzo, SimFormat::Ramses, SimFormat::AthenaPP] {
+            assert!(fmt.is_cartesian_grid());
+            let snap = make_snap(fmt);
+            let idx = SpatialIndex::build(&snap);
+            // N=64, hw=20 -> voxel=0.625 kpc, cell_side=19.2 voxels (previously coarse nc=16 lattice)
+            let rl = deposit_gas_level(
+                &snap,
+                &idx,
+                [0.0; 3],
+                20.0,
+                64,
+                VolumeField::NH,
+                0.0,
+                1,
+                Default::default(),
+            );
+            let target = (nh as f64).log10() as f32;
+            let max_err = rl
+                .data
+                .iter()
+                .map(|&v| (v - target).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1.0e-4,
+                "{fmt:?} uniform AMR nH ripple too large: max_err={max_err} dex"
+            );
+
+            // Intensive field (Temperature) must also be exact
+            let rl_t = deposit_gas_level(
+                &snap,
+                &idx,
+                [0.0; 3],
+                20.0,
+                32,
+                VolumeField::T,
+                0.0,
+                1,
+                Default::default(),
+            );
+            let t_target = (temp as f64).log10() as f32;
+            let max_t_err = rl_t
+                .data
+                .iter()
+                .map(|&v| (v - t_target).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_t_err < 1.0e-4,
+                "{fmt:?} uniform AMR T error too large: max_t_err={max_t_err} dex"
+            );
+        }
+
+        // Non-grid formats must not use Cartesian grid path
+        for fmt in [
+            SimFormat::ArepoTng,
+            SimFormat::Gadget4,
+            SimFormat::GizmoFire,
+            SimFormat::Simba,
+            SimFormat::Eagle,
+            SimFormat::YtGeneric,
+            SimFormat::Synthetic,
+        ] {
+            assert!(!fmt.is_cartesian_grid(), "{fmt:?} should not be Cartesian grid");
+        }
+    }
+
+    #[test]
+    fn test_amr_cube_overlap_across_refinement_boundary_and_conservation() {
+        use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
+
+        // Build a 2-level AMR partition of [-16, 16]^3:
+        // x < 0: coarse cells of side 8 kpc; x >= 0: fine cells of side 4 kpc.
+        let nh = 1.0e-3_f32;
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        let mut hsml = Vec::new();
+        let mut mass = Vec::new();
+
+        let push_cell = |cx: f64,
+                         cy: f64,
+                         cz: f64,
+                         dx: f64,
+                         x: &mut Vec<f32>,
+                         y: &mut Vec<f32>,
+                         z: &mut Vec<f32>,
+                         hsml: &mut Vec<f32>,
+                         mass: &mut Vec<f32>| {
+            let vol = dx * dx * dx;
+            x.push(cx as f32);
+            y.push(cy as f32);
+            z.push(cz as f32);
+            hsml.push((2.0 * (3.0 * vol / (4.0 * std::f64::consts::PI)).cbrt()) as f32);
+            mass.push(((nh as f64) * vol / VOL_KPC3_PER_MSUN_PER_NH) as f32);
+        };
+
+        // Coarse half x in [-16, 0]
+        for ix in 0..2 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    push_cell(
+                        -12.0 + ix as f64 * 8.0,
+                        -12.0 + iy as f64 * 8.0,
+                        -12.0 + iz as f64 * 8.0,
+                        8.0,
+                        &mut x,
+                        &mut y,
+                        &mut z,
+                        &mut hsml,
+                        &mut mass,
+                    );
+                }
+            }
+        }
+        // Fine half x in [0, 16]
+        for ix in 0..4 {
+            for iy in 0..8 {
+                for iz in 0..8 {
+                    push_cell(
+                        2.0 + ix as f64 * 4.0,
+                        -14.0 + iy as f64 * 4.0,
+                        -14.0 + iz as f64 * 4.0,
+                        4.0,
+                        &mut x,
+                        &mut y,
+                        &mut z,
+                        &mut hsml,
+                        &mut mass,
+                    );
+                }
+            }
+        }
+        let n_cells = x.len();
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "amr-refinement".into(),
+                format: SimFormat::Enzo,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 32.0,
+                periodic: false,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 16.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            vx_kms: vec![0.0; n_cells],
+            vy_kms: vec![0.0; n_cells],
+            vz_kms: vec![0.0; n_cells],
+            nh_cm3: vec![nh; n_cells],
+            temp_k: vec![1.0e5; n_cells],
+            metallicity_zsun: vec![0.3; n_cells],
+            hsml_kpc: hsml,
+            mass_msun: mass,
+            x_hi: vec![0.0; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            element_abundances: None,
+            stars: None,
+            black_holes: None,
+        };
+        let idx = SpatialIndex::build(&snap);
+        // Sample inside [-10, 10]^3 with N=25 (voxel = 0.8 kpc, non-aligned with 4 and 8 kpc!)
+        let rl = deposit_gas_level(
+            &snap,
+            &idx,
+            [0.0; 3],
+            10.0,
+            25,
+            VolumeField::NH,
+            0.0,
+            1,
+            Default::default(),
+        );
+        let target = (nh as f64).log10() as f32;
+        let max_err = rl
+            .data
+            .iter()
+            .map(|&v| (v - target).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1.0e-4,
+            "AMR refinement boundary seam error too large: max_err={max_err} dex"
+        );
+
+        // Conservation check: single fractional-offset AMR cell wholly inside box
+        let dx_single = 3.7_f64;
+        let vol_single = dx_single * dx_single * dx_single;
+        let single = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "amr-single".into(),
+                format: SimFormat::Enzo,
+                num_cells: 1,
+                redshift: 0.0,
+                box_size_kpc: 20.0,
+                periodic: false,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 10.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: vec![0.37],
+            y_kpc: vec![-1.13],
+            z_kpc: vec![0.89],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            nh_cm3: vec![2.5e-2],
+            temp_k: vec![1.0e4],
+            metallicity_zsun: vec![1.0],
+            hsml_kpc: vec![(2.0 * (3.0 * vol_single / (4.0 * std::f64::consts::PI)).cbrt()) as f32],
+            mass_msun: vec![((2.5e-2_f64) * vol_single / VOL_KPC3_PER_MSUN_PER_NH) as f32],
+            x_hi: vec![0.0],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            element_abundances: None,
+            stars: None,
+            black_holes: None,
+        };
+        let s_idx = SpatialIndex::build(&single);
+        let s_rl = deposit_gas_level(
+            &single,
+            &s_idx,
+            [0.0; 3],
+            10.0,
+            24,
+            VolumeField::NH,
+            0.0,
+            1,
+            Default::default(),
+        );
+        let v_vox = s_rl.voxel_kpc.powi(3);
+        let integral: f64 = s_rl
+            .data
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| 10.0_f64.powf(v as f64) * v_vox)
+            .sum();
+        let expected = 2.5e-2_f64 * vol_single;
+        let rel_err = (integral - expected).abs() / expected;
+        assert!(
+            rel_err < 1.0e-5,
+            "AMR single-cell integral not conserved: got {integral}, expected {expected} (rel_err={rel_err})"
+        );
     }
 
     #[test]

@@ -26,8 +26,10 @@ import {
 } from '../lib/fileDropRouter';
 import {
   buildLive2DMapRequest,
+  formatIon2DProvenanceTag,
   formatMapUnitUnicode,
   getVolume2DUnit,
+  isIon2DField,
   isMap2DAxisId,
   isMap2DFieldId,
   Live2DSyncController,
@@ -307,6 +309,9 @@ interface BackendFieldMapResponse {
   p5?: number;
   p99?: number;
   values: ArrayLike<number | null>;
+  model?: string;
+  model_label?: string;
+  hi_source?: string;
 }
 
 let fitsWorkspaceStylesInjected = false;
@@ -862,6 +867,9 @@ export class FitsWorkspace {
         if (changed.has('activeObject') || changed.has('activeScale') || changed.has('engineMode')) {
           needsFetch = true;
         }
+        if (changed.has('cloudyModel') && !this.loadedFits && isIon2DField(this.syncCtrl.getSnapshot().field)) {
+          needsFetch = true;
+        }
         if (needsFetch) {
           if (this.active) {
             this.refreshFromActiveObject();
@@ -873,6 +881,13 @@ export class FitsWorkspace {
         if (changed.has('ray') && this.active) {
           this.redrawCanvas();
         }
+      } else if (changed.has('cloudyModel') && !this.loadedFits && isIon2DField(this.syncCtrl.getSnapshot().field)) {
+        if (this.active) {
+          this.refreshFromActiveObject();
+        } else {
+          this.needsRefresh = true;
+        }
+        return;
       }
 
       if (
@@ -1784,7 +1799,8 @@ export class FitsWorkspace {
     field: FieldId,
     signal: AbortSignal,
   ): Promise<VolumeCube> {
-    const cacheKey = `${obj.id}:${field}`;
+    const model = store.get().cloudyModel;
+    const cacheKey = isIon2DField(field) ? `${obj.id}:${field}:${model}` : `${obj.id}:${field}`;
     const cached = this.volumeCubeCache.get(cacheKey);
     if (cached) {
       // Refresh LRU insertion order
@@ -1802,6 +1818,7 @@ export class FitsWorkspace {
           center: [0, 0, 0],
           halfExtent: Math.max(1e-3, obj.boxSize * 0.5),
           lodLevel: 4,
+          model,
           signal,
         });
     if (cube.source !== 'synthetic') {
@@ -1882,7 +1899,14 @@ export class FitsWorkspace {
     }
 
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
-    const provenance = formatVolume2DProvenance(dim, this.ytMode, cube.source);
+    const baseProvenance = formatVolume2DProvenance(dim, this.ytMode, cube.source);
+    const ionTag = formatIon2DProvenanceTag(
+      field,
+      cube.ionizationModel,
+      cube.hiSource,
+      cube.source === 'hf-cloud',
+    );
+    const provenance = ionTag ? `${baseProvenance} | ${ionTag}` : baseProvenance;
     const unitLabel = getVolume2DUnit(field, this.ytMode);
     const modeTag =
       this.ytMode === 'slice'
@@ -1976,6 +2000,7 @@ export class FitsWorkspace {
         2.0,
         isLocalSnapshot,
         this.ytMode,
+        st.cloudyModel,
       );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
@@ -2022,6 +2047,18 @@ export class FitsWorkspace {
               ? 'Max'
               : 'Column';
 
+      const ionTag = formatIon2DProvenanceTag(
+        field,
+        resp.model ?? st.cloudyModel,
+        resp.hi_source,
+        false,
+      );
+      const baseBadge =
+        identity.dataSource === 'live-backend'
+          ? 'Live Backend Projection'
+          : 'Backend Demo Projection';
+      const backendProvenance = ionTag ? `${baseBadge} | ${ionTag}` : undefined;
+
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
       this.activeVolumeMeta = null;
@@ -2037,6 +2074,7 @@ export class FitsWorkspace {
         redshift: obj.redshift,
         diverging: meta.signed,
         projectionAxis: axis,
+        volumeProvenance: backendProvenance,
         pvSource: 'snapshot',
         pvSnapshot: {
           view: axis,
@@ -2171,8 +2209,8 @@ export class FitsWorkspace {
         )
       );
     }
-    if (snap.dataSource === 'live-backend') return 'Live Backend Projection';
-    if (snap.dataSource === 'backend-demo') return 'Backend Demo Projection';
+    if (snap.dataSource === 'live-backend') return desc.volumeProvenance ?? 'Live Backend Projection';
+    if (snap.dataSource === 'backend-demo') return desc.volumeProvenance ?? 'Backend Demo Projection';
     return 'Procedural Projection';
   }
 
