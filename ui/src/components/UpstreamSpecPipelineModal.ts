@@ -60,8 +60,8 @@ export const UPSTREAM_SPEC_PACKAGES = [
   'VoigtFit',
   'rbcodes',
   'pyigm',
-  'specutils',
   'salsa',
+  'specutils',
   'astropy',
 ] as const;
 

@@ -22,9 +22,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Critical density at z = 0 in (h^-1 Msun) / (h^-1 Mpc)^3 = h^2 Msun Mpc^-3.
 pub const RHO_CRIT_0: f64 = 2.775_366_27e11;
@@ -41,13 +39,6 @@ const K_INT_STEPS: usize = 320;
 const SIGMA_LUT_STEPS: usize = 128;
 const SIGMA_LUT_R_MIN: f64 = 0.01;
 const SIGMA_LUT_R_MAX: f64 = 200.0;
-
-/// Probe cache TTL and timeout.
-const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
-const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, ColossusExternalBridgeStatus)>>> =
-    OnceLock::new();
 
 /// Overdensity definition supported by COLOSSUS HMF and halo profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -166,8 +157,8 @@ impl Default for ColossusToolkitRequest {
             omega_m: crate::cosmology::PLANCK18_OMEGA_M,
             omega_b: 0.0493,
             h: crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0,
-            sigma8: 0.8102,
-            n_s: 0.9665,
+            sigma8: 0.8111,
+            n_s: 0.9649,
             redshift: 0.0,
             log10_halo_mass: 14.0,
             gamma_accretion: 2.0,
@@ -240,24 +231,21 @@ pub struct ProfilePoint {
     pub slope_dk14: f64,
 }
 
-/// Local Python `colossus` bridge availability report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColossusExternalBridgeStatus {
-    pub native_engine: String,
-    pub native_available: bool,
-    pub python_version: Option<String>,
-    pub colossus_available: bool,
-    pub colossus_version: Option<String>,
-    pub numpy_available: bool,
-    pub scipy_available: bool,
-    pub external_bridge_ready: bool,
-    pub engine_mode: String,
-    pub install_command: String,
+fn default_colossus_engine_mode() -> String {
+    "analytical_preview".to_string()
+}
+
+fn default_colossus_engine_used() -> String {
+    "cgs-core::colossus_toolkit (Rust Analytical Preview)".to_string()
 }
 
 /// Full response payload for `POST /api/toolkits/colossus/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColossusToolkitResponse {
+    #[serde(default = "default_colossus_engine_mode")]
+    pub engine_mode: String,
+    #[serde(default = "default_colossus_engine_used")]
+    pub engine_used: String,
     pub cosmology_name: String,
     pub omega_m: f64,
     pub omega_b: f64,
@@ -446,8 +434,8 @@ fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkit
     let max_ob = (omega_m * 0.45).max(0.01);
     let omega_b = finite_clamp(req.omega_b, 0.005, max_ob, 0.0493_f64.min(max_ob));
     let h = finite_clamp(req.h, 0.45, 0.95, crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0);
-    let sigma8 = finite_clamp(req.sigma8, 0.40, 1.30, 0.8102);
-    let n_s = finite_clamp(req.n_s, 0.80, 1.15, 0.9665);
+    let sigma8 = finite_clamp(req.sigma8, 0.40, 1.30, 0.8111);
+    let n_s = finite_clamp(req.n_s, 0.80, 1.15, 0.9649);
     let redshift = finite_clamp(req.redshift, 0.0, 10.0, 0.0);
     let log10_halo_mass = finite_clamp(req.log10_halo_mass, 9.0, 15.8, 14.0);
     let gamma_accretion = finite_clamp(req.gamma_accretion, 0.1, 6.0, 2.0);
@@ -914,8 +902,7 @@ impl Despali16Precomp {
 }
 
 /// Despali et al. (2016) universal ellipsoidal-collapse multiplicity function f(sigma, z).
-#[cfg(test)]
-fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -> f64 {
+pub fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -> f64 {
     Despali16Precomp::new(delta_m, delta_vir_m).eval(sigma, delta_c)
 }
 
@@ -1027,7 +1014,7 @@ fn invert_dj19_g(target: f64, n_eff: f64) -> f64 {
 }
 
 /// Diemer & Joyce (2019) median c_200c(M, z) (Table 2, Planck18/median fit).
-fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
+pub fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     const A0: f64 = 2.45;
     const A1: f64 = 1.82;
     const B0: f64 = 3.20;
@@ -1045,7 +1032,7 @@ fn c200c_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
 }
 
 /// Ishiyama et al. (2021) Uchuu median c_200c(M, z) using the DJ19 functional form.
-fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
+pub fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     const A0: f64 = 2.30;
     const A1: f64 = 1.64;
     const B0: f64 = 1.72;
@@ -1528,8 +1515,37 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         })
         .unzip();
 
-    // Cumulative halo abundance n(>M) integrated downward via trapezoidal rule
+    // Integrate high-mass tail above log10(M) = 15.5 up to 17.0 so n(>M) does not plunge artificially to 1e-30
+    let tail_steps = 24usize;
+    let tail_logm_max = 17.0_f64;
+    let tail_dlnm = ((tail_logm_max - logm_max) / (tail_steps as f64)) * std::f64::consts::LN_10;
+    let eval_primary_dn = |log10_m: f64| -> f64 {
+        let m_cbrt = (log10_m * ln10_over_3).exp();
+        let mass = m_cbrt * m_cbrt * m_cbrt;
+        let r_l = r_l_prefactor * m_cbrt;
+        let (sigma_0, dlns_dlnr) = if let Some((ln_s, slope)) = cosmo.ln_sigma_and_slope(r_l) {
+            (ln_s.exp(), slope)
+        } else {
+            (cosmo.sigma_r_z0_exact(r_l), cosmo.dlnsigma_dlnr(r_l))
+        };
+        let sigma_m = (sigma_0 * d_z).max(1e-6);
+        let abs_dlnsinv_dlnm = (dlns_dlnr.abs() * (1.0 / 3.0)).max(1e-6);
+        let f_val = match cfg.hmf_model {
+            HmfModel::Tinker08 => tinker_precomp.eval(sigma_m),
+            HmfModel::Despali16 => despali_precomp.eval(sigma_m, delta_c),
+        };
+        (f_val * (rho_m0 / mass) * abs_dlnsinv_dlnm).max(1e-30)
+    };
     let mut cum = 0.0;
+    let mut prev_tail = eval_primary_dn(tail_logm_max);
+    for t in (0..tail_steps).rev() {
+        let lm = logm_max + (tail_logm_max - logm_max) * (t as f64 / tail_steps as f64);
+        let cur_tail = eval_primary_dn(lm);
+        cum += 0.5 * (cur_tail + prev_tail) * tail_dlnm;
+        prev_tail = cur_tail;
+    }
+
+    // Cumulative halo abundance n(>M) integrated downward via trapezoidal rule
     for i in (0..hmf_curve.len()).rev() {
         let cur = match cfg.hmf_model {
             HmfModel::Tinker08 => hmf_curve[i].dn_dlnm_tinker08,
@@ -1720,6 +1736,8 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let presets = colossus_presets();
 
     Ok(ColossusToolkitResponse {
+        engine_mode: default_colossus_engine_mode(),
+        engine_used: default_colossus_engine_used(),
         cosmology_name: cfg.cosmology_name,
         omega_m: cfg.omega_m,
         omega_b: cfg.omega_b,
@@ -1760,103 +1778,6 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         presets,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
-}
-
-#[derive(Debug, Deserialize)]
-struct PyColossusProbe {
-    python_version: Option<String>,
-    colossus: Option<String>,
-    numpy: bool,
-    scipy: bool,
-}
-
-fn fallback_native_bridge_status() -> ColossusExternalBridgeStatus {
-    ColossusExternalBridgeStatus {
-        native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-        native_available: true,
-        python_version: None,
-        colossus_available: false,
-        colossus_version: None,
-        numpy_available: false,
-        scipy_available: false,
-        external_bridge_ready: false,
-        engine_mode: "native_rust".to_string(),
-        install_command: "pip install colossus numpy scipy".to_string(),
-    }
-}
-
-/// Run a fixed, read-only Python probe with bounded wall-clock timeout (<= 3s)
-/// and zero user-controlled shell interpolation.
-pub fn probe_colossus_python_bounded(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<ColossusExternalBridgeStatus> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    let output = crate::subprocess_probe::run_bounded_command_timeout(
-        &mut cmd,
-        timeout,
-        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
-        0,
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let parsed: PyColossusProbe = serde_json::from_slice(&output.stdout).ok()?;
-    let colossus_available = parsed.colossus.is_some();
-    Some(ColossusExternalBridgeStatus {
-        native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-        native_available: true,
-        python_version: parsed.python_version,
-        colossus_available,
-        colossus_version: parsed.colossus,
-        numpy_available: parsed.numpy,
-        scipy_available: parsed.scipy,
-        external_bridge_ready: colossus_available,
-        engine_mode: if colossus_available {
-            "dual_engine".to_string()
-        } else {
-            "native_rust".to_string()
-        },
-        install_command: "pip install colossus numpy scipy".to_string(),
-    })
-}
-
-/// Safe, cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only detector
-/// for a local Python `colossus` installation.
-pub fn detect_local_colossus_bridge() -> ColossusExternalBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref status)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return status.clone();
-            }
-        }
-    }
-
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
-def pkg_ver(name):
-    if iu.find_spec(name) is None:
-        return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
-print(json.dumps({"python_version": platform.python_version(), "colossus": pkg_ver("colossus"), "numpy": iu.find_spec("numpy") is not None, "scipy": iu.find_spec("scipy") is not None}))"#;
-
-    let status = probe_colossus_python_bounded(
-        "python3",
-        &["-I", "-c", PROBE_CODE],
-        BRIDGE_PROBE_TIMEOUT,
-    )
-    .unwrap_or_else(fallback_native_bridge_status);
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
-    }
-    status
 }
 
 #[cfg(test)]
@@ -2091,31 +2012,22 @@ mod tests {
     }
 
     #[test]
-    fn bridge_status_never_exposes_host_filesystem_path() {
-        let status = detect_local_colossus_bridge();
-        let json = serde_json::to_value(&status).expect("serialize status");
+    fn cumulative_hmf_integrates_high_mass_tail_without_boundary_cliff() {
+        let res = run_colossus_toolkit(&ColossusToolkitRequest::default()).expect("default run");
+        let last = res.hmf_curve.last().expect("non-empty hmf_curve");
         assert!(
-            json.get("python_executable").is_none(),
-            "python_executable must not be exposed in API payload"
+            last.n_gt_m_primary > 1.0e-30,
+            "n(>10^15.5) must include high-mass tail rather than plunging to 1e-30, got {}",
+            last.n_gt_m_primary
         );
-        if let Some(ver) = status.python_version.as_deref() {
+        for pair in res.hmf_curve.windows(2) {
             assert!(
-                !ver.contains('/') && !ver.contains('\\'),
-                "python_version must be a version string, not a path: {ver}"
+                pair[0].n_gt_m_primary >= pair[1].n_gt_m_primary,
+                "n(>M) must decrease monotonically: {} < {}",
+                pair[0].n_gt_m_primary,
+                pair[1].n_gt_m_primary
             );
         }
-    }
-
-    #[test]
-    fn bounded_probe_times_out_promptly() {
-        let start = Instant::now();
-        let res = probe_colossus_python_bounded(
-            "python3",
-            &["-I", "-c", "import time; time.sleep(10)"],
-            Duration::from_millis(120),
-        );
-        assert!(res.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

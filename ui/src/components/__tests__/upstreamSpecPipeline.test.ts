@@ -37,8 +37,8 @@ describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariant
       'VoigtFit',
       'rbcodes',
       'pyigm',
-      'specutils',
       'salsa',
+      'specutils',
       'astropy',
     ]);
     assert.equal(provenanceLabelForMode('upstream'), 'Native Upstream');
@@ -689,6 +689,48 @@ exec(compile(tree, "upstream_spec_pipeline.py", "exec"), {})
       } finally {
         modal.destroy();
         g.fetch = origFetch;
+      }
+    });
+  });
+
+  it('mounts in happy-dom, renders salsa/specutils chips, and selects salsa_absorbers in Stage 4', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            packages: {},
+            core_runtime: { python_version: '3.12', numpy_version: '2.0', scipy_version: '1.14', h5py_version: '3.12' },
+            native_packages_count: 0,
+            total_packages_count: 8,
+            any_upstream_available: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      try {
+        const modal = new UpstreamSpecPipelineModal();
+        modal.open();
+        assert.equal(modal.isOpen(), true);
+        assert.ok(modal.el.textContent?.includes('salsa'), 'salsa package chip must render');
+        assert.ok(modal.el.textContent?.includes('specutils'), 'specutils package chip must render');
+
+        const stage4Btn = modal.el.querySelector<HTMLButtonElement>('[data-stage="4"]');
+        assert.ok(stage4Btn, 'stage 4 tab must exist');
+        stage4Btn.click();
+
+        const fitSel = modal.el.querySelector<HTMLSelectElement>('#usp-fit-method');
+        assert.ok(
+          fitSel && Array.from(fitSel.options).some((o) => o.value === 'salsa_absorbers'),
+          'salsa_absorbers option must exist in #usp-fit-method',
+        );
+        fitSel.value = 'salsa_absorbers';
+        fitSel.dispatchEvent(new Event('change'));
+        assert.equal(fitSel.value, 'salsa_absorbers');
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
       }
     });
   });

@@ -804,7 +804,7 @@ function bootstrap(): () => void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
-  let openHaloxToolkit = (): void => {};
+  let openHaloxToolkit = (_opts?: { presetId?: string }): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
@@ -2987,9 +2987,14 @@ function bootstrap(): () => void {
         return true;
       case 'colossus':
       case 'colossus-toolkit':
-      case 'colossus-studio':
-        openColossusToolkit({ presetId: presetId ?? undefined });
+      case 'colossus-studio': {
+        const params = new URLSearchParams(window.location.search);
+        openColossusToolkit({
+          presetId: presetId ?? undefined,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'pynbody':
       case 'tangos':
       case 'pynbody-tangos':
@@ -3196,7 +3201,7 @@ function bootstrap(): () => void {
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
-        openHaloxToolkit();
+        openHaloxToolkit(presetId ? { presetId } : undefined);
         return true;
       case 'dsps':
       case 'dsps-toolkit':
@@ -3846,8 +3851,8 @@ function bootstrap(): () => void {
     void galaxToolkitModal.open();
   };
 
-  openHaloxToolkit = () => {
-    void haloxToolkitModal.open();
+  openHaloxToolkit = (opts?: { presetId?: string }) => {
+    void haloxToolkitModal.open(opts);
   };
 
   openDspsToolkit = (opts?: { preset?: string }) => {
