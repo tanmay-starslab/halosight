@@ -96,6 +96,8 @@ describe('Cosmic Scale Ladder logarithmic unit conversions (18 orders of magnitu
     assert.equal(large, '3.1 × 10¹³');
     assert.equal(large.includes('\u00b7'), false);
     assert.equal(large.includes('\u2022'), false);
+    assert.equal(formatSciValue(0.0999), '1.0 × 10⁻¹');
+    assert.equal(formatSciValue(9.99e5), '1.0 × 10⁶');
   });
 
   it('formats light-travel times accurately across ms, s, min, hr, days, yr, kyr, Myr, and Gyr', () => {
