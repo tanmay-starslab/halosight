@@ -89,6 +89,8 @@ pub enum SimFormat {
     Enzo,
     /// Any other code read through yt by the bridge (FLASH, Gadget binary, AMReX, Tipsy, ...).
     YtGeneric,
+    /// 3D FITS data cube (observational/synthetic grid cube, never eEOS-clamped).
+    FitsCube,
 }
 
 impl SimFormat {
@@ -105,6 +107,7 @@ impl SimFormat {
             8 => Self::NumpyNpz,
             10 => Self::Enzo,
             11 => Self::YtGeneric,
+            12 => Self::FitsCube,
             _ => Self::Synthetic,
         }
     }
@@ -123,6 +126,7 @@ impl SimFormat {
             Self::Synthetic => 9,
             Self::Enzo => 10,
             Self::YtGeneric => 11,
+            Self::FitsCube => 12,
         }
     }
 
@@ -146,8 +150,8 @@ impl SimFormat {
             | Self::CgsBinary
             | Self::NumpyNpz
             | Self::Synthetic => true,
-            // yt-read data carries no SFR, and the code may not use an eEOS: never clamp.
-            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric => false,
+            // yt-read data and FITS cubes carry no eEOS: never clamp.
+            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric | Self::FitsCube => false,
             Self::GizmoFire => false,
         }
     }

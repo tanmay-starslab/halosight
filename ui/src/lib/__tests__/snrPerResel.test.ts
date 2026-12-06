@@ -24,7 +24,13 @@ describe('S/N is per resolution element', () => {
       const v = Array.from({ length: nPix }, (_, i) => -halfWidth + i * dv);
       const flux = new Array(nPix).fill(1);
       const kin = computeKinematics(v, flux, lambda0, 0.1325, snrPerPixel(20, dv, R));
-      assert.ok(Math.abs(kin.ewErrMa / expected - 1) < 1e-9, `nPix=${nPix}: ${kin.ewErrMa} vs ${expected}`);
+      // Trapezoidal nodal weights (0.5*dv endpoints, dv interior) have sum(w_i^2) = (nPix - 1.5) * dv^2
+      const nodalExpected = expected * Math.sqrt((nPix - 1.5) / (nPix - 1));
+      assert.ok(
+        Math.abs(kin.ewErrMa / nodalExpected - 1) < 1e-9,
+        `nPix=${nPix}: ${kin.ewErrMa} vs ${nodalExpected}`,
+      );
+      assert.ok(Math.abs(kin.ewErrMa / expected - 1) < 0.005);
     }
   });
 });

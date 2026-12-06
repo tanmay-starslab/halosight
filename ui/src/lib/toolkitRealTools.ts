@@ -19,6 +19,7 @@ import {
   installFailureLine,
 } from './backendInstall';
 import {
+  fetchEnvs,
   followEnvOp,
   startEnvAction,
   type EnvOpProgress,
@@ -200,13 +201,41 @@ export async function triggerToolkitEnvInstall(
 }
 
 /**
- * Detect uploaded file format from extension (or FITS magic header).
+ * Probe whether a managed `uv` environment group is currently installed and ready.
+ */
+export async function probeToolkitEnvReady(
+  envGroup: string,
+  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    const status = await fetchEnvs(false, opts);
+    const group = status.groups.find((g) => g.id === envGroup);
+    return group?.state === 'ready';
+  } catch {
+    return false;
+  }
+}
+
+const HDF5_MAGIC = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+function hasHdf5Magic(bytes?: Uint8Array): boolean {
+  if (!bytes || bytes.length < HDF5_MAGIC.length) return false;
+  for (let i = 0; i < HDF5_MAGIC.length; i += 1) {
+    if (bytes[i] !== HDF5_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Detect uploaded file format from extension (or FITS / HDF5 magic header).
  */
 export function detectUploadedFormat(filename: string, bytes?: Uint8Array): UploadedFileFormat {
   const lower = filename.trim().toLowerCase();
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
   if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.json')) return 'json';
+  if (hasHdf5Magic(bytes)) return 'hdf5';
   if (bytes && bytes.length >= 9) {
     const magic = String.fromCharCode(...bytes.slice(0, 9));
     if (magic === 'SIMPLE  =') return 'fits';
@@ -717,7 +746,33 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
 }
 
 /**
- * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, or FITS).
+ * Validate an uploaded HDF5 file (`.hdf5` / `.h5`) by checking its 8-byte
+ * superblock signature and extracting container metadata.
+ */
+export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
+  if (!hasHdf5Magic(bytes)) {
+    throw new Error(`HDF5 file ${filename} is missing the standard 8-byte HDF5 superblock signature`);
+  }
+  const superblockVersion = bytes.length > 8 ? bytes[8] : 0;
+  const sizeKb = (bytes.length / 1024).toFixed(1);
+  return {
+    filename,
+    format: 'hdf5',
+    columns: [],
+    numericColumns: [],
+    rows: [],
+    rowCount: 0,
+    metadata: {
+      hdf5_verified: true,
+      superblock_version: superblockVersion,
+      byte_size: bytes.length,
+    },
+    summary: `${filename} (HDF5 v${superblockVersion}): ${sizeKb} KB, valid signature`,
+  };
+}
+
+/**
+ * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, FITS, or HDF5).
  */
 export async function parseUploadedToolkitFile(file: File): Promise<UploadedToolkitDataset> {
   if (file.size > MAX_UPLOAD_BYTES) {
@@ -728,47 +783,15 @@ export async function parseUploadedToolkitFile(file: File): Promise<UploadedTool
 }
 
 /**
- * Validate an HDF5 superblock signature (`.hdf5` / `.h5`) without external libraries.
- */
-export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
-  const validMagic =
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x48 &&
-    bytes[2] === 0x44 &&
-    bytes[3] === 0x46 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a;
-  if (!validMagic) {
-    throw new Error(`HDF5 file ${filename} is missing the standard 8-byte HDF5 superblock signature`);
-  }
-  return {
-    filename,
-    format: 'hdf5',
-    columns: [],
-    numericColumns: [],
-    rows: [],
-    rowCount: 0,
-    metadata: {
-      hdf5_verified: true,
-      byte_size: bytes.length,
-    },
-    summary: `${filename} (HDF5): ${bytes.length} bytes verified`,
-  };
-}
-
-/**
  * Parse raw bytes of an uploaded CSV, JSON, FITS, or HDF5 file.
  */
 export function parseUploadedBuffer(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
   const format = detectUploadedFormat(filename, bytes);
-  if (format === 'fits') {
-    return parseFitsBytes(filename, bytes);
-  }
   if (format === 'hdf5') {
     return parseHdf5Bytes(filename, bytes);
+  }
+  if (format === 'fits') {
+    return parseFitsBytes(filename, bytes);
   }
   const text = new TextDecoder('utf-8').decode(bytes);
   if (format === 'json') {

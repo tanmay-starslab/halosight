@@ -1063,13 +1063,15 @@ pub use vo_interop::{
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, fit_voigt_components_with_lsf,
+    fit_voigt_components_with_lsf_at_z,
     snr_per_pixel, synthesize_all_16_ions, synthesize_all_16_ions_scalar, synthesize_ion_spectrum,
     synthesize_ion_spectrum_scalar, voigt_profile_batch4, voigt_profile_scalar,
     voigt_profile_slice, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use voigt_fit::{
     build_demo_spectrum, compute_aod_profile, decode_base64, evaluate_voigt_transition_flux,
-    evaluate_voigt_transition_flux_with_lsf, fit_voigt_lm, format_voigt_apj_latex,
+    evaluate_voigt_transition_flux_with_lsf, evaluate_voigt_transition_flux_with_lsf_at_z,
+    fit_voigt_lm, format_voigt_apj_latex,
     format_voigt_csv, identify_lines_at_wavelength,
     lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
     parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,

@@ -46,10 +46,10 @@ BOLTZMANN_K_ERG = 1.380649e-16
 GAMMA_MINUS_1 = 2.0 / 3.0
 XH_DEFAULT = 0.76
 Z_SOLAR = 0.0127
-UNIT_MASS_G = 1.989e43        # 10^10 Msun in g
-UNIT_LENGTH_CM = 3.085678e21  # 1 kpc in cm
-UNIT_VEL_CMS = 1.0e5          # 1 km/s in cm/s
-MSUN_G = 1.98847e33
+MSUN_G = 1.988409870698051e33        # exact IAU 2015 nominal solar mass in g (matches universal_import.rs)
+UNIT_MASS_G = 1.0e10 * MSUN_G        # 10^10 Msun in g
+UNIT_LENGTH_CM = 3.0856775814913673e21  # 1 kpc in cm (exact IAU 2012, matches universal_import.rs)
+UNIT_VEL_CMS = 1.0e5                 # 1 km/s in cm/s
 YR_TO_S = 3.15576e7
 
 # CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
@@ -633,7 +633,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
                 return default
             return _positive_unit(u_attrs[key], key)
 
-        unit_len_cm = swift_unit("Unit length in cgs (U_L)", 3.085678e24, "Mpc")
+        unit_len_cm = swift_unit("Unit length in cgs (U_L)", 1000.0 * UNIT_LENGTH_CM, "Mpc")
         unit_mass_g = swift_unit("Unit mass in cgs (U_M)", UNIT_MASS_G, "1e10 Msun")
         unit_time_s = swift_unit("Unit time in cgs (U_t)", None, "") or 0.0
         if unit_time_s > 0.0:
@@ -897,18 +897,34 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         part_types_present = [k for k in top_groups if k.startswith("PartType")]
         top_set = set(top_groups)
 
-        def list_group_fields(group_name: str) -> list[str]:
-            if group_name not in top_set:
+        def list_group_fields(h5f, group_name: str) -> list[str]:
+            if group_name not in h5f:
                 return []
-            grp = f[group_name]
+            grp = h5f[group_name]
             if not hasattr(grp, "keys"):
                 return []
             return sorted(str(k) for k in grp.keys())
 
-        gas_fields = list_group_fields("PartType0")
-        dm_fields = list_group_fields("PartType1")
-        star_fields = list_group_fields("PartType4")
-        bh_fields = list_group_fields("PartType5")
+        gas_fields = list_group_fields(f, "PartType0")
+        dm_fields = list_group_fields(f, "PartType1")
+        star_fields = list_group_fields(f, "PartType4")
+        bh_fields = list_group_fields(f, "PartType5")
+        if det_shard != primary and (not gas_fields or not dm_fields or not star_fields or not bh_fields):
+            with _open_h5(det_shard) as fd:
+                if not gas_fields:
+                    gas_fields = list_group_fields(fd, "PartType0")
+                if not dm_fields:
+                    dm_fields = list_group_fields(fd, "PartType1")
+                if not star_fields:
+                    star_fields = list_group_fields(fd, "PartType4")
+                if not bh_fields:
+                    bh_fields = list_group_fields(fd, "PartType5")
+                for k in fd.keys():
+                    ks = str(k)
+                    if ks not in top_set:
+                        top_set.add(ks)
+                top_groups = sorted(top_set)
+                part_types_present = [k for k in top_groups if k.startswith("PartType")]
         header_attrs = sorted(str(k) for k in header.keys())
         cutout_source = _cutout_source(f)
         simulation_name = _attr_str(header, "SimulationName", "")
@@ -1182,6 +1198,8 @@ def _estimate_r200c_kpc(
 
     if r_gas_kpc.size == 0 or r_max_kpc <= 1.0:
         return None, False
+    if a is None or h is None or omega_m is None or omega_lambda is None:
+        return None, False
     a_safe = max(float(a), 1e-4)
     h_safe = max(float(h), 0.1)
     ez2 = max(float(omega_m) / (a_safe ** 3) + float(omega_lambda), 1e-6)
@@ -1417,13 +1435,19 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     import numpy as np
 
     om = max(1e-4, float(omega_m) if omega_m is not None else 0.3089)
-    ol = max(1e-4, float(omega_l) if omega_l is not None else 0.6911)
+    ol = max(0.0, float(omega_l) if omega_l is not None else 0.6911)
     h0_gyr_inv = max(0.1, float(h)) * 0.1022712165  # 100 km/s/Mpc = 0.1022712 Gyr^-1
+    a_cur = max(1e-6, float(a_now))
+    a_f = np.clip(np.asarray(a_form, dtype=np.float64), 1e-6, a_cur)
+    if ol <= 1e-8:
+        # Exact Einstein-de Sitter (Omega_Lambda = 0) limit: t(a) = (2 / (3 H0 sqrt(Omega_m))) a^(3/2)
+        pref = 2.0 / (3.0 * h0_gyr_inv * np.sqrt(om))
+        t_now = pref * (a_cur ** 1.5)
+        t_form = pref * np.power(a_f, 1.5)
+        return np.maximum(0.0, t_now - t_form)
     pref = 2.0 / (3.0 * h0_gyr_inv * np.sqrt(ol))
     ratio = np.sqrt(ol / om)
-    a_cur = max(1e-6, float(a_now))
     t_now = pref * np.arcsinh(ratio * (a_cur ** 1.5))
-    a_f = np.clip(np.asarray(a_form, dtype=np.float64), 1e-6, a_cur)
     t_form = pref * np.arcsinh(ratio * np.power(a_f, 1.5))
     return np.maximum(0.0, t_now - t_form)
 
@@ -1644,7 +1668,9 @@ def _load_stars_multifile(
                     # Non-comoving run: age = (Time - StellarFormationTime) * unit_time
                     age_sel = np.maximum(0.0, (code_age[0] - sft_full[mask]) * code_age[1])
                 elif sft_full is not None:
-                    age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, omega_m or 0.3089, omega_lambda or 0.6911)
+                    om_val = 0.3089 if omega_m is None else float(omega_m)
+                    ol_val = 0.6911 if omega_lambda is None else float(omega_lambda)
+                    age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, om_val, ol_val)
                 else:
                     warn("Star formation times not found; placeholder age 5 Gyr for every star")
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
@@ -2021,7 +2047,12 @@ def load_parttype0_multifile(
                         has_sfr = True
                     if _first_present(pt0_meta, ("Dust_Masses", "DustMasses", "DustMass")) is not None:
                         has_dust = True
-                    if "GFM_Metals" in pt0_meta and getattr(pt0_meta["GFM_Metals"], "ndim", 0) == 2 and pt0_meta["GFM_Metals"].shape[1] >= 9:
+                    if any(
+                        k in pt0_meta
+                        and getattr(pt0_meta[k], "ndim", 0) == 2
+                        and pt0_meta[k].shape[1] >= 9
+                        for k in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
+                    ):
                         has_elem_abund = True
                     elif "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
                         has_elem_abund = True
@@ -2123,9 +2154,9 @@ def load_parttype0_multifile(
             temp_key = _first_present(pt0, ("Temperature", "Temperatures"))
             u_key = _first_present(pt0, ("InternalEnergy", "InternalEnergies"))
             xe_key = _first_present(pt0, ("ElectronAbundance",))
-            # Per-cell H mass fraction: TNG GFM_Metals[:,0]; EAGLE/SWIFT element fractions [:,0].
+            # Per-cell H mass fraction: TNG GFM_Metals[:,0]; SWIFT element fractions [:,0].
             xh_key = _first_present(
-                pt0, ("GFM_Metals", "ElementMassFractions", "SmoothedElementMassFractions")
+                pt0, ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
             )
             z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             if sim_code == "EAGLE" and "SmoothedMetallicity" in pt0:
@@ -2268,7 +2299,10 @@ def load_parttype0_multifile(
                     xh_raw = read_field(xh_key)
                     if xh_raw is not None and xh_raw.ndim == 2:
                         xh_sel = xh_raw[:, 0]
-                        if xh_key == "GFM_Metals" and xh_raw.shape[1] >= 9:
+                        if (
+                            xh_key in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
+                            and xh_raw.shape[1] >= 9
+                        ):
                             gfm_metals_sel = xh_raw
                 elif "Hydrogen" in eagle_elem:
                     xh_sel = read_dset(eagle_elem["Hydrogen"])
@@ -3907,6 +3941,11 @@ def main() -> int:
         help="Fast header-only inspection mode (outputs JSON metadata, zero particle data read)",
     )
     parser.add_argument(
+        "--primary-only",
+        action="store_true",
+        help="With --inspect on a single file, inspect only that file without scanning sibling shards",
+    )
+    parser.add_argument(
         "--inspect-daemon",
         action="store_true",
         help="Persistent line-delimited JSON-RPC stdin/stdout header inspection worker",
@@ -4081,7 +4120,7 @@ def main() -> int:
 
     if is_inspect:
         try:
-            manifest = inspect_path(target)
+            manifest = inspect_path(target, primary_only=bool(args.primary_only))
         except Exception as exc:
             sys.stderr.write(f"ERROR: inspect failed for {target}: {_describe_error(exc, target)}\n")
             return 1

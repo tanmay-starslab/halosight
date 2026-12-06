@@ -5,7 +5,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
 import { ManagedEnvsSection } from './ManagedEnvsSection';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { API_BASE, syncServerCacheQuota } from '../api/client';
+import { API_BASE, getClientCacheBytes, syncServerCacheQuota } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
   createPkcePair,
@@ -3822,6 +3822,12 @@ export class SettingsModal {
       switchBtn.classList.toggle('is-checked', preferLocal);
     }
 
+    const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
+    if (browserCacheEl) {
+      const cacheBytes = status ? status.browserMemoryCacheBytes : getClientCacheBytes();
+      browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(cacheBytes)}`;
+    }
+
     if (status) {
       const badgeEl = this.el.querySelector<HTMLElement>('[data-diag="offline-connectivity-badge"]');
       if (badgeEl) {
@@ -3832,10 +3838,6 @@ export class SettingsModal {
       const summaryEl = this.el.querySelector<HTMLElement>('[data-diag="offline-cache-summary"]');
       if (summaryEl) {
         summaryEl.textContent = status.summaryLine;
-      }
-      const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
-      if (browserCacheEl) {
-        browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(status.browserMemoryCacheBytes)}`;
       }
       const tiersEl = this.el.querySelector<HTMLElement>('[data-slot="offline-pack-tiers"]');
       if (tiersEl) {

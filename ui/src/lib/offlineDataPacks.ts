@@ -58,6 +58,8 @@ export const OFFLINE_PACK_TIERS: readonly OfflinePackTierDescriptor[] = [
 ];
 
 export interface OptionalPackServerPayload {
+  pack_dir_configured?: boolean;
+  pack_dir_exists?: boolean;
   pack_count?: number;
   file_count?: number;
   packs?: unknown[];
@@ -251,7 +253,18 @@ export function buildOfflinePacksStatusSummary(opts: {
       ? Math.max(0, Math.round(opts.packStatus.total_entries))
       : null;
 
-  const hasNamedPreviewPack = (() => {
+  const hasPreviewEntry = (entries: unknown): boolean => {
+    if (!Array.isArray(entries)) return false;
+    return entries.some((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const e = item as { level?: unknown; dims?: unknown };
+      if (e.level !== 0 || !Array.isArray(e.dims) || e.dims.length !== 3) return false;
+      return e.dims.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0 && d <= 64);
+    });
+  };
+
+  const hasDetectedPreviewPack = (() => {
+    if (opts.packStatus?.pack_dir_configured === false) return null;
     const list = Array.isArray(opts.packStatus?.files)
       ? opts.packStatus.files
       : Array.isArray(opts.packStatus?.packs)
@@ -261,8 +274,17 @@ export function buildOfflinePacksStatusSummary(opts: {
     return list.some((entry) => {
       if (typeof entry === 'string') return entry.toLowerCase().includes('preview');
       if (entry && typeof entry === 'object') {
-        const rec = entry as { filename?: unknown; valid?: unknown };
-        return rec.valid !== false && typeof rec.filename === 'string' && rec.filename.toLowerCase().includes('preview');
+        const rec = entry as {
+          filename?: unknown;
+          valid?: unknown;
+          entry_count?: unknown;
+          entries?: unknown;
+        };
+        if (rec.valid === false || rec.entry_count === 0) return false;
+        if (Array.isArray(rec.entries) && rec.entries.length > 0) {
+          return hasPreviewEntry(rec.entries);
+        }
+        return typeof rec.filename === 'string' && rec.filename.toLowerCase().includes('preview');
       }
       return false;
     });
@@ -271,11 +293,13 @@ export function buildOfflinePacksStatusSummary(opts: {
   const previewPackReady: boolean | null =
     typeof opts.packStatus?.preview_pack_ready === 'boolean'
       ? opts.packStatus.preview_pack_ready
-      : hasNamedPreviewPack !== null
-        ? hasNamedPreviewPack
-        : typeof opts.packStatus?.offline_ready === 'boolean'
-          ? opts.packStatus.offline_ready
-          : null;
+      : opts.packStatus?.pack_dir_configured === false
+        ? null
+        : hasDetectedPreviewPack !== null
+          ? hasDetectedPreviewPack
+          : typeof opts.packStatus?.offline_ready === 'boolean'
+            ? opts.packStatus.offline_ready
+            : null;
 
   const rawDir = opts.packStatus?.pack_dir ?? opts.packStatus?.cache_dir;
   const cacheDir = typeof rawDir === 'string' && rawDir.trim().length > 0 ? rawDir.trim() : null;

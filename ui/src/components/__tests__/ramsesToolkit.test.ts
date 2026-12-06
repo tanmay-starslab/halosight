@@ -116,4 +116,23 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
     assert.ok(modalSrc.includes("[data-theme='light'] .ramses-dialog"));
     assert.ok(modalSrc.includes("[data-theme='light'] .ramses-header"));
   });
+
+  it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click cgm install, upstream probe, and CSV/JSON export', () => {
+    const modalSrc = src('components/RamsesToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /probeToolkitEnvReady\('cgm'/);
+    assert.match(modalSrc, /\/api\/upstream\/inspect/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="run-upstream"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+    assert.match(modalSrc, /extractNumericPairs/);
+  });
 });
