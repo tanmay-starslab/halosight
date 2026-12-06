@@ -2529,7 +2529,7 @@ mod tests {
         let mut dq = vec![0_u32; nx * ny * nz];
         for z in 0..nz {
             let base = z * nx * ny;
-            data[base + 0] = 10.0;
+            data[base] = 10.0;
             data[base + 4] = 10.0;
             for i in 5..9 {
                 data[base + i] = 1.0e6;

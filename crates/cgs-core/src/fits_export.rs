@@ -1202,7 +1202,7 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
     let mut bscale = 1.0_f64;
     let mut bzero = 0.0_f64;
     let hdr_bytes = &bytes[..summary.data_offset_bytes];
-    for card_raw in hdr_bytes.chunks_exact(FITS_CARD_BYTES) {
+    for card_raw in hdr_bytes.as_chunks::<FITS_CARD_BYTES>().0 {
         if let Ok(card) = std::str::from_utf8(card_raw) {
             if &card[8..10] == "= " {
                 let kw = card[..8].trim();
@@ -2243,7 +2243,7 @@ mod tests {
         meta.cunit[2] = "km/s".to_string();
         meta.cdelt[2] = 5.0;
         meta.cd = Some([-0.001, 0.0, 0.0, 0.001]);
-        let bytes = write_fits_3d(&vec![1.0_f32; 8], 2, 2, 2, &meta).unwrap();
+        let bytes = write_fits_3d(&[1.0_f32; 8], 2, 2, 2, &meta).unwrap();
         let summary = inspect_fits_header(&bytes).unwrap();
         let hdr_str = std::str::from_utf8(&bytes[..summary.data_offset_bytes]).unwrap();
         assert!(hdr_str.contains("CD3_3   ="), "3D CD export must emit CD3_3: {hdr_str}");
