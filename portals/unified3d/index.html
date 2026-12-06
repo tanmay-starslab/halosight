@@ -5650,6 +5650,7 @@ let lastSyncedCameraProjection = null;
 let activeGpuMode = "webgl2";
 let svoWireframeGroup = null;
 let syncWebGpuSvoBricksHook = null;
+let syncWebGpuTransferFunctionHook = null;
 let disableWebGpuHook = null;
 let disposeWebGpuHook = null;
 let resizeWebGpuOverlayHook = null;
@@ -9519,6 +9520,7 @@ window.addEventListener("message", (ev) => {
         ? { ...msg.state, volume: { ...msg.state.volume, colormap: "cividis" } }
         : msg.state;
       viewer?.applyRenderStudio?.(studioState);
+      syncWebGpuTransferFunctionHook?.({ studio: studioState });
       syncOverlaysRailBtn();
     }
   } else if (msg.type === "cgs:camera") {
@@ -9537,6 +9539,7 @@ window.addEventListener("message", (ev) => {
     viewer?.setClipPlanes?.(msg);
   } else if (msg.type === "cgs:set-transfer-function-2d") {
     viewer?.setTransferFunction2D?.(msg);
+    syncWebGpuTransferFunctionHook?.({ tf2d: msg });
   } else if (msg.type === "cgs:camera-step") {
     applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {
@@ -10064,7 +10067,56 @@ var webgpuUsable = false;
     }
   };
 
+  const syncTransferFunctionToWebGpu = (payload = {}) => {
+    if (!webgpuCtrl || cancelled) return;
+    const engine = webgpuCtrl.getEngine();
+    if (!engine || engine.destroyed || webgpuCtrl.getMode() !== "webgpu") return;
+    let rgbaLut256 = null;
+    const tf2d = payload?.tf2d;
+    if (tf2d && tf2d.enabled && tf2d.lut?.rgba) {
+      const w = Math.max(2, Math.round(Number(tf2d.lut.valueBins) || 256));
+      const h = Math.max(1, Math.round(Number(tf2d.lut.gradientBins) || 64));
+      const src = tf2d.lut.rgba;
+      rgbaLut256 = new Float32Array(256 * 4);
+      for (let i = 0; i < 256; i++) {
+        const vx = Math.min(w - 1, Math.round((i / 255) * (w - 1)));
+        let bestOff = vx * 4;
+        let bestA = -1;
+        for (let gy = 0; gy < h; gy++) {
+          const off = (gy * w + vx) * 4;
+          const a = src[off + 3] ?? 0;
+          if (a > bestA) { bestA = a; bestOff = off; }
+        }
+        rgbaLut256[i * 4] = (src[bestOff] ?? 0) / 255;
+        rgbaLut256[i * 4 + 1] = (src[bestOff + 1] ?? 0) / 255;
+        rgbaLut256[i * 4 + 2] = (src[bestOff + 2] ?? 0) / 255;
+        rgbaLut256[i * 4 + 3] = (src[bestOff + 3] ?? 0) / 255;
+      }
+    } else {
+      const cube = viewer?.getExportCube?.();
+      if (cube?.lut && cube.lut.length >= 256 * 4) {
+        rgbaLut256 = new Float32Array(256 * 4);
+        for (let i = 0; i < 256 * 4; i++) rgbaLut256[i] = cube.lut[i] / 255;
+      }
+    }
+    const params = {};
+    const vol = payload?.studio?.volume;
+    if (vol && typeof vol === "object") {
+      if (Number.isFinite(+vol.gamma)) params.gamma = Math.max(0.25, Math.min(3.5, +vol.gamma));
+      if (Number.isFinite(+vol.opacity)) params.densityGain = Math.max(0.05, Math.min(4.0, +vol.opacity * 2.0));
+    }
+    const pfx = payload?.studio?.postfx;
+    if (pfx && typeof pfx === "object" && Number.isFinite(+pfx.exposure)) {
+      params.exposure = Math.max(0.1, Math.min(4.0, +pfx.exposure));
+    }
+    if (rgbaLut256 || Object.keys(params).length > 0) {
+      engine.setTransferFunction(rgbaLut256, params);
+      webgpuCtrl.renderNow();
+    }
+  };
+
   syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
+  syncWebGpuTransferFunctionHook = syncTransferFunctionToWebGpu;
   disableWebGpuHook = () => {
     if (activeGpuMode === "webgpu") {
       disableWebGpu();

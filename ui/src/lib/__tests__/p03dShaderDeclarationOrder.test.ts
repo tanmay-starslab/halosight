@@ -126,7 +126,8 @@ test('P0 3D blank-render regression: patched CGM RM.material fragment shader obe
   // Verify key patches actually landed
   assert.ok(patched.includes('float starDustVal(vec3 p, int l)'), 'starDustVal must be injected into CGM shader');
   assert.ok(patched.includes('uniform vec3 uClipMin, uClipMax;'), 'clip-plane uniforms must be injected into CGM shader');
-  assert.ok(patched.includes('uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half;'), 'dust/star uniforms must be injected');
+  assert.ok(patched.includes('uniform float uDust, uDustScat, uStarCrisp, uStarBloom;'), 'dust/star uniforms must be injected');
+  assert.equal(patched.match(/\buniform\b[^;]*\buL1Half\b/g)?.length, 1, 'uL1Half must be declared exactly once in GLSL3');
 
   // Specifically verify starDustVal is declared AFTER int pick(...) and BEFORE void main()
   const pickIdx = patched.indexOf('int pick(vec3 have, vec3 p, int below)');
