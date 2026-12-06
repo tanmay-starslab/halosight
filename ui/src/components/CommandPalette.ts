@@ -1569,9 +1569,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'RAMSES AMR + RASCAS Radiative Transfer Toolkit',
-      'Dual-Engine Toolkit — Octree AMR refinement, MHD/RT namelists & Lyman-alpha RASCAS diagnostics',
-      'ramses rascas toolkit dual engine amr octree radiative transfer namelist lya',
+      'RAMSES / Pymses AMR Octree Hydrodynamics Toolkit',
+      'Dual-Engine Toolkit — Octree AMR refinement, Truelove Jeans floor, RT/MHD star formation & ramses.nml export',
+      'ramses pymses osyris yt toolkit dual engine amr octree truelove jeans mhd rt namelist',
       31,
       () => this.extraActions.onOpenRamsesToolkit?.(),
     );

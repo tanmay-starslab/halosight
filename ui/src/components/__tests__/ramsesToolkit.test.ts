@@ -4,13 +4,16 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   RAMSES_PRESET_DEFAULTS,
+  RamsesToolkitModal,
   fmtFinite,
   fmtMemoryGb,
   fmtResolutionPc,
   fmtSciHtml,
   resolveRamsesPresetId,
   type RamsesPresetId,
+  type RamsesToolkitResponse,
 } from '../RamsesToolkitModal';
+import { withDom } from '../../test/domHarness';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { generateCanonicalDeckPreview, getToolkitById } from '../../lib/toolkitRegistry';
 
@@ -126,6 +129,7 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
     assert.match(modalSrc, /triggerToolkitEnvInstall/);
     assert.match(modalSrc, /probeToolkitEnvReady\('cgm'/);
     assert.match(modalSrc, /\/api\/upstream\/inspect/);
+    assert.match(modalSrc, /\/api\/upstream\/run/);
     assert.match(modalSrc, /Analytical Preview/);
     assert.match(modalSrc, /data-action="install-env"/);
     assert.match(modalSrc, /data-action="run-upstream"/);
@@ -134,5 +138,280 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
     assert.match(modalSrc, /exportToolkitJson/);
     assert.match(modalSrc, /exportToolkitCsv/);
     assert.match(modalSrc, /extractNumericPairs/);
+
+    const cmdPaletteSrc = src('components/CommandPalette.ts');
+    assert.ok(
+      !cmdPaletteSrc.includes('RAMSES AMR + RASCAS Radiative Transfer Toolkit'),
+      'CommandPalette RAMSES entry must not claim RASCAS radiative transfer',
+    );
+  });
+
+  it('exercises RamsesToolkitModal lifecycle, 19 request controls, WCAG focus/tabpanel, canvases, uploads, and upstream run in happy-dom', async () => {
+    const mockRunResponse = (presetId: string | null): RamsesToolkitResponse => ({
+      preset_id: presetId,
+      preset_label: presetId ? `Preset ${presetId}` : 'Custom RAMSES AMR Configuration',
+      run_name: 'test_ramses_run',
+      cosmo_enabled: true,
+      levelmin: 8,
+      levelmax: 10,
+      rt_enabled: true,
+      mhd_enabled: true,
+      summary: {
+        box_len_phys_kpc: 12300,
+        dx_min_pc: 11.7,
+        dx_max_kpc: 48.0,
+        dynamic_range: 4,
+        total_cells: 1000,
+        total_octs: 125,
+        total_memory_gb: 0.25,
+        peak_level: 10,
+        min_jeans_cells: 6.4,
+        truelove_satisfied: true,
+        jeans_mass_at_nstar_msun: 1.5e5,
+        sigma_s: 1.4,
+        s_crit: 1.8,
+        dense_mass_fraction: 0.32,
+        eps_ff_eff: 0.018,
+        freefall_time_nstar_myr: 16.3,
+        depletion_time_myr: 905.0,
+        rt_suppression_factor: 0.65,
+        mhd_variance_factor: 0.91,
+      },
+      octree_levels: [
+        { level: 8, dx_pc: 46.8, dx_kpc: 0.0468, cell_count: 400, oct_count: 50, volume_fraction: 0.5, mass_fraction: 0.2, memory_mb: 0.1, cfl_dt_kyr: 120, subcycle_factor: 1 },
+        { level: 9, dx_pc: 23.4, dx_kpc: 0.0234, cell_count: 350, oct_count: 44, volume_fraction: 0.3, mass_fraction: 0.45, memory_mb: 0.1, cfl_dt_kyr: 60, subcycle_factor: 2 },
+        { level: 10, dx_pc: 11.7, dx_kpc: 0.0117, cell_count: 250, oct_count: 31, volume_fraction: 0.2, mass_fraction: 0.35, memory_mb: 0.05, cfl_dt_kyr: 30, subcycle_factor: 4 },
+      ],
+      jeans_curve: [
+        { log10_nh: -5, t_eq_k: 1e6, t_poly_k: 0.01, t_eff_k: 1e6, t_truelove_k: 10, p_eff_k_cm3: 10, lambda_j_pc: 5000, n_jeans: 400, truelove_safe: true },
+        { log10_nh: 5, t_eq_k: 45, t_poly_k: 2e6, t_eff_k: 2e6, t_truelove_k: 5e5, p_eff_k_cm3: 2e11, lambda_j_pc: 80, n_jeans: 6.8, truelove_safe: true },
+      ],
+      mach_pdf: [
+        { s: -4, log10_rho_ratio: -1.7, p_vol: 0.05, p_mass: 0.01, above_crit: false },
+        { s: 0, log10_rho_ratio: 0, p_vol: 0.35, p_mass: 0.25, above_crit: false },
+        { s: 3, log10_rho_ratio: 1.3, p_vol: 0.08, p_mass: 0.22, above_crit: true },
+      ],
+      ramses_nml: '&RUN_PARAMS\ncosmo=.true.\n/\n',
+      pymses_script: 'import yt\nprint("ok")\n',
+      bibtex: '@ARTICLE{Teyssier2002}',
+    });
+
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      const origGetCtx = HTMLCanvasElement.prototype.getContext;
+      const origGetRect = HTMLCanvasElement.prototype.getBoundingClientRect;
+      const origCreateObjUrl = URL.createObjectURL;
+      const origRevokeObjUrl = URL.revokeObjectURL;
+
+      const drawnTexts: string[] = [];
+      const fetchedUrls: string[] = [];
+      const runPayloads: Array<Record<string, unknown>> = [];
+      const upstreamRunPayloads: Array<Record<string, unknown>> = [];
+
+      HTMLCanvasElement.prototype.getBoundingClientRect = function () {
+        return { width: 520, height: 280, top: 0, left: 0, right: 520, bottom: 280, x: 0, y: 0, toJSON() {} } as DOMRect;
+      };
+      HTMLCanvasElement.prototype.getContext = function () {
+        return {
+          setTransform() {},
+          clearRect() {},
+          fillRect() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          arc() {},
+          closePath() {},
+          stroke() {},
+          fill() {},
+          setLineDash() {},
+          fillText(txt: string) { drawnTexts.push(txt); },
+          measureText(txt: string) { return { width: txt.length * 6 }; },
+          save() {},
+          restore() {},
+          translate() {},
+          rotate() {},
+        } as unknown as CanvasRenderingContext2D;
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext;
+      URL.createObjectURL = () => 'blob:mock';
+      URL.revokeObjectURL = () => {};
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.includes('/api/toolkits/ramses/status')) {
+          return new Response(
+            JSON.stringify({
+              toolkit: 'ramses',
+              native_engine: 'Instant Rust AMR Octree Solver',
+              native_available: true,
+              external_engine: 'RAMSES / Osyris / yt / Pymses',
+              external_available: true,
+              ramses_available: false,
+              ramses_version: null,
+              pymses_available: false,
+              pymses_version: null,
+              osyris_available: true,
+              osyris_version: '3.2.1',
+              yt_available: true,
+              yt_version: '4.4.4',
+              default_engine: 'native_rust',
+              export_format: 'ramses.nml + run_pymses.py',
+              message: 'Local external bridge detected',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/toolkits/ramses/run')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          runPayloads.push(body);
+          return new Response(JSON.stringify(mockRunResponse((body.preset as string | null) ?? null)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/envs')) {
+          return new Response(
+            JSON.stringify({
+              root: '/tmp/envs',
+              uv: '/usr/bin/uv',
+              python: '3.12',
+              free_bytes: 1000,
+              groups: [{ id: 'cgm', state: 'ready' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/upstream/run')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          upstreamRunPayloads.push(body);
+          return new Response(JSON.stringify({ job_id: 'job-ramses-1', status: 'queued' }), {
+            status: 202,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/upstream/jobs/job-ramses-1')) {
+          return new Response(
+            JSON.stringify({
+              job_id: 'job-ramses-1',
+              status: 'succeeded',
+              version: '3.2.1',
+              result: { nout: 1, fields: ['density', 'velocity'] },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/toolkit-upload/inspect')) {
+          return new Response(
+            JSON.stringify({
+              summary: 'NML (3 parameters detected)',
+              detected_params: { cosmo_enabled: false, levelmax: 16, box_len_mpc_h: 0.06 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      try {
+        const opener = document.createElement('button');
+        opener.textContent = 'Open RAMSES';
+        document.body.appendChild(opener);
+        opener.focus();
+
+        const modal = new RamsesToolkitModal();
+        modal.open();
+        assert.equal(modal.el.getAttribute('aria-hidden'), 'false');
+
+        // Verify all 19 request parameters have DOM controls and #ramses-lmax min="5"
+        const expectedDataParams = [
+          'preset', 'runName', 'cosmoEnabled', 'boxLenMpcH', 'redshift',
+          'levelmin', 'levelmax', 'mRefine', 'jeansNcells', 'tFloorK',
+          'gammaPoly', 'nStarCm3', 'machNumber', 'virialAlpha', 'bTurb',
+          'plasmaBeta', 'epsStarBase', 'rtEnabled', 'mhdEnabled',
+        ];
+        for (const p of expectedDataParams) {
+          assert.ok(
+            modal.el.querySelector(`[data-param="${p}"]`),
+            `Missing DOM control for parameter ${p}`,
+          );
+        }
+        assert.equal(modal.el.querySelector('#ramses-lmax')?.getAttribute('min'), '5');
+
+        // Verify WCAG tablist/tabpanel aria-controls + aria-labelledby
+        const plotPanel = modal.el.querySelector('#ramses-plot-panel');
+        const exportPanel = modal.el.querySelector('#ramses-export-panel');
+        assert.equal(plotPanel?.getAttribute('role'), 'tabpanel');
+        assert.equal(plotPanel?.getAttribute('aria-labelledby'), 'ramses-plot-tab-octree');
+        assert.equal(exportPanel?.getAttribute('role'), 'tabpanel');
+        assert.equal(exportPanel?.getAttribute('aria-labelledby'), 'ramses-export-tab-nml');
+
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Verify Octree canvas rendered axis labels & numeric ticks
+        assert.ok(drawnTexts.includes('log₁₀(AMR Cells)'), 'Octree Y-axis label missing');
+        assert.ok(drawnTexts.includes('Mass Fraction fM'), 'Octree right-Y label missing');
+
+        // Switch plot tabs -> Jeans & Mach PDF
+        const jeansTab = modal.el.querySelector<HTMLButtonElement>('[data-plot-tab="jeans"]')!;
+        jeansTab.click();
+        assert.equal(plotPanel?.getAttribute('aria-labelledby'), 'ramses-plot-tab-jeans');
+        assert.ok(drawnTexts.includes('log₁₀(T / K)'), 'Jeans Y-axis label missing');
+
+        const machTab = modal.el.querySelector<HTMLButtonElement>('[data-plot-tab="mach"]')!;
+        machTab.click();
+        assert.equal(plotPanel?.getAttribute('aria-labelledby'), 'ramses-plot-tab-mach');
+        assert.ok(drawnTexts.includes('PDF p(s)'), 'Mach PDF Y-axis label missing');
+
+        // Switch export tab -> pymses
+        const pymsesTab = modal.el.querySelector<HTMLButtonElement>('[data-export-tab="pymses"]')!;
+        pymsesTab.click();
+        assert.equal(exportPanel?.getAttribute('aria-labelledby'), 'ramses-export-tab-pymses');
+        assert.match(exportPanel?.textContent ?? '', /import yt/);
+
+        // Switching preset to 'custom' must re-run simulation with preset: null
+        const runsBefore = runPayloads.length;
+        const presetSel = modal.el.querySelector<HTMLSelectElement>('[data-param="preset"]')!;
+        presetSel.value = 'custom';
+        presetSel.dispatchEvent(new Event('change'));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(runPayloads.length, runsBefore + 1);
+        assert.equal(runPayloads[runPayloads.length - 1].preset, null);
+
+        // Upload .nml file via File input -> parses namelist and triggers run
+        const nmlFile = new File(['&RUN_PARAMS\ncosmo=.false.\n/\n&AMR_PARAMS\nlevelmax=16\nboxlen=0.06\n/\n'], 'ramses.nml', { type: 'text/plain' });
+        const uploadInput = modal.el.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]')!;
+        Object.defineProperty(uploadInput, 'files', { value: [nmlFile], configurable: true });
+        uploadInput.dispatchEvent(new Event('change'));
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(fetchedUrls.some((u) => u.includes('/api/toolkit-upload/inspect?toolkit=ramses')));
+
+        // Real upstream snapshot run via POST /api/upstream/run -> Real Upstream badge
+        const snapInput = modal.el.querySelector<HTMLInputElement>('[data-role="upstream-snapshot-path"]')!;
+        snapInput.value = '/data/sim/output_00001';
+        const runUpstreamBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]')!;
+        runUpstreamBtn.click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(upstreamRunPayloads.length, 1);
+        assert.equal(upstreamRunPayloads[0].module, 'osyris');
+        assert.equal(upstreamRunPayloads[0].method, 'RamsesDataset');
+        const pillText = modal.el.querySelector('[data-role="bridge-status"]')?.textContent ?? '';
+        assert.match(pillText, /Real Upstream \(osyris/);
+
+        // CSV / JSON export buttons execute without throwing
+        modal.el.querySelector<HTMLButtonElement>('[data-action="export-csv"]')?.click();
+        modal.el.querySelector<HTMLButtonElement>('[data-action="export-json"]')?.click();
+
+        // Close restores focus to opener
+        modal.close();
+        assert.equal(document.activeElement, opener);
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        HTMLCanvasElement.prototype.getContext = origGetCtx;
+        HTMLCanvasElement.prototype.getBoundingClientRect = origGetRect;
+        URL.createObjectURL = origCreateObjUrl;
+        URL.revokeObjectURL = origRevokeObjUrl;
+      }
+    });
   });
 });

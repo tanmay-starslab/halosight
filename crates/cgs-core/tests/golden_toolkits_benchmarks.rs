@@ -90,6 +90,8 @@ use cgs_core::pyigm_toolkit::{
     absorption_dx_dz, eval_log_f_nx, hubble_e, lambda_mfp_worseck14_pmpc, pyigm_preset_request,
     pyigm_presets, run_pyigm_toolkit, CddfModel,
 };
+use cgs_core::pynbody_toolkit::{pynbody_presets, run_pynbody_toolkit, PynbodyToolkitRequest};
+use cgs_core::ramses_toolkit::{run_ramses_toolkit, RamsesPreset};
 use cgs_core::rascas_toolkit::{rascas_presets, run_rascas_toolkit};
 use cgs_core::rbcodes_toolkit::{run_rbcodes_toolkit, RbcodesToolkitRequest};
 use cgs_core::smart_toolkit::{
@@ -2266,6 +2268,66 @@ fn toolkit_40_pynbody_circularity_normalization_and_virial_bounds() {
 }
 
 // ============================================================================
+// 40b. PYNBODY / TANGOS — Halo Alignment, Rotation Curve, Circularity & Merger Tree
+// ============================================================================
+
+#[test]
+fn toolkit_40b_pynbody_tangos_presets_conservation_and_scaling() {
+    let presets = pynbody_presets();
+    assert_eq!(presets.len(), 4, "pynbody-tangos must expose all 4 presets");
+
+    for preset in &presets {
+        let res = run_pynbody_toolkit(&preset.params)
+            .unwrap_or_else(|e| panic!("pynbody preset '{}' failed: {e}", preset.id));
+
+        assert_finite("r200_kpc", res.r200_kpc);
+        assert_finite("v_max_kms", res.v_max_kms);
+        assert_finite("sfr_total_msun_yr", res.sfr_total_msun_yr);
+        assert_finite("min_toomre_q", res.min_toomre_q);
+        assert!(res.r200_kpc > 20.0 && res.v_max_kms > 25.0);
+        assert_eq!(res.radial_profile.len(), preset.params.n_radial_bins);
+        assert_eq!(res.tangos_track.len(), preset.params.n_tree_steps);
+
+        // Orthonormal proper rotation matrix R^T R = I, det(R) = +1
+        let r = res.alignment.rotation_matrix;
+        let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        assert_rel_close("pynbody rotation det(R)", det, 1.0, 1e-8);
+
+        // Circularity PDF integrates to 1
+        let pdf_area: f64 = res
+            .circularity
+            .bins
+            .iter()
+            .map(|b| b.total_pdf * res.circularity.bin_width)
+            .sum();
+        assert_rel_close("pynbody circularity PDF area", pdf_area, 1.0, 1e-6);
+
+        // Rotation curve quadrature v_circ^2 = sum(v_comp^2)
+        for pt in &res.radial_profile {
+            let v2_sum = pt.v_dm_kms.powi(2)
+                + pt.v_disk_kms.powi(2)
+                + pt.v_gas_kms.powi(2)
+                + pt.v_bulge_kms.powi(2);
+            assert_rel_close("pynbody v_circ^2 quadrature", v2_sum, pt.v_circ_kms.powi(2), 1e-6);
+        }
+    }
+
+    // Mass scaling at fixed z: R_200 ~ M_200^(1/3)
+    let mut req_hi = PynbodyToolkitRequest::default();
+    req_hi.log_m200_msun += 0.903_089_987; // 8x M_200 -> 2x R_200
+    let r_base = run_pynbody_toolkit(&PynbodyToolkitRequest::default()).unwrap();
+    let r_8x = run_pynbody_toolkit(&req_hi).unwrap();
+    assert_rel_close(
+        "pynbody R_200 ~ M_200^(1/3) scaling",
+        r_8x.r200_kpc / r_base.r200_kpc,
+        2.0,
+        1e-3,
+    );
+}
+
+// ============================================================================
 // 41. PYNEB — [O III] Temperature & [S II] Density Diagnostic Monotonicity
 // ============================================================================
 
@@ -2349,6 +2411,46 @@ fn toolkit_43_ramses_dynamic_range_and_comoving_scaling() {
         4.0,
         1e-5,
     );
+}
+
+#[test]
+fn toolkit_43b_ramses_presets_octree_truelove_and_mhd_rt_scaling() {
+    for preset in [
+        RamsesPreset::CosmoZoomCgm,
+        RamsesPreset::IsolatedDiskIsm,
+        RamsesPreset::GmcTurbulentCollapse,
+        RamsesPreset::HighzRtReionization,
+        RamsesPreset::ClusterIcmMhd,
+    ] {
+        let req = preset.default_request();
+        let res = run_ramses_toolkit(&req)
+            .unwrap_or_else(|e| panic!("ramses preset '{:?}' failed: {e}", preset));
+        let vol_sum: f64 = res.octree_levels.iter().map(|l| l.volume_fraction).sum();
+        let mass_sum: f64 = res.octree_levels.iter().map(|l| l.mass_fraction).sum();
+        assert_rel_close(&format!("{preset:?} octree volume conservation"), vol_sum, 1.0, 1e-10);
+        assert_rel_close(&format!("{preset:?} octree mass conservation"), mass_sum, 1.0, 1e-10);
+        assert!(res.summary.truelove_satisfied, "{preset:?} must satisfy Truelove");
+        assert!(res.summary.eps_ff_eff > 0.0 && res.summary.eps_ff_eff <= 1.0);
+        for pt in &res.jeans_curve {
+            assert_eq!(pt.truelove_safe, pt.t_eff_k >= pt.t_truelove_k);
+        }
+    }
+
+    // MHD variance suppression & RT SFE suppression
+    let mut hydro = RamsesPreset::GmcTurbulentCollapse.default_request();
+    hydro.mhd_enabled = false;
+    hydro.rt_enabled = false;
+    let mut mhd = hydro.clone();
+    mhd.mhd_enabled = true;
+    mhd.plasma_beta = 0.8;
+    let mut rt = hydro.clone();
+    rt.rt_enabled = true;
+
+    let r_hydro = run_ramses_toolkit(&hydro).expect("ramses hydro");
+    let r_mhd = run_ramses_toolkit(&mhd).expect("ramses mhd");
+    let r_rt = run_ramses_toolkit(&rt).expect("ramses rt");
+    assert!(r_mhd.summary.sigma_s < r_hydro.summary.sigma_s);
+    assert!(r_rt.summary.eps_ff_eff < r_hydro.summary.eps_ff_eff);
 }
 
 // ============================================================================

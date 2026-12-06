@@ -70,6 +70,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "swift",
     "enzo-grackle",
     "smart",
+    "pynbody-tangos",
     "gizmo-fire",
     "emcee",
     "dynesty",
@@ -548,7 +549,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }
@@ -573,7 +574,7 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }

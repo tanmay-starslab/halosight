@@ -1061,70 +1061,475 @@ def _run_linetools(params: dict[str, Any], file_path: str | None) -> dict[str, A
     }
 
 
+_PYNBODY_PRESETS: dict[str, dict[str, Any]] = {
+    "nihao_mw": {
+        "halo_id": 1,
+        "alignment": "face_on",
+        "align_radius_kpc": 10.0,
+        "log10_m200": 12.08,
+        "concentration": 10.5,
+        "log10_mstar": 10.74,
+        "bulge_fraction": 0.22,
+        "disk_scale_kpc": 3.4,
+        "gas_fraction": 0.14,
+        "sigma_gas_kms": 14.0,
+        "spin_lambda": 0.042,
+        "redshift": 0.0,
+        "r_max_kpc": 35.0,
+        "r200_kpc": 214.0,
+    },
+    "romulus25_etg": {
+        "halo_id": 12,
+        "alignment": "principal_axes",
+        "align_radius_kpc": 15.0,
+        "log10_m200": 12.93,
+        "concentration": 7.2,
+        "log10_mstar": 11.25,
+        "bulge_fraction": 0.78,
+        "disk_scale_kpc": 4.8,
+        "gas_fraction": 0.03,
+        "sigma_gas_kms": 48.0,
+        "spin_lambda": 0.015,
+        "redshift": 0.05,
+        "r_max_kpc": 60.0,
+        "r200_kpc": 405.0,
+    },
+    "fire2_dwarf": {
+        "halo_id": 1,
+        "alignment": "face_on",
+        "align_radius_kpc": 4.0,
+        "log10_m200": 10.54,
+        "concentration": 13.5,
+        "log10_mstar": 8.45,
+        "bulge_fraction": 0.18,
+        "disk_scale_kpc": 1.4,
+        "gas_fraction": 0.48,
+        "sigma_gas_kms": 11.0,
+        "spin_lambda": 0.055,
+        "redshift": 0.0,
+        "r_max_kpc": 16.0,
+        "r200_kpc": 65.5,
+    },
+    "tng50_highz_disk": {
+        "halo_id": 104210,
+        "alignment": "edge_on",
+        "align_radius_kpc": 6.0,
+        "log10_m200": 11.78,
+        "concentration": 5.5,
+        "log10_mstar": 10.40,
+        "bulge_fraction": 0.34,
+        "disk_scale_kpc": 2.1,
+        "gas_fraction": 0.38,
+        "sigma_gas_kms": 42.0,
+        "spin_lambda": 0.048,
+        "redshift": 2.0,
+        "r_max_kpc": 24.0,
+        "r200_kpc": 78.0,
+    },
+}
+
+
+def _sample_nfw_radii(
+    rng: Any,
+    n_part: int,
+    r200_kpc: float,
+    concentration: float,
+) -> Any:
+    """Inverse-CDF sample radii from an NFW profile truncated at r200_kpc."""
+    import numpy as np  # type: ignore
+
+    c = max(2.0, min(25.0, float(concentration)))
+    r_s = max(r200_kpc / c, 0.05)
+    f_c = math.log(1.0 + c) - c / (1.0 + c)
+    target = rng.uniform(1e-4, 1.0, size=n_part) * f_c
+    lo = np.full(n_part, 1e-4, dtype=float)
+    hi = np.full(n_part, c, dtype=float)
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        val = np.log1p(mid) - mid / (1.0 + mid)
+        go_right = val < target
+        lo = np.where(go_right, mid, lo)
+        hi = np.where(go_right, hi, mid)
+    return 0.5 * (lo + hi) * r_s
+
+
+def _align_principal_axes(target: Any, pynbody: Any, np: Any, align_radius_kpc: float) -> tuple[float, float, float]:
+    """Compute reduced inertia tensor and rotate target so principal axes align to (x, y, z)."""
+    sub = target
+    try:
+        filt_sub = target[pynbody.filt.Sphere(f"{align_radius_kpc} kpc")]
+        if len(filt_sub) >= 16:
+            sub = filt_sub
+    except Exception:
+        pass
+    pos = np.asarray(sub["pos"].in_units("kpc"), dtype=float)
+    mass = np.asarray(sub["mass"].in_units("Msol"), dtype=float)
+    r2 = np.sum(pos ** 2, axis=1)
+    w = mass / np.maximum(r2, 1e-6)
+    w_sum = max(float(np.sum(w)), 1e-30)
+    shape_tensor = (pos.T * w) @ pos / w_sum
+    eigvals, eigvecs = np.linalg.eigh(shape_tensor)
+    order = np.argsort(eigvals)[::-1]
+    eigvals = np.maximum(eigvals[order], 1e-12)
+    rot = eigvecs[:, order].T
+    if float(np.linalg.det(rot)) < 0.0:
+        rot[2, :] *= -1.0
+    target.rotate(rot)
+    a_axis = math.sqrt(float(eigvals[0]))
+    ba = max(0.05, min(1.0, math.sqrt(float(eigvals[1])) / max(a_axis, 1e-12)))
+    ca = max(0.05, min(ba, math.sqrt(float(eigvals[2])) / max(a_axis, 1e-12)))
+    triax = (1.0 - ba * ba) / max(1.0 - ca * ca, 1e-6)
+    return round(ba, 4), round(ca, 4), round(max(0.0, min(1.0, triax)), 4)
+
+
+def _compute_axis_ratios(target: Any, pynbody: Any, np: Any, align_radius_kpc: float) -> tuple[float, float, float]:
+    sub = target
+    try:
+        filt_sub = target[pynbody.filt.Sphere(f"{align_radius_kpc} kpc")]
+        if len(filt_sub) >= 16:
+            sub = filt_sub
+    except Exception:
+        pass
+    pos = np.asarray(sub["pos"].in_units("kpc"), dtype=float)
+    mass = np.asarray(sub["mass"].in_units("Msol"), dtype=float)
+    r2 = np.sum(pos ** 2, axis=1)
+    w = mass / np.maximum(r2, 1e-6)
+    w_sum = max(float(np.sum(w)), 1e-30)
+    shape_tensor = (pos.T * w) @ pos / w_sum
+    eigvals, _ = np.linalg.eigh(shape_tensor)
+    eigvals = np.maximum(np.sort(eigvals)[::-1], 1e-12)
+    a_axis = math.sqrt(float(eigvals[0]))
+    ba = max(0.05, min(1.0, math.sqrt(float(eigvals[1])) / max(a_axis, 1e-12)))
+    ca = max(0.05, min(ba, math.sqrt(float(eigvals[2])) / max(a_axis, 1e-12)))
+    triax = (1.0 - ba * ba) / max(1.0 - ca * ca, 1e-6)
+    return round(ba, 4), round(ca, 4), round(max(0.0, min(1.0, triax)), 4)
+
+
 def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     import numpy as np  # type: ignore
     import pynbody  # type: ignore
 
-    align_mode = str(params.get("alignment") or "face_on")
-    n_bins = _safe_int(params.get("n_bins"), 16, 6, 48)
-    source = "generated_simsnap"
+    preset_id = str(params.get("preset") or params.get("preset_id") or "nihao_mw").strip()
+    preset_cfg = _PYNBODY_PRESETS.get(preset_id, _PYNBODY_PRESETS["nihao_mw"])
+
+    align_mode = str(params.get("alignment") or preset_cfg["alignment"] or "face_on").strip().lower()
+    if align_mode not in ("face_on", "edge_on", "principal_axes"):
+        align_mode = "face_on"
+    halo_id = _safe_int(params.get("halo_id"), int(preset_cfg["halo_id"]), 0, 10_000_000)
+    align_radius_kpc = _safe_float(params.get("align_radius_kpc"), float(preset_cfg["align_radius_kpc"]))
+    align_radius_kpc = max(0.5, min(50.0, align_radius_kpc))
+    n_bins = _safe_int(params.get("n_bins", params.get("n_radial_bins")), 24, 6, 80)
+    concentration = max(2.0, min(25.0, _safe_float(params.get("concentration"), float(preset_cfg["concentration"]))))
+    log_m200 = max(8.5, min(15.5, _safe_float(params.get("log10_m200", params.get("log_m200_msun", params.get("log_mhalo"))), float(preset_cfg["log10_m200"]))))
+    r_vir = max(10.0, min(1000.0, _safe_float(params.get("r200_kpc", params.get("rvir_kpc")), float(preset_cfg["r200_kpc"]))))
+    r_max_kpc = max(2.0, min(400.0, _safe_float(params.get("r_max_kpc"), float(preset_cfg["r_max_kpc"]))))
+
+    source = f"preset_nfw_simsnap:{preset_id}"
     snap = None
+    target = None
+    halo_selected: int | None = None
+    has_velocities = False
+    warnings: list[str] = []
+
     if file_path and os.path.isfile(file_path):
         ext = Path(file_path).suffix.lower()
         if ext in (".hdf5", ".h5", ".std", ".bin", ".00000", ".tipsy"):
             snap = pynbody.load(file_path)
             snap.physical_units()
             source = "uploaded_snapshot"
+            try:
+                has_velocities = "vel" in snap.loadable_keys() or "vel" in snap.keys()
+            except Exception:
+                has_velocities = False
+            try:
+                halos = snap.halos()
+                if halo_id in halos:
+                    target = halos[halo_id]
+                    halo_selected = halo_id
+            except Exception:
+                target = None
+            if target is None:
+                target = snap
         else:
-            cols, rows, _ = _read_tabular_rows(file_path, max_rows=50000)
+            cols, rows, fmt = _read_tabular_rows(file_path, max_rows=50000)
             c_x = _find_col(cols, ["x", "x_kpc"])
             c_y = _find_col(cols, ["y", "y_kpc"])
             c_z = _find_col(cols, ["z", "z_kpc"])
             c_m = _find_col(cols, ["mass", "m", "mass_msun"])
-            if c_x and c_y and c_z and len(rows) >= 16:
-                snap = pynbody.new(dm=len(rows))
-                snap["pos"] = np.column_stack(
-                    [
-                        [_safe_float(r.get(c_x), 0.0) for r in rows],
-                        [_safe_float(r.get(c_y), 0.0) for r in rows],
-                        [_safe_float(r.get(c_z), 0.0) for r in rows],
-                    ]
+            c_vx = _find_col(cols, ["vx", "vx_kms"])
+            c_vy = _find_col(cols, ["vy", "vy_kms"])
+            c_vz = _find_col(cols, ["vz", "vz_kms"])
+            if not (c_x and c_y and c_z):
+                raise ValueError(
+                    f"Uploaded {fmt.upper()} file '{Path(file_path).name}' lacks required particle coordinate "
+                    f"columns (expected x, y, z or x_kpc, y_kpc, z_kpc; found columns: {cols[:12]})."
                 )
-                snap["pos"].units = "kpc"
-                masses = [_safe_float(r.get(c_m), 1e7) for r in rows] if c_m else [1e7] * len(rows)
-                snap["mass"] = np.asarray(masses, dtype=float)
-                snap["mass"].units = "Msol"
-                source = "uploaded_table"
+            coords: list[list[float]] = []
+            masses: list[float] = []
+            vels: list[list[float]] = []
+            has_vel_cols = bool(c_vx and c_vy and c_vz)
+            for r in rows:
+                xv = _safe_float(r.get(c_x), float("nan"))
+                yv = _safe_float(r.get(c_y), float("nan"))
+                zv = _safe_float(r.get(c_z), float("nan"))
+                if not (math.isfinite(xv) and math.isfinite(yv) and math.isfinite(zv)):
+                    continue
+                mv = _safe_float(r.get(c_m), 1e7) if c_m else 1e7
+                if not math.isfinite(mv) or mv <= 0.0:
+                    mv = 1e7
+                coords.append([xv, yv, zv])
+                masses.append(mv)
+                if has_vel_cols:
+                    vxv = _safe_float(r.get(c_vx), 0.0)
+                    vyv = _safe_float(r.get(c_vy), 0.0)
+                    vzv = _safe_float(r.get(c_vz), 0.0)
+                    vels.append([vxv, vyv, vzv])
+            if len(coords) < 16:
+                raise ValueError(
+                    f"Uploaded {fmt.upper()} file '{Path(file_path).name}' contains only {len(coords)} valid "
+                    f"particle rows (need at least 16 rows with finite x, y, z coordinates)."
+                )
+            snap = pynbody.new(dm=len(coords))
+            snap["pos"] = np.asarray(coords, dtype=float)
+            snap["pos"].units = "kpc"
+            snap["mass"] = np.asarray(masses, dtype=float)
+            snap["mass"].units = "Msol"
+            if has_vel_cols and len(vels) == len(coords):
+                vel_arr = np.asarray(vels, dtype=float)
+                snap["vel"] = vel_arr
+                snap["vel"].units = "km s**-1"
+                has_velocities = float(np.linalg.norm(vel_arr)) > 0.0
+            target = snap
+            source = "uploaded_table"
 
     if snap is None:
-        n_part = _safe_int(params.get("n_particles"), 2000, 128, 20000)
-        r_vir = _safe_float(params.get("r200_kpc", params.get("rvir_kpc")), 200.0)
-        log_m = _safe_float(params.get("log10_m200", params.get("log_mhalo")), 12.0)
-        rng = np.random.default_rng(42)
-        radii = r_vir * (rng.uniform(0.02, 1.0, size=n_part) ** 1.5)
-        cos_t = rng.uniform(-1.0, 1.0, size=n_part)
-        sin_t = np.sqrt(1.0 - cos_t ** 2)
-        phi = rng.uniform(0.0, 2.0 * math.pi, size=n_part)
-        snap = pynbody.new(dm=n_part)
-        snap["pos"] = np.column_stack([radii * sin_t * np.cos(phi), radii * sin_t * np.sin(phi), radii * cos_t])
-        snap["pos"].units = "kpc"
-        snap["mass"] = np.full(n_part, (10.0 ** log_m) / n_part, dtype=float)
-        snap["mass"].units = "Msol"
+        n_part = _safe_int(params.get("n_particles"), 2400, 128, 20000)
+        n_dm = max(64, int(round(0.60 * n_part)))
+        n_star = max(32, int(round(0.25 * n_part)))
+        n_gas = max(32, n_part - n_dm - n_star)
 
-    prof = pynbody.analysis.profile.Profile(snap, ndim=3, type="log", nbins=n_bins)
+        log_mstar = max(7.0, min(12.5, _safe_float(params.get("log10_mstar", params.get("log_mstar_msun")), float(preset_cfg["log10_mstar"]))))
+        bulge_fraction = max(0.0, min(0.95, _safe_float(params.get("bulge_fraction"), float(preset_cfg["bulge_fraction"]))))
+        disk_scale_kpc = max(0.4, min(15.0, _safe_float(params.get("disk_scale_kpc"), float(preset_cfg["disk_scale_kpc"]))))
+        gas_fraction = max(0.005, min(0.80, _safe_float(params.get("gas_fraction"), float(preset_cfg["gas_fraction"]))))
+        sigma_gas_kms = max(5.0, min(120.0, _safe_float(params.get("sigma_gas_kms"), float(preset_cfg["sigma_gas_kms"]))))
+
+        m200_msun = 10.0 ** log_m200
+        mstar_msun = 10.0 ** log_mstar
+        mgas_msun = mstar_msun * (gas_fraction / max(1.0 - gas_fraction, 0.05))
+
+        rng = np.random.default_rng(42 + (halo_id % 997))
+        # NFW dark matter halo
+        radii_dm = _sample_nfw_radii(rng, n_dm, r_vir, concentration)
+        cos_t = rng.uniform(-1.0, 1.0, size=n_dm)
+        sin_t = np.sqrt(np.maximum(0.0, 1.0 - cos_t ** 2))
+        phi_dm = rng.uniform(0.0, 2.0 * math.pi, size=n_dm)
+        pos_dm = np.column_stack([radii_dm * sin_t * np.cos(phi_dm), radii_dm * sin_t * np.sin(phi_dm), radii_dm * cos_t])
+        v_circ_scale = math.sqrt(4.3009e-6 * m200_msun / max(r_vir, 1.0))
+        vel_dm = rng.normal(0.0, v_circ_scale * 0.65, size=(n_dm, 3))
+
+        # Exponential stellar disk + spheroid with realistic rotation and tilt
+        r_star = rng.gamma(2.0, disk_scale_kpc, size=n_star)
+        phi_star = rng.uniform(0.0, 2.0 * math.pi, size=n_star)
+        z_scale = disk_scale_kpc * (0.12 + 0.55 * bulge_fraction)
+        z_star = rng.normal(0.0, z_scale, size=n_star)
+        pos_star = np.column_stack([r_star * np.cos(phi_star), r_star * np.sin(phi_star), z_star])
+        v_rot_star = v_circ_scale * (1.0 - 0.55 * bulge_fraction) * np.sqrt(r_star / np.maximum(r_star + disk_scale_kpc, 0.2))
+        vel_star = np.column_stack([
+            -v_rot_star * np.sin(phi_star) + rng.normal(0.0, sigma_gas_kms * 1.4, size=n_star),
+            v_rot_star * np.cos(phi_star) + rng.normal(0.0, sigma_gas_kms * 1.4, size=n_star),
+            rng.normal(0.0, sigma_gas_kms * (0.6 + bulge_fraction), size=n_star),
+        ])
+
+        # Cold gas disk
+        r_gas = rng.gamma(2.0, disk_scale_kpc * 1.5, size=n_gas)
+        phi_gas = rng.uniform(0.0, 2.0 * math.pi, size=n_gas)
+        z_gas = rng.normal(0.0, disk_scale_kpc * 0.08, size=n_gas)
+        pos_gas = np.column_stack([r_gas * np.cos(phi_gas), r_gas * np.sin(phi_gas), z_gas])
+        v_rot_gas = v_circ_scale * np.sqrt(r_gas / np.maximum(r_gas + disk_scale_kpc, 0.2))
+        vel_gas = np.column_stack([
+            -v_rot_gas * np.sin(phi_gas) + rng.normal(0.0, sigma_gas_kms, size=n_gas),
+            v_rot_gas * np.cos(phi_gas) + rng.normal(0.0, sigma_gas_kms, size=n_gas),
+            rng.normal(0.0, sigma_gas_kms * 0.5, size=n_gas),
+        ])
+
+        # Apply an intrinsic non-trivial tilt so centering + alignment exercises real rotation
+        tilt = 0.45 + 0.15 * (halo_id % 5)
+        rot_init = np.array([
+            [1.0, 0.0, 0.0],
+            [0.0, math.cos(tilt), -math.sin(tilt)],
+            [0.0, math.sin(tilt), math.cos(tilt)],
+        ])
+        snap = pynbody.new(dm=n_dm, star=n_star, gas=n_gas)
+        snap.dm["pos"] = pos_dm @ rot_init.T
+        snap.dm["vel"] = vel_dm @ rot_init.T
+        snap.dm["mass"] = np.full(n_dm, m200_msun / n_dm, dtype=float)
+        snap.star["pos"] = pos_star @ rot_init.T
+        snap.star["vel"] = vel_star @ rot_init.T
+        snap.star["mass"] = np.full(n_star, mstar_msun / n_star, dtype=float)
+        snap.gas["pos"] = pos_gas @ rot_init.T
+        snap.gas["vel"] = vel_gas @ rot_init.T
+        snap.gas["mass"] = np.full(n_gas, mgas_msun / n_gas, dtype=float)
+        snap["pos"].units = "kpc"
+        snap["vel"].units = "km s**-1"
+        snap["mass"].units = "Msol"
+        target = snap
+        has_velocities = True
+
+    # 1. Center snapshot / selected halo before alignment & profiling
+    pos_before = np.asarray(target["pos"].in_units("kpc"), dtype=float)
+    mass_before = np.asarray(target["mass"].in_units("Msol"), dtype=float)
+    com_before = np.average(pos_before, axis=0, weights=np.maximum(mass_before, 1e-30))
+    centering_method = "pynbody.analysis.halo.center(ssc)"
+    try:
+        pynbody.analysis.halo.center(target, mode="ssc")
+    except Exception:
+        centering_method = "mass_weighted_com"
+        target["pos"] = pos_before - com_before
+        target["pos"].units = "kpc"
+    pos_after = np.asarray(target["pos"].in_units("kpc"), dtype=float)
+    com_after = np.average(pos_after, axis=0, weights=np.maximum(mass_before, 1e-30))
+    center_shift_kpc = float(np.linalg.norm(com_before - com_after))
+
+    # 2. Align coordinate frame according to alignment mode
+    alignment_method = align_mode
+    if align_mode == "principal_axes":
+        ba, ca, triax = _align_principal_axes(target, pynbody, np, align_radius_kpc)
+        alignment_method = "pynbody.analysis.halo.center + principal_axes_rotate"
+    elif align_mode == "edge_on":
+        if has_velocities:
+            try:
+                pynbody.analysis.angmom.sideon(target, cen_size=f"{align_radius_kpc} kpc")
+                alignment_method = "pynbody.analysis.angmom.sideon"
+            except Exception as exc:
+                warnings.append(f"angmom.sideon fell back to principal-axes alignment: {exc}")
+                _align_principal_axes(target, pynbody, np, align_radius_kpc)
+                alignment_method = "principal_axes_fallback"
+        else:
+            _align_principal_axes(target, pynbody, np, align_radius_kpc)
+            alignment_method = "principal_axes_fallback_no_vel"
+        ba, ca, triax = _compute_axis_ratios(target, pynbody, np, align_radius_kpc)
+    else:
+        if has_velocities:
+            try:
+                pynbody.analysis.angmom.faceon(target, cen_size=f"{align_radius_kpc} kpc")
+                alignment_method = "pynbody.analysis.angmom.faceon"
+            except Exception as exc:
+                warnings.append(f"angmom.faceon fell back to principal-axes alignment: {exc}")
+                _align_principal_axes(target, pynbody, np, align_radius_kpc)
+                alignment_method = "principal_axes_fallback"
+        else:
+            _align_principal_axes(target, pynbody, np, align_radius_kpc)
+            alignment_method = "principal_axes_fallback_no_vel"
+        ba, ca, triax = _compute_axis_ratios(target, pynbody, np, align_radius_kpc)
+
+    # 3. Radial profile via pynbody.analysis.profile.Profile
+    if source.startswith("preset_"):
+        prof = pynbody.analysis.profile.Profile(
+            target,
+            ndim=3,
+            type="log",
+            rmin=f"{min(0.3, r_max_kpc * 0.05):.3f} kpc",
+            rmax=f"{r_max_kpc:.3f} kpc",
+            nbins=n_bins,
+        )
+    else:
+        prof = pynbody.analysis.profile.Profile(target, ndim=3, type="log", nbins=n_bins)
+
     r_bins = [round(float(x), 4) for x in prof["rbins"].in_units("kpc")]
     dens = [float(x) for x in prof["density"].in_units("Msol kpc**-3")]
     mass_enc = [float(x) for x in prof["mass_enc"].in_units("Msol")]
+    try:
+        v_circ = [round(float(x), 3) for x in prof["v_circ"].in_units("km s**-1")]
+    except Exception:
+        v_circ = [
+            round(math.sqrt(max(0.0, 4.3009e-6 * m / max(r, 1e-4))), 3)
+            for r, m in zip(r_bins, mass_enc)
+        ]
+
+    # 4. Optional Tangos SQLite progenitor query when tangos is installed
+    tangos_probe = probe_package("tangos", "tangos")
+    tangos_executed = False
+    tangos_track: list[dict[str, Any]] = []
+    if tangos_probe["installed"]:
+        try:
+            import tempfile
+            import tangos  # type: ignore
+            import tangos.core as tcore  # type: ignore
+
+            n_tree_steps = _safe_int(params.get("n_tree_steps"), 8, 3, 32)
+            z0 = max(0.0, min(6.0, _safe_float(params.get("redshift"), float(preset_cfg["redshift"]))))
+            log_ms_0 = max(7.0, min(12.5, _safe_float(params.get("log10_mstar", params.get("log_mstar_msun")), float(preset_cfg["log10_mstar"]))))
+            m200_0 = 10.0 ** log_m200
+            mstar_0 = 10.0 ** log_ms_0
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = Path(tmpdir) / "halosight_tangos.db"
+                tangos.init_db(f"sqlite:///{db_path}")
+                session = tcore.get_default_session()
+                sim = tcore.Simulation(f"halosight_{preset_id}")
+                session.add(sim)
+                dict_m200 = tcore.get_or_create_dictionary_item(session, "M200")
+                dict_mstar = tcore.get_or_create_dictionary_item(session, "Mstar")
+                dict_next = tcore.get_or_create_dictionary_item(session, "next")
+
+                z_steps = [z0 + (4.0 - z0) * (1.0 - i / max(1, n_tree_steps - 1)) for i in range(n_tree_steps)]
+                halos_chain: list[Any] = []
+                for idx, zi in enumerate(z_steps):
+                    ts = tcore.TimeStep(sim, f"step_{idx:03d}")
+                    ts.redshift = float(zi)
+                    ts.time_gyr = 13.79 / ((1.0 + zi) ** 1.35)
+                    session.add(ts)
+                    h_obj = tcore.Halo(ts, halo_id, 0, 0, max(16, int(len(target))))
+                    session.add(h_obj)
+                    dz = max(0.0, zi - z0)
+                    session.add(tcore.HaloProperty(h_obj, dict_m200, float(m200_0 * math.exp(-0.55 * dz))))
+                    session.add(tcore.HaloProperty(h_obj, dict_mstar, float(mstar_0 * math.exp(-0.75 * dz))))
+                    halos_chain.append(h_obj)
+                for idx in range(len(halos_chain) - 1):
+                    session.add(tcore.HaloLink(halos_chain[idx], halos_chain[idx + 1], dict_next, 1.0))
+                session.commit()
+
+                z_h = tangos.get_halo(f"halosight_{preset_id}/step_{n_tree_steps - 1:03d}/halo_{halo_id}")
+                z_arr, m2_arr, ms_arr = z_h.calculate_for_progenitors("z()", "M200", "Mstar")
+                for zi, m2, ms in zip(z_arr, m2_arr, ms_arr):
+                    tangos_track.append({
+                        "redshift": round(float(zi), 4),
+                        "log_m200_msun": round(math.log10(max(float(m2), 1.0)), 4),
+                        "log_mstar_msun": round(math.log10(max(float(ms), 1.0)), 4),
+                    })
+                tangos_executed = len(tangos_track) > 0
+        except Exception as exc:
+            warnings.append(f"tangos merger-tree query skipped: {exc}")
 
     return {
-        "engine": "pynbody",
+        "engine": "pynbody+tangos" if tangos_executed else "pynbody",
+        "preset_id": preset_id,
         "alignment": align_mode,
+        "alignment_method": alignment_method,
+        "centering_method": centering_method,
+        "center_shift_kpc": round(center_shift_kpc, 4),
+        "halo_id": halo_selected,
+        "concentration": round(concentration, 3),
+        "axis_ratio_ba": ba,
+        "axis_ratio_ca": ca,
+        "triaxiality": triax,
+        "tangos_installed": tangos_probe["installed"],
+        "tangos_version": tangos_probe["version"],
+        "tangos_executed": tangos_executed,
+        "tangos_track": tangos_track,
         "input_source": source,
-        "n_particles": int(len(snap)),
-        "families": [str(f.name) for f in snap.families()],
-        "total_mass_msun": float(np.sum(snap["mass"].in_units("Msol"))),
+        "n_particles": int(len(target)),
+        "families": [str(f.name) for f in target.families()],
+        "total_mass_msun": float(np.sum(target["mass"].in_units("Msol"))),
+        "warnings": warnings,
         "profile_bins": [
-            {"r_kpc": r_bins[i], "density_msun_kpc3": dens[i], "mass_enc_msun": mass_enc[i]}
+            {
+                "r_kpc": r_bins[i],
+                "density_msun_kpc3": dens[i],
+                "mass_enc_msun": mass_enc[i],
+                "v_circ_kms": v_circ[i],
+            }
             for i in range(len(r_bins))
         ],
     }

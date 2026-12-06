@@ -7,14 +7,22 @@
 //!   path-free local bridge status for `ramses`, `pymses`, and `yt`.
 
 use crate::api_helpers::{bad_request, internal_error};
+use crate::AppState;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::ramses_toolkit::{
-    probe_local_ramses_bridge, run_ramses_toolkit, RamsesPreset, RamsesToolkitRequest,
+    probe_local_ramses_bridge_for_python, run_ramses_toolkit, RamsesPreset, RamsesToolkitRequest,
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct RamsesStatusQuery {
+    pub refresh: Option<String>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -39,9 +47,24 @@ struct RamsesPatchFields {
     mhd_enabled: Option<bool>,
 }
 
-/// Handler for `GET /api/toolkits/ramses/status`.
-pub async fn ramses_toolkit_status_handler() -> Response {
-    match tokio::task::spawn_blocking(probe_local_ramses_bridge).await {
+/// Handler for `GET /api/toolkits/ramses/status[?refresh=1]`.
+pub async fn ramses_toolkit_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<RamsesStatusQuery>,
+) -> Response {
+    let refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let (py_bin, managed_group) = state
+        .envs
+        .toolkit_python("ramses", crate::backends_api::resolve_python_executable);
+    let isolate_managed = managed_group.is_some();
+    match tokio::task::spawn_blocking(move || {
+        probe_local_ramses_bridge_for_python(Some(&py_bin), isolate_managed, refresh)
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(_) => internal_error("RAMSES bridge probe worker panicked or was cancelled."),
     }
@@ -160,12 +183,15 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let tmp = crate::test_temp::unique_test_dir("ramses-api");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
         Router::new()
             .route("/api/toolkits/ramses/run", post(ramses_toolkit_run_handler))
             .route(
                 "/api/toolkits/ramses/status",
                 get(ramses_toolkit_status_handler),
             )
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -304,5 +330,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_null.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn ramses_run_rejects_negative_zero_and_inverted_bounds_with_400() {
+        let app = test_router();
+        for bad_payload in [
+            r#"{"preset":null,"box_len_mpc_h":0.0}"#,
+            r#"{"preset":null,"box_len_mpc_h":-5.0}"#,
+            r#"{"preset":null,"cosmo_enabled":true,"redshift":-0.5}"#,
+            r#"{"preset":null,"t_floor_k":-10.0}"#,
+            r#"{"preset":null,"n_star_cm3":0.0}"#,
+            r#"{"preset":null,"mach_number":-2.0}"#,
+            r#"{"preset":null,"virial_alpha":0.0}"#,
+            r#"{"preset":null,"b_turb":-0.4}"#,
+            r#"{"preset":null,"plasma_beta":0.0}"#,
+            r#"{"preset":null,"eps_star_base":-0.01}"#,
+            r#"{"preset":null,"m_refine":0.0}"#,
+            r#"{"preset":null,"jeans_ncells":0}"#,
+            r#"{"preset":null,"levelmin":12,"levelmax":10}"#,
+            r#"{"preset":null,"levelmin":10,"levelmax":10}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ramses/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "Expected 400 Bad Request for invalid payload: {bad_payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ramses_run_covers_all_remaining_presets_and_truelove_consistency() {
+        let app = test_router();
+        for (preset, expected_cosmo) in [
+            ("isolated_disk_ism", false),
+            ("highz_rt_reionization", true),
+            ("cluster_icm_mhd", true),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ramses/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(r#"{{"preset":"{preset}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "preset {preset} failed");
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["preset_id"], preset);
+            assert_eq!(body["cosmo_enabled"], expected_cosmo);
+            assert_eq!(
+                body["summary"]["truelove_satisfied"], true,
+                "preset {preset} should satisfy Truelove"
+            );
+            let nml = body["ramses_nml"].as_str().unwrap();
+            if expected_cosmo {
+                assert!(nml.contains("cosmo=.true."));
+                assert!(nml.contains("&OUTPUT_PARAMS"));
+            } else {
+                assert!(nml.contains("cosmo=.false."));
+                assert!(nml.contains("&UNITS_PARAMS"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ramses_status_supports_refresh_cgm_mapping_and_osyris_probe() {
+        assert_eq!(crate::envs::group_for_toolkit("ramses"), Some("cgm"));
+        assert_eq!(crate::envs::group_for_toolkit("pymses"), Some("cgm"));
+        assert_eq!(crate::envs::group_for_toolkit("osyris"), Some("cgm"));
+        assert_eq!(crate::envs::group_for_toolkit("yt"), Some("cgm"));
+
+        let app = test_router();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/ramses/status?refresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["toolkit"], "ramses");
+        assert!(body.get("osyris_available").is_some());
+        assert!(body.get("yt_available").is_some());
+        assert!(body.get("pymses_available").is_some());
     }
 }

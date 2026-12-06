@@ -1573,6 +1573,13 @@ pub fn classify_salsa_upstream_http_error(
             user_message: "IllustrisTNG SALSA upstream returned HTTP 502 Bad Gateway.",
             diagnostic_hint: "Transient upstream gateway failure; retry shortly.",
         },
+        500 => SalsaHttpErrorClassification {
+            response_status: 502,
+            category: "internal_server_error",
+            retryable: true,
+            user_message: "IllustrisTNG SALSA upstream returned HTTP 500 Internal Server Error.",
+            diagnostic_hint: "Transient upstream server error; automatic backoff retry will re-attempt or retry shortly.",
+        },
         _ => SalsaHttpErrorClassification {
             response_status: 502,
             category: "upstream_error",
@@ -1603,10 +1610,15 @@ async fn send_tng_get_single_attempt(
     relative_path: &str,
     api_key: Option<&str>,
     timeout: Duration,
-) -> Result<reqwest::Response, (ApiError, bool)> {
+) -> Result<reqwest::Response, (ApiError, bool, Option<Duration>)> {
     let base = cfg.api_base.trim_end_matches('/');
-    let allowed_base = reqwest::Url::parse(base)
-        .map_err(|_| (ApiError::internal("Invalid configured TNG API base URL"), false))?;
+    let allowed_base = reqwest::Url::parse(base).map_err(|_| {
+        (
+            ApiError::internal("Invalid configured TNG API base URL"),
+            false,
+            None,
+        )
+    })?;
 
     // `relative_path` may start with `/api/...` while `api_base` already ends in `/api`.
     let rel = if base.ends_with("/api") {
@@ -1626,13 +1638,14 @@ async fn send_tng_get_single_attempt(
         (
             ApiError::bad_request("Failed to construct TNG spectra API URL"),
             false,
+            None,
         )
     })?;
 
-    let client = shared_no_redirect_client().map_err(|e| (e, false))?;
+    let client = shared_no_redirect_client().map_err(|e| (e, false, None))?;
     let loopback_base = crate::security::is_loopback_url(&allowed_base);
     let loopback_client = if loopback_base {
-        Some(build_loopback_no_redirect_client(timeout).map_err(|e| (e, false))?)
+        Some(build_loopback_no_redirect_client(timeout).map_err(|e| (e, false, None))?)
     } else {
         None
     };
@@ -1679,6 +1692,7 @@ async fn send_tng_get_single_attempt(
                         json!("Upstream TNG/SALSA server timed out; retry shortly or load from local SSD cache."),
                     ),
                     true,
+                    None,
                 )
             } else {
                 (
@@ -1689,6 +1703,7 @@ async fn send_tng_get_single_attempt(
                             json!("Network or TLS error reaching tng-project.org; check connectivity and retry."),
                         ),
                     true,
+                    None,
                 )
             }
         })?;
@@ -1708,6 +1723,7 @@ async fn send_tng_get_single_attempt(
                             "IllustrisTNG SALSA API unreachable: {clean}"
                         )),
                         true,
+                        None,
                     )
                 })?;
                 status = resp.status();
@@ -1720,6 +1736,7 @@ async fn send_tng_get_single_attempt(
                             "IllustrisTNG SALSA API unreachable: {clean}"
                         )),
                         true,
+                        None,
                     )
                 })?;
                 status = resp.status();
@@ -1735,30 +1752,40 @@ async fn send_tng_get_single_attempt(
                 return Err((
                     ApiError::bad_gateway("Upstream redirect missing Location header"),
                     false,
+                    None,
                 ));
             };
-            current =
-                validate_redirect_target(&current, loc, &allowed_base).map_err(|e| (e, false))?;
+            current = validate_redirect_target(&current, loc, &allowed_base)
+                .map_err(|e| (e, false, None))?;
             continue;
         }
 
         if !status.is_success() {
-            let axum_raw = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status_u16 = status.as_u16();
+            let retry_after = if matches!(status_u16, 429 | 503) {
+                crate::tng_api::parse_retry_after_header(resp.headers())
+            } else {
+                None
+            };
+            let axum_raw = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let cls = classify_salsa_upstream_http_error(axum_raw, api_key.is_some(), hop);
             let resp_status =
                 StatusCode::from_u16(cls.response_status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let msg = if cls.category == "upstream_error" {
-                format!(
-                    "IllustrisTNG SALSA API returned unexpected status HTTP {}",
-                    status.as_u16()
-                )
+            let detail = crate::tng_api::read_upstream_error_detail(resp, api_key).await;
+            let base_msg = if cls.category == "upstream_error" {
+                format!("IllustrisTNG SALSA API returned unexpected status HTTP {status_u16}")
             } else {
                 cls.user_message.to_string()
+            };
+            let msg = if detail.is_empty() {
+                base_msg
+            } else {
+                format!("{base_msg}: {detail}")
             };
             let err = ApiError::new(resp_status, msg)
                 .with_extra("error_category", json!(cls.category))
                 .with_extra("diagnostic_hint", json!(cls.diagnostic_hint));
-            return Err((err, cls.retryable));
+            return Err((err, cls.retryable, retry_after));
         }
 
         return Ok(resp);
@@ -1767,12 +1794,13 @@ async fn send_tng_get_single_attempt(
     Err((
         ApiError::bad_gateway("IllustrisTNG SALSA API exceeded maximum redirect hops"),
         false,
+        None,
     ))
 }
 
 /// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
 /// handling, strict `api-key` stripping on cross-host/signed redirects, and exponential
-/// backoff retry on transient upstream errors (HTTP 429/502/503/504, timeouts, network
+/// backoff retry on transient upstream errors (HTTP 429/500/502/503/504, timeouts, network
 /// errors, and hop > 0 HTTP 403).
 /// Returns the final 2xx `reqwest::Response` ready for bounded streaming.
 async fn send_tng_get_following_allowlisted_redirects(
@@ -1785,10 +1813,11 @@ async fn send_tng_get_following_allowlisted_redirects(
     for attempt in 0..total_attempts {
         match send_tng_get_single_attempt(cfg, relative_path, api_key, timeout).await {
             Ok(resp) => return Ok(resp),
-            Err((mut err, retryable)) => {
+            Err((mut err, retryable, retry_after)) => {
                 if retryable {
                     if let Some(&base_delay_ms) = cfg.retry_delays_ms.get(attempt) {
-                        let delay = salsa_backoff_duration_with_jitter(base_delay_ms);
+                        let delay = salsa_backoff_duration_with_jitter(base_delay_ms)
+                            .max(retry_after.unwrap_or_default());
                         tracing::warn!(
                             attempt = attempt + 1,
                             total_attempts,
@@ -6733,6 +6762,89 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(err404.status, StatusCode::NOT_FOUND);
         assert_eq!(hits_404.load(Ordering::SeqCst), 1);
         assert!(err404.message.contains("HTTP 404"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_salsa_fetch_retries_429_retry_after_and_500_and_surfaces_error_body() {
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let mock_app = axum::Router::new()
+            .route(
+                "/api/TNG50-1/files/retry_429_500.json",
+                axum::routing::get(move || {
+                    let c = Arc::clone(&attempts_clone);
+                    async move {
+                        match c.fetch_add(1, Ordering::SeqCst) {
+                            0 => (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "0.02")],
+                                r#"{"detail":"slow down"}"#,
+                            )
+                                .into_response(),
+                            1 => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"detail":"worker crashed"}"#,
+                            )
+                                .into_response(),
+                            _ => (StatusCode::OK, r#"{"ok":true}"#).into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/error_detail.json",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"detail":"invalid ion filter for SALSA archive"}"#,
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let cfg = TngApiConfig {
+            api_base: format!("http://{addr}/api"),
+            retry_delays_ms: vec![1, 1],
+            request_timeout: Duration::from_secs(5),
+            ..TngApiConfig::default()
+        };
+
+        let t0 = std::time::Instant::now();
+        let body = fetch_tng_json_capped(
+            &cfg,
+            "/api/TNG50-1/files/retry_429_500.json",
+            Some("test-key-123"),
+            1024 * 1024,
+        )
+        .await
+        .ok()
+        .expect("should succeed on 3rd attempt after 429 (Retry-After) and 500");
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+
+        let err400 = fetch_tng_json_capped(
+            &cfg,
+            "/api/TNG50-1/files/error_detail.json",
+            Some("test-key-123"),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("400 should surface upstream detail");
+        assert!(
+            err400.message.contains("invalid ion filter for SALSA archive"),
+            "expected upstream body detail in error message, got: {}",
+            err400.message
+        );
 
         handle.abort();
     }

@@ -1052,8 +1052,10 @@ pub fn build_sidecar_index(
             })?;
             if !output.status.success() {
                 let _ = fs::remove_file(&tmp);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(SnapshotError::Hdf5Bridge(stderr.trim().to_string()));
+                return Err(SnapshotError::Hdf5Bridge(format_bridge_exit_error(
+                    output.status,
+                    &output.stderr,
+                )));
             }
             let dir = BrickDirectory::read_from_file(&tmp).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
@@ -1906,6 +1908,7 @@ impl SubvolumeChunkAccumulator {
             black_holes: filtered_bhs,
             element_abundances,
         };
+        snap.sanitize_element_abundances();
         apply_eeos_unless_grid_code(&mut snap);
 
         let stride_factor = if self.strided_by_budget && cells_loaded > 0 {
@@ -2566,9 +2569,10 @@ pub fn compute_deferred_star_hsml(
             SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
         })?;
     if !output.status.success() {
-        return Err(SnapshotError::Hdf5Bridge(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(SnapshotError::Hdf5Bridge(format_bridge_exit_error(
+            output.status,
+            &output.stderr,
+        )));
     }
     decode_star_hsml(&output.stdout, num_stars).ok_or_else(|| {
         SnapshotError::Hdf5Bridge(format!(
@@ -2578,6 +2582,24 @@ pub fn compute_deferred_star_hsml(
     })
 }
 
+fn format_bridge_exit_error(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let msg = String::from_utf8_lossy(stderr).trim().to_string();
+    if !msg.is_empty() {
+        return msg;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("HDF5 bridge terminated by signal {sig} (empty stderr)");
+        }
+    }
+    match status.code() {
+        Some(code) => format!("HDF5 bridge exited with status {code} (empty stderr)"),
+        None => "HDF5 bridge terminated abnormally (empty stderr)".to_string(),
+    }
+}
+
 fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotError> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let output = cmd.output().map_err(|e| {
@@ -2585,9 +2607,41 @@ fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotErr
     })?;
     let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
+        return Err(SnapshotError::Hdf5Bridge(format_bridge_exit_error(
+            output.status,
+            &output.stderr,
+        )));
     }
     Ok((output.stdout, stderr_text))
+}
+
+/// [`load_hdf5_subvolume`] with an optional simulation-box bounding box `[xmin, ymin, zmin, xmax, ymax, zmax]`.
+pub fn load_hdf5_subvolume_with_bbox(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    load_hdf5_subvolume_impl(path, filter, bbox, None, None, None, run_oneshot_bridge)
+        .map(|(snap, stats, _)| (snap, stats))
+}
+
+/// Plans spherical `.cgs-idx` culling when the snapshot's periodic `BoxSize` is not yet known.
+/// If the requested sphere center lies outside the sidecar's recorded `[domain_min, domain_max]`,
+/// skip culling so a periodic snapshot can wrap the center after reading its HDF5 header.
+fn plan_sphere_cull_when_box_unknown(
+    shard_set: &SnapshotShardSet,
+    clean: &SubvolumeFilter,
+) -> Option<BrickCullPlan> {
+    let plan = plan_brick_index_culling(shard_set, clean, None)?;
+    if let Some(c) = clean.center_kpc {
+        let in_domain = load_validated_sidecar_index(shard_set).is_some_and(|(_, dir)| {
+            (0..3).all(|a| c[a] >= dir.domain_min[a] as f64 && c[a] <= dir.domain_max[a] as f64)
+        });
+        if !in_domain {
+            return None;
+        }
+    }
+    Some(plan)
 }
 
 fn load_hdf5_subvolume_impl(
@@ -2603,7 +2657,7 @@ fn load_hdf5_subvolume_impl(
     if let Some(b) = bbox {
         if !b.iter().all(|v| v.is_finite()) {
             return Err(SnapshotError::InvalidFormat(
-                "bbox contains non-finite coordinate".into(),
+                "Bounding box coordinates must be finite".into(),
             ));
         }
     }
@@ -2622,12 +2676,45 @@ fn load_hdf5_subvolume_impl(
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
     let cull_plan = if let Some(b) = bbox {
-        plan_brick_index_culling_for_bbox(&shard_set, b, None)
+        let bbox_plan = plan_brick_index_culling_for_bbox(&shard_set, b, None);
+        if clean.radius_kpc.is_some() {
+            match (bbox_plan, plan_sphere_cull_when_box_unknown(&shard_set, &clean)) {
+                (Some(bp), Some(sp)) => {
+                    let sp_keys: std::collections::HashSet<(u32, u64)> = sp
+                        .matching_bricks
+                        .iter()
+                        .map(|br| (br.shard_idx, br.cell_offset))
+                        .collect();
+                    let matching_bricks: Vec<SpatialBrick> = bp
+                        .matching_bricks
+                        .into_iter()
+                        .filter(|br| sp_keys.contains(&(br.shard_idx, br.cell_offset)))
+                        .collect();
+                    let mut selected_shards: Vec<u32> = matching_bricks
+                        .iter()
+                        .map(|br| br.shard_idx)
+                        .collect();
+                    selected_shards.sort_unstable();
+                    selected_shards.dedup();
+                    let skipped_shards = shards_total.saturating_sub(selected_shards.len());
+                    Some(BrickCullPlan {
+                        index_path: bp.index_path,
+                        total_shards: bp.total_shards,
+                        selected_shards,
+                        skipped_shards,
+                        matching_bricks,
+                    })
+                }
+                (bp, sp) => bp.or(sp),
+            }
+        } else {
+            bbox_plan
+        }
     } else {
-        plan_brick_index_culling(&shard_set, &clean, None)
+        plan_sphere_cull_when_box_unknown(&shard_set, &clean)
     };
 
-    // If a .cgs-idx Morton index proves zero bricks intersect the requested subvolume, skip ALL shards immediately!
+    // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere or bbox, skip ALL shards immediately!
     if let Some(plan) = &cull_plan {
         if plan.matching_bricks.is_empty() {
             let snap = empty_snapshot_for_skipped_subvolume(
@@ -2641,7 +2728,7 @@ fn load_hdf5_subvolume_impl(
                 shards_skipped: shards_total,
                 raw_cells_scanned: 0,
                 cells_loaded: 0,
-                cropped_by_radius: true,
+                cropped_by_radius: clean.radius_kpc.is_some() || bbox.is_some(),
                 strided_by_budget: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 unit_warnings: Vec::new(),
@@ -2737,8 +2824,7 @@ pub fn load_multifile_subvolume_with_bbox(
 
     match shard_set.format {
         FileFormat::Hdf5 | FileFormat::AmrYt => {
-            load_hdf5_subvolume_impl(path, filter, bbox, None, None, None, run_oneshot_bridge)
-                .map(|(snap, stats, _)| (snap, stats))
+            load_hdf5_subvolume_with_bbox(path, filter, bbox)
         }
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
@@ -2917,6 +3003,7 @@ pub fn attach_brick_cull_args(
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
 /// so a path starting with `-` can never be parsed as a bridge option (#844).
+#[allow(clippy::too_many_arguments)]
 fn subvolume_bridge_command(
     python: &str,
     bridge_script: &Path,
@@ -2942,7 +3029,8 @@ fn subvolume_bridge_command(
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    let guard = cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
+    let guard =
+        cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
@@ -4220,6 +4308,30 @@ mod tests {
         assert_eq!(shard_set.shard_indices, vec![0, 1, 2]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_oneshot_bridge_reports_exit_status_on_empty_stderr() {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg("exit 42");
+            let err = run_oneshot_bridge(cmd).expect_err("non-zero exit with empty stderr must fail");
+            let msg = err.to_string();
+            assert!(!msg.trim().is_empty(), "error message must not be empty");
+            assert!(
+                msg.contains("42"),
+                "error message must mention exit status 42: {msg}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg("exit 42");
+            let err = run_oneshot_bridge(cmd).expect_err("non-zero exit with empty stderr must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("42"), "error message must mention exit status 42: {msg}");
+        }
     }
 
     #[test]

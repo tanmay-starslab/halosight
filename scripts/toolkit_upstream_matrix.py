@@ -115,6 +115,9 @@ ROUTES = {
     "swift": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "swift"], {"params": {"preset": "flamingo_l1_m8"}}, "mcmc-sim swift"),
     ],
+    "pynbody-tangos": [
+        ("upstream_wave3d_worker.py", ["--mode", "run", "--toolkit", "pynbody"], {"params": {"preset": "nihao_mw", "alignment": "face_on", "n_bins": 16, "log10_m200": 12.08, "concentration": 10.5, "r200_kpc": 212.0}}, "wave3d pynbody"),
+    ],
     "enzo-grackle": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "enzo-grackle"], {"params": {"preset": "pop3_minihalo"}}, "mcmc-sim enzo-grackle"),
     ],

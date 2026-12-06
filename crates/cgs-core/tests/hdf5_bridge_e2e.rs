@@ -497,6 +497,75 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
 }
 
 #[test]
+fn hdf5_bridge_periodic_center_gt_1_5_box_via_cgs_idx_and_wrapped_bbox_end_to_end() {
+    use cgs_core::io::brick_index::{morton3_from_pos, BrickDirectory, SpatialBrick};
+    use cgs_core::io::multifile::{
+        canonical_sidecar_index_path, load_multifile_subvolume_with_bbox, resolve_snapshot_shards,
+    };
+
+    let Some(path) = write_fixture("tng", "periodic_wrap_idx") else {
+        return;
+    };
+    // TNG fixture has BoxSize=1000 ckpc/h, a=0.5, h=0.7 -> physical box_size_kpc = 1000 * 0.5 / 0.7
+    // (meta.box_size_kpc is shrunk to the subhalo cutout extent, while periodic wrapping uses Header BoxSize).
+    let (full, _) = load_hdf5_subvolume(&path, &SubvolumeFilter::default()).unwrap();
+    let shard_set = resolve_snapshot_shards(&path).unwrap();
+    let idx_path = canonical_sidecar_index_path(&shard_set);
+    let box_kpc = 1000.0_f64 * 0.5 / 0.7;
+    let cx = full.meta.center_kpc[0];
+    let cy = full.meta.center_kpc[1];
+    let cz = full.meta.center_kpc[2];
+
+    // Write a .cgs-idx covering the galaxy cluster near `center_kpc`
+    let brick = SpatialBrick {
+        key: morton3_from_pos(
+            [cx as f32, cy as f32, cz as f32],
+            [0.0; 3],
+            [box_kpc as f32; 3],
+        ),
+        shard_idx: 0,
+        cell_offset: 0,
+        cell_count: full.len() as u32,
+        bbox_min: [(cx - 50.0).max(0.0) as f32, (cy - 50.0).max(0.0) as f32, (cz - 50.0).max(0.0) as f32],
+        bbox_max: [(cx + 50.0).min(box_kpc) as f32, (cy + 50.0).min(box_kpc) as f32, (cz + 50.0).min(box_kpc) as f32],
+    };
+    let dir = BrickDirectory::new([0.0; 3], [box_kpc as f32; 3], 1, vec![brick]);
+    dir.write_to_file(&idx_path).unwrap();
+
+    // 1. Sphere center at > 1.5 * box_kpc (`cx + 2 * box_kpc`) must wrap and NOT return empty!
+    let shifted_filter = SubvolumeFilter {
+        center_kpc: Some([cx + 2.0 * box_kpc, cy, cz]),
+        radius_kpc: Some(60.0),
+        max_cells: None,
+    };
+    let (shifted, stats) = load_hdf5_subvolume(&path, &shifted_filter).unwrap();
+    assert!(
+        !shifted.is_empty(),
+        "center > 1.5*BoxSize must wrap through .cgs-idx and load gas cells"
+    );
+    assert!(stats.shards_read >= 1);
+
+    // 2. load_multifile_subvolume_with_bbox with wrapped (min > max) periodic bbox forwards --bbox
+    //    to the bridge instead of post-filtering disk-rotated coordinates.
+    let wrapped_bbox = [
+        cx + 0.9 * box_kpc,
+        (cy - 40.0).rem_euclid(box_kpc),
+        (cz - 40.0).rem_euclid(box_kpc),
+        (cx + 40.0).rem_euclid(box_kpc),
+        (cy + 40.0).rem_euclid(box_kpc),
+        (cz + 40.0).rem_euclid(box_kpc),
+    ];
+    assert!(wrapped_bbox[0] > wrapped_bbox[3], "expected wrapped min > max bbox");
+    let (bbox_snap, _) =
+        load_multifile_subvolume_with_bbox(&path, &SubvolumeFilter::default(), Some(wrapped_bbox))
+            .expect("wrapped periodic bbox on HDF5 must succeed");
+    assert!(!bbox_snap.is_empty(), "wrapped periodic bbox must retain cells");
+
+    let _ = std::fs::remove_file(&idx_path);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn swift_native_direct_format_id_eeos_parity_and_virtual_shard_multifile() {
     use cgs_core::universal_import::{
         convert_to_gas_snapshot, inspect_parsed_dataset, load_native_snapshot_direct,
@@ -714,6 +783,116 @@ fn hdf5_bridge_fire2_isolated_and_fire3_15col_end_to_end() {
     assert_eq!(el.h_frac.len(), 64);
     assert!((el.c_frac[0] - 2e-3).abs() < 1e-6);
     assert!((el.fe_frac[0] - 1.2e-3).abs() < 1e-6);
+}
+
+#[test]
+fn load_multifile_subvolume_with_bbox_offcenter_and_periodic_wrapped_hdf5() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_bbox_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("periodic_bbox.hdf5");
+    let builder = dir.join("build.py");
+    std::fs::write(
+        &builder,
+        r#"import sys
+import h5py, numpy as np
+
+out = sys.argv[1]
+# BoxSize = 100 ckpc/h, a=1, h=1 -> 100 kpc periodic box.
+# Dense cluster of 100 cells at (70, 70, 70) so uncropped auto-centering would shift origin to (70,70,70)
+# and velocities give non-identity disk rotation. Plus 4 boundary cells near x=2 and x=98, and 2 interior cells at (12,12,12).
+rng = np.random.default_rng(123)
+dense_c = np.array([70.0, 70.0, 70.0]) + rng.normal(0.0, 0.5, (100, 3))
+dense_v = np.column_stack([
+    -(dense_c[:, 1] - 70.0) * 50.0,
+    (dense_c[:, 0] - 70.0) * 50.0,
+    np.full(100, 10.0),
+])
+edge_c = np.array([
+    [98.0, 10.0, 10.0],
+    [2.0, 10.0, 10.0],
+    [12.0, 12.0, 12.0],
+    [13.0, 12.0, 12.0],
+])
+edge_v = np.zeros((4, 3))
+coords = np.vstack([dense_c, edge_c]).astype(np.float32)
+vels = np.vstack([dense_v, edge_v]).astype(np.float32)
+n = coords.shape[0]
+rho = np.concatenate([np.full(100, 1e-2), np.full(4, 1e-6)]).astype(np.float32)
+
+with h5py.File(out, "w") as f:
+    h = f.create_group("Header").attrs
+    h["BoxSize"] = 100.0
+    h["Redshift"] = 0.0
+    h["Time"] = 1.0
+    h["HubbleParam"] = 1.0
+    h["Omega0"] = 0.3089
+    h["OmegaLambda"] = 0.6911
+    h["ComovingIntegrationOn"] = 0
+    h["UnitLength_in_cm"] = 3.0856775814913673e21
+    h["UnitMass_in_g"] = 1.988409870698051e43
+    h["UnitVelocity_in_cm_per_s"] = 1.0e5
+    h["NumPart_ThisFile"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.int32)
+    h["NumPart_Total"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.uint32)
+    pt0 = f.create_group("PartType0")
+    pt0.create_dataset("Coordinates", data=coords)
+    pt0.create_dataset("Velocities", data=vels)
+    pt0.create_dataset("Density", data=rho)
+    pt0.create_dataset("InternalEnergy", data=np.full(n, 200.0, dtype=np.float32))
+    pt0.create_dataset("ElectronAbundance", data=np.full(n, 1.1, dtype=np.float32))
+    pt0.create_dataset("Masses", data=np.full(n, 1e-5, dtype=np.float32))
+    pt0.create_dataset("GFM_Metallicity", data=np.full(n, 0.0127, dtype=np.float32))
+"#,
+    )
+    .unwrap();
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let out = Command::new(&python).arg(&builder).arg(&path).output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        other => {
+            let why = match other {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                "CGS_REQUIRE_H5 is set but h5py failed: {why}"
+            );
+            eprintln!("skipping HDF5 bbox e2e test (needs h5py): {why}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    // 1. Off-center simulation-space bbox around (12..13, 12, 12) must keep ONLY those 2 cells,
+    //    even though auto-centering on the dense clump at (70, 70, 70) + disk rotation would fail
+    //    if bbox were applied after bridge load.
+    let (off_snap, off_stats) = load_multifile_subvolume_with_bbox(
+        &path,
+        &SubvolumeFilter::default(),
+        Some([11.0, 11.0, 11.0, 14.0, 14.0, 14.0]),
+    )
+    .expect("off-center simulation-space bbox must succeed");
+    assert_eq!(off_snap.len(), 2, "expected the 2 off-center cells");
+    assert_eq!(off_stats.cells_loaded, 2);
+    assert_eq!(off_stats.raw_cells_scanned, 104);
+
+    // 2. Periodic wrapped bbox [95..100) U [0..5] in x must succeed and keep the 2 boundary cells!
+    let (wrap_snap, wrap_stats) = load_multifile_subvolume_with_bbox(
+        &path,
+        &SubvolumeFilter::default(),
+        Some([95.0, 8.0, 8.0, 5.0, 12.0, 12.0]),
+    )
+    .expect("periodic wrapped bbox (min > max) must succeed for HDF5");
+    assert_eq!(wrap_snap.len(), 2, "expected the 2 periodic-wrapped boundary cells");
+    assert_eq!(wrap_stats.cells_loaded, 2);
+    assert_eq!(wrap_stats.raw_cells_scanned, 104);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
