@@ -1897,20 +1897,17 @@ pub fn rascas_colt_bibtex() -> &'static str {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
+    let Ok(meta) = std::fs::metadata(path) else {
         return false;
-    }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            return meta.permissions().mode() & 0o111 != 0;
-        }
-        false
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
