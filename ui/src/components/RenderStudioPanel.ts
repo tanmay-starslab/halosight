@@ -566,7 +566,7 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function sanitizeLoadedState(raw: unknown): RenderStudioState {
+export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   const base = createDefaultRenderStudioState();
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Record<string, unknown>;
@@ -616,7 +616,7 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
     base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 45);
     if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
-    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 20, 90);
+    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 15, 90);
     if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
     if (typeof c.bookmark === 'string' && CAMERA_BOOKMARKS.some((b) => b.id === c.bookmark)) {
       base.camera.bookmark = c.bookmark as StudioCameraBookmark;

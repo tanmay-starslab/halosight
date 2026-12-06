@@ -36,6 +36,7 @@ class BackendSpec:
     mamba_cmd: str
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
+    env_var: str | None = None
     dist_names: tuple[str, ...] = ()
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
@@ -183,12 +184,13 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         toolkit_id="rascas",
         name="RASCAS",
         category="CGM & Spectroscopy",
+        kind="binary",
         import_name="rascas",
         pip_package="rascas",
         install_cmd="No pip package: build RASCAS from source",
         upgrade_cmd="No pip package: build RASCAS from source",
         mamba_cmd="No pip package: build RASCAS from source",
-        binary_names=("rascas",),
+        binary_names=("RASCAS", "rascas", "colt"),
         min_version="1.0.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -312,7 +314,25 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge skirt",
         kind="binary",
         binary_names=("skirt",),
+        env_var="SKIRT_EXE",
         min_version="9.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="radmc3d",
+        toolkit_id="skirt",
+        name="RADMC-3D",
+        category="Galaxy, ISM & Stars",
+        import_name="radmc3dPy",
+        pip_package="radmc3dPy",
+        install_cmd="mamba install -c conda-forge radmc3d",
+        upgrade_cmd="mamba update -c conda-forge radmc3d",
+        mamba_cmd="mamba install -c conda-forge radmc3d",
+        kind="binary",
+        binary_names=("radmc3d",),
+        env_var="RADMC3D_EXE",
+        dist_names=("radmc3dPy", "radmc3dpy"),
+        min_version="2.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -834,13 +854,22 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        for bin_name in spec.binary_names or (spec.id,):
-            found = shutil.which(bin_name)
-            if found:
-                installed = True
-                binary_path = found
-                version = _probe_binary_version(found) or "installed"
-                break
+        if spec.env_var:
+            override = os.environ.get(spec.env_var, "").strip()
+            if override:
+                resolved = override if os.path.isfile(override) else shutil.which(override)
+                if resolved:
+                    installed = True
+                    binary_path = resolved
+                    version = _probe_binary_version(resolved) or "installed"
+        if not installed:
+            for bin_name in spec.binary_names or (spec.id,):
+                found = shutil.which(bin_name)
+                if found:
+                    installed = True
+                    binary_path = found
+                    version = _probe_binary_version(found) or "installed"
+                    break
         if not installed and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:

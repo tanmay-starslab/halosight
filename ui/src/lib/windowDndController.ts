@@ -166,6 +166,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
       const fileData = await readNativeTextFile(targetPath);
       const parsed = router.parseSpectrumTableText(fileData.content, fileData.filename || filename);
       if (parsed) {
+        handlers.onActivateWorkspace('spectra');
         const spec = router.spectrumTableToIonSpectrum(parsed);
         handlers.onLoadParsedSpectrumTable(parsed, spec);
         showToast(
@@ -238,7 +239,6 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
         handlers.onRouteNativeUniversalImporterPath(targetPath);
       } else if (route.category === 'spectrum-table') {
         playSound('select');
-        handlers.onActivateWorkspace('spectra');
         await routeNativeSpectrumPath(targetPath, route.filename, router);
       } else if (route.category === 'ds9-region') {
         playSound('select');
@@ -299,7 +299,6 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
         await handlers.onRouteDs9RegionFile(targetFile);
       } else if (route.category === 'spectrum-table') {
         playSound('select');
-        handlers.onActivateWorkspace('spectra');
         await handlers.onRouteSpectrumTableFile(targetFile);
       } else if (route.category === 'universal-importer') {
         playSound('popover-open');
