@@ -1377,14 +1377,24 @@ pub mod toolkit_upload_api {
                             "targetgasmass" | "referencegaspartmass" => {
                                 detected.insert("target_gas_mass_msun".to_string(), Value::from(num));
                             }
-                            "nphot" | "n_photons" | "nphot_scat" => {
+                            "nphot" | "n_photons" | "nphot_scat" | "nbundle"
+                            | "nphotonpackets" => {
                                 detected.insert("n_photons".to_string(), Value::from(num as u64));
                             }
-                            "tau_dust" => {
+                            "tau_dust" | "tau_dust_target" => {
                                 detected.insert("tau_dust".to_string(), Value::from(num));
+                            }
+                            "log_nhi_cm2" | "log_nhi" => {
+                                detected.insert("log_nhi_cm2".to_string(), Value::from(num));
                             }
                             "v_exp" | "v_exp_kms" => {
                                 detected.insert("v_exp_kms".to_string(), Value::from(num));
+                            }
+                            "v_turb" | "v_turb_kms" => {
+                                detected.insert("v_turb_kms".to_string(), Value::from(num));
+                            }
+                            "temperature_k" | "temp_k" => {
+                                detected.insert("temperature_k".to_string(), Value::from(num));
                             }
                             "inclination" | "inclination_deg" => {
                                 detected.insert("inclination_deg".to_string(), Value::from(num));

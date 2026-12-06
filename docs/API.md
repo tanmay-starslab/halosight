@@ -102,12 +102,12 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ## 3C. Dual-Engine Astronomy Toolkits (`/api/toolkits/*`)
 
-`cgs-server` exposes **105 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits** (92 standard `/status` and `/run` routes plus 13 additional alias, `/upstream`, and `/upload` routes). Every canonical slug runs a deterministic pure-Rust engine in `cgs-core` and returns a reproducible upstream script; `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, and `radex` can also hand a run to the upstream package itself on `/api/toolkits/<slug>/run`. The upstream workbenches (`/api/upstream-spec|sed|rt|dynamics/*`) call an installed package where they have a run path for it and report which engine ran in `engine_mode`. [TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md) lists, per toolkit, which engine was observed to run:
+`cgs-server` exposes **106 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits** (92 standard `/status` and `/run` routes plus 14 additional alias, `/upstream`, and `/upload` routes). Every canonical slug runs a deterministic pure-Rust engine in `cgs-core` and returns a reproducible upstream script; `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can also hand a run to the upstream package itself on `/api/toolkits/<slug>/run`. The upstream workbenches (`/api/upstream-spec|sed|rt|dynamics/*`) call an installed package where they have a run path for it and report which engine ran in `engine_mode`. [TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md) lists, per toolkit, which engine was observed to run:
 
 - **`GET /api/toolkits/<slug>/status`**: Returns native engine readiness, whether the upstream package is installed (cached 60 s, bounded probe timeout, zero host-path leakage), and supported presets.
-- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or the installed upstream package for `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, and `radex`), and returns structured scientific arrays, derived metrics, and reproducible Python scripts. Every successful response carries a top-level `engine_used` string: `external_pyneb` (`pyneb`), `python_rbcodes_bridge` (`rbcodes`), `upstream` (`lenstronomy`), or `upstream_pythonradex` (`radex`) indicate upstream execution (`ppxf` reports `"upstream"` in `engine_mode`); `builtin_rust` or `analytical_preview` indicates the built-in Rust engine.
+- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or the installed upstream package for `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe`), and returns structured scientific arrays, derived metrics, and reproducible Python scripts. Every successful response carries a top-level `engine_used` string: `external_pyneb` (`pyneb`), `python_rbcodes_bridge` (`rbcodes`), `upstream` (`lenstronomy`), `upstream_pythonradex` (`radex`), or `upstream_phoebe` (`phoebe`) indicate upstream execution (`ppxf` reports `"upstream"` in `engine_mode`); `builtin_rust` or `analytical_preview` indicates the built-in Rust engine.
 
-**Additional Legacy / Engine Alias, Upstream & Upload Routes (13):**
+**Additional Legacy / Engine Alias, Upstream & Upload Routes (14):**
 
 - `GET /api/toolkits/eazy-sextractor/engines`
 - `GET /api/toolkits/prospector/bridge`
@@ -121,6 +121,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 - `POST /api/toolkits/voigtfit/upstream`
 - `POST /api/toolkits/lenstronomy/upload`
 - `POST /api/toolkits/mesa/upload`
+- `POST /api/toolkits/phoebe/upload`
 - `POST /api/toolkits/radex/upload`
 
 **All 46 Canonical Toolkit Slugs (`GET /status` &amp; `POST /run`):**

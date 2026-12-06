@@ -205,6 +205,99 @@ def test_halox_never_relabels_colossus_and_dynamics_engines_dispatch(monkeypatch
         assert res["upstream_version"] == f"9.9-{eng}"
 
 
+def test_try_run_upstream_agama_native_dispatch_with_mock_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+    import types
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    recorded: dict = {}
+
+    class FakePotential:
+        def __init__(self, *pot_dicts: dict) -> None:
+            recorded["pot_dicts"] = pot_dicts
+
+        def potential(self, xyz: np.ndarray) -> np.ndarray:
+            r = np.linalg.norm(xyz, axis=1)
+            return -1.5e5 / np.maximum(r, 0.5)
+
+    class FakeActionFinder:
+        def __init__(self, pot: FakePotential) -> None:
+            self.pot = pot
+
+        def __call__(self, ic_mat: np.ndarray, angles: bool = False, frequencies: bool = True):
+            n = ic_mat.shape[0]
+            # Agama returns (J_r, J_z, J_phi) and (Omega_r, Omega_z, Omega_phi)
+            acts = np.tile(np.array([[22.5, 6.2, 1850.0]]), (n, 1))
+            freqs = np.tile(np.array([[36.0, 61.0, 27.5]]), (n, 1))
+            return acts, freqs
+
+    def fake_set_units(**kwargs: float) -> None:
+        recorded["units"] = kwargs
+
+    def fake_orbit(ic: np.ndarray, potential: FakePotential, time: float, trajsize: int):
+        times = np.linspace(0.0, time, trajsize)
+        phi = np.linspace(0.0, 2.0 * math.pi, trajsize)
+        r0 = max(float(np.hypot(ic[0], ic[1])), 1.0)
+        traj = np.zeros((trajsize, 6), dtype=float)
+        traj[:, 0] = r0 * np.cos(phi)
+        traj[:, 1] = r0 * np.sin(phi)
+        traj[:, 2] = 0.2 * np.sin(2.0 * phi)
+        traj[:, 3] = -220.0 * np.sin(phi)
+        traj[:, 4] = 220.0 * np.cos(phi)
+        traj[:, 5] = 12.0 * np.cos(2.0 * phi)
+        return times, traj
+
+    fake_agama = types.ModuleType("agama")
+    fake_agama.__version__ = "1.0.9-mock"  # type: ignore[attr-defined]
+    fake_agama.setUnits = fake_set_units  # type: ignore[attr-defined]
+    fake_agama.Potential = FakePotential  # type: ignore[attr-defined]
+    fake_agama.ActionFinder = FakeActionFinder  # type: ignore[attr-defined]
+    fake_agama.orbit = fake_orbit  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "agama", fake_agama)
+    monkeypatch.setattr(
+        udw,
+        "probe_library",
+        lambda name, _mod=None: (True, "1.0.9-mock") if name == "agama" else (False, None),
+    )
+
+    c_nfw = 12.0
+    fc = math.log(1.0 + c_nfw) - c_nfw / (1.0 + c_nfw)
+    m_scale = 1.1e12
+    m_vir = m_scale * fc
+
+    res = udw.handle_run(
+        {
+            "engine": "agama",
+            "workflow": "actions",
+            "potential_components": [
+                {"name": "bulge", "kind": "hernquist", "mass_msun": 9.0e9, "scale_a_kpc": 0.7, "scale_b_kpc": 0.0},
+                {"name": "disk", "kind": "miyamoto_nagai", "mass_msun": 5.5e10, "scale_a_kpc": 3.0, "scale_b_kpc": 0.35},
+                {"name": "halo", "kind": "nfw", "mass_msun": m_vir, "scale_a_kpc": 18.0, "scale_b_kpc": 0.0, "concentration": c_nfw},
+            ],
+            "initial_conditions": [
+                {"label": "solar", "x_kpc": 8.2, "y_kpc": 0.0, "z_kpc": 0.02, "vx_kms": 11.1, "vy_kms": 228.0, "vz_kms": 7.25}
+            ],
+            "t_max_gyr": 0.5,
+            "n_steps": 64,
+        }
+    )
+
+    assert res["engine_mode"] == "upstream"
+    assert res["engine_used"] == "agama"
+    assert res["upstream_version"] == "1.0.9-mock"
+    assert recorded["units"] == {"mass": 1.0, "length": 1.0, "velocity": 1.0}
+    nfw_dict = [d for d in recorded["pot_dicts"] if d["type"] == "NFW"][0]
+    assert math.isclose(nfw_dict["mass"], m_scale, rel_tol=1e-9)
+    assert len(res["actions"]) == 1
+    assert math.isclose(res["actions"][0]["j_r_kpc_kms"], 22.5, rel_tol=1e-6)
+    assert math.isclose(res["actions"][0]["j_z_kpc_kms"], 6.2, rel_tol=1e-6)
+    assert math.isclose(res["actions"][0]["l_z_kpc_kms"], 1850.0, rel_tol=1e-6)
+
+
 def test_reproducible_script_matches_selected_workflow() -> None:
     sys.path.insert(0, str(ROOT / "scripts"))
     import upstream_dynamics_worker as udw  # type: ignore

@@ -22,6 +22,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -43,7 +44,9 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, GalpyBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheKey = Vec<(String, bool)>;
+static BRIDGE_CACHE: OnceLock<Mutex<HashMap<BridgeCacheKey, (Instant, GalpyBridgeStatus)>>> =
+    OnceLock::new();
 
 /// Numerical integrator choice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1099,10 +1102,19 @@ fn compute_staeckel_actions_prepared(
     pot: &PreparedPotential,
     init: &InitialPhaseSpace,
 ) -> (f64, f64, f64, f64) {
-    let r_cyl = init.x_kpc.hypot(init.y_kpc).max(1.0e-4);
+    let r_raw = init.x_kpc.hypot(init.y_kpc);
+    let r_cyl = r_raw.max(1.0e-4);
     let z = init.z_kpc;
-    let v_r = (init.x_kpc * init.vx_kms + init.y_kpc * init.vy_kms) / r_cyl;
-    let lz = init.x_kpc * init.vy_kms - init.y_kpc * init.vx_kms;
+    let (v_r, lz) = if r_raw <= 1.0e-6 {
+        // Polar-axis start (x=0, y=0): align radial unit vector with transverse velocity
+        // so (vx, vy) is preserved rather than silently zeroed.
+        (init.vx_kms.hypot(init.vy_kms), 0.0)
+    } else {
+        (
+            (init.x_kpc * init.vx_kms + init.y_kpc * init.vy_kms) / r_raw,
+            init.x_kpc * init.vy_kms - init.y_kpc * init.vx_kms,
+        )
+    };
     let v_z = init.vz_kms;
     let v2 = init.vx_kms * init.vx_kms + init.vy_kms * init.vy_kms + init.vz_kms * init.vz_kms;
 
@@ -1778,6 +1790,12 @@ pub fn generate_galpy_gala_script(req: &GalpyToolkitRequest) -> String {
     } else {
         safe_preset
     };
+    let (_, _, _, staeckel_delta_kpc) = compute_staeckel_actions(&req.potential, &req.initial);
+    let staeckel_delta_kpc = if staeckel_delta_kpc.is_finite() && staeckel_delta_kpc > 0.05 {
+        staeckel_delta_kpc
+    } else {
+        3.6
+    };
 
     format!(
         r#"#!/usr/bin/env python3
@@ -1819,6 +1837,7 @@ T_TOTAL = {t_tot:.4} * u.Gyr
 N_STEPS = {n_steps}
 INTEGRATOR = "{integ_label}"
 STREAM_N_PARTICLES = {stream_n}
+STAECKEL_DELTA_KPC = {staeckel_delta:.4}
 
 
 def run_with_gala():
@@ -1838,13 +1857,18 @@ def run_with_gala():
             m=BAR_MASS, a=BAR_A, b=BAR_B, c=BAR_C,
             alpha=BAR_ANGLE_DEG * u.deg, units=galactic,
         )
-        frame = gp.ConstantRotatingFrame(Omega=[0.0, 0.0, BAR_OMEGA.value] * (u.km / u.s / u.kpc), units=galactic)
+        omega_vec = np.array([0.0, 0.0, BAR_OMEGA.value]) * (u.km / u.s / u.kpc)
+        frame = gp.ConstantRotatingFrame(Omega=omega_vec, units=galactic)
+        # X0, V0 are inertial Galactocentric coordinates; convert velocity to the
+        # rotating bar frame via v_rot = v_inertial - Omega x X0.
+        v_rot = V0 - np.cross(omega_vec.value, X0.value) * (u.km / u.s)
+        w0 = gd.PhaseSpacePosition(pos=X0, vel=v_rot)
     else:
         frame = gp.StaticFrame(galactic)
+        w0 = gd.PhaseSpacePosition(pos=X0, vel=V0)
 
     pot = gp.CCompositePotential(**components)
     ham = gp.Hamiltonian(pot, frame=frame)
-    w0 = gd.PhaseSpacePosition(pos=X0, vel=V0)
     dt = (T_TOTAL / N_STEPS).to(u.Myr)
     if INTEGRATOR == "leapfrog":
         integrator = gi.LeapfrogIntegrator
@@ -1855,8 +1879,9 @@ def run_with_gala():
         integrator = gi.RK5Integrator
         gala_integrator_note = "RK5Integrator (gala substitute for rk4)"
     orbit = ham.integrate_orbit(w0, dt=dt, n_steps=N_STEPS, Integrator=integrator)
+    orbit_inertial = orbit.to_frame(gp.StaticFrame(galactic)) if INCLUDE_BAR else orbit
     print(f"[gala] integrator={{gala_integrator_note}}")
-    print(f"[gala] r_peri={{orbit.pericenter():.3f}}, r_apo={{orbit.apocenter():.3f}}, e={{orbit.eccentricity():.4f}}")
+    print(f"[gala] r_peri={{orbit_inertial.pericenter():.3f}}, r_apo={{orbit_inertial.apocenter():.3f}}, e={{orbit_inertial.eccentricity():.4f}}")
 
     if {stream_enabled}:
         df = FardalStreamDF(gala_modified=True)
@@ -1888,7 +1913,10 @@ def run_with_galpy():
     is_triaxial = abs(HALO_QY - 1.0) > 1e-6 or abs(HALO_QZ - 1.0) > 1e-6
     if is_triaxial:
         from galpy.potential import TriaxialNFWPotential
+        # Note: galpy TriaxialNFWPotential flattens the NFW density iso-surfaces (b, c),
+        # whereas HaloSight native Rust and gala.potential.NFWPotential flatten the potential.
         halo_pot = TriaxialNFWPotential(amp=HALO_MASS, a=HALO_RS, b=HALO_QY, c=HALO_QZ)
+        print("[galpy] Note: TriaxialNFWPotential flattens NFW density (vs potential flattening in Rust/gala).")
     else:
         halo_pot = NFWPotential(amp=HALO_MASS, a=HALO_RS)
 
@@ -1902,10 +1930,18 @@ def run_with_galpy():
             )
         )
 
-    R0 = np.hypot(X0[0].value, X0[1].value) * u.kpc
-    phi0 = np.arctan2(X0[1].value, X0[0].value) * u.rad
-    vR0 = (X0[0].value * V0[0].value + X0[1].value * V0[1].value) / max(R0.value, 1e-6) * (u.km / u.s)
-    vT0 = (X0[0].value * V0[1].value - X0[1].value * V0[0].value) / max(R0.value, 1e-6) * (u.km / u.s)
+    r_raw = float(np.hypot(X0[0].value, X0[1].value))
+    if r_raw <= 1e-6:
+        # Polar-axis start (x=0, y=0): align azimuth with transverse velocity to preserve (vx, vy).
+        R0 = 1e-4 * u.kpc
+        phi0 = (np.arctan2(V0[1].value, V0[0].value) if (V0[0].value != 0.0 or V0[1].value != 0.0) else 0.0) * u.rad
+        vR0 = np.hypot(V0[0].value, V0[1].value) * (u.km / u.s)
+        vT0 = 0.0 * (u.km / u.s)
+    else:
+        R0 = r_raw * u.kpc
+        phi0 = np.arctan2(X0[1].value, X0[0].value) * u.rad
+        vR0 = (X0[0].value * V0[0].value + X0[1].value * V0[1].value) / r_raw * (u.km / u.s)
+        vT0 = (X0[0].value * V0[1].value - X0[1].value * V0[0].value) / r_raw * (u.km / u.s)
     o = Orbit([R0, vR0, vT0, X0[2], V0[2], phi0])
     ts = np.linspace(0.0, T_TOTAL.value, N_STEPS + 1) * u.Gyr
     o.integrate(ts, pot, method="{galpy_method}")
@@ -1913,7 +1949,7 @@ def run_with_galpy():
     # Staeckel fudge requires an axisymmetric potential; evaluate actions in axi_pot.
     if INCLUDE_BAR or is_triaxial:
         print("[galpy] Note: orbit integrated in full non-axisymmetric potential; Staeckel actions evaluated in axisymmetric baseline.")
-    aAS = actionAngleStaeckel(pot=axi_pot, delta=0.45)
+    aAS = actionAngleStaeckel(pot=axi_pot, delta=STAECKEL_DELTA_KPC / 8.0)
     jr, lz, jz = aAS(o)
     print(f"[galpy] J_R={{jr[0]:.2f}}, L_z={{lz[0]:.2f}}, J_z={{jz[0]:.2f}}")
 
@@ -1958,6 +1994,7 @@ if __name__ == "__main__":
         stream_enabled = if req.stream.enabled { "True" } else { "False" },
         prog_m = req.stream.progenitor_mass_msun,
         stream_n = req.stream.n_particles,
+        staeckel_delta = staeckel_delta_kpc,
     )
 }
 
@@ -2034,9 +2071,25 @@ fn fallback_bridge_status() -> GalpyBridgeStatus {
 }
 
 /// Run a fixed read-only subprocess with a strict wall-clock timeout (kills child on expiry).
-fn run_probe_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+fn run_probe_with_timeout(
+    program: &str,
+    args: &[&str],
+    isolate_managed: bool,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
         timeout,
@@ -2050,13 +2103,31 @@ fn run_probe_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Op
     Some(output.stdout)
 }
 
-/// Safe, cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only probe
-/// checking whether the user has `galpy`, `gala`, and `astropy` installed locally.
-/// Zero user-controlled shell interpolation.
-pub fn detect_local_galpy_bridge() -> GalpyBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+/// Clear the cached galpy/gala bridge probe results (e.g., after installing `dyn` or in tests).
+pub fn clear_galpy_bridge_cache() {
+    if let Some(cache) = BRIDGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+/// Safe, interpreter-scoped cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only
+/// probe checking whether `galpy`, `gala`, and `astropy` are installed in the given candidate
+/// Python executables (`(program, isolate_managed)`).
+///
+/// Managed `uv` environments pass `isolate_managed = true` (strips `PYTHONPATH` and disables
+/// user site-packages without stripping venv site-packages via `-I`). Non-managed fallback
+/// interpreters pass `isolate_managed = false` so user/conda/virtualenv site-packages remain
+/// visible.
+pub fn probe_galpy_bridge_candidates(candidates: &[(&str, bool)]) -> GalpyBridgeStatus {
+    let cache_key: BridgeCacheKey = candidates
+        .iter()
+        .map(|(p, iso)| ((*p).to_string(), *iso))
+        .collect();
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
             if ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
@@ -2073,32 +2144,61 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"python_version": platform.python_version(), "galpy": pkg_ver("galpy"), "gala": pkg_ver("gala"), "astropy": pkg_ver("astropy")}))"#;
 
-    let status = run_probe_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT)
-        .and_then(|bytes| serde_json::from_slice::<PyProbePayload>(&bytes).ok())
-        .map(|p| {
-            let galpy_available = p.galpy.is_some();
-            let gala_available = p.gala.is_some();
-            let astropy_available = p.astropy.is_some();
-            GalpyBridgeStatus {
-                native_engine: "cgs-core::galpy_toolkit (Rust)".to_string(),
-                native_available: true,
-                python_version: p.python_version,
-                galpy_available,
-                galpy_version: p.galpy,
-                gala_available,
-                gala_version: p.gala,
-                astropy_available,
-                astropy_version: p.astropy,
-                external_bridge_ready: galpy_available || gala_available,
-                install_command: "pip install galpy gala astropy".to_string(),
-            }
-        })
+    let mut first_valid: Option<GalpyBridgeStatus> = None;
+    let mut resolved: Option<GalpyBridgeStatus> = None;
+
+    for &(program, isolate_managed) in candidates {
+        let Some(bytes) =
+            run_probe_with_timeout(program, &["-c", PROBE_CODE], isolate_managed, PROBE_TIMEOUT)
+        else {
+            continue;
+        };
+        let Ok(p) = serde_json::from_slice::<PyProbePayload>(&bytes) else {
+            continue;
+        };
+        let galpy_available = p.galpy.is_some();
+        let gala_available = p.gala.is_some();
+        let astropy_available = p.astropy.is_some();
+        let status = GalpyBridgeStatus {
+            native_engine: "cgs-core::galpy_toolkit (Rust)".to_string(),
+            native_available: true,
+            python_version: p.python_version,
+            galpy_available,
+            galpy_version: p.galpy,
+            gala_available,
+            gala_version: p.gala,
+            astropy_available,
+            astropy_version: p.astropy,
+            external_bridge_ready: galpy_available || gala_available,
+            install_command: "pip install galpy gala astropy".to_string(),
+        };
+        if status.external_bridge_ready {
+            resolved = Some(status);
+            break;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(status);
+        }
+    }
+
+    let status = resolved
+        .or(first_valid)
         .unwrap_or_else(fallback_bridge_status);
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        if guard.len() > 32 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < BRIDGE_CACHE_TTL);
+        }
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
+}
+
+/// Safe, cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only probe
+/// checking whether the user has `galpy`, `gala`, and `astropy` installed locally.
+/// Zero user-controlled shell interpolation.
+pub fn detect_local_galpy_bridge() -> GalpyBridgeStatus {
+    probe_galpy_bridge_candidates(&[("python3", false), ("python", false)])
 }
 
 /// Run the full native Rust galpy / gala Galactic Dynamics Studio computation.
@@ -2382,6 +2482,7 @@ mod tests {
         let out = run_probe_with_timeout(
             "python3",
             &["-I", "-c", "import time; time.sleep(10)"],
+            false,
             Duration::from_millis(120),
         );
         assert!(out.is_none());
@@ -2807,5 +2908,128 @@ mod tests {
         let rel_ophi = (res.actions.omega_phi_gyr_inv - ref_omega_phi).abs()
             / ref_omega_phi.abs().max(1.0);
         assert!(rel_ophi <= 1e-12, "omega_phi parity mismatch: rel={rel_ophi}");
+    }
+
+    #[test]
+    fn r26_generated_script_converts_gala_rotating_frame_and_exports_staeckel_delta() {
+        let pal5 = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "pal5_bar")
+            .expect("pal5_bar preset must exist")
+            .request;
+        let script = generate_galpy_gala_script(&pal5);
+        assert!(
+            script.contains("v_rot = V0 - np.cross(omega_vec.value, X0.value) * (u.km / u.s)"),
+            "Barred gala script must transform inertial V0 into ConstantRotatingFrame"
+        );
+        assert!(
+            script.contains("orbit_inertial = orbit.to_frame(gp.StaticFrame(galactic)) if INCLUDE_BAR else orbit"),
+            "Barred gala script must transform orbit back to StaticFrame for inertial diagnostics"
+        );
+        assert!(
+            script.contains("STAECKEL_DELTA_KPC = "),
+            "Script must export computed STAECKEL_DELTA_KPC"
+        );
+        assert!(
+            script.contains("actionAngleStaeckel(pot=axi_pot, delta=STAECKEL_DELTA_KPC / 8.0)"),
+            "Script must pass computed Staeckel delta rather than hardcoded 0.45"
+        );
+        assert!(
+            script.contains("TriaxialNFWPotential flattens NFW density"),
+            "Script must document density-vs-potential triaxial flattening difference"
+        );
+    }
+
+    #[test]
+    fn r26_polar_axis_start_preserves_transverse_velocity_in_actions_and_script() {
+        let mut req = GalpyToolkitRequest::default();
+        req.potential.include_bar = false;
+        req.initial = InitialPhaseSpace {
+            x_kpc: 0.0,
+            y_kpc: 0.0,
+            z_kpc: 5.0,
+            vx_kms: 120.0,
+            vy_kms: 50.0,
+            vz_kms: 10.0,
+        };
+        let (jr_polar, lz_polar, jz_polar, delta_polar) =
+            compute_staeckel_actions(&req.potential, &req.initial);
+        assert!(jr_polar.is_finite() && jr_polar > 0.0, "Polar-axis start with vx=120,vy=50 must yield positive J_R, got {jr_polar}");
+        assert!(lz_polar.abs() <= 1e-9, "Polar-axis start has L_z=0, got {lz_polar}");
+        assert!(jz_polar.is_finite() && jz_polar >= 0.0);
+        assert!(delta_polar.is_finite() && delta_polar > 0.0);
+
+        // Compare against a slightly offset point aligned with the velocity vector (same speed, L_z=0):
+        let mut req_near = req.clone();
+        req_near.initial.x_kpc = 1.0e-4 * (120.0 / 130.0);
+        req_near.initial.y_kpc = 1.0e-4 * (50.0 / 130.0);
+        let (jr_near, _, _, _) = compute_staeckel_actions(&req_near.potential, &req_near.initial);
+        let rel_diff = (jr_polar - jr_near).abs() / jr_near.abs().max(1.0);
+        assert!(
+            rel_diff < 1e-3,
+            "Polar-axis J_R ({jr_polar:.3}) must match near-axis limit ({jr_near:.3}), rel_diff={rel_diff:.4}"
+        );
+
+        let script = generate_galpy_gala_script(&req);
+        assert!(
+            script.contains("if r_raw <= 1e-6:"),
+            "Generated galpy script must handle R0 <= 1e-6 polar-axis starts without dropping (vx, vy)"
+        );
+        assert!(
+            script.contains("vR0 = np.hypot(V0[0].value, V0[1].value)"),
+            "Generated galpy script must preserve transverse speed on polar axis"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r26_probe_galpy_bridge_candidates_resolves_custom_interpreter_and_scopes_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galpy-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake-dyn-python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.7\",\"galpy\":\"1.10.2\",\"gala\":\"1.9.1\",\"astropy\":\"6.1.4\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        clear_galpy_bridge_cache();
+        let py_str = fake_py.to_string_lossy().to_string();
+        let status = probe_galpy_bridge_candidates(&[(py_str.as_str(), true)]);
+        assert!(status.native_available);
+        assert!(status.galpy_available);
+        assert_eq!(status.galpy_version.as_deref(), Some("1.10.2"));
+        assert!(status.gala_available);
+        assert_eq!(status.gala_version.as_deref(), Some("1.9.1"));
+        assert!(status.astropy_available);
+        assert!(status.external_bridge_ready);
+
+        // A different candidate list must not collide with the cached mock interpreter entry
+        let fake_empty = tmp.join("fake-empty-python");
+        std::fs::write(
+            &fake_empty,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.7\",\"galpy\":null,\"gala\":null,\"astropy\":null}'\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&fake_empty).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&fake_empty, perms2).unwrap();
+        let empty_str = fake_empty.to_string_lossy().to_string();
+        let empty_status = probe_galpy_bridge_candidates(&[(empty_str.as_str(), true)]);
+        assert!(!empty_status.galpy_available);
+        assert!(!empty_status.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
