@@ -154,6 +154,43 @@ impl ReboundPresetId {
     }
 }
 
+/// User-supplied initial conditions for one body in a custom N-body system.
+///
+/// Provide either Cartesian state `(x, y, z, vx, vy, vz)` in code units (`G = 1`),
+/// or Keplerian orbital elements `(a, e, inc_deg, omega_deg, big_omega_deg, true_anom_deg)`
+/// relative to the enclosed mass of preceding bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomBodyInput {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    pub mass: f64,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub z: Option<f64>,
+    #[serde(default)]
+    pub vx: Option<f64>,
+    #[serde(default)]
+    pub vy: Option<f64>,
+    #[serde(default)]
+    pub vz: Option<f64>,
+    #[serde(default)]
+    pub a: Option<f64>,
+    #[serde(default)]
+    pub e: Option<f64>,
+    #[serde(default)]
+    pub inc_deg: Option<f64>,
+    #[serde(default)]
+    pub omega_deg: Option<f64>,
+    #[serde(default)]
+    pub big_omega_deg: Option<f64>,
+    #[serde(default)]
+    pub true_anom_deg: Option<f64>,
+}
+
 /// Request payload for `POST /api/toolkits/rebound/run` and [`run_rebound_toolkit`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,6 +213,15 @@ pub struct ReboundToolkitRequest {
     pub mass_ratio_scale: f64,
     /// Whether to integrate the variational tangent vector for MEGNO chaos diagnostics.
     pub enable_megno: bool,
+    /// Optional user-supplied N-body initial conditions (overrides preset bodies when non-empty).
+    #[serde(default)]
+    pub custom_bodies: Option<Vec<CustomBodyInput>>,
+    /// Optional 1-based body index to track for secular/Kozai diagnostics (defaults per preset).
+    #[serde(default)]
+    pub tracked_body_index: Option<usize>,
+    /// Execution engine preference: `"auto"` (default), `"upstream"`, or `"preview"`.
+    #[serde(default)]
+    pub engine_mode: Option<String>,
 }
 
 impl Default for ReboundToolkitRequest {
@@ -191,6 +237,9 @@ impl Default for ReboundToolkitRequest {
             perturber_eccentricity: 0.05,
             mass_ratio_scale: 1.0,
             enable_megno: true,
+            custom_bodies: None,
+            tracked_body_index: None,
+            engine_mode: None,
         }
     }
 }
@@ -222,6 +271,7 @@ pub fn rebound_presets() -> Vec<ReboundPresetInfo> {
                 perturber_eccentricity: 0.05,
                 mass_ratio_scale: 1.0,
                 enable_megno: true,
+                ..Default::default()
             },
         },
         ReboundPresetInfo {
@@ -239,6 +289,7 @@ pub fn rebound_presets() -> Vec<ReboundPresetInfo> {
                 perturber_eccentricity: 0.20,
                 mass_ratio_scale: 1.0,
                 enable_megno: true,
+                ..Default::default()
             },
         },
         ReboundPresetInfo {
@@ -256,6 +307,7 @@ pub fn rebound_presets() -> Vec<ReboundPresetInfo> {
                 perturber_eccentricity: 0.25,
                 mass_ratio_scale: 1.0,
                 enable_megno: true,
+                ..Default::default()
             },
         },
         ReboundPresetInfo {
@@ -273,6 +325,7 @@ pub fn rebound_presets() -> Vec<ReboundPresetInfo> {
                 perturber_eccentricity: 0.056,
                 mass_ratio_scale: 1.0,
                 enable_megno: true,
+                ..Default::default()
             },
         },
     ]
@@ -286,6 +339,8 @@ pub struct ReboundExternalBridgeStatus {
     pub rebound_version: Option<String>,
     pub engine_mode: String,
     pub install_hint: String,
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
 /// Probe whether the user's local environment has the Python `rebound` package installed.
@@ -293,29 +348,130 @@ pub struct ReboundExternalBridgeStatus {
 /// Read-only, zero user-controlled shell interpolation, bounded timeout (`<= 2.5 s`),
 /// and cached for 60 seconds via `OnceLock<Mutex<...>>`.
 pub fn detect_local_rebound_bridge() -> ReboundExternalBridgeStatus {
-    static CACHE: OnceLock<Mutex<Option<(Instant, ReboundExternalBridgeStatus)>>> = OnceLock::new();
+    detect_local_rebound_bridge_with_python(None, false)
+}
+
+/// Probe whether Python `rebound` is installed, prioritizing HaloSight's managed `dyn`
+/// Python interpreter when provided.
+pub fn detect_local_rebound_bridge_with_python(
+    managed_python: Option<&str>,
+    isolate_managed: bool,
+) -> ReboundExternalBridgeStatus {
+    type CacheEntry = (Instant, Option<String>, bool, ReboundExternalBridgeStatus);
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
 
     if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((ts, ref cached_py, cached_iso, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL
+                && cached_py.as_deref() == managed_python
+                && cached_iso == isolate_managed
+            {
                 return cached.clone();
             }
         }
     }
 
-    let status = probe_local_rebound_uncached();
+    let status = probe_local_rebound_uncached_with_python(managed_python, isolate_managed);
 
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((
+            Instant::now(),
+            managed_python.map(str::to_string),
+            isolate_managed,
+            status.clone(),
+        ));
     }
     status
 }
 
-fn probe_local_rebound_uncached() -> ReboundExternalBridgeStatus {
-    // Fixed allowlist of Python interpreter names — no shell, no user input.
+fn probe_local_rebound_uncached_with_python(
+    managed_python: Option<&str>,
+    isolate_managed: bool,
+) -> ReboundExternalBridgeStatus {
+    const PROBE_CODE: &str =
+        "import rebound; print(getattr(rebound, '__version__', 'installed'))";
+    let deadline = Instant::now() + BRIDGE_PROBE_TIMEOUT;
+
+    if let Some(py) = managed_python.filter(|s| !s.trim().is_empty()) {
+        if let Some(status) = probe_single_python_candidate(
+            py,
+            if isolate_managed {
+                &["-I", "-c", PROBE_CODE]
+            } else {
+                &["-c", PROBE_CODE]
+            },
+            isolate_managed,
+            deadline,
+        ) {
+            return status;
+        }
+        if isolate_managed {
+            return unavailable_rebound_bridge_status();
+        }
+    }
+
+    // Fallback allowlist of Python interpreter names — no shell, no user input.
     const CANDIDATES: [&str; 2] = ["python3", "python"];
-    probe_candidates_with_deadline(&CANDIDATES, BRIDGE_PROBE_TIMEOUT)
+    probe_candidates_with_deadline(&CANDIDATES, deadline.saturating_duration_since(Instant::now()))
+}
+
+fn unavailable_rebound_bridge_status() -> ReboundExternalBridgeStatus {
+    ReboundExternalBridgeStatus {
+        available: false,
+        python_path: None,
+        rebound_version: None,
+        engine_mode: "Analytical Preview".to_string(),
+        install_hint: "Analytical Preview active. Install HaloSight managed 'dyn' environment (or `pip install rebound`) to execute real upstream REBOUND.".to_string(),
+        env_group: Some("dyn".to_string()),
+    }
+}
+
+fn probe_single_python_candidate(
+    bin: &str,
+    args: &[&str],
+    isolate: bool,
+    deadline: Instant,
+) -> Option<ReboundExternalBridgeStatus> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if isolate {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+    let output =
+        crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 128, 0).ok()?;
+
+    if output.status.success() {
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let ver_clean = if version.is_empty() {
+            "installed".to_string()
+        } else {
+            version
+        };
+        return Some(ReboundExternalBridgeStatus {
+            available: true,
+            python_path: Some(bin.to_string()),
+            rebound_version: Some(ver_clean.clone()),
+            engine_mode: format!("Upstream (rebound v{ver_clean})"),
+            install_hint: format!(
+                "Real upstream Python rebound v{ver_clean} detected in managed 'dyn' environment."
+            ),
+            env_group: Some("dyn".to_string()),
+        });
+    }
+    None
 }
 
 fn probe_candidates_with_deadline(
@@ -340,42 +496,12 @@ fn probe_candidates_with_args_and_deadline(
     let deadline = Instant::now() + total_timeout;
 
     for &bin in candidates {
-        if Instant::now() >= deadline {
-            break;
-        }
-
-        let mut cmd = Command::new(bin);
-        cmd.args(args);
-        let Ok(output) =
-            crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 128, 0)
-        else {
-            continue;
-        };
-
-        if output.status.success() {
-            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let ver_clean = if version.is_empty() {
-                "installed".to_string()
-            } else {
-                version
-            };
-            return ReboundExternalBridgeStatus {
-                available: true,
-                python_path: Some(bin.to_string()),
-                rebound_version: Some(ver_clean.clone()),
-                engine_mode: format!("Native Rust, REBOUND {ver_clean} detected"),
-                install_hint: "Local Python rebound package detected; export run_rebound.py for full C99 WHFast/IAS15 runs.".to_string(),
-            };
+        if let Some(status) = probe_single_python_candidate(bin, args, false, deadline) {
+            return status;
         }
     }
 
-    ReboundExternalBridgeStatus {
-        available: false,
-        python_path: None,
-        rebound_version: None,
-        engine_mode: "Native Rust Engine".to_string(),
-        install_hint: "Install REBOUND locally via `pip install rebound` to run exported run_rebound.py scripts.".to_string(),
-    }
+    unavailable_rebound_bridge_status()
 }
 
 /// 3D vector helper for clean N-body algebra.
@@ -534,6 +660,254 @@ pub struct ReboundToolkitResponse {
     pub presets: Vec<ReboundPresetInfo>,
     pub external_bridge: ReboundExternalBridgeStatus,
     pub elapsed_ms: f64,
+    /// Execution provenance: `"upstream"` (real Python `rebound`) or `"analytical_preview"`.
+    #[serde(default)]
+    pub execution_mode: String,
+    /// 1-based index of the body tracked in secular/Kozai diagnostics and plots.
+    #[serde(default)]
+    pub tracked_body_index: usize,
+    /// Explicit warnings (e.g. timestep coarsening at `MAX_INTEGRATION_STEPS`, parameter clamps).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Prepared barycentric initial-condition particle shared between the native Rust
+/// Analytical Preview and the upstream Python `rebound` worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedReboundBody {
+    pub name: String,
+    pub color: String,
+    pub mass: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+}
+
+/// Validated, clamped, and center-of-mass-shifted simulation setup shared by both engines.
+#[derive(Debug, Clone)]
+pub struct PreparedReboundRun {
+    pub preset: ReboundPresetId,
+    pub preset_label: String,
+    pub integrator: ReboundIntegrator,
+    pub integrator_label: String,
+    pub length_unit: String,
+    pub time_unit: String,
+    pub mass_unit: String,
+    pub t_end: f64,
+    pub dt_req: f64,
+    pub n_samples: usize,
+    pub softening: f64,
+    pub time_scale: f64,
+    pub t_end_code: f64,
+    pub dt_code: f64,
+    pub effective_dt_phys: f64,
+    pub total_steps: usize,
+    pub enable_megno: bool,
+    pub tracked_body_index: usize,
+    pub bodies: Vec<PreparedReboundBody>,
+    pub warnings: Vec<String>,
+    pub run_rebound_py: String,
+}
+
+const CUSTOM_BODY_PALETTE: [&str; 8] = [
+    "#fde047", "#38bdf8", "#f59e0b", "#a78bfa", "#34d399", "#fb7185", "#fb923c", "#6366f1",
+];
+
+/// Validate user-supplied custom N-body initial conditions.
+pub fn validate_custom_bodies(bodies: &[CustomBodyInput]) -> Result<(), String> {
+    if bodies.len() < 2 {
+        return Err(format!(
+            "custom_bodies must contain at least 2 bodies, got {}",
+            bodies.len()
+        ));
+    }
+    if bodies.len() > 64 {
+        return Err(format!(
+            "custom_bodies supports at most 64 bodies, got {}",
+            bodies.len()
+        ));
+    }
+    let mut total_mass = 0.0;
+    for (idx, b) in bodies.iter().enumerate() {
+        if !b.mass.is_finite() || b.mass < 0.0 {
+            return Err(format!(
+                "custom_bodies[{idx}] ('{}') mass must be finite and >= 0, got {}",
+                b.name, b.mass
+            ));
+        }
+        if idx == 0 && b.mass <= 0.0 {
+            return Err("custom_bodies[0] (primary body) must have mass > 0".to_string());
+        }
+        total_mass += b.mass;
+        let has_cart = b.x.is_some()
+            || b.y.is_some()
+            || b.z.is_some()
+            || b.vx.is_some()
+            || b.vy.is_some()
+            || b.vz.is_some();
+        let has_kep = b.a.is_some();
+        if has_cart {
+            for (field, val) in [
+                ("x", b.x.unwrap_or(0.0)),
+                ("y", b.y.unwrap_or(0.0)),
+                ("z", b.z.unwrap_or(0.0)),
+                ("vx", b.vx.unwrap_or(0.0)),
+                ("vy", b.vy.unwrap_or(0.0)),
+                ("vz", b.vz.unwrap_or(0.0)),
+            ] {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "custom_bodies[{idx}] ('{}') {field} must be finite",
+                        b.name
+                    ));
+                }
+            }
+        } else if has_kep {
+            let a = b.a.unwrap_or(0.0);
+            let e = b.e.unwrap_or(0.0);
+            if !a.is_finite() || a <= 0.0 {
+                return Err(format!(
+                    "custom_bodies[{idx}] ('{}') semi-major axis 'a' must be finite and > 0",
+                    b.name
+                ));
+            }
+            if !e.is_finite() || !(0.0..1.0).contains(&e) {
+                return Err(format!(
+                    "custom_bodies[{idx}] ('{}') eccentricity 'e' must be finite in [0, 1)",
+                    b.name
+                ));
+            }
+            for (field, val) in [
+                ("inc_deg", b.inc_deg.unwrap_or(0.0)),
+                ("omega_deg", b.omega_deg.unwrap_or(0.0)),
+                ("big_omega_deg", b.big_omega_deg.unwrap_or(0.0)),
+                ("true_anom_deg", b.true_anom_deg.unwrap_or(0.0)),
+            ] {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "custom_bodies[{idx}] ('{}') {field} must be finite",
+                        b.name
+                    ));
+                }
+            }
+        } else if idx > 0 {
+            return Err(format!(
+                "custom_bodies[{idx}] ('{}') must specify Cartesian (x, y, z, vx, vy, vz) or Keplerian (a, e, ...) initial conditions",
+                b.name
+            ));
+        }
+    }
+    if total_mass <= 0.0 {
+        return Err("custom_bodies total mass must be positive".to_string());
+    }
+    Ok(())
+}
+
+fn default_tracked_body_index(preset: ReboundPresetId, n_bodies: usize, is_custom: bool) -> usize {
+    if n_bodies <= 1 {
+        return 0;
+    }
+    if is_custom {
+        return 1;
+    }
+    match preset {
+        ReboundPresetId::BinarySmbhDisk => {
+            if n_bodies > 2 {
+                2
+            } else {
+                1
+            }
+        }
+        ReboundPresetId::ExoplanetResonant => {
+            if n_bodies > 3 {
+                3
+            } else {
+                1
+            }
+        }
+        ReboundPresetId::KozaiLidovTriple | ReboundPresetId::SolarSystemGiants => 1,
+    }
+}
+
+fn build_custom_bodies(inputs: &[CustomBodyInput]) -> Vec<Body> {
+    let mut list = Vec::with_capacity(inputs.len());
+    let mut m_enc = 0.0_f64;
+    for (idx, b) in inputs.iter().enumerate() {
+        let name = if b.name.trim().is_empty() {
+            format!("Body {idx}")
+        } else {
+            b.name.trim().to_string()
+        };
+        let color = b
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CUSTOM_BODY_PALETTE[idx % CUSTOM_BODY_PALETTE.len()])
+            .to_string();
+        let mass = b.mass.max(0.0);
+        let has_cart = b.x.is_some()
+            || b.y.is_some()
+            || b.z.is_some()
+            || b.vx.is_some()
+            || b.vy.is_some()
+            || b.vz.is_some();
+        let (pos, vel) = if has_cart || (idx == 0 && b.a.is_none()) {
+            (
+                Vec3::new(
+                    b.x.unwrap_or(0.0),
+                    b.y.unwrap_or(0.0),
+                    b.z.unwrap_or(0.0),
+                ),
+                Vec3::new(
+                    b.vx.unwrap_or(0.0),
+                    b.vy.unwrap_or(0.0),
+                    b.vz.unwrap_or(0.0),
+                ),
+            )
+        } else {
+            let mu = (m_enc + mass).max(1.0e-12);
+            kepler_to_cartesian(
+                mu,
+                b.a.unwrap_or(1.0).max(1.0e-6),
+                b.e.unwrap_or(0.0).clamp(0.0, 0.99),
+                b.inc_deg.unwrap_or(0.0).to_radians(),
+                b.omega_deg.unwrap_or(0.0).to_radians(),
+                b.big_omega_deg.unwrap_or(0.0).to_radians(),
+                b.true_anom_deg.unwrap_or(0.0).to_radians(),
+            )
+        };
+        m_enc += mass;
+        list.push(Body {
+            name,
+            color,
+            mass,
+            pos,
+            vel,
+        });
+    }
+
+    // Shift to center-of-mass frame
+    let mut m_tot = 0.0;
+    let mut com_r = Vec3::default();
+    let mut com_v = Vec3::default();
+    for b in &list {
+        m_tot += b.mass;
+        com_r = com_r.add(b.pos.scale(b.mass));
+        com_v = com_v.add(b.vel.scale(b.mass));
+    }
+    if m_tot > 0.0 {
+        com_r = com_r.scale(1.0 / m_tot);
+        com_v = com_v.scale(1.0 / m_tot);
+        for b in &mut list {
+            b.pos = b.pos.sub(com_r);
+            b.vel = b.vel.sub(com_v);
+        }
+    }
+    list
 }
 
 /// Convert Keplerian elements `(a, e, inc, omega, big_omega, true_anom)` around gravitational
@@ -1624,27 +1998,164 @@ fn generate_run_rebound_py(
     s
 }
 
-/// Run the native Rust symplectic N-body simulation and return full diagnostics and exports.
-pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitResponse {
-    let t0 = Instant::now();
+/// Prepare and validate initial conditions, step budget, tracked body, and warnings
+/// shared by both the native Rust Analytical Preview and the upstream Python `rebound` worker.
+pub fn prepare_rebound_run(req: &ReboundToolkitRequest) -> PreparedReboundRun {
+    let mut warnings = Vec::new();
 
     let t_end = finite_clamp(req.t_end, 1.0, 5000.0, 40.0);
+    if !req.t_end.is_finite() || (t_end - req.t_end).abs() > 1.0e-9 {
+        warnings.push(format!(
+            "Requested t_end={} was clamped to {:.4} {}.",
+            req.t_end,
+            t_end,
+            req.preset.time_unit()
+        ));
+    }
     let dt_req = finite_clamp(req.dt, 1.0e-4, 2.0, 0.01);
+    if !req.dt.is_finite() || (dt_req - req.dt).abs() > 1.0e-12 {
+        warnings.push(format!(
+            "Requested dt={} was clamped to {:.4} {}.",
+            req.dt,
+            dt_req,
+            req.preset.time_unit()
+        ));
+    }
     let n_samples = req.n_samples.clamp(32, 400);
+    if n_samples != req.n_samples {
+        warnings.push(format!(
+            "Requested n_samples={} was clamped to {}.",
+            req.n_samples, n_samples
+        ));
+    }
     let softening = finite_clamp(req.softening, 0.0, 0.5, 0.0);
-    let eps2 = softening * softening;
+    if !req.softening.is_finite() || (softening - req.softening).abs() > 1.0e-12 {
+        warnings.push(format!(
+            "Requested softening={} was clamped to {:.4} {}.",
+            req.softening,
+            softening,
+            req.preset.length_unit()
+        ));
+    }
 
     let time_scale = req.preset.physical_time_per_code_unit();
     let t_end_code = t_end / time_scale;
     let dt_code_req = dt_req / time_scale;
 
-    // Bound total step count to MAX_INTEGRATION_STEPS so server latency stays low.
+    // Bound total step count to MAX_INTEGRATION_STEPS so server latency stays low,
+    // and emit an explicit warning whenever the requested timestep is coarsened.
     let raw_steps = (t_end_code / dt_code_req).ceil().max(n_samples as f64) as usize;
     let total_steps = raw_steps.clamp(n_samples, MAX_INTEGRATION_STEPS);
     let dt_code = t_end_code / (total_steps as f64);
     let effective_dt_phys = dt_code * time_scale;
 
-    let init_bodies = build_preset_bodies(req);
+    if raw_steps > MAX_INTEGRATION_STEPS || effective_dt_phys > dt_req * 1.001 {
+        let factor = effective_dt_phys / dt_req.max(1.0e-12);
+        warnings.push(format!(
+            "Step budget cap ({MAX_INTEGRATION_STEPS} steps) coarsened effective dt from {:.4} to {:.4} {} ({:.1}x coarser). Reduce t_end or increase dt for exact timestep fidelity.",
+            dt_req,
+            effective_dt_phys,
+            req.preset.time_unit(),
+            factor
+        ));
+    }
+
+    let is_custom = req
+        .custom_bodies
+        .as_ref()
+        .is_some_and(|v| v.len() >= 2);
+    let init_bodies = if let Some(ref custom) = req.custom_bodies {
+        if custom.len() >= 2 {
+            build_custom_bodies(custom)
+        } else {
+            build_preset_bodies(req)
+        }
+    } else {
+        build_preset_bodies(req)
+    };
+    let n_bodies = init_bodies.len();
+
+    let default_idx = default_tracked_body_index(req.preset, n_bodies, is_custom);
+    let tracked_body_index = match req.tracked_body_index {
+        Some(idx) if idx >= 1 && idx < n_bodies => idx,
+        Some(idx) => {
+            warnings.push(format!(
+                "Requested tracked_body_index={idx} is out of range for {n_bodies} bodies; defaulting to index {default_idx}."
+            ));
+            default_idx
+        }
+        None => default_idx,
+    };
+
+    let run_rebound_py = generate_run_rebound_py(req, &init_bodies, dt_code);
+    let prepared_bodies = init_bodies
+        .into_iter()
+        .map(|b| PreparedReboundBody {
+            name: b.name,
+            color: b.color,
+            mass: b.mass,
+            x: b.pos.x,
+            y: b.pos.y,
+            z: b.pos.z,
+            vx: b.vel.x,
+            vy: b.vel.y,
+            vz: b.vel.z,
+        })
+        .collect();
+
+    PreparedReboundRun {
+        preset: req.preset,
+        preset_label: if is_custom {
+            "Custom N-Body System".to_string()
+        } else {
+            req.preset.label().to_string()
+        },
+        integrator: req.integrator,
+        integrator_label: req.integrator.label().to_string(),
+        length_unit: req.preset.length_unit().to_string(),
+        time_unit: req.preset.time_unit().to_string(),
+        mass_unit: req.preset.mass_unit().to_string(),
+        t_end,
+        dt_req,
+        n_samples,
+        softening,
+        time_scale,
+        t_end_code,
+        dt_code,
+        effective_dt_phys,
+        total_steps,
+        enable_megno: req.enable_megno,
+        tracked_body_index,
+        bodies: prepared_bodies,
+        warnings,
+        run_rebound_py,
+    }
+}
+
+/// Run the native Rust symplectic N-body Analytical Preview and return full diagnostics and exports.
+pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitResponse {
+    let t0 = Instant::now();
+    let prepared = prepare_rebound_run(req);
+
+    let t_end = prepared.t_end;
+    let n_samples = prepared.n_samples;
+    let eps2 = prepared.softening * prepared.softening;
+    let time_scale = prepared.time_scale;
+    let total_steps = prepared.total_steps;
+    let dt_code = prepared.dt_code;
+    let effective_dt_phys = prepared.effective_dt_phys;
+
+    let init_bodies: Vec<Body> = prepared
+        .bodies
+        .iter()
+        .map(|b| Body {
+            name: b.name.clone(),
+            color: b.color.clone(),
+            mass: b.mass,
+            pos: Vec3::new(b.x, b.y, b.z),
+            vel: Vec3::new(b.vx, b.vy, b.vz),
+        })
+        .collect();
     let n_bodies = init_bodies.len();
     let masses: Vec<f64> = init_bodies.iter().map(|b| b.mass).collect();
     let mut pos: Vec<Vec3> = init_bodies.iter().map(|b| b.pos).collect();
@@ -1944,8 +2455,8 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         ("Quasi-Periodic (Regular)".to_string(), None)
     };
 
-    // Tracked inner body for Kozai-Lidov / secular excursion summary
-    let tracked_idx = if n_bodies > 1 { 1 } else { 0 };
+    // Tracked body for Kozai-Lidov / secular excursion summary
+    let tracked_idx = prepared.tracked_body_index;
     let tracked_body_name = traj[tracked_idx].name.clone();
     let kozai_e_min = traj[tracked_idx]
         .e_series
@@ -1968,16 +2479,14 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
 
-    let run_rebound_py = generate_run_rebound_py(req, &init_bodies, dt_code);
-
     ReboundToolkitResponse {
-        preset: req.preset,
-        preset_label: req.preset.label().to_string(),
-        integrator: req.integrator,
-        integrator_label: req.integrator.label().to_string(),
-        length_unit: req.preset.length_unit().to_string(),
-        time_unit: req.preset.time_unit().to_string(),
-        mass_unit: req.preset.mass_unit().to_string(),
+        preset: prepared.preset,
+        preset_label: prepared.preset_label,
+        integrator: prepared.integrator,
+        integrator_label: prepared.integrator_label,
+        length_unit: prepared.length_unit,
+        time_unit: prepared.time_unit,
+        mass_unit: prepared.mass_unit,
         t_end,
         dt: effective_dt_phys,
         times,
@@ -2014,11 +2523,14 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
                 0.0
             },
         },
-        run_rebound_py,
+        run_rebound_py: prepared.run_rebound_py,
         bibtex: REBOUND_BIBTEX.to_string(),
         presets: rebound_presets(),
         external_bridge: detect_local_rebound_bridge(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        execution_mode: "analytical_preview".to_string(),
+        tracked_body_index: tracked_idx,
+        warnings: prepared.warnings,
     }
 }
 
@@ -2149,6 +2661,7 @@ mod tests {
             perturber_eccentricity: 99.0,
             mass_ratio_scale: -5.0,
             enable_megno: true,
+            ..Default::default()
         };
         let resp = run_rebound_toolkit(&req);
         assert!(resp.t_end.is_finite() && resp.t_end > 0.0);
@@ -2653,5 +3166,174 @@ mod tests {
         assert!(resp.diagnostics.max_rel_energy_error < 1.0e-4);
         assert!(resp.run_rebound_py.contains("sim.integrator = \"whfast\""));
         assert!(resp.run_rebound_py.contains("sim.move_to_com()"));
+    }
+
+    #[test]
+    fn test_timestep_coarsening_emits_explicit_warning() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 5000.0,
+            dt: 0.001,
+            n_samples: 100,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert_eq!(resp.diagnostics.total_steps, MAX_INTEGRATION_STEPS);
+        assert!(
+            resp.warnings
+                .iter()
+                .any(|w| w.contains("coarsened effective dt") && w.contains("250.0x")),
+            "Expected explicit 250x timestep-coarsening warning, got: {:?}",
+            resp.warnings
+        );
+    }
+
+    #[test]
+    fn test_preset_default_tracked_body_and_override() {
+        // BinarySmbhDisk should track Disk Ring 2.8 pc (index 2), not SMBH Secondary (index 1)
+        let smbh_req = ReboundToolkitRequest {
+            preset: ReboundPresetId::BinarySmbhDisk,
+            integrator: ReboundIntegrator::VelocityVerlet,
+            t_end: 20.0,
+            dt: 0.05,
+            n_samples: 40,
+            ..Default::default()
+        };
+        let smbh_resp = run_rebound_toolkit(&smbh_req);
+        assert_eq!(smbh_resp.tracked_body_index, 2);
+        assert_eq!(smbh_resp.diagnostics.tracked_body_name, "Disk Ring 2.8 pc");
+
+        // ExoplanetResonant should track perturbed Planet d (index 3), not Planet b (index 1)
+        let exo_req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            t_end: 10.0,
+            dt: 0.01,
+            n_samples: 40,
+            ..Default::default()
+        };
+        let exo_resp = run_rebound_toolkit(&exo_req);
+        assert_eq!(exo_resp.tracked_body_index, 3);
+        assert_eq!(exo_resp.diagnostics.tracked_body_name, "Planet d (4:1 Outer)");
+
+        // Explicit override selects another body cleanly
+        let override_req = ReboundToolkitRequest {
+            tracked_body_index: Some(4),
+            ..smbh_req
+        };
+        let override_resp = run_rebound_toolkit(&override_req);
+        assert_eq!(override_resp.tracked_body_index, 4);
+        assert_eq!(
+            override_resp.diagnostics.tracked_body_name,
+            "Disk Ring 5.0 pc"
+        );
+    }
+
+    #[test]
+    fn test_custom_bodies_cartesian_and_keplerian_and_validation() {
+        let custom_req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 10.0,
+            dt: 0.01,
+            n_samples: 50,
+            custom_bodies: Some(vec![
+                CustomBodyInput {
+                    name: "Central Star".to_string(),
+                    color: Some("#fde047".to_string()),
+                    mass: 1.0,
+                    x: Some(0.0),
+                    y: Some(0.0),
+                    z: Some(0.0),
+                    vx: Some(0.0),
+                    vy: Some(0.0),
+                    vz: Some(0.0),
+                    a: None,
+                    e: None,
+                    inc_deg: None,
+                    omega_deg: None,
+                    big_omega_deg: None,
+                    true_anom_deg: None,
+                },
+                CustomBodyInput {
+                    name: "Inner World".to_string(),
+                    color: None,
+                    mass: 1.0e-3,
+                    x: Some(1.0),
+                    y: Some(0.0),
+                    z: Some(0.0),
+                    vx: Some(0.0),
+                    vy: Some(1.0005),
+                    vz: Some(0.0),
+                    a: None,
+                    e: None,
+                    inc_deg: None,
+                    omega_deg: None,
+                    big_omega_deg: None,
+                    true_anom_deg: None,
+                },
+                CustomBodyInput {
+                    name: "Outer Kepler".to_string(),
+                    color: None,
+                    mass: 5.0e-4,
+                    x: None,
+                    y: None,
+                    z: None,
+                    vx: None,
+                    vy: None,
+                    vz: None,
+                    a: Some(2.5),
+                    e: Some(0.1),
+                    inc_deg: Some(5.0),
+                    omega_deg: Some(20.0),
+                    big_omega_deg: Some(10.0),
+                    true_anom_deg: Some(0.0),
+                },
+            ]),
+            tracked_body_index: Some(2),
+            ..Default::default()
+        };
+        assert!(validate_custom_bodies(custom_req.custom_bodies.as_ref().unwrap()).is_ok());
+        let resp = run_rebound_toolkit(&custom_req);
+        assert_eq!(resp.preset_label, "Custom N-Body System");
+        assert_eq!(resp.bodies.len(), 3);
+        assert_eq!(resp.tracked_body_index, 2);
+        assert_eq!(resp.diagnostics.tracked_body_name, "Outer Kepler");
+        assert_eq!(resp.execution_mode, "analytical_preview");
+        assert!(resp.diagnostics.max_rel_energy_error < 1.0e-4);
+        assert!(resp.run_rebound_py.contains("Outer Kepler"));
+
+        // Validation rejects < 2 bodies or non-positive primary mass
+        assert!(validate_custom_bodies(&[]).is_err());
+        assert!(validate_custom_bodies(&[CustomBodyInput {
+            name: "Bad".to_string(),
+            color: None,
+            mass: 0.0,
+            x: Some(0.0),
+            y: Some(0.0),
+            z: Some(0.0),
+            vx: Some(0.0),
+            vy: Some(0.0),
+            vz: Some(0.0),
+            a: None,
+            e: None,
+            inc_deg: None,
+            omega_deg: None,
+            big_omega_deg: None,
+            true_anom_deg: None,
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn test_honest_analytical_preview_fallback_when_managed_env_absent() {
+        let status = detect_local_rebound_bridge_with_python(
+            Some("/nonexistent/halosight/dyn/bin/python"),
+            true,
+        );
+        assert!(!status.available);
+        assert_eq!(status.engine_mode, "Analytical Preview");
+        assert_eq!(status.env_group.as_deref(), Some("dyn"));
+        assert!(status.install_hint.contains("dyn"));
     }
 }
