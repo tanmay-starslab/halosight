@@ -91,6 +91,8 @@ pub enum SimFormat {
     YtGeneric,
     /// 3D FITS data cube (observational/synthetic grid cube, never eEOS-clamped).
     FitsCube,
+    /// SWIFT cosmological / idealized SPH snapshot (EAGLE/COLIBRE/FLAMINGO).
+    Swift,
 }
 
 impl SimFormat {
@@ -108,6 +110,7 @@ impl SimFormat {
             10 => Self::Enzo,
             11 => Self::YtGeneric,
             12 => Self::FitsCube,
+            13 => Self::Swift,
             _ => Self::Synthetic,
         }
     }
@@ -127,6 +130,7 @@ impl SimFormat {
             Self::Enzo => 10,
             Self::YtGeneric => 11,
             Self::FitsCube => 12,
+            Self::Swift => 13,
         }
     }
 
@@ -147,6 +151,7 @@ impl SimFormat {
             | Self::Gadget4
             | Self::Simba
             | Self::Eagle
+            | Self::Swift
             | Self::CgsBinary
             | Self::NumpyNpz
             | Self::Synthetic => true,
@@ -175,7 +180,10 @@ impl SimFormat {
     ///   in metal-rich gas (e.g. `~0.024 cm^-3` at `Z = 1.5 Z_sun`).
     pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
         let base = EEOS_SF_NH_FLOOR_CM3 as f64;
-        if matches!(self, Self::Eagle) && metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+        if matches!(self, Self::Eagle | Self::Swift)
+            && metallicity_zsun.is_finite()
+            && metallicity_zsun > 0.0
+        {
             let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
             let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
             (0.85 * eagle_thresh).clamp(1.0e-3, base)
@@ -4853,5 +4861,20 @@ mod tests {
             direct.meta.sanitized_counts.get("element_abundances.h_frac"),
             Some(&3)
         );
+    }
+
+    #[test]
+    fn sim_format_swift_code_id_and_eeos_floor_match_eagle() {
+        assert_eq!(SimFormat::Swift.to_code_id(), 13);
+        assert_eq!(SimFormat::from_code_id(13), SimFormat::Swift);
+        assert!(SimFormat::Swift.uses_eeos());
+        assert!(!SimFormat::Swift.is_cartesian_grid());
+        for z in [0.1, 1.0, 1.5, 3.0] {
+            assert_eq!(
+                SimFormat::Swift.eeos_sf_nh_floor_cm3(z),
+                SimFormat::Eagle.eeos_sf_nh_floor_cm3(z)
+            );
+        }
+        assert!(SimFormat::Swift.eeos_sf_nh_floor_cm3(1.5) < EEOS_SF_NH_FLOOR_CM3 as f64);
     }
 }

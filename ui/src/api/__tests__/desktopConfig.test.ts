@@ -249,13 +249,22 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       windows: string[];
       permissions: unknown[];
     };
-    // Exact label: pop-out windows are labelled main-created-N and get no permissions.
+    // Exact label: pop-out windows are labelled main-created-N and must not receive updater or plugin permissions.
     assert.deepEqual(cap.windows, ['main']);
     assert.deepEqual(cap.permissions, [
       'core:event:allow-listen',
       'core:event:allow-unlisten',
       { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
+      'allow-get-embedded-server-config',
+      'allow-desktop-update-check',
+      'allow-desktop-update-install',
     ]);
+    const popoutCap = JSON.parse(readFileSync(join(tauriDir, 'capabilities/popout.json'), 'utf8')) as {
+      windows: string[];
+      permissions: unknown[];
+    };
+    assert.deepEqual(popoutCap.windows, ['main-created-*']);
+    assert.deepEqual(popoutCap.permissions, ['allow-get-embedded-server-config']);
     const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
     assert.match(mainRs, /\.plugin\(tauri_plugin_opener::init\(\)\)/);
     // The launch token comes from the OS CSPRNG on every platform, never from a hash of pid and time.

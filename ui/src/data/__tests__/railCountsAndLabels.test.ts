@@ -70,6 +70,13 @@ test('phone header wraps to two rows instead of a hidden sideways scroller', () 
   assert.ok(/\.cgs-ws-tab > span \{[^}]*clip: rect\(0 0 0 0\)/.test(phone));
 });
 
+test('SCALES.CGM.statsLabel matches distinct suite and galaxy counts in catalog_901.json', async () => {
+  await ensureFullCatalogLoaded();
+  const cgmObjects = CATALOG_OBJECTS.filter((o) => o.scale === 'CGM');
+  const distinctSuites = new Set(cgmObjects.map((o) => o.suite)).size;
+  assert.equal(SCALES.CGM.statsLabel, `${cgmObjects.length} galaxies, ${distinctSuites} suites`);
+});
+
 test('2D profiler and region-stats cards stack on phones', () => {
   const css = read('styles/observatory-2d-inspector.css');
   const block = css.slice(css.lastIndexOf('@media (max-width: 600px)'));

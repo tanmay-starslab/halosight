@@ -3015,6 +3015,7 @@ mod tests {
             (SimFormat::GizmoFire, false),
             (SimFormat::Simba, true),
             (SimFormat::Eagle, true),
+            (SimFormat::Swift, true),
             (SimFormat::Ramses, false),
             (SimFormat::AthenaPP, false),
             (SimFormat::Enzo, false),
@@ -4158,6 +4159,34 @@ mod tests {
         .expect("fresh .cgs-idx should be used for .npz bbox culling");
         assert_eq!(plan.selected_shards, vec![0]);
         assert!(!plan.matching_bricks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_snapshot_shards_swift_virtual_and_numbered_shards() {
+        let dir = make_temp_dir("swift_virtual_shards");
+        let virtual_master = dir.join("flamingo_0077.hdf5");
+        let shard0 = dir.join("flamingo_0077.0.hdf5");
+        let shard1 = dir.join("flamingo_0077.1.hdf5");
+        let shard2 = dir.join("flamingo_0077.2.hdf5");
+        for p in [&virtual_master, &shard0, &shard1, &shard2] {
+            let mut f = fs::File::create(p).unwrap();
+            f.write_all(crate::io::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+
+        let dir_set = resolve_snapshot_shards(&dir).unwrap();
+        assert_eq!(dir_set.format, FileFormat::Hdf5);
+        assert!(dir_set.is_multifile);
+        assert_eq!(dir_set.display_name, "flamingo_0077");
+        assert_eq!(dir_set.shard_indices, vec![0, 1, 2]);
+        assert_eq!(dir_set.shards, vec![shard0.clone(), shard1.clone(), shard2.clone()]);
+        assert!(dir_set.incomplete_reason().is_none());
+
+        let shard_set = resolve_snapshot_shards(&shard0).unwrap();
+        assert_eq!(shard_set.shards, dir_set.shards);
+        assert_eq!(shard_set.shard_indices, vec![0, 1, 2]);
 
         let _ = fs::remove_dir_all(&dir);
     }

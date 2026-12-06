@@ -9,7 +9,7 @@ import { iconSvg } from './IconSprite';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { ModalFocusTrap, getModalFocusableElements } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -95,6 +95,13 @@ interface CigaleEngineStatus {
   external_version: string | null;
   export_format: string;
   mode: string;
+  env_group?: string | null;
+}
+
+interface CigaleUpstreamSedPoint {
+  lambda_obs_um: number;
+  f_nu_mjy?: number;
+  nu_l_nu_total_lsun?: number;
 }
 
 interface CigaleUpstreamResult {
@@ -102,8 +109,169 @@ interface CigaleUpstreamResult {
   engine_mode: EngineProvenanceMode;
   package?: string;
   version?: string;
-  summary?: Record<string, string | number>;
+  summary?: Record<string, string | number | boolean>;
+  sed?: CigaleUpstreamSedPoint[];
+  photometry?: Array<{ band: string; f_nu_mjy: number }>;
   error?: string;
+}
+
+export interface CigaleUploadedSedPoint {
+  lambdaRestUm: number;
+  nuLnuLsun: number;
+  nuLnuErrLsun: number | null;
+  label?: string;
+}
+
+export interface CigaleLegendPlacement {
+  label: string;
+  color: string;
+  x: number;
+  y: number;
+  swatchX: number;
+}
+
+const C_UM_S = 2.99792458e14;
+const MPC_M = 3.085677581491367e22;
+const L_SUN_W = 3.828e26;
+
+/**
+ * Convert user-uploaded photometry/SED rows into rest-frame `(lambdaRestUm, nuLnuLsun)` points
+ * suitable for overlaying on the CIGALE SED plot.
+ */
+export function extractUploadedPhotometryPoints(
+  dataset: UploadedToolkitDataset | null,
+  redshift: number,
+  luminosityDistanceMpc: number,
+): CigaleUploadedSedPoint[] {
+  if (!dataset || !Array.isArray(dataset.rows) || dataset.rows.length === 0) return [];
+  const onePlusZ = Math.max(1.0 + (Number.isFinite(redshift) && redshift >= 0 ? redshift : 0), 1.0);
+  const dlM = Number.isFinite(luminosityDistanceMpc) && luminosityDistanceMpc > 0
+    ? luminosityDistanceMpc * MPC_M
+    : 0;
+  const areaOverLsun = dlM > 0 ? (4 * Math.PI * dlM * dlM) / L_SUN_W : 0;
+
+  const points: CigaleUploadedSedPoint[] = [];
+  for (const row of dataset.rows) {
+    if (!row || typeof row !== 'object') continue;
+    const lowerMap = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(row)) {
+      lowerMap.set(k.trim().toLowerCase(), v);
+    }
+    const readNum = (...keys: string[]): number | null => {
+      for (const k of keys) {
+        const raw = lowerMap.get(k);
+        if (raw === null || raw === undefined || raw === '') continue;
+        const n = typeof raw === 'number' ? raw : Number(raw);
+        if (Number.isFinite(n)) return n;
+      }
+      return null;
+    };
+
+    let lambdaRestUm = readNum('lambda_rest_um', 'wavelength_rest_um', 'rest_wavelength_um');
+    let lambdaObsUm = readNum('lambda_obs_um', 'wavelength_um', 'lambda_um', 'wavelength');
+    if (lambdaObsUm === null) {
+      const lamNm = readNum('wavelength_nm', 'lambda_nm');
+      if (lamNm !== null) lambdaObsUm = lamNm * 1e-3;
+    }
+    if (lambdaObsUm === null) {
+      const lamA = readNum('wavelength_a', 'lambda_a', 'wavelength_angstrom');
+      if (lamA !== null) lambdaObsUm = lamA * 1e-4;
+    }
+    if (lambdaRestUm === null && lambdaObsUm !== null && lambdaObsUm > 0) {
+      lambdaRestUm = lambdaObsUm / onePlusZ;
+    }
+    if (lambdaObsUm === null && lambdaRestUm !== null && lambdaRestUm > 0) {
+      lambdaObsUm = lambdaRestUm * onePlusZ;
+    }
+    if (lambdaRestUm === null || lambdaRestUm <= 0 || lambdaObsUm === null || lambdaObsUm <= 0) {
+      continue;
+    }
+
+    let nuLnuLsun = readNum('nu_l_nu_lsun', 'nu_l_nu_total_lsun', 'nu_l_nu', 'nulnu_lsun');
+    let nuLnuErrLsun = readNum('nu_l_nu_err_lsun', 'nu_l_nu_err', 'nulnu_err_lsun');
+    if (nuLnuLsun === null) {
+      const fnuMjy = readNum('f_nu_mjy', 'flux_mjy', 'fnu_mjy', 'flux', 'f_nu');
+      if (fnuMjy !== null && fnuMjy > 0 && areaOverLsun > 0) {
+        const nuObsHz = C_UM_S / lambdaObsUm;
+        const nuFnuWm2 = nuObsHz * fnuMjy * 1e-29;
+        nuLnuLsun = areaOverLsun * nuFnuWm2;
+        const fnuErrMjy = readNum('f_nu_err_mjy', 'flux_err_mjy', 'fnu_err_mjy', 'flux_err', 'err', 'sigma');
+        if (fnuErrMjy !== null && fnuErrMjy > 0) {
+          nuLnuErrLsun = areaOverLsun * (nuObsHz * fnuErrMjy * 1e-29);
+        }
+      }
+    }
+    if (nuLnuLsun === null || !Number.isFinite(nuLnuLsun) || nuLnuLsun <= 0) continue;
+    const rawBand = lowerMap.get('band') ?? lowerMap.get('filter');
+    points.push({
+      lambdaRestUm,
+      nuLnuLsun,
+      nuLnuErrLsun: nuLnuErrLsun !== null && Number.isFinite(nuLnuErrLsun) && nuLnuErrLsun > 0 ? nuLnuErrLsun : null,
+      label: typeof rawBand === 'string' && rawBand.trim() ? rawBand.trim() : undefined,
+    });
+  }
+  return points;
+}
+
+/**
+ * Compute wrapped right-aligned multi-row legend positions strictly inside `[plotLeft, plotLeft + plotWidth]`.
+ */
+export function layoutCigaleLegend(
+  items: readonly [string, string, boolean][],
+  plotLeft: number,
+  plotTop: number,
+  plotWidth: number,
+  measureWidth: (label: string) => number,
+): CigaleLegendPlacement[] {
+  const margin = 8;
+  const swatchW = 8;
+  const swatchGap = 4;
+  const itemGap = 12;
+  const rowHeight = 14;
+  const minX = plotLeft + margin;
+  const rightEdge = plotLeft + Math.max(plotWidth, margin * 2) - margin;
+
+  const visible = items.filter(([, , show]) => show);
+  const rows: Array<Array<{ label: string; color: string; tw: number; totalW: number }>> = [];
+  let currentRow: Array<{ label: string; color: string; tw: number; totalW: number }> = [];
+  let currentWidth = 0;
+  const maxRowWidth = Math.max(rightEdge - minX, 40);
+
+  for (const [label, color] of visible) {
+    const tw = Math.max(0, measureWidth(label));
+    const totalW = swatchW + swatchGap + tw;
+    const needed = currentRow.length === 0 ? totalW : currentWidth + itemGap + totalW;
+    if (currentRow.length > 0 && needed > maxRowWidth) {
+      rows.push(currentRow);
+      currentRow = [{ label, color, tw, totalW }];
+      currentWidth = totalW;
+    } else {
+      currentRow.push({ label, color, tw, totalW });
+      currentWidth = needed;
+    }
+  }
+  if (currentRow.length > 0) rows.push(currentRow);
+
+  const placements: CigaleLegendPlacement[] = [];
+  rows.forEach((row, rowIdx) => {
+    const rowWidth =
+      row.reduce((acc, item) => acc + item.totalW, 0) + itemGap * Math.max(0, row.length - 1);
+    let cursor = Math.max(minX, rightEdge - rowWidth);
+    const y = plotTop + 14 + rowIdx * rowHeight;
+    for (const item of row) {
+      const swatchX = Math.max(minX, cursor);
+      const labelRightX = Math.min(rightEdge, swatchX + swatchW + swatchGap + item.tw);
+      placements.push({
+        label: item.label,
+        color: item.color,
+        x: labelRightX,
+        y,
+        swatchX,
+      });
+      cursor = labelRightX + itemGap;
+    }
+  });
+  return placements;
 }
 
 export interface CigaleToolkitModalOptions {
@@ -229,10 +397,47 @@ interface CigalePlotPalette {
   dust: string;
   agn: string;
   radio: string;
+  uploaded: string;
+  upstream: string;
 }
 
-function getPlotPalette(): CigalePlotPalette {
-  const isLight = store.get().theme === 'light';
+export function getPlotPalette(): CigalePlotPalette {
+  const { theme, colorblindSafe } = store.get();
+  const isLight = theme === 'light';
+  if (colorblindSafe) {
+    // Okabe-Ito colorblind-safe categorical palette
+    return isLight
+      ? {
+          bg: '#fcfcf9',
+          grid: 'rgba(17, 19, 24, 0.11)',
+          border: 'rgba(17, 19, 24, 0.24)',
+          text: '#111318',
+          textMuted: '#4b515e',
+          total: '#111318',
+          stellarInt: '#64748b',
+          stellarAtt: '#0072b2',
+          dust: '#d55e00',
+          agn: '#cc79a7',
+          radio: '#009e73',
+          uploaded: '#e69f00',
+          upstream: '#56b4e9',
+        }
+      : {
+          bg: '#0c0d12',
+          grid: 'rgba(255, 255, 255, 0.09)',
+          border: 'rgba(255, 255, 255, 0.22)',
+          text: '#f4f5f7',
+          textMuted: '#a1a8b8',
+          total: '#f8fafc',
+          stellarInt: '#94a3b8',
+          stellarAtt: '#56b4e9',
+          dust: '#e69f00',
+          agn: '#cc79a7',
+          radio: '#009e73',
+          uploaded: '#f0e442',
+          upstream: '#0072b2',
+        };
+  }
   if (isLight) {
     return {
       bg: '#fcfcf9',
@@ -246,6 +451,8 @@ function getPlotPalette(): CigalePlotPalette {
       dust: '#c2410c',
       agn: '#7e22ce',
       radio: '#047857',
+      uploaded: '#dc2626',
+      upstream: '#0891b2',
     };
   }
   return {
@@ -260,6 +467,8 @@ function getPlotPalette(): CigalePlotPalette {
     dust: '#fb923c',
     agn: '#c084fc',
     radio: '#34d399',
+    uploaded: '#facc15',
+    upstream: '#22d3ee',
   };
 }
 
@@ -304,8 +513,10 @@ export class CigaleToolkitModal {
   private installBusy = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
+  private upstreamSeq = 0;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
+  private upstreamAbort: AbortController | null = null;
 
   private showTotal = true;
   private showStellarInt = true;
@@ -364,9 +575,7 @@ export class CigaleToolkitModal {
       this.resizeObserver?.observe(this.canvas);
     }
     const dialog = this.el.querySelector<HTMLElement>('.cigale-card') ?? this.el;
-    const firstFocusable = dialog.querySelector<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
+    const firstFocusable = getModalFocusableElements(dialog)[0] ?? null;
     (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.engineChecked) {
@@ -384,6 +593,7 @@ export class CigaleToolkitModal {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
+    this.upstreamSeq += 1;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -392,6 +602,8 @@ export class CigaleToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
     this.el.classList.remove('open');
@@ -416,6 +628,8 @@ export class CigaleToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -468,6 +682,7 @@ export class CigaleToolkitModal {
                 <option value="type1_quasar_host">Type 1 Quasar Host</option>
                 <option value="type2_obscured_agn">Obscured Type 2 AGN</option>
                 <option value="highz_smg">High-z Sub-mm Galaxy</option>
+                <option value="custom" disabled hidden>Custom (Modified)</option>
               </select>
             </div>
 
@@ -702,7 +917,9 @@ export class CigaleToolkitModal {
       if (!param) return;
 
       if (param === 'preset') {
+        if (target.value === 'custom') return;
         const presetId = target.value as CigalePresetId;
+        if (!(presetId in PRESET_DEFAULTS)) return;
         this.params = { ...PRESET_DEFAULTS[presetId] };
         this.syncControls();
         this.scheduleRun();
@@ -720,6 +937,7 @@ export class CigaleToolkitModal {
           (this.params as unknown as Record<string, number>)[param] = num;
         }
       }
+      this.syncPresetIndicator();
       this.syncValueReadouts();
       this.scheduleRun();
     });
@@ -766,7 +984,33 @@ export class CigaleToolkitModal {
     setInput('qIr', this.params.qIr);
     setInput('rAgnRadio', this.params.rAgnRadio);
     this.syncDustControlVisibility();
+    this.syncPresetIndicator();
     this.syncValueReadouts();
+  }
+
+  private syncPresetIndicator(): void {
+    const selectEl = this.el.querySelector<HTMLSelectElement>('#cigale-preset');
+    if (!selectEl) return;
+    const base = PRESET_DEFAULTS[this.params.preset];
+    const matchesPreset =
+      base !== undefined &&
+      this.params.dustModel === base.dustModel &&
+      this.params.agnModel === base.agnModel &&
+      Math.abs(this.params.redshift - base.redshift) < 1e-6 &&
+      Math.abs(this.params.log10Mstar - base.log10Mstar) < 1e-6 &&
+      Math.abs(this.params.sfr - base.sfr) < 1e-6 &&
+      Math.abs(this.params.avMag - base.avMag) < 1e-6 &&
+      Math.abs(this.params.uMin - base.uMin) < 1e-6 &&
+      Math.abs(this.params.alphaDale - base.alphaDale) < 1e-6 &&
+      Math.abs(this.params.fracAgn - base.fracAgn) < 1e-6 &&
+      Math.abs(this.params.viewingAngle - base.viewingAngle) < 1e-6 &&
+      Math.abs(this.params.qIr - base.qIr) < 1e-6 &&
+      Math.abs(this.params.rAgnRadio - base.rAgnRadio) < 1e-6;
+    const customOpt = selectEl.querySelector<HTMLOptionElement>('option[value="custom"]');
+    if (customOpt) {
+      customOpt.hidden = matchesPreset;
+    }
+    selectEl.value = matchesPreset ? this.params.preset : 'custom';
   }
 
   private syncDustControlVisibility(): void {
@@ -830,14 +1074,24 @@ export class CigaleToolkitModal {
     }
   }
 
+  private currentEnvGroup(): string | null {
+    return this.engineStatus?.env_group ?? 'cigale';
+  }
+
   private currentProvenance() {
+    const hasUpstreamSed = Boolean(
+      this.upstreamResult?.ok &&
+        Array.isArray(this.upstreamResult.sed) &&
+        this.upstreamResult.sed.length > 0,
+    );
     return formatEngineProvenance({
       toolkitName: 'CIGALE',
       packageLabel: 'pcigale',
-      envGroup: null,
+      envGroup: this.currentEnvGroup(),
       activeMode: this.activeEngineMode,
       upstreamInstalled: Boolean(this.engineStatus?.external_available),
       upstreamVersion: this.upstreamResult?.version ?? this.engineStatus?.external_version ?? null,
+      upstreamPrefix: hasUpstreamSed ? 'Upstream' : 'Upstream Run (Preview SED)',
     });
   }
 
@@ -884,7 +1138,7 @@ export class CigaleToolkitModal {
     const btn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
     if (btn) btn.disabled = true;
     const res = await triggerToolkitEnvInstall({
-      envGroup: null,
+      envGroup: this.currentEnvGroup(),
       backendId: 'cigale',
       onProgress: (line) => {
         this.statusEl.textContent = `Installing pcigale: ${line.slice(0, 72)}`;
@@ -903,32 +1157,56 @@ export class CigaleToolkitModal {
   }
 
   private async runUpstreamCheck(): Promise<void> {
-    this.statusEl.textContent = 'Running upstream pcigale check...';
+    this.upstreamAbort?.abort();
+    const ctrl = new AbortController();
+    this.upstreamAbort = ctrl;
+    const seq = ++this.upstreamSeq;
+    this.statusEl.textContent = 'Running upstream pcigale...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/cigale/upstream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           pcigale_ini: this.data?.pcigale_ini ?? '',
           redshift: this.params.redshift,
           uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
         }),
       });
+      if (seq !== this.upstreamSeq || ctrl.signal.aborted || !this.openFlag) return;
       const out = (await resp.json()) as CigaleUpstreamResult;
+      if (seq !== this.upstreamSeq || ctrl.signal.aborted || !this.openFlag) return;
       if (resp.ok && out.ok && out.engine_mode === 'upstream') {
         this.upstreamResult = out;
-        this.activeEngineMode = 'upstream';
+        const hasUpstreamRun = Boolean(out.summary?.pcigale_run || (out.sed && out.sed.length > 0));
+        this.activeEngineMode = hasUpstreamRun ? 'upstream' : 'analytical_preview';
         this.renderEngineBadge();
-        this.statusEl.textContent = `Upstream pcigale v${out.version ?? ''}: ${String(out.summary?.pcigale_check ?? 'OK')}`;
+        if (this.data) this.drawSed();
+        const sedNote = out.sed && out.sed.length > 0 ? ` (${out.sed.length} SED pts)` : '';
+        this.statusEl.textContent = `Upstream pcigale v${out.version ?? ''}: ${String(out.summary?.pcigale_run ?? out.summary?.pcigale_check ?? 'OK')}${sedNote}`;
       } else {
+        this.upstreamResult = null;
         this.activeEngineMode = 'analytical_preview';
         this.renderEngineBadge();
         this.statusEl.textContent = out.error ?? 'Upstream pcigale unavailable; Analytical Preview active';
       }
     } catch (err) {
+      if (
+        seq !== this.upstreamSeq ||
+        ctrl.signal.aborted ||
+        !this.openFlag ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
       this.renderEngineBadge();
       this.statusEl.textContent = err instanceof Error ? err.message : 'Upstream pcigale request failed';
+    } finally {
+      if (this.upstreamAbort === ctrl) {
+        this.upstreamAbort = null;
+      }
     }
   }
 
@@ -941,7 +1219,7 @@ export class CigaleToolkitModal {
         toolkit: 'cigale',
         engine_mode: prov.mode,
         engine_label: prov.badgeText,
-        env_group: null,
+        env_group: this.currentEnvGroup(),
         upstream_version: this.upstreamResult?.version ?? this.engineStatus?.external_version ?? null,
         uploaded_file: this.uploadedDataset?.filename ?? null,
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
@@ -958,15 +1236,40 @@ export class CigaleToolkitModal {
   private exportCsv(): void {
     if (!this.data) return;
     exportToolkitCsv(
-      `cigale_${this.params.preset}_photometry.csv`,
-      ['band', 'regime', 'lambda_obs_um', 'f_nu_mjy', 'ab_mag'],
-      this.data.photometry.map((b) => [b.band, b.regime, b.lambda_obs_um, b.f_nu_mjy, b.ab_mag]),
+      `cigale_${this.params.preset}_sed.csv`,
+      [
+        'lambda_rest_um',
+        'lambda_obs_um',
+        'nu_l_nu_total_lsun',
+        'nu_l_nu_stellar_int_lsun',
+        'nu_l_nu_stellar_att_lsun',
+        'nu_l_nu_dust_lsun',
+        'nu_l_nu_agn_lsun',
+        'nu_l_nu_radio_lsun',
+        'f_nu_total_mjy',
+        'attenuation_mag',
+      ],
+      this.data.sed.map((pt) => [
+        pt.lambda_rest_um,
+        pt.lambda_obs_um,
+        pt.nu_l_nu_total_lsun,
+        pt.nu_l_nu_stellar_int_lsun,
+        pt.nu_l_nu_stellar_att_lsun,
+        pt.nu_l_nu_dust_lsun,
+        pt.nu_l_nu_agn_lsun,
+        pt.nu_l_nu_radio_lsun,
+        pt.f_nu_total_mjy,
+        pt.attenuation_mag,
+      ]),
     );
-    this.opts.onNotify?.('Exported CIGALE CSV', `${this.data.photometry.length} photometric bands`);
+    this.opts.onNotify?.('Exported CIGALE SED CSV', `${this.data.sed.length} wavelength points`);
   }
 
   private async runModel(): Promise<void> {
     this.runAbort?.abort();
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
+    this.upstreamSeq += 1;
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     const seq = ++this.reqSeq;
@@ -1001,6 +1304,7 @@ export class CigaleToolkitModal {
       const payload = (await resp.json()) as CigaleResponse;
       if (seq !== this.reqSeq || ctrl.signal.aborted || !this.openFlag) return;
       this.data = payload;
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
       this.renderEngineBadge();
       this.renderResults();
@@ -1099,12 +1403,39 @@ export class CigaleToolkitModal {
     const xMin = -1.0;
     const xMax = 6.0;
 
+    const uploadedPts = extractUploadedPhotometryPoints(
+      this.uploadedDataset,
+      this.data.redshift,
+      this.data.summary.luminosity_distance_mpc,
+    );
+    const upstreamSed =
+      this.upstreamResult?.ok && Array.isArray(this.upstreamResult.sed)
+        ? this.upstreamResult.sed.filter(
+            (pt) =>
+              Number.isFinite(pt.lambda_obs_um) &&
+              pt.lambda_obs_um > 0 &&
+              typeof pt.nu_l_nu_total_lsun === 'number' &&
+              Number.isFinite(pt.nu_l_nu_total_lsun) &&
+              pt.nu_l_nu_total_lsun > 0,
+          )
+        : [];
+
     // Auto-scale Y-axis in log10(nu * L_nu / L_sun)
     let yPeak = 6.0;
     for (const pt of this.data.sed) {
       const m = Math.max(pt.nu_l_nu_total_lsun, pt.nu_l_nu_stellar_int_lsun);
       if (m > 0) {
         yPeak = Math.max(yPeak, Math.log10(m));
+      }
+    }
+    for (const pt of uploadedPts) {
+      if (pt.nuLnuLsun > 0) {
+        yPeak = Math.max(yPeak, Math.log10(pt.nuLnuLsun));
+      }
+    }
+    for (const pt of upstreamSed) {
+      if ((pt.nu_l_nu_total_lsun ?? 0) > 0) {
+        yPeak = Math.max(yPeak, Math.log10(pt.nu_l_nu_total_lsun!));
       }
     }
     const yMax = Math.ceil(yPeak + 0.5);
@@ -1225,6 +1556,60 @@ export class CigaleToolkitModal {
     if (this.showTotal) {
       plotSeries((p) => p.nu_l_nu_total_lsun, pal.total, 2.4);
     }
+
+    // Overlay upstream pcigale SED if present
+    if (upstreamSed.length > 1) {
+      const onePlusZ = Math.max(1.0 + this.data.redshift, 1.0);
+      ctx.save();
+      ctx.strokeStyle = pal.upstream;
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 3]);
+      ctx.beginPath();
+      let started = false;
+      for (const pt of upstreamSed) {
+        const lamRest = pt.lambda_obs_um / onePlusZ;
+        const val = pt.nu_l_nu_total_lsun!;
+        if (val <= Math.pow(10, yMin - 0.5)) {
+          started = false;
+          continue;
+        }
+        const x = toX(lamRest);
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Overlay user-uploaded photometry markers (+ optional vertical error bars)
+    if (uploadedPts.length > 0) {
+      ctx.save();
+      ctx.fillStyle = pal.uploaded;
+      ctx.strokeStyle = pal.text;
+      ctx.lineWidth = 1.25;
+      for (const pt of uploadedPts) {
+        const x = toX(pt.lambdaRestUm);
+        const y = toY(pt.nuLnuLsun);
+        if (pt.nuLnuErrLsun !== null && pt.nuLnuErrLsun > 0) {
+          const yHi = toY(pt.nuLnuLsun + pt.nuLnuErrLsun);
+          const yLo = toY(Math.max(pt.nuLnuLsun - pt.nuLnuErrLsun, Math.pow(10, yMin - 1)));
+          ctx.beginPath();
+          ctx.moveTo(x, yHi);
+          ctx.lineTo(x, yLo);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(x, y, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
     ctx.restore();
 
     // Frame border
@@ -1244,7 +1629,7 @@ export class CigaleToolkitModal {
     ctx.fillText('νLν (L☉)', 0, 0);
     ctx.restore();
 
-    // Compact legend (top-right inside plot)
+    // Wrapped multi-row legend (top-right inside plot, never overflowing pad.left)
     const legendItems: [string, string, boolean][] = [
       ['Total', pal.total, this.showTotal],
       ['Stellar (int)', pal.stellarInt, this.showStellarInt],
@@ -1252,20 +1637,23 @@ export class CigaleToolkitModal {
       ['Dust IR', pal.dust, this.showDust],
       ['AGN Torus', pal.agn, this.showAgn],
       ['Radio', pal.radio, this.showRadio],
+      ['Upstream pcigale', pal.upstream, upstreamSed.length > 1],
+      ['User Data', pal.uploaded, uploadedPts.length > 0],
     ];
-    let lx = pad.left + pw - 10;
-    const ly = pad.top + 14;
     ctx.font = `10.5px ${UI_SANS}`;
     ctx.textAlign = 'right';
-    for (let i = legendItems.length - 1; i >= 0; i--) {
-      const [label, color, visible] = legendItems[i];
-      if (!visible) continue;
-      const tw = ctx.measureText(label).width;
+    const placements = layoutCigaleLegend(
+      legendItems,
+      pad.left,
+      pad.top,
+      pw,
+      (label) => ctx.measureText(label).width,
+    );
+    for (const item of placements) {
       ctx.fillStyle = pal.text;
-      ctx.fillText(label, lx, ly);
-      ctx.fillStyle = color;
-      ctx.fillRect(lx - tw - 12, ly - 6, 8, 3);
-      lx -= tw + 22;
+      ctx.fillText(item.label, item.x, item.y);
+      ctx.fillStyle = item.color;
+      ctx.fillRect(item.swatchX, item.y - 6, 8, 3);
     }
   }
 }

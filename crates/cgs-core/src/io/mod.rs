@@ -257,6 +257,7 @@ fn sim_code_from_sim_format(fmt: crate::snapshot::SimFormat) -> SimCodeKind {
         SimFormat::GizmoFire => SimCodeKind::GizmoFire,
         SimFormat::Simba => SimCodeKind::Simba,
         SimFormat::Eagle => SimCodeKind::Eagle,
+        SimFormat::Swift => SimCodeKind::Swift,
         SimFormat::AthenaPP => SimCodeKind::AthenaGrid,
         SimFormat::Ramses => SimCodeKind::RamsesAmr,
         SimFormat::Enzo => SimCodeKind::EnzoGrid,

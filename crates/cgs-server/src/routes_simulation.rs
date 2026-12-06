@@ -1745,7 +1745,7 @@ fn inspect_simulation_blocking(
                     schema_refs.extend(bh_prefixed.iter().map(String::as_str));
                     let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
                     let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
-                    let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name"]
+                    let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name", "code_name"]
                         .into_iter()
                         .filter_map(|k| bridge_json.get(k).and_then(|v| v.as_str()))
                         .filter(|s| !s.is_empty())
