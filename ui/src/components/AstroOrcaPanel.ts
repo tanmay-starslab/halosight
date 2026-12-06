@@ -788,6 +788,7 @@ export interface AstroOrcaPanelOptions {
   onNotify?: (title: string, subtitle?: string) => void;
   onDagCountChange?: (count: number) => void;
   floatingWindowManager?: FloatingWindowManager;
+  onBeforeFloat?: () => void;
   onFloatChange?: (floated: boolean) => void;
   onViewInWorkers?: (target: DagNodeHandoffTarget) => void;
   onOpenSlurmTab?: (target: DagNodeHandoffTarget) => void;
@@ -799,6 +800,7 @@ export class AstroOrcaPanel {
   private readonly onNotify?: (title: string, subtitle?: string) => void;
   private readonly onDagCountChange?: (count: number) => void;
   private readonly windowManager: FloatingWindowManager;
+  private readonly onBeforeFloat?: () => void;
   private readonly onFloatChange?: (floated: boolean) => void;
   private readonly onViewInWorkers?: (target: DagNodeHandoffTarget) => void;
   private readonly onOpenSlurmTab?: (target: DagNodeHandoffTarget) => void;
@@ -832,6 +834,7 @@ export class AstroOrcaPanel {
     this.onNotify = options.onNotify;
     this.onDagCountChange = options.onDagCountChange;
     this.windowManager = options.floatingWindowManager ?? defaultFloatingWindowManager;
+    this.onBeforeFloat = options.onBeforeFloat;
     this.onFloatChange = options.onFloatChange;
     this.onViewInWorkers = options.onViewInWorkers;
     this.onOpenSlurmTab = options.onOpenSlurmTab;
@@ -985,6 +988,7 @@ export class AstroOrcaPanel {
    * window so users can position it right next to the 3D Render Studio.
    */
   floatStudio(): FloatingWindowHandle | null {
+    this.onBeforeFloat?.();
     if (this.floatingHandle) {
       this.floatingHandle.restore();
       this.floatingHandle.focus();
@@ -1490,6 +1494,7 @@ export class AstroOrcaPanel {
       'Bring the floating Visual Science DAG Studio window to the front',
     );
     focusBtn.addEventListener('click', () => {
+      this.onBeforeFloat?.();
       this.floatingHandle?.restore();
       this.floatingHandle?.focus();
     });

@@ -25,6 +25,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
+import type { FloatingWindowManager } from './FloatingWindowManager';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 import { WorkerSupervisorPanel } from './WorkerSupervisorPanel';
 import type { WorkerRecord } from './WorkerSupervisorPanel';
@@ -374,6 +375,7 @@ export interface AgentDashboardModalOptions {
   onClose?: () => void;
   onToggleFloatingTerminal?: () => void;
   getToolAllowlist?: () => Record<AiToolId, boolean>;
+  floatingWindowManager?: FloatingWindowManager;
 }
 
 export type ToolAllowlistCheckResult =
@@ -797,6 +799,7 @@ export class AgentDashboardModal {
   private readonly onClose?: () => void;
   private readonly onToggleFloatingTerminal?: () => void;
   private readonly getToolAllowlist: () => Record<AiToolId, boolean>;
+  private readonly windowManager?: FloatingWindowManager;
   private terminalPanel: TerminalWorkbenchPanel | null = null;
   private floatingTerminalDrawer: TerminalWorkbenchDrawer | null = null;
 
@@ -876,10 +879,17 @@ export class AgentDashboardModal {
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
     this.onToggleFloatingTerminal = options.onToggleFloatingTerminal;
+    this.windowManager = options.floatingWindowManager;
     this.orcaPanel = new AstroOrcaPanel({
       apiBase: this.apiBase,
       fetchImpl: this.fetchImpl,
       onNotify: this.onNotify,
+      floatingWindowManager: this.windowManager,
+      onBeforeFloat: () => {
+        if (this.openState) {
+          this.close({ silent: true, restoreFocus: false });
+        }
+      },
       onDagCountChange: (count) => {
         this.orcaDagCount = count;
         if (this.openState && !this.destroyed) this.renderNav();
@@ -1241,7 +1251,7 @@ export class AgentDashboardModal {
     this.execBusy = false;
   }
 
-  close(opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.el.setAttribute('aria-hidden', 'true');
@@ -1257,7 +1267,7 @@ export class AgentDashboardModal {
     if (!opts?.silent) {
       this.onClose?.();
     }
-    if (this.openerEl && document.contains(this.openerEl)) {
+    if (opts?.restoreFocus !== false && this.openerEl && document.contains(this.openerEl)) {
       this.openerEl.focus();
     }
     this.openerEl = null;
@@ -1319,7 +1329,18 @@ export class AgentDashboardModal {
         apiBase: this.apiBase,
         fetchImpl: this.fetchImpl,
         mode: 'embedded',
+        floatingWindowManager: this.windowManager,
         onNotify: this.onNotify,
+        onBeforeFloat: () => {
+          if (this.openState) {
+            this.close({ silent: true, restoreFocus: false });
+          }
+        },
+        onFloatChange: (floated) => {
+          if (!floated && this.openState && !this.destroyed && this.activeTab === 'terminal') {
+            this.renderBody();
+          }
+        },
         onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),
       });
     }
@@ -1621,7 +1642,7 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'workers') {
       this.workerPanel?.unmount();
     }
-    if (this.activeTab !== 'terminal') {
+    if (this.activeTab !== 'terminal' && !this.terminalPanel?.isFloated()) {
       this.terminalPanel?.pausePolling();
     }
 
@@ -1632,6 +1653,16 @@ export class AgentDashboardModal {
       return;
     }
     if (this.activeTab === 'orchestrator' && this.orcaPanel.isMountedIn(this.bodyEl)) {
+      this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+      this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
+      return;
+    }
+    if (
+      this.activeTab === 'terminal' &&
+      this.terminalPanel &&
+      !this.terminalPanel.isFloated() &&
+      this.terminalPanel.el.parentNode === this.bodyEl
+    ) {
       this.bodyEl.setAttribute('data-active-tab', this.activeTab);
       this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
       return;
@@ -1692,6 +1723,46 @@ export class AgentDashboardModal {
 
   private renderTerminalPane(): void {
     const panel = this.ensureTerminalPanel();
+    if (panel.isFloated()) {
+      const card = document.createElement('section');
+      card.className = 'agent-ws-card tw-floated-placeholder';
+      card.setAttribute('data-terminal-floated-placeholder', '');
+      card.setAttribute('aria-label', 'Floating Science Terminal Status');
+
+      const title = document.createElement('h4');
+      title.textContent = 'Science Terminal Workbench is Floating';
+
+      const desc = document.createElement('p');
+      desc.className = 'agent-ws-muted';
+      desc.textContent =
+        'The live terminal workbench is active in a floating window alongside the 3D Render Studio.';
+
+      const actions = document.createElement('div');
+      actions.className = 'agent-ws-card-actions';
+
+      const focusBtn = document.createElement('button');
+      focusBtn.type = 'button';
+      focusBtn.className = 'agent-ws-btn is-primary';
+      focusBtn.textContent = 'Focus Floating Window';
+      focusBtn.setAttribute('data-terminal-focus-float', '');
+      focusBtn.addEventListener('click', () => {
+        panel.focusFloatingWindow();
+      });
+
+      const dockBtn = document.createElement('button');
+      dockBtn.type = 'button';
+      dockBtn.className = 'agent-ws-btn';
+      dockBtn.textContent = 'Dock Back Here';
+      dockBtn.setAttribute('data-terminal-dock-here', '');
+      dockBtn.addEventListener('click', () => {
+        panel.toggleFloatWindow();
+      });
+
+      actions.append(focusBtn, dockBtn);
+      card.append(title, desc, actions);
+      this.bodyEl.append(card);
+      return;
+    }
     this.bodyEl.append(panel.el);
     if (!this.suppressNextTerminalAutoRefresh) {
       void panel.refresh().then(() => {
