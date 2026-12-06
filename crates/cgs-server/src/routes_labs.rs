@@ -1011,6 +1011,7 @@ pub mod toolkit_upload_api {
     static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
     const ALLOWED_TOOLKITS: &[&str] = &[
+        "athena",
         "cloudy",
         "skirt",
         "radmc3d",
@@ -1023,8 +1024,8 @@ pub mod toolkit_upload_api {
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
-        ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".tsv", ".dat", ".txt", ".in", ".ovr",
-        ".ski", ".inp", ".cfg", ".nml", ".par", ".param",
+        ".athdf", ".hdf5", ".h5", ".fits", ".fit", ".fits.gz", ".csv", ".tsv", ".dat", ".txt", ".in",
+        ".ovr", ".ski", ".inp", ".cfg", ".nml", ".par", ".param", ".ini", ".mhd",
     ];
 
     #[derive(Debug, Deserialize)]
@@ -1108,7 +1109,10 @@ pub mod toolkit_upload_api {
     }
 
     fn classify_format(filename_lower: &str) -> &'static str {
-        if filename_lower.ends_with(".hdf5") || filename_lower.ends_with(".h5") {
+        if filename_lower.ends_with(".hdf5")
+            || filename_lower.ends_with(".h5")
+            || filename_lower.ends_with(".athdf")
+        {
             "hdf5"
         } else if filename_lower.ends_with(".fits.gz") {
             "fits_gz"
@@ -1128,7 +1132,11 @@ pub mod toolkit_upload_api {
             "radmc3d_inp"
         } else if filename_lower.ends_with(".cfg") || filename_lower.ends_with(".nml") {
             "rascas_cfg"
-        } else if filename_lower.ends_with(".param") || filename_lower.ends_with(".par") {
+        } else if filename_lower.ends_with(".param")
+            || filename_lower.ends_with(".par")
+            || filename_lower.ends_with(".ini")
+            || filename_lower.ends_with(".mhd")
+        {
             "param_file"
         } else {
             "ascii_table"
@@ -1415,7 +1423,7 @@ pub mod toolkit_upload_api {
                 detected.insert("grains".to_string(), Value::from(true));
             }
 
-            // Key = Value style (RADMC-3D radmc3d.inp, RASCAS .cfg/.nml, AREPO param.txt)
+            // Key = Value style (RADMC-3D radmc3d.inp, RASCAS .cfg/.nml, AREPO param.txt, Athena++ athinput / PLUTO pluto.ini)
             let kv: Option<(&str, &str)> = if let Some((k, v)) = trimmed.split_once('=') {
                 Some((k.trim(), v.trim().trim_matches('"').trim_matches('\'')))
             } else if tokens.len() >= 2 && (format == "param_file" || format == "ascii_table") {
@@ -1509,8 +1517,42 @@ pub mod toolkit_upload_api {
                             "inclination" | "inclination_deg" => {
                                 detected.insert("inclination_deg".to_string(), Value::from(num));
                             }
+                            "nx1" if num >= 16.0 => {
+                                detected.insert("nx1".to_string(), Value::from(num.round() as u64));
+                            }
+                            "nx2" if num >= 1.0 => {
+                                detected.insert("nx2".to_string(), Value::from(num.round() as u64));
+                            }
+                            "gamma" if (1.05..=2.5).contains(&num) => {
+                                detected.insert("gamma".to_string(), Value::from(num));
+                            }
+                            "cfl_number" | "cfl" if (0.05..=0.8).contains(&num) => {
+                                detected.insert("cfl".to_string(), Value::from(num));
+                            }
+                            "tlim" | "tstop" | "t_end" if (0.005..=2.5).contains(&num) => {
+                                detected.insert("t_end".to_string(), Value::from(num));
+                            }
+                            "nlim" | "max_steps" if (1.0..=2000.0).contains(&num) => {
+                                detected.insert("max_steps".to_string(), Value::from(num.round() as u64));
+                            }
+                            "b0" | "b0_field" if (-5.0..=5.0).contains(&num) => {
+                                detected.insert("b0".to_string(), Value::from(num));
+                            }
+                            "amp" | "perturbation" if (0.0..=5.0).contains(&num) => {
+                                detected.insert("perturbation".to_string(), Value::from(num));
+                            }
                             _ => {}
                         }
+                    }
+                } else if !v_clean.is_empty() {
+                    match k_lower.as_str() {
+                        "preset" | "preset_id" | "problem_id" => {
+                            detected.insert("preset".to_string(), Value::from(v_clean));
+                        }
+                        "solver" => {
+                            detected.insert("riemann_solver".to_string(), Value::from(v_clean.to_ascii_lowercase()));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1630,6 +1672,7 @@ pub mod toolkit_upload_api {
     groups = []
     datasets = []
     header_attrs = {}
+    athena_attrs = {}
 
     def _scalar(val):
         if hasattr(val, "tolist"):
@@ -1649,6 +1692,9 @@ pub mod toolkit_upload_api {
             for key in ("Redshift", "Time", "BoxSize", "HubbleParam", "Omega0", "OmegaLambda", "NumPart_Total", "NumFilesPerSnapshot"):
                 if key in hdr:
                     header_attrs[key] = _scalar(hdr[key])
+        for key in ("Time", "NumCycles", "RootGridSize", "RootGridX1", "RootGridX2", "RootGridX3", "MeshBlockSize", "NumMeshBlocks", "VariableNames", "DatasetNames", "Coordinates", "MaxLevel"):
+            if key in f.attrs:
+                athena_attrs[key] = _scalar(f.attrs[key])
         def _visit(name, obj):
             if len(datasets) >= 24:
                 return
@@ -1665,6 +1711,7 @@ pub mod toolkit_upload_api {
         "groups": groups,
         "datasets": datasets,
         "header_attrs": header_attrs,
+        "athena_attrs": athena_attrs,
     }))
     "#;
 
@@ -1833,6 +1880,34 @@ pub mod toolkit_upload_api {
             }
             if let Some(npt) = hdr.get("NumPart_Total") {
                 detected.insert("num_part_total".to_string(), npt.clone());
+            }
+        }
+        if let Some(ath) = val.get("athena_attrs").and_then(Value::as_object) {
+            if let Some(t) = ath.get("Time").and_then(Value::as_f64) {
+                if t.is_finite() {
+                    detected.insert("time_code".to_string(), Value::from(t));
+                }
+            }
+            if let Some(cyc) = ath.get("NumCycles").and_then(Value::as_u64) {
+                detected.insert("cycle".to_string(), Value::from(cyc));
+            }
+            if let Some(nmb) = ath.get("NumMeshBlocks").and_then(Value::as_u64) {
+                detected.insert("num_meshblocks".to_string(), Value::from(nmb));
+            }
+            if let Some(coords) = ath.get("Coordinates").and_then(Value::as_str) {
+                detected.insert("coordinates".to_string(), Value::from(coords));
+            }
+            if let Some(rgs) = ath.get("RootGridSize").and_then(Value::as_array) {
+                detected.insert("root_grid_size".to_string(), Value::Array(rgs.clone()));
+                if let Some(nx1) = rgs.first().and_then(Value::as_u64) {
+                    detected.insert("nx1".to_string(), Value::from(nx1));
+                }
+                if let Some(nx2) = rgs.get(1).and_then(Value::as_u64) {
+                    detected.insert("nx2".to_string(), Value::from(nx2));
+                }
+            }
+            if let Some(vars) = ath.get("VariableNames") {
+                detected.insert("variable_names".to_string(), vars.clone());
             }
         }
 
@@ -2214,7 +2289,43 @@ pub mod toolkit_upload_api {
             assert_eq!(col_h5_val["toolkit"], "colossus");
             assert_eq!(col_h5_val["format"], "hdf5");
 
-            // 9. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
+            // 9. Athena++ .athdf magic check + athinput / pluto.ini parameter extraction
+            let mut athdf_bytes = b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00".to_vec();
+            athdf_bytes.extend_from_slice(&[0u8; 32]);
+            let athdf_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=athena&filename=blast.out1.00010.athdf")
+                .body(Body::from(athdf_bytes))
+                .unwrap();
+            let athdf_resp = app.clone().oneshot(athdf_req).await.unwrap();
+            assert_eq!(athdf_resp.status(), StatusCode::OK);
+            let aval: Value =
+                serde_json::from_slice(&athdf_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(aval["format"], "hdf5");
+            assert_eq!(aval["toolkit"], "athena");
+
+            let athinput_body = "<job>\nproblem_id = brio_wu_mhd\n<time>\ncfl_number = 0.35\nnlim = 750\ntlim = 0.15\n<mesh>\nnx1 = 256\nnx2 = 1\n<hydro>\ngamma = 2.0\n<problem>\nb0 = 0.75\namp = 0.05\n";
+            let ath_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=athena&filename=athinput.mhd")
+                .body(Body::from(athinput_body))
+                .unwrap();
+            let ath_resp = app.clone().oneshot(ath_req).await.unwrap();
+            assert_eq!(ath_resp.status(), StatusCode::OK);
+            let pval: Value =
+                serde_json::from_slice(&ath_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(pval["detected_params"]["nx1"], 256);
+            assert_eq!(pval["detected_params"]["gamma"], 2.0);
+            assert_eq!(pval["detected_params"]["cfl"], 0.35);
+            assert_eq!(pval["detected_params"]["t_end"], 0.15);
+            assert_eq!(pval["detected_params"]["max_steps"], 750);
+            assert_eq!(pval["detected_params"]["b0"], 0.75);
+            assert_eq!(pval["detected_params"]["perturbation"], 0.05);
+            assert_eq!(pval["detected_params"]["preset"], "brio_wu_mhd");
+
+            // 10. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
             let csv_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")

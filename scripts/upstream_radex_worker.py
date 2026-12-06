@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import io
 import json
@@ -314,6 +315,27 @@ def _compute_observed_comparison(
     }
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def _select_colliders(available_partners: list[str], n_h2_m3: float) -> dict[str, float]:
     """Map total H2 collider density onto the LAMDA datafile's collider keys."""
     if "H2" in available_partners:
@@ -334,6 +356,11 @@ def _select_colliders(available_partners: list[str], n_h2_m3: float) -> dict[str
 
 def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
     """Execute real upstream `pythonradex` radiative transfer solver."""
+    with contextlib.redirect_stdout(sys.stderr):
+        return _run_upstream_pythonradex_inner(req)
+
+
+def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
     import pythonradex
     from pythonradex import helpers as pr_helpers
     from pythonradex.radiative_transfer import Source
@@ -417,9 +444,9 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
         source.solve_radiative_transfer()
 
         rad_trans = source.emitting_molecule.rad_transitions
-        level_pop = [float(x) for x in source.level_pop]
-        taus = [float(x) for x in source.tau_nu0_individual_transitions]
-        texs = [float(x) for x in source.Tex]
+        level_pop = [_finite_float(x, 0.0) for x in source.level_pop]
+        taus = [_finite_float(x, 0.0) for x in source.tau_nu0_individual_transitions]
+        texs = [_finite_float(x, t_bg_k) for x in source.Tex]
         j_report = (
             min(len(rad_trans), 20)
             if isinstance(custom_lamda, str) and custom_lamda.strip()
@@ -433,29 +460,30 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
         peak_t_r = float("-inf")
 
         for idx, tr in enumerate(rad_trans):
-            nu_hz = float(getattr(tr, "nu0", getattr(tr, "Delta_E_over_h", 0.0)))
+            nu_hz = _finite_float(getattr(tr, "nu0", getattr(tr, "Delta_E_over_h", 0.0)), 0.0)
             freq_ghz = nu_hz / 1.0e9
-            a21 = float(tr.A21)
+            a21 = _finite_float(tr.A21, 0.0)
             up_idx = int(tr.up.index)
             low_idx = int(tr.low.index)
-            g_u = float(tr.up.g)
-            g_l = float(tr.low.g)
-            e_up_k = float(tr.up.E) / 1.380649e-23
+            g_u = _finite_float(tr.up.g, 1.0)
+            g_l = _finite_float(tr.low.g, 1.0)
+            e_up_k = _finite_float(tr.up.E, 0.0) / 1.380649e-23
             pop_u = level_pop[up_idx] if up_idx < len(level_pop) else 0.0
             pop_l = level_pop[low_idx] if low_idx < len(level_pop) else 0.0
             tau = taus[idx] if idx < len(taus) else 0.0
-            beta = _escape_prob_value(geom_key, tau)
+            beta = _finite_float(_escape_prob_value(geom_key, tau), 1.0)
 
             t_nu = H_OVER_K * nu_hz
             x_bg = min(max(t_nu / max(t_bg_k, 1.0e-6), 1.0e-8), 500.0)
             n_bg = 0.0 if x_bg > 400.0 else 1.0 / math.expm1(x_bg)
 
-            cooling_rate = (
+            cooling_rate = _finite_float(
                 H_PLANCK_CGS
                 * nu_hz
                 * a21
                 * beta
-                * (pop_u * (1.0 + n_bg) - pop_l * (g_u / g_l) * n_bg)
+                * (pop_u * (1.0 + n_bg) - pop_l * (g_u / max(g_l, 1.0e-12)) * n_bg),
+                0.0,
             )
             total_cooling += cooling_rate
 
@@ -463,10 +491,10 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
                 continue
 
             j_bg = _planck_j_nu_k(nu_hz, t_bg_k)
-            tau_coeff = (c3_over_8pi / (nu_hz**3)) * a21 * n_mol_over_gauss_dv
-            t_r_k = _compute_tr_k(t_nu, tau_coeff, tau, pop_u, pop_l, g_u, g_l, j_bg)
-            w_k_kms = w_prefactor * t_r_k
-            surface_flux_cgs = flux_prefactor * (nu_hz**3) * t_r_k
+            tau_coeff = (c3_over_8pi / max(nu_hz**3, 1.0e-30)) * a21 * n_mol_over_gauss_dv
+            t_r_k = _finite_float(_compute_tr_k(t_nu, tau_coeff, tau, pop_u, pop_l, g_u, g_l, j_bg), 0.0)
+            w_k_kms = _finite_float(w_prefactor * t_r_k, 0.0)
+            surface_flux_cgs = _finite_float(flux_prefactor * (nu_hz**3) * t_r_k, 0.0)
 
             t_ex_raw = texs[idx] if idx < len(texs) else t_bg_k
             t_ex_k = float(min(max(t_ex_raw, -1.0e4), 1.0e5)) if math.isfinite(t_ex_raw) else 0.0
@@ -483,9 +511,9 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
                         if int(ct.up.index) == up_idx:
                             c_val = ct.coeffs(t_kin_k)
                             k21 = float(c_val[0]) if isinstance(c_val, (list, tuple)) else float(c_val)
-                            k_down_sum += k21 * 1.0e6
-            n_crit_cm3 = (a21 / k_down_sum) if k_down_sum > 0.0 else 0.0
-            n_eff_cm3 = beta * n_crit_cm3
+                            k_down_sum += _finite_float(k21, 0.0) * 1.0e6
+            n_crit_cm3 = _finite_float((a21 / k_down_sum) if k_down_sum > 0.0 else 0.0, 0.0)
+            n_eff_cm3 = _finite_float(beta * n_crit_cm3, 0.0)
 
             j_up_disp = idx + 1
             j_low_disp = idx
@@ -502,7 +530,7 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
                 "j_lower": j_low_disp,
                 "label": label,
                 "freq_ghz": freq_ghz,
-                "wavelength_um": (C_LIGHT_CGS / nu_hz) * 1.0e4,
+                "wavelength_um": _finite_float((C_LIGHT_CGS / nu_hz) * 1.0e4, 0.0) if nu_hz > 0.0 else 0.0,
                 "e_up_k": e_up_k,
                 "einstein_a_s_inv": a21,
                 "n_crit_cm3": n_crit_cm3,
@@ -519,18 +547,20 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
             })
 
         j10 = transitions[0]
-        r21_ratio = (
+        r21_ratio = _finite_float(
             transitions[1]["integrated_intensity_k_kms"] / j10["integrated_intensity_k_kms"]
             if len(transitions) >= 2 and abs(j10["integrated_intensity_k_kms"]) > 1.0e-12
-            else 0.0
+            else 0.0,
+            0.0,
         )
-        r31_ratio = (
+        r31_ratio = _finite_float(
             transitions[2]["integrated_intensity_k_kms"] / j10["integrated_intensity_k_kms"]
             if len(transitions) >= 3 and abs(j10["integrated_intensity_k_kms"]) > 1.0e-12
-            else 0.0
+            else 0.0,
+            0.0,
         )
-        pop_sum = float(sum(level_pop))
-        eff_z = max(0.0, (t_bg_k / 2.7255) - 1.0)
+        pop_sum = _finite_float(sum(level_pop), 0.0)
+        eff_z = max(0.0, _finite_float((t_bg_k / 2.7255) - 1.0, 0.0))
         obs_comp = _compute_observed_comparison(transitions, req.get("observed_sled"))
 
         return {
@@ -556,7 +586,7 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
                 "population_sum": pop_sum,
                 "peak_sled_j_upper": peak_sled_j,
                 "peak_sled_label": f"{mol_label} J={peak_sled_j}-{peak_sled_j - 1}",
-                "peak_sled_flux_cgs": max(0.0, peak_sled_flux),
+                "peak_sled_flux_cgs": max(0.0, _finite_float(peak_sled_flux, 0.0)),
                 "peak_t_r_k": peak_t_r if math.isfinite(peak_t_r) else 0.0,
                 "j10_t_ex_k": j10["t_ex_k"],
                 "j10_tau": j10["tau"],
@@ -564,7 +594,7 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
                 "j10_w_k_kms": j10["integrated_intensity_k_kms"],
                 "r21_ratio": r21_ratio,
                 "r31_ratio": r31_ratio,
-                "total_cooling_erg_s_mol": total_cooling,
+                "total_cooling_erg_s_mol": _finite_float(total_cooling, 0.0),
                 "effective_redshift_cmb": eff_z,
             },
             "transitions": transitions,
@@ -758,14 +788,16 @@ def main() -> int:
     parser.add_argument("--mode", choices=("run", "parse-upload"), required=True)
     args = parser.parse_args()
 
+    real_stdout = sys.stdout
     payload = json.loads(sys.stdin.read() or "{}")
-    if args.mode == "run":
-        result = run_upstream_pythonradex(payload)
-    else:
-        result = parse_upload(payload)
+    with contextlib.redirect_stdout(sys.stderr):
+        if args.mode == "run":
+            result = run_upstream_pythonradex(payload)
+        else:
+            result = parse_upload(payload)
 
-    sys.stdout.write(json.dumps(result))
-    sys.stdout.flush()
+    real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
+    real_stdout.flush()
     return 0
 
 
