@@ -9497,16 +9497,22 @@ with h5py.File(path, "w") as f:
         assert_eq!(ws_split_rejected.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Issue #1697: `/auth/embed` behind HTTPS proxies (`X-Forwarded-Proto: https` or
-    /// `Forwarded: proto=https`) must emit `SameSite=None; Secure`, reject un-mintable
-    /// cookie-unsafe tokens with 500, and `CorsLayer` must emit `Access-Control-Allow-Credentials: true`
-    /// with explicit methods/headers for `CGS_CORS_ORIGINS`.
+    /// Issue #1697 & #1770: `/auth/embed` behind TRUSTED HTTPS proxies (`X-Forwarded-Proto: https` or
+    /// `Forwarded: proto=https` from a configured `CGS_TRUSTED_PROXIES` peer) must emit
+    /// `SameSite=None; Secure` with a scoped/expiring session token (never the raw `CGS_AUTH_TOKEN`),
+    /// ignore forwarded headers from untrusted peers, and `CorsLayer` must emit
+    /// `Access-Control-Allow-Credentials: true` with explicit methods/headers for `CGS_CORS_ORIGINS`.
     #[tokio::test]
     async fn auth_embed_https_cookie_attributes_and_cors_allow_credentials() {
         let tmp_cache = crate::test_temp::unique_test_dir("cgs_https_cookie_cors");
-        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("https-cookie-tok");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_auth_token("https-cookie-tok")
+            .with_trusted_proxies(parse_trusted_proxies_env("127.0.0.1,10.0.0.0/8"));
         let extra = parse_cors_origins_env("https://jupyter.example.org");
         let app = build_router_with_cors_origins(state, extra);
+
+        let trusted_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 5], 44321)));
+        let untrusted_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 9], 44321)));
 
         // Helper to mint a fresh embed ticket.
         let mint_ticket = |app: Router| async move {
@@ -9530,51 +9536,63 @@ with h5py.File(path, "w") as f:
             json["ticket"].as_str().unwrap().to_string()
         };
 
-        // 1. X-Forwarded-Proto: https -> HttpOnly; SameSite=None; Secure
+        // 1. X-Forwarded-Proto: https from TRUSTED proxy -> HttpOnly; SameSite=None; Secure; scoped session
         let t1 = mint_ticket(app.clone()).await;
-        let r1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/auth/embed?ticket={t1}&next=%2F"))
-                    .header("x-forwarded-proto", "https")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let mut req1 = Request::builder()
+            .uri(format!("/auth/embed?ticket={t1}&next=%2F"))
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
             .unwrap();
+        req1.extensions_mut().insert(trusted_peer);
+        let r1 = app.clone().oneshot(req1).await.unwrap();
         assert_eq!(r1.status(), StatusCode::SEE_OTHER);
         let sc1 = r1
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie over X-Forwarded-Proto: https");
-        assert!(sc1.contains("cgs_token=https-cookie-tok"), "got {sc1}");
+            .expect("Set-Cookie over trusted X-Forwarded-Proto: https");
+        assert!(sc1.contains("cgs_token=cgs_embed_"), "expected scoped embed token, got {sc1}");
+        assert!(!sc1.contains("https-cookie-tok"), "must never expose raw CGS_AUTH_TOKEN, got {sc1}");
+        assert!(sc1.contains("Max-Age="), "expected expiring Max-Age, got {sc1}");
         assert!(sc1.contains("HttpOnly"), "got {sc1}");
         assert!(sc1.contains("SameSite=None"), "got {sc1}");
         assert!(sc1.contains("Secure"), "got {sc1}");
 
-        // 2. RFC 7239 Forwarded: for=10.0.0.1;proto=https -> HttpOnly; SameSite=None; Secure
+        // 2. RFC 7239 Forwarded: for=10.0.0.1;proto=https from TRUSTED proxy -> HttpOnly; SameSite=None; Secure
         let t2 = mint_ticket(app.clone()).await;
-        let r2 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/auth/embed?ticket={t2}&next=%2F"))
-                    .header(header::FORWARDED, "for=10.0.0.1;proto=https")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let mut req2 = Request::builder()
+            .uri(format!("/auth/embed?ticket={t2}&next=%2F"))
+            .header(header::FORWARDED, "for=10.0.0.1;proto=https")
+            .body(Body::empty())
             .unwrap();
+        req2.extensions_mut().insert(trusted_peer);
+        let r2 = app.clone().oneshot(req2).await.unwrap();
         assert_eq!(r2.status(), StatusCode::SEE_OTHER);
         let sc2 = r2
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie over Forwarded: proto=https");
+            .expect("Set-Cookie over trusted Forwarded: proto=https");
         assert!(sc2.contains("SameSite=None"), "got {sc2}");
         assert!(sc2.contains("Secure"), "got {sc2}");
+
+        // 2b. X-Forwarded-Proto: https from UNTRUSTED peer is IGNORED -> SameSite=Lax without Secure
+        let t2b = mint_ticket(app.clone()).await;
+        let mut req2b = Request::builder()
+            .uri(format!("/auth/embed?ticket={t2b}&next=%2F"))
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        req2b.extensions_mut().insert(untrusted_peer);
+        let r2b = app.clone().oneshot(req2b).await.unwrap();
+        assert_eq!(r2b.status(), StatusCode::SEE_OTHER);
+        let sc2b = r2b
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie over untrusted peer");
+        assert!(sc2b.contains("SameSite=Lax"), "untrusted X-Forwarded-Proto must be ignored, got {sc2b}");
+        assert!(!sc2b.contains("Secure"), "untrusted X-Forwarded-Proto must not set Secure, got {sc2b}");
 
         // 3. CORS preflight & GET from CGS_CORS_ORIGINS emit Access-Control-Allow-Credentials: true
         let preflight = app
@@ -9637,7 +9655,9 @@ with h5py.File(path, "w") as f:
             Some("true")
         );
 
-        // 4. Cookie-unsafe auth token fails loudly with 500 instead of silently omitting Set-Cookie.
+        // 4. Even when the server's raw auth token contains cookie-unsafe characters (`bad;token`),
+        //    `/auth/embed` mints a clean, scoped hex session token instead of putting the raw
+        //    `CGS_AUTH_TOKEN` into the cookie.
         let unsafe_state = AppState::new("ui/dist", &tmp_cache).with_auth_token("bad;token");
         let unsafe_app = build_router(unsafe_state);
         let t_unsafe = unsafe_app
@@ -9667,7 +9687,15 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(r_unsafe.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(r_unsafe.status(), StatusCode::SEE_OTHER);
+        let sc_unsafe = r_unsafe
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie for scoped embed session");
+        assert!(sc_unsafe.contains("cgs_token=cgs_embed_"), "got {sc_unsafe}");
+        assert!(!sc_unsafe.contains("bad;token"), "got {sc_unsafe}");
+        assert!(build_cgs_token_cookie("bad;token", false, false, None).is_none());
 
         // 5. constant_time_eq correctness across equal, different, shorter, longer, and empty inputs.
         assert!(live_rpc::constant_time_eq(b"secret", b"secret"));
@@ -9760,9 +9788,23 @@ with h5py.File(path, "w") as f:
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
             .expect("Set-Cookie header should be minted on embed ticket redeem");
-        assert!(set_cookie.contains("cgs_token=s3cret-embed-tok"));
+        assert!(
+            set_cookie.contains("cgs_token=cgs_embed_"),
+            "embed cookie must be a scoped session token, got {set_cookie}"
+        );
+        assert!(
+            !set_cookie.contains("s3cret-embed-tok"),
+            "embed cookie must never contain raw CGS_AUTH_TOKEN, got {set_cookie}"
+        );
+        assert!(set_cookie.contains("Max-Age="));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
+        let embed_cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .trim()
+            .to_string();
 
         // 4. Replaying the exact same ticket fails with 401 (single-use!)
         let replay = app
@@ -9777,19 +9819,48 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 
-        // 5. Subsequent API call using the minted cgs_token cookie succeeds
+        // 5. Subsequent normal API call using the minted embed session cookie succeeds
         let health = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/health")
-                    .header(header::COOKIE, "cgs_token=s3cret-embed-tok")
+                    .header(header::COOKIE, &embed_cookie_pair)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+
+        // 5b. Privileged filesystem/cluster/terminal/auth routes reject the embed session cookie with 403
+        for privileged in [
+            "/api/fs/list",
+            "/api/cluster/status",
+            "/api/remote/status",
+            "/api/terminal/status",
+            "/api/notebook/status",
+            "/api/backends/status",
+            "/api/envs",
+            "/api/workers",
+        ] {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(privileged)
+                        .header(header::COOKIE, &embed_cookie_pair)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                blocked.status(),
+                StatusCode::FORBIDDEN,
+                "embed session must be forbidden on {privileged}"
+            );
+        }
 
         // 6. Open-redirect attempts in `next` are sanitized to `/`
         let minted2 = app
@@ -10000,6 +10071,162 @@ with h5py.File(path, "w") as f:
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn r11_trusted_proxy_and_is_request_https_fail_closed() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let peer_private: std::net::IpAddr = "10.1.2.3".parse().unwrap();
+        let peer_public: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let peer_v4_mapped_v6: std::net::IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+
+        // Empty trusted proxies -> X-Forwarded-Proto is ignored.
+        assert!(!is_request_https(&hdrs, Some("http"), Some(peer_private), &[]));
+        assert!(!is_request_https(&hdrs, None, None, &[]));
+        // Direct HTTPS URI scheme is always trusted.
+        assert!(is_request_https(&HeaderMap::new(), Some("https"), None, &[]));
+
+        let trusted = parse_trusted_proxies_env("10.0.0.0/8, ::1");
+        assert!(is_request_https(&hdrs, Some("http"), Some(peer_private), &trusted));
+        assert!(is_request_https(&hdrs, Some("http"), Some(peer_v4_mapped_v6), &trusted));
+        assert!(!is_request_https(&hdrs, Some("http"), Some(peer_public), &trusted));
+        assert!(!is_request_https(&hdrs, Some("http"), None, &trusted));
+
+        let mut fwd_hdrs = HeaderMap::new();
+        fwd_hdrs.insert(header::FORWARDED, HeaderValue::from_static("for=1.2.3.4;proto=https"));
+        assert!(is_request_https(&fwd_hdrs, None, Some(peer_private), &trusted));
+        assert!(!is_request_https(&fwd_hdrs, None, Some(peer_public), &trusted));
+    }
+
+    #[test]
+    fn r11_validate_non_loopback_auth_fails_closed_by_default() {
+        assert!(validate_non_loopback_auth("127.0.0.1:8790", None, false).unwrap().is_none());
+        assert!(validate_non_loopback_auth("[::1]:8790", None, false).unwrap().is_none());
+        assert!(validate_non_loopback_auth("[0:0:0:0:0:0:0:1]:8790", None, false)
+            .unwrap()
+            .is_none());
+        assert!(validate_non_loopback_auth("0.0.0.0:8790", Some("secret"), false)
+            .unwrap()
+            .is_none());
+
+        let err = validate_non_loopback_auth("0.0.0.0:8790", None, false)
+            .expect_err("non-loopback without CGS_AUTH_TOKEN must fail closed");
+        assert!(err.contains("0.0.0.0:8790"));
+        assert!(err.contains("CGS_AUTH_TOKEN"));
+        assert!(err.contains("CGS_ALLOW_UNAUTHENTICATED_REMOTE=1"));
+
+        assert!(validate_non_loopback_auth("[::]:8790", Some("  "), false).is_err());
+
+        // Explicit opt-in yields a warning instead of an error.
+        let warn = validate_non_loopback_auth("0.0.0.0:8790", None, true)
+            .expect("explicit opt-in must succeed")
+            .expect("explicit opt-in must still emit warning");
+        assert!(warn.contains("CGS_AUTH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn r11_toolkit_engine_used_middleware_bounds_response_buffering() {
+        use axum::response::IntoResponse;
+
+        // Under cap -> splices engine_used cleanly.
+        let small = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":true}"#,
+        )
+            .into_response();
+        let spliced = apply_toolkit_engine_used_with_limit(small, 64).await;
+        assert_eq!(spliced.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(spliced.into_body(), 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["engine_used"], TOOLKIT_ENGINE_USED_BUILTIN);
+        assert_eq!(json["ok"], true);
+
+        // Over cap with Content-Length header -> rejected immediately with 500 JSON.
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(200));
+        let mut over_cl = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            big_payload.clone(),
+        )
+            .into_response();
+        over_cl.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&big_payload.len().to_string()).unwrap(),
+        );
+        let rej_cl = apply_toolkit_engine_used_with_limit(over_cl, 64).await;
+        assert_eq!(rej_cl.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Over cap without Content-Length header (chunked/streamed) -> bounded by to_bytes -> 500 JSON.
+        let mut over_no_cl = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            big_payload,
+        )
+            .into_response();
+        over_no_cl.headers_mut().remove(header::CONTENT_LENGTH);
+        let rej_no_cl = apply_toolkit_engine_used_with_limit(over_no_cl, 64).await;
+        assert_eq!(rej_no_cl.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn r11_request_timeout_middleware_returns_408_on_slow_handler() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_timeout");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_http_request_timeout(Some(Duration::from_millis(40)));
+        let slow_router = Router::new()
+            .route(
+                "/api/slow-test",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    "ok"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+
+        let resp = slow_router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slow-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap_or("").contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn r11_expired_embed_session_cookie_is_rejected_with_401() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_expired_embed");
+        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("root-tok");
+        {
+            let mut guard = state.embed_sessions.lock().unwrap();
+            guard.insert(
+                "cgs_embed_expired_session_test".to_string(),
+                Instant::now() - Duration::from_secs(5),
+            );
+        }
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::COOKIE, "cgs_token=cgs_embed_expired_session_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
 
 
 
