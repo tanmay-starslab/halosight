@@ -1313,3 +1313,174 @@ def test_binary_payload_decodes_the_rust_fixture_bit_exactly_and_over_http() -> 
         assert seen_accept[2].startswith(BINARY_MIME)
     finally:
         httpd.shutdown()
+
+
+def test_r12_http_exception_retry_and_bad_redirect_port() -> None:
+    import http.client
+    import http.server
+    import threading
+
+    # 1. http.client.IncompleteRead and BadStatusLine trigger retry on idempotent GET
+    # and wrap in CgsError when retries are exhausted in both _request_json and _request_bytes.
+    c = CgsClient("http://127.0.0.1:8790", max_retries=1, retry_backoff_s=0.0)
+
+    ok_resp = mock.MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.read.return_value = b'{"status": "ok"}'
+
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), ok_resp],
+    ) as m_open:
+        assert c.health() == {"status": "ok"}
+        assert m_open.call_count == 2
+
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[
+            http.client.BadStatusLine("BAD"),
+            http.client.IncompleteRead(b"part", 10),
+        ],
+    ) as m_open:
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_json("GET", "/api/health")
+        assert m_open.call_count == 2
+
+    # Same for _request_bytes (both on open() and inside resp.read())
+    bytes_resp = mock.MagicMock()
+    bytes_resp.__enter__.return_value = bytes_resp
+    bytes_resp.read.return_value = b"FITS_OK"
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), bytes_resp],
+    ) as m_open:
+        assert c._request_bytes("GET", "/api/fits") == b"FITS_OK"
+        assert m_open.call_count == 2
+
+    bad_read_resp = mock.MagicMock()
+    bad_read_resp.__enter__.return_value = bad_read_resp
+    bad_read_resp.read.side_effect = http.client.IncompleteRead(b"part", 10)
+    with mock.patch.object(c._opener, "open", return_value=bad_read_resp):
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_bytes("GET", "/api/fits")
+
+    # Non-idempotent POST must not retry on IncompleteRead
+    with mock.patch.object(
+        c._opener,
+        "open",
+        side_effect=[http.client.IncompleteRead(b"part", 10), ok_resp],
+    ) as m_open:
+        with pytest.raises(CgsError, match="Transport error"):
+            c._request_json("POST", "/api/ai/execute", {"tool": "demo"})
+        assert m_open.call_count == 1
+
+    # 2. Malformed redirect Location port (:99999) raises CgsError (never raw ValueError or "Invalid JSON")
+    class _BadRedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:99999/bad")
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _BadRedirectHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rc = CgsClient(f"http://127.0.0.1:{port}", max_retries=1, retry_backoff_s=0.0)
+        with pytest.raises(CgsError) as exc_json:
+            rc._request_json("GET", "/redirect")
+        assert "Invalid JSON" not in exc_json.value.message
+        assert exc_json.value.status == 302
+
+        with pytest.raises(CgsError) as exc_bytes:
+            rc._request_bytes("GET", "/redirect")
+        assert exc_bytes.value.status == 302
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_r12_validation_and_codec_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cgs_client import CgsResponse, validate_base_url
+    from cgs_client import client as client_mod
+
+    # 1. validate_base_url rejects DEL and out-of-range/zero ports
+    for bad_url in [
+        "http://127.0.0.1:8790/\x7f",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+    ]:
+        with pytest.raises(ValueError):
+            validate_base_url(bad_url)
+
+    c = CgsClient("http://127.0.0.1:8790")
+
+    # 2. radial_profiles rejects r_min_kpc=0.0 (matching Rust route)
+    with pytest.raises(ValueError):
+        c.radial_profiles(r_min_kpc=0.0)
+
+    # 3. bool and NaN/Inf rejected consistently across IFU / Trident / RPC / catalog / agent methods
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", num_pixels=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", v_min_kms=float("nan"))
+    with pytest.raises(ValueError):
+        c.load_trident_lightray("/tmp/ray.h5", noise_seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_ifu(sigma_clip=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_ifu(sigma_clip=float("inf"))
+    with pytest.raises(ValueError):
+        c.ifu_moments(ch_min=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.ifu_moments(channel=-1)
+    with pytest.raises(ValueError):
+        c.ifu_spaxel(True, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.ifu_spaxel(0, 0, box_radius=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_field("nh", start_dist=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.sync_ui_state(dist_max=float("nan"))
+    with pytest.raises(ValueError):
+        c.set_sightline(impact_b_kpc=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_projection_bounds(sequence=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.set_camera(fov=float("inf"))
+    with pytest.raises(ValueError):
+        c.load_catalog(demo_bundle="tng", max_rows=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.load_snapshot(demo="demo-cgm", max_cells=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c.agent_plan_and_run("hi", max_steps=True)  # type: ignore[arg-type]
+
+    # 4. Pure-Python _encode_f32_le_b64 raises ValueError (not TypeError) on 1D/2D lists
+    monkeypatch.setattr(client_mod, "_np", None)
+    with pytest.raises(ValueError):
+        _encode_f32_le_b64([1.0, 2.0])
+    with pytest.raises(ValueError):
+        _encode_f32_le_b64([[1.0, 2.0]])
+
+    # 5. _decode_f32_le_b64 preserves 2D shape when as_numpy=False and validates base64
+    b64, _ = _encode_f32_le_b64([[[1.0, 2.0], [3.0, 4.0]]])
+    reshaped = _decode_f32_le_b64(b64, shape=(2, 2), as_numpy=False)
+    assert reshaped == [[1.0, 2.0], [3.0, 4.0]]
+    with pytest.raises(ValueError, match="Invalid base64"):
+        _decode_f32_le_b64("not!valid!b64", as_numpy=False)
+
+    # 6. get_frame returns CgsResponse wrapping dict
+    with mock.patch.object(
+        c,
+        "_rpc",
+        return_value={"nx": 2, "ny": 2, "value_f32_b64": b64},
+    ):
+        frame = c.get_frame(nx=2, ny=2, as_numpy=False)
+    assert isinstance(frame, CgsResponse)
+    assert frame["value"] == [[1.0, 2.0], [3.0, 4.0]]

@@ -11,7 +11,9 @@ Zero external dependencies: Python 3.9+ stdlib only.
 
 from __future__ import annotations
 
+import ast
 import builtins
+import collections.abc
 import concurrent.futures
 import enum
 import importlib
@@ -89,6 +91,8 @@ class ToolSerializationError(ToolError):
 
 
 def _validate_tool_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise ToolRegistrationError(f"Invalid tool name {name!r}: expected a string.")
     cleaned = name.strip()
     if not _TOOL_NAME_RE.match(cleaned):
         raise ToolRegistrationError(
@@ -212,6 +216,10 @@ def _is_union_type(origin: Any) -> bool:
     return union_type is not None and origin is union_type
 
 
+_SEQUENCE_ORIGINS = (list, tuple, set, frozenset, collections.abc.Sequence, Sequence)
+_LIST_SEQUENCE_ORIGINS = (list, collections.abc.Sequence, Sequence)
+_MAPPING_ORIGINS = (dict, collections.abc.Mapping, Mapping)
+
 _BASIC_STRING_ANNOTATIONS: Dict[str, Any] = {
     "None": type(None),
     "NoneType": type(None),
@@ -224,8 +232,34 @@ _BASIC_STRING_ANNOTATIONS: Dict[str, Any] = {
     "set": set,
     "frozenset": frozenset,
     "dict": dict,
+    "Sequence": collections.abc.Sequence,
+    "Mapping": collections.abc.Mapping,
     "Any": Any,
 }
+
+
+def _unwrap_annotated(annotation: Any) -> Any:
+    """Strip any outer ``Annotated[T, ...]`` wrappers to reveal the underlying type."""
+    while get_origin(annotation) is Annotated:
+        args = get_args(annotation)
+        if not args:
+            break
+        annotation = args[0]
+    return annotation
+
+
+class _Pep604UnionTransformer(ast.NodeTransformer):
+    """Rewrite PEP 604 ``X | Y`` type expressions to ``__cgs_union__[X, Y]`` for Python 3.9."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.BitOr):
+            return ast.Subscript(
+                value=ast.Name(id="__cgs_union__", ctx=ast.Load()),
+                slice=ast.Tuple(elts=[node.left, node.right], ctx=ast.Load()),
+                ctx=ast.Load(),
+            )
+        return node
 
 
 def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
@@ -249,9 +283,9 @@ def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
         return {"type": "number"}
     if annotation is str:
         return {"type": "string"}
-    if annotation in (list, tuple, set, frozenset):
+    if annotation in _SEQUENCE_ORIGINS:
         return {"type": "array"}
-    if annotation is dict:
+    if annotation in _MAPPING_ORIGINS:
         return {"type": "object"}
 
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
@@ -304,7 +338,7 @@ def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
             return unique[0]
         return {"anyOf": unique}
 
-    if origin in (list, Sequence, tuple, set, frozenset):
+    if origin in _SEQUENCE_ORIGINS:
         if args:
             if origin is tuple and args == ((),):
                 return {"type": "array", "minItems": 0, "maxItems": 0}
@@ -320,7 +354,7 @@ def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
             return {"type": "array", "items": _python_type_to_json_schema(args[0])}
         return {"type": "array"}
 
-    if origin in (dict, Mapping):
+    if origin in _MAPPING_ORIGINS:
         if len(args) == 2:
             val_schema = _python_type_to_json_schema(args[1])
             if val_schema:
@@ -336,6 +370,29 @@ def _is_json_serializable_scalar_or_container(value: Any) -> bool:
         return True
     except (TypeError, ValueError):
         return False
+
+
+def _eval_annotation_expr(raw_ann: str, eval_ns: Dict[str, Any], localns: Dict[str, Any], depth: int = 0) -> Any:
+    if depth > 2:
+        return raw_ann
+    try:
+        val = eval(raw_ann, eval_ns, localns)  # noqa: S307
+    except TypeError:
+        if "|" in raw_ann:
+            try:
+                tree = ast.parse(raw_ann, mode="eval")
+                transformed = ast.fix_missing_locations(_Pep604UnionTransformer().visit(tree))
+                code_obj = compile(transformed, "<annotation>", "eval")
+                val = eval(code_obj, eval_ns, localns)  # noqa: S307
+            except Exception:  # noqa: BLE001
+                return raw_ann
+        else:
+            return raw_ann
+    except Exception:  # noqa: BLE001
+        return raw_ann
+    if isinstance(val, str):
+        return _eval_annotation_expr(val, eval_ns, localns, depth + 1)
+    return val
 
 
 def _resolve_type_hints(func: Callable[..., Any]) -> Dict[str, Any]:
@@ -364,6 +421,7 @@ def _resolve_type_hints(func: Callable[..., Any]) -> Dict[str, Any]:
     for attr in dir(typing):
         if not attr.startswith("_"):
             eval_ns[attr] = getattr(typing, attr)
+    eval_ns["__cgs_union__"] = Union
     func_globals = getattr(func, "__globals__", None)
     if isinstance(func_globals, dict):
         eval_ns.update(func_globals)
@@ -373,10 +431,7 @@ def _resolve_type_hints(func: Callable[..., Any]) -> Dict[str, Any]:
         if param_name == "return":
             continue
         if isinstance(raw_ann, str):
-            try:
-                resolved[param_name] = eval(raw_ann, eval_ns, localns)  # noqa: S307
-            except Exception:  # noqa: BLE001
-                resolved[param_name] = raw_ann
+            resolved[param_name] = _eval_annotation_expr(raw_ann, eval_ns, localns)
         else:
             resolved[param_name] = raw_ann
     return resolved
@@ -474,9 +529,7 @@ def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
         for branch in args:
             if branch is type(None):
                 continue
-            unwrapped = branch
-            while get_origin(unwrapped) is Annotated and get_args(unwrapped):
-                unwrapped = get_args(unwrapped)[0]
+            unwrapped = _unwrap_annotated(branch)
             if isinstance(unwrapped, type) and issubclass(unwrapped, enum.Enum):
                 for member in unwrapped:
                     if isinstance(member.value, bool) == isinstance(value, bool) and member.value == value:
@@ -484,14 +537,21 @@ def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
         for branch in args:
             if branch is type(None):
                 continue
-            branch_origin = get_origin(branch)
-            if branch_origin in (dict, Mapping) and isinstance(value, dict):
-                return _coerce_value_for_annotation(value, branch)
-            if branch_origin in (list, Sequence, tuple, set, frozenset) and isinstance(value, (list, tuple)):
-                return _coerce_value_for_annotation(value, branch)
+            unwrapped = _unwrap_annotated(branch)
+            branch_origin = get_origin(unwrapped)
+            if branch_origin in _MAPPING_ORIGINS and isinstance(value, dict):
+                return _coerce_value_for_annotation(value, unwrapped)
+            if branch_origin in (list, collections.abc.Sequence, Sequence, tuple) and isinstance(value, (list, tuple)):
+                return _coerce_value_for_annotation(value, unwrapped)
+            if branch_origin in (set, frozenset) and isinstance(value, (list, tuple, set, frozenset)):
+                return _coerce_value_for_annotation(value, unwrapped)
+            if _is_union_type(branch_origin):
+                coerced = _coerce_value_for_annotation(value, unwrapped)
+                if coerced is not value:
+                    return coerced
         return value
 
-    if origin in (list, Sequence) and args and isinstance(value, (list, tuple)):
+    if origin in _LIST_SEQUENCE_ORIGINS and args and isinstance(value, (list, tuple)):
         return [_coerce_value_for_annotation(item, args[0]) for item in value]
 
     if origin is set and args and isinstance(value, (list, tuple, set, frozenset)):
@@ -507,7 +567,7 @@ def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
             return tuple(_coerce_value_for_annotation(item, args[0]) for item in value)
         return tuple(_coerce_value_for_annotation(item, item_ann) for item, item_ann in zip(value, args))
 
-    if origin in (dict, Mapping) and len(args) == 2 and isinstance(value, dict):
+    if origin in _MAPPING_ORIGINS and len(args) == 2 and isinstance(value, dict):
         return {k: _coerce_value_for_annotation(v, args[1]) for k, v in value.items()}
 
     return value
@@ -874,7 +934,8 @@ def halosight_tool(
                 "define a synchronous function instead."
             )
 
-        tool_name = _validate_tool_name(name or getattr(target, "__name__", ""))
+        raw_name = getattr(target, "__name__", "") if name is None else name
+        tool_name = _validate_tool_name(raw_name)
         input_schema, doc_summary, param_types = _build_input_schema(target)
         tool_desc = (description if description is not None else doc_summary).strip()
 
@@ -920,6 +981,7 @@ def load_user_tools_module(
     if not raw_modules:
         return registry
 
+    importlib.invalidate_caches()
     for raw_mod in raw_modules:
         mod_name = _validate_module_name(raw_mod)
         mod = importlib.import_module(mod_name)
@@ -938,11 +1000,11 @@ def load_user_tools_module(
 
         # 2. Functions decorated with @halosight_tool defined in this module
         for obj in vars(mod).values():
-            spec = getattr(obj, "__halosight_tool__", None)
-            if isinstance(spec, UserToolSpec) and spec.module == mod.__name__:
-                if spec.name not in seen_names:
-                    discovered.append(spec)
-                    seen_names.add(spec.name)
+            tool_spec = getattr(obj, "__halosight_tool__", None)
+            if isinstance(tool_spec, UserToolSpec) and tool_spec.module == mod.__name__:
+                if tool_spec.name not in seen_names:
+                    discovered.append(tool_spec)
+                    seen_names.add(tool_spec.name)
 
         for spec in discovered:
             if spec.name in reserved:

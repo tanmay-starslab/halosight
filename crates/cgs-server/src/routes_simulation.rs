@@ -13,12 +13,13 @@ use cgs_core::derived_cache::DerivedCacheKey;
 use cgs_core::{
     absorbers::SpiceConfig,
     io::{
-        filter_snapshot_subvolume,
+        filter_snapshot_subvolume_with_bbox,
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
         multifile::{
-            apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache_slot,
-            load_hdf5_subvolume_deferring_star_hsml_with_runner, load_multifile_subvolume,
+            apply_eeos_unless_grid_code, attach_brick_cull_args, bridge_header_cosmology,
+            bridge_snapshot_via_cache_slot, load_hdf5_subvolume_deferring_star_hsml_with_runner,
+            load_multifile_subvolume_with_bbox, plan_brick_index_culling_for_bbox,
             resolve_snapshot_shards, FileFormat, SnapshotShardSet, StreamingLoadStats,
             SubvolumeFilter,
         },
@@ -916,6 +917,16 @@ fn load_hdf5_via_bridge_generalized(
 
     let t0 = Instant::now();
     let clean = subvolume.sanitized();
+    let cull_plan = bbox.and_then(|b| plan_brick_index_culling_for_bbox(shard_set, b, None));
+    if let Some(plan) = &cull_plan {
+        if plan.matching_bricks.is_empty() {
+            return Err(
+                "Zero gas cells matched the requested bounding box (culled via .cgs-idx)"
+                    .to_string(),
+            );
+        }
+    }
+
     let mut cmd = std::process::Command::new(resolve_python_executable());
     crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.arg(&bridge).arg("--emit-stats");
@@ -932,6 +943,9 @@ fn load_hdf5_via_bridge_generalized(
         cmd.arg("--bbox")
             .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
+    let _brick_ranges_guard = cull_plan
+        .as_ref()
+        .and_then(|plan| attach_brick_cull_args(&mut cmd, plan, shards_total));
     cmd.arg("--defer-star-hsml").arg(star_coords_npy);
     cmd.arg("--").arg(path);
     let _ = std::fs::remove_file(star_coords_npy);
@@ -956,17 +970,26 @@ fn load_hdf5_via_bridge_generalized(
     });
     let mut stats = parsed_stats.unwrap_or(StreamingLoadStats {
         shards_total,
-        shards_read: shards_total,
-        shards_skipped: 0,
+        shards_read: cull_plan
+            .as_ref()
+            .map(|p| p.selected_shards.len().min(shards_total))
+            .unwrap_or(shards_total),
+        shards_skipped: cull_plan
+            .as_ref()
+            .map(|p| shards_total.saturating_sub(p.selected_shards.len().min(shards_total)))
+            .unwrap_or(0),
         raw_cells_scanned: snap.len(),
         cells_loaded: snap.len(),
-        cropped_by_radius: clean.radius_kpc.is_some(),
+        cropped_by_radius: clean.radius_kpc.is_some() || bbox.is_some(),
         strided_by_budget: clean.max_cells.is_some(),
         elapsed_ms,
         unit_warnings: Vec::new(),
         reader: None,
+        stride_factor: None,
+        sampling: None,
     });
     stats.shards_total = shards_total;
+    stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
     stats.cells_loaded = snap.len();
     stats.elapsed_ms = elapsed_ms;
     Ok((snap, stats, star_hsml_slot))
@@ -1765,8 +1788,10 @@ fn open_simulation_blocking(
 
     // 1. Instant built-in synthetic presets
     if let Some(preset_snap) = GasSnapshot::load_preset(&clean, filter.max_cells) {
-        let (final_snap, stats) = if filter.radius_kpc.is_some() || filter.center_kpc.is_some() {
-            filter_snapshot_subvolume(&preset_snap, &filter)
+        let (final_snap, stats) =
+            if filter.radius_kpc.is_some() || filter.center_kpc.is_some() || bbox.is_some() {
+                filter_snapshot_subvolume_with_bbox(&preset_snap, &filter, bbox)
+                    .map_err(|e| e.to_string())?
         } else {
             let n = preset_snap.len();
             (
@@ -1782,6 +1807,8 @@ fn open_simulation_blocking(
                     elapsed_ms: 0.0,
                     unit_warnings: Vec::new(),
                     reader: None,
+                    stride_factor: None,
+                    sampling: Some("full".to_string()),
                 },
             )
         };
@@ -1830,10 +1857,15 @@ fn open_simulation_blocking(
             let dims = [cube.nx, cube.ny, cube.nz];
             let raw_voxels = cube.nx.saturating_mul(cube.ny).saturating_mul(cube.nz);
             let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, filter.max_cells);
-            let (snap, stats) = if filter.radius_kpc.is_some() || filter.center_kpc.is_some() {
-                filter_snapshot_subvolume(&snap, &filter)
+            let (snap, stats) =
+                if filter.radius_kpc.is_some() || filter.center_kpc.is_some() || bbox.is_some() {
+                    filter_snapshot_subvolume_with_bbox(&snap, &filter, bbox)
+                        .map_err(|e| e.to_string())?
             } else {
                 let loaded = snap.len();
+                let strided = loaded < raw_voxels;
+                let stride_factor = (strided && loaded > 0)
+                    .then(|| (raw_voxels as f64 / loaded as f64).max(1.0));
                 (
                     snap,
                     StreamingLoadStats {
@@ -1843,10 +1875,12 @@ fn open_simulation_blocking(
                         raw_cells_scanned: raw_voxels,
                         cells_loaded: loaded,
                         cropped_by_radius: false,
-                        strided_by_budget: loaded < raw_voxels,
+                        strided_by_budget: strided,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         unit_warnings: Vec::new(),
                         reader: None,
+                        stride_factor,
+                        sampling: Some(if strided { "stride" } else { "full" }.to_string()),
                     },
                 )
             };
@@ -1874,12 +1908,14 @@ fn open_simulation_blocking(
         }
         FileFormat::Npz => {
             let (snap, stats) =
-                load_multifile_subvolume(&shard_set.shards[0], &filter).map_err(|e| e.to_string())?;
+                load_multifile_subvolume_with_bbox(&shard_set.shards[0], &filter, bbox)
+                    .map_err(|e| e.to_string())?;
             (snap, "npz".to_string(), None, Some(stats))
         }
         FileFormat::CgsSnap => {
             let (snap, stats) =
-                load_multifile_subvolume(&shard_set.shards[0], &filter).map_err(|e| e.to_string())?;
+                load_multifile_subvolume_with_bbox(&shard_set.shards[0], &filter, bbox)
+                    .map_err(|e| e.to_string())?;
             (snap, "cgs1".to_string(), None, Some(stats))
         }
         FileFormat::Npy => {
@@ -2893,7 +2929,8 @@ if "--inspect-daemon" in sys.argv:
             radius_kpc: Some(1_000.0),
             max_cells: None,
         };
-        let (filtered, _stats) = filter_snapshot_subvolume(&snap, &filter);
+        let (filtered, _stats) =
+            filter_snapshot_subvolume_with_bbox(&snap, &filter, None).unwrap();
         assert_eq!(filtered.len(), snap.len());
         assert!(
             filtered.temp_k.iter().all(|&t| (t - 5.0e5).abs() < 1.0),
@@ -2967,6 +3004,63 @@ if "--inspect-daemon" in sys.argv:
         assert!(resp.gas_fields.contains(&"density".to_string()));
         assert!(resp.gas_fields.contains(&"thermal_pressure".to_string()));
         assert!(!resp.manifest.fields.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_open_simulation_applies_bbox_to_preset_and_cgs1() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-open-bbox-non-hdf5");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+
+        // 1. Preset open with tight bbox must crop cells (not ignore bbox)
+        let full = open_simulation_blocking(
+            &state,
+            "demo-cgm".to_string(),
+            SubvolumeFilter {
+                center_kpc: None,
+                radius_kpc: None,
+                max_cells: Some(2000),
+            },
+            None,
+        )
+        .expect("full preset open");
+        let cropped = open_simulation_blocking(
+            &state,
+            "demo-cgm".to_string(),
+            SubvolumeFilter {
+                center_kpc: None,
+                radius_kpc: None,
+                max_cells: Some(2000),
+            },
+            Some([-30.0, -30.0, -30.0, 30.0, 30.0, 30.0]),
+        )
+        .expect("bbox preset open");
+        assert!(
+            cropped.meta.num_cells < full.meta.num_cells,
+            "bbox must crop preset cells: {} vs {}",
+            cropped.meta.num_cells,
+            full.meta.num_cells
+        );
+        assert!(cropped.streaming_stats.as_ref().unwrap().cropped_by_radius);
+
+        // 2. CGS1 file open with bbox inside state cache root must crop cells
+        let cgs_path = tmp_dir.join("halo_bbox.cgs-snap");
+        let snap = GasSnapshot::generate_synthetic_cgm(1000, 17);
+        std::fs::write(&cgs_path, snap.to_cgs1_bytes().unwrap()).unwrap();
+        let cropped_cgs = open_simulation_blocking(
+            &state,
+            cgs_path.to_string_lossy().into_owned(),
+            SubvolumeFilter::default(),
+            Some([-25.0, -25.0, -25.0, 25.0, 25.0, 25.0]),
+        )
+        .expect("bbox cgs1 open");
+        assert!(
+            cropped_cgs.meta.num_cells < 1000 && cropped_cgs.meta.num_cells > 0,
+            "bbox must crop CGS1 cells, got {}",
+            cropped_cgs.meta.num_cells
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

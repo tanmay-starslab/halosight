@@ -8,6 +8,10 @@ const floatingWindowsCss = readFileSync(resolve(process.cwd(), 'src/styles/float
 const agentDashboardCss = readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8');
 const labsHubModalCss = readFileSync(resolve(process.cwd(), 'src/styles/labs-hub-modal.css'), 'utf8');
 const settingsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
+const topHeaderDropdownCss = readFileSync(resolve(process.cwd(), 'src/styles/top-header-menu-dropdown.css'), 'utf8');
+const askChatDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/ask-chat-drawer.css'), 'utf8');
+const terminalDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8');
+const notebookConsoleDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/notebook-console-drawer.css'), 'utf8');
 
 type Rgb = [number, number, number];
 type Rgba = [number, number, number, number];
@@ -326,5 +330,26 @@ describe('Wave-83D calm graphite cohesion for modals and floating windows', () =
     checkRuleContrast('settings status on chip (light)', settingsModalCss, "[data-theme='light'] .settings-status-pill.is-on", lightTokens, lightSurface1);
     checkRuleContrast('settings backend native chip (dark)', settingsModalCss, '.settings-backend-badge.is-native', darkTokens, darkSurface2);
     checkRuleContrast('settings backend native chip (light)', settingsModalCss, "[data-theme='light'] .settings-backend-badge.is-native", lightTokens, lightSurface2);
+  });
+
+  it('enforces >=24px WCAG 2.2 target size on provenance pill and stacks open menus/drawers above floating windows', () => {
+    const pillRule = extractRuleBody(floatingWindowsCss, '.cgs-fw-provenance-pill');
+    assert.match(pillRule, /min-height:\s*24px;/, '.cgs-fw-provenance-pill must enforce >=24px min-height');
+
+    const openMenuRule = extractRuleBody(topHeaderDropdownCss, '.top-header.has-open-menu');
+    assert.match(openMenuRule, /z-index:\s*calc\(var\(--z-modal\)\s*-\s*10\);/);
+
+    assert.match(
+      extractRuleBody(askChatDrawerCss, '#ask-chat-drawer.open'),
+      /z-index:\s*calc\(var\(--z-floating-dock\)\s*\+\s*5\);/,
+    );
+    assert.match(
+      extractRuleBody(terminalDrawerCss, '.terminal-drawer.is-open'),
+      /z-index:\s*calc\(var\(--z-floating-dock\)\s*\+\s*5\);/,
+    );
+    assert.match(
+      extractRuleBody(notebookConsoleDrawerCss, '.nb-drawer.open'),
+      /z-index:\s*calc\(var\(--z-floating-dock\)\s*\+\s*5\);/,
+    );
   });
 });
