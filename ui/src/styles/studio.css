@@ -785,34 +785,6 @@ button {
   flex-shrink: 0;
 }
 
-.rail-suite-scroll-btn {
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-55%);
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--text-primary);
-  background: var(--bg-glass-strong);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--glass-specular);
-  z-index: 2;
-}
-
-.rail-suite-scroll-btn[hidden] {
-  display: none;
-}
-
-.rail-suite-scroll-btn:hover {
-  border-color: var(--accent-border);
-  color: var(--accent-text);
-}
-
 .suite-pill {
   height: 26px;
   padding: 0 9px;
@@ -1660,6 +1632,17 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 .modal-overlay[hidden] {
   display: none;
 }
+
+.modal-backdrop.open,
+.modal-overlay.open:not([hidden]) {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: var(--z-modal);
+}
 /* Extracted to ui/src/styles/modal-backdrop-shell.css (Wave-109F lazy-loaded by modalManager.ts) */
 
 /* Extracted to ui/src/styles/palette-card-shell.css (Wave-108F lazy-loaded by CommandPalette.ts, Hdf5Modal.ts & HelpModal.ts) */
@@ -1986,24 +1969,6 @@ input[type='range'].studio-range:focus-visible {
   flex-shrink: 0;
 }
 
-@media (max-width: 1180px) {
-  .studio-shell .spectra-bar-toggle {
-    height: 24px;
-    padding: 0 6px;
-    font-size: 10.5px;
-  }
-}
-
-@media (max-width: 720px) {
-  .studio-shell .spectra-bar-toggle span:first-child {
-    display: none;
-  }
-  .studio-shell .spectra-bar-toggle {
-    padding: 0 6px;
-    min-width: 24px;
-  }
-}
-
 .split-divider:focus-visible {
   outline: none;
 }
@@ -2317,122 +2282,6 @@ input[type='range'].studio-range:focus-visible {
     flex-shrink: 0;
   }
 
-  @media (max-width: 1080px) {
-    .top-header {
-      gap: 4px;
-      padding: 0 6px;
-    }
-
-    .brand-title {
-      font-size: 12px;
-    }
-
-    .menu-trigger {
-      padding: 0 5px;
-      font-size: 12px;
-    }
-
-    .top-header .segmented-btn {
-      padding: 0 6px;
-      font-size: 12px;
-    }
-
-    .header-pill-btn {
-      padding: 0 6.5px;
-      font-size: 11.5px;
-    }
-
-    .header-right {
-      gap: 3px;
-    }
-
-    .top-header .icon-btn,
-    .top-header .icon-btn-flat {
-      width: 26px;
-      height: 26px;
-    }
-  }
-
-  @media (max-width: 900px) {
-    .top-header {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 0 8px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      scrollbar-width: none;
-    }
-
-    .top-header::-webkit-scrollbar {
-      display: none;
-    }
-
-    .top-header .header-left,
-    .top-header .header-center,
-    .top-header .header-right {
-      flex: 0 0 auto;
-      min-width: fit-content;
-    }
-
-    .brand-title {
-      display: none;
-    }
-  }
-
-  @media (max-width: 720px) {
-    .top-header {
-      display: flex;
-      align-items: center;
-      justify-content: flex-start;
-      gap: 4px;
-      padding: 0 6px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      scrollbar-width: none;
-    }
-
-    .brand-title {
-      display: none;
-    }
-
-    .header-breadcrumb {
-      flex: 0 0 auto;
-      min-width: 0;
-      width: auto;
-      max-width: none;
-      padding: 0 4px;
-    }
-
-    .top-header .segmented-btn,
-    .top-header .header-pill-btn,
-    .top-header .menu-trigger {
-      padding: 0 5px;
-      font-size: 11px;
-    }
-
-    .status-bar {
-      padding: 0 8px;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .status-bar [data-action='open-credits'],
-    .status-bar [data-sep='credits'],
-    .status-bar .status-sep:has(+ [data-action='open-credits']) {
-      display: none;
-    }
-  }
-
-  /* Compact Left Atlas Sidebar (238px expanded, 48px collapsed) */
-  .scale-rail {
-    width: 238px;
-  }
-
-  .scale-rail.collapsed {
-    width: 48px;
-  }
-
   .rail-scale-pills {
     padding: 2px 10px 8px;
     gap: 3px;
@@ -2453,11 +2302,6 @@ input[type='range'].studio-range:focus-visible {
   .rail-object-select {
     height: 30px;
     font-size: 12px;
-  }
-
-  .rail-active-card {
-    padding: 7px 8px;
-    gap: 5px;
   }
 
   .rail-objects-header {
@@ -2498,14 +2342,6 @@ input[type='range'].studio-range:focus-visible {
     gap: 6px;
   }
 
-  /* Compact 3D Viewport Chrome */
-
-  /* Compact Right SpectraPane Toolbar & Popover */
-  .spectra-toolbar {
-    padding: 5px 8px;
-    gap: 4px;
-  }
-
   .spectra-toolbar .segmented-btn,
   .studio-shell .spectra-row-context .segmented-btn {
     min-height: 24px;
@@ -2526,7 +2362,6 @@ input[type='range'].studio-range:focus-visible {
   .spectra-popover-anchor {
     position: static;
   }
-
 
   .spectra-toolbar .toggle-chip {
     min-height: 24px;
@@ -2554,13 +2389,6 @@ input[type='range'].studio-range:focus-visible {
     display: none;
   }
 
-  /* Compact StatusBar */
-  .status-bar {
-    padding: 0 10px;
-    gap: 6px;
-    font-size: 11.5px;
-  }
-
   .status-group {
     gap: 6px;
   }
@@ -2569,6 +2397,101 @@ input[type='range'].studio-range:focus-visible {
     font-size: 11.5px;
     padding: 1px 5px;
     white-space: nowrap;
+  }
+}
+
+@media (max-width: 1080px) {
+  .top-header {
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .brand-title {
+    font-size: 12px;
+  }
+
+  .menu-trigger {
+    padding: 0 5px;
+    font-size: 12px;
+  }
+
+  .top-header .segmented-btn {
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  .header-pill-btn {
+    padding: 0 6.5px;
+    font-size: 11.5px;
+  }
+
+  .header-right {
+    gap: 3px;
+  }
+
+  .top-header .icon-btn,
+  .top-header .icon-btn-flat {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+@media (max-width: 900px) {
+  .top-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .top-header::-webkit-scrollbar {
+    display: none;
+  }
+
+  .top-header .header-left,
+  .top-header .header-center,
+  .top-header .header-right {
+    flex: 0 0 auto;
+    min-width: fit-content;
+  }
+
+  .brand-title {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .top-header {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 0 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .brand-title {
+    display: none;
+  }
+
+  .header-breadcrumb {
+    flex: 0 0 auto;
+    min-width: 0;
+    width: auto;
+    max-width: none;
+    padding: 0 4px;
+  }
+
+  .top-header .segmented-btn,
+  .top-header .header-pill-btn,
+  .top-header .menu-trigger {
+    padding: 0 5px;
+    font-size: 11px;
   }
 }
 
@@ -2909,6 +2832,11 @@ input[type='range'].studio-range:focus-visible {
 
 /* Compact 1024×700 Spectra Toolbar Budget (<= 128px, zero clipping, 3 tight rows max) */
 @media (max-width: 1180px) {
+  .spectra-toolbar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+
   .studio-shell .spectra-toolbar {
     padding: 5px 8px;
     gap: 4px;
@@ -2925,6 +2853,12 @@ input[type='range'].studio-range:focus-visible {
     height: 24px;
     padding: 0 5px;
     font-size: 11px;
+  }
+
+  .studio-shell .spectra-bar-toggle {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 10.5px;
   }
 
   .studio-shell .sightline-scrubber {
@@ -2985,6 +2919,16 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+@media (max-width: 720px) {
+  .studio-shell .spectra-bar-toggle span:first-child {
+    display: none;
+  }
+  .studio-shell .spectra-bar-toggle {
+    padding: 0 6px;
+    min-width: 24px;
+  }
+}
+
 /* ===== Wave 9: CLOUDY f_ion Contour Chip, Catalog CSV Export, SSD Cache Manager & Light Detectability Polish ===== */
 
 /* Extracted to ui/src/styles/analysis-view.css (Wave-104F lazy-loaded by AnalysisView.ts) */
@@ -3000,124 +2944,18 @@ input[type='range'].studio-range:focus-visible {
 
 /* Extracted to ui/src/styles/analysis-view.css and ui/src/styles/roi-bundle-panel.css (Wave-104F) */
 
-/* ===== Wave 15: Synchronized Velocity Stack Toggle & Interactive Drag Caliper ===== */
-.spectra-view-toggle {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.spectra-view-toggle [data-spectra-view] {
-  font-family: var(--font-sans);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.spectra-view-toggle [data-spectra-view].active {
-  background: var(--bg-surface-2);
-  color: var(--text-primary);
-}
-
-[data-theme='light'] .spectra-view-toggle [data-spectra-view].active {
-  background: #ffffff;
-  color: var(--text-primary);
-  box-shadow: 0 1px 3px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-}
-
-.spectra-view-toggle [data-spectra-view]:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
-}
-
 /* Extracted to ui/src/styles/spectra-caliper-overlay.css (Wave-105D lazy-loaded by spectra/caliperExportTools.ts) */
 
 @media (max-width: 1480px) {
-  .spectra-context-row {
-    padding: 3px 6px;
-    gap: 3px 5px;
-  }
-
   .spectra-context-left,
   .spectra-context-right {
     gap: 3px 4px;
   }
-
-  .spectra-context-right .segmented {
-    min-height: 26px;
-    height: auto;
-    padding: 1px;
-  }
-
-  .spectra-context-right .segmented-btn,
-  .spectra-view-toggle [data-spectra-view] {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
-  }
-
-  .spectra-context-right .toggle-chip {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
-    gap: 3px;
-  }
 }
 
 @media (max-width: 1180px) {
-
-  .spectra-context-row {
-    padding: 3px 4px;
-    min-height: 30px;
-    gap: 3px;
-  }
-
   .spectra-context-left,
   .spectra-context-right {
-    gap: 3px;
-  }
-
-  .spectra-context-left .sightline-scrubber {
-    min-height: 26px;
-    height: 26px;
-    padding: 1px 3px;
-    gap: 1px;
-  }
-
-  .spectra-context-left .sightline-scrubber button {
-    min-width: 24px;
-    min-height: 24px;
-    height: 24px;
-    padding: 0 3px;
-    font-size: 11px;
-  }
-
-  .spectra-context-left .sightline-scrubber-index {
-    font-size: 11px;
-    letter-spacing: 0;
-    padding: 0 2px;
-  }
-
-  .spectra-context-right .segmented {
-    min-height: 26px;
-    height: auto;
-    padding: 1px;
-  }
-
-  .spectra-context-right .segmented-btn,
-  .spectra-view-toggle [data-spectra-view] {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 5px;
-    font-size: 11px;
-  }
-
-  .spectra-context-right .toggle-chip {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 6px;
-    font-size: 11px;
     gap: 3px;
   }
 }
@@ -3645,34 +3483,6 @@ html[data-font-scale='120'] {
   color: var(--text-primary);
 }
 
-.rail-shortcut-primary {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.rail-shortcut-primary .rail-shortcut-icon {
-  color: var(--accent-text);
-}
-
-.rail-shortcut-primary:hover {
-  border-color: var(--gold);
-  background: var(--accent-soft);
-}
-
-[data-theme='light'] .rail-shortcut-primary {
-  color: var(--text-primary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .rail-shortcut-btn {
-    transition: none !important;
-    animation: none !important;
-    transform: none !important;
-  }
-}
-
 /* ===== Compact Left Panel Header & User-Customizable Quick Shortcuts ===== */
 .rail-scale-header {
   display: flex;
@@ -3725,11 +3535,6 @@ html[data-font-scale='120'] {
 [data-theme='light'] .rail-shortcut-btn:hover {
   background: var(--bg-hover);
   border-color: rgba(17, 19, 24, 0.28);
-}
-
-[data-theme='light'] .rail-shortcut-primary {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
 }
 
 /* Extracted to ui/src/styles/lab-modal-scrollability.css (Wave-108F lazy-loaded by modalManager.ts & AnalysisView.ts) */
@@ -3945,24 +3750,6 @@ input[type='range']::-webkit-slider-thumb:hover {
   display: none;
 }
 
-@media (max-height: 680px) {
-  .rail-activity-strip {
-    padding: 6px 0 8px;
-  }
-  .rail-activity-top,
-  .rail-activity-bottom {
-    gap: 4px;
-  }
-  .rail-activity-bottom {
-    padding-top: 6px;
-  }
-  .rail-activity-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-  }
-}
-
 .rail-activity-top,
 .rail-activity-bottom {
   display: flex;
@@ -3993,6 +3780,24 @@ input[type='range']::-webkit-slider-thumb:hover {
     background-color 160ms var(--ease-spring),
     color 150ms ease,
     transform 150ms var(--ease-spring);
+}
+
+@media (max-height: 680px) {
+  .rail-activity-strip {
+    padding: 6px 0 8px;
+  }
+  .rail-activity-top,
+  .rail-activity-bottom {
+    gap: 4px;
+  }
+  .rail-activity-bottom {
+    padding-top: 6px;
+  }
+  .rail-activity-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+  }
 }
 
 .rail-activity-btn:hover {
@@ -4078,6 +3883,27 @@ input[type='range']::-webkit-slider-thumb:hover {
   overflow: hidden;
 }
 
+@media (max-width: 1180px) {
+  .scale-rail {
+    width: 238px;
+  }
+
+  .scale-rail.collapsed {
+    width: 48px;
+  }
+
+  .rail-active-card {
+    padding: 7px 8px;
+    gap: 5px;
+  }
+
+  .status-bar {
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+}
+
 @media (max-width: 1120px) {
   .status-bar {
     grid-template-columns: minmax(0, 1fr) auto auto;
@@ -4147,6 +3973,20 @@ input[type='range']::-webkit-slider-thumb:hover {
   .split-pane {
     width: 100%;
     min-height: 110px;
+  }
+}
+
+@media (max-width: 720px) {
+  .status-bar {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .status-bar [data-action='open-credits'],
+  .status-bar [data-sep='credits'],
+  .status-bar .status-sep:has(+ [data-action='open-credits']) {
+    display: none;
   }
 }
 

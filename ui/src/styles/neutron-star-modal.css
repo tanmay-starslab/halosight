@@ -2,8 +2,7 @@
  * Wave 60A: Neutron Star EoS, NICER M-R & Pulsar Observatory (Issue #256)
  * ============================================================================ */
 .ns-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .ns-card {
