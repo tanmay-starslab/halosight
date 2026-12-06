@@ -1615,7 +1615,7 @@ export class SpectraPane {
     const initIonTable = settingsStore.get().ionizationTable;
     if (initIonTable === 'fg20') {
       this.setSelectedCloudyModel('c23-fg20');
-    } else if (initIonTable === 'hm12') {
+    } else if (initIonTable === 'fg11') {
       this.setSelectedCloudyModel('c17-fg11');
     }
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -1642,7 +1642,7 @@ export class SpectraPane {
         const mapped =
           settings.ionizationTable === 'fg20'
             ? 'c23-fg20'
-            : settings.ionizationTable === 'hm12'
+            : settings.ionizationTable === 'fg11'
               ? 'c17-fg11'
               : null;
         if (mapped && this.setSelectedCloudyModel(mapped)) {
