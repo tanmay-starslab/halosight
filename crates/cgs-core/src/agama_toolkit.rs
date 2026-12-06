@@ -45,8 +45,8 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>, AgamaBridgeStatus)>>> =
-    OnceLock::new();
+type BridgeCacheEntry = (Instant, Vec<String>, AgamaBridgeStatus);
+static BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 /// Supported action-based distribution function families in Agama.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2635,11 +2635,13 @@ mod tests {
         }
 
         for df_kind in [AgamaDfKind::QuasiIsothermal, AgamaDfKind::DoublePowerLaw] {
-            let mut req = AgamaToolkitRequest::default();
-            req.df_kind = df_kind;
-            req.n_iterations = 2;
-            req.n_radial = 20;
-            req.n_particles = 64;
+            let req = AgamaToolkitRequest {
+                df_kind,
+                n_iterations: 2,
+                n_radial: 20,
+                n_particles: 64,
+                ..AgamaToolkitRequest::default()
+            };
             let res = run_agama_toolkit(&req).expect("agama run should succeed");
             assert!(res.run_agama_py.contains("import agama"));
 

@@ -704,6 +704,7 @@ export class AgamaToolkitModal {
   private installBusy = false;
   private abortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private previousFocus: HTMLElement | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private canvasWrapEl: HTMLElement | null = null;
   private statusBadgeEl: HTMLElement | null = null;
@@ -748,6 +749,16 @@ export class AgamaToolkitModal {
         this.syncControlsFromRequest();
       }
     }
+    if (typeof document !== 'undefined') {
+      const cur = document.activeElement;
+      this.previousFocus =
+        cur instanceof HTMLElement &&
+        cur !== document.body &&
+        cur !== document.documentElement &&
+        !this.el.contains(cur)
+          ? cur
+          : null;
+    }
     this.isOpenFlag = true;
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
@@ -771,17 +782,26 @@ export class AgamaToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    if (!this.isOpenFlag) {
-      this.focusTrap?.deactivate();
-      return;
-    }
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
-    this.focusTrap?.deactivate();
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    if (
+      prev &&
+      prev !== document.body &&
+      prev !== document.documentElement &&
+      typeof prev.focus === 'function' &&
+      prev.isConnected &&
+      !prev.hidden
+    ) {
+      prev.focus();
+    }
     if (!opts?.silent) uisfx.play('popover-close');
   }
 
