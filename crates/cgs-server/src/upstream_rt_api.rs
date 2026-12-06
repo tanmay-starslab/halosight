@@ -381,6 +381,11 @@ fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Clear the cached `GET /api/upstream-rt/status` probe (e.g. after `/api/backends/install`).
+pub async fn invalidate_status_cache() {
+    *status_cache().lock().await = None;
+}
+
 fn validate_finite_range(name: &str, val: f64, lo: f64, hi: f64) -> Result<(), String> {
     if !val.is_finite() {
         return Err(format!("Parameter '{name}' must be finite"));
@@ -508,7 +513,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(
 }
 
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
-async fn invoke_rt_worker(
+pub(crate) async fn invoke_rt_worker(
     (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<&[u8]>,

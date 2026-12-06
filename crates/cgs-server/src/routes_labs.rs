@@ -1007,9 +1007,11 @@ pub mod toolkit_upload_api {
         "skirt",
         "radmc3d",
         "rascas",
+        "powderday",
         "arepo-sublink",
         "gizmo-fire",
         "ramses",
+        "colossus",
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -2272,12 +2274,28 @@ pub mod toolkit_upload_api {
                 .uri("/api/toolkit-upload/inspect?toolkit=radmc3d&filename=radmc3d.inp")
                 .body(Body::from(skirt_resp.radmc3d_inp))
                 .unwrap();
-            let inp_res = app.oneshot(inp_req).await.unwrap();
+            let inp_res = app.clone().oneshot(inp_req).await.unwrap();
             assert_eq!(inp_res.status(), StatusCode::OK);
             let inp_val: Value =
                 serde_json::from_slice(&inp_res.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
             assert_eq!(inp_val["detected_params"]["n_photons"], 2_500_000);
+
+            // 8. COLOSSUS HDF5 inspection (valid 8-byte magic header)
+            let mut h5_bytes = b"\x89HDF\r\n\x1a\n".to_vec();
+            h5_bytes.extend_from_slice(&[0u8; 64]);
+            let col_h5_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=colossus&filename=halo_catalog.hdf5")
+                .body(Body::from(h5_bytes))
+                .unwrap();
+            let col_h5_res = app.oneshot(col_h5_req).await.unwrap();
+            assert_eq!(col_h5_res.status(), StatusCode::OK);
+            let col_h5_val: Value =
+                serde_json::from_slice(&col_h5_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(col_h5_val["toolkit"], "colossus");
+            assert_eq!(col_h5_val["format"], "hdf5");
         }
 
         #[tokio::test]
