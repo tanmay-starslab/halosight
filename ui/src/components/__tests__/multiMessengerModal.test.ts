@@ -116,13 +116,31 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
         }
         if (url.includes('/api/xray/microcalorimeter')) {
           if (body.demo_scale === 'active') {
-            return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
               status: 409,
               headers: { 'Content-Type': 'application/json' },
             });
           }
-          return new Response(JSON.stringify(makeFakeSpectrum()), {
+          if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeFakeSpectrum()), {
             status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
             headers: { 'Content-Type': 'application/json' },
           });
         }
@@ -213,13 +231,19 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
         const lastSpecCall = [...fetchCalls].reverse().find((c) => c.url.includes('/api/xray/microcalorimeter'));
         assert.ok(Number(lastSpecCall?.body.x_kpc) > 0, `expected beamX > 0 after ArrowRight, got ${lastSpecCall?.body.x_kpc}`);
 
-        // 4. Selecting "active" when server returns 409 displays honest message
+        // 4. Selecting "active" when server returns 409 displays honest message and clears stale demo data
         const sourceSel = modal.el.querySelector<HTMLSelectElement>('[data-slot="mm-source"]')!;
         sourceSel.value = 'active';
         sourceSel.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
         await new Promise((r) => setTimeout(r, 20));
         const meta409 = modal.el.querySelector('[data-slot="mm-spec-meta"]')!.textContent ?? '';
         assert.ok(meta409.includes('No active snapshot loaded'), `expected 409 message, got: ${meta409}`);
+        const status409 = modal.el.querySelector('[data-slot="mm-status"]')!.textContent ?? '';
+        assert.ok(status409.includes('No active snapshot loaded'), `expected clean 409 status, got: ${status409}`);
+        assert.ok(!status409.includes('{"error"'), `status must not leak raw JSON: ${status409}`);
+        const metrics409 = modal.el.querySelector('[data-slot="mm-metrics-grid"]')!.textContent ?? '';
+        assert.ok(metrics409.includes('N/A'), `expected stale metrics cleared to N/A, got: ${metrics409}`);
+        assert.ok(!metrics409.includes('2.25×'), `stale aperture expansion should be cleared: ${metrics409}`);
 
         // 5. In-flight mapAbort and specAbort are aborted when close() is called
         holdPending = true;
@@ -264,7 +288,13 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
           mapPayloads.push(body);
           const reqMaps = (body.maps as string[]) ?? ['xray_soft', 'compton_y', 'frb_dm', 'faraday_rm'];
           const unique = Array.from(new Set(reqMaps));
-          return new Response(
+          if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
             JSON.stringify({
               snapshot_name: 'demo_icm',
               source: 'demo-icm',
@@ -301,9 +331,21 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
         }
         if (url.includes('/api/projections/fits')) {
           fitsPayloads.push(body);
-          return new Response(new Uint8Array([83, 73, 77, 80, 76, 69]), {
+          if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(new Uint8Array([83, 73, 77, 80, 76, 69]), {
             status: 200,
             headers: { 'Content-Type': 'application/fits' },
+          });
+        }
+        if (url.includes('/api/projections/map') && body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
           });
         }
         return new Response(JSON.stringify(makeFakeSpectrum()), {
@@ -354,6 +396,185 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
         globalThis.fetch = origFetch;
         URL.createObjectURL = origCreateObjectURL;
         URL.revokeObjectURL = origRevokeObjectURL;
+      }
+    });
+  });
+
+  it('preserves z=0 in WCS descriptors, orders aria-hidden before focus trap, handles FITS 409/filename, and renders HDR xray_hard arrays', async () => {
+    await withDom(async ({ document, window }) => {
+      const drawnTexts: string[] = [];
+      const putImageCalls: Array<{ data: Uint8ClampedArray; w: number; h: number }> = [];
+      const origGetContext = window.HTMLCanvasElement.prototype.getContext;
+      (window.HTMLCanvasElement.prototype as unknown as { getContext: () => unknown }).getContext = () => ({
+        ...makeMockCanvasContext(drawnTexts),
+        putImageData(img: { data: Uint8ClampedArray; width: number; height: number }) {
+          putImageCalls.push({ data: new Uint8ClampedArray(img.data), w: img.width, h: img.height });
+        },
+      });
+
+      const origFetch = globalThis.fetch;
+      const origCreateObjectURL = URL.createObjectURL;
+      const origRevokeObjectURL = URL.revokeObjectURL;
+      const origAnchorClick = window.HTMLAnchorElement.prototype.click;
+      URL.createObjectURL = () => 'blob:mock-fits';
+      URL.revokeObjectURL = () => {};
+      const downloadedNames: string[] = [];
+      window.HTMLAnchorElement.prototype.click = function clickMock(this: HTMLAnchorElement) {
+        downloadedNames.push(this.download);
+      };
+
+      const notifications: Array<{ msg: string; sub?: string }> = [];
+      let fitsStatus = 200;
+      // 4x4 HDR X-ray SB values spanning ~1e-18..1e-14 erg/s/cm^2/arcmin^2
+      const hdrValues = Array.from({ length: 16 }, (_, i) => 1e-18 * Math.pow(10, i * 0.25));
+      (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.includes('/api/projections/fits')) {
+          if (fitsStatus === 409 || body.demo_scale === 'active') {
+            return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(new Uint8Array([83, 73, 77, 80, 76, 69]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/fits' },
+          });
+        }
+        if (url.includes('/api/xray/microcalorimeter')) {
+          if (body.demo_scale === 'active') {
+            return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify(makeFakeSpectrum({ redshift: 0 })), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (body.demo_scale === 'active') {
+          return new Response(JSON.stringify({ error: 'No active snapshot loaded' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            snapshot_name: 'z0_halo',
+            source: 'demo-icm',
+            num_cells: 1000,
+            size: 4,
+            view: 'face',
+            half_extent_kpc: 400,
+            pixel_scale_kpc: 200,
+            redshift: 0,
+            rvir_kpc: 800,
+            r500_kpc: 500,
+            has_bfield: false,
+            lx_soft_erg_s: 1e43,
+            lx_hard_erg_s: 5e42,
+            y500_kpc2: 1e-4,
+            t_sl_global_kev: 3.5,
+            maps: ['xray_soft', 'xray_hard', 'frb_dm', 'faraday_rm'].map((kind) => ({
+              kind,
+              label: kind,
+              unit: kind.startsWith('xray') ? 'erg s^-1 cm^-2 arcmin^-2' : 'unit',
+              diverging: kind === 'faraday_rm',
+              width: 4,
+              height: 4,
+              min: hdrValues[0],
+              max: hdrValues[15],
+              p5: hdrValues[1],
+              p99: hdrValues[14],
+              values: kind.startsWith('xray') ? hdrValues : Array.from({ length: 16 }, () => 1.0),
+            })),
+            elapsed_ms: 2.0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      let closed = false;
+      const modal = new MultiMessengerModal({
+        onNotify: (msg, sub) => notifications.push({ msg, sub }),
+        onClose: () => {
+          closed = true;
+        },
+      });
+      document.body.appendChild(modal.el);
+
+      try {
+        // Check open() focus-trap ordering even when requestAnimationFrame is absent (synchronous focusTarget)
+        const origRaf = globalThis.requestAnimationFrame;
+        (globalThis as unknown as { requestAnimationFrame?: typeof requestAnimationFrame }).requestAnimationFrame =
+          undefined;
+        try {
+          modal.open('icm');
+          assert.equal(modal.el.getAttribute('aria-hidden'), 'false');
+          assert.ok(
+            modal.el.contains(document.activeElement),
+            'open() must set aria-hidden="false" before ModalFocusTrap focuses a descendant',
+          );
+        } finally {
+          (globalThis as unknown as { requestAnimationFrame?: typeof requestAnimationFrame }).requestAnimationFrame =
+            origRaf;
+        }
+
+        await new Promise((r) => setTimeout(r, 35));
+
+        // Check z=0 preserved in Observatory2DInspector active descriptor (with distanceMpc fallback)
+        const internal = modal as unknown as {
+          getActiveMapDescriptor: () => { redshift: number; distanceMpc?: number } | null;
+        };
+        const desc = internal.getActiveMapDescriptor();
+        assert.ok(desc);
+        assert.equal(desc.redshift, 0, 'z = 0 must not be overridden to 0.05');
+        assert.equal(desc.distanceMpc, 20);
+
+        // Select xray_hard in panel 0 and verify HDR rendering produces distinct RGB pixels on 1e-18..1e-14 data
+        putImageCalls.length = 0;
+        const sel0 = modal.el.querySelector<HTMLSelectElement>('[data-mm-select="0"]')!;
+        sel0.value = 'xray_hard';
+        sel0.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        await new Promise((r) => setTimeout(r, 35));
+        assert.ok(putImageCalls.length >= 1, 'xray_hard map must render raster image');
+        const firstPx = Array.from(putImageCalls[0].data.slice(0, 3));
+        const lastPx = Array.from(putImageCalls[0].data.slice(15 * 4, 15 * 4 + 3));
+        assert.notDeepEqual(firstPx, lastPx, 'HDR stretch on 1e-18..1e-14 xray_hard must span dynamic range');
+
+        // FITS download uses cgs_<kind>.fits matching notification and server header
+        const fitsBtn = modal.el.querySelector<HTMLButtonElement>('[data-mm-download-fits]')!;
+        fitsBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(downloadedNames[0], 'cgs_xray_hard.fits');
+        assert.ok(notifications.some((n) => (n.sub ?? '').includes('cgs_xray_hard.fits')));
+
+        // FITS 409 notifies cleanly without throwing raw JSON
+        fitsStatus = 409;
+        fitsBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(
+          notifications.some((n) => n.msg === 'FITS export failed' && (n.sub ?? '').includes('No active snapshot')),
+        );
+
+        // Escape delegates to ModalFocusTrap({ onEscape }) and closes modal
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(modal.isOpen(), false);
+        assert.equal(closed, true);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        window.HTMLCanvasElement.prototype.getContext = origGetContext;
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
+        window.HTMLAnchorElement.prototype.click = origAnchorClick;
       }
     });
   });

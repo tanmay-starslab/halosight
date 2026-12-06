@@ -15,7 +15,6 @@ import {
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 export type ProjectionMapId =
   | 'xray_soft'
@@ -212,6 +211,18 @@ function formatSignedVel(val: number): string {
   return `${sign}${val.toFixed(1)} km/s`;
 }
 
+function extractHttpErrorMessage(status: number, text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.trim().length > 0) {
+      return `HTTP ${status}: ${parsed.error}`;
+    }
+  } catch {
+    // Plain text error body
+  }
+  return text ? `HTTP ${status}: ${text}` : `HTTP ${status}`;
+}
+
 export class MultiMessengerModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -250,6 +261,8 @@ export class MultiMessengerModal {
   private mapAbort: AbortController | null = null;
   private specAbort: AbortController | null = null;
   private downloadingFits = false;
+  private mapEmptyMsg = 'Loading map...';
+  private specEmptyMsg = 'Synthesizing X-ray microcalorimeter spectrum...';
 
   private statusEl!: HTMLElement;
   private fitsBtnEl!: HTMLButtonElement;
@@ -263,16 +276,6 @@ export class MultiMessengerModal {
   private beamStripEl!: HTMLElement;
 
   private ro: ResizeObserver | null = null;
-  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
-      consumeEscapeEvent(e);
-      if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
-    }
-  };
   private unsubStore: (() => void) | null = null;
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
@@ -338,10 +341,7 @@ export class MultiMessengerModal {
     return this.bundle.maps.find((m) => m.kind === kind);
   }
 
-  private getActiveMapDescriptor(): Map2DDescriptor | null {
-    const b = this.bundle;
-    const m = this.getPanelMap(this.activePanelIdx);
-    if (!b || !m) return null;
+  private buildMapDescriptor(b: ProjectionMapResponse, m: ProjectedMapPayload): Map2DDescriptor {
     const spec = MAP_CATALOG.find((c) => c.id === m.kind);
     return {
       width: m.width,
@@ -351,9 +351,17 @@ export class MultiMessengerModal {
       unit: spec?.shortUnit ?? m.unit,
       label: m.label,
       halfExtentKpc: b.half_extent_kpc,
-      redshift: b.redshift > 1e-4 ? b.redshift : 0.05,
+      redshift: b.redshift,
+      distanceMpc: b.redshift > 1e-4 ? undefined : 20,
       diverging: m.diverging,
     };
+  }
+
+  private getActiveMapDescriptor(): Map2DDescriptor | null {
+    const b = this.bundle;
+    const m = this.getPanelMap(this.activePanelIdx);
+    if (!b || !m) return null;
+    return this.buildMapDescriptor(b, m);
   }
 
   private render(): void {
@@ -715,8 +723,6 @@ export class MultiMessengerModal {
       this.detachCanvases.push(detach);
     });
 
-    window.addEventListener('keydown', this.onWindowKeyDown);
-
     this.ro = new ResizeObserver(() => {
       if (!this.openState) return;
       this.redrawAllMaps();
@@ -783,7 +789,6 @@ export class MultiMessengerModal {
   }
 
   open(initialSource?: DemoSourceId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialSource) {
       this.source = initialSource;
       const sel = this.el.querySelector<HTMLSelectElement>('[data-slot="mm-source"]');
@@ -792,12 +797,23 @@ export class MultiMessengerModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.openState) return;
+        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
+        this.close();
+      },
+    })).activate();
     uisfx.play('popover-open');
     this.syncHeaderButtons();
     this.syncXrayButtons();
-    requestAnimationFrame(() => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        void this.refreshMapsAndSpectrum();
+      });
+    } else {
       void this.refreshMapsAndSpectrum();
-    });
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -818,11 +834,32 @@ export class MultiMessengerModal {
     await Promise.all([this.fetchProjectionMaps(), this.fetchMicrocalorimeter()]);
   }
 
+  private clearMapsState(emptyMsg: string, statusText: string): void {
+    this.bundle = null;
+    this.cachedMapCanvases = [null, null, null, null];
+    this.mapEmptyMsg = emptyMsg;
+    this.statusEl.textContent = statusText;
+    this.redrawAllMaps();
+    this.updatePanelReadouts();
+    this.renderMetrics();
+    this.inspector.onMapDataUpdated();
+  }
+
+  private clearSpectrumState(emptyMsg: string, metaText: string): void {
+    this.spectrum = null;
+    this.specEmptyMsg = emptyMsg;
+    this.specMetaEl.textContent = metaText;
+    this.drawSpectrum();
+    this.renderMetrics();
+    this.redrawAllMaps();
+  }
+
   private async fetchProjectionMaps(): Promise<void> {
     const seq = ++this.mapReqSeq;
     this.mapAbort?.abort();
     const controller = new AbortController();
     this.mapAbort = controller;
+    this.mapEmptyMsg = 'Loading map...';
     this.statusEl.textContent = 'Computing 4-panel maps...';
     try {
       const res = await fetch(`${API_BASE}/api/projections/map`, {
@@ -839,7 +876,15 @@ export class MultiMessengerModal {
       });
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        if (res.status === 409) {
+          if (seq !== this.mapReqSeq) return;
+          this.clearMapsState(
+            'No active snapshot loaded',
+            'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM',
+          );
+          return;
+        }
+        throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const data = await readPayload<ProjectionMapResponse>(res);
       if (seq !== this.mapReqSeq) return;
@@ -853,7 +898,7 @@ export class MultiMessengerModal {
     } catch (err) {
       if (controller.signal.aborted || seq !== this.mapReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Projection error: ${msg}`;
+      this.clearMapsState('Projection unavailable', `Projection error: ${msg}`);
     }
   }
 
@@ -864,6 +909,7 @@ export class MultiMessengerModal {
     this.specAbort = controller;
     const instObj = INSTRUMENTS.find((i) => i.id === this.instrument);
     const lineObj = LINE_COMPLEXES.find((l) => l.id === this.lineComplex);
+    this.specEmptyMsg = 'Synthesizing X-ray microcalorimeter spectrum...';
     this.specMetaEl.textContent = `Synthesizing ${instObj?.label ?? this.instrument} / ${lineObj?.label ?? this.lineComplex}...`;
     try {
       const res = await fetch(`${API_BASE}/api/xray/microcalorimeter`, {
@@ -882,10 +928,14 @@ export class MultiMessengerModal {
       if (!res.ok) {
         const text = await res.text();
         if (res.status === 409) {
-          this.specMetaEl.textContent = 'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM';
+          if (seq !== this.specReqSeq) return;
+          this.clearSpectrumState(
+            'No active snapshot loaded',
+            'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM',
+          );
           return;
         }
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const data = (await res.json()) as XrayMicrocalorimeterResponse;
       if (seq !== this.specReqSeq) return;
@@ -897,7 +947,7 @@ export class MultiMessengerModal {
     } catch (err) {
       if (controller.signal.aborted || seq !== this.specReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.specMetaEl.textContent = `X-ray error: ${msg}`;
+      this.clearSpectrumState('X-ray spectrum unavailable', `X-ray error: ${msg}`);
     }
   }
 
@@ -921,13 +971,21 @@ export class MultiMessengerModal {
         }),
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        if (res.status === 409) {
+          this.opts.onNotify?.(
+            'FITS export failed',
+            'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM',
+          );
+          return;
+        }
+        throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `halosight_${mapKind}.fits`;
+      a.download = `cgs_${mapKind}.fits`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -1017,7 +1075,7 @@ export class MultiMessengerModal {
       ctx.font = `500 11px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Loading map...', w * 0.5, h * 0.5);
+      ctx.fillText(this.mapEmptyMsg, w * 0.5, h * 0.5);
       return;
     }
 
@@ -1165,17 +1223,7 @@ export class MultiMessengerModal {
     this.inspector.drawMapOverlays(
       ctx,
       { x: imgX, y: imgY, w: imgSize, h: imgSize },
-      {
-        width: mapData.width,
-        height: mapData.height,
-        values: mapData.values,
-        yUp: true,
-        unit: spec?.shortUnit ?? mapData.unit,
-        label: mapData.label,
-        halfExtentKpc: this.bundle.half_extent_kpc,
-        redshift: this.bundle.redshift > 1e-4 ? this.bundle.redshift : 0.05,
-        diverging: mapData.diverging,
-      },
+      this.buildMapDescriptor(this.bundle, mapData),
     );
 
     // Scalebar in bottom-left corner of map (hidden when Planck18 WCS Grid dual scalebar is active)
@@ -1234,7 +1282,13 @@ export class MultiMessengerModal {
   }
 
   private updatePanelReadouts(): void {
-    if (!this.bundle) return;
+    if (!this.bundle) {
+      const fallback = this.mapEmptyMsg === 'Loading map...' ? 'Click pixel to extract beam' : this.mapEmptyMsg;
+      for (const el of this.panelReadouts) {
+        if (el) el.textContent = fallback;
+      }
+      return;
+    }
     const half = this.bundle.half_extent_kpc;
     const nx = this.hoverNorm ? this.hoverNorm.nx : (this.beamX / Math.max(1e-6, half) + 1) * 0.5;
     const ny = this.hoverNorm ? this.hoverNorm.ny : (1 - this.beamY / Math.max(1e-6, half)) * 0.5;
@@ -1279,7 +1333,7 @@ export class MultiMessengerModal {
       ctx.font = `500 12px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Synthesizing X-ray microcalorimeter spectrum...', w * 0.5, h * 0.5);
+      ctx.fillText(this.specEmptyMsg, w * 0.5, h * 0.5);
       return;
     }
 
@@ -1577,7 +1631,6 @@ export class MultiMessengerModal {
     this.specAbort = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];
     this.inspector.destroy();
