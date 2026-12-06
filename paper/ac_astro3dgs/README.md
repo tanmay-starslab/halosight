@@ -1,6 +1,6 @@
 # HaloSight *Astronomy and Computing* (`elsarticle`) Manuscript
 
-This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSight** (v0.8.0), focusing on:
+This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSight** (v0.8.2), focusing on:
 
 1. **Training-Free Moment-Conserving Hierarchical Astro-3DGS** (`crates/cgs-core/src/gaussian_splat.rs`): exact `f64` 0th/1st/2nd moment conservation via the parallel-axis theorem, $3\times 3$ Jacobi eigendecomposition, analytic EWA 3D-to-2D projection (Zwicker et al. 2001), optically thin additive and front-to-back Beer-Lambert radiative transfer, and `CGSSPLT1` importance-sorted prefix-streamable binary packs rendered via WebGPU compute EWA (`portals/shared/js/gaussianSplatWebGPU.js`) with automatic WebGL2 instanced fallback (`portals/shared/js/gaussianSplatRenderer.js`).
 2. **Progressive Multi-Scale Volume Exploration** (`crates/cgs-core/src/packfile.rs`): 3-tier `CGSPACK1` progressive volume refinement (`<1 ms` analytic prior $\to 64^3$ bundled preview $\to 256^3$ local SSD bricks).
