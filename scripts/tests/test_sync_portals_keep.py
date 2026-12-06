@@ -28,6 +28,16 @@ def test_keep_list_names_the_progressive_lod_files_and_they_exist():
     # HaloSight-born modules with no upstream copy: the 3D rule table and the fork Render Studio shim
     for rel in ("shared/js/view3d_rules.js", "cgm/js/renderStudioCompat.js", "cgm/js/webgpu_engine.js"):
         assert rel in keep, rel
+    # HaloSight-diverged modules whose exports/URLs are imported by kept viewers, unified3d, or ui tests (#1567)
+    for rel in (
+        "cgm/js/vizdata.js",
+        "cgm/js/cloudy_emissivity.js",
+        "cgm/js/headctl.js",
+        "shared/js/headctl.js",
+        "shared/js/fast_viz_wasm.js",
+        "shared/js/picker.js",
+    ):
+        assert rel in keep, rel
     for rel in keep:
         assert (REPO / "portals" / rel).is_file(), rel
 
@@ -279,3 +289,82 @@ def test_committed_synced_trees_fit_the_budget():
     budget = int(re.search(r"BUDGET_BYTES=\$\(\((\d+) \* 1024 \* 1024\)\)", SCRIPT.read_text()).group(1)) * 2**20
     total = sum(f.stat().st_size for d in ("cgm", "icm", "igm", "ism", "shared") for f in (REPO / "portals" / d).rglob("*") if f.is_file())
     assert total <= budget, f"portals/ synced trees are {total / 2**20:.1f} MiB, budget {budget / 2**20:.0f} MiB"
+
+
+def test_committed_portals_and_ui_exports_resolve():
+    checker = REPO / "scripts" / "portal_assets" / "check_portal_exports.py"
+    run = subprocess.run(
+        ["python3", str(checker), "--root", str(REPO)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_resync_keeps_cgm_exports_when_upstream_lacks_them(tmp_path):
+    """Issue #1567: re-syncing against cgm-atlas without HaloSight exports keeps vizdata/raymarch exports intact."""
+    root, src = make_repo(tmp_path)
+    cgm_local = root / "portals" / "cgm" / "js"
+    cgm_local.mkdir(parents=True)
+    (cgm_local / "viewer3d.js").write_text(
+        'import { multiMessengerList, ismFieldList } from "./vizdata.js";\n'
+        'import { macroMax, packMacro } from "./raymarch.js";\n'
+        "export { multiMessengerList, ismFieldList, macroMax, packMacro };\n"
+    )
+    (cgm_local / "vizdata.js").write_text(
+        "export function multiMessengerList() { return []; }\n"
+        "export function ismFieldList() { return []; }\n"
+    )
+    (cgm_local / "raymarch.js").write_text(
+        "export function macroMax() { return 0; }\n"
+        "export function packMacro() { return null; }\n"
+    )
+
+    # Upstream cgm-atlas has older vizdata.js, raymarch.js, and viewer3d.js lacking those exports
+    (src / "cgm" / "js" / "vizdata.js").write_text("export const SCHEMA = 'tng50-viz/2';\n")
+    (src / "cgm" / "js" / "raymarch.js").write_text("export function makeMaterial() {}\n")
+    (src / "cgm" / "js" / "viewer3d.js").write_text("import { makeMaterial } from './raymarch.js';\nexport { makeMaterial };\n")
+
+    run = sync(root, src, "--force")
+    assert run.returncode == 0, run.stderr
+    assert "multiMessengerList" in (cgm_local / "vizdata.js").read_text()
+    assert "macroMax" in (cgm_local / "raymarch.js").read_text()
+    assert "multiMessengerList" in (cgm_local / "viewer3d.js").read_text()
+
+
+def test_resync_refuses_to_break_vendored_exports_even_with_force(tmp_path):
+    """Even with --force, sync_portals.sh must abort before swapping if any vendored import/export breaks."""
+    root, src = make_repo(tmp_path)
+    # Kept viewer imports temetList from non-kept ./temet.js, and ui/src imports helperExport from shared/js/helper.js
+    cgm_local = root / "portals" / "cgm" / "js"
+    cgm_local.mkdir(parents=True)
+    (cgm_local / "viewer3d.js").write_text('import { temetList } from "./temet.js";\nexport { temetList };\n')
+    (src / "cgm" / "js" / "temet.js").write_text("export function temetList() { return []; }\n")
+    for p in ("icm", "igm"):
+        (src / p / "js" / "helper.js").write_text("export const helperExport = 1;\n")
+    ui_test = root / "ui" / "src" / "check.ts"
+    ui_test.parent.mkdir(parents=True)
+    ui_test.write_text('import { helperExport } from "../../portals/shared/js/helper.js";\nexport { helperExport };\n')
+
+    assert sync(root, src, "--force").returncode == 0
+
+    # Case 1: upstream drops temetList export from non-kept temet.js
+    (src / "cgm" / "js" / "temet.js").write_text("export const OTHER = 1;\n")
+    before = snapshot(root)
+    run = sync(root, src, "--force")
+    assert run.returncode != 0
+    assert "temetList" in run.stderr
+    assert snapshot(root) == before
+    assert not list((root / "portals").glob(".sync-stage.*"))
+
+    # Restore temet.js; Case 2: upstream drops helperExport imported by ui/src
+    (src / "cgm" / "js" / "temet.js").write_text("export function temetList() { return []; }\n")
+    for p in ("icm", "igm"):
+        (src / p / "js" / "helper.js").write_text("export const renamedExport = 1;\n")
+    before = snapshot(root)
+    run = sync(root, src, "--force")
+    assert run.returncode != 0
+    assert "helperExport" in run.stderr
+    assert snapshot(root) == before
+    assert not list((root / "portals").glob(".sync-stage.*"))
