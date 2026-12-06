@@ -793,6 +793,8 @@ class PackReader:
                 object_id = obj_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise PackFormatError(f"non-UTF-8 object_id at TOC entry {idx}") from exc
+            if "\0" in object_id:
+                raise PackFormatError(f"object_id at TOC entry {idx} contains NUL byte")
 
             if pos + 4 > toc_len:
                 raise PackFormatError(f"truncated TOC reading level/field_len at entry {idx}")
@@ -808,6 +810,8 @@ class PackReader:
                 field = fld_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise PackFormatError(f"non-UTF-8 field at TOC entry {idx}") from exc
+            if "\0" in field:
+                raise PackFormatError(f"field at TOC entry {idx} contains NUL byte")
 
             if pos + TOC_TAIL_SIZE > toc_len:
                 raise PackFormatError(f"truncated TOC tail at entry {idx}")
@@ -849,11 +853,11 @@ class PackReader:
                 raise PackFormatError(
                     f"zlib entry {idx} has non-zero raw_len {raw_len} with zero compressed_len"
                 )
+            if dx == 0 or dy == 0 or dz == 0:
+                raise PackFormatError(
+                    f"entry {idx} dtype {DTYPE_ID_TO_NAME[dtype]} requires non-zero dims, got {(dx, dy, dz)}"
+                )
             if dtype != DTYPE_BYTES:
-                if dx == 0 or dy == 0 or dz == 0:
-                    raise PackFormatError(
-                        f"entry {idx} dtype {DTYPE_ID_TO_NAME[dtype]} requires non-zero dims, got {(dx, dy, dz)}"
-                    )
                 expected_bytes = dx * dy * dz * DTYPE_ELEM_SIZE[dtype]
                 if raw_len != expected_bytes:
                     raise PackFormatError(
