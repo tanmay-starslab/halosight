@@ -30,21 +30,45 @@ pub struct RoiBox {
 }
 
 impl RoiBox {
-    /// Return a canonicalized ROI box with `x0 <= x1`, `y0 <= y1`, and depth fractions
-    /// clamped into `[0.0, 1.0]` with `depth_start_frac <= depth_end_frac`.
-    pub fn normalized(&self) -> Self {
-        let (x0, x1) = if self.x0_kpc <= self.x1_kpc {
-            (self.x0_kpc, self.x1_kpc)
-        } else {
-            (self.x1_kpc, self.x0_kpc)
-        };
-        let (y0, y1) = if self.y0_kpc <= self.y1_kpc {
-            (self.y0_kpc, self.y1_kpc)
-        } else {
-            (self.y1_kpc, self.y0_kpc)
-        };
+    /// True when all coordinates and depth fractions are finite and the ROI has strictly positive
+    /// sky area and depth span (after clamping depth fractions into `[0.0, 1.0]`).
+    pub fn is_valid(&self) -> bool {
+        if !(self.x0_kpc.is_finite()
+            && self.y0_kpc.is_finite()
+            && self.x1_kpc.is_finite()
+            && self.y1_kpc.is_finite()
+            && self.depth_start_frac.is_finite()
+            && self.depth_end_frac.is_finite())
+        {
+            return false;
+        }
         let ds = self.depth_start_frac.clamp(0.0, 1.0);
         let de = self.depth_end_frac.clamp(0.0, 1.0);
+        (self.x1_kpc - self.x0_kpc).abs() > 0.0
+            && (self.y1_kpc - self.y0_kpc).abs() > 0.0
+            && (de - ds).abs() > 0.0
+    }
+
+    /// Return a canonicalized ROI box with `x0 <= x1`, `y0 <= y1`, and depth fractions
+    /// clamped into `[0.0, 1.0]` with `depth_start_frac <= depth_end_frac`.
+    /// Non-finite coordinates are sanitized to `0.0` (depth fractions to `0.0` / `1.0`).
+    pub fn normalized(&self) -> Self {
+        let sx0 = if self.x0_kpc.is_finite() { self.x0_kpc } else { 0.0 };
+        let sx1 = if self.x1_kpc.is_finite() { self.x1_kpc } else { 0.0 };
+        let sy0 = if self.y0_kpc.is_finite() { self.y0_kpc } else { 0.0 };
+        let sy1 = if self.y1_kpc.is_finite() { self.y1_kpc } else { 0.0 };
+        let (x0, x1) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+        let (y0, y1) = if sy0 <= sy1 { (sy0, sy1) } else { (sy1, sy0) };
+        let ds = if self.depth_start_frac.is_finite() {
+            self.depth_start_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let de = if self.depth_end_frac.is_finite() {
+            self.depth_end_frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let (depth_start_frac, depth_end_frac) = if ds <= de { (ds, de) } else { (de, ds) };
         Self {
             x0_kpc: x0,
@@ -616,15 +640,11 @@ pub fn extract_roi_3d_histogram_from_snapshot(
     n_bins: usize,
 ) -> RoiHistogramResult {
     let b = roi.normalized();
-    let half = 0.5 * snapshot.meta.box_size_kpc.max(1e-3);
-    let [cx, cy, cz] = snapshot.effective_center_kpc();
+    let center = snapshot.effective_center_kpc();
+    let half = snapshot.effective_half_span_kpc(center);
 
-    let z_lo = cz - half + b.depth_start_frac * (2.0 * half);
-    let z_hi = cz - half + b.depth_end_frac * (2.0 * half);
-    let x_lo = cx + b.x0_kpc;
-    let x_hi = cx + b.x1_kpc;
-    let y_lo = cy + b.y0_kpc;
-    let y_hi = cy + b.y1_kpc;
+    let dz_lo = -half + b.depth_start_frac * (2.0 * half);
+    let dz_hi = -half + b.depth_end_frac * (2.0 * half);
 
     let n = snapshot.len();
     let (log_nh_vals, log_t_vals, log_z_vals) = (0..n)
@@ -632,10 +652,24 @@ pub fn extract_roi_3d_histogram_from_snapshot(
         .fold(
             || (Vec::new(), Vec::new(), Vec::new()),
             |(mut lnh, mut lt, mut lz), i| {
-                let x = snapshot.x_kpc[i] as f64;
-                let y = snapshot.y_kpc[i] as f64;
-                let z = snapshot.z_kpc[i] as f64;
-                if x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi && z >= z_lo && z <= z_hi {
+                let [dx, dy, dz] = snapshot.delta_kpc(
+                    [
+                        snapshot.x_kpc[i] as f64,
+                        snapshot.y_kpc[i] as f64,
+                        snapshot.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
+                if dx.is_finite()
+                    && dy.is_finite()
+                    && dz.is_finite()
+                    && dx >= b.x0_kpc
+                    && dx <= b.x1_kpc
+                    && dy >= b.y0_kpc
+                    && dy <= b.y1_kpc
+                    && dz >= dz_lo
+                    && dz <= dz_hi
+                {
                     let nh = snapshot.nh_cm3[i] as f64;
                     if nh.is_finite() && nh > 0.0 {
                         lnh.push(nh.log10());
@@ -681,12 +715,13 @@ pub fn cast_ion_bundle_from_snapshot(
     let b = roi.normalized();
     let ray_coords_kpc = b.grid_points(clamped_n);
 
-    let box_size = snapshot.meta.box_size_kpc.max(1e-3);
-    let half = 0.5 * box_size;
-    let [cx, cy, cz] = snapshot.effective_center_kpc();
+    let center = snapshot.effective_center_kpc();
+    let [cx, cy, cz] = center;
+    let half = snapshot.effective_half_span_kpc(center);
+    let span = 2.0 * half;
 
-    let z_start = cz - half + b.depth_start_frac * box_size;
-    let z_len = ((b.depth_end_frac - b.depth_start_frac) * box_size).max(1e-3);
+    let z_start = cz - half + b.depth_start_frac * span;
+    let z_len = ((b.depth_end_frac - b.depth_start_frac) * span).max(1e-3);
 
     struct BundleRayData {
         v_kms: Vec<f64>,
@@ -986,6 +1021,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -1185,5 +1222,61 @@ mod tests {
         let edge_hist =
             compute_histogram_from_values("edge_test", "u", &[0.0, 500_000_000.5, 1_000_000_001.0], 2);
         assert_eq!(edge_hist.counts, vec![1, 2]);
+    }
+
+    #[test]
+    fn roi_box_validation_and_cutout_depth_span() {
+        assert!(!RoiBox {
+            x0_kpc: f64::NAN,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        }
+        .is_valid());
+        assert!(!RoiBox {
+            x0_kpc: 5.0,
+            y0_kpc: -10.0,
+            x1_kpc: 5.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        }
+        .is_valid());
+        assert!(!RoiBox {
+            x0_kpc: -5.0,
+            y0_kpc: -5.0,
+            x1_kpc: 5.0,
+            y1_kpc: 5.0,
+            depth_start_frac: 0.5,
+            depth_end_frac: 0.5,
+        }
+        .is_valid());
+
+        // Cutout with parent simulation box_size_kpc = 51_653 kpc but cells in [-100, 100] kpc
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(8)).unwrap();
+        snap.meta.periodic = false;
+        snap.meta.box_size_kpc = 51_653.0;
+        snap.meta.center_kpc = [0.0; 3];
+        for i in 0..snap.len() {
+            snap.x_kpc[i] = 0.0;
+            snap.y_kpc[i] = 0.0;
+            snap.z_kpc[i] = if i < 4 { 0.0 } else { 100.0 };
+            snap.nh_cm3[i] = 1.0e-2;
+            snap.temp_k[i] = 1.0e5;
+            snap.metallicity_zsun[i] = 0.5;
+        }
+        // Depth slab [0.45, 0.55] around z = 0 should include z = 0 cells and exclude z = 100 cells
+        let roi = RoiBox {
+            x0_kpc: -10.0,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.45,
+            depth_end_frac: 0.55,
+        };
+        let hist = extract_roi_3d_histogram_from_snapshot(&snap, &roi, 8);
+        assert_eq!(hist.sample_count, 4, "cutout depth slab must use loaded extent, not 51.6 Mpc parent box");
     }
 }

@@ -121,11 +121,12 @@ use crate::math_util::{cross3, dot3, normalize3};
 pub(crate) fn build_orthonormal_frame(l_vec: [f64; 3], x_hint: Option<[f64; 3]>) -> [[f64; 3]; 3] {
     let lhat = normalize3(l_vec).unwrap_or([0.0, 0.0, 1.0]);
     let mut x_cand = x_hint.and_then(|xh| {
-        let proj = dot3(xh, lhat);
+        let xh_n = normalize3(xh)?;
+        let proj = dot3(xh_n, lhat);
         let orth = [
-            xh[0] - proj * lhat[0],
-            xh[1] - proj * lhat[1],
-            xh[2] - proj * lhat[2],
+            xh_n[0] - proj * lhat[0],
+            xh_n[1] - proj * lhat[1],
+            xh_n[2] - proj * lhat[2],
         ];
         normalize3(orth)
     });
@@ -221,13 +222,19 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
     let n = snapshot.len();
     let stride = (n / 65_536).max(1);
     let center = snapshot.effective_center_kpc();
+    let v_bulk = snapshot.bulk_velocity_kms();
 
     let mut r_max = 0.0_f64;
     let mut i = 0;
     while i < n {
-        let dx = snapshot.x_kpc[i] as f64 - center[0];
-        let dy = snapshot.y_kpc[i] as f64 - center[1];
-        let dz = snapshot.z_kpc[i] as f64 - center[2];
+        let [dx, dy, dz] = snapshot.delta_kpc(
+            [
+                snapshot.x_kpc[i] as f64,
+                snapshot.y_kpc[i] as f64,
+                snapshot.z_kpc[i] as f64,
+            ],
+            center,
+        );
         let r2 = dx * dx + dy * dy + dz * dz;
         if r2.is_finite() && r2 > r_max {
             r_max = r2;
@@ -252,15 +259,20 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
 
     i = 0;
     while i < n {
-        let dx = snapshot.x_kpc[i] as f64 - center[0];
-        let dy = snapshot.y_kpc[i] as f64 - center[1];
-        let dz = snapshot.z_kpc[i] as f64 - center[2];
+        let [dx, dy, dz] = snapshot.delta_kpc(
+            [
+                snapshot.x_kpc[i] as f64,
+                snapshot.y_kpc[i] as f64,
+                snapshot.z_kpc[i] as f64,
+            ],
+            center,
+        );
         let r2 = dx * dx + dy * dy + dz * dz;
         if r2.is_finite() && r2 <= r_inner2 {
             let m = (snapshot.mass_msun[i] as f64).max(1.0e-6);
-            let vx = snapshot.vx_kms[i] as f64;
-            let vy = snapshot.vy_kms[i] as f64;
-            let vz = snapshot.vz_kms[i] as f64;
+            let vx = snapshot.vx_kms[i] as f64 - v_bulk[0];
+            let vy = snapshot.vy_kms[i] as f64 - v_bulk[1];
+            let vz = snapshot.vz_kms[i] as f64 - v_bulk[2];
             let lx = m * (dy * vz - dz * vy);
             let ly = m * (dz * vx - dx * vz);
             let lz = m * (dx * vy - dy * vx);
@@ -303,22 +315,12 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
             .map(|x| (x[0] - 1.0).abs() < 1e-6 && x[1].abs() < 1e-6 && x[2].abs() < 1e-6)
             .unwrap_or(true);
 
+    // `meta.{xhat, yhat, lhat}` always records the disk basis in the current particle coordinate
+    // space (`I_3` when a loader like `hdf5_mmap_bridge.py` pre-rotated particles into the disk
+    // frame, with the pre-rotation basis preserved in `meta.file_to_local_basis`).
     let frame = if !meta_is_identity {
         let ml = meta_lhat.unwrap_or([0.0, 0.0, 1.0]);
-        // Detect snapshots whose coordinates were already rotated into the disk frame by
-        // `hdf5_mmap_bridge.py` (where `L_inner` aligns with +z even though `meta.lhat` stores
-        // the original simulation-box spin vector).
-        if let Some(lm) = l_measured {
-            let align_z = lm[2].abs();
-            let align_meta = dot3(lm, ml).abs();
-            if align_z > 0.92 && align_meta < 0.80 {
-                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-            } else {
-                build_orthonormal_frame(ml, meta_xhat)
-            }
-        } else {
-            build_orthonormal_frame(ml, meta_xhat)
-        }
+        build_orthonormal_frame(ml, meta_xhat)
     } else if let Some(lm) = l_measured {
         if lm[2].abs() < 0.90 {
             build_orthonormal_frame(lm, None)
@@ -2617,5 +2619,80 @@ mod tests {
             let f_err = (b.f_nx - ref_f).abs() / ref_f.abs().max(1.0);
             assert!(f_err <= 1e-12, "bin[{bi}] f_nx rel err {f_err}");
         }
+    }
+
+    #[test]
+    fn pre_rotated_20deg_disk_not_double_tilted() {
+        // Simulate a 20-deg inclined disk (cos(20 deg) = 0.9397 > 0.80) pre-rotated by
+        // `hdf5_mmap_bridge.py`: particles already spin around +z, `meta.{xhat,yhat,lhat} = I_3`,
+        // and `meta.file_to_local_basis` preserves the pre-rotation 20-deg basis.
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        let inc = 20.0_f64.to_radians();
+        let orig_lhat = [inc.sin(), 0.0, inc.cos()];
+        let orig_basis = build_orthonormal_frame(orig_lhat, None);
+        snap.meta.xhat = [1.0, 0.0, 0.0];
+        snap.meta.yhat = [0.0, 1.0, 0.0];
+        snap.meta.lhat = [0.0, 0.0, 1.0];
+        snap.meta.file_to_local_basis = Some(orig_basis);
+        for i in 0..snap.len() {
+            let phi = std::f64::consts::TAU * (i as f64) / (snap.len() as f64);
+            let r = 8.0 + 12.0 * ((i % 16) as f64) / 16.0;
+            snap.x_kpc[i] = (r * phi.cos()) as f32;
+            snap.y_kpc[i] = (r * phi.sin()) as f32;
+            snap.z_kpc[i] = 0.1 * ((i % 3) as f32 - 1.0);
+            snap.vx_kms[i] = (-200.0 * phi.sin()) as f32;
+            snap.vy_kms[i] = (200.0 * phi.cos()) as f32;
+            snap.vz_kms[i] = 0.0;
+            snap.nh_cm3[i] = 0.5;
+            snap.mass_msun[i] = 1.0e6;
+        }
+        let (_c, _r, frame) = resolve_center_extent_and_frame(&snap);
+        assert!(
+            frame[2][2].abs() > 0.99,
+            "pre-rotated 20 deg disk must keep lhat along +z, got {:?}",
+            frame[2]
+        );
+        let cam = crate::projections::ProjectionCamera::from_view_name(&snap, "face");
+        assert!(
+            cam.los[2].abs() > 0.99,
+            "face-on projection must keep |los_z| > 0.99, got {:?}",
+            cam.los
+        );
+    }
+
+    #[test]
+    fn survey_disk_frame_invariant_under_bulk_velocity_boost() {
+        let mut base = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        let l0 = {
+            let (th, ph) = (50f64.to_radians(), 20f64.to_radians());
+            [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()]
+        };
+        let [e1, e2, l] = build_orthonormal_frame(l0, None);
+        base.meta.xhat = [1.0, 0.0, 0.0];
+        base.meta.yhat = [0.0, 1.0, 0.0];
+        base.meta.lhat = [0.0, 0.0, 1.0];
+        for i in 0..base.len() {
+            let phi = std::f64::consts::TAU * (i as f64) / (base.len() as f64);
+            let r = 10.0;
+            let (cp, sp) = (phi.cos(), phi.sin());
+            base.x_kpc[i] = (r * (cp * e1[0] + sp * e2[0])) as f32;
+            base.y_kpc[i] = (r * (cp * e1[1] + sp * e2[1])) as f32;
+            base.z_kpc[i] = (r * (cp * e1[2] + sp * e2[2])) as f32;
+            base.vx_kms[i] = (200.0 * (-sp * e1[0] + cp * e2[0])) as f32;
+            base.vy_kms[i] = (200.0 * (-sp * e1[1] + cp * e2[1])) as f32;
+            base.vz_kms[i] = (200.0 * (-sp * e1[2] + cp * e2[2])) as f32;
+            base.nh_cm3[i] = 0.5;
+            base.mass_msun[i] = 1.0e6;
+        }
+        let mut boosted = base.clone();
+        for i in 0..boosted.len() {
+            boosted.vx_kms[i] += 250.0;
+            boosted.vy_kms[i] -= 150.0;
+            boosted.vz_kms[i] += 80.0;
+        }
+        let (_, _, f0) = resolve_center_extent_and_frame(&base);
+        let (_, _, f1) = resolve_center_extent_and_frame(&boosted);
+        let align = dot3(f0[2], f1[2]).abs();
+        assert!(align > 0.999, "bulk velocity tilted survey frame: align={align}, l={l:?}");
     }
 }
