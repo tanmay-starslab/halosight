@@ -276,6 +276,8 @@ pub struct RunRtRequest {
     #[serde(default)]
     pub observed_spectrum_text: Option<String>,
     #[serde(default)]
+    pub smart_params: Option<serde_json::Value>,
+    #[serde(default)]
     pub params: GenerateDeckRequest,
 }
 
@@ -1069,6 +1071,7 @@ pub async fn upstream_rt_run_handler(
         "deck_text": final_deck,
         "observed_lines": req.observed_lines,
         "observed_spectrum_text": req.observed_spectrum_text,
+        "smart_params": req.smart_params,
         "params": validated_params,
     });
 
@@ -1364,7 +1367,49 @@ mod tests {
             .contains("Analytical Preview"));
         assert!(!r3d_res.engine_steps.is_empty());
 
-        // 5. Run cloudy engine on /api/upstream-rt/run and verify non-conflicting HM12 deck & provenance
+        // 5. Run smart engine with smart_params forwarding
+        let smart_req = serde_json::json!({
+            "engine": "smart",
+            "prefer_upstream": false,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 320,
+                "seed": 42,
+                "initial_params": {
+                    "log10_m_star": 10.65,
+                    "log10_sfr": 2.05,
+                    "f_agn": 0.42,
+                    "tau_v": 5.2,
+                    "inclination_deg": 72.0
+                }
+            },
+            "params": { "engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4 }
+        });
+        let smart_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&smart_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_resp.status(), StatusCode::OK);
+        let smart_body = axum::body::to_bytes(smart_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let smart_res: RunRtResponse = serde_json::from_slice(&smart_body).unwrap();
+        assert_eq!(smart_res.engine, "smart");
+        assert_eq!(smart_res.engine_mode, "builtin_preview");
+        assert!(smart_res.deck_text.contains("preset_id: ceers_obscured_agn"));
+        assert!(smart_res.deck_text.contains("n_walkers: 16"));
+
+        // 6. Run cloudy engine on /api/upstream-rt/run and verify non-conflicting HM12 deck & provenance
         let cloudy_req = serde_json::json!({
             "engine": "cloudy",
             "prefer_upstream": false,

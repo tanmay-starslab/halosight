@@ -65,6 +65,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "sep",
     "swift",
     "enzo-grackle",
+    "smart",
     "emcee",
     "dynesty",
     "astropy",
@@ -696,6 +697,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                         format!("Build {id} binary from upstream source"),
                     ),
                 }
+            } else if *id == "smart" {
+                (
+                    None,
+                    pip_package.clone(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
+                )
             } else {
                 (
                     None,
