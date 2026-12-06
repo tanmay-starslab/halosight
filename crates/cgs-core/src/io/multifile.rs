@@ -2600,6 +2600,13 @@ fn load_hdf5_subvolume_impl(
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(SnapshotError::InvalidFormat(
+                "bbox contains non-finite coordinate".into(),
+            ));
+        }
+    }
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
@@ -2662,8 +2669,7 @@ fn load_hdf5_subvolume_impl(
         path,
         &clean,
         bbox,
-        cull_plan.as_ref(),
-        shards_total,
+        cull_plan.as_ref().map(|p| (p, shards_total)),
         defer_star_hsml,
     );
 
@@ -2911,15 +2917,13 @@ pub fn attach_brick_cull_args(
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
 /// so a path starting with `-` can never be parsed as a bridge option (#844).
-#[allow(clippy::too_many_arguments)]
 fn subvolume_bridge_command(
     python: &str,
     bridge_script: &Path,
     path: &Path,
     clean: &SubvolumeFilter,
     bbox: Option<[f64; 6]>,
-    cull_plan: Option<&BrickCullPlan>,
-    shards_total: usize,
+    cull: Option<(&BrickCullPlan, usize)>,
     defer_star_hsml: Option<&Path>,
 ) -> (Command, Option<TempBrickRangesFile>) {
     let mut cmd = Command::new(python);
@@ -2938,7 +2942,7 @@ fn subvolume_bridge_command(
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    let guard = cull_plan.and_then(|plan| attach_brick_cull_args(&mut cmd, plan, shards_total));
+    let guard = cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
@@ -3021,7 +3025,6 @@ mod tests {
             &filter,
             None,
             None,
-            1,
             Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
@@ -3941,8 +3944,7 @@ mod tests {
             Path::new("snap.hdf5"),
             &filter,
             None,
-            Some(&plan),
-            32,
+            Some((&plan, 32)),
             None,
         );
         let args: Vec<String> = cmd
@@ -4221,6 +4223,27 @@ mod tests {
     }
 
     #[test]
+    fn subvolume_bridge_command_forwards_bbox_when_provided() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap.hdf5"),
+            &filter,
+            Some([70.0, 0.0, 0.0, 10.0, 80.0, 80.0]),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args.iter().position(|a| a == "--bbox").expect("--bbox flag");
+        assert_eq!(args[pos + 1], "70,0,0,10,80,80");
+        assert_eq!(&args[args.len() - 2..], ["--", "snap.hdf5"]);
+    }
+
+    #[test]
     fn test_plan_brick_index_culling_rejects_inverted_bbox_on_non_periodic_cubic_sidecar() {
         let dir = make_temp_dir("cubic_nonperiodic_sidecar");
         for i in 0..2u32 {
@@ -4343,7 +4366,6 @@ mod tests {
             &filter,
             Some([1.0, 2.0, 3.0, 10.0, 20.0, 30.0]),
             None,
-            2,
             None,
         );
         let args: Vec<String> = cmd
