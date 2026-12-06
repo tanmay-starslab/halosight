@@ -294,7 +294,10 @@ impl VolumeCube {
     /// `[min_val, max_val]` onto `1..=255` so empty void never collides with
     /// valid `min_val` voxels.
     pub fn to_u8_quantized(&self) -> Vec<u8> {
-        let span = (self.max_val - self.min_val).max(1e-6);
+        let bounds_ok = self.min_val.is_finite() && self.max_val.is_finite();
+        let min_f64 = if bounds_ok { self.min_val as f64 } else { 0.0 };
+        let max_f64 = if bounds_ok { self.max_val as f64 } else { 1.0 };
+        let span = (max_f64 - min_f64).max(1e-300);
         let inv = 254.0 / span;
         self.data
             .iter()
@@ -302,14 +305,15 @@ impl VolumeCube {
                 if !v.is_finite() {
                     0u8
                 } else {
-                    (1.0 + ((v - self.min_val) * inv).clamp(0.0, 254.0)).round() as u8
+                    (1.0 + (((v as f64) - min_f64) * inv).clamp(0.0, 254.0)).round() as u8
                 }
             })
             .collect()
     }
 
     /// Quantize to `u8` using an explicit [`StretchMode`], returning `(bytes, z1, z2)`.
-    /// Filters strictly finite voxels before computing stretch limits.
+    /// Filters strictly finite voxels before computing stretch limits, reserving `0` for
+    /// non-finite/empty voxels and mapping finite values onto `1..=255`.
     pub fn to_u8_stretched(
         &self,
         mode: StretchMode,
@@ -320,7 +324,7 @@ impl VolumeCube {
             mode,
             manifest_bounds.or(Some((self.min_val, self.max_val))),
         );
-        let bytes = quantize_with_stretch(&self.data, mode, z1, z2, false);
+        let bytes = quantize_with_stretch(&self.data, mode, z1, z2, true);
         (bytes, z1, z2)
     }
 }
@@ -3083,6 +3087,31 @@ pub fn voxelize_single_level_with_stretch(
     fixed_star_bounds: Option<&[(f32, f32); 5]>,
     stretch: StretchMode,
 ) -> Option<(MultilevelLevel, f64)> {
+    voxelize_single_level_with_stretch_and_bounds(
+        snapshot,
+        index,
+        req,
+        level_idx,
+        fixed_gas_bounds,
+        fixed_star_bounds,
+        stretch,
+        None,
+    )
+}
+
+/// Generate a single nested level (`level_idx` in `0..5`) using an explicit [`StretchMode`]
+/// and optional shared global `[z1, z2]` bounds across levels (`stretch_bounds_override`).
+#[allow(clippy::too_many_arguments)]
+pub fn voxelize_single_level_with_stretch_and_bounds(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &MultilevelVolumeRequest,
+    level_idx: usize,
+    fixed_gas_bounds: Option<(f32, f32)>,
+    fixed_star_bounds: Option<&[(f32, f32); 5]>,
+    stretch: StretchMode,
+    stretch_bounds_override: Option<(f32, f32)>,
+) -> Option<(MultilevelLevel, f64)> {
     let &frac = MULTILEVEL_HALF_FRACTIONS.get(level_idx)?;
     let t0 = Instant::now();
     let n = req.resolution.clamp(16, 256);
@@ -3151,7 +3180,10 @@ pub fn voxelize_single_level_with_stretch(
                 (rl.min_val, rl.max_val)
             }
         }
-        other_mode => compute_stretch_limits(&rl.data, other_mode, fixed_gas_bounds),
+        other_mode => match stretch_bounds_override {
+            Some((glo, ghi)) if glo.is_finite() && ghi.is_finite() && ghi > glo => (glo, ghi),
+            _ => compute_stretch_limits(&rl.data, other_mode, fixed_gas_bounds),
+        },
     };
     let is_vel = req.field.is_linear_velocity();
     let level = if stretch != StretchMode::Manifest && !is_vel {
@@ -3462,10 +3494,44 @@ mod tests {
             StretchMode::Log,
         ] {
             let (z1, z2) = compute_stretch_limits(&cube.data, mode, Some((lo, hi)));
-            let single = quantize_with_stretch(&cube.data, mode, z1, z2, false);
+            let single = quantize_with_stretch(&cube.data, mode, z1, z2, true);
             let (twice, _, _) = cube.to_u8_stretched(mode, Some((z1, z2)));
             assert_eq!(single, twice, "{mode:?}");
+            // Void NaNs must stay 0 while finite min_val stays >= 1
+            for (i, &v) in cube.data.iter().enumerate() {
+                if !v.is_finite() {
+                    assert_eq!(twice[i], 0, "{mode:?} void voxel must map to 0");
+                } else {
+                    assert!(twice[i] >= 1, "{mode:?} finite voxel must map to >= 1");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn to_u8_quantized_preserves_sub_micro_emissivity_dynamic_range() {
+        let mut data = vec![f32::NAN; 64];
+        for i in 0..48 {
+            let frac = (i as f32) / 47.0;
+            data[16 + i] = 1e-24 + (1e-18 - 1e-24) * frac;
+        }
+        let cube = VolumeCube {
+            resolution: 4,
+            center_kpc: [0.0; 3],
+            half_width_kpc: 10.0,
+            field: VolumeField::SbLine(0),
+            units: VolumeField::SbLine(0).units().to_string(),
+            min_val: 1e-24,
+            max_val: 1e-18,
+            active_cells_used: 48,
+            elapsed_ms: 0.0,
+            data,
+        };
+        let q = cube.to_u8_quantized();
+        assert!(q[..16].iter().all(|&b| b == 0), "NaN void must remain 0");
+        assert_eq!(q[16], 1, "min emissivity must map to 1");
+        assert_eq!(q[63], 255, "max emissivity must map to 255");
+        assert!(q[40] > 100 && q[40] < 160, "mid emissivity quantized unexpectedly: {}", q[40]);
     }
 
     #[test]

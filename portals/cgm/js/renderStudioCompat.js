@@ -369,8 +369,8 @@ export function attachRenderStudioParity(ctx) {
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
-    const stops = EXTRA_STUDIO_LUTS[cmapId];
-    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const base = typeof lut === "function" ? lut(cmapId, 256) : null;
+    if (!base || base.length < 256 * 4) return out;
     const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
@@ -379,18 +379,8 @@ export function attachRenderStudioParity(ctx) {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
       t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
-      let r = 0, gr = 0, b = 0;
-      if (stops) {
-        const pos = t * (stops.length - 1);
-        const idx = Math.min(stops.length - 2, Math.floor(pos));
-        const frac = pos - idx;
-        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
-        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
-        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
-      } else {
-        const src = Math.min(255, Math.round(t * 255)) * 4;
-        r = base[src]; gr = base[src + 1]; b = base[src + 2];
-      }
+      const src = Math.min(255, Math.round(t * 255)) * 4;
+      let r = base[src], gr = base[src + 1], b = base[src + 2];
       if (isoOn) {
         const dist = (i / 255) - isoT;
         const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
@@ -505,7 +495,8 @@ export function attachRenderStudioParity(ctx) {
         if (Number.isFinite(+v.densityFloor)) tfPatch.lo = +v.densityFloor;
         if (Number.isFinite(+v.densityCeiling)) tfPatch.hi = +v.densityCeiling;
       }
-      if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
+      const resolvedCmap = typeof v.colormap === "string" ? v.colormap : "inferno";
+      if (typeof v.colormap === "string" && Array.isArray(CMAPS) && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
@@ -513,15 +504,18 @@ export function attachRenderStudioParity(ctx) {
       if (studioQualitySpv !== null && U?.uSpv) U.uSpv.value = studioQualitySpv;
       if (RM?.lutTex?.image?.data && typeof lut === "function") {
         const curLast = getLastCmap ? getLastCmap() : null;
-        const needsCustomLut =
-          (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+        const hasCustomTransform =
           Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
           (v.scaleMode ?? "log") !== "log" ||
           Boolean(v.isoEnabled) ||
+          !(Array.isArray(CMAPS) && CMAPS.includes(resolvedCmap));
+        const needsCustomLut =
+          hasCustomTransform ||
+          resolvedCmap !== "inferno" ||
           curLast === "__studio_custom__";
         if (needsCustomLut) {
           const lutBytes = buildStudioLutBytes(
-            typeof v.colormap === "string" ? v.colormap : "inferno",
+            resolvedCmap,
             v.gamma ?? 1.0,
             v.scaleMode ?? "log",
             v.isoEnabled ?? false,
@@ -529,7 +523,7 @@ export function attachRenderStudioParity(ctx) {
           );
           RM.lutTex.image.data.set(lutBytes);
           RM.lutTex.needsUpdate = true;
-          setLastCmap?.("__studio_custom__");
+          setLastCmap?.(hasCustomTransform ? "__studio_custom__" : resolvedCmap);
         }
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();

@@ -602,18 +602,28 @@ export function computeZScale(
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
   }
 
-  // Evenly stride across the full image to gather representative samples
-  const stride = Math.max(1, Math.floor(n / maxSamples));
-  const samples: number[] = [];
-  for (let i = 0; i < n; i += stride) {
+  // Collect finite pixels before striding so sparse/masked 2D maps are not starved of samples
+  const finite: number[] = [];
+  for (let i = 0; i < n; i++) {
     const v = values[i];
     if (v !== null && v !== undefined && Number.isFinite(v)) {
-      samples.push(v);
+      finite.push(v);
     }
   }
 
-  if (samples.length === 0) {
+  if (finite.length === 0) {
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
+  }
+
+  let samples: number[];
+  if (finite.length <= maxSamples) {
+    samples = finite;
+  } else {
+    samples = [];
+    const step = finite.length / maxSamples;
+    for (let k = 0; k < maxSamples; k++) {
+      samples.push(finite[Math.min(finite.length - 1, Math.floor(k * step))]);
+    }
   }
 
   samples.sort((a, b) => a - b);

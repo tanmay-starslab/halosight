@@ -2684,10 +2684,15 @@ export class Observatory2DInspector {
       if (this.pvRasterBuf) {
         const img = this.pvRasterBuf.imageData;
         const data = img.data;
+        const pvLo = Number.isFinite(pv.vmin) ? pv.vmin : 0;
+        const pvHi =
+          Number.isFinite(pv.vmax) && pv.vmax > pvLo
+            ? pv.vmax
+            : pvLo + Math.max(1e-38, Math.abs(pvLo) * 1e-6);
         const sctx = prepareStretchContext(
           pv.values,
-          Math.max(0, pv.vmin),
-          Math.max(pv.vmax, pv.vmin + 1e-6),
+          pvLo,
+          pvHi,
           this.stretch,
           false,
           false,
