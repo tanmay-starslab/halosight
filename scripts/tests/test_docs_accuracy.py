@@ -20,6 +20,26 @@ def _strip_ts_comments(source: str) -> str:
     return pattern.sub(lambda m: m.group(1) or "", source)
 
 
+def _cli_subcommands() -> list[str]:
+    cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+    cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
+    assert cmd_m is not None, "Commands enum not found in cgs-cli/src/main.rs"
+    variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
+    return [re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower() for v in variants]
+
+
+def _mcp_tools() -> list[str]:
+    mcp_py = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
+    return list(dict.fromkeys(re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)))
+
+
+def _server_toolkit_routes() -> list[str]:
+    lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+    m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", lib_rs, re.S)
+    assert m_router is not None, "build_router_with_cors_origins not found in cgs-server/src/lib.rs"
+    return re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0))
+
+
 class TestDocsAccuracy(unittest.TestCase):
     def test_paper_module_modal_server_and_test_counts(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
@@ -207,21 +227,38 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
 
         # 2. All 31 cgs-cli Commands variants
-        cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
-        cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
-        self.assertIsNotNone(cmd_m)
-        variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
-        self.assertEqual(len(variants), 31)
-        for v in variants:
-            cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
+        cli_names = _cli_subcommands()
+        self.assertEqual(len(cli_names), 31)
+        for cli_name in cli_names:
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
 
         # 3. All 49 unique MCP server tools
-        mcp_py = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
-        mcp_tools = list(dict.fromkeys(re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)))
+        mcp_tools = _mcp_tools()
         self.assertEqual(len(mcp_tools), 49)
         for tool in mcp_tools:
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
+
+        # 4. All mounted /api/toolkits/* routes and 5 upstream-capable toolkit endpoints
+        tk_routes = _server_toolkit_routes()
+        self.assertEqual(len(tk_routes), 105)
+        self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
+        extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
+        self.assertEqual(len(extra_routes), 13)
+        for route in extra_routes:
+            self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
+
+        guide_md = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        matrix_md = (ROOT / "docs" / "TOOLKIT_UPSTREAM_MATRIX.md").read_text(encoding="utf-8")
+        docs_html = (ROOT / "docs-site" / "index.html").read_text(encoding="utf-8")
+        for label, content in (
+            ("docs/API.md", api_md),
+            ("docs/GUIDE.md", guide_md),
+            ("docs/TOOLKIT_UPSTREAM_MATRIX.md", matrix_md),
+            ("docs-site/index.html", docs_html),
+        ):
+            self.assertNotIn("only pyneb and rbcodes", content.lower(), f"Stale upstream claim in {label}")
+            for tk in ("pyneb", "rbcodes", "lenstronomy", "ppxf", "radex"):
+                self.assertIn(tk, content, f"Missing upstream-capable toolkit '{tk}' in {label}")
 
     def test_render_studio_and_icon_styles_documented(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
@@ -283,17 +320,22 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertEqual(sorted(on_disk - used), [], "docs/readme has media the README does not use")
         for name in on_disk:
             self.assertLessEqual((ROOT / name).stat().st_size, 10 * 1024 * 1024, f"{name} is over 10 MB")
+        other_media = set(re.findall(r"""(?:src|srcset)=["']((?:docs/media|assets/diagrams)/[^"']+)["']""", readme))
+        self.assertIn("docs/media/halosight-icon.png", other_media)
+        self.assertIn("assets/diagrams/architecture.svg", other_media)
+        for rel in sorted(other_media):
+            p = ROOT / rel
+            self.assertTrue(p.is_file(), f"README references missing media '{rel}'")
+            self.assertLessEqual(p.stat().st_size, 10 * 1024 * 1024, f"{rel} is over 10 MB")
 
     def test_all_relative_markdown_links_resolve(self) -> None:
         md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
         html_link_re = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
-        docs = [
-            ROOT / "README.md",
-            ROOT / "docs" / "GUIDE.md",
-            ROOT / "docs" / "API.md",
-            ROOT / "paper" / "paper.md",
-            ROOT / "paper" / "benchmark_summary.md",
-        ]
+        docs = sorted(
+            list(ROOT.glob("*.md"))
+            + list((ROOT / "docs").glob("*.md"))
+            + list((ROOT / "paper").glob("*.md"))
+        )
         broken: list[str] = []
         for doc in docs:
             text = doc.read_text(encoding="utf-8")
@@ -401,6 +443,36 @@ class TestDocsAccuracy(unittest.TestCase):
         # Verify Wave 93C search normalization helper is wired in docs.js
         self.assertIn("normalizeSearchText", docs_js)
         self.assertIn("search: (query) => searchEntries(query, searchIndex)", docs_js)
+
+        # Verify CLI (31) and MCP (49) parity, internal #anchor targets, unique IDs, and session bundle attribution
+        cli_names = _cli_subcommands()
+        self.assertEqual(len(cli_names), 31)
+        self.assertIn("cgs-cli (31 Subcommands)", index_html)
+        self.assertIn('<div class="stat-value">31</div>', index_html)
+        self.assertIn("All 31 cgs-cli subcommands", index_html)
+        for cli_name in cli_names:
+            self.assertIn(f'<span class="tag">{cli_name}</span>', index_html, f"Missing CLI tag '{cli_name}' in docs-site/index.html")
+
+        mcp_tools = _mcp_tools()
+        self.assertEqual(len(mcp_tools), 49)
+        self.assertIn("MCP Server (49 Tools)", index_html)
+        self.assertIn('<div class="stat-value">49</div>', index_html)
+        self.assertIn("49 HaloSight MCP tools", index_html)
+        self.assertIn("All 49 MCP server tools", index_html)
+        for tool in mcp_tools:
+            self.assertIn(f'<span class="tag">{tool}</span>', index_html, f"Missing MCP tag '{tool}' in docs-site/index.html")
+
+        ids = re.findall(r'\bid="([^"]+)"', index_html)
+        dups = {k: v for k, v in Counter(ids).items() if v > 1}
+        self.assertEqual(dups, {}, f"Duplicate HTML IDs in docs-site/index.html: {dups}")
+        id_set = set(ids)
+        missing_anchors = [h for h in re.findall(r'href="#([^"]+)"', index_html) if h not in id_set]
+        self.assertEqual(missing_anchors, [], f"Unresolved #anchor links in docs-site/index.html: {missing_anchors}")
+
+        paper_pkg_block = index_html.split('id="paper-packages"', 1)[1].split('id="golden-benchmarks"', 1)[0]
+        self.assertIn("halosight.workspace-session", paper_pkg_block)
+        self.assertIn("CgsSessionBundleV1", paper_pkg_block)
+        self.assertIn(".cgs.json", paper_pkg_block)
 
     def test_useofdata_and_license_cloudy_provenance(self) -> None:
         lic = (ROOT / "LICENSE").read_text(encoding="utf-8")
