@@ -259,10 +259,14 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
   });
 
   it('ScaleLadderModal scrubs scales and launches ExoplanetSpecModal, and WorkflowWorkbenchModal filters 10 workflows', async () => {
-    await withDom(({ document }) => {
+    await withDom(({ window, document }) => {
       const launchedLabs: string[] = [];
+      const jumpedScales: string[] = [];
+      const notifications: Array<{ msg: string; sub?: string }> = [];
       const ladder = new ScaleLadderModal({
         onLaunchLab: (action) => launchedLabs.push(action),
+        onJumpScale: (scale) => jumpedScales.push(scale),
+        onNotify: (msg, sub) => notifications.push({ msg, sub }),
       });
       document.body.appendChild(ladder.el);
 
@@ -285,17 +289,81 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
       try {
         ladder.open();
         assert.equal(ladder.isOpen(), true);
-        const rungs = ladder.el.querySelectorAll('[data-rung-id]');
-        assert.ok(rungs.length >= 6);
+        const rungs = Array.from(ladder.el.querySelectorAll<HTMLButtonElement>('[data-rung-id]'));
+        assert.equal(rungs.length, 8);
+        for (const r of rungs) {
+          assert.equal(r.getAttribute('role'), 'tab');
+          assert.ok(r.getAttribute('tabindex') === '0' || r.getAttribute('tabindex') === '-1');
+        }
 
+        // ArrowRight / ArrowLeft / Home / End roving tablist navigation on .sl-nodes-bar
+        const cgmTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cgm"]')!;
+        const icmTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="icm"]')!;
+        const exoTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="exoplanets"]')!;
+        const webTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cosmicweb"]')!;
+        assert.equal(cgmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(cgmTab.tabIndex, 0);
+
+        cgmTab.focus();
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, icmTab);
+        assert.equal(icmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(icmTab.tabIndex, 0);
+        assert.equal(cgmTab.tabIndex, -1);
+
+        icmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, cgmTab);
+
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, webTab);
+        assert.equal(webTab.getAttribute('aria-selected'), 'true');
+
+        webTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, exoTab);
+        assert.equal(exoTab.getAttribute('aria-selected'), 'true');
+
+        // Scrubbing within the same rung must NOT rebuild detailColEl (avoids aria-live spam)
+        const detailCol = ladder.el.querySelector<HTMLElement>('[data-slot="detail-col"]')!;
+        const detailChildBefore = detailCol.firstElementChild;
         const primaryBefore = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
         const scrubber = ladder.el.querySelector<HTMLInputElement>('input[data-slot="scrubber"]');
         assert.ok(scrubber);
+        scrubber.value = '-8.5';
+        scrubber.dispatchEvent(new Event('input', { bubbles: true }));
+        assert.equal(
+          detailCol.firstElementChild,
+          detailChildBefore,
+          'Scrubbing within the same rung must not rebuild detailColEl',
+        );
+
+        // Scrubbing into a different rung updates readout and detailColEl
         scrubber.value = '-3.5';
         scrubber.dispatchEvent(new Event('input', { bubbles: true }));
         const primaryAfter = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
         assert.notEqual(primaryAfter, primaryBefore);
+        assert.notEqual(detailCol.firstElementChild, detailChildBefore);
 
+        // Jumping to a 3D workbench scale fires onJumpScale and onNotify
+        const cgmRung = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cgm"]')!;
+        cgmRung.click();
+        const jumpBtn = ladder.el.querySelector<HTMLButtonElement>('button[data-jump-scale="CGM"]');
+        assert.ok(jumpBtn);
+        jumpBtn.click();
+        assert.deepEqual(jumpedScales, ['CGM']);
+        assert.equal(notifications.length, 1);
+        assert.match(notifications[0].msg, /CGM/);
+        assert.equal(ladder.isOpen(), false);
+
+        // Re-open, select exoplanets, and launch ExoplanetSpecModal
+        ladder.open();
         const exoRung = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="exoplanets"]');
         assert.ok(exoRung);
         exoRung.click();
@@ -318,6 +386,54 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
       } finally {
         ladder.destroy();
         workbench.destroy();
+      }
+    });
+  });
+
+  it('ScaleLadderModal skips continuous requestAnimationFrame loop when prefers-reduced-motion: reduce is active', async () => {
+    await withDom(({ window, document }) => {
+      const origMatchMedia = window.matchMedia.bind(window);
+      const origRaf = globalThis.requestAnimationFrame;
+      const queuedCbs: FrameRequestCallback[] = [];
+      (window as unknown as { matchMedia: (q: string) => MediaQueryList }).matchMedia = ((q: string) => ({
+        matches: q.includes('prefers-reduced-motion'),
+        media: q,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as (q: string) => MediaQueryList;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        queuedCbs.push(cb);
+        return queuedCbs.length;
+      }) as typeof requestAnimationFrame;
+
+      const ladder = new ScaleLadderModal({ onLaunchLab: () => {} });
+      document.body.appendChild(ladder.el);
+      try {
+        ladder.open();
+        assert.equal(
+          (ladder as unknown as { rafId: number | null }).rafId,
+          null,
+          'Reduced-motion mode must not schedule a continuous ScaleLadderModal RAF handle',
+        );
+        // Drain any one-shot focus-trap RAF and verify no animation loop re-queues RAF frames
+        const initialCount = queuedCbs.length;
+        for (let i = 0; i < initialCount; i++) {
+          queuedCbs[i](16);
+        }
+        assert.equal(
+          queuedCbs.length,
+          initialCount,
+          'Reduced-motion mode must not reschedule animation RAF frames',
+        );
+        ladder.close();
+      } finally {
+        ladder.destroy();
+        (window as unknown as { matchMedia: typeof window.matchMedia }).matchMedia = origMatchMedia;
+        globalThis.requestAnimationFrame = origRaf;
       }
     });
   });
