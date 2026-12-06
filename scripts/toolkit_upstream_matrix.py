@@ -37,7 +37,7 @@ TOOLKITS = {
     "ppxf": "ppxf", "prospector": "prospector", "pyigm": "pyigm", "pynbody": "pynbody-tangos",
     "pyneb": "pyneb", "radex": "radex", "ramses": "ramses", "rascas": "rascas", "rbcodes": "rbcodes",
     "rebound": "rebound", "rockstar": "rockstar", "skirt": "skirt", "smart": "smart", "swift": "swift",
-    "thor": "thor", "trident_yt": "trident", "voigtfit": "voigtfit", "vpfit": "vpfit", "xspec": "xspec",
+    "thor": "thor", "trident_yt": "trident-yt", "voigtfit": "voigtfit", "vpfit": "vpfit", "xspec": "xspec",
 }
 
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
@@ -76,7 +76,7 @@ ROUTES = {
     "linetools": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "line_id"}, "spec line_id")],
     "rbcodes": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "aodm"}, "spec aodm")],
     "voigtfit": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "voigt_fit"}, "spec voigt_fit")],
-    "trident": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
+    "trident-yt": [("upstream_spec_worker.py", ["--run-step"], {**_SPEC, "step": "trident_ray"}, "spec trident_ray")],
     **{e: [("upstream_rt_worker.py", ["run"], {"engine": e, **_RT}, f"rt {e}")]
        for e in ("cloudy", "pyneb", "rascas", "powderday", "thor", "smart")},
     "agama": [("upstream_dynamics_worker.py", ["run"], {"engine": "agama", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics agama orbit")],
@@ -111,7 +111,7 @@ ROUTES = {
     ],
 }
 # Backend probe toolkit ids that differ from the UI id.
-PROBE_ALIAS = {"trident-yt": "trident", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
+PROBE_ALIAS = {"trident": "trident-yt", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}
 
 
 def _synthetic_spectrum() -> dict:
