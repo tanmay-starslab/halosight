@@ -60,18 +60,18 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
 
 try:
     from _cgs_http_common import (
-        _origin_tuple,
+        _origin_tuple as _origin_tuple,
         attach_origin_scoped_auth,
-        is_same_origin,
+        is_same_origin as is_same_origin,
         validate_auth_token,
         validate_base_url,
     )
 except ImportError:
     try:
         from scripts._cgs_http_common import (
-            _origin_tuple,
+            _origin_tuple as _origin_tuple,
             attach_origin_scoped_auth,
-            is_same_origin,
+            is_same_origin as is_same_origin,
             validate_auth_token,
             validate_base_url,
         )
@@ -80,9 +80,9 @@ except ImportError:
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
         from _cgs_http_common import (
-            _origin_tuple,
+            _origin_tuple as _origin_tuple,
             attach_origin_scoped_auth,
-            is_same_origin,
+            is_same_origin as is_same_origin,
             validate_auth_token,
             validate_base_url,
         )
@@ -642,9 +642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     base_url = validate_base_url(args.url)
     timeout_ms = max(3000, int(args.timeout_ms))
-    auth_token = os.environ.get("CGS_AUTH_TOKEN") or None
-    if auth_token and ("\r" in auth_token or "\n" in auth_token):
-        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+    auth_token = validate_auth_token(os.environ.get("CGS_AUTH_TOKEN"))
 
     print(f"=== HaloSight Headless Playwright E2E Smoke QA ({base_url}) ===")
 

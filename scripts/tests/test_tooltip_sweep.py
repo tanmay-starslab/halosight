@@ -3,7 +3,6 @@ flags second tooltip systems."""
 
 import importlib.util
 import subprocess
-import sys
 import types
 from pathlib import Path
 from unittest import mock
